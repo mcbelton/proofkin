@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TOPIC-SKILLS",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's Topics tab offers first only the skills that suit answering questions: knowledge and review skills, chosen in one list in ui/standin.js from what each skill is for, each shown with what it does. A search over every skill's name and what it does finds the others, and Show all skills shows them all after the answering ones. Skills a topic already has stay shown and chosen, ticked or not, and saving the topic keeps them; a skill ticked from the search stays shown when the search changes and is saved with the topic. Enter in the search doesn't submit the form. The search box and Show all skills are labelled and in keyboard order.",
+      "tests": [
+        "ui::the_standin_topics_tab_offers_the_answering_skills_first_and_finds_the_rest_by_search",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

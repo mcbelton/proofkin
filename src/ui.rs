@@ -74,6 +74,8 @@ mod sessions;
 mod settings;
 mod sharing;
 mod standin;
+mod standin_choices;
+mod standin_listening;
 mod start;
 mod tasks;
 mod tools;
@@ -2055,6 +2057,7 @@ async fn start_inner(
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
         .route("/api/standin", get(standin::state).put(standin::change))
+        .route("/api/standin/choices", get(standin_choices::choices))
         .route(
             "/api/standin/topics/{name}",
             put(standin::put_topic).delete(standin::delete_topic),
@@ -2073,6 +2076,16 @@ async fn start_inner(
         )
         .route("/api/standin/log", get(standin::log_list))
         .route("/api/standin/digest", get(standin::digest_view))
+        .route(
+            "/api/standin/listening",
+            get(standin_listening::get).put(standin_listening::put),
+        )
+        .route("/api/standin/chats", get(standin_listening::chats))
+        .route("/api/standin/teams", get(standin_listening::teams))
+        .route(
+            "/api/standin/teams/{team}/channels",
+            get(standin_listening::channels),
+        )
         .route(
             "/api/connect",
             get(connect::state)

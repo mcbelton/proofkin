@@ -4,9 +4,12 @@
 // answer to the asker, saving it to a topic as an FAQ entry, or both) or mark them done, with
 // their count by the card's title; and its log, newest first, by the kind of decision. Its dialog
 // changes every setting `proofkin standin` changes, through /api/standin, with each error
-// next to the field the server names, and tries a question as `proofkin standin ask` does,
-// keeping nothing. Uses app.js helpers: $, el, api, toast, stamp, confirmDialog and
-// externalLink.
+// next to the field the server names (picking the model and the stand-in agent from what
+// /api/standin/choices lists); sets where it listens (picking chats, teams and
+// channels found through /api/standin/chats and /api/standin/teams) through
+// /api/standin/listening; and tries a question as `proofkin standin ask` does,
+// keeping nothing. Uses app.js helpers: $, el, api, toast, stamp, confirmDialog,
+// externalLink and providerLabel.
 "use strict";
 
 const standinState = {
@@ -15,6 +18,12 @@ const standinState = {
   // many of the log's entries (of the kind picked) show; the digest as /api/standin/digest
   // last answered.
   queue: null, log: null, logShown: 20, digest: null,
+  // Where it listens: the listed chats, teams and channels as the tab edits them until they
+  // are saved, and what the last search found ({ what, items, channels: team ID → channels }).
+  listening: null, found: null,
+  // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
+  // (null while it lists them), that request, and why it failed.
+  choices: null, choosing: null, choicesError: null,
 };
 
 // The control (or group) each field the server names in an error belongs to.
@@ -61,7 +70,19 @@ const STANDIN_DECISIONS = {
   "answer-candidate": ["Left to the model", "badge neutral"],
 };
 
-const STANDIN_MODEL_HINT = "The model that picks the topic and answers. Leave it empty for the profile's default model.";
+const STANDIN_MODEL_HINT = "The model that picks the topic and answers: the profile's default, or one its provider offers.";
+const STANDIN_AGENT_HINT = "A factory agent made from the stand-in template and released: it answers by its active release's instructions, on that release's model. None: the built-in instructions, on the model above.";
+
+// The skills that suit answering questions, by what each is for (skills/*.md): the Topics
+// tab offers these first, and the rest through its search or Show all skills. Skills that
+// write documents, plans or code, or that release, are left out.
+const STANDIN_ANSWER_SKILLS = new Set([
+  // Knowledge: what a codebase or a system is, how it runs and why it fails.
+  "reverse-engineer", "build-run-discovery", "diagnose", "incident-debugging", "ops-insights",
+  // Review: judging a change or a feature as a reviewer would.
+  "code-review", "security-review", "privacy-review", "risk-review", "compliance-check",
+  "production-readiness", "stakeholder-simulation",
+]);
 
 async function loadStandin() {
   const log = loadStandinLog();
@@ -106,10 +127,17 @@ function standinLastPoll(polls) {
   return `${stamp(polls.last_ms)}, ${by}`;
 }
 
-/// Notes on the polls: one overdue, the times the agent wasn't running when polls were due,
-/// newest first, and the warning when it should poll but doesn't run as a sign-in service.
+/// Notes on the polls: the chats and channels they read last, one overdue, the times the agent
+/// wasn't running when polls were due, newest first, and the warning when it should poll but
+/// doesn't run as a sign-in service.
 function standinPollNotes(polls) {
   const notes = [];
+  const read = polls.read ?? [];
+  if (read.length) {
+    const shown = read.slice(0, 3).map((place) => `${place.name}, ${stamp(place.at_ms)}`);
+    const more = read.length > 3 ? `; and ${read.length - 3} more` : "";
+    notes.push(el("p", { class: "muted small", text: `It read, last first: ${shown.join("; ")}${more}.` }));
+  }
   if (polls.problem) notes.push(el("p", { class: "small warn-text", text: polls.problem }));
   if (polls.overdue_ms) {
     notes.push(el("p", { class: "small warn-text", text: `No poll since one was due ${stamp(polls.overdue_ms)}: the agent isn't running, or its machine is asleep or off.` }));
@@ -156,6 +184,7 @@ function renderStandin() {
   if ($("#standin-dialog").open) {
     renderStandinTopics();
     renderStandinNever();
+    renderStandinRead();
   }
 }
 
@@ -183,12 +212,19 @@ async function openStandin(tab, opener) {
   standinState.opener = opener;
   renderStandin();
   for (const form of document.querySelectorAll("#standin-dialog form")) standinClearErrors(form);
+  standinLoadChoices();
   standinFillGeneral();
   standinFillRules();
   standinFillTopic(null);
   $("#standin-never-subject").value = "";
+  standinFillListening();
+  $("#standin-find-text").value = "";
+  $("#standin-find-status").textContent = "";
+  standinState.found = null;
+  renderStandinFound();
   renderStandinTopics();
   renderStandinNever();
+  renderStandinRead();
   selectStandinTab(tab);
   $("#standin-dialog").showModal();
   if (tab === "try") $("#standin-try-asker").focus();
@@ -218,7 +254,8 @@ function standinShowError(form, err, formError, fields = null) {
   }
   $(`#${id}-error`).textContent = err.message;
   const group = target.localName === "fieldset";
-  const controls = group ? target.querySelectorAll("input, textarea") : [target];
+  // A group's search box (the skills') isn't what is wrong.
+  const controls = group ? target.querySelectorAll('input:not([type="search"]), textarea') : [target];
   for (const c of controls) c.setAttribute("aria-invalid", "true");
   (group ? target.querySelector("input:checked") ?? controls[0] ?? target : target).focus();
 }
@@ -267,17 +304,84 @@ function standinFillGeneral() {
   label.value = info.label.set ?? "";
   label.setAttribute("placeholder", info.label.default_text);
   standinLabelPreview();
-  $("#standin-model").value = info.model.set ?? "";
-  const uses = info.model.uses;
-  $("#standin-model-hint").textContent = uses
-    ? `${STANDIN_MODEL_HINT} It uses ${uses.model} (${uses.provider}) now.` : STANDIN_MODEL_HINT;
+  standinFillPickers(info.model.set ?? "", info.agent.set ?? "");
   const problem = $("#standin-model-problem");
   problem.textContent = info.model.problem ?? "";
   problem.hidden = !info.model.problem;
-  $("#standin-agent").value = info.agent.set ?? "";
   $("#standin-agent-now").textContent = `Now: ${info.agent.shown}`;
   $("#standin-retention").value = `${info.retention.days}d`;
   $("#standin-digest-daily").checked = info.digest.daily;
+}
+
+/// Lists what the Model and Stand-in agent pickers offer: the models of the stand-in's
+/// provider and the factory's stand-in agents. The dialog doesn't wait for them; the pickers
+/// keep what is picked meanwhile.
+function standinLoadChoices() {
+  standinState.choices = null;
+  standinState.choicesError = null;
+  const choosing = api("/api/standin/choices").then((choices) => {
+    if (standinState.choosing === choosing) standinState.choices = choices;
+  }, (err) => {
+    if (standinState.choosing === choosing) standinState.choicesError = err.message;
+  }).then(() => {
+    if (standinState.choosing === choosing) standinFillPickers($("#standin-model").value, $("#standin-agent").value);
+  });
+  standinState.choosing = choosing;
+  return choosing;
+}
+
+/// Fills the Model and Stand-in agent pickers, picking `model` and `agent`.
+function standinFillPickers(model, agent) {
+  standinFillModel(model);
+  standinFillAgent(agent);
+}
+
+/// Fills `select` with `first` (the default, or none), then `offered` ({ value, text }), then
+/// `kept`, the setting now, when the list doesn't offer it: it stays shown, so saving keeps it.
+/// Picks `value`.
+function standinPicker(select, first, offered, kept, value) {
+  const options = [first, ...offered];
+  if (kept && !options.some((o) => o.value === kept)) options.push({ value: kept, text: `${kept} (not offered)` });
+  select.replaceChildren(...options.map((o) => el("option", { value: o.value, text: o.text })));
+  select.value = options.some((o) => o.value === value) ? value : "";
+}
+
+/// The Model picker: the profile's default, named once listed, the models the stand-in's
+/// provider offers that the profile allows, and the model set now if they don't.
+function standinFillModel(value) {
+  const info = standinState.info;
+  const set = info.model.set ?? "";
+  const listing = standinState.choices?.model;
+  const provider = listing?.provider ? providerLabel(listing.provider) : null;
+  const named = listing?.default ?? (provider ? `${provider}'s own` : null);
+  // Names compare without case, as the server's do: the setting keeps its own.
+  const offered = (listing?.models ?? []).map((m) => ({
+    value: m.id.toLowerCase() === set.toLowerCase() ? set : m.id, text: m.id,
+  }));
+  standinPicker($("#standin-model"), { value: "", text: named ? `Profile's default (${named})` : "Profile's default" },
+    offered, set, value);
+  let hint = STANDIN_MODEL_HINT;
+  if (standinState.choicesError) hint += ` Couldn't list the models: ${standinState.choicesError}.`;
+  else if (!standinState.choices) hint += " Listing the models it offers…";
+  else if (listing.error) hint += ` Couldn't list the models ${provider} offers: ${listing.error}.`;
+  else if (provider && !listing.models.length) hint += ` ${provider} doesn't list its models.`;
+  const uses = info.model.uses;
+  if (uses) hint += ` It uses ${uses.model ?? `${providerLabel(uses.provider)}'s own default`} (${uses.provider}) now.`;
+  $("#standin-model-hint").textContent = hint;
+}
+
+/// The Stand-in agent picker: none, the factory's agents the stand-in can answer by, and the
+/// agent set now if it isn't one of them.
+function standinFillAgent(value) {
+  const set = standinState.info.agent.set ?? "";
+  const agents = standinState.choices?.agents ?? [];
+  standinPicker($("#standin-agent"), { value: "", text: "None: the built-in instructions" },
+    agents.map((a) => ({ value: a.name, text: a.release })), set, value);
+  let hint = STANDIN_AGENT_HINT;
+  if (standinState.choicesError) hint += ` Couldn't list the factory's stand-in agents: ${standinState.choicesError}.`;
+  else if (!standinState.choices) hint += " Listing the factory's stand-in agents…";
+  else if (!agents.length) hint += " Your factory has no released stand-in agent yet: draft one from the stand-in template, evaluate it and release it.";
+  $("#standin-agent-hint").textContent = hint;
 }
 
 /// The label as replies will carry it, as the server makes it from what is typed.
@@ -502,6 +606,55 @@ function standinPick(cls, value, checked, ...text) {
     el("span", {}, ...text));
 }
 
+/// The topic form's skills: every skill the profile `offered` and those the topic has
+/// (`chosen`), the skills for answering questions (STANDIN_ANSWER_SKILLS) first. Only those
+/// and the chosen ones show until a search finds others or Show all skills shows them all.
+function standinFillSkills(offered, chosen) {
+  const skills = new Map(offered.map((s) => [s.name, s.description ?? ""]));
+  for (const s of chosen) if (!skills.has(s)) skills.set(s, "");
+  const answers = (name) => STANDIN_ANSWER_SKILLS.has(name);
+  const rows = [...skills]
+    .sort(([a], [b]) => Number(!answers(a)) - Number(!answers(b)))
+    .map(([name, about]) => {
+      const row = standinPick("standin-skill", name, chosen.includes(name), name,
+        about ? el("span", { class: "muted small", text: ` ${about}` }) : null);
+      row.dataset.find = `${name} ${about}`.toLowerCase();
+      row.dataset.answers = String(answers(name));
+      row.dataset.kept = String(chosen.includes(name));
+      return row;
+    });
+  $("#standin-topic-skills-list").replaceChildren(...(rows.length
+    ? rows : [el("p", { class: "muted small", text: "This profile has no skills." })]));
+  $("#standin-skill-search").value = "";
+  $("#standin-skill-find").hidden = !rows.length;
+  $("#standin-skill-all").setAttribute("aria-expanded", "false");
+  standinShowSkills();
+}
+
+/// Shows the topic form's skills the search finds, else those for answering questions (all of
+/// them after Show all skills), and always those the topic has or that are ticked.
+function standinShowSkills() {
+  const typed = $("#standin-skill-search").value.trim();
+  const query = typed.toLowerCase();
+  const button = $("#standin-skill-all");
+  const all = button.getAttribute("aria-expanded") === "true";
+  const rows = [...$("#standin-topic-skills-list").querySelectorAll("label.check")];
+  let found = 0;
+  for (const row of rows) {
+    const match = query ? row.dataset.find.includes(query) : all || row.dataset.answers === "true";
+    if (query && match) found += 1;
+    row.hidden = !(match || row.dataset.kept === "true" || row.querySelector("input").checked);
+  }
+  const more = rows.some((row) => row.dataset.answers !== "true" && row.dataset.kept !== "true");
+  button.hidden = !more && !all;
+  button.textContent = all ? "Show only skills for answering" : `Show all ${rows.length} skills`;
+  $("#standin-skill-status").textContent = query
+    ? found ? `${found} ${found === 1 ? "skill matches" : "skills match"} "${typed}".` : `No skill matches "${typed}".`
+    : rows.length && rows.every((row) => row.hidden)
+      ? "None of this profile's skills is for answering questions: search for one, or show all skills."
+      : "";
+}
+
 /// The topic form, empty to add a topic or filled with `topic` to change it, offering what
 /// the profile has and what the topic picks already.
 function standinFillTopic(topic) {
@@ -525,12 +678,7 @@ function standinFillTopic(topic) {
       labels ? el("span", { class: "muted small", text: ` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})` }) : null))
     : [el("p", { class: "muted small", text: "Your knowledge base has no topics yet: add some in Knowledge first." })]));
 
-  const skills = new Map(info.offer.skills.map((s) => [s.name, s.description]));
-  for (const s of topic?.skills ?? []) if (!skills.has(s)) skills.set(s, "");
-  $("#standin-topic-skills-list").replaceChildren(...(skills.size
-    ? [...skills].map(([s, about]) => standinPick("standin-skill", s, topic?.skills.includes(s), s,
-      about ? el("span", { class: "muted small", text: ` ${about}` }) : null))
-    : [el("p", { class: "muted small", text: "This profile has no skills." })]));
+  standinFillSkills(info.offer.skills, topic?.skills ?? []);
 
   const picked = topic?.mcp ?? {};
   const servers = info.offer.mcp.map((s) => ({ ...s, tools: [...(s.tools ?? [])] }));
@@ -634,6 +782,322 @@ async function standinRemoveTopic(name) {
   renderStandinTopics();
   $("#standin-panel-topics").focus();
   toast(`Topic ${name} removed`);
+}
+
+// ---------- Where it listens ----------
+
+// How each mode and when reads in a listed chat's choices: short, as a select's options are.
+const STANDIN_LISTEN_MODES = {
+  off: "Off",
+  mentioned: "When I'm mentioned",
+  "any-question": "Any question to the group (labeled AI)",
+};
+
+const STANDIN_LISTEN_WHEN = {
+  away: "While I'm away",
+  always: "Always (labeled AI)",
+};
+
+// The control each field the server names in an error of the listening form belongs to; an
+// error in a listed chat, team or channel shows under the form.
+const STANDIN_LISTENING_FIELDS = {
+  unlisted_chats: "standin-unlisted",
+  mention_names: "standin-mention-names",
+};
+
+const STANDIN_LISTED_KINDS = ["chats", "teams", "channels"];
+
+/// The listed chats, teams and channels of `listening` (as /api/standin/listening answers it),
+/// each with only the fields saving sends, in the order it sends them.
+function standinListenedOf(listening) {
+  return {
+    chats: listening.chats.map(({ id, name, kind, mode, when }) => ({ id, name, kind, mode, when })),
+    teams: listening.teams.map(({ id, name, mode, when }) => ({ id, name, mode, when })),
+    channels: listening.channels.map(({ team, team_id, channel, channel_id, mode, when }) =>
+      ({ team, team_id, channel, channel_id, mode, when })),
+  };
+}
+
+/// Where the stand-in listens as saved, as PUT /api/standin/listening would send it.
+function standinListeningSaved() {
+  const listening = standinState.info.listening;
+  return {
+    unlisted_chats: listening.unlisted_chats,
+    mention_names: listening.mention_names,
+    ...standinListenedOf(listening),
+  };
+}
+
+/// What the listening form says, as PUT /api/standin/listening takes it: each setting whole.
+function standinListeningBody() {
+  const listed = standinState.listening;
+  return {
+    unlisted_chats: standinChecked("standin-unlisted"),
+    mention_names: standinSplit($("#standin-mention-names").value),
+    chats: listed.chats,
+    teams: listed.teams,
+    channels: listed.channels,
+  };
+}
+
+function standinFillListening() {
+  const listening = standinState.info.listening;
+  standinClearErrors($("#standin-listening-form"));
+  standinCheck("standin-unlisted", listening.unlisted_chats);
+  $("#standin-mention-names").value = listening.mention_names.join(", ");
+  const yours = listening.display_name ? `your display name, ${listening.display_name}` : "your display name";
+  $("#standin-mention-names-hint").textContent = `Names besides ${yours}, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.`;
+  $("#standin-listened-status").textContent = "";
+  standinState.listening = standinListenedOf(listening);
+  renderStandinListened();
+}
+
+/// A listed chat's, team's or channel's name (`kind` is `chats`, `teams` or `channels`).
+function standinPlaceName(kind, place) {
+  if (kind === "channels") return `${place.team} / ${place.channel}`;
+  return place.name || place.id;
+}
+
+/// What a listed chat, team or channel is, in words.
+function standinPlaceKind(kind, place) {
+  if (kind === "chats") return place.kind === "meeting" ? "Meeting chat" : "Group chat";
+  if (kind === "teams") return "Team: its channels you don't list on their own";
+  if (place.team_id && place.channel_id) return `Channel of the team ${place.team}`;
+  return `Channel of the team ${place.team}, not looked up yet: it listens there once proofkin standin channel add looks it up`;
+}
+
+/// Whether a place of `kind` like `place` is in the list: the same ID (a channel's and its
+/// team's), or a channel not looked up by its names, whatever their case.
+function standinListed(kind, place) {
+  const same = (a, b) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
+  return standinState.listening[kind].some((listed) => {
+    if (kind !== "channels") return same(listed.id, place.id);
+    if (listed.channel_id && place.channel_id) {
+      return same(listed.channel_id, place.channel_id) && same(listed.team_id, place.team_id);
+    }
+    return same(listed.team, place.team) && same(listed.channel, place.channel);
+  });
+}
+
+/// The list's item for the listed `place` of `kind`, once it shows.
+function standinListedItem(kind, place) {
+  let at = 0;
+  for (const k of STANDIN_LISTED_KINDS) {
+    if (k === kind) {
+      at += standinState.listening[k].indexOf(place);
+      break;
+    }
+    at += standinState.listening[k].length;
+  }
+  return document.querySelectorAll("#standin-listened-list li.standin-entry")[at] ?? null;
+}
+
+function renderStandinListened() {
+  const listed = standinState.listening;
+  const items = STANDIN_LISTED_KINDS.flatMap((kind) => listed[kind].map((place) => standinListenedEntry(kind, place)));
+  $("#standin-listened-list").replaceChildren(...(items.length ? items : [el("li", {
+    class: "empty muted small",
+    text: "None yet: add a group chat, meeting chat, team or channel below, then set how it listens there.",
+  })]));
+}
+
+/// A listed chat, team or channel: its name, what it is, its mode and when it answers there,
+/// each changed in the list until it is saved, and Remove.
+function standinListenedEntry(kind, place) {
+  const options = standinState.info.listening.options;
+  const name = standinPlaceName(kind, place);
+  const choices = (list, words) => list.map((o) => el("option", { value: o.id, text: words[o.id] ?? o.shown }));
+  const mode = el("select", { class: "standin-listen-mode", "aria-label": `Mode in ${name}` },
+    ...choices(options.mode, STANDIN_LISTEN_MODES));
+  mode.value = place.mode;
+  const when = el("select", { class: "standin-listen-when", "aria-label": `When it answers in ${name}` },
+    ...choices(options.when, STANDIN_LISTEN_WHEN));
+  when.value = place.when;
+  when.disabled = place.mode === "off";
+  mode.addEventListener("change", () => {
+    place.mode = mode.value;
+    when.disabled = place.mode === "off";
+  });
+  when.addEventListener("change", () => {
+    place.when = when.value;
+  });
+  const remove = el("button", { type: "button", class: "btn small danger", "aria-label": `Remove ${name}`, text: "Remove" });
+  remove.addEventListener("click", () => standinUnlist(kind, place));
+  return el("li", { class: "standin-entry", "data-kind": kind },
+    el("div", { class: "standin-entry-head", text: name }),
+    el("p", { class: "muted small", text: standinPlaceKind(kind, place) }),
+    el("div", { class: "standin-listen" },
+      el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
+      el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
+      remove));
+}
+
+/// Adds `place` to the list of `kind`, until it is saved; focus goes to its mode.
+function standinList(kind, place) {
+  if (standinListed(kind, place)) return;
+  standinState.listening[kind].push(place);
+  renderStandinListened();
+  renderStandinFound();
+  $("#standin-listened-status").textContent = `${standinPlaceName(kind, place)} added: set how it listens there, then save changes.`;
+  standinListedItem(kind, place)?.querySelector("select.standin-listen-mode").focus();
+}
+
+/// Takes `place` out of the list of `kind`, until it is saved; focus goes to the next one's
+/// mode, or to the list once it is empty.
+function standinUnlist(kind, place) {
+  const items = [...document.querySelectorAll("#standin-listened-list li.standin-entry")];
+  const at = items.indexOf(standinListedItem(kind, place));
+  const list = standinState.listening[kind];
+  if (!list.includes(place)) return;
+  list.splice(list.indexOf(place), 1);
+  renderStandinListened();
+  renderStandinFound();
+  $("#standin-listened-status").textContent = `${standinPlaceName(kind, place)} removed: save changes to stop listening there.`;
+  const left = [...document.querySelectorAll("#standin-listened-list select.standin-listen-mode")];
+  (left[Math.min(at, left.length - 1)] ?? $("#standin-listened-list")).focus();
+}
+
+async function standinSaveListening() {
+  const form = $("#standin-listening-form");
+  standinClearErrors(form);
+  const body = standinListeningBody();
+  if (JSON.stringify(body) === JSON.stringify(standinListeningSaved())) {
+    toast("Nothing to save: no setting changed");
+    return;
+  }
+  let saved;
+  try {
+    saved = await standinBusy($("#standin-listening-submit"), "Saving…", () =>
+      api("/api/standin/listening", { method: "PUT", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(form, err, "#standin-listening-error", STANDIN_LISTENING_FIELDS);
+    return;
+  }
+  standinState.info = { ...standinState.info, listening: saved };
+  standinFillListening();
+  renderStandinFound();
+  toast("Where it listens saved");
+  // Last poll names the chats it read as the saved settings know them.
+  await loadStandin();
+}
+
+/// The button that adds `place` (of `kind`) to the list as `name`, or says it is listed.
+function standinAddButton(kind, place, name, text = "Add") {
+  const listed = standinListed(kind, place);
+  return el("button", {
+    type: "button", class: "btn small", disabled: listed,
+    "aria-label": listed ? `${name} is listed` : `Add ${name}`,
+    text: listed ? "Listed" : text,
+    onclick: () => standinList(kind, place),
+  });
+}
+
+/// A chat the search found, with Add.
+function standinFoundChat(chat) {
+  const place = { id: chat.id, name: chat.name, kind: chat.kind, mode: "mentioned", when: "away" };
+  const name = standinPlaceName("chats", place);
+  return el("li", { class: "standin-entry standin-found", "data-id": chat.id },
+    el("div", { class: "standin-entry-head", text: name }),
+    el("p", { class: "muted small", text: standinPlaceKind("chats", place) }),
+    el("div", { class: "standin-entry-actions" }, standinAddButton("chats", place, name)));
+}
+
+/// A team the search found, with Add team, and its channels (each with Add) once shown.
+function standinFoundTeam(team) {
+  const place = { id: team.id, name: team.name, mode: "mentioned", when: "away" };
+  const name = standinPlaceName("teams", place);
+  const channels = standinState.found.channels[team.id];
+  const show = el("button", {
+    type: "button", class: "btn small standin-team-channels", "aria-label": `Channels of ${name}`,
+    "aria-expanded": String(Boolean(channels)), text: channels ? "Hide channels" : "Show channels",
+  });
+  show.addEventListener("click", () => standinTeamChannels(team, show));
+  const listed = (channels ?? []).map((channel) => {
+    const found = {
+      team: channel.team, team_id: channel.team_id, channel: channel.channel, channel_id: channel.channel_id,
+      mode: "mentioned", when: "away",
+    };
+    return el("li", { class: "standin-found-channel" },
+      el("span", { class: "standin-grow", text: channel.channel }),
+      standinAddButton("channels", found, standinPlaceName("channels", found)));
+  });
+  return el("li", { class: "standin-entry standin-found", "data-id": team.id },
+    el("div", { class: "standin-entry-head", text: name }),
+    el("p", { class: "muted small", text: "Team" }),
+    el("div", { class: "standin-entry-actions" }, standinAddButton("teams", place, `the team ${name}`, "Add team"), show),
+    channels && listed.length ? el("ul", { class: "plain-list standin-found-channels", role: "list", "aria-label": `Channels of the team ${name}` }, ...listed) : null,
+    channels && !listed.length ? el("p", { class: "muted small", text: "It has no channels you can see." }) : null);
+}
+
+function renderStandinFound() {
+  const found = standinState.found;
+  $("#standin-find-list").replaceChildren(...(found
+    ? found.items.map((item) => (found.what === "chats" ? standinFoundChat(item) : standinFoundTeam(item)))
+    : []));
+}
+
+/// Searches the owner's group and meeting chats, or teams, as picked, through Work IQ.
+async function standinFind() {
+  const form = $("#standin-find-form");
+  standinClearErrors(form);
+  const what = standinChecked("standin-find-what") ?? "chats";
+  const search = $("#standin-find-text").value.trim();
+  const query = search ? `?search=${encodeURIComponent(search)}` : "";
+  let found;
+  try {
+    found = await standinBusy($("#standin-find-submit"), "Searching…", () => api(`/api/standin/${what}${query}`));
+  } catch (err) {
+    standinShowError(form, err, "#standin-find-error", { search: "standin-find-text" });
+    return;
+  }
+  const items = found[what] ?? [];
+  standinState.found = { what, items, channels: {} };
+  renderStandinFound();
+  const [one, many, none] = what === "chats"
+    ? ["chat", "chats", "No group or meeting chat found"] : ["team", "teams", "No team found"];
+  const count = items.length ? `${items.length} ${items.length === 1 ? one : many} found` : none;
+  const more = found.more ? ": Proofkin reads only the first pages of them, so search to narrow them down" : "";
+  $("#standin-find-status").textContent = `${count}${more}.`;
+}
+
+/// Shows the channels of the team `team` under it, read through Work IQ, or hides them.
+async function standinTeamChannels(team, button) {
+  const found = standinState.found;
+  const refocus = () => document.querySelector(`#standin-find-list li[data-id="${CSS.escape(team.id)}"] .standin-team-channels`)?.focus();
+  $("#standin-find-error").textContent = "";
+  if (found.channels[team.id]) {
+    delete found.channels[team.id];
+    renderStandinFound();
+    refocus();
+    return;
+  }
+  let answer;
+  try {
+    answer = await standinBusy(button, "Showing channels…", () =>
+      api(`/api/standin/teams/${encodeURIComponent(team.id)}/channels`));
+  } catch (err) {
+    $("#standin-find-error").textContent = err.message;
+    return;
+  }
+  if (standinState.found !== found) return;
+  found.channels[team.id] = answer.channels;
+  renderStandinFound();
+  refocus();
+  const n = answer.channels.length;
+  $("#standin-find-status").textContent = `${team.name || team.id} has ${n} ${n === 1 ? "channel" : "channels"} you can see.`;
+}
+
+/// Last poll, in the tab: when the agent last polled, and the chats and channels the polls
+/// read, each with when, those read last first.
+function renderStandinRead() {
+  const polls = standinState.info.polls;
+  $("#standin-read-when").textContent = `${standinLastPoll(polls)}.`;
+  const read = polls.read ?? [];
+  $("#standin-read-list").replaceChildren(...(read.length
+    ? read.map((place) => el("li", { class: "standin-entry" },
+      el("span", { class: "standin-grow", text: place.name }),
+      el("span", { class: "muted small", text: `read ${stamp(place.at_ms)}` })))
+    : [el("li", { class: "empty muted small", text: "No chat read yet: each chat and channel the polls read shows here, with when." })]));
 }
 
 // ---------- Try it ----------
@@ -1135,12 +1599,24 @@ async function standinToggle() {
     if (dialog.open) $("#standin-retention").focus();
   });
   $("#standin-close").addEventListener("click", () => dialog.close());
-  for (const id of ["#standin-general-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
+  for (const id of ["#standin-general-cancel", "#standin-listening-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
     $(id).addEventListener("click", () => dialog.close());
   }
   $("#standin-topic-cancel").addEventListener("click", () => {
     standinFillTopic(null);
     $("#standin-topic-name").focus();
+  });
+  const skillSearch = $("#standin-skill-search");
+  skillSearch.addEventListener("input", standinShowSkills);
+  // Enter searches as typing does: it doesn't add the topic.
+  skillSearch.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.preventDefault();
+  });
+  $("#standin-skill-all").addEventListener("click", () => {
+    const all = $("#standin-skill-all").getAttribute("aria-expanded") !== "true";
+    $("#standin-skill-all").setAttribute("aria-expanded", String(all));
+    if (all) skillSearch.value = "";
+    standinShowSkills();
   });
   dialog.addEventListener("close", () => {
     document.getElementById(standinState.opener)?.focus();
@@ -1167,6 +1643,8 @@ async function standinToggle() {
   submit("#standin-topic-form", standinSaveTopic);
   submit("#standin-never-form", standinAddNever);
   submit("#standin-try-form", standinTry);
+  submit("#standin-listening-form", standinSaveListening);
+  submit("#standin-find-form", standinFind);
   $("#standin-log-kind").addEventListener("change", () => {
     standinState.logShown = STANDIN_LOG_PAGE;
     renderStandinLog();

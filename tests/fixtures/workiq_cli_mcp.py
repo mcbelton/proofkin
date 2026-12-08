@@ -38,6 +38,10 @@ Modes:
                 `--account` address; a posted Teams message gets the id msg-<n>
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
+  teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
+                and Platform), their channels (/teams/{id}/channels) and chats with their
+                members (/me/chats?$expand=members: a group chat, a meeting chat, a 1:1 chat
+                and a group chat without a topic), as the stand-in lists them
 
 Before every response it sends a notification and a line that is not JSON, which a client
 has to skip. Every start and every message's method is appended to <state dir>/log.txt.
@@ -96,6 +100,8 @@ elif MODE == "actions":
     TOOL_NAMES = ("do_action",)
 elif MODE in ("owner", "owner-sticky"):
     TOOL_NAMES = ("fetch", "do_action", "create_entity", "delete_entity")
+elif MODE == "teams":
+    TOOL_NAMES = ("fetch",)
 else:
     TOOL_NAMES = ("retrieve", "send_mail", "inspect")
 
@@ -322,6 +328,52 @@ def owner_result(name, arguments):
     return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
 
 
+PAYMENTS = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f"
+PLATFORM = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"
+
+
+def member(name, email):
+    return {"displayName": name, "email": email, "userId": email.split("@")[0]}
+
+
+TEAMS_PAGES = {
+    "/me/joinedTeams": [
+        {"id": PAYMENTS, "displayName": "Payments", "description": "The payments team"},
+        {"id": PLATFORM, "displayName": "Platform"},
+    ],
+    "/teams/%s/channels" % PAYMENTS: [
+        {"id": "19:paygeneral@thread.tacv2", "displayName": "General"},
+        {"id": "19:releases0a1b2c@thread.tacv2", "displayName": "Releases"},
+    ],
+    "/teams/%s/channels" % PLATFORM: [
+        {"id": "19:platgeneral@thread.tacv2", "displayName": "General"},
+    ],
+    "/me/chats?$expand=members": [
+        {"id": "19:design@thread.v2", "chatType": "group", "topic": "Design review",
+         "members": [member("Alice Smith", "alice@contoso.com")]},
+        {"id": "19:meeting_sync@thread.v2", "chatType": "meeting", "topic": "Weekly sync"},
+        {"id": "19:adele_alice@unq.gbl.spaces", "chatType": "oneOnOne", "topic": None,
+         "members": [member("Adele Vance", "adele@contoso.com")]},
+        {"id": "19:lunch@thread.v2", "chatType": "group", "topic": None,
+         "members": [member("Alice Smith", "alice@contoso.com"),
+                     member("Megan Bowen", "megan@contoso.com"),
+                     member("Sam Lee", "sam@contoso.com")]},
+    ],
+}
+
+
+def teams_result(arguments):
+    """What the `teams` mode answers to `fetch`: each path's items, or Graph's 404."""
+    results = []
+    for path in arguments.get("entityUrls", []):
+        if path in TEAMS_PAGES:
+            results.append(entity(200, {"value": TEAMS_PAGES[path]}))
+        else:
+            results.append(entity(404, {"error": {"code": "NotFound", "message": "Not found."}}))
+    answer = {"results": results}
+    return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
+
+
 for line in sys.stdin:
     try:
         msg = json.loads(line)
@@ -359,6 +411,8 @@ for line in sys.stdin:
             result = action_result(arguments)
         elif MODE in ("owner", "owner-sticky"):
             result = owner_result(params.get("name"), arguments)
+        elif MODE == "teams":
+            result = teams_result(arguments)
         elif MODE == "full":
             result = full_result(params.get("name"), arguments)
         elif params.get("name") == "inspect":

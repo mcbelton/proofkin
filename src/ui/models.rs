@@ -95,8 +95,9 @@ pub(super) fn list_in_background(
     status
 }
 
-/// The Models dialog waits for the full list and shows any errors from that attempt.
-async fn listed(
+/// The Models dialog (and the Stand-in dialog's Model picker) waits for the full list and
+/// shows any errors from that attempt.
+pub(super) async fn listed(
     shared: &Shared,
     me: &Profile,
     providers: &[Provider],
