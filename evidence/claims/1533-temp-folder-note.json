@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-TEMP-FOLDER-NOTE-1533",
+      "area": "sandbox",
+      "claim": "A Copilot task at full access, whose shell commands Proofkin gives the model's temp folder (TMP and TEMP set to .proofkin-tmp in its workspace, issue #1319), is told first in its instructions, after the rule for external content where it has one: \"Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the workspace before each shell command and removes the folder when the run ends; don't delete it, and don't report it as your change.\" So its model, which sees each command with that setup in front, doesn't take the setup for its own and delete the folder, or report it as its change. A read-only or workspace-write task, whose commands get no temp folder, isn't told, nor is a chat question (issue #1533).",
+      "tests": [
+        "lib::llm::copilot::only_a_task_whose_shell_gets_the_temp_folder_is_told_not_to_delete_it"
+      ]
+    }
+  ]
+}

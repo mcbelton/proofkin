@@ -9904,7 +9904,11 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   unless it was there before. Each command is checked as the model sent it, so what this
   setting names (the system temp folder the Copilot CLI takes `TMP` and `TEMP` for) doesn't
   count against it, while a command that names that folder itself, or any other path
-  outside the workspace, is still refused (issue #1507).
+  outside the workspace, is still refused (issue #1507). The model sees each command with
+  this setting in front, as if it had written it, so a full-access task's instructions tell
+  it that the folder is Proofkin's: not to delete it, and not to report it as its change
+  (issue #1533). A command that deletes it anyway doesn't break the next one, which makes
+  it again before the model's own part runs.
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
   `OK   model linking (Rust) a model step can link and run tests: its shell gets a
   developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
