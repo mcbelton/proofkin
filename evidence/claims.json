@@ -1153,7 +1153,7 @@
     {
       "id": "PR-3",
       "area": "plans",
-      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off is approved. It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
+      "claim": "The owner chooses automatic or owner-only plan merges (owner by default), with merge=owner accepted only on a pull request step. Only the boss's GitHub account can automatically merge, after every plan sign-off that doesn't run after the pull request step is approved (see PR-SIGNOFFS-1510). It can merge a head the folder's agent reported ready, or watch an unattended pull request itself as in PLAN-PR-RESUME. It confirms the open, clean, mergeable pull request, the head, passing required checks (all checks if none are required), and no unresolved writer thread. The merge is pinned to that head and recorded in a GitHub comment, the feed and the audit log, which marks it as a merge rather than a task: the web UI's audit log and proofkin audit show it as one, as they do entries recorded before the mark. Older peers, opt-outs, and refused merges wait for the owner. A ready head is tried once; a later ready head can be tried again.",
       "tests": [
         "lib::protocol::pull_request_readiness_is_optional_on_the_wire",
         "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
@@ -1168,6 +1168,17 @@
         "ui::the_plan_editor_keeps_plans_valid",
         "lib::audit::automatic_merges_are_known_by_their_flag_or_older_records_text",
         "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    },
+    {
+      "id": "PR-SIGNOFFS-1510",
+      "area": "plans",
+      "claim": "The boss merges a pull request its folder's agent reports ready once the plan's sign-offs that don't run after its step are approved. A sign-off that runs after the step, directly or through other steps, starts only once the pull request is merged, so it doesn't hold the merge: the boss merges the pull request once it's ready, and the sign-off then starts. A sign-off before the step (which starts only once it is approved) or alongside it still holds the merge until it is approved. While sign-offs hold a ready pull request, the step's note names them in place of who merges it, e.g. \"ready to merge once sign-off `ok` is approved\" (\"once sign-offs `a` and `b` are approved\" for several), and says again that the boss merges it once they are (issue #1510).",
+      "tests": [
+        "pull_reviews::the_boss_merges_a_ready_pull_request_before_the_signoffs_that_run_after_its_step",
+        "pull_reviews::signoffs_before_or_alongside_a_pull_request_step_hold_its_merge_and_its_note_names_them",
+        "pull_reviews::the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_the_ready_head",
+        "lib::plan::merges::a_merge_waits_for_each_signoff_not_after_its_step_and_names_them"
       ]
     },
     {

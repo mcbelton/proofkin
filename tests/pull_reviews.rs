@@ -1584,6 +1584,21 @@ impl Fixture {
         self.run_merge_plan(&["track: off", "impl @worker:app Signed work", &ship], ctx)
     }
 
+    /// Runs a plan of the signed work `impl` and `steps`, among them the pull request step
+    /// `ship`, for the boss to merge on its own once it's ready.
+    fn auto_merge_plan(&mut self, steps: &[&str]) -> MergePlan {
+        let profile = self.queue_profile(PlanMergeQueue::Strict);
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
+            ..RunContext::default()
+        };
+        let mut lines = vec!["track: off", "impl @worker:app Signed work"];
+        lines.extend_from_slice(steps);
+        self.run_merge_plan(&lines, ctx)
+    }
+
     fn run_merge_plan(&self, lines: &[&str], mut ctx: RunContext) -> MergePlan {
         let plan = Plan::parse(&lines.join("\n")).unwrap();
         ctx.resume.finished.insert(
@@ -1829,8 +1844,10 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             f.state["checkHead"] = json!(f.signed);
             f.state["checks"] = f.state["bossChecks"].clone();
             let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", true);
-            // The boss merges it on its own, and the step says so.
-            run.says("merges it once it's green").await;
+            // The boss merges it on its own once the sign-off beside it is approved, and the
+            // step says so.
+            run.says("ready to merge once sign-off `ok` is approved")
+                .await;
             let ready = run
                 .updates
                 .lock()
@@ -1855,6 +1872,7 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
                 .answer_approval(approval, true, "Checked it")
                 .await
                 .unwrap();
+            run.says("merges it once it's green").await;
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
@@ -1886,6 +1904,110 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
             assert!(std::iter::from_fn(|| f.boss_events.try_recv().ok()).any(
                 |event| matches!(event, Event::AutomaticMerge { text: notice } if notice == text)
             ));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1510: a sign-off that runs after the pull request step, directly or through another
+/// step, can't start before its pull request merges, so it doesn't hold the merge: the boss
+/// merges the pull request once it's ready, and the sign-offs then start, one after the other.
+#[test]
+fn the_boss_merges_a_ready_pull_request_before_the_signoffs_that_run_after_its_step() {
+    with_fake_gh(
+        "the_boss_merges_a_ready_pull_request_before_the_signoffs_that_run_after_its_step",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let run = f.auto_merge_plan(&[
+                "ship after impl pr @worker:app update=off comments=off ci=off",
+                "ok after ship approve @me Sign off on the merged work",
+                "final after ok approve @me Sign off once more",
+            ]);
+            run.says("merges it once it's green").await;
+            wait_for("the sign-off after the merge", || {
+                !f.boss.approvals().is_empty()
+            })
+            .await;
+            // The boss merged it on its own first: only then did the sign-off after it start.
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(
+                !run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains("once sign-off")),
+                "no sign-off held the merge"
+            );
+            for step in ["ok", "final"] {
+                let title = format!("Plan step {step}");
+                wait_for(&title, || {
+                    f.boss.approvals().iter().any(|a| a.title == title)
+                })
+                .await;
+                // One at a time: `final` waits for `ok`.
+                let approvals = f.boss.approvals();
+                assert_eq!(approvals.len(), 1, "{approvals:?}");
+                f.boss
+                    .answer_approval(approvals[0].id, true, "Merged as it should be")
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1510: a sign-off that doesn't run after the pull request step still holds its merge
+/// until it is approved: one before it (the step starts only once it is), and one alongside
+/// it, which the step's note names in place of who merges it while the pull request is ready.
+#[test]
+fn signoffs_before_or_alongside_a_pull_request_step_hold_its_merge_and_its_note_names_them() {
+    with_fake_gh(
+        "signoffs_before_or_alongside_a_pull_request_step_hold_its_merge_and_its_note_names_them",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let run = f.auto_merge_plan(&[
+                "ok after impl approve @me Sign off before the pull request",
+                "ship after ok pr @worker:app update=off comments=off ci=off",
+                "along after impl approve @me Sign off alongside the pull request",
+            ]);
+            let signoff = |step: &str| {
+                let title = format!("Plan step {step}");
+                let found = f.boss.approvals().into_iter().find(|a| a.title == title);
+                found.map(|a| a.id)
+            };
+            wait_for("both sign-offs", || {
+                signoff("ok").is_some() && signoff("along").is_some()
+            })
+            .await;
+            // The pull request step waits for the sign-off before it.
+            assert!(run.updates.lock().unwrap().is_empty());
+            f.boss
+                .answer_approval(signoff("ok").unwrap(), true, "Open it")
+                .await
+                .unwrap();
+            // Ready, it waits for the sign-off alongside it, and says so.
+            run.says("ready to merge once sign-off `along` is approved")
+                .await;
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(
+                f.calls("BossPullRequestState").is_empty(),
+                "the boss waits for the sign-off"
+            );
+            f.boss
+                .answer_approval(signoff("along").unwrap(), true, "Merge it")
+                .await
+                .unwrap();
+            // Approved, the step says the boss merges it again, and it does.
+            run.says("merges it once it's green").await;
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             f.shutdown().await;
         },
     );

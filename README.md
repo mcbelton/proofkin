@@ -2676,11 +2676,14 @@ do under them, and the pull requests held one by one.
   step's card in Tasks.
 
 With automatic merges on, the boss
-uses its own profile's GitHub account, not the folder agent's, and only merges after every
-sign-off in the plan is approved. It checks GitHub again and pins the merge to the ready
-head commit. If it can't merge, the step says why and waits for you. The boss tries each
-ready head once; a later commit can be tried when it is ready. It comments on automatic
-merges and records them in the feed and audit log.
+uses its own profile's GitHub account, not the folder agent's, and only merges once the
+plan's sign-offs are approved, but for those that run after the pull request step, directly
+or through other steps: they start only once it is merged, so they don't hold it (#1510).
+While a sign-off holds a ready pull request, its step names it in place of who merges it,
+for example **ready to merge once sign-off `ok` is approved**. The boss checks GitHub again
+and pins the merge to the ready head commit. If it can't merge, the step says why and waits
+for you. The boss tries each ready head once; a later commit can be tried when it is ready.
+It comments on automatic merges and records them in the feed and audit log.
 
 **When GitHub refuses a merge** (#1132):
 
@@ -2718,7 +2721,7 @@ to date with main and merges only after its CI passes again: slower, but two pul
 can't break main together. Off, each merges as soon as its CI passes: faster, but pull
 requests that pass at the same time can conflict or break main.
 
-- A ready pull request (its plan's sign-offs approved, its CI passed) joins its
+- A ready pull request (the sign-offs that hold it approved, its CI passed) joins its
   repository's queue, in the order the pull requests became ready. The others wait while
   the first one merges, or while a batch is tested.
 - **Batches.** When two or more pull requests of a repository are ready, the boss tests up
