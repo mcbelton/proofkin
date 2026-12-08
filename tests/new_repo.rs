@@ -920,6 +920,9 @@ fn a_connected_worker_links_a_repository_for_another_persons_peer_only_if_its_ac
             config.bind = Some("127.0.0.1:0".parse().unwrap());
             config.trust = office.trust().unwrap();
             config.shares = office.shares().unwrap();
+            // It serves, as an agent that links repositories for peers does (`--serve`), so
+            // it tells its peers the folders they may use.
+            config.serve_checks = true;
             config.repos_path = Some(office.repos_path());
             config.repo_link_profile = Some(office.clone());
             config.repo_access = Some(access.clone());
