@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STAND-GENERAL-PICKERS",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's General tab picks the model and the stand-in agent instead of taking typed names. GET /api/standin/choices (only with the access token) lists what they offer: the models the stand-in's provider offers that the profile allows, with the profile's default model, and the factory's agents whose active release the stand-in can use. The dialog opens without waiting for that list. The Model picker then names the profile's default and offers the listed models; the Stand-in agent picker offers none (the built-in instructions) and each stand-in agent by its release. Save changes saves what is picked with PUT /api/standin, and only the settings that changed. A model or agent the profile already has that the lists don't offer stays shown and chosen, before and after the lists come, so saving doesn't change it. The dialog is as tall as its tab, with no empty band under Save changes. The pickers are labelled and in keyboard order.",
+      "tests": [
+        "ui::the_standin_dialog_picks_the_model_and_the_stand_in_agent_from_what_the_profile_offers",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

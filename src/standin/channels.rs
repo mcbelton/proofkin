@@ -11,29 +11,32 @@
 //! [`MAX_NAME_CHARS`]; an item whose ID isn't a Teams ID is left out; and a failure is said in
 //! Proofkin's words, never in Work IQ's.
 //!
-//! While the owner is away, the chat watcher (see [`super::chats`]) reads each channel that
-//! `channel add` looked up, at each poll, and no other ([`read`]): Work IQ's `call_function`
+//! While the owner is away, or where they set it to answer always, the chat watcher (see
+//! [`super::chats`]) reads each channel that `channel add` looked up, and each channel of a
+//! team the owner listed (see [`team_channels`]), where the stand-in listens now (see
+//! [`super::listening`]), at each poll, and no other ([`read`]): Work IQ's `call_function`
 //! [`delta`], whose first call filters `lastModifiedDateTime gt` the start of the away period,
 //! following `@odata.nextLink` for at most [`MAX_PAGES`] calls, and keeping the
 //! `@odata.deltaLink` as the channel's [`Checkpoint`]. The delta gives the threads' first
 //! messages that changed, a reply included; each one's [`replies`] are fetched in batches.
-//! A question is a new message or reply, from someone else, that @mentions the owner, and its
-//! reply goes in its thread ([`reply_in_thread`]).
+//! A question is a new message or reply, from someone else, that the stand-in hears there
+//! (see [`Listener::hears`]), and its reply goes in its thread ([`reply_in_thread`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::away::Failure;
 use super::chats::{
-    Asked, ChatKind, MAX_PAGES, Skip, entities, graph_link, next_link, question, str_of, time_of,
-    values,
+    Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, str_of,
+    time_of, values,
 };
+use super::listening::{Listen, Mode, When, is_default};
 use super::{StandIn, cut, invisible, one_line};
 use crate::profile::Profile;
 use crate::workiq::audit::{Audit, CallContext, Purpose};
@@ -111,6 +114,8 @@ pub struct Thread {
 pub(super) struct Found {
     /// The questions to the owner, in the order read.
     pub questions: Vec<Asked>,
+    /// The channels read, by their teams' IDs and their own.
+    pub read: Vec<(String, String)>,
     /// Channels Work IQ didn't give, or didn't give all the threads of.
     pub unreadable: usize,
     /// Channels with changes left after the last page a poll reads: the next poll reads them.
@@ -119,26 +124,37 @@ pub(super) struct Found {
     pub cut: usize,
 }
 
-/// Reads the watched channels `watched` that `channel add` looked up, and no other, through
-/// `client` on the stand-in's own budget, for the questions to the owner, whose Teams user ID
-/// is `owner`, since `since` (the start of the away period), from their `checkpoints`, which
-/// it advances, dropping those of channels no longer watched. A channel Work IQ doesn't give
-/// keeps its checkpoint, and doesn't stop the others; throttling, the budget and failures that
-/// stop every call skip the whole poll.
+/// A channel the watcher reads now: its team's ID and its own, the mode the stand-in listens
+/// in there, and the oldest time it reads from, in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Watched {
+    pub team: String,
+    pub channel: String,
+    pub mode: Mode,
+    pub since: i64,
+}
+
+/// Reads the channels `watched`, and no other, through `client` on the stand-in's own
+/// budget, for the questions to the owner, whose Teams user ID is `owner` and whom `names`
+/// name (see [`Listener`]), each since its `since`, from their `checkpoints`, which it
+/// advances, dropping those of channels not read now. A channel Work IQ doesn't give keeps
+/// its checkpoint, and doesn't stop the others; throttling, the budget and failures that stop
+/// every call skip the whole poll.
 pub(super) async fn read(
     client: &Client,
-    watched: &[Channel],
+    watched: &[Watched],
     checkpoints: &mut BTreeMap<String, Checkpoint>,
-    since: i64,
     owner: &str,
+    names: &[String],
 ) -> Result<Found, Skip> {
     let mut found = Found::default();
     let mut kept = BTreeMap::new();
     let mut seen = HashSet::new();
     for channel in watched {
-        let Some((team, id)) = channel.ids() else {
+        let (team, id) = (channel.team.as_str(), channel.channel.as_str());
+        if channel.mode == Mode::Off {
             continue;
-        };
+        }
         if !team_id_ok(team) || !channel_id_ok(id) {
             found.unreadable += 1;
             continue;
@@ -147,10 +163,18 @@ pub(super) async fn read(
             continue;
         }
         let old = checkpoints.get(id).cloned().unwrap_or_default();
-        let read = one(client, team, id, &old, since, owner).await?;
+        let listener = Listener {
+            owner,
+            names,
+            mode: channel.mode,
+        };
+        let read = one(client, team, id, &old, channel.since, &listener).await?;
         found.unreadable += usize::from(read.unreadable);
         found.waiting += usize::from(read.waiting);
         found.cut += usize::from(read.cut);
+        if !read.unreadable {
+            found.read.push((team.to_owned(), id.to_owned()));
+        }
         for asked in read.questions {
             if seen.insert((asked.chat.clone(), asked.id.clone())) {
                 found.questions.push(asked);
@@ -160,6 +184,58 @@ pub(super) async fn read(
     }
     *checkpoints = kept;
     Ok(found)
+}
+
+/// The IDs of the channels of the team `team`, read through `client` on the stand-in's own
+/// budget, following `@odata.nextLink` for at most [`MAX_PAGES`] fetches; none when Work IQ
+/// doesn't give them, which stops only this team. Throttling, the budget and failures that
+/// stop every call skip the whole poll.
+pub(super) async fn team_channels(
+    client: &Client,
+    team: &str,
+) -> Result<Option<Vec<String>>, Skip> {
+    let path = channels_of(team);
+    let mut url = path.clone();
+    let mut ids = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let context = CallContext::local(Purpose::StandIn);
+        let result = match client.fetch_in(&context, &[url.as_str()]).await {
+            Ok(result) => result,
+            Err(e) => match Stop::of(Skip::of(&e)) {
+                Stop::Poll(skip) => return Err(skip),
+                Stop::Channel(_) => return Ok(None),
+            },
+        };
+        let (answer, _) = result.answer_with_status();
+        let first = entities(&answer, &[url.as_str()]).and_then(|found| found.into_iter().next());
+        let Some(entity) = first else {
+            return Ok(None);
+        };
+        match number(entity.get("statusCode")) {
+            Some(200) => {}
+            Some(429) => return Err(Failure::Throttled.into()),
+            Some(status @ 500..) => {
+                let status = u16::try_from(status).unwrap_or(u16::MAX);
+                return Err(Failure::Status(status).into());
+            }
+            _ => return Ok(None),
+        }
+        let data = entity.get("data").unwrap_or(&Value::Null);
+        let Ok(items) = values(data) else {
+            return Ok(None);
+        };
+        let page = items
+            .iter()
+            .filter_map(|item| str_of(item, "id"))
+            .filter(|id| channel_id_ok(id))
+            .map(str::to_owned);
+        ids.extend(page);
+        match next_link(data, &path) {
+            Some(next) => url = next,
+            None => break,
+        }
+    }
+    Ok(Some(ids))
 }
 
 /// What reading one channel found.
@@ -202,7 +278,7 @@ async fn one(
     channel: &str,
     old: &Checkpoint,
     since: i64,
-    owner: &str,
+    listener: &Listener<'_>,
 ) -> Result<Read, Skip> {
     let from = old.at.max(since);
     let path = delta(team, channel);
@@ -249,7 +325,7 @@ async fn one(
             }
             if let Some(at) = time_of(message.get("createdDateTime")).filter(|&at| at > from) {
                 newest = newest.max(at);
-                if let Some(asked) = question(message, channel, ChatKind::Channel, owner, at) {
+                if let Some(asked) = question(message, channel, ChatKind::Channel, listener, at) {
                     read.questions.push(in_thread(asked, team, root));
                 }
             }
@@ -321,7 +397,7 @@ async fn one(
                     continue;
                 }
                 newest = newest.max(at);
-                if let Some(asked) = question(reply, channel, ChatKind::Channel, owner, at) {
+                if let Some(asked) = question(reply, channel, ChatKind::Channel, listener, at) {
                     read.questions.push(in_thread(asked, team, root));
                 }
             }
@@ -440,6 +516,13 @@ pub struct Channel {
     /// The channel's ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
+    /// How the stand-in listens there; left out (as in a channel added before this setting),
+    /// when the owner is mentioned (see [`super::listening`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mode: Mode,
+    /// When it answers there; left out, while the owner is away.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub when: When,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -451,15 +534,30 @@ impl Channel {
         self.team_id.is_some() && self.channel_id.is_some()
     }
 
+    /// How the stand-in listens in the channel.
+    pub fn listen(&self) -> Listen {
+        Listen {
+            mode: self.mode,
+            when: self.when,
+        }
+    }
+
+    /// How the stand-in listens in the channel, in words, unless it is the default (when the
+    /// owner is mentioned, while they are away).
+    fn listen_shown(&self) -> Option<String> {
+        let listen = self.listen();
+        (listen != Listen::default()).then(|| listen.describe())
+    }
+
     /// The channel's names, "Team / Channel", as `show` and `channel list` give them.
     pub fn name(&self) -> String {
         format!("{} / {}", clean(&self.team), clean(&self.channel))
     }
 
     /// The channel as `channel list` gives it for the profile `profile`: its names, then its
-    /// IDs, or how to look them up.
+    /// IDs, or how to look them up, then how the stand-in listens there, unless as by default.
     pub fn describe(&self, profile: &str) -> String {
-        match (&self.team_id, &self.channel_id) {
+        let text = match (&self.team_id, &self.channel_id) {
             (Some(team), Some(channel)) => format!(
                 "{}: team {}, channel {}",
                 self.name(),
@@ -473,6 +571,10 @@ impl Channel {
                 clean(&self.team),
                 clean(&self.channel)
             ),
+        };
+        match self.listen_shown() {
+            Some(listen) => format!("{text}; {listen}"),
+            None => text,
         }
     }
 
@@ -487,7 +589,7 @@ impl Channel {
 
     /// Whether `other` is the same channel: the same IDs when both have them, else the same
     /// names.
-    fn same(&self, other: &Channel) -> bool {
+    pub fn same(&self, other: &Channel) -> bool {
         match (self.ids(), other.ids()) {
             (Some((team, channel)), Some((other_team, other_channel))) => {
                 same_id(team, other_team) && same_id(channel, other_channel)
@@ -509,27 +611,12 @@ impl StandIn {
         path: &Path,
         change: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        Self::update_with(path, change, |standin, text| {
-            let Some(text) = text else {
-                return standin.save(path);
-            };
-            let mut file: Map<String, Value> = serde_json::from_str(text)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            if standin.channels.is_empty() {
-                file.remove("channels");
-            } else {
-                file.insert(
-                    "channels".to_owned(),
-                    serde_json::to_value(&standin.channels)?,
-                );
-            }
-            Self::write_json(path, &file)
-        })
-        .map(|(_, result)| result)
+        Self::update_keys(path, &["channels"], change).map(|(_, result)| result)
     }
 
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
-    /// case), keeping its place and the fields this version doesn't know. Returns whether it
+    /// case), keeping its place, the fields this version doesn't know and how the stand-in
+    /// listens there (when the owner is mentioned, if it was off). Returns whether it
     /// replaced one.
     pub fn add_channel(&mut self, mut channel: Channel) -> bool {
         let same: Vec<usize> = self
@@ -550,6 +637,11 @@ impl StandIn {
         let mut other = std::mem::take(&mut old.other);
         other.append(&mut channel.other);
         channel.other = other;
+        channel.mode = match old.mode {
+            Mode::Off => Mode::Mentioned,
+            mode => mode,
+        };
+        channel.when = old.when;
         *old = channel;
         true
     }
@@ -576,10 +668,15 @@ impl StandIn {
             .channels
             .iter()
             .map(|channel| {
-                if channel.resolved() {
+                let mut notes = Vec::new();
+                if !channel.resolved() {
+                    notes.push("not looked up yet".to_owned());
+                }
+                notes.extend(channel.listen_shown());
+                if notes.is_empty() {
                     channel.name()
                 } else {
-                    format!("{} (not looked up yet)", channel.name())
+                    format!("{} ({})", channel.name(), notes.join("; "))
                 }
             })
             .collect();
@@ -636,15 +733,15 @@ pub async fn resolve(client: &Client, team: &str, channel: &str) -> Result<Chann
         team_id: Some(found_team.id.clone()),
         channel: found.name.clone(),
         channel_id: Some(found.id.clone()),
-        other: Map::new(),
+        ..Channel::default()
     })
 }
 
 /// A team or channel as Work IQ gave it: only its ID and name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Named {
-    id: String,
-    name: String,
+pub(super) struct Named {
+    pub(super) id: String,
+    pub(super) name: String,
 }
 
 impl Named {
@@ -674,12 +771,21 @@ fn given<'a>(text: &'a str, what: &str) -> Result<&'a str> {
 
 /// The items of the collection at `path` (`what`, in words) whose IDs pass `id_ok`, from at
 /// most [`MAX_PAGES`] fetches, and whether more pages were left.
-async fn list(
+pub(super) async fn list(
     client: &Client,
     path: &str,
     what: &str,
     id_ok: fn(&str) -> bool,
 ) -> Result<(Vec<Named>, bool)> {
+    let (items, more) = pages(client, path, what).await?;
+    let named = items.iter().filter_map(|item| Named::of(item, id_ok));
+    Ok((named.collect(), more))
+}
+
+/// The items of the collection at `path` (`what`, in words) as Work IQ gave them, untrusted,
+/// from at most [`MAX_PAGES`] fetches on the stand-in's own budget, following
+/// `@odata.nextLink`, and whether more pages were left. A failure is said in Proofkin's words.
+pub(super) async fn pages(client: &Client, path: &str, what: &str) -> Result<(Vec<Value>, bool)> {
     let mut items = Vec::new();
     let mut url = path.to_owned();
     for _ in 0..MAX_PAGES {
@@ -689,7 +795,7 @@ async fn list(
         let page = values(&data)
             .map_err(|_| anyhow!("couldn't read {what} in Work IQ's answer"))?
             .iter()
-            .filter_map(|item| Named::of(item, id_ok));
+            .cloned();
         items.extend(page);
         match next_link(&data, path) {
             Some(next) => url = next,
@@ -760,14 +866,14 @@ fn pick<'a>(
 }
 
 /// Whether `id` can be a team's ID: a GUID's letters, digits and dashes.
-fn team_id_ok(id: &str) -> bool {
+pub(super) fn team_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_CHARS
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Whether `id` can be a channel's ID, like `19:...@thread.tacv2`.
-fn channel_id_ok(id: &str) -> bool {
+pub(super) fn channel_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_CHARS
         && !id.starts_with('.')
@@ -777,7 +883,7 @@ fn channel_id_ok(id: &str) -> bool {
 }
 
 /// Whether two IDs are the same, ignoring the case of their letters.
-fn same_id(a: &str, b: &str) -> bool {
+pub(super) fn same_id(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
@@ -788,7 +894,7 @@ fn same_name(a: &str, b: &str) -> bool {
 
 /// `text` as a name is kept and shown: on one line, without control or invisible characters,
 /// cut to [`MAX_NAME_CHARS`].
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let text: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -994,7 +1100,7 @@ mod tests {
             team_id: Some(PAYMENTS.to_owned()),
             channel: "Releases".to_owned(),
             channel_id: Some(RELEASES.to_owned()),
-            other: Map::new(),
+            ..Channel::default()
         };
         assert_eq!(found, expected);
         let fetched = [
@@ -1166,7 +1272,7 @@ mod tests {
             team_id: Some(team_id.to_owned()),
             channel: channel.to_owned(),
             channel_id: Some(channel_id.to_owned()),
-            other: Map::new(),
+            ..Channel::default()
         };
         let mut by_hand: Channel = serde_json::from_value(json!({
             "team": "Payments", "channel": "Releases", "note": "for the March release"

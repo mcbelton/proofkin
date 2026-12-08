@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STAND-LISTENING-POLLING",
+      "area": "stand-in",
+      "claim": "The Teams watcher polls and answers where the owner set the stand-in to listen. A chat set to off is never read: Work IQ is never asked for its messages, and with the unlisted chats off too and no listed chat listening, not even the chat list is read. A chat with no setting follows unlisted_chats: by default, as before, every message of a 1:1 chat and only Teams @mentions in group and meeting chats (not the owner's name without mention names, nor a question to the group); with one-on-one, group chats' messages aren't read. In a chat set to when I'm mentioned, once the owner added mention names, a message that names one of them or the owner's Teams display name, as whole words in any case, is answered like an @mention; a word that only starts with one, or a question naming no one, isn't. In a chat set to any question to the group, a question with no mention (a question mark, or a question's first word) is answered, labeled as an AI, while chatter and a question that @mentions someone else aren't; the limits, such as the chat's cooldown, still hold. In a chat set to always, the stand-in polls and answers while the owner isn't away too, reading only such chats then: its reply is posted labeled as an AI, ending 'Name can confirm.' and never saying the owner is out (its take-a-message reply says the owner hasn't seen the question yet), within the same rules; once the owner is away again, the other chats are read only from then. Each poll records the chats it read and when, which proofkin standin show (and GET /api/standin, as polls.read) gives, a listed chat by its name.",
+      "tests": [
+        "lib::standin::chats::addressed::a_chat_set_to_any_question_gets_an_answer_to_a_question_with_no_mention",
+        "lib::standin::chats::addressed::a_chat_set_to_off_is_never_read",
+        "lib::standin::chats::addressed::a_message_naming_a_mention_name_in_a_mentioned_chat_is_answered",
+        "lib::standin::chats::addressed::a_chat_with_no_setting_follows_the_default",
+        "lib::standin::chats::addressed::a_chat_set_to_always_answers_while_you_are_not_away_labeled_ai"
+      ]
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 //! The watcher, which polls the owner's Teams chats and watched channels for questions (see
 //! [`super`]), and what it logs about each poll.
 
+use super::addressed::mention_names;
 use super::*;
 
 /// Something a poll fetches.
@@ -25,9 +26,11 @@ impl Page {
     }
 }
 
-/// A chat whose preview is newer than its checkpoint.
+/// A chat whose preview is newer than its checkpoint, where the stand-in listens now.
 struct Candidate {
     kind: ChatKind,
+    /// How the stand-in listens there.
+    mode: Mode,
     preview: i64,
     /// Until when the owner has read the chat.
     read: Option<i64>,
@@ -36,6 +39,8 @@ struct Candidate {
     newest: i64,
     /// The pages of its messages read.
     pages: usize,
+    /// Whether Work IQ gave a page of its messages.
+    given: bool,
 }
 
 /// What a poll found.
@@ -53,15 +58,20 @@ struct Polled {
     waiting: usize,
     /// Whether the rest of the chat list waits for the next poll.
     more_chats: bool,
-    /// Whether the stand-in reads watched channels.
+    /// Whether the stand-in reads channels.
     channels: bool,
-    /// What reading the watched channels found besides their questions.
+    /// Listed teams whose channels Work IQ wouldn't give.
+    unreadable_teams: usize,
+    /// What reading the channels found besides their questions.
     in_channels: channels::Found,
+    /// The chats and channels whose messages it read.
+    places: Vec<polls::Read>,
 }
 
-/// Polls the owner's Teams chats while the stand-in is on and the owner away (see the module
-/// documentation), keeping its checkpoints in [`FILE`] and handing the questions it finds to
-/// a [`Decide`]. It logs counts, times and why a poll was skipped, never a message.
+/// Polls the owner's Teams chats while the stand-in is on and the owner away, or where they
+/// set it to answer always (see the module documentation), keeping its checkpoints in
+/// [`FILE`] and handing the questions it finds to a [`Decide`]. It logs counts, times and why
+/// a poll was skipped, never a message.
 pub struct Watcher<Tz: TimeZone> {
     standin_path: PathBuf,
     away_path: PathBuf,
@@ -75,6 +85,8 @@ pub struct Watcher<Tz: TimeZone> {
     client: Option<Client>,
     /// The owner's user ID, once read.
     owner: Option<String>,
+    /// The owner's display name in Teams, read with their ID, when they have one.
+    owner_name: Option<String>,
     hours: Option<Hours>,
     /// When the working hours were last read, whether that succeeded or not.
     hours_read: Option<i64>,
@@ -86,8 +98,14 @@ pub struct Watcher<Tz: TimeZone> {
     paused_until: Option<i64>,
     /// The polls that failed in a row.
     failures: u32,
-    /// Whether it polls: the owner is away, with the stand-in on.
-    polling: bool,
+    /// Whether it polls, and if so, whether the owner is away: else it reads only where they
+    /// set the stand-in to answer always.
+    polling: Option<bool>,
+    /// The channels of each listed team, by the team's ID, and when they were read: none
+    /// when Work IQ didn't give them.
+    team_channels: BTreeMap<String, (i64, Option<Vec<String>>)>,
+    /// The chats and channels the last poll read, once its questions were decided.
+    places: Vec<polls::Read>,
     /// The last error it logged about its files.
     last_error: Option<String>,
     /// Where it records each poll (see [`polls`]).
@@ -121,13 +139,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
             checkpoints: Checkpoints::default(),
             client: None,
             owner: None,
+            owner_name: None,
             hours: None,
             hours_read: None,
             audience_read: None,
             next_poll: None,
             paused_until: None,
             failures: 0,
-            polling: false,
+            polling: None,
+            team_channels: BTreeMap::new(),
+            places: Vec::new(),
             last_error: None,
             polls_path: polls::path(profile),
             service: crate::service::running_under_service(),
@@ -135,8 +156,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
     }
 
-    /// Polls the chats if a poll is due. Nothing is polled while the stand-in is off or the
-    /// owner isn't away, and the checkpoints are deleted then.
+    /// Polls the chats if a poll is due. Nothing is polled while the stand-in is off, or while
+    /// the owner isn't away and it answers nowhere always, and the checkpoints are deleted
+    /// then.
     pub async fn tick(&mut self) {
         let now = self.clock.now().timestamp();
         let standin = match StandIn::load(&self.standin_path) {
@@ -168,37 +190,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
             _ => away::State::default(),
         };
         let absence = Absence::at(standin.away, &state, now, &self.tz);
-        if !absence.away {
+        if !absence.away && !standin.listens_always() {
             self.stop("you are back", now, keep_from);
             return;
         }
-        if self.checkpoints.since.is_none() {
-            let since = away_since(standin.away, &state, now);
-            self.checkpoints = Checkpoints {
-                since: Some(since * 1000),
-                ..Checkpoints::default()
-            };
-            self.reset();
-            if !self.store() {
-                return;
-            }
+        if !self.follow(&standin, &state, absence.away, now) {
+            return;
         }
-        if !self.polling {
-            self.polling = true;
-            let since = self.checkpoints.since.unwrap_or_default() / 1000;
-            let watched = standin.channels.iter().filter(|c| c.resolved()).count();
-            let channels = match watched {
-                0 => String::new(),
-                1 => " and the watched channel".to_owned(),
-                n => format!(" and the {n} watched channels"),
-            };
-            (self.log)(&format!(
-                "stand-in: you are away, so the agent polls your Teams chats{channels} for \
-                 questions to you sent since {}: every 2 minutes in your working hours and \
-                 every 15 minutes outside them {}",
-                time_in(since, &self.tz),
-                mode(&standin)
-            ));
+        if self.polling != Some(absence.away) {
+            self.polling = Some(absence.away);
+            self.log_polling(&standin, absence.away);
         }
         if self.paused_until.is_some_and(|until| now < until) {
             return;
@@ -211,11 +212,85 @@ impl<Tz: TimeZone> Watcher<Tz> {
         self.record(now, keep_from);
     }
 
+    /// Starts the checkpoints at `now`, from the start of the away period when the owner is
+    /// `away`, or moves them on when they went away or came back since: chats and channels
+    /// that answer only while they are away then read nothing sent before they went away
+    /// again. Whether the watcher goes on: the checkpoints are as they were, or saved.
+    fn follow(&mut self, standin: &StandIn, state: &away::State, away: bool, now: i64) -> bool {
+        let changed = if self.checkpoints.since.is_none() {
+            let since = if away {
+                away_since(standin.away, state, now)
+            } else {
+                now
+            };
+            self.checkpoints = Checkpoints {
+                since: Some(since * 1000),
+                back: (!away).then_some(now * 1000),
+                ..Checkpoints::default()
+            };
+            self.reset();
+            true
+        } else if away {
+            match self.checkpoints.back.take() {
+                Some(back) => {
+                    let went = away_since(standin.away, state, now) * 1000;
+                    self.checkpoints.away = Some(went.max(back));
+                    true
+                }
+                None => false,
+            }
+        } else if self.checkpoints.back.is_none() {
+            self.checkpoints.back = Some(now * 1000);
+            self.checkpoints.away = None;
+            true
+        } else {
+            false
+        };
+        !changed || self.store()
+    }
+
+    /// Logs where the watcher polls now, with the owner `away` or not.
+    fn log_polling(&self, standin: &StandIn, away: bool) {
+        let rate = "every 2 minutes in your working hours and every 15 minutes outside them";
+        if !away {
+            (self.log)(&format!(
+                "stand-in: you aren't away, so the agent polls only the Teams chats and channels \
+                 you set to answer always: {rate} {}",
+                mode(standin)
+            ));
+            return;
+        }
+        let since = self.checkpoints.floor(When::Away) / 1000;
+        let watched = standin
+            .channels
+            .iter()
+            .filter(|c| c.resolved() && c.mode != Mode::Off)
+            .count();
+        let channels = match watched {
+            0 => String::new(),
+            1 => " and the watched channel".to_owned(),
+            n => format!(" and the {n} watched channels"),
+        };
+        let teams = standin.teams.iter().filter(|t| t.mode != Mode::Off).count();
+        let teams = match teams {
+            0 => String::new(),
+            1 => " and the channels of the listed team".to_owned(),
+            n => format!(" and the channels of the {n} listed teams"),
+        };
+        (self.log)(&format!(
+            "stand-in: you are away, so the agent polls your Teams chats{channels}{teams} for \
+             questions to you sent since {}: {rate} {}",
+            time_in(since, &self.tz),
+            mode(standin)
+        ));
+    }
+
     /// Polls once at `now` and hands what it finds to the [`Decide`], keeping the checkpoints
-    /// once that is done; or pauses or backs off when the poll is skipped.
+    /// once that is done, and the chats and channels it read; or pauses or backs off when the
+    /// poll is skipped.
     async fn poll_and_decide(&mut self, now: i64, absence: &Absence, standin: &StandIn) {
-        match self.poll(now, standin).await {
-            Ok(polled) => {
+        match self.poll(now, standin, absence.away).await {
+            Ok(mut polled) => {
                 self.failures = 0;
                 self.next_poll = Some(now + self.rate(now));
                 if let Some(line) = report(&polled, mode(standin)) {
@@ -241,7 +316,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
                         return;
                     }
                 }
-                self.store();
+                if self.store() {
+                    self.places = std::mem::take(&mut polled.places);
+                }
             }
             Err(Skip {
                 why: Failure::Budget,
@@ -286,7 +363,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             self.error(format!("stand-in: {e:#}"));
             return;
         }
-        if std::mem::take(&mut self.polling) {
+        if self.polling.take().is_some() {
             (self.log)(&format!(
                 "stand-in: {why}, so your Teams chats aren't polled; their checkpoints are deleted"
             ));
@@ -300,12 +377,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
     }
 
     /// Records a poll made at `now` in the poll times, with the next one due when it is to
-    /// come, and not before the poll and its decisions ended; drops their gaps that ended
-    /// before `keep_from`.
+    /// come, and not before the poll and its decisions ended, and the chats and channels it
+    /// read; drops their gaps that ended before `keep_from`.
     fn record(&mut self, now: i64, keep_from: i64) {
         let ended = self.clock.now().timestamp();
         let due = self.paused_until.or(self.next_poll).unwrap_or(ended);
         let mut polls = self.polls();
+        polls.read_in(std::mem::take(&mut self.places));
         polls.polled(now, due.max(ended), self.service, keep_from);
         self.save_polls(&polls);
         self.polls_due = true;
@@ -381,14 +459,14 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
     }
 
-    /// Polls once. It keeps its Work IQ client while polls succeed; after a failure, the next
-    /// poll connects again.
-    async fn poll(&mut self, now: i64, standin: &StandIn) -> Result<Polled, Skip> {
+    /// Polls once, with the owner `away` or not. It keeps its Work IQ client while polls
+    /// succeed; after a failure, the next poll connects again.
+    async fn poll(&mut self, now: i64, standin: &StandIn, away: bool) -> Result<Polled, Skip> {
         let client = match self.client.take() {
             Some(client) => client,
             None => (self.connect)().map_err(|_| Failure::Connect)?,
         };
-        let polled = self.read(&client, now, standin).await;
+        let polled = self.read(&client, now, standin, away).await;
         if polled.is_ok() {
             self.client = Some(client);
         } else {
@@ -397,10 +475,17 @@ impl<Tz: TimeZone> Watcher<Tz> {
         polled
     }
 
-    /// Reads the chats with new messages, and their new messages, at most [`MAX_PAGES`]
-    /// fetches, advancing the checkpoints of the chats it read; then the watched channels of
-    /// `standin` (see [`channels::read`]).
-    async fn read(&mut self, client: &Client, now: i64, standin: &StandIn) -> Result<Polled, Skip> {
+    /// Reads the chats with new messages where the stand-in listens now, with the owner `away`
+    /// or not (see [`super::super::listening`]), and their new messages, at most
+    /// [`MAX_PAGES`] fetches, advancing the checkpoints of the chats it read; then the
+    /// channels where it listens now (see [`Watcher::channels`] and [`channels::read`]).
+    async fn read(
+        &mut self,
+        client: &Client,
+        now: i64,
+        standin: &StandIn,
+        away: bool,
+    ) -> Result<Polled, Skip> {
         let teams_replies = standin.teams_replies;
         let mut queue = Vec::new();
         if self.owner.is_none() {
@@ -416,7 +501,12 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if hours_due || audience_due {
             queue.push(Page::Mailbox);
         }
-        queue.push(Page::Chats(CHATS.to_owned()));
+        // The chat list only while a chat listens now: one set to off is never read.
+        let chats_listen = (away && standin.unlisted_chats != UnlistedChats::Off)
+            || standin.chats.iter().any(|chat| chat.listen().now(away));
+        if chats_listen {
+            queue.push(Page::Chats(CHATS.to_owned()));
+        }
         let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
         let mut polled = Polled::default();
         let mut seen = HashSet::new();
@@ -449,6 +539,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
                         }
                         let id = str_of(data, "id").filter(|id| !id.is_empty());
                         self.owner = Some(id.ok_or(Failure::Unreadable)?.to_owned());
+                        self.owner_name = str_of(data, "displayName")
+                            .filter(|name| !name.is_empty() && !name.contains('@'))
+                            .map(str::to_owned);
                     }
                     Page::Mailbox => {
                         if hours_due {
@@ -467,7 +560,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             return Err(failed.into());
                         }
                         for chat in values(data)? {
-                            let Some((id, candidate)) = self.candidate(chat) else {
+                            let Some((id, candidate)) = self.candidate(chat, standin, away) else {
                                 continue;
                             };
                             if candidates.contains_key(&id) {
@@ -496,7 +589,15 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             polled.unreadable += 1;
                             continue;
                         }
+                        candidate.given = true;
                         let owner = self.owner.as_deref().ok_or(Failure::Unreadable)?;
+                        let names =
+                            mention_names(self.owner_name.as_deref(), &standin.mention_names);
+                        let listener = Listener {
+                            owner,
+                            names: &names,
+                            mode: candidate.mode,
+                        };
                         let mut reached = false;
                         for message in values(data)? {
                             let Some(at) = time_of(message.get("createdDateTime")) else {
@@ -507,7 +608,8 @@ impl<Tz: TimeZone> Watcher<Tz> {
                                 continue;
                             }
                             candidate.newest = candidate.newest.max(at);
-                            let Some(asked) = question(message, chat, candidate.kind, owner, at)
+                            let Some(asked) =
+                                question(message, chat, candidate.kind, &listener, at)
                             else {
                                 continue;
                             };
@@ -544,39 +646,150 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
         polled.waiting = waiting.len();
         for (id, candidate) in candidates {
+            if candidate.given {
+                polled.places.push(polls::Read {
+                    id: id.clone(),
+                    team: None,
+                    kind: polls::Place::of(candidate.kind),
+                    at: now,
+                });
+            }
             if !waiting.contains(&id) {
                 let at = candidate.preview.max(candidate.newest);
                 self.checkpoints.chats.insert(id, at);
             }
         }
-        polled.channels = standin.channels.iter().any(channels::Channel::resolved);
-        let since = self.checkpoints.since.unwrap_or_default();
+        let watched = self
+            .channels(client, now, standin, away, &mut polled)
+            .await?;
+        polled.channels = !watched.is_empty();
         let owner = self.owner.clone().unwrap_or_default();
+        let names = mention_names(self.owner_name.as_deref(), &standin.mention_names);
         let checkpoints = &mut self.checkpoints.channels;
-        let mut found =
-            channels::read(client, &standin.channels, checkpoints, since, &owner).await?;
+        let mut found = channels::read(client, &watched, checkpoints, &owner, &names).await?;
         polled.questions.append(&mut found.questions);
+        for (team, id) in std::mem::take(&mut found.read) {
+            polled.places.push(polls::Read {
+                id,
+                team: Some(team),
+                kind: polls::Place::Channel,
+                at: now,
+            });
+        }
         polled.in_channels = found;
         polled.questions.sort_by_key(|asked| asked.at);
         Ok(polled)
     }
 
-    /// The chat `chat` of the chat list, if its preview is newer than its checkpoint.
-    fn candidate(&self, chat: &Value) -> Option<(String, Candidate)> {
+    /// The channels the stand-in listens in now, with the owner `away` or not: each watched
+    /// channel `channel add` looked up, and each channel of a listed team (see
+    /// [`Watcher::channels_of_team`]), unless listed itself, as each listens (see
+    /// [`StandIn::listening_in_channel`]); never one set to off, nor one set to answer while
+    /// the owner is away while they aren't. A team whose channels Work IQ doesn't give is
+    /// counted in `polled`.
+    async fn channels(
+        &mut self,
+        client: &Client,
+        now: i64,
+        standin: &StandIn,
+        away: bool,
+        polled: &mut Polled,
+    ) -> Result<Vec<channels::Watched>, Skip> {
+        let mut watched: Vec<channels::Watched> = Vec::new();
+        let mut add = |team: &str, channel: &str, listen: Listen, floor: i64| {
+            let known = watched
+                .iter()
+                .any(|w| channels::same_id(&w.channel, channel));
+            if listen.now(away) && !known {
+                watched.push(channels::Watched {
+                    team: team.to_owned(),
+                    channel: channel.to_owned(),
+                    mode: listen.mode,
+                    since: floor,
+                });
+            }
+        };
+        for channel in &standin.channels {
+            if let (Some(team), Some(id)) = (&channel.team_id, &channel.channel_id) {
+                let listen = channel.listen();
+                add(
+                    team.as_str(),
+                    id.as_str(),
+                    listen,
+                    self.checkpoints.floor(listen.when),
+                );
+            }
+        }
+        for team in &standin.teams {
+            if !team.listen().now(away) {
+                continue;
+            }
+            let Some(ids) = self.channels_of_team(client, &team.id, now).await? else {
+                polled.unreadable_teams += 1;
+                continue;
+            };
+            for id in ids {
+                let listen = standin.listening_in_channel(&team.id, &id);
+                let floor = self.checkpoints.floor(listen.when);
+                add(team.id.as_str(), id.as_str(), listen, floor);
+            }
+        }
+        Ok(watched)
+    }
+
+    /// The IDs of the channels of the listed team `team`, read through `client` at most once
+    /// a day, or, when Work IQ didn't give them, once an hour: none then.
+    async fn channels_of_team(
+        &mut self,
+        client: &Client,
+        team: &str,
+        now: i64,
+    ) -> Result<Option<Vec<String>>, Skip> {
+        if let Some((at, ids)) = self.team_channels.get(team) {
+            let every = if ids.is_some() {
+                HOURS_EVERY_SECS
+            } else {
+                MAX_BACKOFF_SECS
+            };
+            if (0..every).contains(&(now - at)) {
+                return Ok(ids.clone());
+            }
+        }
+        let ids = channels::team_channels(client, team).await?;
+        self.team_channels
+            .insert(team.to_owned(), (now, ids.clone()));
+        Ok(ids)
+    }
+
+    /// The chat `chat` of the chat list, if the stand-in listens there now, with the owner
+    /// `away` or not, as `standin` says, and its preview is newer than its checkpoint.
+    fn candidate(
+        &self,
+        chat: &Value,
+        standin: &StandIn,
+        away: bool,
+    ) -> Option<(String, Candidate)> {
         let id = chat.get("id")?.as_str()?;
         check_chat_id(id).ok()?;
+        let kind = ChatKind::of(chat.get("chatType").and_then(Value::as_str));
+        let listen = standin.listening_in_chat(id, kind);
+        if !listen.now(away) {
+            return None;
+        }
         let preview = time_of(chat.pointer("/lastMessagePreview/createdDateTime"))?;
-        let checkpoint = self.checkpoints.of(id);
+        let checkpoint = self.checkpoints.of(id, listen.when);
         if preview <= checkpoint {
             return None;
         }
         let candidate = Candidate {
-            kind: ChatKind::of(chat.get("chatType").and_then(Value::as_str)),
+            kind,
+            mode: listen.mode,
             preview,
             read: time_of(chat.pointer("/viewpoint/lastMessageReadDateTime")),
             checkpoint,
             newest: checkpoint,
             pages: 0,
+            given: false,
         };
         Some((id.to_owned(), candidate))
     }
@@ -635,6 +848,12 @@ fn report(polled: &Polled, mode: &str) -> Option<String> {
         ));
     }
     let channels = &polled.in_channels;
+    if polled.unreadable_teams > 0 {
+        parts.push(format!(
+            "Work IQ didn't give the channels of {}; they are read again later",
+            count(polled.unreadable_teams, "listed team", "listed teams")
+        ));
+    }
     if channels.unreadable > 0 {
         parts.push(format!(
             "Work IQ didn't give all the messages of {}; they are read again at the next poll",

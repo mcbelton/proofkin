@@ -189,17 +189,22 @@ clears the message only if it is still its own.
 
 ### A question arrives
 
-A question is one of these:
+A question is one of these, as the owner set where the stand-in listens (see
+[Where it listens](#where-it-listens)); by default:
 
 - a 1:1 message to the owner;
 - a group chat message that @mentions the owner (a meeting chat is treated like a group chat:
   only @mentions count);
 - a message, or a reply in its thread, that @mentions the owner in a watched channel.
 
+Where it listens when the owner is mentioned, a message that names one of their mention names
+counts as a mention too; where it listens to any question to the group, so does a question
+that @mentions no one else.
+
 The Teams watcher finds new questions and hands each one to the answer engine. It polls through
-Work IQ only while the owner is away: every 2 minutes during the owner's working hours, and
-every 15 minutes outside them (see
-[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)). A message the owner has
+Work IQ only while the owner is away, or, while they aren't, where they set it to answer
+always: every 2 minutes during the owner's working hours, and every 15 minutes outside them
+(see [Polling and the Work IQ budget](#polling-and-the-work-iq-budget)). A message the owner has
 already read is skipped, because the owner has seen it. Other messages aren't questions: the
 stand-in keeps nothing from them.
 
@@ -398,7 +403,11 @@ placeholders until those commands' work items settle them.
 | `never[]` | Subjects it never answers, always taking a message instead. A question matches a subject by a case-insensitive phrase match, before the model. Each subject is one line of text, kept once whatever its case. The list is left out of the file for the default. Once the owner changes it, the file keeps it as it is, even empty, so a default subject the owner removed doesn't come back ([#827](https://github.com/mcbelton/proofkin/issues/827)). | Compensation and pay, HR matters, legal matters, health, personal matters, passwords and secrets |
 | `audience` | Who gets answers: `everyone`, plus optional `allow[]` and `deny[]`. People on the deny list get no reply. When an allow list is set, people not on it get the take-a-message reply. The lists may name peers. Only people in the owner's organization get answers. | `everyone`, with empty `allow[]` and `deny[]` |
 | `escalation` | Who to contact for urgent issues: a name, and optionally a Teams user ID. | None |
-| `channels[]` | Teams channels to watch for @mentions: a team and a channel each, as `team` and `channel` (the names Teams showed) and `team_id` and `channel_id` (their IDs) ([#839](https://github.com/mcbelton/proofkin/issues/839)). | None |
+| `channels[]` | Teams channels to watch for @mentions: a team and a channel each, as `team` and `channel` (the names Teams showed) and `team_id` and `channel_id` (their IDs) ([#839](https://github.com/mcbelton/proofkin/issues/839)), and how it listens there, `mode` and `when` (see [Where it listens](#where-it-listens)). | None |
+| `chats[]` | Group and meeting chats the owner listed: `id`, `name`, `kind` (`group` or `meeting`), `mode` and `when` (see [Where it listens](#where-it-listens)). | None |
+| `teams[]` | Teams the owner listed, for all their channels but those in `channels[]`: `id`, `name`, `mode` and `when`. | None |
+| `unlisted_chats` | What it does in the chats not in `chats[]`: `one-on-one-and-mentions` (1:1 chats answered, group and meeting chats on @mentions), `one-on-one` (1:1 chats only) or `off`. | `one-on-one-and-mentions` |
+| `mention_names` | Names besides the owner's display name that count as mentioning them, like `Belton` or `BA`: each one line of 2 to 64 characters, kept once whatever its case, at most 20. | None |
 | `status_message` | Whether to set the Teams status message while away. | Off |
 | `limits` | Replies per asker per day (peers included), one reply per question, and a cooldown per chat. | 5 replies per asker per day; one reply per question; a 10-minute cooldown per chat |
 | `labels` | The sensitivity labels of the Microsoft 365 content askers may get, and so that a topic's knowledge may hold: label names, as in a peer's `--m365` grant (`unlabeled` allows content Work IQ says has no label), left out of the file for the default. Content without label information is refused whatever the labels. Narrowing them keeps the topics: a topic whose knowledge holds labels no longer allowed only takes messages until they are widened again or it gets other knowledge ([#827](https://github.com/mcbelton/proofkin/issues/827)). The limit fails closed: a knowledge base topic that exists but can't be read (a directory in its place, a file that isn't UTF-8, one being rewritten or one Proofkin may not open) might hold anything, so it counts as holding content askers may not get, whatever the labels. `topic add` refuses it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be read only takes messages, with a warning in `show` and `topic list`, until it can be read again. A knowledge base topic that was removed holds nothing ([#860](https://github.com/mcbelton/proofkin/issues/860); the claim STAND-2 names the tests, see [Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)). | `General`, `Public` |
@@ -408,6 +417,56 @@ placeholders until those commands' work items settle them.
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
 | `digest_daily` | Whether the digest is also sent each morning, at the start of the owner's working hours, while the owner is away (left out of the file when off). | Off |
 | `budget` | The stand-in's own daily Work IQ budget, in calls, separate from the profile's budget for plans. | 600 calls a day |
+
+### Where it listens
+
+Each listed group chat, meeting chat, team and channel has a `mode`: `off`, `mentioned`
+(when the owner is @mentioned; the default) or `any-question` (any question to the group),
+and a `when`: `away` (while the owner is away; the default) or `always`. A channel not in
+`channels[]` listens as its team in `teams[]` does, else not at all; a chat not in `chats[]`
+as `unlisted_chats` says. A mode or when left out of the file has its default, so a profile
+without these settings, and a channel added before them, listens as before: 1:1 chats
+answered, group and meeting chats and watched channels on @mentions, while the owner is away.
+`channel add` keeps a channel's mode and when when it looks it up again (an `off` one becomes
+`mentioned`), and `channel list` and `show` give them unless they are the defaults.
+
+The watcher follows these settings:
+
+- **Off**: it never reads the chat's or channel's messages; Work IQ isn't asked for them. With
+  `unlisted_chats` set to `off` and no listed chat listening, it doesn't read the chat list
+  either.
+- **When I'm mentioned** (`mentioned`): a Teams @mention of the owner is a question. Once the
+  owner has added mention names, a message that names one of them, or the owner's display name
+  in Teams, as whole words in any case ("Belton" is in "belton, can you check?" but not in
+  "Beltonville"), is one too. Without mention names, only @mentions count, as before.
+- **Any question to the group** (`any-question`): also a question that @mentions no one else:
+  a message with a question mark, or one that starts like a question ("how", "what", "can",
+  "is", "anyone"…). A question that @mentions someone else is theirs to answer.
+- **While you're away** (`away`): it reads there only while the owner is away, and only what
+  was sent since they went away, never what was sent while they were back.
+- **Always** (`always`): it reads there and answers while the owner isn't away too, by the
+  same rules, labeled as an AI as every reply is. The reply doesn't say the owner is out: an
+  answer ends "*Name* can confirm.", and the take-a-message reply is "*label*: *Name* hasn't
+  seen your question yet. I've saved it for them.[ For urgent issues, contact
+  *escalation*.]". The agent polls while any chat, team or looked-up channel is set to always
+  (and not off), and `show` and the card count it as polling then.
+
+A chat not listed follows `unlisted_chats`: 1:1 chats are answered whatever they say, group and
+meeting chats as `mentioned` (or not at all), all while the owner is away. A listed team's
+channels are found by reading the team's channel list through Work IQ once a day; each one not
+in `channels[]` listens as the team does. Before posting, the stand-in checks the settings
+again: a reply in a place turned off meanwhile, or set to answer only while the owner is away
+once they are back, is held and waits in the queue.
+
+The web UI reads and saves them with `GET` and `PUT /api/standin/listening` (`PUT` takes any
+of `unlisted_chats`, `mention_names`, `chats`, `teams` and `channels`, each whole, refusing a
+wrong one with its field, like `channels[1].channel_id`, and changing nothing), and lists the
+owner's group and meeting chats, teams and a team's channels to pick from, through Work IQ on
+the stand-in's budget, with `GET /api/standin/chats`, `/api/standin/teams` and
+`/api/standin/teams/{teamId}/channels`, each with `?search=`.
+
+The Stand-in dialog's **Where it listens** tab sets them all (see
+[The Where it listens tab](#the-where-it-listens-tab)).
 
 ### Example
 
@@ -547,7 +606,126 @@ try-it box judges a question like `standin ask`
 for `queue done` and **Answer…** for `queue answer`
 ([#842](https://github.com/mcbelton/proofkin/issues/842)), and the log, newest first and
 filterable by kind
-([#833](https://github.com/mcbelton/proofkin/issues/833)).
+([#833](https://github.com/mcbelton/proofkin/issues/833)). Its dialog's tabs are described in
+[The Stand-in dialog](#the-stand-in-dialog).
+
+### The Stand-in dialog
+
+The card's dialog has five tabs: **General**, **Topics**, **Where it listens**, **Who and
+limits** and **Try it**.
+
+#### The General tab's pickers
+
+**Model** and **Stand-in agent** are pickers, not typed names. The dialog opens without waiting
+for what they offer, which `GET /api/standin/choices` lists:
+
+- **Model**: *Profile's default*, which names the profile's default model once the list comes
+  ("Profile's default (standin-small)"), then the models the stand-in's provider (the first
+  the profile is signed in to) offers that the profile allows. The default sets `model` back
+  to the profile's default, like `standin model default`.
+- **Stand-in agent**: *None: the built-in instructions*, then each of the factory's stand-in
+  agents (drafted from the `stand-in` template) whose active release the stand-in can use, by
+  its release.
+
+A model or agent already set that the lists don't offer stays shown and chosen ("*name* (not
+offered)"), before and after the lists come, so saving the tab keeps it. **Save changes**
+sends only the settings that changed, with `PUT /api/standin`.
+
+#### The Topics tab's skill picker
+
+A topic's **Skills it may use** come from the profile's skills, but the picker shows first only
+those that suit answering questions: the knowledge skills, which know what a codebase or a
+system is, how it runs and why it fails (`reverse-engineer`, `build-run-discovery`,
+`diagnose`, `incident-debugging` and `ops-insights`), and the review skills, which judge a
+change or a feature as a reviewer would (`code-review`, `security-review`, `privacy-review`,
+`risk-review`, `compliance-check`, `production-readiness` and `stakeholder-simulation`). One
+list, `STANDIN_ANSWER_SKILLS` in `ui/standin.js`, names them, chosen from what each skill is
+for; skills that write documents, plans or code, or that release, aren't in it. Each skill
+shows with what it does. The profile's own and plugin skills aren't in the list, so they show
+through the search or **Show all skills**.
+
+- **Search all skills** finds any of the profile's skills by its name or what it does, in any
+  case, and a status line says how many match. Enter in the search doesn't add the topic.
+- **Show all skills** ("Show all *N* skills") lists every skill after the answering ones; it
+  then reads "Show only skills for answering".
+- The skills a topic already has always show, ticked, so changing the topic keeps them. A skill
+  ticked from the search stays shown when the search changes, and is saved with the topic.
+
+#### The Where it listens tab
+
+It sets [where the stand-in listens](#where-it-listens), read and saved with `GET` and
+`PUT /api/standin/listening`. It shows the settings as saved, from top to bottom:
+
+- **Chats you haven't listed** (`unlisted_chats`): *Answer 1:1 chats, and group and meeting
+  chats when I'm mentioned* (the default, which is how the stand-in listened before these
+  settings), *Answer 1:1 chats only*, or *Off: answer only in the chats I list*. These chats
+  are read only while the owner is away.
+- **Mention names** (`mention_names`): names besides the owner's Teams display name, which the
+  hint names, separated by commas, like `Belton, BA`. In a chat set to *When I'm mentioned*, a
+  message that names one of them, or the display name, as whole words in any case, counts as
+  an @mention ("Belton" is in "belton, can you check?" but not in "Beltonville"). Without
+  mention names, only Teams @mentions count. Each is one line of 2 to 64 characters, at most
+  20.
+- **Chats, teams and channels you listed**: each group chat, meeting chat, team and channel,
+  with what it is and two pickers:
+  - **Mode**: *Off*; *When I'm mentioned* (a Teams @mention of the owner, or a message naming
+    them); or *Any question to the group (labeled AI)*: also a question that @mentions no one
+    else, a message with a question mark or one that starts like a question ("how", "can",
+    "anyone"…).
+  - **When it answers**: *While I'm away*, or *Always (labeled AI)*: while the owner isn't
+    away too. It can't be picked where the mode is *Off*.
+
+  A listed team stands for its channels not listed on their own. **Remove** takes one out.
+- **Save changes** sends every setting whole in one `PUT /api/standin/listening`, or nothing
+  when nothing changed. A refused setting shows next to its field in the server's words (an
+  error in a listed chat, team or channel under the form), keeping what was typed and saving
+  nothing. **Cancel** drops what wasn't saved.
+- **Add a chat, team or channel** searches the owner's group and meeting chats, or their teams
+  and, with **Show channels**, a team's channels, through Work IQ on the stand-in's own budget,
+  narrowed by part of a name (empty lists them all, the first pages of them). **Add** puts one
+  in the list, listening *When I'm mentioned*, *While I'm away*, until **Save changes**; one
+  already there says *Listed*.
+- **Last poll** (on the card too): when the agent last polled, and the chats and channels the
+  polls read, last first, each with when, named as `proofkin standin show` names them (see
+  [What `proofkin standin show` says](#what-proofkin-standin-show-says)).
+
+**Answering always, labeled AI.** *Any question to the group* and *Always* are marked "labeled
+AI" because there the stand-in answers people who didn't ask the owner by name, or while the
+owner is at work: every reply still starts with the label. A reply sent while the owner isn't
+away doesn't say they are out: an answer ends "*Name* can confirm.", and the take-a-message
+reply says "*Name* hasn't seen your question yet." Every
+[rule that can't be turned off](#rules-that-cant-be-turned-off) still holds there: the label,
+only the owner's topics and organization, the limits and each chat's cooldown, no replies to
+bots or other stand-ins, the log, and `proofkin standin off` stopping it at once.
+
+**What is read, and when.**
+
+- A chat, team or channel set to *Off* is never read: Work IQ isn't asked for its messages, so
+  it costs nothing. With **Chats you haven't listed** set to *Off* and no listed chat
+  listening, not even the chat list is read.
+- *While I'm away*: read only while the owner is away, and only what was sent since they went
+  away.
+- *Always*: read while the owner isn't away too; then only the places set to *Always* are read.
+- Each poll reads only the chats and channels listening at that time, and of those only the
+  ones with something new: every 2 minutes in the owner's working hours and every 15 minutes
+  outside them. A listed team's channel list is read once a day. Every call counts toward the
+  stand-in's own daily Work IQ budget (600 calls by default, `proofkin standin budget`); when it
+  is spent, polling pauses until midnight (see
+  [Polling and the Work IQ budget](#polling-and-the-work-iq-budget)).
+- **Last poll** shows what the polls actually read, and when.
+
+**The channels in the tab are `standin channel`'s.** The tab's channels are `channels[]`, the
+ones `proofkin standin channel add`, `remove` and `list` change and show, so the tab and the
+commands write the same settings:
+
+- A channel `channel add` looks up shows in the tab as *When I'm mentioned*, *While I'm away*,
+  and one the tab saves shows in `channel list` with its mode and when (unless they are the
+  defaults).
+- `channel add` of a channel already listed looks it up again and keeps its mode and when (an
+  *Off* one becomes *When I'm mentioned*); `channel remove` takes it out of the tab's list.
+  Neither changes the other listening settings.
+- The tab adds a channel already looked up, by the IDs Work IQ gave. A channel written by hand
+  with names only shows as not looked up yet, and is read once `channel add` looks it up.
 
 ## Components and data flow
 
@@ -734,10 +912,17 @@ its own budget, not the profile's budget for plans.
 
 ### Polling and the Work IQ budget
 
-While the owner is away, the watcher polls every 2 minutes during the owner's working hours
-(`workingHours` in `/me/mailboxSettings`) and every 15 minutes outside them
-([#837](https://github.com/mcbelton/proofkin/issues/837)). It reads at most 5 pages a poll, and
-backs off on errors and on HTTP 429 (too many requests).
+While the owner is away, and where they set the stand-in to answer always, the watcher polls
+every 2 minutes during the owner's working hours (`workingHours` in `/me/mailboxSettings`) and
+every 15 minutes outside them ([#837](https://github.com/mcbelton/proofkin/issues/837)). It
+reads at most 5 pages a poll, and backs off on errors and on HTTP 429 (too many requests).
+
+The cadence and the budget apply per chat and channel: a poll reads the messages only of the
+chats and channels where the stand-in listens at that time, and only those with something new.
+A chat or channel set to `off` costs nothing: its messages are never fetched. While the owner
+isn't away, only those set to answer always are read; when no chat listens, not even the chat
+list is. A listed team's channel list is read once a day (once an hour after Work IQ didn't
+give it). Each of these calls counts toward the stand-in's budget.
 
 The stand-in has its own daily Work IQ budget, 600 calls by default
 (`proofkin standin budget <calls>`), separate from the profile's budget for plans (200 calls a
@@ -790,7 +975,9 @@ No setting, command or web UI control turns these off:
 - It never replaces or clears a status message the owner set.
 - Every decision is logged with its reason and sources. A failed post is logged and never
   retried blindly.
-- It can be stopped at once (`proofkin standin off`), and stops posting when the owner is back.
+- It can be stopped at once (`proofkin standin off`), and stops posting when the owner is back,
+  but in the chats, teams and channels the owner set to answer always (see
+  [Where it listens](#where-it-listens)), where every other rule here still holds.
 
 ## Data handling and retention
 
@@ -803,8 +990,8 @@ Kept, on the owner's machine only:
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model and the time | Accountability for every decision, and the digest | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner | The owner answers them when back | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
-| A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link | Finding new questions | The owner's profile | While the stand-in is on; deleted when it is turned off | The owner |
-| The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, and when the agent wasn't running when polls were due; times only | Saying in `show`, the web UI and the digest when the stand-in last ran and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the times it wasn't running for the log's retention period (at most 100), also after the stand-in is turned off | The owner |
+| A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link; when polling started, when the away period started and when the owner came back | Finding new questions, and never reading in an away-only chat what was sent while the owner was back | The owner's profile | While the stand-in is on; deleted when it is turned off, or when the owner is back and it answers nowhere always | The owner |
+| The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, the chats and channels the polls read (IDs and kinds, never names) and when, and when the agent wasn't running when polls were due | Saying in `show`, the web UI and the digest when the stand-in last ran, where it read, and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the chats and channels read (at most 50) and the times it wasn't running (at most 100) for the log's retention period, also after the stand-in is turned off | The owner |
 | The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
@@ -959,14 +1146,22 @@ machine that stays on, as a sign-in service
 
 ### What `proofkin standin show` says
 
-Each poll of the Teams chats, and each time the agent wasn't running when a poll was due, is
-recorded in the profile's `standin-polls.json`: times only. `proofkin standin show` and the
-**Stand-in** card read it:
+Each poll of the Teams chats, the chats and channels it read, and each time the agent wasn't
+running when a poll was due, is recorded in the profile's `standin-polls.json`: times and
+IDs only. `proofkin standin show` and the **Stand-in** card read it:
 
 - **polls**: when the agent last polled, and whether it ran as the sign-in service or was one
-  the owner started; "none yet" before the first poll.
-- An overdue poll: while the stand-in is on and the owner away, a poll more than 5 minutes
-  past when it was due means the agent isn't running, or its machine is asleep or off.
+  the owner started; "none yet" before the first poll. Then, on lines of their own, the chats
+  and channels the polls read, with when each was last read, last first (`show` lists 5, with
+  how many more; `GET /api/standin` gives them all as `polls.read`, each with its `id`,
+  `team` for a channel, `kind`, `name` and `at_ms`). A listed chat shows by its name, a
+  watched channel as "Team / Channel", a listed team's channel as "a channel of the team
+  *Team*", and any other by its kind ("a 1:1 chat", "a group chat"), as the stand-in keeps no
+  other chat's name. The file keeps the 50 read last, by ID and kind, for the log's retention
+  period.
+- An overdue poll: while the stand-in is on and the owner away, or it answers somewhere
+  always, a poll more than 5 minutes past when it was due means the agent isn't running, or
+  its machine is asleep or off.
 - **Not running when polls were due**: each time the agent was gone when a poll was due, from
   that time to when it polled again, newest first (`show` lists the last 5, the card the last
   3, with how many more). A poll is due by the poll rate, or at the end of a pause (such as a
@@ -1132,6 +1327,55 @@ What the unit tests prove:
   doesn't give keeps its checkpoint and doesn't stop the chats
   ([#839](https://github.com/mcbelton/proofkin/issues/839); the claim STAND-CHANNEL-MENTIONS
   names these tests, in `src/standin/chats/deciding.rs`);
+- that where the stand-in listens is kept as set: a profile without the listening settings
+  listens as before, listed chats, teams and channels listen as listed, and a setting that
+  can't work is refused, changing nothing; and that the channels saved through the web UI's
+  API are the ones `proofkin standin channel list` shows, with their mode and when, and the
+  ones `channel add` and `channel remove` change are the ones the API gives, keeping the other
+  settings. The claim STAND-LISTENING names these tests:
+  `a_profile_without_the_listening_settings_listens_as_before`,
+  `listed_chats_teams_and_channels_listen_as_listed` and
+  `listening_settings_refuse_what_cannot_work_and_change_nothing_then` in
+  `src/standin/listening.rs`, and
+  `standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_and_back` in
+  `tests/ui.rs`, with the fake Work IQ CLI;
+- that the watcher follows where the stand-in listens, with a fake Work IQ: a chat set to off
+  is never read (Work IQ is never asked for its messages, and with the unlisted chats off too,
+  not even for the chat list), a chat with no setting follows the default, a message naming a
+  mention name is answered where it listens when the owner is mentioned, a question with no
+  mention where it listens to any question to the group, and where it answers always, while
+  the owner isn't away too, labeled as an AI, with Last poll saying which chats it read and
+  when. The claim STAND-LISTENING-POLLING names these tests:
+  `a_chat_set_to_off_is_never_read`, `a_chat_with_no_setting_follows_the_default`,
+  `a_message_naming_a_mention_name_in_a_mentioned_chat_is_answered`,
+  `a_chat_set_to_any_question_gets_an_answer_to_a_question_with_no_mention` and
+  `a_chat_set_to_always_answers_while_you_are_not_away_labeled_ai` in
+  `src/standin/chats/addressed.rs`;
+- the Stand-in dialog in the page's own scripts, through `tests/app-loader.cjs` and the fake
+  page (the cases in `tests/standin.test.cjs`, each run by a test in `tests/ui.rs`):
+  - the **Where it listens** tab (the `listening` cases, against the fake Work IQ CLI's teams
+    and chats): it shows a channel `channel add` watches as the CLI set it and Last poll, finds
+    and adds chats, a team and a channel, sets each one's mode and when, removes one, sets the
+    default for chats not listed and the mention names, shows a refused mention name next to
+    its field, saving nothing, and saves with the request the API's channel test sends, which
+    `channel list` then shows; and (the `accessibility` cases) that its fields are labelled,
+    tied to their errors and in keyboard order. The claim STAND-LISTENING-TAB names
+    `the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists` and
+    `the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes`;
+  - the **General** tab's pickers (the `general` and `general-kept` cases): the Model picker
+    names the profile's default and offers the provider's models, the Stand-in agent picker
+    offers none and the factory's stand-in agent, saving sends only what changed, and a model
+    or agent the lists don't offer stays chosen and is kept; and (the `accessibility` cases)
+    that the pickers are labelled and in keyboard order. The claim STAND-GENERAL-PICKERS names
+    `the_standin_dialog_picks_the_model_and_the_stand_in_agent_from_what_the_profile_offers`
+    and `the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes`;
+  - the **Topics** tab's skill picker (the `skills` cases): a new topic shows exactly the
+    answering skills, first; the search finds the others by name and by what they do, and
+    Show all skills shows them all; a skill ticked from the search is saved; and a topic's
+    skills stay shown and are kept on save; and (the `accessibility` cases) that the search
+    and Show all skills are labelled and in keyboard order. The claim STAND-TOPIC-SKILLS names
+    `the_standin_topics_tab_offers_the_answering_skills_first_and_finds_the_rest_by_search`
+    and `the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes`;
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840); the claim STAND-DIGEST in
   `evidence/claims.json` names these tests:

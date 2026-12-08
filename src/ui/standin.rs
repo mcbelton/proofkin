@@ -33,7 +33,7 @@ use crate::standin::{
 };
 
 /// Refuses a request because of its field `field`, in `error`'s words.
-fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
+pub(super) fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": error.to_string(), "field": field })),
@@ -155,6 +155,7 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "shown": digest::describe_setting(standin, profile),
         },
         "topics": topics,
+        "listening": super::standin_listening::view(profile, standin),
         "offer": offer(profile),
         "shown": standin.describe(profile),
     })
@@ -166,9 +167,10 @@ fn ms(secs: i64) -> i64 {
 }
 
 /// When the agent last polled `profile`'s Teams chats and whether it ran as the sign-in
-/// service, when the poll overdue now was due while it should poll, when it wasn't running
-/// while polls were due (newest first), why the times can't be read, if they can't, and the
-/// warning `show` gives when it should poll but doesn't run as a sign-in service.
+/// service, the chats and channels the polls read and when (those read last first, named as
+/// `show` names them), when the poll overdue now was due while it should poll, when it wasn't
+/// running while polls were due (newest first), why the times can't be read, if they can't,
+/// and the warning `show` gives when it should poll but doesn't run as a sign-in service.
 fn polls_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> Value {
     let now = chrono::Local::now().timestamp();
     let polling = standin.should_poll(profile, absence, now);
@@ -182,10 +184,24 @@ fn polls_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> Value {
         .rev()
         .map(|gap| json!({ "from_ms": ms(gap.from), "to_ms": ms(gap.to) }))
         .collect();
+    let read: Vec<Value> = polls
+        .read
+        .iter()
+        .map(|place| {
+            json!({
+                "id": place.id,
+                "team": place.team,
+                "kind": place.kind,
+                "name": place.name(standin),
+                "at_ms": ms(place.at),
+            })
+        })
+        .collect();
     json!({
         "last_ms": polls.last.map(ms),
         "service": polls.service,
         "overdue_ms": polls.overdue(now).filter(|_| polling).map(ms),
+        "read": read,
         "gaps": gaps,
         "problem": problem,
         "hosting": polling.then(|| hosting_warning(profile)).flatten(),
@@ -354,7 +370,7 @@ impl Change {
 }
 
 /// `value`, the field `field`, as text.
-fn text(field: &str, value: &Value) -> Result<String, ApiError> {
+pub(super) fn text(field: &str, value: &Value) -> Result<String, ApiError> {
     match value {
         Value::String(text) => Ok(text.clone()),
         _ => Err(refused(field, format!("{field} is text"))),
@@ -363,7 +379,7 @@ fn text(field: &str, value: &Value) -> Result<String, ApiError> {
 
 /// `value`, the field `field`, as a list: an array of texts, or a text with its entries
 /// separated by commas, as the `proofkin standin` commands take them.
-fn list(field: &str, value: &Value) -> Result<Vec<String>, ApiError> {
+pub(super) fn list(field: &str, value: &Value) -> Result<Vec<String>, ApiError> {
     match value {
         Value::String(text) => Ok(text.split(',').map(str::to_owned).collect()),
         Value::Array(items) => items.iter().map(|item| text(field, item)).collect(),
@@ -375,14 +391,21 @@ fn list(field: &str, value: &Value) -> Result<Vec<String>, ApiError> {
 }
 
 /// `value`, the field `field`, as an object.
-fn object<'a>(field: &str, value: &'a Value) -> Result<&'a Map<String, Value>, ApiError> {
+pub(super) fn object<'a>(
+    field: &str,
+    value: &'a Value,
+) -> Result<&'a Map<String, Value>, ApiError> {
     value
         .as_object()
         .ok_or_else(|| refused(field, format!("{field} is an object")))
 }
 
 /// Refuses the keys of `object`, the field `field`, other than `known`.
-fn only(field: &str, object: &Map<String, Value>, known: &[&str]) -> Result<(), ApiError> {
+pub(super) fn only(
+    field: &str,
+    object: &Map<String, Value>,
+    known: &[&str],
+) -> Result<(), ApiError> {
     match object.keys().find(|key| !known.contains(&key.as_str())) {
         Some(key) => Err(refused(
             &format!("{field}.{key}"),

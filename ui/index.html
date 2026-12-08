@@ -1421,7 +1421,7 @@
     </div>
   </dialog>
 
-  <dialog id="standin-dialog" class="wide tall" aria-labelledby="standin-dialog-h">
+  <dialog id="standin-dialog" class="wide" aria-labelledby="standin-dialog-h">
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="standin-dialog-h">Stand-in</h2>
@@ -1431,6 +1431,7 @@
       <div class="tabs" role="tablist" aria-label="Stand-in settings" id="standin-tabs">
         <button type="button" role="tab" id="standin-tab-general" data-tab="general" aria-controls="standin-panel-general" aria-selected="true">General</button>
         <button type="button" role="tab" id="standin-tab-topics" data-tab="topics" aria-controls="standin-panel-topics" aria-selected="false" tabindex="-1">Topics</button>
+        <button type="button" role="tab" id="standin-tab-listening" data-tab="listening" aria-controls="standin-panel-listening" aria-selected="false" tabindex="-1">Where it listens</button>
         <button type="button" role="tab" id="standin-tab-rules" data-tab="rules" aria-controls="standin-panel-rules" aria-selected="false" tabindex="-1">Who and limits</button>
         <button type="button" role="tab" id="standin-tab-try" data-tab="try" aria-controls="standin-panel-try" aria-selected="false" tabindex="-1">Try it</button>
       </div>
@@ -1460,15 +1461,15 @@
           </div>
           <div class="field">
             <label for="standin-model">Model</label>
-            <input id="standin-model" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-model-hint standin-model-error">
-            <span class="muted small" id="standin-model-hint">The model that picks the topic and answers. Leave it empty for the profile's default model.</span>
+            <select id="standin-model" aria-describedby="standin-model-hint standin-model-error"></select>
+            <span class="muted small" id="standin-model-hint">The model that picks the topic and answers: the profile's default, or one its provider offers.</span>
             <span class="small warn-text" id="standin-model-problem" hidden></span>
             <p class="form-error field-error" id="standin-model-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="standin-agent">Stand-in agent</label>
-            <input id="standin-agent" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-agent-hint standin-agent-now standin-agent-error">
-            <span class="muted small" id="standin-agent-hint">A factory agent made from the stand-in template: it answers by its active release's instructions, on that release's model. Leave it empty for the built-in instructions on the model above.</span>
+            <select id="standin-agent" aria-describedby="standin-agent-hint standin-agent-now standin-agent-error"></select>
+            <span class="muted small" id="standin-agent-hint">A factory agent made from the stand-in template and released: it answers by its active release's instructions, on that release's model. None: the built-in instructions, on the model above.</span>
             <span class="muted small" id="standin-agent-now"></span>
             <p class="form-error field-error" id="standin-agent-error" role="alert"></p>
           </div>
@@ -1523,8 +1524,15 @@
           </fieldset>
           <fieldset class="field" id="standin-topic-skills" aria-describedby="standin-topic-skills-hint standin-topic-skills-error">
             <legend>Skills it may use <span class="muted">(optional)</span></legend>
+            <div class="field standin-skill-find" id="standin-skill-find">
+              <label for="standin-skill-search">Search all skills</label>
+              <input type="search" id="standin-skill-search" autocomplete="off" spellcheck="false" aria-controls="standin-topic-skills-list" aria-describedby="standin-skill-search-hint">
+              <span class="muted small" id="standin-skill-search-hint">Finds any skill of this profile by its name or what it does.</span>
+            </div>
             <div class="share-checks" id="standin-topic-skills-list"></div>
-            <span class="muted small" id="standin-topic-skills-hint">Skills of this profile.</span>
+            <p class="small standin-skill-status" id="standin-skill-status" role="status"></p>
+            <button type="button" class="btn small" id="standin-skill-all" aria-controls="standin-topic-skills-list" aria-expanded="false">Show all skills</button>
+            <span class="muted small" id="standin-topic-skills-hint">First the skills for answering questions: those that know a codebase or a system, and those that review. Skills the topic has stay shown.</span>
             <p class="form-error field-error" id="standin-topic-skills-error" role="alert"></p>
           </fieldset>
           <fieldset class="field" id="standin-topic-mcp" aria-describedby="standin-topic-mcp-hint standin-topic-mcp-error">
@@ -1545,6 +1553,66 @@
             <button type="submit" class="btn primary" id="standin-topic-submit">Add topic</button>
           </div>
         </form>
+      </section>
+
+      <section role="tabpanel" id="standin-panel-listening" aria-labelledby="standin-tab-listening" class="tab-panel" tabindex="0" hidden>
+        <form id="standin-listening-form" class="tool-form tool-section standin-form" novalidate aria-labelledby="standin-listening-h">
+          <h3 id="standin-listening-h">Where it listens</h3>
+          <p class="muted small">It answers in your 1:1 chats, and in the group chats, meeting chats, teams and channels you list here, each as you set it. Every reply says it is an AI.</p>
+          <fieldset class="field" id="standin-unlisted" aria-describedby="standin-unlisted-hint standin-unlisted-error">
+            <legend>Chats you haven't listed</legend>
+            <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one-and-mentions"><span>Answer 1:1 chats, and group and meeting chats when I'm mentioned</span></label>
+            <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one"><span>Answer 1:1 chats only</span></label>
+            <label class="check"><input type="radio" name="standin-unlisted" value="off"><span>Off: answer only in the chats I list</span></label>
+            <span class="muted small" id="standin-unlisted-hint">While you're away. The first is the default.</span>
+            <p class="form-error field-error" id="standin-unlisted-error" role="alert"></p>
+          </fieldset>
+          <div class="field">
+            <label for="standin-mention-names">Mention names <span class="muted">(optional)</span></label>
+            <input id="standin-mention-names" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Belton, BA…" aria-describedby="standin-mention-names-hint standin-mention-names-error">
+            <span class="muted small" id="standin-mention-names-hint">Names besides your display name, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.</span>
+            <p class="form-error field-error" id="standin-mention-names-error" role="alert"></p>
+          </div>
+          <div class="field">
+            <h4 id="standin-listened-h">Chats, teams and channels you listed</h4>
+            <ul class="list standin-entries" id="standin-listened-list" role="list" tabindex="-1" aria-labelledby="standin-listened-h" aria-describedby="standin-listened-hint"></ul>
+            <span class="muted small" id="standin-listened-hint">When I'm mentioned: it answers a Teams @mention of you, or a message that names you. Any question to the group: it also answers a question that mentions no one, as an AI assistant labeled as one. Always: it answers while you aren't away too, still labeled AI. A team's channels you don't list on their own listen as the team does.</span>
+            <p class="muted small" id="standin-listened-status" role="status" aria-live="polite"></p>
+          </div>
+          <p class="form-error field-error" id="standin-listening-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn" id="standin-listening-cancel">Cancel</button>
+            <button type="submit" class="btn primary" id="standin-listening-submit">Save changes</button>
+          </div>
+        </form>
+        <div class="tool-section">
+          <h3 id="standin-find-h">Add a chat, team or channel</h3>
+          <p class="muted small">Searches your Teams through Work IQ, on the stand-in's own daily budget. What you add joins the list above, listening when you're mentioned while you're away: save changes to keep it.</p>
+          <form id="standin-find-form" class="tool-form standin-form" novalidate aria-labelledby="standin-find-h">
+            <fieldset class="field">
+              <legend>What to find</legend>
+              <label class="check"><input type="radio" name="standin-find-what" value="chats" checked><span>Your group and meeting chats</span></label>
+              <label class="check"><input type="radio" name="standin-find-what" value="teams"><span>Your teams and their channels</span></label>
+            </fieldset>
+            <div class="field">
+              <label for="standin-find-text">Search <span class="muted">(optional)</span></label>
+              <input id="standin-find-text" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. design…" aria-describedby="standin-find-text-hint standin-find-text-error">
+              <span class="muted small" id="standin-find-text-hint">Part of a name, whatever its case. Leave it empty to list them all.</span>
+              <p class="form-error field-error" id="standin-find-text-error" role="alert"></p>
+            </div>
+            <p class="form-error field-error" id="standin-find-error" role="alert"></p>
+            <div class="dialog-actions">
+              <button type="submit" class="btn primary" id="standin-find-submit">Search</button>
+            </div>
+          </form>
+          <p class="muted small" id="standin-find-status" role="status" aria-live="polite"></p>
+          <ul class="list standin-entries" id="standin-find-list" role="list" aria-labelledby="standin-find-h"></ul>
+        </div>
+        <div class="tool-section">
+          <h3 id="standin-read-h">Last poll</h3>
+          <p class="muted small" id="standin-read-when"></p>
+          <ul class="list standin-entries" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
+        </div>
       </section>
 
       <section role="tabpanel" id="standin-panel-rules" aria-labelledby="standin-tab-rules" class="tab-panel" tabindex="0" hidden>

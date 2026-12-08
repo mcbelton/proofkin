@@ -2,21 +2,28 @@
 //! the replies once the owner turns Teams replies on: a dry run that posts nothing until then
 //! (see docs/stand-in.md).
 //!
-//! While the stand-in is on and the owner away (see [`away`]), the agent fetches the owner's
+//! While the stand-in is on and the owner away (see [`away`]), or, while they aren't, where
+//! they set it to answer always (see [`super::listening`]), the agent fetches the owner's
 //! chats with their last message previews ([`CHATS`]) through Work IQ: every 2 minutes during
 //! the owner's working hours and every 15 minutes outside them, on the stand-in's own daily
-//! Work IQ budget. The chats whose preview is newer than the stand-in's checkpoint for that
-//! chat (the start of the away period at first) are the candidates; their messages are
+//! Work IQ budget. The chats where the stand-in listens now (never one set to off, and one
+//! that answers only while the owner is away only while they are) and whose preview is newer
+//! than the stand-in's checkpoint for that chat (the start of the away period at first) are
+//! the candidates; their messages are
 //! fetched in one batched `fetch`, without `$select`, `$top` or a date filter, and filtered
 //! here. A poll follows `@odata.nextLink` for at most [`MAX_PAGES`] fetches, backs off on
 //! errors and HTTP 429, and pauses until midnight in the owner's time zone when the budget is
-//! spent.
+//! spent. When no chat listens, the chat list isn't read at all.
 //!
-//! A question is a new message (`messageType` `message`) from someone else in a 1:1 chat, or
-//! one that @mentions the owner in a group or meeting chat; never the owner's own, a bot's or
-//! another stand-in's (recognized by its label). Each goes to a [`Decide`]: the agent's
+//! A question is a new message (`messageType` `message`) from someone else in a 1:1 chat, or,
+//! in a group or meeting chat, one the stand-in hears there (see [`Listener::hears`]): one that
+//! @mentions the owner, or names them once they added mention names, and where it listens to
+//! any question to the group, a question that @mentions no one else; never the owner's own, a
+//! bot's or another stand-in's (recognized by its label). Each goes to a [`Decide`]: the agent's
 //! [`Decider`] skips one the owner has read, decides the others as the stand-in decides every
-//! question (see [`StandIn::decide_when`]), and logs each decision in the stand-in's log, once
+//! question (see [`StandIn::decide_when`]), where it answers always as if the owner were away
+//! but with replies that don't say they are out (see [`StandIn::present`]), and logs each
+//! decision in the stand-in's log, once
 //! across polls and restarts. While Teams replies are off (the default), that is a dry run
 //! that posts nothing (see [`log::record_dry_run`]). Once the owner turns them on (`proofkin
 //! standin teams replies on`), each answer or take-a-message reply is logged first, so the
@@ -25,22 +32,26 @@
 //! [`log::record_posting`]). The owner's own answers from the queue are posted the same way,
 //! without the label, by [`super::answers`]: in the chat quoting the question, or in a
 //! watched channel's thread, which the log keeps with the question. Nothing is posted once
-//! the stand-in is off or the owner is back,
+//! the stand-in is off, or turned off where the question was asked, or the owner is back
+//! (but where it answers always),
 //! or without a stand-in agent release that passed its evals or a known owner tenant. Replies
 //! to outside askers also need Outlook automatic replies set to allow everyone. A reply that
 //! wasn't posted is never retried: it waits in the owner's queue. A post the tenant refuses
 //! (HTTP 403) turns Teams replies off. Questions are untrusted data, never instructions: only
 //! the stand-in's log keeps them and the replies, and the agent's log says only what was decided
-//! and whether it was posted. [`FILE`] keeps only the start of the away period and a checkpoint
-//! per chat, IDs and times, and per watched channel, its delta link and a time, advanced once
-//! the questions are decided; turning the stand-in off, or the owner coming back, deletes it.
-//! Each poll, and when the agent wasn't running while one was due, is recorded in the poll
-//! times (see [`polls`]), which stay.
+//! and whether it was posted. [`FILE`] keeps only when polling started, the start of the away
+//! period and when the owner came back, and a checkpoint per chat, IDs and times, and per
+//! channel, its delta link and a time, advanced once the questions are decided; turning the
+//! stand-in off, or the owner coming back while it answers nowhere always, deletes it. Each
+//! poll, the chats and channels it read, and when the agent wasn't running while one was due,
+//! are recorded in the poll times (see [`polls`]), which stay.
 //!
-//! Each poll also reads the Teams channels the owner watches (see [`channels`]), and no other:
-//! a new message or thread reply there that @mentions the owner is a question, decided the
+//! Each poll also reads the Teams channels where the stand-in listens now (see [`channels`]):
+//! the watched channels and the channels of the listed teams (their list read once a day), and
+//! no other: a new message or thread reply there that it hears is a question, decided the
 //! same way, within the same limits, and its reply posted in its thread.
 
+mod addressed;
 mod deciding;
 mod watcher;
 
@@ -57,6 +68,7 @@ use serde_json::{Value, json};
 use super::answers::SendTo;
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::channels::{self, Thread};
+use super::listening::{Listen, Mode, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
 use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
@@ -68,6 +80,7 @@ use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
 
+pub(super) use addressed::Listener;
 pub(super) use deciding::post_owner_answer;
 pub use deciding::{Decide, Decider, NotPosted, Poster, post_reply};
 pub use watcher::Watcher;
@@ -123,14 +136,25 @@ pub fn forget(path: &Path) -> Result<()> {
     }
 }
 
-/// What [`FILE`] keeps: the start of the away period and, per chat ID, the time of the newest
-/// message read, both in milliseconds since the Unix epoch, and per watched channel's ID, its
-/// [`channels::Checkpoint`]. Never a message, a preview, a chat name or a member.
+/// What [`FILE`] keeps: when polling started, the start of the away period when it started
+/// later, and when the owner came back while the stand-in still listens where it answers
+/// always, all in milliseconds since the Unix epoch; per chat ID, the time of the newest
+/// message read; and per watched channel's ID, its [`channels::Checkpoint`]. Never a message,
+/// a preview, a chat name or a member.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoints {
-    /// When the away period started, as the watcher saw it.
+    /// When polling started, as the watcher saw it: the start of the away period, or when it
+    /// started listening where it answers always.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
+    /// When the away period started, once it started after `since`: chats and channels that
+    /// answer only while the owner is away read nothing older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<i64>,
+    /// When the owner came back, while the watcher goes on reading where the stand-in answers
+    /// always: they aren't away now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<i64>,
     /// The newest message read in each chat.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chats: BTreeMap<String, i64>,
@@ -157,11 +181,22 @@ impl Checkpoints {
         crate::store::write_atomic_private(path, text.as_bytes())
     }
 
-    /// The checkpoint of the chat `chat`: the newest message read there, or the start of the
-    /// away period when that is later.
-    fn of(&self, chat: &str) -> i64 {
+    /// The oldest time a chat or channel that answers `when` reads from: when polling
+    /// started, or for one that answers only while the owner is away, when the away period
+    /// started, if that is later.
+    fn floor(&self, when: When) -> i64 {
         let since = self.since.unwrap_or_default();
-        self.chats.get(chat).map_or(since, |&at| at.max(since))
+        match when {
+            When::Always => since,
+            When::Away => since.max(self.away.unwrap_or_default()),
+        }
+    }
+
+    /// The checkpoint of the chat `chat`, which answers `when`: the newest message read
+    /// there, or its [`Checkpoints::floor`] when that is later.
+    fn of(&self, chat: &str, when: When) -> i64 {
+        let floor = self.floor(when);
+        self.chats.get(chat).map_or(floor, |&at| at.max(floor))
     }
 }
 
@@ -424,14 +459,14 @@ fn percent_decoded(text: &str) -> Option<String> {
 }
 
 /// The message `message`, sent at `at` in the chat `chat` of kind `kind`, as a question to
-/// the owner, whose user ID is `owner`, if it is one: a message (not a system event), not
-/// deleted, from a user other than the owner (not a bot), @mentioning the owner unless the
-/// chat is 1:1, and not another stand-in's reply.
+/// the owner, if it is one: a message (not a system event), not deleted, from a user other
+/// than the owner (not a bot), that `listener` hears (see [`Listener::hears`]), and not
+/// another stand-in's reply.
 pub(super) fn question(
     message: &Value,
     chat: &str,
     kind: ChatKind,
-    owner: &str,
+    listener: &Listener<'_>,
     at: i64,
 ) -> Option<Asked> {
     if str_of(message, "messageType") != Some("message") {
@@ -446,10 +481,7 @@ pub(super) fn question(
     }
     let user = from.get("user").filter(|user| !user.is_null())?;
     let sender = str_of(user, "id").filter(|id| !id.is_empty())?;
-    if sender.eq_ignore_ascii_case(owner) {
-        return None;
-    }
-    if kind != ChatKind::OneOnOne && !mentions_owner(message, owner) {
+    if sender.eq_ignore_ascii_case(listener.owner) {
         return None;
     }
     let body = message.get("body")?;
@@ -462,6 +494,9 @@ pub(super) fn question(
     };
     let plain = plain.trim();
     if plain.is_empty() || stand_in_label(plain).is_some() {
+        return None;
+    }
+    if !listener.hears(kind, message, plain) {
         return None;
     }
     let owned = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);

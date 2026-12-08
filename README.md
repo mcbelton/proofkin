@@ -8566,15 +8566,28 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 stand-in is on and answering now (or why not), its away mode, whether you count as away and
 until when (with when your automatic replies were last read, and why reading them fails),
 the label replies carry and the topics; **Turn on** and **Turn off** switch it. **Set up…**
-opens a dialog that changes everything the commands above change, in four tabs:
+opens a dialog that changes everything the commands above change, in five tabs:
 
 - **General**: on or off, away mode, the label (with a preview of the label replies carry),
-  the model, the stand-in agent (empty for the built-in instructions; it says which release
-  answers), the retention and whether the digest also goes each morning while you are away.
+  the model, picked from those your provider offers or the profile's default (named), the
+  stand-in agent, picked from your factory's released stand-in agents or none for the
+  built-in instructions (it says which release answers), the retention and whether the
+  digest also goes each morning while you are away. A model or agent already set that the
+  lists don't offer stays shown and chosen, so saving keeps it.
 - **Topics**: each topic with what it covers, its knowledge base topics, skills and MCP
   tools, picked from what your profile has (Work IQ left out; a server whose tools are all
   allowed takes tool names, comma-separated), and whether it answers or only takes
-  messages. **Change** fills the form with a topic; removing one asks first.
+  messages. The skills shown first are those for answering questions (knowledge and review
+  skills); a search over every skill's name and what it does, or **Show all skills**, finds
+  the rest, and the skills a topic has always show. **Change** fills the form with a topic;
+  removing one asks first.
+- **Where it listens**: the default for chats you haven't listed, the mention names added to
+  your display name, and your listed group chats, meeting chats, teams and channels (those
+  `standin channel add` watches too), each with its mode (Off, When I'm mentioned, or Any
+  question to the group, labeled AI) and when it answers (while you're away, or always,
+  labeled AI). A search finds your chats, teams and a team's channels through Work IQ to add;
+  **Save changes** saves them all. Last poll says which chats and channels it read and when
+  (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
   (everyone, only some people, or everyone but some), the sensitivity labels, the escalation
   contact (empty both fields to remove it) and the limits.
@@ -8653,7 +8666,12 @@ each with `at_ms`. `GET /api/standin/digest` gives the digest as `standin digest
 (`{"period", "digest", "last", "daily", "notices", "shown"}`: `period` is `away`, `last`,
 `since` or null, `notices` the sign-off notices setting or null, times in milliseconds), with
 `?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
-the daily digest. These serve only your page: nothing of the log goes to peers.
+the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
+listens (the watched channels among it, as `standin channel` changes them), and `GET
+/api/standin/chats`, `/api/standin/teams` and `/api/standin/teams/{teamId}/channels`, with
+`?search=`, list your group and meeting chats, teams and channels through Work IQ to pick
+from (see [Where it listens](docs/stand-in.md#where-it-listens)). These serve only your page:
+nothing of the log goes to peers.
 
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
@@ -8689,7 +8707,7 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   skipped ("stand-in: skipped polling your Teams chats: ...; the next poll is at ...") and
   the next one waits longer, up to an hour, and at least as long as Work IQ asks. The
   checkpoints, in the profile's owner-only `standin-chats.json`, keep only chat IDs and
-  times, and the watched channels' delta links: no message, sender or name. They are deleted when you are back and by
+  times, and the watched channels' delta links: no message, sender or name. They are deleted when you are back (unless the stand-in answers somewhere always) and by
   `proofkin standin off`.
   Each question goes through the same rules and model answer as any other (see "A question
   arrives" in docs/stand-in.md), and its decision goes into the stand-in's log
@@ -8704,6 +8722,15 @@ the daily digest. These serve only your page: nothing of the log goes to peers.
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
   is decided once, across polls and agent restarts: if the agent stops part-way, the next
   poll reads the messages again and decides only those the log doesn't have yet.
+- **Where it listens.** The watcher follows the listening settings (see
+  [Where it listens](docs/stand-in.md#where-it-listens)): a chat or channel set to off is
+  never read; one set to when you're mentioned also counts a message that names one of your
+  mention names or your Teams display name, once you added mention names; one set to any
+  question to the group also answers a question that @mentions no one else, labeled as an AI
+  as every reply; and one set to always is read and answered while you aren't away too, by
+  the same rules, with replies that don't say you are out. A chat you didn't list follows
+  the unlisted chats' setting, and a listed team's channels its own. `show` lists, under
+  `polls`, the chats and channels the polls read and when.
 - **Teams replies.** `proofkin standin teams replies on` (off by default) makes the stand-in
   post its replies in your Teams chats. It needs the stand-in to answer by a stand-in agent
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.

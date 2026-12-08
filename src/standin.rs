@@ -27,9 +27,13 @@
 //! watch for @mentions, which `proofkin standin channel add` looks up through Work IQ and
 //! keeps with their IDs (see [`channels`]); while they are away, the agent reads those
 //! channels too, for new messages and thread replies that @mention them, and replies in the
-//! thread. Fields this
+//! thread. The owner sets where the stand-in listens: how in each group chat, meeting chat,
+//! team and watched channel they list, what it does in the chats they haven't, and names
+//! besides their display name that mention them (see [`listening`]), picking chats, teams and
+//! channels from those Work IQ lists (see [`places`]). Fields this
 //! version doesn't know (at the top, and those inside `topics`, `audience`, `escalation`,
-//! `limits` and `channels`) are kept as they are when the file changes. With `away auto`, the
+//! `limits`, `channels`, `chats` and `teams`) are kept as they are when the file changes. With
+//! `away auto`, the
 //! owner counts as away while their Outlook automatic replies are on, as the agent reads them
 //! (see [`away`]). With
 //! `status-message on`, the agent sets the owner's Teams status message while they are away,
@@ -62,8 +66,10 @@ pub mod channels;
 pub mod chats;
 pub mod digest;
 mod judging;
+pub mod listening;
 pub mod log;
 pub mod peers;
+pub mod places;
 pub mod polls;
 mod responding;
 mod settings;
@@ -138,7 +144,8 @@ pub const RULES: [&str; 8] = [
     "It never replaces or clears a status message you set.",
     "Every decision is logged with its reason and sources. A failed post is logged, waits in \
      your queue and is never retried.",
-    "proofkin standin off stops it at once, and it stops posting when you are back.",
+    "proofkin standin off stops it at once, and it stops posting when you are back, but where \
+     you set it to answer always.",
 ];
 
 /// A profile's stand-in configuration, as in `standin.json`. Without the file, the defaults
@@ -209,9 +216,26 @@ pub struct StandIn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teams_replies_refused: Option<i64>,
     /// The Teams channels it watches for @mentions of the owner, in the order they were added,
-    /// as `proofkin standin channel add` looked them up (see [`channels`]).
+    /// as `proofkin standin channel add` looked them up or the web UI listed them, each with
+    /// how it listens there (see [`channels`] and [`listening`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<channels::Channel>,
+    /// The group and meeting chats the owner listed, each with how it listens there (see
+    /// [`listening`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chats: Vec<listening::ListenedChat>,
+    /// The teams the owner listed, each with how it listens in their channels (see
+    /// [`listening`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<listening::ListenedTeam>,
+    /// What it does in the chats the owner hasn't listed; by default, 1:1 chats answered and
+    /// group and meeting chats when the owner is mentioned (see [`listening`]).
+    #[serde(default, skip_serializing_if = "listening::is_default")]
+    pub unlisted_chats: listening::UnlistedChats,
+    /// The names besides the owner's display name that count as mentioning them (see
+    /// [`StandIn::set_mention_names`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_names: Vec<String>,
     /// Whether the digest of the owner's time away also goes each morning at the start of
     /// their working hours while they are away, as the owner set it with
     /// `proofkin standin digest daily`; off by default: it goes when they are back. See
@@ -341,6 +365,33 @@ impl StandIn {
             chats::forget(&path.with_file_name(chats::FILE))?;
         }
         Ok((standin, result))
+    }
+
+    /// Changes the configuration at `path` with `change`, as [`StandIn::update`] does, but
+    /// writes only the fields `keys` into an existing file, leaving its other settings as
+    /// written, including omitted defaults. Returns it as changed, and what `change` returned.
+    pub fn update_keys<T>(
+        path: &Path,
+        keys: &[&str],
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        Self::update_with(path, change, |standin, text| {
+            let Some(text) = text else {
+                return standin.save(path);
+            };
+            let mut file: Map<String, Value> = serde_json::from_str(text)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            let Value::Object(saved) = serde_json::to_value(standin)? else {
+                bail!("the stand-in's configuration isn't a JSON object");
+            };
+            for &key in keys {
+                match saved.get(key) {
+                    Some(value) => file.insert(key.to_owned(), value.clone()),
+                    None => file.remove(key),
+                };
+            }
+            Self::write_json(path, &file)
+        })
     }
 
     /// Sets the owner's label, trimmed; an empty one goes back to the default. It must be one
@@ -775,9 +826,10 @@ impl StandIn {
     }
 
     /// Whether the agent should be polling the owner's Teams chats at `now` (see [`chats`]):
-    /// the stand-in is on and the owner away as `absence` says, or, with `away auto`, as the
-    /// last read of their automatic replies says, however old it is, since an hour after it
-    /// the owner counts as not away, as when the agent isn't running.
+    /// the stand-in is on and either answers somewhere always (see
+    /// [`StandIn::listens_always`]) or the owner is away as `absence` says, or, with `away
+    /// auto`, as the last read of their automatic replies says, however old it is, since an
+    /// hour after it the owner counts as not away, as when the agent isn't running.
     pub fn should_poll(&self, profile: &Profile, absence: &away::Absence, now: i64) -> bool {
         let by_last_read = || {
             self.away == Away::Auto
@@ -786,7 +838,7 @@ impl StandIn {
                     .and_then(|state| state.read)
                     .is_some_and(|read| read.replies.on_at(now))
         };
-        self.enabled && (absence.away || by_last_read())
+        self.enabled && (absence.away || self.listens_always() || by_last_read())
     }
 
     /// What `proofkin standin show` prints: the configuration, when the agent last polled the
@@ -814,7 +866,10 @@ impl StandIn {
         let now = chrono::Local::now().timestamp();
         let polling = self.should_poll(profile, &absence, now);
         let polls = match polls::Polls::load(&polls::path(profile)) {
-            Ok(polls) => polls.describe_at(now, polling, &chrono::Local),
+            Ok(polls) => {
+                let read = polls.describe_read(self, &chrono::Local);
+                polls.describe_at(now, polling, &chrono::Local) + &read
+            }
             Err(e) => format!("{e:#}"),
         };
         let model = match &self.agent {
@@ -851,6 +906,12 @@ impl StandIn {
             }
         }
         text.push_str(&format!("  channels    {}\n", self.describe_channels()));
+        text.push_str(&format!("  teams       {}\n", self.describe_teams()));
+        text.push_str(&format!("  chats       {}\n", self.describe_chats()));
+        text.push_str(&format!(
+            "  mentions    {}\n",
+            self.describe_mention_names()
+        ));
         let why = self.inactive_when(&absence);
         if let Some(hosting) = polling.then(|| hosting_warning(profile)).flatten() {
             text.push_str(&format!("{hosting}\n"));
@@ -1760,6 +1821,7 @@ mod tests {
             last: Some(now - 3_600),
             service: false,
             due: Some(now - 3_480),
+            read: Vec::new(),
             gaps: vec![polls::Gap {
                 from: now - 86_400,
                 to: now - 7_200,
