@@ -238,6 +238,33 @@ pub(super) fn copilot_version_note(peer: &PeerInfo) -> Option<String> {
     ))
 }
 
+/// What the check says of a step that names skills only its folder's repository keeps
+/// (`names`, see [`Skills::sections_in`]) when peers `able` to run it are from before
+/// [`crate::repository_skills::SINCE`]: they don't read repository skills, so they would run
+/// it without them (#1540).
+fn repository_skills_warning(names: &[&String], able: &[&PeerInfo]) -> Option<String> {
+    let since = crate::repository_skills::SINCE;
+    if names.is_empty() {
+        return None;
+    }
+    let older: Vec<String> = able
+        .iter()
+        .filter(|peer| peer.older_than(since))
+        .filter_map(|peer| Some(format!("{} (v{})", peer.name, peer.version.as_deref()?)))
+        .collect();
+    if older.is_empty() {
+        return None;
+    }
+    let skills = if names.len() == 1 { "skill" } else { "skills" };
+    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    Some(format!(
+        "{} would run it without {skills} {}, which only its folder's repository keeps: peers \
+         before v{since} don't read repository skills",
+        older.join(", "),
+        names.join(", ")
+    ))
+}
+
 pub(super) fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Option<String> {
     if !step.pr {
         return None;
@@ -623,9 +650,19 @@ pub fn preflight(
                 ),
             );
         }
-        if let Err(e) = skills.instructions(&step.skills) {
-            report(Some(step), true, format!("{e:#}"));
-        }
+        // The skills only its folder's repository keeps: the boss sends no text for them.
+        let repository_only: Vec<&String> =
+            match skills.sections_in(&step.skills, step.share.as_deref()) {
+                Ok((_, sent)) => step
+                    .skills
+                    .iter()
+                    .filter(|name| !sent.iter().any(|s| &s.name == *name))
+                    .collect(),
+                Err(e) => {
+                    report(Some(step), true, format!("{e:#}"));
+                    Vec::new()
+                }
+            };
         if let Err(e) = check_topics(kb, &step.context) {
             report(Some(step), true, format!("{e:#}"));
         }
@@ -852,6 +889,9 @@ pub fn preflight(
             report(Some(step), false, why);
         }
         if let Some(why) = toolchain_warning(step, &able) {
+            report(Some(step), false, why);
+        }
+        if let Some(why) = repository_skills_warning(&repository_only, &able) {
             report(Some(step), false, why);
         }
         // A squad can run the step if any eligible member allows the settings together.
@@ -2058,6 +2098,66 @@ ship after build pr #any:app",
                  proofkin doctor --profile <its profile> names the fix"
             ]
         );
+    }
+
+    /// A step that names a skill only its folder's repository keeps (#1540) is warned of the
+    /// peers that could run it from before repository skills: they would run it without the
+    /// skill. A peer that reads them, or a skill the boss sends, gets no warning.
+    #[test]
+    fn the_plan_check_warns_when_a_peer_before_repository_skills_could_run_a_step_naming_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let clone = dir.path().join("clone");
+        let in_repo = clone.join(crate::repository_skills::DIR);
+        std::fs::create_dir_all(&in_repo).unwrap();
+        std::fs::write(
+            in_repo.join("house-style.md"),
+            "---\nname: house-style\n---\nTabs.",
+        )
+        .unwrap();
+        let repos = dir.path().join("repos.json");
+        let linked = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        };
+        crate::github::RepoStore {
+            repos: vec![linked],
+        }
+        .save(&repos)
+        .unwrap();
+        let skills = Skills::new(dir.path().join("skills")).with_linked_repos(&repos);
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.0".into());
+        peers[1].version = Some("0.56.1".into());
+        let mut squads = SquadStore::default();
+        squads
+            .set("pair", vec!["old".into(), "new".into()])
+            .unwrap();
+        let problems = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = "old (v0.56.0) would run it without skill 'house-style', which only its \
+                   folder's repository keeps: peers before v0.56.1 don't read repository skills";
+        assert_eq!(
+            problems("a @old:app skill=house-style do"),
+            [format!("W a: {old}")]
+        );
+        assert_eq!(
+            problems("b #pair:app skill=house-style do"),
+            [format!("W b: {old}")]
+        );
+        assert!(problems("c @new:app skill=house-style do").is_empty());
+        assert!(problems("d @old:app skill=code-review do").is_empty());
     }
 
     /// The plan check warns when more steps can run at once on one machine's agents (named,

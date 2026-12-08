@@ -4,11 +4,13 @@
 //! them, so they go with every step there whichever peer runs it.
 //!
 //! The requester has already put the skills its step names in the prompt (built in, profile
-//! or plugin; see [`crate::skills::Skills::sections`]). A repository skill of the same name
-//! takes the place of the requester's, unless the requester's is a profile skill whose front
-//! matter says `overrides: repository`: then the repository's is left out. The other
-//! repository skills go first among the task's instructions. The worker's signed output names
-//! each one by its hash, and says which it left out and why.
+//! or plugin; see [`crate::skills::Skills::sections`]), all but those only the folder's
+//! repository keeps, which it names with no text ([`crate::skills::Skills::sections_in`]). A
+//! repository skill of the same name as one in the prompt takes the place of the requester's,
+//! unless the requester's is a profile skill whose front matter says `overrides: repository`:
+//! then the repository's is left out. The other repository skills go first among the task's
+//! instructions. The worker's signed output names each one by its hash, and says which it
+//! left out and why.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,9 @@ use crate::skills::{MAX_SKILL_BYTES, SkillSection, front_matter_name, parse};
 
 /// Where a repository keeps its skills, from its top.
 pub const DIR: &str = ".proofkin/skills";
+/// The first release whose workers read a repository's skills: an older one runs a step
+/// without a skill that only its folder's repository keeps (the plan check warns of it).
+pub const SINCE: &str = "0.56.1";
 /// The most of all of a repository's skills that goes into a prompt, in bytes.
 const MAX_TOTAL_BYTES: usize = 128 * 1024;
 /// Why a skill that would go over [`MAX_TOTAL_BYTES`] is left out.
@@ -31,8 +36,10 @@ const TOO_MUCH: &str = "the repository's skills would be over 128 KB in all";
 const OVERRIDDEN: &str = ", not used: the requester's skill of that name overrides it";
 /// of one that took the place of the requester's skill,
 const REPLACED: &str = ", instead of the requester's skill of that name";
-/// and of one that goes next to the requester's skill of its name (not found to replace).
+/// of one that goes next to the requester's skill of its name (not found to replace),
 const NEXT_TO: &str = ", next to the requester's skill of that name";
+/// and of one the step names that the requester sent no text for: only the repository has it.
+const NAMED: &str = ", which the step names (the requester has no skill of that name)";
 
 /// A skill of the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +177,11 @@ impl Loaded {
                 REPLACED
             } else if named.contains(name) {
                 first += &section;
-                NEXT_TO
+                if text.contains(&format!("\n### Skill: {name}\n")) {
+                    NEXT_TO
+                } else {
+                    NAMED
+                }
             } else {
                 first += &section;
                 ""

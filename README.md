@@ -5064,8 +5064,10 @@ reviewed by you, that its tasks follow unless their step names skills: see
 **Repository skills.** A repository can keep skills with its code, in `.proofkin/skills/`
 (tracked by git): they go with every step in its folder, whichever peer runs it, and take
 the place of a skill of the same name the step follows, yours included, unless your
-profile skill's front matter says `overrides: repository`. Where skills live (built in,
-profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
+profile skill's front matter says `overrides: repository`. A step in a linked repository's
+folder may also name one that no built-in, profile or plugin skill has
+(`skill=proofkin-dev`): the boss finds it in its clone of the repository. Where skills live
+(built in, profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
 
 #### Agents
 

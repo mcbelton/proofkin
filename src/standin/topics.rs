@@ -546,7 +546,8 @@ mod tests {
         );
         assert_eq!(
             refused("skills", "release-notez"),
-            "there is no skill 'release-notez' (see proofkin skill list)"
+            "there is no skill 'release-notez': no built-in, profile or plugin skill has that \
+             name (see proofkin skill list)"
         );
 
         assert_eq!(

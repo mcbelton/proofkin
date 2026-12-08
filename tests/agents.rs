@@ -15209,6 +15209,96 @@ async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_w
     assert!(output.contains(&line), "{output}");
 }
 
+/// With no profile skill proofkin-dev, a plan step in the folder of a linked repository that
+/// keeps proofkin-dev in `.proofkin/skills/` may still name it (`skill=proofkin-dev`): the
+/// plan check and prepare, with the profile's skills as a plan's start gets them, find it in
+/// the repository's clone on the boss, the step sends the name with no text, and its worker
+/// puts the repository's skill in the prompt, its signed output saying that the step names it
+/// (#1540).
+#[tokio::test]
+async fn a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it() {
+    let file = ".proofkin/skills/proofkin-dev.md";
+    let body = "Run only the tests you add or change.";
+    let text = format!("---\nname: proofkin-dev\ndescription: Changing the app\n---\n{body}");
+    // The folder the worker shares, and the boss's clone of the same repository.
+    let (app, clone) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for root in [app.path(), clone.path()] {
+        std::fs::create_dir_all(root.join(".proofkin/skills")).unwrap();
+        std::fs::write(root.join(file), &text).unwrap();
+    }
+    // The boss's profile, which links the repository as folder 'app'.
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let linked = proofkin::github::Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path: clone.path().to_path_buf(),
+        branch: "main".into(),
+    };
+    proofkin::github::RepoStore {
+        repos: vec![linked],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let (kb, skills) = (profile.knowledge(), profile.skills());
+    assert!(
+        skills.text("proofkin-dev").is_err(),
+        "no profile skill has it"
+    );
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add("app", app.path(), Access::ReadOnly)
+        .unwrap();
+    worker.grant("boss", Access::ReadOnly, &["data", "app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let plan = Plan::parse("change @worker:app skill=proofkin-dev Change it").unwrap();
+    let problems = proofkin::plan::preflight(
+        &plan,
+        &boss.peers(),
+        &SquadStore::default(),
+        &kb,
+        &skills,
+        &proofkin::plan::Recipients::default(),
+    );
+    assert!(problems.iter().all(|p| !p.error), "{problems:?}");
+    let ready = plan.prepare(&kb, &skills).unwrap();
+    let step = &ready.steps[0];
+    assert_eq!(step.skills, ["proofkin-dev"]);
+    assert!(step.skill_sections.is_empty(), "{:?}", step.skill_sections);
+    assert_eq!(step.prompt, "Change it", "no profile text is sent");
+
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &ready, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+    let output = done_output(&states, "change");
+    let section = format!("### Skill: proofkin-dev (from the repository, {file})\n{body}\n");
+    assert!(
+        output.contains(&format!(
+            "copilot did: Follow these instructions:\n\n{section}\n---\nChange it"
+        )),
+        "{output}"
+    );
+    let hash = proofkin::evidence::sha256_hex(body.as_bytes());
+    let short = &hash[..12];
+    let line = format!(
+        "**Repository skill** `proofkin-dev` (`{file}`): SHA-256 `{short}…`, which the step \
+         names (the requester has no skill of that name)\n"
+    );
+    assert!(output.contains(&line), "{output}");
+}
+
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
 /// reads them with the code and the spec under the design-doc and code-review skills, and
 /// passes only once review/ai-review.md has the findings' form (review:findings). The review
