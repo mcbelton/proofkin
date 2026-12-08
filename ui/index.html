@@ -26,6 +26,8 @@
   <script src="/resume.js?v={{version}}" defer></script>
   <script src="/task-clear.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
+  <script src="/plans-graph.js?v={{version}}" defer></script>
+  <script src="/plans-view.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
@@ -450,6 +452,7 @@
         <div class="card-head panel-head">
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
+            <button type="button" class="btn small" id="plans-btn" title="Every plan running, waiting or paused here, and each that ended in the last day, as one graph">Plans</button>
             <span class="muted small" id="task-failed-count" hidden></span>
             <button type="button" class="btn small" id="select-failed-head-btn" hidden>Select failed</button>
             <button type="button" class="btn small" id="clear-tasks-btn" aria-describedby="clear-tasks-why">Clear finished</button>
@@ -2122,6 +2125,19 @@
         </span>
       </div>
       <div id="graph-dialog-graph"></div>
+    </div>
+  </dialog>
+
+  <dialog id="plans-dialog" class="wide tall" aria-labelledby="plans-dialog-h" aria-describedby="plans-dialog-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="plans-dialog-h">Plans</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="plans-close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="plans-dialog-desc">Every plan running, waiting or paused here, and each that ended in the last day, as one graph, with the squad's peers over it. An arrow goes from a plan to each plan that waits for it, ending at the line that says what it waits for; a wait no plan will meet is a flagged card of its own. A plan's card opens its plan view, and its buttons pause or resume it, or start it now without waiting, as its card in Tasks does.</p>
+      <div id="plans-dialog-view"></div>
     </div>
   </dialog>
 

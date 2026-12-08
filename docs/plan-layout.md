@@ -9,8 +9,10 @@ The view's layout is in [ui/plan-layout.js](../ui/plan-layout.js), kept apart fr
 It is plain JavaScript with no DOM. Given the plan's steps and the view's width, it works out
 where every part header, card and arrow goes. The plan graph ([ui/plan-graph.js](../ui/plan-graph.js))
 draws what it gives, and nothing else. The node tests in
-[tests/plan_layout.test.cjs](../tests/plan_layout.test.cjs) cover it, and those in
-[tests/plan_graph.test.cjs](../tests/plan_graph.test.cjs) its drawing, run by `tests/ui.rs`.
+[tests/plan_layout.test.cjs](../tests/plan_layout.test.cjs) cover it, those in
+[tests/plan_graph.test.cjs](../tests/plan_graph.test.cjs) its drawing, and those in
+[tests/plans_graph.test.cjs](../tests/plans_graph.test.cjs) the Plans view's, run by
+`tests/ui.rs`.
 
 ## What it does
 
@@ -44,17 +46,27 @@ draws what it gives, and nothing else. The node tests in
 - **Keys.** Tab goes to each part header and then to its steps in plan order. Right follows a
   drawn arrow out of a step, even onto a wrapped row or into the next open part. Left goes back
   along one. Up and Down move within a layer's stack.
+- **Side by side.** The [Plans view](https://github.com/mcbelton/proofkin/issues/1499)
+  ([ui/plans-view.js](../ui/plans-view.js)) lays out its plans and its peers with this layout
+  too, asking for `sideBySide`: the steps of a part that no links join, directly or through
+  other steps, then sit side by side rather than stacked in one layer. Each group of linked
+  steps gets layers of its own, and the groups follow one another left to right in the order
+  of their first step, wrapping onto rows like the layers of one group. Inside a group, steps
+  that can run at the same time still stack in their layer. Its cards have no kind line, and
+  room in them for a drawing of its own (a plan's progress strip).
 
 ## What it takes
 
-`planLayout.layout(steps, { width, measure, status, open, expandAll, heading, titleLines })`
+`planLayout.layout(steps, { width, measure, status, open, expandAll, heading, titleLines, sideBySide })`
 
 - `steps`: the plan's steps in plan order, each `{ id, title, kind, who, after, apply, pr,
   status, statusText, lines }`:
   - `id`: the step's name, shown first on its card in monospace.
   - `title`: what it does, shown under its name. Optional.
   - `kind`: `model`, `squad`, `approval`, `pr`, `team`, `availability` or `workiq`. Any other
-    value counts as `model`.
+    value counts as `model`, except the kinds of the Plans view's cards: `plan`, `wait` (a wait
+    no plan will meet) and `peer`. Those cards have no kind line: their own lines say what
+    they are.
   - `who`: who runs it (`@alice:app`, `#qa:app`), shown after its kind on the same line
     ("Model step · @alice:app"). Optional.
   - `after`: the names of the steps it runs after.
@@ -67,9 +79,11 @@ draws what it gives, and nothing else. The node tests in
     w1 for 4 min · attempt 2 of 3"). Optional. It wraps like the rest, every line of it after
     the icon's room.
   - `lines`: more lines for its card, such as its checks or the plan check's problems.
-    Optional. Each is a string, or `{ text, role, indent }` to tell the drawing what it is:
-    the lines it gives keep that `role` (`line` for a string). With `indent` true, the line
-    starts where the status line's words do, as what a running step is doing now does.
+    Optional. Each is a string, or `{ text, role, indent, space }` to tell the drawing what it
+    is: the lines it gives keep that `role` (`line` for a string). With `indent` true, the line
+    starts where the status line's words do, as what a running step is doing now does. With
+    `space` (a number of pixels), the line holds no text: it is that much room on the card for
+    the drawing's own, such as the Plans view's progress strip.
 - `width`: the view's width in CSS pixels.
 - `measure(text, font)`: the width of `text` in CSS pixels. `font` is `{ size, weight, mono }`.
   The page should measure with its real fonts, for example on a canvas whose font is the
@@ -88,6 +102,8 @@ draws what it gives, and nothing else. The node tests in
 - `titleLines`: the most lines a card's title takes. A longer title ends with "…" on its last
   line, cut after a word where it can. Optional: by default a title takes all the lines it
   needs. The plan graph gives 2, and shows the whole task on hover or focus.
+- `sideBySide`: true to put the steps no links join side by side (see **Side by side** above).
+  Optional: by default the steps of a part that can run at once stack in one layer.
 
 It throws a `TypeError` without `measure` or a positive `width`.
 
@@ -117,7 +133,8 @@ All sizes are CSS pixels at 100% (`scale` is always 1). Positions are from the c
   - `lines`: its text, each `{ text, role, x, top, y, maxWidth, size, weight, mono,
     lineHeight }`. `x` and `top` are from the card's corner, and `y` is the baseline. `role` is
     `name`, `title`, `kind`, `status`, or the role a line of `lines` was given (`line` for a
-    string).
+    string). A line given `space` has no words (`text` is `""`), `space: true`, and that room
+    as its `lineHeight`, `maxWidth` wide.
   - `keys`: the step each arrow key goes to, `{ ArrowRight, ArrowLeft, ArrowDown, ArrowUp }`,
     or `null` when there is none.
   - `implied`: the implied links into and out of it, to list when it is hovered or focused.

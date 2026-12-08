@@ -2342,7 +2342,8 @@ any `/plan` run still going.
 <a id="plan-pause"></a>
 
 **A running plan, or one of its steps, can be paused.** In the web UI, **Pause plan** on
-its card in **Tasks**; on the terminal, with the agent's web UI running:
+its card in **Tasks** or in the [Plans view](#the-plans-view); on the terminal, with the
+agent's web UI running:
 
 ```powershell
 proofkin plan pause 12 --profile boss                # the whole plan
@@ -2404,7 +2405,8 @@ fix @alice:app verify=test Build the settings form on the new page
   request is closed without being merged), the plan waits for its owner and says why,
   for example *Waiting for you: #1037 (Settings page) was closed as not planned*.
   **Start without waiting** on its card starts it anyway (`DELETE
-  /api/plans/{id}/waits`); otherwise cancel it.
+  /api/plans/{id}/waits`), as **Start now** does in the [Plans view](#the-plans-view) once
+  you confirm; otherwise cancel it.
 - The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
   running and didn't run here, and an issue outside the plans' tracker repository.
 - Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
@@ -3201,6 +3203,80 @@ it draws from carry each step's `apply=`, checks and model, and a running plan's
 [docs/plan-view-data.md](docs/plan-view-data.md) lists. `GET /api/runs/ID` gives a
 saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
 `after`, `apply`, `status`, `activity` and `issue`.
+
+#### The Plans view
+
+**Plans**, in the head of **Tasks**, opens the Plans view: every plan running, waiting or
+paused here, and each that ended in the last day, as one graph, with the connected peers
+over it. It shows which plans wait for which, what holds them and where their steps run. It
+opens in a dialog that uses the window, as **View graph**'s does, and is drawn as the
+[plan view](#the-plan-graph) draws a plan's steps: at 100% and never shrunk, with no text
+under 12 px, laid out for the width it has. A chain of plans that wait for each other reads
+left to right and wraps onto rows like text, the plans of a chain that can run at once are
+stacked, and plans that don't wait for each other sit side by side. It is drawn again as
+plans and peers change, keeping the focus where it was, and polls nothing.
+
+- **Plan cards**: each plan is a card with its number, what it is about (its `about:`
+  summary, else its first claim, else its first step's task) and the issue it is for, linked.
+  Its status shows as an icon, a color stripe and words: running, waiting or paused (and who
+  paused it), with when it started, or how it ended (merged, done, failed, cancelled, or
+  resumed in a later plan) and when. A plan that ended is dimmed. Its progress is a strip with
+  a segment per step, in plan order and in its status's color, as its cards in the plan view
+  show them, with its steps counted by status ("3 steps: 1 done, 1 running, 1 waiting"). Its
+  running steps follow, each with the peer it runs on ("impl: running on w1").
+- **Arrows**: each of a plan's waits (its `wait:` lines, and those **Run after it** added) is
+  a line on its card, in their order, saying what it waits for as its card in **Tasks** does
+  ("Waits for #1399 to merge"). An arrow ends at that line. It comes from the plan that works
+  on the issue (the issue of one of its steps, or of its run), or from the plan the wait
+  names, or the run that resumes that plan. A plan that waits for two issues gets two
+  arrows. A met wait keeps its arrow, dotted ("· done"); a wait dropped when the plan started
+  without waiting has none ("· not waited for").
+- **Flagged waits**: a wait no plan will meet is a card of its own, flagged with a flag and a
+  border in the warning color, with a dashed arrow to each plan it holds. It is an open issue
+  no running, waiting or paused plan works on (its plan failed, was cancelled, or ended while
+  the issue stayed open, say), an issue closed as not planned, or a plan that failed or was
+  cancelled. Its card says why ("#1053: open, and no plan works on it", "Plan 640 worked on it")
+  and which plans it holds ("Holds its chain: plans 761 and 762"). Those plans, and the plans
+  that wait for them, say "Held by wait: #1053".
+- **Peers**: a row over the plans has a card for each peer, with the plan steps it runs now
+  ("plan 752: impl"), its free slots ("2 of 4 slots free · 1 queued"), and whether it is
+  paused.
+- Hovering or focusing a card lights up its arrows, the cards at their other ends and the
+  peers its steps run on (for a peer, the plans it runs steps of), and dims the rest. A legend
+  says what the arrows, icons and colors mean.
+
+A plan's card does what its card in **Tasks** does, with the same requests:
+
+- A click, Enter or Space on the card opens its plan view over the Plans view, as **View
+  graph** does. Closing it puts the focus back on the card; Enter on a step there shows its
+  task in **Tasks** and closes both. A wait's or a peer's card opens nothing.
+- **Pause plan**, while it runs or waits, keeps its steps that haven't started from starting,
+  and **Resume plan**, once it is paused, goes on where it left off (`POST
+  /api/plans/{id}/pause` and `.../resume`; see [pausing a plan](#plan-pause)).
+- **Start now**, while waits hold the plan, starts it without waiting for them, as **Start
+  without waiting** does in **Tasks** (`DELETE /api/plans/{id}/waits`). It asks first, naming
+  what the plan waits for: "Plan 668 (Plan graph) waits for #1402 to merge and #1397 to
+  merge. Start now drops those waits: its steps that haven't started run as soon as they can.
+  Its steps already done or running stay as they are." **Cancel** or Escape sends nothing.
+- While its request runs, a button says so ("Pausing…", "Starting…") and does nothing more,
+  here and in **Tasks**. A plan that ended, and a team run this agent leads for a peer, have
+  no buttons.
+
+With the keyboard, as in the plan view: the Plans view opens with the focus on its first card,
+and Escape or **Close** closes it with the focus back on **Plans**. Tab goes through the
+peers, then the plans chain by chain, each with its issue and its buttons. **Right** goes to a
+plan that waits for this one, **Left** to the one it waits for, **Up** and **Down** move in a
+stack, **Home** and **End** go to the first and last cards, and **+**, **−** and **0** zoom
+as in the plan view. Each card's name for screen readers says what it shows, each arrow in the
+name of the card it goes to, with where it comes from ("Waits for #1399 to merge, from plan
+752"); a plan's card says it opens its plan view, and each button what it does to its plan
+("Start plan 668 now"). Colors never say anything alone, and the view follows the light and
+dark themes and Windows high contrast.
+
+The page works the graph out from its state in ui/plans-graph.js and draws it in
+ui/plans-view.js, as SVG in plain JavaScript with no library, with the plan view's layout
+(ui/plan-layout.js), which it asks to put plans that don't wait for each other side by side
+(see [docs/plan-layout.md](docs/plan-layout.md)).
 
 #### Editing a plan on its graph
 
@@ -7395,7 +7471,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [graph](#the-plan-graph), live), **Cancel plan** and **Evidence run**, and
   **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
-  live. The latest 200 tasks are kept
+  live. **Plans**, in the panel's head, shows every plan as one graph, with how they wait for
+  each other ([the Plans view](#the-plans-view)). The latest 200 tasks are kept
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
@@ -10349,7 +10426,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
 - [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines

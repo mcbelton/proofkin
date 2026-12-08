@@ -446,7 +446,7 @@ pub(super) fn start_plan_for(
     let mut ids = HashMap::new();
     let repos = project_repos(s, &plan);
     let peers = s.agent.peers();
-    let plan_run = PlanRunView::starting(now_ms(), &plan.waits);
+    let plan_run = PlanRunView::of(&plan, now_ms());
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);

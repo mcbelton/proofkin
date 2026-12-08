@@ -1054,11 +1054,15 @@ function waitButton(planId, wait, { label, busy, title }) {
   }, going ?? label);
 }
 
-/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. */
-async function setWait(planId, wait, busy) {
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. With
+ * `keepFocus`, the focus stays where the caller's view keeps it as it is drawn again (the Plans
+ * view's, #1499), rather than going to this button in Tasks. */
+async function setWait(planId, wait, busy, { keepFocus = false } = {}) {
   const key = `${planId}:${wait ?? ""}`;
   if (waitRequests.has(key)) return;
-  const refocus = () => document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  const refocus = () => {
+    if (!keepFocus) document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
+  };
   waitRequests.set(key, busy);
   renderTasks();
   refocus();
@@ -1112,8 +1116,9 @@ function pullRoundRunning(t) {
 
 /** Pauses or resumes a plan, or one of its steps (stopping a running one, or a pull request
  * step's round in progress, asks first); with `merge`, holds or releases its pull request's
- * merge. */
-async function setPause(planId, step, { pause, busy, stop, merge = false, round = null }) {
+ * merge. With `keepFocus`, the focus stays where the caller's view keeps it as it is drawn again
+ * (the Plans view's, #1499), rather than going to this button in Tasks. */
+async function setPause(planId, step, { pause, busy, stop, merge = false, round = null, keepFocus = false }) {
   const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   if (pauseRequests.has(key)) return;
   if (stop && !(await confirmDialog({
@@ -1128,7 +1133,9 @@ async function setPause(planId, step, { pause, busy, stop, merge = false, round 
     confirm: "Pause and stop round",
     danger: true,
   }))) return;
-  const refocus = () => document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
+  const refocus = () => {
+    if (!keepFocus) document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
+  };
   pauseRequests.set(key, busy);
   renderTasks();
   refocus();
@@ -1393,16 +1400,20 @@ function renderTasks() {
   if (typeof renderDevelopMade === "function") renderDevelopMade();
   // A plan's graph, open, shows its steps as they run.
   if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+  renderPlansDialog();
 }
 
 // ---------- a plan's graph (ui/plan-graph.js) ----------
 /// What the graph dialog shows: a plan of the Tasks list (`plan`), drawn again as it runs,
-/// or a fixed `graph` (a playbook's) titled `title`; focus goes back to `opener` when it closes.
+/// or a fixed `graph` (a playbook's) titled `title`; focus goes back to `opener` when it closes
+/// (or, drawn again since, to what `back()` finds).
 let graphShown = null;
 
-/// Opens the graph dialog on plan `planId`'s steps, live.
-function openPlanGraph(planId, opener) {
-  graphShown = { plan: planId, opener };
+/// Opens the graph dialog on plan `planId`'s steps, live; as it closes, the focus goes back to
+/// `opener`, or, once that was drawn again, to what `back()` finds (a Plans view's card, #1499),
+/// else to the plan's View graph in Tasks.
+function openPlanGraph(planId, opener, back = null) {
+  graphShown = { plan: planId, opener, back };
   openGraphDialog();
 }
 
@@ -1457,6 +1468,8 @@ function drawGraphDialog() {
     onActivate: (n) => {
       shown.opener = null;
       $("#graph-dialog").close();
+      // Its task is in Tasks, under the Plans view when that opened the plan (#1499).
+      leavePlansDialog();
       showStep(n.task);
     },
   });
@@ -1468,9 +1481,82 @@ function closedGraphDialog() {
   graphShown = null;
   if (!shown?.opener) return;
   const back = shown.opener.isConnected ? shown.opener
-    : shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null;
+    : shown.back?.() ?? (shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null);
   back?.focus();
 }
+
+// ---------- the Plans view (ui/plans-view.js, #1499) ----------
+/// What opened the Plans view's dialog: the focus goes back there as it closes (nowhere once the
+/// user went on to a step in Tasks).
+let plansOpener = null;
+
+/// Opens the Plans view in its dialog, as View graph opens a plan's: every plan here as one
+/// graph, live, laid out for the dialog's width with its first card focused (else Close); the
+/// focus goes back to `opener` as it closes.
+function openPlansDialog(opener) {
+  plansOpener = opener;
+  drawPlansDialog();
+  const dialog = $("#plans-dialog");
+  if (!dialog.open) dialog.showModal();
+  plansView.fit($("#plans-dialog-view"));
+  if (!plansView.focusFirst($("#plans-dialog-view"))) $("#plans-close").focus();
+}
+
+/// Draws the Plans view (ui/plans-view.js) in its dialog from the page's state, and again as
+/// that changes, as the plan cards in Tasks are. A plan's card opens its plan view over it, the
+/// focus back on the card as that closes; its buttons do what its card in Tasks does, with the
+/// same requests, and show the requests under way there too.
+function drawPlansDialog() {
+  const box = $("#plans-dialog-view");
+  plansView.show(box, plansGraph.of(state), {
+    label: "Plans",
+    onOpen: (n, card) => openPlanGraph(n.id, card, () => plansView.elementOf(box, n.key)),
+    onAction: plansAction,
+    busy: (n, action) => (action === "start" ? waitRequests : pauseRequests).get(`${n.id}:`) ?? null,
+  });
+}
+
+/// The Plans view, while its dialog is open, drawn again as what it shows changes: the plans
+/// (renderTasks, on each task the agent sends) and the peers (their live event). It polls
+/// nothing and asks the agent for nothing of its own.
+function renderPlansDialog() {
+  if ($("#plans-dialog")?.open) drawPlansDialog();
+}
+
+/// A plan card's button in the Plans view, as its card in Tasks does it: Pause plan and Resume
+/// plan (setPause), and Start now (setWait, as Start without waiting), which first asks, naming
+/// what the plan waits for. The view keeps the focus as it is drawn again: on the button, or on
+/// its card once the button is gone.
+async function plansAction(n, action) {
+  const box = $("#plans-dialog-view");
+  if (action === "pause" || action === "resume") {
+    const pause = action === "pause";
+    await setPause(n.id, null, { pause, busy: pause ? "Pausing…" : "Resuming…", keepFocus: true });
+    return;
+  }
+  const ok = await confirmDialog({
+    ...plansView.startAsk(n),
+    // The button is in the drawing (not an HTML element), and may have been drawn again.
+    focusFallback: () => plansView.elementOf(box, n.key, "start"),
+  });
+  if (ok) await setWait(n.id, null, "Starting…", { keepFocus: true });
+}
+
+/// Closes the Plans view's dialog, if it is open, without taking the focus back to what opened
+/// it: the user went on to a step in Tasks.
+function leavePlansDialog() {
+  if (!$("#plans-dialog")?.open) return;
+  plansOpener = null;
+  $("#plans-dialog").close();
+}
+
+/// Back to what opened the Plans view (the Plans button in Tasks) as its dialog closes.
+function closedPlansDialog() {
+  const opener = plansOpener;
+  plansOpener = null;
+  if (opener?.isConnected) opener.focus();
+}
+
 async function clearTasks() {
   const ok = await confirmDialog({
     title: "Clear finished tasks?",

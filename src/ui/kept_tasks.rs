@@ -338,14 +338,15 @@ mod tests {
     }
 
     /// What the plan view shows of a plan step and of its plan is kept after a restart
-    /// (#1399): what the step waited for when its work stopped with the agent ends then.
+    /// (#1399), what the plan is about too (#1499): what the step waited for when its work
+    /// stopped with the agent ends then.
     #[test]
     fn a_plan_steps_card_and_its_plans_run_are_kept_after_a_restart() {
         use crate::protocol::{Phase, Progress};
         let plan =
             Plan::parse("wait: #1393\nbuild #qa:app verify=test attempts=2 Build it").unwrap();
         let mut task = step_view(1, 1, &plan.steps[0], None);
-        task.plan_run = PlanRunView::starting(1_000, &plan.waits);
+        task.plan_run = PlanRunView::of(&plan, 1_000);
         let queued = StepState::Running {
             peer: "w1".into(),
             progress: Some(Progress::new(Phase::Queued, "waiting for a free slot")),
@@ -357,6 +358,7 @@ mod tests {
             .unwrap()
             .into_view();
         assert_eq!(restored.plan_run, task.plan_run);
+        assert_eq!(restored.plan_run.title, "Build it");
         assert_eq!(restored.plan_run.waits.len(), 1);
         let [wait] = &restored.card.waits[..] else {
             panic!("one wait: {:?}", restored.card.waits);

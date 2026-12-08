@@ -9,7 +9,9 @@
 // dotted where it only runs after it; the implied ones are counted and listed. Nothing is
 // shrunk or cut: no text is under 12 px, each card is as tall as its wrapped text, and a long
 // plan grows downward. Only a card's title can be held to a few lines, when the drawing asks
-// (it shows the whole elsewhere): its last line then ends with "…".
+// (it shows the whole elsewhere): its last line then ends with "…". The Plans view (#1499,
+// ui/plans-view.js) lays out its plans and its peers with it too: with `sideBySide`, the steps
+// no links join sit side by side rather than stacked, and its cards have no kind line.
 "use strict";
 
 const planLayout = (() => {
@@ -50,6 +52,9 @@ const planLayout = (() => {
     availability: "Availability step",
     workiq: "Microsoft 365 step",
   };
+  /// The kinds of the Plans view's cards, which aren't a plan's steps: a plan, a wait no plan
+  /// will meet and a peer. Their cards have no kind line: their own lines say what they are.
+  const CARDS = new Set(["plan", "wait", "peer"]);
   const STATUSES = {
     waiting: "Waiting",
     running: "Running",
@@ -152,9 +157,10 @@ const planLayout = (() => {
     };
   }
 
-  /// `blocks` ({ role, font, text, indent, most }) one under another from `top`, each wrapped
-  /// to `width` less its indent, on `most` lines at most (all it needs without), with `gap`
-  /// after the first: their lines, and where the last one ends.
+  /// `blocks` ({ role, font, text, indent, most, space }) one under another from `top`, each
+  /// wrapped to `width` less its indent, on `most` lines at most (all it needs without), with
+  /// `gap` after the first: their lines, and where the last one ends. A block with `space`
+  /// holds no text: it is a line of that height, with no words, room for the drawing's own.
   function textBox(blocks, x, top, width, gap, measure) {
     const lines = [];
     let at = top;
@@ -162,6 +168,11 @@ const planLayout = (() => {
       if (i === 1) at += gap;
       const indent = b.indent ?? 0;
       const room = width - indent;
+      if (b.space > 0) {
+        lines.push({ ...textLine("", b.role, b.font, x + indent, at, room), y: at, lineHeight: b.space, space: true });
+        at += b.space;
+        return;
+      }
       for (const text of clamp(wrap(b.text, room, b.font, measure), b.most, room, b.font, measure)) {
         lines.push(textLine(text, b.role, b.font, x + indent, at, room));
         at += b.font.lineHeight;
@@ -171,18 +182,21 @@ const planLayout = (() => {
   }
 
   /// What step `s`'s card says, wrapped to its width `w`: its name, its title (on `titleLines`
-  /// lines at most), its kind and who runs it, its status (after room for its icon: its own
-  /// words, else the status's) and the caller's own lines (an indented one starts where the
-  /// status's words do); and how tall that makes the card.
+  /// lines at most), its kind and who runs it (the Plans view's cards have no kind line), its
+  /// status (after room for its icon: its own words, else the status's) and the caller's own
+  /// lines (an indented one starts where the status's words do, and one with `space` is room
+  /// of that height for the drawing's own); and how tall that makes the card.
   function cardText(s, w, measure, titleLines) {
     const blocks = [
       { role: "name", font: FONTS.name, text: s.id },
       s.title && s.title !== s.id ? { role: "title", font: FONTS.title, text: s.title, most: titleLines } : null,
-      { role: "kind", font: FONTS.line, text: s.who ? `${KINDS[s.kind]} · ${s.who}` : KINDS[s.kind] },
+      CARDS.has(s.kind) ? null : { role: "kind", font: FONTS.line, text: s.who ? `${KINDS[s.kind]} · ${s.who}` : KINDS[s.kind] },
       s.status ? {
         role: "status", font: FONTS.line, text: s.statusText || (wordFor(STATUSES, s.status) ?? String(s.status)), indent: SIZE.statusIcon,
       } : null,
-      ...s.lines.map((line) => ({ role: line.role, font: FONTS.line, text: line.text, indent: line.indent ? SIZE.statusIcon : 0 })),
+      ...s.lines.map((line) => ({
+        role: line.role, font: FONTS.line, text: line.text, indent: line.indent ? SIZE.statusIcon : 0, space: line.space,
+      })),
     ].filter(Boolean);
     const box = textBox(blocks, SIZE.cardX, SIZE.cardY, w - SIZE.cardX - SIZE.cardRight, SIZE.nameGap, measure);
     return { lines: box.lines, h: box.bottom + SIZE.cardY };
@@ -226,16 +240,18 @@ const planLayout = (() => {
 
   /// The steps as the layout reads them, in plan order. `statuses` (by step name) or a step's
   /// own `status` says where it is, and `statusText` what its status line says; `pr` (or kind
-  /// "pr") marks a pull request step. A line of its card is a string or { text, role, indent }.
+  /// "pr") marks a pull request step. A line of its card is a string or { text, role, indent,
+  /// space }: one with `space` (px) holds no text, only room for the drawing's own.
   function readSteps(list, statuses) {
     return Array.from(list ?? [], (s, index) => {
       const id = String(s.id ?? `step${index + 1}`);
       const pr = Boolean(s.pr) || s.kind === "pr";
+      const space = (line) => (Number.isFinite(line.space) && line.space > 0 ? line.space : 0);
       return {
         index,
         id,
         title: String(s.title ?? "").trim(),
-        kind: pr ? "pr" : wordFor(KINDS, s.kind) ? s.kind : "model",
+        kind: pr ? "pr" : (wordFor(KINDS, s.kind) || CARDS.has(s.kind)) ? s.kind : "model",
         who: String(s.who ?? "").trim(),
         pr,
         after: [...new Set(Array.from(s.after ?? [], String))],
@@ -243,8 +259,8 @@ const planLayout = (() => {
         status: choiceOf(statuses, id) || s.status || null,
         statusText: String(s.statusText ?? "").trim(),
         lines: Array.from(s.lines ?? [], (line) => (line !== null && typeof line === "object"
-          ? { text: String(line.text ?? ""), role: String(line.role ?? "line"), indent: Boolean(line.indent) }
-          : { text: String(line ?? ""), role: "line", indent: false })).filter((line) => line.text.trim()),
+          ? { text: String(line.text ?? ""), role: String(line.role ?? "line"), indent: Boolean(line.indent), space: space(line) }
+          : { text: String(line ?? ""), role: "line", indent: false, space: 0 })).filter((line) => line.space || line.text.trim()),
       };
     });
   }
@@ -373,8 +389,9 @@ const planLayout = (() => {
 
   /// Part `k`'s layers, left to right: each of its steps in the layer after the longest path
   /// to it inside the part; in a layer, the steps in the order of the steps they run after (so
-  /// arrows cross less), else in plan order.
-  function readLayers(members, before, partOf, k) {
+  /// arrows cross less), else in plan order. Each of `groups` (the part's steps in groups, by
+  /// default one) gets layers of its own, the groups one after another.
+  function readLayers(members, before, partOf, k, groups = [members]) {
     const layerOf = new Map();
     const layer = (v) => {
       if (!layerOf.has(v)) {
@@ -385,8 +402,12 @@ const planLayout = (() => {
       return layerOf.get(v);
     };
     const columns = [];
-    for (const v of members) (columns[layer(v)] ??= []).push(v);
-    for (let l = 0; l < columns.length; l += 1) columns[l] ??= [];
+    for (const group of groups) {
+      const own = [];
+      for (const v of group) (own[layer(v)] ??= []).push(v);
+      for (let l = 0; l < own.length; l += 1) own[l] ??= [];
+      columns.push(...own);
+    }
     const stackOf = new Map();
     columns.forEach((column, l) => {
       if (l > 0) {
@@ -399,6 +420,25 @@ const planLayout = (() => {
       column.forEach((v, i) => stackOf.set(v, i));
     });
     return columns;
+  }
+
+  /// `members` (a part's steps, in plan order) in groups no link (of `links`) joins to each
+  /// other, each in plan order, the groups in the order of their first step.
+  function groupsOf(members, links) {
+    const root = new Map(members.map((v) => [v, v]));
+    const find = (v) => {
+      let r = v;
+      while (root.get(r) !== r) r = root.get(r);
+      return r;
+    };
+    for (const l of links) if (root.has(l.from) && root.has(l.to)) root.set(find(l.from), find(l.to));
+    const groups = new Map();
+    for (const v of members) {
+      const r = find(v);
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(v);
+    }
+    return [...groups.values()];
   }
 
   // ---------- the layout ----------
@@ -426,9 +466,13 @@ const planLayout = (() => {
   /// it; `status` maps step names to their statuses where the steps don't carry their own;
   /// `open` maps a part's key to true or false where the user opened or folded it; `expandAll`
   /// opens the others; `heading(part)` gives a part header's lines in the drawing's own words;
-  /// `titleLines` is the most lines a card's title takes (all it needs by default).
+  /// `titleLines` is the most lines a card's title takes (all it needs by default); with
+  /// `sideBySide` (the Plans view's), the steps of a part no links join get layers of their
+  /// own, one group after another, so that they sit side by side rather than stacked.
   /// What it gives is in docs/plan-layout.md.
-  function layout(list, { width, measure, status = null, open = null, expandAll = false, heading = null, titleLines = Infinity } = {}) {
+  function layout(list, {
+    width, measure, status = null, open = null, expandAll = false, heading = null, titleLines = Infinity, sideBySide = false,
+  } = {}) {
     if (typeof measure !== "function") {
       throw new TypeError("planLayout.layout needs measure(text, font), a text's width in CSS pixels");
     }
@@ -436,7 +480,8 @@ const planLayout = (() => {
       throw new TypeError(`planLayout.layout needs the view's width in CSS pixels, not ${width}`);
     }
     const steps = readSteps(list, status);
-    const { dag, back } = cutCycles(steps.length, readLinks(steps));
+    const links = readLinks(steps);
+    const { dag, back } = cutCycles(steps.length, links);
     const { needed, implied } = reduce(steps.length, dag);
     const inPlanOrder = (a, b) => a.to - b.to || a.from - b.from;
     needed.sort(inPlanOrder);
@@ -448,7 +493,7 @@ const planLayout = (() => {
     const live = steps.some((s) => s.status);
     parts.forEach((p, k) => {
       p.number = k + 1;
-      p.columns = readLayers(p.members, before, partOf, k);
+      p.columns = readLayers(p.members, before, partOf, k, sideBySide ? groupsOf(p.members, links) : undefined);
       const from = p.members.flatMap((v) => before[v]).filter((u) => partOf[u] !== k);
       p.after = [...new Set(from.map((u) => partOf[u] + 1))].sort((a, b) => a - b);
       p.state = live ? stateOf(p.members, steps) : null;

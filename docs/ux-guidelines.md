@@ -181,6 +181,22 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   for it scrolls the dialog's body instead. Nothing that explains the view shows over or under
   it until **How to read this** is opened, and the strip keeps its segments on one row and its
   counts and waits on one line where they fit, so the graph gets most of the dialog.
+- **Plans view** (`plansView.show()` in `ui/plans-view.js`, from `plansGraph.of()` in
+  `ui/plans-graph.js`): every plan here as one graph, drawn as the plan graph is, from the
+  plan view's layout (`sideBySide`: plans no wait joins sit side by side) at 100% and never
+  shrunk. A focusable card per plan (`role="button"`: it opens the plan's view, as **View
+  graph** does), per peer and per wait no plan will meet (`role="img"`); a wait no plan will
+  meet is flagged by an icon, a border and dashed arrows, never by color alone. Arrows carry
+  no words of their own: each ends at the line of its card that says what the plan waits for,
+  and is said in that card's name with where it comes from. A plan card's buttons (**Pause
+  plan** or **Resume plan**, **Start now**) are `role="button"` groups in the drawing,
+  targets at least 24 × 24 px under the card's lines, pressed by Enter, Space or a click. They
+  send what the card's buttons in Tasks send and, while that runs, say so and are
+  `aria-disabled`. **Start now** asks first with `confirmDialog()`, its `focusFallback`
+  finding the button again (an SVG element is no `HTMLElement`). **Plans** in the Tasks header
+  shows it in a `dialog.tall` up to 1400 px wide (`#plans-dialog`), drawn again from the
+  page's state as it changes (it polls nothing), keeping the focus on its card, link or
+  button.
 - **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
   editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
   text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.
