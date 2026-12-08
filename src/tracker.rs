@@ -90,6 +90,7 @@ use crate::store::{FileLock, write_atomic};
 
 mod api;
 mod board;
+mod cache;
 mod comments;
 mod continuations;
 mod filing;
@@ -108,6 +109,7 @@ mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
 pub use board::{AddItems, AddResult, Added};
+pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
     issue_refs, plural, pull_result, run_body, run_comment, runs_on, safe, step_body, step_title,
@@ -115,7 +117,9 @@ use comments::{
 };
 pub use filing::{Filed, IssueToFile};
 pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
-pub use items::{IssueDetail, Item, Items, Need, SubIssue};
+pub use items::{
+    IssueDetail, Item, ItemState, Items, ItemsRead, Need, SubIssue, SubIssueTree, TREE_DEPTH,
+};
 pub(crate) use linking::check_issue_destination;
 pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_repo, plans_repository,

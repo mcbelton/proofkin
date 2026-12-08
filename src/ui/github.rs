@@ -426,24 +426,154 @@ pub(super) async fn unlink_tracker(
     Ok(Json(json!({ "linked": false })))
 }
 
+/// What GET /api/tracker/items reads (see [`tracker::ItemsRead`]); each left out reads as
+/// `tracker items` does.
+#[derive(Deserialize)]
+pub(super) struct TrackerItemsQuery {
+    /// `open`, or `all`: the open items first, then the rest.
+    state: Option<tracker::ItemState>,
+    /// Whether to read closed sub-issues (Show closed sub-issues).
+    closed: Option<bool>,
+    /// How many levels of sub-issues to read under each item, 1 to 3.
+    depth: Option<usize>,
+    /// Only the items changed since then (RFC 3339).
+    since: Option<String>,
+    /// Where an earlier read stopped: its `next`.
+    after: Option<String>,
+    /// How many pages of 100 items to read at most.
+    pages: Option<usize>,
+    /// Refresh the items kept in the background now (they are answered at once all the
+    /// same).
+    refresh: Option<bool>,
+}
+
+impl TrackerItemsQuery {
+    /// Whether it asks for a read of its own (`since`, `after` or `pages`), instead of the
+    /// items kept.
+    fn direct(&self) -> bool {
+        let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.is_empty());
+        given(&self.since) || given(&self.after) || self.pages.is_some()
+    }
+
+    fn read(self) -> Result<tracker::ItemsRead, ApiError> {
+        let mut read = tracker::ItemsRead {
+            state: self.state,
+            after: self.after.filter(|a| !a.is_empty()),
+            ..Default::default()
+        };
+        if let Some(closed) = self.closed {
+            read.closed = closed;
+        }
+        if let Some(depth) = self.depth {
+            if !(1..=tracker::TREE_DEPTH).contains(&depth) {
+                return Err(bad_request(format!(
+                    "depth must be 1 to {}",
+                    tracker::TREE_DEPTH
+                )));
+            }
+            read.depth = depth;
+        }
+        if let Some(pages) = self.pages {
+            if pages == 0 {
+                return Err(bad_request("pages must be at least 1"));
+            }
+            read.pages = pages;
+        }
+        if let Some(since) = self.since.filter(|s| !s.is_empty()) {
+            let at = chrono::DateTime::parse_from_rfc3339(&since).map_err(|_| {
+                bad_request(format!(
+                    "since must be a time such as 2026-01-31T09:00:00Z, not {since:?}"
+                ))
+            })?;
+            read.since = Some(at.with_timezone(&chrono::Utc));
+        }
+        Ok(read)
+    }
+}
+
 /// The tracker board's items (or the repository's open issues, without a board), with
-/// their sub-issues and what they need, and notes on what couldn't be read.
-pub(super) async fn tracker_items(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// their sub-issues and what they need, and notes on what couldn't be read. They come at
+/// once from those kept of the repository and board ([`tracker::ItemCache`]), with when
+/// they were read, whether more are coming (`more`) and whether a refresh is reading what
+/// changed (`refreshing`). A query with `since`, `after` or `pages` reads GitHub itself,
+/// and says where the items after them start (`next`).
+pub(super) async fn tracker_items(
+    State(s): State<AppState>,
+    Query(query): Query<TrackerItemsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let direct = query.direct();
+    let refresh = query.refresh.unwrap_or(false);
+    let read = query.read()?;
     let profile = s.info.profile.reload().map_err(internal)?;
+    if !direct {
+        let config = tracker::TrackerConfig::load(&Slot::Main.path(&profile))
+            .map_err(|e| bad_request(format!("{e:#}")))?
+            .ok_or_else(|| bad_request("this agent has no tracker"))?;
+        let key = tracker::CacheKey::new(&profile.name, &config, &read);
+        let connect: tracker::Connect = Arc::new(move || {
+            let profile = profile.clone();
+            Box::pin(async move { tracker::open(&profile, Slot::Main).await })
+        });
+        let kept = tracker::item_cache()
+            .items(key, connect, refresh)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        return Ok(Json(json!({
+            "items": kept.items,
+            "notes": kept.notes,
+            "next": null,
+            "board": kept.board,
+            "repo": config.repo,
+            "read_at": kept.read_at,
+            "more": kept.more,
+            "refreshing": kept.refreshing,
+            "refresh_error": kept.refresh_error,
+        })));
+    }
     let tracker = tracker::open(&profile, Slot::Main)
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?
         .ok_or_else(|| bad_request("this agent has no tracker"))?;
     let found = tracker
-        .items()
+        .read_items(&read)
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({
         "items": found.items,
         "notes": found.notes,
+        "next": found.next,
         "board": tracker.board.as_ref().map(|b| json!({ "title": b.title, "url": b.url })),
         "repo": tracker.config.repo,
     })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrackerTreeQuery {
+    /// The issue's GitHub id: its item's (or sub-issue's) `id`.
+    id: String,
+    /// Whether to read closed sub-issues (Show closed sub-issues).
+    #[serde(default)]
+    closed: bool,
+}
+
+/// An issue's sub-issues three levels down, for a tree read one level deep, when it opens.
+pub(super) async fn tracker_item_tree(
+    State(s): State<AppState>,
+    Query(query): Query<TrackerTreeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query.id.trim().is_empty() {
+        return Err(bad_request("id names no issue"));
+    }
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = tracker::open(&profile, Slot::Main)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?
+        .ok_or_else(|| bad_request("this agent has no tracker"))?;
+    let tree = tracker
+        .sub_issue_tree(query.id.trim(), query.closed)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!(tree)))
 }
 
 /// Puts the repository's issues and pull requests on the tracker's board.

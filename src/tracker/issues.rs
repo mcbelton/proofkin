@@ -416,10 +416,14 @@ impl Tracker {
                 .iter()
                 .filter(|op| pace::creates_content(op.field))
                 .count();
-            match self
+            let sent = self
                 .send(&query, Value::Object(vars), chunk.len(), content, wait)
-                .await
-            {
+                .await;
+            // Even one GitHub answered with an error may have made some of its changes.
+            if chunk.iter().any(|op| cache::changes_items(op.field)) {
+                cache::items_changed(&self.config);
+            }
+            match sent {
                 Ok(reply) => {
                     for i in 0..chunk.len() {
                         let alias = format!("m{i}");

@@ -8,7 +8,12 @@
 // every sub-issue done go in a last group. Plan it and Draft with a model… stay on the item's
 // own line, and each open sub-issue has its own Plan… menu; an issue is planned with its
 // sub-issues only when they are one piece of work, and an issue a plan has says which.
-// Sections: shown, subs, units, claims (none: all of them).
+// Loading: the list kept between opens shows at once with when it was read, a first load
+// shows items as pages arrive, nothing blanks while it asks, the filter works on what is
+// shown, a tree past its first level is read as it opens, and closed sub-issues are asked
+// for only while the switch is on.
+// Sections: shown, subs, units, claims, pages, kept, blank, filter, trees, closed (none: all
+// of them).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -24,6 +29,11 @@ Element.prototype.hidePopover = function hidePopover() {};
 // ---------- the page ----------
 const toasts = [];
 let answer = () => assert.fail("no request was expected");
+// Every request's path, and the timers the page set (Board items asks again on one while more
+// items are coming or a refresh runs), run by tick().
+const asked = [];
+const timers = new Map();
+let timerId = 0;
 let drafting = 0;
 const stored = new Map();
 const sandbox = {
@@ -35,18 +45,26 @@ const sandbox = {
     getItem: (k) => (stored.has(k) ? stored.get(k) : null),
     setItem: (k, v) => stored.set(k, String(v)),
   },
+  setTimeout: (fn) => {
+    timerId += 1;
+    timers.set(timerId, fn);
+    return timerId;
+  },
+  clearTimeout: (id) => timers.delete(id),
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
-    const { status = 200, body } = answer({ method: options.method ?? "GET", path: p });
+    asked.push(p);
+    const { status = 200, body } = await answer({ method: options.method ?? "GET", path: p });
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   state: { peers: [{ capabilities: ["copilot"], shares: [{ name: "data" }, { name: "app" }] }], playbook: "x", tasks: [] },
   planText: { KINDS: [{ label: "bug", value: "bug" }] },
   console,
 };
-loadApp(sandbox, ...["let draftTree", "let trackerBoard", "const trackerTreeOpen", "let trackerDoneOpen",
-  "const TRACKER_CLOSED_KEY", "const TRACKER_TREE_OPEN"].map(statement));
+loadApp(sandbox, ...["let draftTree", "const trackerKept", "let trackerBoard", "const trackerTreeOpen",
+  "const trackerTrees", "let trackerDoneOpen", "let trackerLoad", "let trackerPoll", "const TRACKER_CLOSED_KEY",
+  "const TRACKER_TREE_OPEN", "const TRACKER_POLL_MS", "const relative", "const dayWords"].map(statement));
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
@@ -62,7 +80,11 @@ const composer = new Element("textarea");
 composer.id = "composer-input";
 const draftIssue = new Element("input");
 draftIssue.id = "plan-draft-issue";
-document.body.append(composer, draftIssue);
+// The rest of the page, behind the dialog.
+const pageMain = new Element("main");
+pageMain.id = "page-main";
+pageMain.append("Tasks");
+document.body.append(pageMain, composer, draftIssue);
 const dialog = $("#tracker-items-dialog");
 $("#tracker-items-close").addEventListener("click", () => dialog.close());
 page.wireTrackerItems();
@@ -153,7 +175,7 @@ const menuItem = (button, text) => {
 async function open(make = board, tasks = []) {
   sandbox.state.tasks = tasks;
   answer = (r) => {
-    assert.equal(r.path, "/api/tracker/items");
+    assert.match(r.path, /^\/api\/tracker\/items\?state=open&closed=(true|false)&depth=1$/);
     return { body: make() };
   };
   await page.openTrackerItems();
@@ -388,12 +410,13 @@ async function actionCases() {
   assert.equal(sent.issue, "#830");
   assert.ok(sent.text.includes("- #838 Run (open), needs #836 (open), #834 (closed) and #13 (merged)"), sent.text);
 
-  // An error shows in the dialog in the agent's words.
+  // An error shows in the dialog in the agent's words, over the list read last, which stays.
   answer = () => ({ status: 502, body: { error: "gh isn't signed in" } });
   await page.openTrackerItems();
-  const shown = list.querySelector(".form-error");
+  const shown = $("#tracker-items-error");
   assert.equal(shown.getAttribute("role"), "alert");
   assert.equal(shown.textContent, "gh isn't signed in");
+  assert.ok(row("#830"), "the list read last stays");
 }
 
 async function subCases() {
@@ -584,6 +607,352 @@ async function claimCases() {
   card.remove();
 }
 
+// ---------- loading: the list kept between opens, pages as they arrive ----------
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+const minutesAgo = (n) => new Date(Date.now() - n * 60_000).toISOString();
+/// GET /api/tracker/items' answer from the items the agent keeps (src/tracker/cache.rs).
+const cached = (items, readAt, extra = {}) => ({
+  board: { title: "Roadmap" }, repo: "acme/app", notes: [], items, next: null, read_at: readAt, more: false,
+  refreshing: false, refresh_error: null, ...extra,
+});
+const fresh = () => $("#tracker-items-fresh").textContent;
+const errorLine = () => $("#tracker-items-error").textContent;
+const titles = () => list.querySelectorAll(".tracker-item-title").map((t) => t.textContent);
+/// An answer the test gives when it says (release), to see the dialog while it waits.
+const held = () => {
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+};
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+/// Runs the timers the page set, and waits for what they do.
+async function tick() {
+  const due = [...timers.values()];
+  timers.clear();
+  for (const fn of due) await fn();
+}
+/// Forgets every list Board items kept, closes it, and its switch is off.
+function reset() {
+  if (dialog.open) dialog.close();
+  vm.runInContext("trackerKept.clear(); trackerBoard = null;", sandbox);
+  timers.clear();
+  asked.length = 0;
+  stored.set("p2pagents-board-closed", "hidden");
+  sandbox.state.tasks = [];
+}
+/// The dialog and the page behind it still show: the dialog is open with something in its
+/// list, and the page's own content is there.
+function notBlank(what) {
+  assert.ok(dialog.open, `${what}: the dialog stays open`);
+  assert.ok(list.children.length > 0 && list.textContent.trim(), `${what}: the list isn't blank`);
+  assert.ok(document.body.children.includes(pageMain) && !pageMain.hidden && pageMain.textContent === "Tasks",
+    `${what}: the page stays`);
+}
+
+async function pageCases() {
+  // A first load with nothing kept: the agent answers with the first page and says more are
+  // coming; the dialog shows those at once and asks again until the last page is read.
+  reset();
+  const readAt = minutesAgo(1);
+  const first = cached([item(1401, "First page"), item(1402, "Also first")], readAt, { more: true });
+  const last = cached([...first.items, item(1403, "Second page", { status: "Done" })], readAt);
+  const answers = [first, last];
+  answer = (r) => {
+    assert.equal(r.path, "/api/tracker/items?state=open&closed=false&depth=1");
+    return { body: answers.shift() };
+  };
+  await page.openTrackerItems();
+  assert.deepEqual(titles(), ["#1401 First page", "#1402 Also first"]);
+  assert.equal($("#tracker-items-desc").textContent, "2 open items on Roadmap.");
+  assert.equal(fresh(), `Updated ${rtf.format(-1, "minute")} · more items coming…`);
+  const time = $("#tracker-items-fresh time");
+  assert.equal(time.getAttribute("datetime"), new Date(Date.parse(readAt)).toISOString());
+  assert.equal(time.getAttribute("title"), vm.runInContext(`stamp(${Date.parse(readAt)})`, sandbox));
+  assert.equal(list.getAttribute("aria-busy"), "true");
+  assert.equal(timers.size, 1, "it asks again for the next pages");
+
+  await tick();
+  assert.deepEqual(titles(), ["#1401 First page", "#1402 Also first", "#1403 Second page"]);
+  assert.equal($("#tracker-items-desc").textContent, "3 open items on Roadmap.");
+  assert.equal(fresh(), `Updated ${rtf.format(-1, "minute")}`);
+  assert.equal(list.getAttribute("aria-busy"), null);
+  assert.equal(timers.size, 0, "it stops asking once the last page is read");
+  assert.equal(asked.length, 2);
+
+  // Closing the dialog stops asking: an answer that comes after isn't shown.
+  answer = () => ({ body: cached([item(1401, "First page")], readAt, { more: true }) });
+  vm.runInContext("loadTrackerItems()", sandbox);
+  dialog.close();
+  await settle();
+  assert.equal(timers.size, 0);
+}
+
+async function keptCases() {
+  // The first open reads the list; the second shows it at once, with when it was read and
+  // that it is refreshing, then swaps in the new list when the agent has it.
+  reset();
+  answer = () => ({ body: cached([item(1501, "Old title"), item(1502, "Stays")], minutesAgo(3)) });
+  await page.openTrackerItems();
+  assert.equal(fresh(), `Updated ${rtf.format(-3, "minute")}`);
+  dialog.close();
+
+  let wait = held();
+  answer = () => wait.promise;
+  const opening = page.openTrackerItems();
+  await settle();
+  assert.deepEqual(titles(), ["#1501 Old title", "#1502 Stays"], "the last list shows at once");
+  assert.equal(fresh(), `Updated ${rtf.format(-3, "minute")} · refreshing…`);
+  assert.equal(asked.at(-1), "/api/tracker/items?state=open&closed=false&depth=1");
+  notBlank("a second open");
+
+  // The agent answers from what it keeps while its refresh runs: the dialog asks again.
+  wait.release({ body: cached([item(1501, "Old title"), item(1502, "Stays")], minutesAgo(3), { refreshing: true }) });
+  await opening;
+  assert.deepEqual(titles(), ["#1501 Old title", "#1502 Stays"]);
+  assert.equal(fresh(), `Updated ${rtf.format(-3, "minute")} · refreshing…`);
+  assert.equal(timers.size, 1);
+
+  // The refresh brings the change: the new list takes the old one's place.
+  wait = held();
+  answer = () => wait.promise;
+  const asking = tick();
+  await settle();
+  assert.deepEqual(titles(), ["#1501 Old title", "#1502 Stays"], "the old list stays while it asks");
+  wait.release({ body: cached([item(1501, "New title"), item(1502, "Stays"), item(1503, "Added")], minutesAgo(1)) });
+  await asking;
+  assert.deepEqual(titles(), ["#1501 New title", "#1502 Stays", "#1503 Added"]);
+  assert.equal(fresh(), `Updated ${rtf.format(-1, "minute")}`);
+  assert.equal(timers.size, 0);
+
+  // What had focus in the list keeps it when a new list comes.
+  const link = row("#1502").querySelector("a");
+  link.focus();
+  answer = () => ({ body: cached([item(1502, "Stays"), item(1504, "Another")], minutesAgo(0)) });
+  await vm.runInContext("loadTrackerItems()", sandbox);
+  assert.deepEqual(titles(), ["#1502 Stays", "#1504 Another"]);
+  assert.notEqual(row("#1502").querySelector("a"), link);
+  assert.equal(document.activeElement, row("#1502").querySelector("a"));
+}
+
+async function blankCases() {
+  // A first load with nothing kept says it is loading, and the page behind stays.
+  reset();
+  let wait = held();
+  answer = () => wait.promise;
+  const opening = page.openTrackerItems();
+  await settle();
+  assert.equal(list.textContent, "Loading board items…");
+  assert.equal(fresh(), "Reading the board…");
+  notBlank("a first load");
+  wait.release({ body: cached([item(1601, "Shown"), item(1602, "Parent", { children: [sub(1603, "Child")] })], minutesAgo(2)) });
+  await opening;
+  assert.deepEqual(titles(), ["#1601 Shown", "#1602 Parent"]);
+
+  // Turning Show closed sub-issues on keeps the list while it asks for closed ones.
+  wait = held();
+  answer = () => wait.promise;
+  closedSwitch.checked = true;
+  const switching = fire(closedSwitch, "change");
+  await settle();
+  assert.deepEqual(titles(), ["#1601 Shown", "#1602 Parent"]);
+  assert.equal(fresh(), `Updated ${rtf.format(-2, "minute")} · refreshing…`);
+  notBlank("the switch");
+  wait.release({ body: cached([item(1601, "Shown"), item(1602, "Parent", { children: [sub(1603, "Child"), done(1604, "Gone")] })], minutesAgo(0), { refreshing: true }) });
+  await switching;
+  assert.ok(outline(treeOf("#1602")).includes("#1604 Gone | closed"));
+
+  // An error while refreshing shows over the list, which stays.
+  answer = () => ({ status: 502, body: { error: "GitHub is down" } });
+  await tick();
+  assert.equal(errorLine(), "GitHub is down");
+  assert.equal($("#tracker-items-error").getAttribute("role"), "alert");
+  assert.deepEqual(titles(), ["#1601 Shown", "#1602 Parent"]);
+  notBlank("an error");
+
+  // So does a refresh the agent couldn't make, in its words.
+  answer = () => ({ body: cached([item(1601, "Shown"), item(1602, "Parent")], minutesAgo(5), { refresh_error: "rate limited" }) });
+  await vm.runInContext("loadTrackerItems()", sandbox);
+  assert.equal(errorLine(), "Couldn't refresh the list: rate limited");
+  notBlank("a refresh error");
+
+  // A first load that fails says so in the dialog, which isn't blank.
+  reset();
+  answer = () => ({ status: 400, body: { error: "this agent has no tracker" } });
+  await page.openTrackerItems();
+  assert.equal(errorLine(), "this agent has no tracker");
+  assert.equal(list.textContent, "No items read.");
+  notBlank("a failed first load");
+}
+
+async function shownFilterCases() {
+  // The filter works on the items shown, at once, asking nothing, while more pages come; the
+  // items that come later are filtered the same.
+  reset();
+  const readAt = minutesAgo(1);
+  answer = () => ({ body: cached([item(1701, "Alpha one"), item(1702, "Beta")], readAt, { more: true }) });
+  await page.openTrackerItems();
+  const before = asked.length;
+  answer = () => assert.fail("filtering asks the agent nothing");
+  await setFilter("alpha");
+  assert.deepEqual(titles(), ["#1701 Alpha one"]);
+  assert.equal($("#tracker-items-status").textContent, "1 item matches the filter.");
+  await setFilter("#1702");
+  assert.deepEqual(titles(), ["#1702 Beta"]);
+  await setFilter("alpha");
+  assert.equal(asked.length, before);
+
+  answer = () => ({ body: cached([item(1701, "Alpha one"), item(1702, "Beta"), item(1703, "Alpha two"), item(1704, "Gamma")], readAt) });
+  await tick();
+  assert.equal(filter.value, "alpha");
+  assert.deepEqual(titles(), ["#1701 Alpha one", "#1703 Alpha two"]);
+  assert.equal($("#tracker-items-status").textContent, "2 items match the filter.");
+  await setFilter("");
+  assert.deepEqual(titles(), ["#1701 Alpha one", "#1702 Beta", "#1703 Alpha two", "#1704 Gamma"]);
+}
+
+// A board read one level deep: #1800's first-level sub-issues #1801 has sub-issues not read
+// yet (one open, one closed), and #1850's tree is too big to start open.
+const shallow = () => cached([
+  item(1800, "Epic", {
+    id: "I_1800", sub_issues: [0, 2],
+    children: [sub(1801, "Parser", { id: "I_1801", status: "In progress", more_children: 2, more_closed: 1 }), sub(1802, "Run", { id: "I_1802" })],
+  }),
+  item(1801, "Parser", { id: "I_1801", status: "In progress", parent: 1800 }),
+  item(1802, "Run", { id: "I_1802", parent: 1800, status: null, needs: [need(1801)] }),
+  item(1803, "Parse needs", { id: "I_1803", status: "Todo", parent: 1801 }),
+  item(1850, "Big", {
+    id: "I_1850", sub_issues: [0, 6],
+    children: [1851, 1852, 1853, 1854, 1855, 1856].map((n) => sub(n, `Part ${n}`, { id: `I_${n}`, more_children: n === 1851 ? 1 : 0 })),
+  }),
+], minutesAgo(0));
+/// GET /api/tracker/items/tree's answer for issue `id`: three levels down, closed ones too
+/// when asked.
+const treeAnswer = (id, closed) => {
+  if (id === "I_1800") {
+    const kids = [sub(1803, "Parse needs", { id: "I_1803" }), ...(closed ? [done(1804, "Parse trees", { id: "I_1804", status: null })] : [])];
+    return {
+      children: [sub(1801, "Parser", { id: "I_1801", children: kids, more_closed: closed ? 0 : 1, more_children: closed ? 0 : 1 }), sub(1802, "Run", { id: "I_1802" })],
+      more_children: 0, more_closed: 0, notes: [],
+    };
+  }
+  return {
+    children: [1851, 1852, 1853, 1854, 1855, 1856].map((n) => sub(n, `Part ${n}`, { id: `I_${n}`, children: n === 1851 ? [sub(1857, "Deep part")] : [] })),
+    more_children: 0, more_closed: 0, notes: ["1 sub-issue's own were cut"],
+  };
+};
+/// Answers the board (`shallow`) and its trees, as Show closed sub-issues asks.
+function shallowBoard() {
+  answer = (r) => {
+    const at = new URL(r.path, "http://agent");
+    if (at.pathname === "/api/tracker/items/tree") {
+      return { body: treeAnswer(at.searchParams.get("id"), at.searchParams.get("closed") === "true") };
+    }
+    assert.equal(at.pathname, "/api/tracker/items");
+    return { body: shallow() };
+  };
+}
+const treeAsks = () => asked.filter((p) => p.startsWith("/api/tracker/items/tree"));
+/// The button in item `n`'s tree that reads the sub-issues not read yet.
+const showMore = (n) => treeOf(n).querySelectorAll("button").find((b) => b.textContent.startsWith("Show "));
+
+async function treeReadCases() {
+  // One level is read: what is under a first-level sub-issue is read when its tree opens.
+  reset();
+  shallowBoard();
+  await page.openTrackerItems();
+  assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=false&depth=1"]);
+  assert.ok(!treeOf("#1800").hidden, "a small tree starts open, read one level deep");
+  assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  Show 1 more sub-issue", "#1802 Run | open · needs #1801",
+    "1 closed hidden"]);
+  const more = treeOf("#1800").querySelector('button[aria-label="Show 1 more sub-issue of #1801"]');
+  assert.equal(more.getAttribute("title"), "Reads them from GitHub");
+  assert.ok(treeOf("#1850").hidden);
+  assert.deepEqual(treeAsks(), [], "no tree is read before it opens");
+
+  // Show 1 more sub-issue reads the item's tree three levels down; its sub-issues get their
+  // board status from their own items.
+  await fire(more, "click");
+  assert.deepEqual(treeAsks(), ["/api/tracker/items/tree?id=I_1800&closed=false"]);
+  assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  #1803 Parse needs | Todo", "#1802 Run | open · needs #1801", "1 closed hidden"]);
+
+  // Opening a big tree reads it, saying so in its row; its notes show in the row too.
+  let wait = held();
+  answer = (r) => {
+    assert.equal(r.path, "/api/tracker/items/tree?id=I_1850&closed=false");
+    return wait.promise;
+  };
+  const opening = fire(toggleOf("#1850"), "click");
+  await settle();
+  assert.ok(!treeOf("#1850").hidden);
+  assert.ok(row("#1850").querySelectorAll("p").some((p) => p.textContent === "Reading its sub-issues…"));
+  wait.release({ body: treeAnswer("I_1850", false) });
+  await opening;
+  assert.ok(outline(treeOf("#1850")).includes("  #1857 Deep part | open"));
+  assert.ok(row("#1850").querySelectorAll("p").some((p) => p.textContent === "1 sub-issue's own were cut"));
+  assert.ok(!row("#1850").querySelectorAll("p").some((p) => p.textContent === "Reading its sub-issues…"));
+  // Closing and opening it again reads nothing more.
+  await fire(toggleOf("#1850"), "click");
+  await fire(toggleOf("#1850"), "click");
+  assert.equal(treeAsks().length, 2);
+
+  // A tree that can't be read says why in its row, and its button stays to try again.
+  reset();
+  shallowBoard();
+  await page.openTrackerItems();
+  answer = () => ({ status: 502, body: { error: "GitHub is down" } });
+  await fire(showMore("#1800"), "click");
+  assert.equal(row("#1800").querySelector(".form-error").textContent, "GitHub is down");
+  assert.ok(treeOf("#1800").querySelector('button[aria-label="Show 1 more sub-issue of #1801"]'));
+
+  // Plan it on an item read one level deep reads its tree first, and plans the whole of it.
+  shallowBoard();
+  await fire(row("#1800").querySelector('button[aria-label="Plan #1800"]'), "click");
+  assert.equal(treeAsks().at(-1), "/api/tracker/items/tree?id=I_1800&closed=false");
+  assert.ok(!dialog.open);
+  assert.deepEqual(composer.value.split("\n").filter((l) => !l.startsWith("//")), [
+    "track: #1800",
+    "i1803 #any:app issue=#1803 Parse needs",
+    "i1802 after i1803 #any:app issue=#1802 Run",
+  ]);
+}
+
+async function closedAskCases() {
+  // Closed sub-issues are asked for only while Show closed sub-issues is on: the list and
+  // the trees it reads say so, and nothing asks for them while it is off.
+  reset();
+  shallowBoard();
+  await page.openTrackerItems();
+  await fire(showMore("#1800"), "click");
+  assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=false&depth=1", "/api/tracker/items/tree?id=I_1800&closed=false"]);
+
+  asked.length = 0;
+  await setClosed(true);
+  assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=true&depth=1"]);
+  // The tree read without closed ones is read again with them as it opens.
+  assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  #1803 Parse needs | Todo", "  Show 1 more sub-issue", "#1802 Run | open · needs #1801"]);
+  await fire(showMore("#1800"), "click");
+  assert.equal(asked.at(-1), "/api/tracker/items/tree?id=I_1800&closed=true");
+  assert.ok(outline(treeOf("#1800")).includes("  #1804 Parse trees | closed"));
+
+  // Off again: the list kept without closed ones shows, and what it asks leaves them out.
+  asked.length = 0;
+  await setClosed(false);
+  await fire(toggleOf("#1850"), "click");
+  assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=false&depth=1", "/api/tracker/items/tree?id=I_1850&closed=false"]);
+
+  // The switch is remembered: the next open asks for closed ones only if it was left on.
+  await setClosed(true);
+  dialog.close();
+  asked.length = 0;
+  await page.openTrackerItems();
+  assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=true&depth=1"]);
+  assert.ok(asked.every((p) => p.includes("closed=true")));
+  await setClosed(false);
+  stored.set("p2pagents-board-closed", "hidden");
+}
+
 const sections = {
   shown: async () => {
     await treeCases();
@@ -594,6 +963,12 @@ const sections = {
   subs: subCases,
   units: unitCases,
   claims: claimCases,
+  pages: pageCases,
+  kept: keptCases,
+  blank: blankCases,
+  filter: shownFilterCases,
+  trees: treeReadCases,
+  closed: closedAskCases,
 };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
