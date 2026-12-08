@@ -4874,6 +4874,44 @@
         "lib::pulls::a_merged_pull_request_says_which_ci_checks_decided_for_checks_that_fail_anyway",
         "pull_updates::a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it"
       ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-TWO-CHAINS-1499",
+      "area": "ui",
+      "claim": "The Plans view (issue #1499) draws a fake state of the boss's plans (tests/plans_graph.test.cjs): two chains of plans that wait for each other's issues, the second with plan 668, which waits for two issues, #1402 of its own chain and #1397 of the first; side plans, one of them paused; a plan whose pull request waits for CI; a plan that merged 3 hours ago and one that ended two days ago; and plans 761 and 762, held by #1053, an issue that stayed open after plan 640, which worked on it, merged, and that no plan works on now. Its graph (ui/plans-graph.js) works out, and the view (ui/plans-view.js) draws, a card for each of the 16 plans running, waiting or paused or that ended in the last day (not the one that ended two days ago) and one for #1053. Each plan's card has its id, title and issue (a link that opens a new tab); its status as an icon, a stripe and words saying when it started, or when and how it ended (an ended plan's card dimmed); its progress, a strip with a segment per step in plan order in its status's color as the plan view's cards show it (a pull request step that only waits for CI is waiting), with its steps counted by status in words (\"3 steps: 1 done, 1 running, 1 waiting\"); and its running steps, each naming the peer it runs on (\"impl: running on belton-devbox\"). An arrow goes from a plan to each plan that waits for it, one per wait, 11 in all, in wait order, each saying what it waits for as the plan's card in Tasks words it and ending at its label, the line of the card it goes to that says so (\"Waits for #1399 to merge\"): plan 668 gets two, from plans 743 and 659, ending at its two lines in its wait order, and the two chains join in one. #1053's card is flagged as holding its chain (\"#1053: open, and no plan works on it\", \"Holds its chain: plans 761 and 762\", \"Plan 640 worked on it\"), with a dashed arrow to plan 761's line, and 761 and 762, and no other plan, say \"Held by wait: #1053\". Over the plans, a row of the peers shows the four running steps on the two peers that run them, the same peers those plans' cards name, each peer's free slots (\"2 of 4 slots free · 1 queued\"), a paused peer as paused, and an older peer that says nothing of its load with its slots unknown.",
+      "tests": [
+        "ui::the_plans_graph_has_a_node_per_plan_with_its_progress_and_its_running_steps_peers",
+        "ui::the_plans_graph_draws_an_arrow_per_wait_in_wait_order_saying_what_it_waits_for",
+        "ui::a_wait_no_plan_will_meet_is_a_node_of_its_own_flagged_as_holding_its_chain",
+        "ui::the_plans_graph_lists_each_peer_with_the_plan_steps_it_runs_and_its_free_slots",
+        "ui::the_plans_view_draws_a_card_per_plan_with_its_progress_strip_and_its_running_steps_peers",
+        "ui::the_plans_view_draws_an_arrow_per_wait_in_wait_order_ending_at_its_label",
+        "ui::the_plans_view_flags_each_wait_no_plan_will_meet_on_a_card_of_its_own",
+        "ui::the_plans_view_draws_a_row_of_the_peers_with_the_plan_steps_they_run_and_their_free_slots"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-START-NOW-1499",
+      "area": "ui",
+      "claim": "Start now on a plan's card in the Plans view (issue #1499), offered while waits hold the plan as Start without waiting is on its card in Tasks, first asks, over the Plans view, naming what the plan waits for as its card says it: \"Start plan 668 now?\" and \"Plan 668 (Plan graph) waits for #1402 to merge and #1397 to merge. Start now drops those waits: its steps that haven't started run as soon as they can. Its steps already done or running stay as they are.\" (\"that wait\" for a plan that waits for one). It sends nothing while it asks, nor once declined with Cancel or Escape, which leave the Plans view open, Cancel with the focus back on Start now. Confirmed, it sends DELETE /api/plans/{id}/waits, the request Start without waiting on the plan's card in Tasks sends, and says so while it runs (\"Starting…\", aria-disabled, in Tasks too), the focus staying on it. The agent's answer shows, and once the plan's waits are dropped, Start now is gone and the focus is on the plan's card.",
+      "tests": [
+        "ui::start_now_on_a_plans_card_asks_naming_its_waits_then_drops_them",
+        "ui::the_plans_view_pauses_and_resumes_a_plan_with_the_requests_its_tasks_card_sends"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-READABLE-1499",
+      "area": "ui",
+      "claim": "The Plans view (issue #1499) reads at 760, 1440 and 1920 px, as the plan view's cases check it, on the fake state of two chains and on one with seven waits no plan will meet: drawn at 100%, as wide as its view and never shrunk; no text under 12 px, each line inside its card and none cut short, each card as tall as its lines; no card or heading overlapping another; every arrow straight lines through the gaps only, from its plan's card to its label; the chains reading left to right and wrapping onto rows like the plan view's steps (six places a row at 1440 px, three at 760 and eight at 1920), the peers' row wrapping too; and each card's buttons targets at least 24 px square inside it, under its lines, overlapping nothing, wrapping onto a second row when they don't fit side by side. It is used by keyboard and named for screen readers as the plan view is. The Plans button opens it with the focus on its first card, and Escape or Close closes it with the focus back on the button. Tab goes through the peers, then the plans chain by chain, each plan's card, its issue and its buttons; Right follows an arrow to a plan that waits for this one and Left goes back to the one it waits for, Up and Down move in a stack and Left and Right along the peers' row, Home and End go to the first and last cards, + zooms in, − never below 100%, and 0 goes back to 100%. Enter, Space or a click on a plan's card opens its plan view with the focus on its first step, and Escape there brings the focus back to the card; Enter, Space or a click presses a button. Drawn again as the plans move on, the focus stays on its card, link or button, or goes to the card once its button is gone. Every card and button is named: a plan's card says what it shows in sentences and that it opens its plan view, a wait's and a peer's card (images) what they show, each arrow is said in the name of the card it goes to with where it comes from (\"Waits for #1399 to merge, from plan 752\"), the progress strip and the arrows are hidden from screen readers, each issue's link says it opens a new tab, and each button says what it does to its plan (\"Start plan 743 now\") and when its request runs (\"Pausing plan 752…\", aria-disabled).",
+      "tests": [
+        "ui::the_plans_view_reads_at_760_1440_and_1920_px_with_nothing_overlapping_or_under_12_px",
+        "ui::the_plans_view_reads_chains_left_to_right_and_puts_independent_plans_side_by_side",
+        "ui::the_plans_view_draws_a_row_of_the_peers_with_the_plan_steps_they_run_and_their_free_slots",
+        "ui::the_plans_view_moves_along_its_arrows_by_keyboard_and_keeps_focus_when_drawn_again",
+        "ui::the_plans_views_cards_and_buttons_are_reached_by_keyboard_and_named_as_the_plan_views",
+        "ui::the_plans_button_in_tasks_opens_the_plans_view_and_a_plans_card_opens_its_plan_view",
+        "ui::the_plans_view_draws_a_card_per_plan_with_its_progress_strip_and_its_running_steps_peers"
+      ]
     }
   ]
 }

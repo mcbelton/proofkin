@@ -2125,9 +2125,66 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 /* An evidence run's graph, over its report: its view's box no taller than the graph it replaced,
    so the report keeps its room under it. */
 .run-graph .pg-canvas, .run-graph .pg-table-box { max-height: clamp(240px, 52vh, 640px); }
+/* The Plans view (ui/plans-view.js, #1499): drawn as the plan graph is, its cards, their stripes,
+   icons and words, its arrows, zoom and legend with the .pg-* rules above, and what only it has:
+   the headings of its peers' row and of its plans; the lines its arrows end at, which say what a
+   plan waits for, in the text's color (muted once met or not waited for); each plan's progress
+   strip, a segment per step in its status's color as the cards' stripes are (one not started
+   yet only outlined); an ended plan dimmed, on the inset color, outlined dashed, its words muted
+   (still AA); a wait no plan will meet flagged in the warning color; and its arrows, one per
+   wait: solid, a met wait's dotted, and one from a wait no plan will meet dashed in the warning
+   color. */
+.pv-svg .pv-head { fill: var(--text); }
+.pv-svg .pv-wait { fill: var(--text); }
+.pv-svg .pv-wait[data-state="met"], .pv-svg .pv-wait[data-state="dropped"] { fill: var(--muted); }
+.pv-seg { fill: var(--surface); stroke: var(--muted); stroke-width: 1; }
+.pv-seg[data-status="done"] { fill: var(--success); stroke: var(--success); }
+.pv-seg[data-status="failed"] { fill: var(--danger); stroke: var(--danger); }
+.pv-seg[data-status="running"] { fill: var(--accent); stroke: var(--accent); }
+.pv-seg[data-status="paused"] { fill: var(--warn); stroke: var(--warn); }
+.pv-seg[data-status="resumed"] { fill: var(--info); stroke: var(--info); }
+.pv-seg[data-status="skipped"], .pv-seg[data-status="cancelled"] { fill: var(--muted); stroke: var(--muted); }
+.pv-node[data-ended="true"] .pg-box { fill: var(--surface-2); stroke-dasharray: 5 4; }
+.pv-svg .pv-node[data-ended="true"] text { fill: var(--muted); }
+.pv-node[data-flagged="true"] .pg-box { stroke: var(--warn); stroke-width: 2; }
+.pv-node[data-flagged="true"] .pg-bar { fill: var(--warn); }
+.pg-icon[data-status="held"] { color: var(--warn); }
+.pv-svg .pv-held { fill: var(--warn); }
+.pv-node[data-kind="peer"] .pg-box { fill: var(--surface-2); }
+.pv-node:focus-visible .pg-box, .pv-node:focus .pg-box { stroke: var(--focus); stroke-width: 3; stroke-dasharray: none; }
+.pv-edge { stroke-width: 2; }
+.pv-edge[data-state="met"] { stroke-dasharray: 1 5; stroke-linecap: round; }
+.pv-edge[data-flagged] { stroke: var(--warn); stroke-dasharray: 6 4; }
+.pv-arrowhead-held { fill: var(--warn); }
+.pv-swatch {
+  display: inline-block; width: 16px; height: 10px; box-sizing: border-box;
+  border: 1.5px dashed var(--muted); border-radius: 2px; background: var(--surface-2);
+}
+/* A plan card's buttons in the page (Pause plan or Resume plan, Start now): drawn as the page's
+   small buttons are, each a target 24 px tall at least, its words in the text's color, muted
+   (and aria-disabled) while its request runs; dimmed with their card while another is traced. */
+.pv-act { cursor: pointer; outline: none; }
+.pv-act-box { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
+.pv-act:hover .pv-act-box { fill: var(--surface-2); stroke: var(--muted); }
+.pv-act:focus-visible .pv-act-box, .pv-act:focus .pv-act-box { stroke: var(--focus); stroke-width: 3; }
+.pv-svg .pv-act-text { fill: var(--text); }
+.pv-act[aria-disabled="true"] { cursor: default; }
+.pv-svg .pv-act[aria-disabled="true"] .pv-act-text { fill: var(--muted); }
+.pv-acts { transition: opacity .12s; }
+.pv-svg[data-tracing] .pv-acts:not([data-lit]) { opacity: 0.4; }
+/* The Plans button's dialog (#1499), as View graph's: it uses the window, up to about 1400 px wide
+   and as tall as a dialog may be, and the view's canvas fills the height its heading and
+   description leave, scrolling in itself, never shrunk to a sliver: in a window too short, the
+   dialog's body scrolls instead. */
+#plans-dialog { width: min(1400px, calc(100vw - 32px)); }
+#plans-dialog .dialog-body { overflow-y: auto; overscroll-behavior: contain; }
+#plans-dialog-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+#plans-dialog-view .pv { flex: 1 1 auto; min-height: 0; }
+#plans-dialog-view .pv-canvas { flex: 1 1 0; min-height: 200px; max-height: none; }
 @media (prefers-reduced-motion: reduce) {
   .pg-node[data-status="running"] .pg-bar { animation: none; }
   .pg-node, .pg-edges .pg-edge { transition: none; }
+  .pv-acts { transition: none; }
 }
 @media (forced-colors: active) {
   .pg-box, .pg-part-box { fill: Canvas; stroke: CanvasText; }
@@ -2153,6 +2210,17 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .ptl-bar, .ptl-bar[data-status] { forced-color-adjust: none; background: CanvasText; }
   .ptl-wait { forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; }
   .ptl-now { forced-color-adjust: none; background: Highlight; }
+  .pv-seg, .pv-seg[data-status] { fill: Canvas; stroke: CanvasText; }
+  .pv-seg[data-status]:not([data-status="waiting"]) { fill: CanvasText; }
+  .pv-svg .pv-node[data-ended="true"] text, .pv-svg .pv-held { fill: CanvasText; }
+  .pv-node[data-flagged="true"] .pg-box, .pv-edge[data-flagged] { stroke: CanvasText; }
+  .pv-node[data-flagged="true"] .pg-bar, .pv-arrowhead-held { fill: CanvasText; }
+  .pv-node:focus .pg-box { stroke: Highlight; }
+  .pv-swatch { border-color: CanvasText; }
+  .pv-act-box { fill: ButtonFace; stroke: ButtonText; }
+  .pv-svg .pv-act-text { fill: ButtonText; }
+  .pv-act:focus .pv-act-box { stroke: Highlight; }
+  .pv-svg .pv-act[aria-disabled="true"] .pv-act-text { fill: GrayText; }
 }
 #plan-draft-status:empty,
 #plan-draft-list-error:empty { display: none; }

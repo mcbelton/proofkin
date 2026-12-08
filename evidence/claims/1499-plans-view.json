@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLANS-VIEW-CARDS-1499",
+      "area": "ui",
+      "claim": "The Plans view (ui/plans-view.js, issue #1499, served and loaded after the plan view's layout, the plan graph and the Plans view's graph) draws its graph as the plan view draws a plan's steps: a card per plan running, waiting or paused and per plan that ended in the last day, and one per wait no plan will meet; each plan's card with its id, title and issue (a link that opens a new tab), its status as an icon, a stripe and words saying when it started or when and how it ended (an ended plan's card dimmed), a progress strip with a segment per step in its status's color and its steps counted by status in words, and its running steps each naming its peer. Over the plans, a row of the squad's peers, each with its state, the plan steps it runs now and its free slots.",
+      "tests": [
+        "ui::the_plans_view_draws_a_card_per_plan_with_its_progress_strip_and_its_running_steps_peers",
+        "ui::the_plans_view_draws_a_row_of_the_peers_with_the_plan_steps_they_run_and_their_free_slots",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-ARROWS-1499",
+      "area": "ui",
+      "claim": "In the Plans view (issue #1499) an arrow goes from a plan to each plan that waits for it, one per wait, in wait order, through the gaps between the cards only, and ends at its label: the line of the card it goes to that says what that plan waits for (\"Waits for #1399 to merge\"). A met wait's arrow is dotted; a dropped wait has none. Each wait no plan will meet is a card of its own, flagged as holding its chain, with a dashed arrow to each plan it holds, and the plans it holds, directly or through the plans they wait for, say what holds them. A wait on an open issue whose plan failed or was cancelled is flagged as one no plan works on, its card naming the plan that worked on it.",
+      "tests": [
+        "ui::the_plans_view_draws_an_arrow_per_wait_in_wait_order_ending_at_its_label",
+        "ui::the_plans_view_flags_each_wait_no_plan_will_meet_on_a_card_of_its_own"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-LAYOUT-1499",
+      "area": "ui",
+      "claim": "The Plans view (issue #1499) is laid out with the plan view's layout (ui/plan-layout.js, whose sideBySide option puts the steps no links join side by side): a chain of plans reads left to right and wraps onto rows like the plan view's steps, the plans of a layer that can run at once stacked, and independent plans sit side by side. At 760, 1440 and 1920 px it is drawn at 100% and never shrunk, with no text under 12 px and nothing overlapping, each card a focusable image named for screen readers and each arrow said in the name of the card it goes to, as in the plan view. Tab, the arrow keys and zoom (never under 100%) work as in the plan view, and the focus stays where it was as the view is drawn again.",
+      "tests": [
+        "ui::the_plans_view_reads_chains_left_to_right_and_puts_independent_plans_side_by_side",
+        "ui::the_plans_view_reads_at_760_1440_and_1920_px_with_nothing_overlapping_or_under_12_px",
+        "ui::the_plans_view_moves_along_its_arrows_by_keyboard_and_keeps_focus_when_drawn_again"
+      ]
+    }
+  ]
+}

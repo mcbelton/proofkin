@@ -3,8 +3,8 @@
 //! its table: its kind and who runs it, its model and reasoning effort and where they come
 //! from, the peer it runs on, its attempts, when it started, what it waited for and when, its
 //! checks, its pull request and why it failed. Each step also carries the plan as a whole:
-//! when it started and ended, and its `wait:` lines with the plans working on what they wait
-//! for.
+//! what it is about, when it started and ended, and its `wait:` lines with the plans working on
+//! what they wait for.
 
 use super::*;
 use crate::evidence::Evidence;
@@ -482,10 +482,14 @@ fn clip(text: &str) -> String {
     cut
 }
 
-/// What the plan view shows of a step's plan as a whole, on each of its steps: when it
-/// started and ended, and its `wait:` lines.
+/// What the plan view shows of a step's plan as a whole, on each of its steps: what it is
+/// about, when it started and ended, and its `wait:` lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PlanRunView {
+    /// What it is about, in a line (see [`crate::plan::waits::plan_title`]), as the Plans view
+    /// names it (#1499); none for a team run this agent leads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) title: String,
     /// When it started, and when it ended (none while it runs), by this agent's clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) started_ms: Option<u128>,
@@ -505,9 +509,19 @@ impl PlanRunView {
             ..Paused::default()
         };
         Self {
+            title: String::new(),
             started_ms: Some(at),
             ended_ms: None,
             waits: wait_lines(waits, &paused, |_| None, |_| None),
+        }
+    }
+
+    /// Plan `plan`'s, which starts at `at`: what it is about, and its `wait:` lines, none of
+    /// them looked at yet.
+    pub(super) fn of(plan: &Plan, at: u128) -> Self {
+        Self {
+            title: crate::plan::waits::plan_title(plan),
+            ..Self::starting(at, &plan.waits)
         }
     }
 
@@ -1168,5 +1182,31 @@ mod tests {
                 { "wait": "plan 700", "state": "met", "text": "plan 700 is done" },
             ])
         );
+    }
+
+    /// Each step of a plan carries what the plan is about, for the Plans view (#1499): its
+    /// about: line, else its first claim, else its first step's task, with when it started and
+    /// its wait: lines, none looked at yet.
+    #[test]
+    fn a_plans_steps_say_what_the_plan_is_about() {
+        let plan = |text: &str| Plan::parse(text).unwrap();
+        let about = plan(
+            "about: Plans  view\n  Every plan as one graph\nwait: #1393\n\
+             claim: C-1 It draws\na @w:app claims=C-1 verify=test Draw it",
+        );
+        assert_eq!(
+            serde_json::to_value(PlanRunView::of(&about, 5_000)).unwrap(),
+            json!({
+                "title": "Plans view",
+                "started_ms": 5_000,
+                "waits": [{ "wait": "#1393", "state": "waiting", "text": "Waiting for #1393" }],
+            })
+        );
+        let claimed = plan("claim: C-1 It draws the plans\na @w:app claims=C-1 verify=t Draw it");
+        assert_eq!(PlanRunView::of(&claimed, 1).title, "It draws the plans");
+        let unnamed = plan("a @w:app Lay the plans out\nb after a @w:app Draw");
+        let bare = PlanRunView::of(&unnamed, 1);
+        assert_eq!(bare.title, "Lay the plans out");
+        assert!(bare.waits.is_empty());
     }
 }

@@ -42,6 +42,7 @@ These are the same on each of its steps.
 
 | What the view shows | Where it is |
 | --- | --- |
+| What it is about | `plan_run.title`: its `about:` line, else its first claim, else its first step's task, in a line, as the [Plans view](https://github.com/mcbelton/proofkin/issues/1499) names it. A team run this agent leads has none. |
 | When it started and ended | `plan_run.started_ms` and `plan_run.ended_ms`. `ended_ms` is left out while it runs. |
 | Its `wait:` lines | `plan_run.waits`: its `wait:` lines, then the waits added with **Run after it**. Each is `{ wait, state, text, open, by }`. `wait` is what it waits for (`#12`, `owner/repo#12` or `plan 7`). `state` is `waiting`, `blocked` (it waits for its owner), `met`, or `dropped` (its owner started the plan without waiting). `text` is what the card says. `open` says, for an issue, whether GitHub said it's open. `by` is the plan running here that works on what it waits for, while the plan waits: the plan it names, or the run that resumed it, or for an issue a plan tracked on it or with a step that works on it. It is `{ plan, title, steps, done, failed }`. A run that resumes another waits for nothing, as that run did. |
 | What it changes alongside other work | `paused.overlaps`, as before. |
