@@ -1,16 +1,13 @@
 # Use Proofkin on your repository in 10 minutes
 
 This guide takes you from installing Proofkin to the first plan on your own repository. You
-sign in a model provider and GitHub, link your repository with the checks that prove the
-work, choose where the work runs, and say what you want to build. The lead then drafts the
-plan, and you approve it before anything runs.
+sign in a model provider and GitHub, add a digital worker to do the work, and connect your
+GitHub repository: Proofkin clones it on the worker, finds how to build, test and lint it,
+drafts its skill, finds its CI and offers a first plan, and asks for your OK before each
+change. Then you say what you want to build, and approve the plan before anything runs.
 
-The web UI's **Get started** page walks you through the same five steps. Each step says
-whether it's done or what's missing, with its action in place, and nothing is signed in,
-linked or chosen until you click. You can leave it and come back later. In a terminal,
-`proofkin start` does the same.
-
-This guide uses the profile name `me`. Use any name you like.
+This guide uses the profile name `me` and a digital worker named `builder`. Use any names
+you like.
 
 ## 1. Install (2 minutes)
 
@@ -28,7 +25,8 @@ Then install what the work uses:
 
 - **The GitHub CLI**, signed in to the account that can push to your repository:
   `winget install GitHub.cli` (or see [cli.github.com](https://cli.github.com)), then
-  `gh auth login`. Proofkin uses its sign-in; it never stores a GitHub token.
+  `gh auth login`. Proofkin uses its sign-in, and keeps no GitHub token in its files: a
+  token you give a repository goes to the OS credential store (see section 5).
 - **A model provider.** For Copilot, install the Copilot CLI (`winget install
   GitHub.Copilot` or `npm install -g @github/copilot`) and use a GitHub account with
   Copilot. For Claude or Codex, install Node.js 18 or later, then run `proofkin setup`.
@@ -44,10 +42,9 @@ proofkin auth login copilot --profile me --gh-user <your-github-login>
 ```
 
 For the others, use `proofkin auth login claude --profile me` or
-`proofkin auth login codex --profile me`. Get started's first step checks this the way
-`proofkin doctor` does.
+`proofkin auth login codex --profile me`.
 
-## 3. Open Get started (1 minute)
+## 3. Open the web UI and sign in to GitHub (1 minute)
 
 Start the agent with the web UI:
 
@@ -56,57 +53,165 @@ proofkin --name me --providers copilot --ui
 ```
 
 Open the link it prints (it ends with `#t=…`). While the agent has no linked repository or
-shared folder, **Get started** opens by itself. Later, **Get started** at the top of the page
-brings it back until its steps are done.
-
-## 4. Follow the steps (5 minutes)
+shared folder, **Get started** opens by itself. Each of its steps says whether it's done or
+what's missing, with its action in place, and nothing is signed in or linked until you
+click. Do its first two steps:
 
 1. **Sign in a model provider.** Done in section 2. For Copilot, the page can also sign in
    with an account of the GitHub CLI.
-2. **Sign in to GitHub.** Pick an account of the GitHub CLI. Proofkin needs the `repo`
-   scope to clone, push branches and open pull requests, and `workflow` to change GitHub
+2. **Sign in to GitHub.** Pick an account of the GitHub CLI. The workers push branches and
+   open pull requests with it, so it needs the `repo` scope, and `workflow` to change GitHub
    Actions workflows. If the account lacks either, **Grant** (such as **Grant workflow**)
-   asks GitHub for what it lacks with a one-time code.
-3. **Link a repository.** Type `owner/repo`, or search your repositories and pick one. You
-   can also share a folder on this machine instead. Add its checks, one `NAME=COMMAND` a
-   line, such as `test=cargo test` or `build=npm run build`. A step's work counts only once
-   its checks pass. **Link repository** clones it on this machine, with a worktree per
-   task. Starting from nothing? Choose **A new GitHub repository**: **New repository…**
-   makes one with your account from a starter (a Node, Python, Go or .NET service, a
-   static web app, or empty) with its checks and CI, and links it here. It says what it
-   will make, and nothing is created until you confirm.
-4. **Choose where work runs.** **Run work on this machine** uses this machine within its
-   limits, which the step shows. **Invite a worker…** opens the invite for another machine:
-   send it the `proofkin join` command it prints, and the worker sets up your folders and
-   runs their checks.
-5. **What do you want to build?** Describe it in your words. **Open in Develop** opens
-   Develop on your repository with your text in the message box. Send it, and the lead
-   drafts the first plan for you to approve.
+   asks GitHub for what it lacks with a one-time code. In a terminal:
+   `proofkin github login --gh-user <your-github-login> --profile me`.
 
-## Without questions, for scripts
+For a GitHub repository, leave Get started's next step, **Link a repository**, and connect
+it in section 5 instead. Get started counts only this agent's own folders, so its **Link a
+repository** step stays open once your workers have the repository. Leave the page whenever
+you like: **Get started** at the top brings it back.
 
-`proofkin start` does steps 2 to 4 in one command and asks nothing:
+## 4. Add a digital worker (1 minute)
+
+The repository is cloned on your **digital workers**: agents that work on your accounts,
+each with its own folders, checks and limits. In the web UI, **Digital workers** › **New
+worker** names one and picks what it runs on your sign-ins. In a terminal:
 
 ```powershell
-proofkin start --profile me --repo owner/repo --check test="cargo test" --check lint="cargo clippy"
+proofkin worker create builder --owner me --providers copilot --start-with-owner
 ```
 
-- If the profile has no GitHub account yet, it uses the GitHub CLI's active account on the
-  repository's host.
-- It links the repository with its checks. `--as NAME` gives the folder another name than
-  the repository's. A repository already linked is left as it is, so the command can run
-  again.
-- The work runs on this machine, unless the profile already has a worker.
-- It ends by printing each step, done (`OK`) or missing (`MISS`) with what to do.
+`--start-with-owner` starts it whenever your agent starts. To work on the repository with
+several workers, put them in a squad (`proofkin squad create`) and pick the squad below.
 
-Run `proofkin start --profile me` in a terminal to answer the steps one question at a time.
-Without a terminal, it only prints them. To start from a new repository instead,
-`proofkin repo create NAME --starter node --profile me` makes it on GitHub from a starter
-and links it with its checks (see
-[New repository](../README.md#new-repository-starting-an-app)).
+## 5. Connect your repository (5 minutes)
+
+On **Settings** › **GitHub**, choose **Connect a repository**. Give it:
+
+- **The repository's URL**: `https://github.com/owner/repo`,
+  `git@github.com:owner/repo.git` or `owner/repo`. GitHub Enterprise Server works too.
+  Azure DevOps repositories are refused for now.
+- **The account it uses.** Once you give the URL, the dialog offers the accounts its host
+  takes (see [Repository accounts](repository-accounts.md)):
+  - **gh auth**: an account the GitHub CLI signed in on that host. gh keeps its token, and
+    Proofkin asks gh for it each time, keeping nothing itself.
+  - **A token** you give. It goes to the OS credential store (Windows Credential Manager,
+    macOS Keychain, Linux Secret Service) and is never written to the profile's files. A
+    profile that keeps its secrets in files can't keep one: use gh auth.
+
+  A repository connected before offers its account first, to keep. Before an account is
+  kept, Proofkin checks it reaches the repository. When it can't, nothing is kept, and the
+  error says why: gh hasn't signed it in, GitHub refused the token or its permissions, or
+  the account can't see the repository.
+- **The workers or the squad** that work on it. Each worker clones it. A squad's members
+  that aren't your digital workers are named and left out: link the repository on their
+  agents.
+- **The folder** it is shared as on each worker. Empty means the repository's name.
+
+**Connect and review…** connects the account, then takes you through five stages. Each
+stage first says what it found and changes nothing. Its **OK** button says what it changes,
+and only that button changes it. **Skip: change nothing** goes on without it.
+
+| Stage | What it finds | What its OK changes |
+| --- | --- | --- |
+| 1. Clone it on each worker | That the account reaches the repository, and which workers have it already | **Clone it**: each worker clones it with the account and shares it as a folder, with full access for you and pull request steps. A worker that has it keeps its folder. A running worker needs a restart before it lets you use the folder, and the stage says so. |
+| 2. Find how to build, test and lint it | The checks its build files propose, then a model task, following the `build-run-discovery` skill, that reads its docs, build and CI files read-only and proposes checks of its own, each with why | **Save the checks**: you keep, edit or drop each check, and only those you keep are saved on each worker's folder. A step's work counts only once its checks pass. |
+| 3. Draft its skill | [Learn this repository](../README.md#learn-this-repository)'s draft of the folder's skill | **Save the skill**, as you edited it, for every model task in the folder. |
+| 4. Find its CI | Its GitHub Actions workflows, and whether each runs on pull requests | Without a workflow, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. |
+| 5. A first plan | The `discover` playbook on the first worker's folder | **Save the plan**, as your playbook `connect-<folder>`. A folder without checks gets no plan. |
+
+A stage with nothing to change offers **Next** (**Finish** at the end). A stage that fails
+offers **Try again**. Closing the dialog stops the flow: a stage you haven't OKed changed
+nothing. The dialog ends by saying how many stages made their change.
+
+### From the command line
+
+`proofkin repo connect` takes the same stages and asks for each OK at the terminal:
+
+```powershell
+proofkin repo connect https://github.com/owner/repo --worker builder --gh-user <your-github-login> --profile me
+proofkin repo connect git@github.com:owner/repo.git --squad devs --token --profile me
+```
+
+- `--gh-user` uses an account the GitHub CLI signed in. `--token` asks for a token on a
+  hidden prompt (or reads it from stdin) and keeps it in the OS credential store. Without
+  either, the repository keeps the account it was connected with before.
+- `--worker` names a digital worker (repeat it, or separate names with commas), and
+  `--squad` a squad.
+- `--as` names the folder, and `--using` picks the provider whose model finds the checks and
+  drafts the skill.
+- `--yes` answers OK to every stage and keeps every proposed check, for scripts.
+
+[Connect a repository](connect-repository.md) has the details, and the agent's API.
+
+## 6. Say what you want to build (1 minute)
+
+Run the first plan from **Plan** mode: its playbook `connect-<folder>` learns the repository
+into the knowledge base, proves its `test` check (or its first check) passes as documented,
+and asks you to confirm.
+
+Then choose **Develop** in the composer, pick the worker's folder as its **Folder**, and
+describe what you want in your words. The lead drafts the plan, and you approve it before
+anything runs.
+
+## Starting from nothing: a new repository
+
+No repository yet? Proofkin makes one with your GitHub account from a starter (a Node,
+Python, Go or .NET service, a static web app, or empty), with its checks and CI. It says
+what it will make, and nothing is created until you confirm.
+
+- **New repository** (on **Settings** › **GitHub**, or **A new GitHub repository** in Get
+  started's **Link a repository** step) makes it and links it on this agent, or, with
+  **Link it on**, on one of your digital workers. In a terminal:
+  `proofkin repo create NAME --starter node --profile me` (add `--worker builder` for a
+  worker). See [New repository](../README.md#new-repository-starting-an-app).
+- **New from an idea** (the **From an idea** panel above Tasks) takes an idea from its spec
+  to its implementation. Pick the peer that does the work, then **A new repository** with
+  its starter, visibility and owner. The peer can be any connected worker, not only one of
+  your digital workers:
+  - **One of your digital workers** gets the folder with full access for you. Restart the
+    worker (or start it): the spec starts once it shares the folder.
+  - **A connected worker that isn't one of your digital workers**, such as an agent on
+    another machine, must let you control it (`proofkin peers control <you> on` on its
+    agent) and run a release that links new repositories. Before you confirm, the worker is
+    asked whether it could link the repository: it must be signed in to GitHub on the
+    repository's host and have no folder of that name. Nothing is made yet, and the dialog
+    says under the repository's name when the worker can't. Once you confirm, your account
+    makes the repository, and the worker's own agent clones it with its own GitHub account,
+    which must be able to read it. The worker shares the folder with you at once, at the
+    access its allowlist gives you, and the spec starts. If the worker can't clone it, the
+    repository stays on GitHub, and you're told how to link it on the worker's agent.
+
+  In a terminal, `proofkin idea new --new-repo NAME --peer builder` makes it on a digital
+  worker only. See [From an idea](../README.md#from-an-idea).
+
+## Other ways to start
+
+These still help where Connect a repository doesn't fit:
+
+- **A folder on this machine**, not on GitHub: Get started's **Link a repository** step
+  shares it, with its checks, one `NAME=COMMAND` a line, such as `test=cargo test`.
+- **A repository on this agent only, with checks you type**: the same step's **Link
+  repository** (type `owner/repo`, or search your repositories and pick one) clones it on
+  this machine, with a worktree per task. Then **Choose where work runs**: **Run work on this
+  machine**, or **Invite a worker…** for another machine, which you send the
+  `proofkin join` command it prints. **What do you want to build?** then opens Develop on
+  the repository with your text.
+- **For scripts**, `proofkin start` does that in one command and asks nothing:
+
+  ```powershell
+  proofkin start --profile me --repo owner/repo --check test="cargo test" --check lint="cargo clippy"
+  ```
+
+  It uses the GitHub CLI's active account on the repository's host if the profile has none,
+  links the repository with its checks (`--as NAME` names the folder; one linked already is
+  left as it is), and runs the work on this machine unless the profile already has a worker.
+  It ends by printing each step, done (`OK`) or missing (`MISS`) with what to do. Without
+  `--repo`, `proofkin start --profile me` asks the steps one question at a time in a
+  terminal, and only prints them without one.
 
 ## Next
 
+- [Connect a repository](connect-repository.md): each stage, and the agent's API.
 - [Develop: lead sessions](../README.md#develop-lead-sessions): how the lead drafts,
   revises and runs plans.
 - [Add a worker on another machine](../README.md#add-a-worker-on-another-machine), with its

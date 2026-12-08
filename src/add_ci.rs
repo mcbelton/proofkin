@@ -420,8 +420,17 @@ pub fn offer_for(profile: &Profile, name: &str) -> Result<Option<Offer>> {
 /// the offer it opened and the pull request's URL. Pushing a workflow needs the account's
 /// `workflow` scope.
 pub async fn open_pull_request(profile: &Profile, name: &str) -> Result<(Offer, String)> {
+    open_pull_request_as(profile, name, &profile.github()?).await
+}
+
+/// [`open_pull_request`] with the account `creds` (such as the account a connected
+/// repository uses, see [`crate::repo_account`]) instead of the profile's.
+pub async fn open_pull_request_as(
+    profile: &Profile,
+    name: &str,
+    creds: &crate::github::GithubCredentials,
+) -> Result<(Offer, String)> {
     let (repo, checks) = linked(profile, name)?;
-    let creds = profile.github()?;
     let base = creds.fetched_branch_head(&repo).await?;
     let root = profile.worktrees_dir().join(name);
     let checkout = Worktree::for_check(&repo.path, &root, &base)

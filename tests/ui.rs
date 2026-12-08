@@ -14321,6 +14321,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
+        "/repo-connect.js",
         "/start.js",
     ] {
         let url = format!("{script}?v={version}");
@@ -26667,6 +26668,48 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Learn this repository tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1396: Connect a repository in the web UI. A URL's accounts are the ones the agent
+/// offers for its host (an Azure DevOps URL is refused inline, in the server's words), with the
+/// account the repository keeps offered first; a submit before they show connects nothing. The
+/// account is connected with its secret beside it, then each stage (clone, checks, skill, CI,
+/// first plan) says what it found and waits for the OK: the checks' OK saves just the checks
+/// kept, as edited, a refusal keeps them, a skipped or unconfirmed stage sends nothing that
+/// changes anything, and a failed stage can be tried again (tests/repo_connect.test.cjs, run in
+/// node).
+#[test]
+fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for()
+ {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_connect.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Connect a repository tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// From an idea's A new repository on a connected worker that isn't a digital worker: the
+/// hint names such workers, a peer that doesn't link a new repository for you says so under
+/// the name, the server's refusal shows inline keeping what was typed, declining makes
+/// nothing, and once confirmed the flow is asked for on that worker with the new repository
+/// (tests/idea_new_repo.test.cjs, run in node).
+#[test]
+fn an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_new_repo.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

@@ -417,6 +417,11 @@ async fn page(
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.repo_access = repo_access;
+    page_of(owner, config).await
+}
+
+/// The owner's web UI page, on an agent with `config`: its port and session token.
+async fn page_of(owner: Profile, config: AgentConfig) -> (Agent, u16, String, ui::UiServer) {
     let (agent, events) = Agent::bind(config).await.unwrap();
     let workspace = owner.dir.clone();
     let info = UiInfo {
@@ -628,4 +633,245 @@ fn a_new_repository_is_shared_only_with_peers_whose_github_account_can_read_it()
             agent.shutdown().await;
         },
     );
+}
+
+/// Waits up to 20 s for `done`.
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// `name` on an allowlist: it may delegate tasks with `access` to folder `data`, and with
+/// `control`, set this agent's availability.
+fn allowed(name: &str, id: proofkin::EndpointId, access: Access, control: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: control,
+        paused: false,
+        tasks_per_hour: 10,
+        access,
+        shares: vec!["data".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// From an idea's A new repository on a connected worker that isn't a digital worker of the
+/// owner's (#1398's new repository on any worker): the page first says what would be made,
+/// asking the worker whether it could link it, and makes nothing; once confirmed, the owner's
+/// account makes it on GitHub and the worker's own agent, which lets the owner control it,
+/// clones it with its own GitHub account and shares it at once as a folder with the starter's
+/// checks and pull request steps, at the access its allowlist gives the owner (not more). The
+/// flow is on that folder of that worker. A worker that is neither a digital worker nor
+/// connected is refused before anything is made.
+#[test]
+fn an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_worker() {
+    with_fake_github(
+        "an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_worker",
+        async |dir| {
+            let owner = owner(dir);
+            let owner_key = owner.identity().unwrap();
+            // Another machine's agent of its own profile, signed in to GitHub itself.
+            let mut office = Profile::open_in(&dir.join("profiles"), "office").unwrap();
+            office.config.github = Some(GithubAuth::Gh {
+                user: "octo".into(),
+                host: "github.com".into(),
+            });
+            office.save().unwrap();
+            let office_key = office.identity().unwrap();
+            office
+                .update_trust(|trust| {
+                    let me = owner_key.public();
+                    trust.allow(allowed("owner", me, Access::WorkspaceWrite, true));
+                    Ok(())
+                })
+                .unwrap();
+            let mut config = AgentConfig::new("office", office_key.clone());
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.trust = office.trust().unwrap();
+            config.shares = office.shares().unwrap();
+            config.serve_checks = true;
+            config.repos_path = Some(office.repos_path());
+            config.repo_link_profile = Some(office.clone());
+            let (worker, _worker_events) = Agent::bind(config).await.unwrap();
+
+            let mut config = AgentConfig::new("owner", owner_key);
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            let office_id = office_key.public();
+            let office_entry = allowed("office", office_id, Access::Full, false);
+            config.trust.allow(office_entry);
+            let (agent, port, token, _server) = page_of(owner.clone(), config).await;
+            assert!(workers::worker_of(&owner, "office").is_err());
+            agent.connect(worker.addr()).await.unwrap();
+            wait_for("office says it links new repositories", || {
+                agent.repo_link_peers().contains(&office_id)
+                    && agent
+                        .peers()
+                        .iter()
+                        .any(|p| p.id == office_id && p.can_control)
+            })
+            .await;
+
+            // Nothing is made before the owner confirms, but office says it could link it.
+            let wanted = json!({ "name": "wishlist", "starter": "python", "peer": "office" });
+            let (status, answer) = post(port, &token, "/api/new-repo", wanted).await;
+            assert_eq!(status, 200, "{answer}");
+            let summary = answer["plan"]["summary"].as_str().unwrap();
+            assert!(
+                summary.contains("link it as folder wishlist on office"),
+                "{summary}"
+            );
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+            assert!(
+                RepoStore::load(&office.repos_path())
+                    .unwrap()
+                    .repos
+                    .is_empty()
+            );
+
+            // Neither a digital worker nor connected: refused, nothing made.
+            let idea = |peer: &str| {
+                json!({
+                    "problem": "People forget what they want to buy",
+                    "peer": peer,
+                    "new_repo": "wishlist",
+                    "starter": "python",
+                    "confirmed": true,
+                })
+            };
+            let (status, answer) = post(port, &token, "/api/ideas", idea("nobody")).await;
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(
+                answer["error"],
+                "'nobody' isn't a digital worker of yours, and isn't connected: connect it, or \
+                 link the repository on its agent"
+            );
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+
+            let (status, answer) = post(port, &token, "/api/ideas", idea("office")).await;
+            assert_eq!(status, 200, "{answer}");
+            let message = answer["message"].as_str().unwrap();
+            assert!(
+                message.contains(
+                    "Made octo/wishlist as folder wishlist on office, which shares it with you"
+                ),
+                "{message}"
+            );
+            assert_eq!(requests(dir).as_array().unwrap().len(), 1);
+            assert!(remote(dir, "octo/wishlist").exists());
+
+            // Office cloned it with its own account, as its folder with the starter's checks
+            // and pull request steps, and gave it to the owner at the access it had.
+            let repos = RepoStore::load(&office.repos_path()).unwrap();
+            let repo = repos.get("wishlist").unwrap();
+            assert_eq!(repo.slug, "octo/wishlist");
+            assert!(repo.path.starts_with(office.repos_dir()), "{:?}", repo.path);
+            assert!(
+                repo.path.join("app").is_dir(),
+                "the starter's files are in the clone"
+            );
+            let shares = office.shares().unwrap();
+            let share = shares.get("wishlist").unwrap();
+            assert_eq!(share.checks, Starter::Python.checks());
+            assert!(share.pull_requests && share.worktrees);
+            let trust = office.trust().unwrap();
+            let me = trust.get(&owner.identity().unwrap().public()).unwrap();
+            assert_eq!(me.shares, ["data", "wishlist"]);
+            assert_eq!(me.access, Access::WorkspaceWrite);
+            assert!(workers::worker_of(&owner, "office").is_err());
+
+            // Office shares it with the owner at once: no restart.
+            wait_for("the owner sees office's new folder", || {
+                agent
+                    .peers()
+                    .iter()
+                    .any(|p| p.id == office_id && p.shares.iter().any(|s| s.name == "wishlist"))
+            })
+            .await;
+            let flows = Ideas::new(owner.dir.join("ideas")).list();
+            assert_eq!(flows.len(), 1);
+            assert_eq!(
+                (flows[0].peer.as_str(), flows[0].folder.as_str()),
+                ("office", "wishlist")
+            );
+            agent.shutdown().await;
+            worker.shutdown().await;
+        },
+    );
+}
+
+/// The `proofkin repo` commands the CLI has, from `proofkin repo --help`.
+fn repo_commands() -> std::collections::BTreeSet<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["repo", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|c| *c != "help")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The README's list of the CLI's commands names every `proofkin repo` command, and the README
+/// and the docs (the get-started guide among them) name only commands the CLI has.
+#[test]
+fn the_docs_name_each_repo_command_the_cli_has() {
+    let commands = repo_commands();
+    assert!(commands.contains("connect"), "{commands:?}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let list = &readme[readme
+        .find("\nSubcommands: ")
+        .expect("the README lists subcommands")..];
+    let listed = list
+        .split("`proofkin repo ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .expect("the subcommands name proofkin repo's");
+    let listed: std::collections::BTreeSet<String> = listed.split('|').map(str::to_owned).collect();
+    assert_eq!(listed, commands, "the README's subcommands");
+
+    let mut docs = vec![root.join("README.md")];
+    for entry in fs::read_dir(root.join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "md") {
+            docs.push(path);
+        }
+    }
+    for doc in docs {
+        let text = fs::read_to_string(&doc).unwrap();
+        for named in text.split("proofkin repo ").skip(1) {
+            let command: String = named
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                .collect();
+            assert!(
+                command.is_empty() || commands.contains(&command),
+                "{} names proofkin repo {command}, which the CLI doesn't have",
+                doc.display()
+            );
+        }
+    }
+    let guide = fs::read_to_string(root.join("docs/get-started.md")).unwrap();
+    assert!(guide.contains("proofkin repo connect"));
 }

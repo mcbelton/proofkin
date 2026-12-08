@@ -103,6 +103,27 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Connect an existing GitHub repository: clone it on your digital workers, find how to
+    /// build, test and lint it, draft its skill, find its CI and offer a first plan. Each
+    /// stage says what it found and asks before it changes anything (--yes answers for you).
+    #[command(after_help = "\
+stages:
+  clone    clone it on each worker with the repository's account and share it there as a
+           folder (full access for you, pull request steps)
+  checks   a task that follows the build-run-discovery skill finds how to build, test and
+           lint it, starting from the checks its build files propose: keep, edit or drop each
+  skill    Learn this repository drafts its skill: save it for the folder, or not
+  ci       its GitHub Actions workflows; without one, Add CI's pull request
+  plan     a first plan (the discover playbook on the first worker), saved as your playbook
+
+The account it uses: --gh-user (an account the GitHub CLI signed in) or --token (kept in
+the OS credential store), or the one it was connected to before. Azure DevOps repositories
+come later: they are refused for now.
+
+examples:
+  proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
+  proofkin repo connect git@github.com:acme/shop.git --squad devs --token --profile alice")]
+    Connect(Box<ConnectArgs>),
     /// Branches agents' tasks committed to, newest first.
     Branches {
         name: String,
@@ -162,6 +183,218 @@ examples:
     },
 }
 
+/// `proofkin repo connect`'s arguments.
+#[derive(ClapArgs)]
+pub(super) struct ConnectArgs {
+    /// The repository's URL: https://github.com/owner/repo, git@github.com:owner/repo.git or
+    /// owner/repo.
+    url: String,
+    /// A digital worker of yours that works on it (repeatable, or comma-separated).
+    #[arg(long = "worker", value_delimiter = ',', value_name = "NAME")]
+    workers: Vec<String>,
+    /// A squad whose members that are your digital workers work on it.
+    #[arg(long)]
+    squad: Option<String>,
+    /// Folder name on each worker (default: the repository name).
+    #[arg(long = "as")]
+    folder: Option<String>,
+    /// Connect it with this account of the GitHub CLI (gh auth login) first.
+    #[arg(long, conflicts_with = "token", value_name = "LOGIN")]
+    gh_user: Option<String>,
+    /// Connect it with a GitHub token first, asked for on a hidden prompt (or read from stdin
+    /// when it is piped); it is kept in the OS credential store.
+    #[arg(long)]
+    token: bool,
+    /// The provider whose model finds its checks and drafts its skill (default: the first
+    /// the profile is signed in to).
+    #[arg(long, value_enum)]
+    using: Option<Provider>,
+    /// Don't ask: you OK every stage, and keep every proposed check.
+    #[arg(long)]
+    yes: bool,
+    #[command(flatten)]
+    profile: ProfileArg,
+    #[command(flatten)]
+    bridge: BridgeArg,
+}
+
+/// A token from a hidden prompt, or from stdin when it is piped.
+fn read_token() -> Result<String> {
+    let token = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("GitHub token: ")?
+    } else {
+        let mut text = String::new();
+        std::io::stdin().read_line(&mut text)?;
+        text
+    };
+    let token = token.trim().to_owned();
+    if token.is_empty() {
+        bail!("no token was given");
+    }
+    Ok(token)
+}
+
+/// `proofkin repo connect`: the account first, then each stage of Connect a repository, which
+/// says what it found and asks for the owner's OK at the terminal before it changes anything.
+async fn connect_repo(args: ConnectArgs) -> Result<()> {
+    use proofkin::llm::{ExecutorConfig, SdkExecutor};
+    use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount};
+    use proofkin::repo_connect::{Answer, Connector, Detail, Model, Request, STAGES, Stage};
+    let ConnectArgs {
+        url,
+        workers,
+        squad,
+        folder,
+        gh_user,
+        token,
+        using,
+        yes,
+        profile,
+        bridge,
+    } = args;
+    let me = Profile::open(&profile.name)?;
+    proofkin::repo_connect::recognize(&url)?;
+    if !yes && !std::io::stdin().is_terminal() {
+        bail!(
+            "proofkin repo connect asks for your OK at each stage on the terminal: run it in \
+             one, or add --yes"
+        );
+    }
+    let store = OsCredentialStore::new(me.clone());
+    let cli = Cli::gh();
+    let connector = Connector::new(&me, me.identity()?.public(), &store, &cli);
+    let account = match (gh_user, token) {
+        (Some(user), _) => Some((RepoAccount::GhAuth { user }, None)),
+        (None, true) => Some((RepoAccount::GithubToken, Some(read_token()?))),
+        (None, false) => None,
+    };
+    if let Some((account, token)) = account {
+        let (repo, reach) = connector
+            .connect_account(&url, account, token.as_deref())
+            .await?;
+        let can = match reach.permission {
+            proofkin::repo_access::RepoPermission::Write => "read and write",
+            _ => "only read",
+        };
+        println!("{repo}: connected to its account, which can {can} it");
+    }
+    let executor = match proofkin::plan_draft::provider_for(&me, using) {
+        Ok(provider) => {
+            let started = SdkExecutor::start(ExecutorConfig {
+                providers: vec![provider],
+                bridge_script: bridge.path(),
+                profile: me.clone(),
+            })
+            .await;
+            match started {
+                Ok(executor) => Some((provider, executor)),
+                Err(e) => {
+                    println!("{provider}'s model didn't start ({e:#}): no task runs");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            println!("{e:#}: no task runs");
+            None
+        }
+    };
+    let model = executor.as_ref().map(|(provider, executor)| Model {
+        executor: executor.as_ref(),
+        provider: *provider,
+    });
+    let request = Request {
+        url,
+        workers,
+        squad,
+        folder,
+    };
+    let progress = |line: String| println!("  {line}");
+    let by = "the owner (CLI)";
+    let ran = async {
+        for (n, stage) in STAGES.into_iter().enumerate() {
+            println!("\n{}. {}", n + 1, stage.title());
+            if stage == Stage::Skill && model.is_none() {
+                println!("  Not drafted: there is no model to draft it");
+                continue;
+            }
+            let found = match connector
+                .find(stage, &request, model.as_ref(), by, &progress)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) if stage == Stage::Clone => return Err(e),
+                Err(e) => {
+                    println!("  {e:#}");
+                    continue;
+                }
+            };
+            for line in &found.lines {
+                println!("  {line}");
+            }
+            match &found.detail {
+                Detail::Checks {
+                    findings: Some(findings),
+                    ..
+                } => println!("\n{findings}\n"),
+                Detail::Skill { draft, .. } => println!("\n{}\n", draft.text),
+                Detail::Ci {
+                    add_ci: Some(offer),
+                    ..
+                } => println!("{}:\n{}", offer.path, offer.workflow),
+                Detail::Plan {
+                    text: Some(text), ..
+                } => println!("\n{text}"),
+                _ => {}
+            }
+            let Some(ask) = &found.ask else {
+                continue;
+            };
+            let answer = match &found.detail {
+                Detail::Checks { proposals, .. } => {
+                    let kept = keep_or_edit(proposals.clone(), yes)?;
+                    if kept.is_empty() {
+                        println!("  No checks were kept");
+                        continue;
+                    }
+                    Answer {
+                        checks: Some(kept),
+                        text: None,
+                    }
+                }
+                _ => {
+                    if !confirmed(yes, ask)? {
+                        if stage == Stage::Clone {
+                            println!(
+                                "  Nothing was cloned, so the other stages have nothing to do"
+                            );
+                            return Ok(());
+                        }
+                        println!("  Left as it is");
+                        continue;
+                    }
+                    Answer::default()
+                }
+            };
+            match connector.apply(stage, &request, &answer).await {
+                Ok(done) => {
+                    for line in &done.lines {
+                        println!("  {line}");
+                    }
+                }
+                Err(e) if stage == Stage::Clone => return Err(e),
+                Err(e) => println!("  {e:#}"),
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Some((_, executor)) = &executor {
+        executor.stop().await;
+    }
+    ran
+}
+
 /// Shared folder `name` of `profile`, for its checks.
 fn shared_folder(profile: &Profile, name: &str) -> Result<proofkin::shares::Share> {
     profile
@@ -204,6 +437,38 @@ fn print_tried(tried: &proofkin::check_detect::Tried) {
     }
 }
 
+/// Asks about each of `proposals` on the terminal: keep it, edit its command, or drop it
+/// (`yes` keeps them all). The checks kept, by name.
+fn keep_or_edit(
+    proposals: Vec<proofkin::check_detect::Proposal>,
+    yes: bool,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut accepted = std::collections::BTreeMap::new();
+    for p in proposals {
+        let answer = if yes {
+            "y".to_owned()
+        } else {
+            answer_to(&format!("keep {}: {}? [y/N, e to edit]", p.name, p.command))?
+        };
+        match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" => {
+                accepted.insert(p.name, p.command);
+            }
+            "e" | "edit" => {
+                let command = answer_to(&format!("command for {} [{}]:", p.name, p.command))?;
+                let command = if command.is_empty() {
+                    p.command
+                } else {
+                    command
+                };
+                accepted.insert(p.name, command);
+            }
+            _ => {}
+        }
+    }
+    Ok(accepted)
+}
+
 /// Proposes checks for shared folder `name` from its files (#1152) and adds those its owner
 /// keeps: each printed with where it came from, then asked about on the terminal, to keep,
 /// edit or drop (`yes` keeps them all; without a terminal, it only prints them). With
@@ -232,29 +497,7 @@ pub(super) async fn add_detected_checks(
         );
         return Ok(());
     }
-    let mut accepted = std::collections::BTreeMap::new();
-    for p in proposals {
-        let answer = if yes {
-            "y".to_owned()
-        } else {
-            answer_to(&format!("keep {}: {}? [y/N, e to edit]", p.name, p.command))?
-        };
-        match answer.to_ascii_lowercase().as_str() {
-            "y" | "yes" => {
-                accepted.insert(p.name, p.command);
-            }
-            "e" | "edit" => {
-                let command = answer_to(&format!("command for {} [{}]:", p.name, p.command))?;
-                let command = if command.is_empty() {
-                    p.command
-                } else {
-                    command
-                };
-                accepted.insert(p.name, command);
-            }
-            _ => {}
-        }
-    }
+    let mut accepted = keep_or_edit(proposals, yes)?;
     if try_them && !accepted.is_empty() {
         let root = profile.worktrees_dir().join(name);
         let timeout = proofkin::evidence::CHECK_TIMEOUT;
@@ -450,6 +693,7 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                 ),
             }
         }
+        RepoCommand::Connect(args) => connect_repo(*args).await?,
         RepoCommand::Sync { name, profile } => {
             let profile = Profile::open(&profile.name)?;
             let repo = RepoStore::load(&profile.repos_path())?.get(&name)?.clone();

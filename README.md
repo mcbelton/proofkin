@@ -4,7 +4,8 @@
 
 **New here? [Use Proofkin on your repository in 10 minutes](docs/get-started.md).** It
 takes you from installing to the first plan on your own repository: **Get started** in the
-web UI, or `proofkin start` in a terminal.
+web UI, then **Connect a repository** for a GitHub repository (or `proofkin start` and
+`proofkin repo connect` in a terminal).
 
 Peer-to-peer agents in Rust that run and delegate LLM coding tasks **over the internet**.
 Agents connect with [iroh](https://iroh.computer) (encrypted QUIC, NAT hole punching, relay
@@ -513,6 +514,10 @@ shows which store is used. The allowlist is `<profile>\peers.json`.
 `PROOFKIN_SECRET_STORE=keyring` forces the OS credential store. A profile outside the
 default profiles folder then uses a service scoped to its folder, not the service of
 the default profiles.
+
+A connected repository uses a gh auth account, or a token kept only in the OS credential
+store, and its account must reach the repository before it is kept or used; see
+[Repository accounts](docs/repository-accounts.md).
 
 **Isolation guarantees**
 
@@ -5663,10 +5668,26 @@ proofkin repo create wishlist --starter python --worker builder --yes --profile 
 `--as` names the folder (default: the repository's name), `--access` the access peers get
 (default `workspace-write`), and `--yes` confirms without asking. The web UI's
 `POST /api/new-repo` takes the same fields: without `"confirm": true` it answers what it
-would make (`plan`) and makes nothing. With `grant` (allowlisted peers' names), it also shares
+would make (`plan`) and makes nothing. With `peer`, it links it on that worker: one of your
+digital workers, or a connected worker that links it for you, as
+[From an idea](#from-an-idea)'s new repository does. With `grant` (allowlisted peers' names), it also shares
 the folder with them, but another person's peer only if the GitHub account it proved can read
 the new repository (see
 [Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
+
+#### Connect a repository
+
+**Connect a repository** (`proofkin repo connect`) brings an existing GitHub repository in:
+it is cloned on your digital workers with the repository's account, Proofkin finds how to
+build, test and lint it, drafts its skill, finds its CI and offers a first plan, and each
+stage asks for your OK before it changes anything. In the web UI, **Connect a repository** on
+Settings › GitHub takes you through the same stages. Azure DevOps comes later. See
+[docs/connect-repository.md](docs/connect-repository.md), and the
+[get-started guide](docs/get-started.md) for where it fits.
+
+```powershell
+proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
+```
 
 #### Repositories without CI
 
@@ -6410,10 +6431,22 @@ names the flow), then pick the peer that does the work and where the work goes:
 - **A new repository.** A GitHub repository is made with your account, as
   [New repository](#new-repository-starting-an-app) makes it: pick its starter (its checks
   and CI come with it), private or public, and its owner, and confirm them before anything
-  is made. It is linked as a folder of one of your digital workers, taking pull request
-  steps, with full access for you. Restart the worker (or start it); the spec starts once it
-  shares the folder. If the starter has no `test` or `lint` check the flow needs (the empty
-  starter has none), you're told to add it before the implementation runs.
+  is made. It is linked as a folder of the peer, taking pull request steps:
+  - On one of your digital workers, with full access for you. Restart the worker (or start
+    it); the spec starts once it shares the folder.
+  - On a connected worker that isn't one of your digital workers, such as an agent on
+    another machine. The worker must let you control it (`proofkin peers control <you> on`
+    on its agent) and run a release that links new repositories. Before you confirm, the
+    worker is asked whether it could link the repository: it must be signed in to GitHub on
+    the repository's host, and have no folder of that name. Once the repository is made,
+    the worker's own agent clones it with its own GitHub account, which must be able to read
+    it. It shares the folder with you at once, at the access its allowlist gives you (no
+    more), and the spec starts. If the worker can't clone it, the repository stays on GitHub
+    and you're told how to link it on the worker's agent.
+
+  If the starter has no `test` or `lint` check the flow needs (the empty starter has none),
+  you're told to add it before the implementation runs. Under the repository's name, the
+  dialog says when the peer you picked doesn't link a new repository for you.
 
 Under **Reviewers and checks** you can name the squad that reviews the implementation
 (default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
@@ -7141,7 +7174,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|list|sync|branches|pr|add-ci|unlink`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -7188,6 +7221,11 @@ missing, with its action in place:
    machine invite of Settings).
 5. **What do you want to build?**: **Open in Develop** opens Develop on the repository with
    your text in the message box. Send it, and the lead drafts the first plan.
+
+For a GitHub repository, [Connect a repository](#connect-a-repository) on Settings › GitHub
+(or `proofkin repo connect`) does more than step 3: it clones the repository on your digital
+workers, finds its checks, drafts its skill, finds its CI and offers a first plan, each with
+your OK. Step 3 counts only this agent's own folders, so it stays open after that.
 
 Nothing is signed in, linked or chosen until you click. Leave the page whenever you like:
 **Get started** at the top brings it back until its steps are done. Its API is
@@ -10414,6 +10452,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps); [src/repository_skills.rs](src/repository_skills.rs): a repository's own skills (`.proofkin/skills/`), read by the peer that runs a step (see [docs/skills.md](docs/skills.md))
 - [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
+- [src/repo_account.rs](src/repo_account.rs): the account a connected repository uses (gh auth, or a token kept only in the OS credential store) and the check that it reaches the repository; see [docs/repository-accounts.md](docs/repository-accounts.md)
+- [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
@@ -10426,7 +10466,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
 - [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines

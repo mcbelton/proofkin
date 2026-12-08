@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "REPO-ACCOUNT-TOKEN-STORE",
+      "area": "repository accounts",
+      "claim": "A connected repository's token account keeps its token in the credential store (the OS credential store, behind a seam the tests replace with a fake), reads it from there before use, and deletes it on disconnect; the profile's files hold the account but never the token, gh gets the token in its environment and never on its command line, and the OS store refuses rather than falling back to the profile's secret files.",
+      "tests": [
+        "lib::repo_account::a_token_is_saved_to_and_read_from_the_credential_store_and_never_to_the_profile_files",
+        "lib::repo_account::the_os_credential_store_never_falls_back_to_the_profile_files"
+      ]
+    },
+    {
+      "id": "REPO-ACCOUNT-REACH-CHECK",
+      "area": "repository accounts",
+      "claim": "Before a repository account is kept or used it must reach the repository: a gh auth account is checked with gh's own token for that login (without inherited tokens) and keeps nothing in the credential store; a login gh hasn't signed in, a wrong or revoked token, a repository the account can't see and a malformed token each fail with what is wrong, and nothing is kept; a read-only token reaches the repository and says it can only read.",
+      "tests": [
+        "lib::repo_account::a_gh_auth_account_is_checked_with_gh_and_keeps_no_token",
+        "lib::repo_account::an_account_that_cannot_reach_the_repository_says_why_and_nothing_is_kept"
+      ]
+    }
+  ]
+}

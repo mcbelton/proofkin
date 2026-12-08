@@ -300,33 +300,10 @@ Say only what the files above show, as instructions (\"Run `cargo test` before y
 leave out what they don't say rather than guess. Answer with the skill in one block fenced \
 with four backticks (````markdown), and nothing else.";
 
-/// The prompt that asks for a skill for the repository shared as `folder`, from what was read
-/// of it (`gathered`), starting from the skill its owner saved before (`saved`) if there is one.
-/// With `repository`, it asks for that skill of the repository's, starting from the file the
-/// repository keeps it in instead, if it has one.
-fn prompt(
-    folder: &str,
-    gathered: &Gathered,
-    saved: Option<&str>,
-    repository: Option<&RepositorySkill>,
-) -> String {
-    let mut out = match repository {
-        None => format!(
-            "Write a skill for the repository shared as folder `{folder}`: the instructions \
-             every model task in the folder follows, once its owner has reviewed them.\n\n"
-        ),
-        Some(skill) => format!(
-            "Write the skill `{}` that the repository shared as folder `{folder}` keeps in \
-             `{}`: the instructions every model task in a folder of the repository follows, \
-             whoever runs it, once its maintainers have reviewed and merged them.\n\n",
-            skill.name, skill.file
-        ),
-    };
-    out.push_str(
-        "Below is what you may use: the repository's instructions for agents, its docs, its \
-         build and CI files, and the names in its layout. The folder you run in is empty: \
-         don't run commands, and don't create or change files.\n",
-    );
+/// What was read of a repository (`gathered`), as a prompt's sections: each file as external
+/// content, what was left out, and the layout.
+fn sections(gathered: &Gathered) -> String {
+    let mut out = String::new();
     if gathered.files.is_empty() {
         out.push_str(
             "\nThe repository has none of the files read for this (a README, a contributing \
@@ -355,6 +332,46 @@ fn prompt(
         "\n### The folder layout\nFolders end in `/`; `…` marks what isn't listed.\n{}\n",
         wrap("folder layout", &gathered.layout)
     ));
+    out
+}
+
+/// What drafting reads of the repository at `root` (see [`gather`]) as a prompt's sections,
+/// and the files it read: for other model tasks that start from a repository's docs, build
+/// and CI files, such as Connect a repository's discovery of its checks.
+pub(crate) fn read_for_task(root: &Path) -> Result<(String, Vec<String>)> {
+    let gathered = gather(root)?;
+    let read = gathered.files.iter().map(|f| f.path.clone()).collect();
+    Ok((sections(&gathered), read))
+}
+
+/// The prompt that asks for a skill for the repository shared as `folder`, from what was read
+/// of it (`gathered`), starting from the skill its owner saved before (`saved`) if there is one.
+/// With `repository`, it asks for that skill of the repository's, starting from the file the
+/// repository keeps it in instead, if it has one.
+fn prompt(
+    folder: &str,
+    gathered: &Gathered,
+    saved: Option<&str>,
+    repository: Option<&RepositorySkill>,
+) -> String {
+    let mut out = match repository {
+        None => format!(
+            "Write a skill for the repository shared as folder `{folder}`: the instructions \
+             every model task in the folder follows, once its owner has reviewed them.\n\n"
+        ),
+        Some(skill) => format!(
+            "Write the skill `{}` that the repository shared as folder `{folder}` keeps in \
+             `{}`: the instructions every model task in a folder of the repository follows, \
+             whoever runs it, once its maintainers have reviewed and merged them.\n\n",
+            skill.name, skill.file
+        ),
+    };
+    out.push_str(
+        "Below is what you may use: the repository's instructions for agents, its docs, its \
+         build and CI files, and the names in its layout. The folder you run in is empty: \
+         don't run commands, and don't create or change files.\n",
+    );
+    out.push_str(&sections(gathered));
     let kept = repository.filter(|skill| !skill.text.is_empty());
     if let Some(skill) = kept {
         let (body, _) = crate::redact::redact(parse(&skill.text).1.trim());

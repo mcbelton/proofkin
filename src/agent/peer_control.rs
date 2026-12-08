@@ -60,6 +60,13 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             });
             false
         }
+        Message::RepoLinkRequest { request_id, ask: _ } => {
+            let _ = tx.send(Message::RepoLinkAnswer {
+                request_id: *request_id,
+                answer: Box::new(crate::repo_new::LinkAnswer::refused(STANDBY)),
+            });
+            false
+        }
         Message::ControlRequest {
             request_id: _,
             state: _,

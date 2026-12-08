@@ -256,6 +256,7 @@ function applyEvent(msg) {
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
+  else if (msg.type === "repo-connect" && typeof onRepoConnectProgress === "function") onRepoConnectProgress(msg);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
@@ -657,7 +658,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
@@ -668,6 +669,7 @@ function init() {
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();
+  if (typeof initRepoConnect === "function") initRepoConnect();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   initModelsDialog();
   initBranchReview();

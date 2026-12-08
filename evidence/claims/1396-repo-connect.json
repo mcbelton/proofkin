@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REPO-CONNECT-GITHUB-FLOW",
+      "area": "connect a repository",
+      "claim": "Connect a repository takes a GitHub repository's URL, its account and the owner's digital workers through its stages, each saying what it found before the owner's OK changes anything: it is cloned and shared as a folder on the worker only after the OK; a read-only model task that follows the build-run-discovery skill starts from the checks its build files propose, proposes its own with why, and the checks the owner keeps are saved only after the OK; Learn this repository drafts its skill, which is saved only after the OK; its GitHub Actions workflow is found; and a first plan on the worker's folder is saved as the owner's playbook only after the OK.",
+      "tests": [
+        "lib::repo_connect::connecting_a_github_repository_proposes_checks_from_its_build_files_saves_them_after_the_ok_and_drafts_its_skill"
+      ]
+    },
+    {
+      "id": "REPO-CONNECT-HOSTS",
+      "area": "connect a repository",
+      "claim": "Connect a repository recognizes a repository URL's host: GitHub URLs in their https, scp-like, ssh, page and owner/repo forms on github.com or a GitHub Enterprise Server are taken, and Azure DevOps URLs (dev.azure.com, ssh.dev.azure.com and visualstudio.com) and other hosts are refused with a clear message until part 2 adds Azure DevOps.",
+      "tests": [
+        "lib::repo_connect::the_flow_takes_github_urls_and_refuses_azure_devops_until_part_2"
+      ]
+    }
+  ]
+}

@@ -888,6 +888,7 @@ async fn run_connection(
         can_control: advertised_control,
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
+        repo_links: inner.repo_link_profile.is_some(),
         reviews: inner.reviews_for(&peer_id),
         recovery: inner.recovery,
     };
@@ -923,6 +924,7 @@ async fn run_connection(
         can_control,
         lead_turns,
         check_runs,
+        repo_links,
         reviews,
         recovery,
     } = serde_json::from_str(&first)?
@@ -978,6 +980,7 @@ async fn run_connection(
         chat_workiq,
         lead_turns,
         check_runs,
+        repo_links,
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
@@ -1594,6 +1597,25 @@ async fn run_connection(
                         let _ = wait.reply.send(*answer);
                     }
                 }
+                Message::RepoLinkRequest { request_id, ask } => {
+                    let (inner, tx) = (inner.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let answer = inner.link_for(peer_id, *ask).await;
+                        let _ = tx.send(Message::RepoLinkAnswer {
+                            request_id,
+                            answer: Box::new(answer),
+                        });
+                    });
+                }
+                Message::RepoLinkAnswer { request_id, answer } => {
+                    let mut waits = inner.repo_link_waits.lock().unwrap();
+                    // Only the peer it was asked of answers it.
+                    if waits.get(&request_id).is_some_and(|w| w.peer == peer_id)
+                        && let Some(wait) = waits.remove(&request_id)
+                    {
+                        let _ = wait.reply.send(*answer);
+                    }
+                }
                 Message::AccountChallenge { nonce } => {
                     let (inner, tx) = (inner.clone(), tx.clone());
                     tokio::spawn(async move {
@@ -1689,6 +1711,7 @@ mod tests {
                 chat_workiq: false,
                 lead_turns: false,
                 check_runs: false,
+                repo_links: false,
                 reviews: Vec::new(),
                 context_conn: None,
                 tx,

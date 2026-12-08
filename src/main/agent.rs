@@ -248,6 +248,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.github_policy = Some(Arc::new(proofkin::github_policy::ProfilePolicy(
                 profile.clone(),
             )));
+            // A peer it lets control it can have a new repository it made linked here.
+            config.repo_link_profile = Some(profile.clone());
         }
         if profile.config.owner.is_none() {
             let (invites, activity) = proofkin::invite::Acceptor::new(profile.clone());
