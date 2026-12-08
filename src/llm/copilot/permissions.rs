@@ -10,6 +10,8 @@ use copilot_sdk::types::{
     McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, PermissionRequestData,
     PermissionRequestKind, RequestId, SessionId,
 };
+use regex::Regex;
+use std::sync::LazyLock;
 
 use super::*;
 
@@ -202,6 +204,28 @@ pub(super) struct AccessPolicy {
     pub(super) access: Access,
     pub(super) workspace: Workspace,
     pub(super) mcp: BTreeMap<String, McpServer>,
+    /// The model's temp folder, which its shell commands get ([`TaskHooks`]).
+    pub(super) temp: Option<PathBuf>,
+}
+
+impl AccessPolicy {
+    /// Why Copilot's permission request `req`, of kind `kind`, is refused at the task's access,
+    /// or `None` to approve ([`refusal`]). A shell command that [`with_temp_folder`] gave the
+    /// model's temp folder is judged as the model sent it ([`as_sent`]), `env` giving the
+    /// variables of the environment the Copilot CLI runs with.
+    fn request_refusal(
+        &self,
+        kind: Option<&PermissionRequestKind>,
+        req: &Value,
+        env: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> Option<String> {
+        let sent = match (kind, &self.temp) {
+            (Some(PermissionRequestKind::Shell), Some(temp)) => as_sent(req, temp, env),
+            _ => None,
+        };
+        let req = sent.as_ref().unwrap_or(req);
+        refusal(self.access, &self.workspace, kind, req)
+    }
 }
 
 /// Why Copilot's MCP tool call `req` is refused, or `None` to approve: only the
@@ -390,31 +414,181 @@ fn patch_refusal(access: Access, workspace: &Workspace, args: &Value) -> Option<
 /// and `TEMP` (and in bash `TMPDIR`) set to the model's temp folder `temp`, which it creates
 /// if it is missing: the sandbox's own temp folder may be out of its reach (on Windows), and
 /// tools such as the MSVC linker write there. None for another tool, or a call without a
-/// command.
+/// command. The permission handler judges the command as the model sent it ([`as_sent`]).
 fn with_temp_folder(tool: &str, args: &Value, temp: &Path) -> Option<Value> {
     let mut args = json_args(args);
     let command = args.get("command")?.as_str()?;
-    let temp = temp.to_str()?;
-    let prefix = match tool {
-        "powershell" => {
-            let temp = temp.replace('\'', "''");
-            format!(
-                "$null = New-Item -ItemType Directory -Force -Path '{temp}'; \
-                 $env:TMP = '{temp}'; $env:TEMP = '{temp}'; "
-            )
-        }
-        "bash" => {
-            let temp = temp.replace('\'', r"'\''");
-            format!("mkdir -p '{temp}'; export TMP='{temp}' TEMP='{temp}' TMPDIR='{temp}'; ")
-        }
-        _ => return None,
-    };
+    let prefix = TempShell::of(tool)?.prefix(temp.to_str()?);
     if command.starts_with(&prefix) {
         return None;
     }
     let command = format!("{prefix}{command}");
     args["command"] = Value::String(command);
     Some(args)
+}
+
+/// A shell tool whose commands get the model's temp folder ([`with_temp_folder`]).
+#[derive(Clone, Copy)]
+enum TempShell {
+    PowerShell,
+    Bash,
+}
+
+impl TempShell {
+    const ALL: [Self; 2] = [Self::PowerShell, Self::Bash];
+
+    fn of(tool: &str) -> Option<Self> {
+        match tool {
+            "powershell" => Some(Self::PowerShell),
+            "bash" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+
+    /// What goes before each of its commands to give it the temp folder `temp`, which it makes
+    /// if it is missing.
+    fn prefix(self, temp: &str) -> String {
+        match self {
+            Self::PowerShell => {
+                let temp = temp.replace('\'', "''");
+                format!(
+                    "$null = New-Item -ItemType Directory -Force -Path '{temp}'; \
+                     $env:TMP = '{temp}'; $env:TEMP = '{temp}'; "
+                )
+            }
+            Self::Bash => {
+                let temp = temp.replace('\'', r"'\''");
+                format!("mkdir -p '{temp}'; export TMP='{temp}' TEMP='{temp}' TMPDIR='{temp}'; ")
+            }
+        }
+    }
+
+    /// The variables its prefix points at the temp folder. For the prefix, the Copilot CLI
+    /// lists the values they have in the environment it runs with: the system temp folder.
+    fn variables(self) -> &'static [&'static str] {
+        match self {
+            Self::PowerShell => &["TMP", "TEMP"],
+            Self::Bash => &["TMP", "TEMP", "TMPDIR"],
+        }
+    }
+
+    /// Whether its prefix sets the variable `name`, so that the command after it gets the
+    /// temp folder for it.
+    fn sets(self, name: &str) -> bool {
+        self.variables().iter().any(|variable| {
+            if cfg!(windows) {
+                variable.eq_ignore_ascii_case(name)
+            } else {
+                *variable == name
+            }
+        })
+    }
+
+    /// The words of its prefix, besides the temp folder, that the CLI lists as paths: in
+    /// PowerShell the variables it assigns and the type of item it makes. Nothing shows what
+    /// the CLI lists for bash's, so this assumes the worst: the names of the variables it
+    /// exports.
+    fn words(self) -> &'static [&'static str] {
+        match self {
+            Self::PowerShell => &["$env:TMP", "$env:TEMP", "Directory"],
+            Self::Bash => &["TMP", "TEMP", "TMPDIR"],
+        }
+    }
+}
+
+/// The shell permission request `req` as the model sent its command, if the command starts
+/// with exactly the prefix [`with_temp_folder`] puts before one for the temp folder `temp`;
+/// else `None`. Its command is then the model's own, after the prefix, and the paths the CLI
+/// lists for the prefix alone are left out: the prefix's words ([`TempShell::words`]) and the
+/// values its variables have in the environment the CLI runs with (`env`), the system temp
+/// folder. Every other path stays. The CLI lists a path once however often the command names
+/// it, so a path the model's own command names too is judged in that command, and a value
+/// stays if that command names it through a variable the prefix doesn't set: one that has it,
+/// or one in a path the CLI lists that is it once the variable has its value
+/// (`$env:SystemDrive\Users\me\AppData\Local\Temp`).
+fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Value> {
+    let text = req.get("fullCommandText")?.as_str()?;
+    let temp = temp.to_str()?;
+    let (shell, command) = TempShell::ALL
+        .into_iter()
+        .find_map(|shell| Some((shell, text.strip_prefix(shell.prefix(temp).as_str())?)))?;
+    let values: Vec<PathBuf> = shell.variables().iter().copied().filter_map(env).collect();
+    let mut also_named: Vec<PathBuf> = named_variables(command)
+        .filter(|name| !shell.sets(name))
+        .filter_map(env)
+        .collect();
+    let listed = strings(req, "possiblePaths");
+    also_named.extend(listed.iter().filter_map(|path| expanded(shell, path, env)));
+    let brought = |named: &str| {
+        let path = Path::new(named);
+        let is_in = |list: &[PathBuf]| list.iter().any(|value| same_path(path, value));
+        shell.words().contains(&named) || (is_in(&values) && !is_in(&also_named))
+    };
+    let mut sent = req.clone();
+    sent["fullCommandText"] = Value::String(command.to_owned());
+    if let Some(Value::Array(paths)) = sent.get_mut("possiblePaths") {
+        paths.retain(|path| !path.as_str().is_some_and(brought));
+    }
+    match sent.get_mut("resolvedPaths") {
+        // Each path as the CLI resolves it, keyed as it lists the path.
+        Some(Value::Object(resolved)) => resolved.retain(|named, _| !brought(named.as_str())),
+        Some(Value::Array(paths)) => paths.retain(|path| !path.as_str().is_some_and(brought)),
+        _ => {}
+    }
+    Some(sent)
+}
+
+/// An environment variable a shell command names, its name in the first group or the second:
+/// `$env:NAME` and `${env:NAME}` (PowerShell), `$NAME` and `${NAME}` (bash) and `%NAME%` (cmd).
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\$\{?(?:env:)?([a-z_][a-z0-9_]*)\}?|%([a-z_][a-z0-9_]*)%")
+        .expect("valid regex")
+});
+
+/// The names of the environment variables the shell command `text` names ([`VARIABLE`]).
+fn named_variables(text: &str) -> impl Iterator<Item = &str> {
+    VARIABLE
+        .captures_iter(text)
+        .filter_map(|found| found.get(1).or_else(|| found.get(2)))
+        .map(|name| name.as_str())
+}
+
+/// The path `path` is once each variable in it ([`VARIABLE`]) that the prefix of `shell`
+/// doesn't set has its value in the environment the CLI runs with (`env`), as the CLI resolves
+/// it; `None` if it names no such variable.
+fn expanded(
+    shell: TempShell,
+    path: &str,
+    env: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut named = false;
+    let resolved = VARIABLE.replace_all(path, |found: &regex::Captures<'_>| {
+        let name = found
+            .get(1)
+            .or_else(|| found.get(2))
+            .map_or("", |name| name.as_str());
+        match env(name).filter(|_| !shell.sets(name)) {
+            Some(value) => {
+                named = true;
+                value.to_string_lossy().into_owned()
+            }
+            None => found[0].to_owned(),
+        }
+    });
+    named.then(|| PathBuf::from(resolved.into_owned()))
+}
+
+/// Whether `path` is absolute and is `value`: the same names, or the same file or folder once
+/// links and short names are resolved.
+fn same_path(path: &Path, value: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    path.is_absolute() && (path == value || real(path).is_some_and(|it| real(value) == Some(it)))
+}
+
+/// The value of the variable `name` in the environment the Copilot CLI runs with: Proofkin's
+/// own, which [`super::cli::client_options`] passes on without changing its temp variables.
+fn cli_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
 }
 
 #[async_trait]
@@ -441,7 +615,7 @@ impl PermissionHandler for AccessPolicy {
         } else if data.kind == Some(PermissionRequestKind::Mcp) {
             mcp_refusal(&self.mcp, &req)
         } else {
-            refusal(self.access, &self.workspace, data.kind.as_ref(), &req)
+            self.request_refusal(data.kind.as_ref(), &req, &cli_env)
         };
         match reason {
             None => PermissionResult::approve_once(),
@@ -643,6 +817,215 @@ mod tests {
         let home = std::env::temp_dir().to_string_lossy().into_owned();
         let outside = cmd(vec![home], json!([]));
         assert!(refusal(Access::Full, &ws, Some(&Shell), &outside).is_some());
+    }
+
+    /// The variables of the environment the Copilot CLI runs with, as these tests have it: the
+    /// temp ones, and `SCRATCH`, which no temp prefix sets, are the system temp folder of the
+    /// test's own environment, wherever it runs, and `ABOVE` is the folder it is in.
+    fn cli_test_env(name: &str) -> Option<PathBuf> {
+        let system = std::env::temp_dir();
+        match name {
+            "TMP" | "TEMP" | "TMPDIR" | "SCRATCH" => Some(system),
+            "ABOVE" => system.parent().map(Path::to_path_buf),
+            _ => None,
+        }
+    }
+
+    /// A full-access session's hooks and permission handler in the workspace `ws`, whose shell
+    /// commands get the temp folder `temp`.
+    fn shell_session(ws: &Workspace, temp: &Path) -> (TaskHooks, AccessPolicy) {
+        let hooks = TaskHooks {
+            access: Access::Full,
+            workspace: ws.clone(),
+            mcp: BTreeMap::new(),
+            temp: Some(temp.to_path_buf()),
+        };
+        let policy = AccessPolicy {
+            question_only: false,
+            access: Access::Full,
+            workspace: ws.clone(),
+            mcp: BTreeMap::new(),
+            temp: Some(temp.to_path_buf()),
+        };
+        (hooks, policy)
+    }
+
+    /// The permission request the Copilot CLI sends for the model's `command` in the shell
+    /// tool `tool` once `hooks` gave it its temp folder: it lists the paths it finds for the
+    /// prefix (`prefix`), then those of the model's own command (`own`), each once.
+    fn cli_request(
+        hooks: &TaskHooks,
+        tool: &str,
+        command: &str,
+        prefix: &[&str],
+        own: &[&str],
+    ) -> Value {
+        let args = json!({ "command": command, "description": "Run it" });
+        let output = hooks.before_tool(tool, &args).expect("its temp folder");
+        let changed = output.modified_args.expect("the changed command");
+        let mut paths: Vec<&str> = Vec::new();
+        for path in prefix.iter().chain(own).copied() {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        json!({
+            "kind": "shell",
+            "intention": "Run it",
+            "fullCommandText": changed["command"],
+            "possiblePaths": paths,
+            "possibleUrls": [],
+            "hasWriteFileRedirection": false,
+            "canOfferSessionApproval": true,
+        })
+    }
+
+    /// Issue #1507: for a PowerShell command that got the model's temp folder, the CLI lists
+    /// what the prefix names too: the system temp folder (the TMP and TEMP it runs with), the
+    /// variables, the folder and the item type. The command is judged as the model sent it, so
+    /// `git log -1 --oneline .` runs, which v0.56.0 refused, while a command that names a path
+    /// outside the workspace stays refused: the system temp folder itself too, by its path or
+    /// by a variable the prefix doesn't set, alone or with the folder's name after the folder
+    /// above it, which the CLI lists once with the prefix's. Only the session's own prefix, at
+    /// the start, gets this.
+    #[test]
+    fn a_powershell_command_given_its_temp_folder_is_judged_as_the_model_sent_it() {
+        let (dir, ws) = workspace();
+        let temp = temp_folder(dir.path());
+        let (hooks, policy) = shell_session(&ws, &temp);
+        let system = std::env::temp_dir();
+        let system = system.to_str().unwrap();
+        let temp = temp.to_str().unwrap();
+        let prefix = [system, "$env:TMP", temp, "$env:TEMP", "Directory"];
+        let request =
+            |command: &str, own: &[&str]| cli_request(&hooks, "powershell", command, &prefix, own);
+        let judge = |req: &Value| policy.request_refusal(Some(&Shell), req, &cli_test_env);
+
+        let log = request("git log -1 --oneline .", &["log", "."]);
+        assert_eq!(judge(&log), None);
+        let whole = refusal(Access::Full, &ws, Some(&Shell), &log).expect("v0.56.0 refused it");
+        assert!(whole.contains(system), "{whole}");
+        // The CLI may also resolve each path, keyed as it lists them.
+        let mut resolved = log.clone();
+        resolved["resolvedPaths"] = json!({
+            system: system,
+            "$env:TMP": system,
+            temp: temp,
+            "$env:TEMP": system,
+            "Directory": file(&ws, "Directory"),
+            "log": file(&ws, "log"),
+            ".": file(&ws, "."),
+        });
+        assert_eq!(judge(&resolved), None);
+        // After the prefix, TEMP is the workspace's temp folder.
+        let own_temp = request("Get-ChildItem $env:TEMP", &["$env:TEMP", system]);
+        assert_eq!(judge(&own_temp), None);
+
+        let outside = std::env::temp_dir().join("elsewhere.txt");
+        let outside = outside.to_str().unwrap();
+        let name = Path::new(system).file_name().unwrap().to_str().unwrap();
+        let above = format!("$env:ABOVE/{name}");
+        for (command, own, named) in [
+            // The CLI lists the system temp folder once, for the prefix and the model alike.
+            (format!("Get-ChildItem {system}"), vec![system], system),
+            (format!("Get-Content {outside}"), vec![outside], outside),
+            (
+                "Get-ChildItem $env:SCRATCH".to_owned(),
+                vec!["$env:SCRATCH", system],
+                system,
+            ),
+            (
+                format!("Get-ChildItem {above}"),
+                vec![above.as_str(), system],
+                system,
+            ),
+        ] {
+            let reason = judge(&request(&command, &own)).expect("refused");
+            assert!(reason.contains(named), "{command}: {reason}");
+        }
+
+        // Another folder's prefix, or the prefix after something else: no exception.
+        let elsewhere = temp_folder(&dir.path().join("other"));
+        let (other_hooks, _) = shell_session(&ws, &elsewhere);
+        let elsewhere = elsewhere.to_str().unwrap();
+        let other_prefix = [system, "$env:TMP", elsewhere, "$env:TEMP", "Directory"];
+        let other = cli_request(
+            &other_hooks,
+            "powershell",
+            "git log -1 --oneline .",
+            &other_prefix,
+            &["log", "."],
+        );
+        let mut late = log.clone();
+        let text = log["fullCommandText"].as_str().unwrap();
+        late["fullCommandText"] = json!(format!("Write-Output 1; {text}"));
+        for req in [other, late] {
+            let reason = judge(&req).expect("refused");
+            assert!(reason.contains(system), "{reason}");
+        }
+    }
+
+    /// Issue #1507, in bash. Nothing shows what the CLI lists for the bash prefix, so this
+    /// assumes the worst: the system temp folder as the value of each variable it exports
+    /// (listed once), the folder it makes and the names it exports. As in PowerShell, the
+    /// command is judged as the model sent it, and only the session's own prefix gets this.
+    #[test]
+    fn a_bash_command_given_its_temp_folder_is_judged_as_the_model_sent_it() {
+        let (dir, ws) = workspace();
+        let temp = temp_folder(dir.path());
+        let (hooks, policy) = shell_session(&ws, &temp);
+        let system = std::env::temp_dir();
+        let system = system.to_str().unwrap();
+        let temp = temp.to_str().unwrap();
+        let prefix = [temp, system, "TMP", "TEMP", "TMPDIR"];
+        let request =
+            |command: &str, own: &[&str]| cli_request(&hooks, "bash", command, &prefix, own);
+        let judge = |req: &Value| policy.request_refusal(Some(&Shell), req, &cli_test_env);
+
+        let log = request("git log -1 --oneline .", &["log", "."]);
+        assert_eq!(judge(&log), None);
+        let whole = refusal(Access::Full, &ws, Some(&Shell), &log).expect("v0.56.0 refused it");
+        assert!(whole.contains(system), "{whole}");
+        // After the prefix, TMPDIR is the workspace's temp folder.
+        let own_temp = request("ls \"$TMPDIR\"", &["$TMPDIR", system]);
+        assert_eq!(judge(&own_temp), None);
+
+        let outside = std::env::temp_dir().join("elsewhere.txt");
+        let outside = outside.to_str().unwrap();
+        let name = Path::new(system).file_name().unwrap().to_str().unwrap();
+        let above = format!("$ABOVE/{name}");
+        for (command, own, named) in [
+            (format!("ls {system}"), vec![system], system),
+            (format!("cat {outside}"), vec![outside], outside),
+            (
+                "ls \"$SCRATCH\"".to_owned(),
+                vec!["$SCRATCH", system],
+                system,
+            ),
+            (
+                format!("ls \"{above}\""),
+                vec![above.as_str(), system],
+                system,
+            ),
+        ] {
+            let reason = judge(&request(&command, &own)).expect("refused");
+            assert!(reason.contains(named), "{command}: {reason}");
+        }
+
+        // Another folder's prefix: no exception.
+        let elsewhere = temp_folder(&dir.path().join("other"));
+        let (other_hooks, _) = shell_session(&ws, &elsewhere);
+        let elsewhere = elsewhere.to_str().unwrap();
+        let other_prefix = [elsewhere, system, "TMP", "TEMP", "TMPDIR"];
+        let other = cli_request(
+            &other_hooks,
+            "bash",
+            "git log -1 --oneline .",
+            &other_prefix,
+            &["log", "."],
+        );
+        let reason = judge(&other).expect("refused");
+        assert!(reason.contains(system), "{reason}");
     }
 
     #[test]

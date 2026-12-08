@@ -508,6 +508,16 @@
       ]
     },
     {
+      "id": "SEC-1507",
+      "area": "security",
+      "claim": "A Copilot model's shell command that Proofkin gave the model's temp folder (TMP and TEMP, in bash TMPDIR too, set to .proofkin-tmp in its workspace, issue #1319) is judged as the model sent it: what the Copilot CLI lists for that prefix alone (the system temp folder, which it takes TMP and TEMP for, and the prefix's own words) doesn't count against it, so a command such as git log -1 --oneline . runs again at full access on a Windows worker, where v0.56.0 refused every one. Only a command that starts with exactly the prefix for the session's own temp folder gets this. A command that names a path outside the workspace is still refused, the system temp folder included, whether by its path or through a variable the prefix doesn't set (issue #1507).",
+      "tests": [
+        "lib::llm::copilot::permissions::a_powershell_command_given_its_temp_folder_is_judged_as_the_model_sent_it",
+        "lib::llm::copilot::permissions::a_bash_command_given_its_temp_folder_is_judged_as_the_model_sent_it",
+        "lib::llm::copilot::the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder"
+      ]
+    },
+    {
       "id": "UI-1",
       "area": "web ui",
       "claim": "The web UI is reachable only from this machine with the current link token or a live session (DNS rebinding refused), sets a strict CSP, and runs tasks. The agent keeps its current link in its profile's private ui-link file, not in redirected startup output, and removes it on normal shutdown. proofkin open --profile P opens the link (--print prints it) only after the token works on the running UI's state endpoint; a missing or stale link is reported with the command to start the agent.",

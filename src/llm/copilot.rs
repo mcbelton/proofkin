@@ -374,6 +374,10 @@ impl CopilotBackend {
             )
             .with_context(|| format!("opening workspace {}", workspace.display()))?,
             mcp: mcp.clone(),
+            // The shell's temp folder is the model's own, in its workspace.
+            temp: (access == Access::Full && !task.question_only)
+                .then(|| std::path::absolute(temp_folder(workspace)).ok())
+                .flatten(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
         // The model's temp folder goes when its run does, unless it was there before.
@@ -611,12 +615,13 @@ fn session_window(kind: &str, sub_agent: bool, data: &Value) -> Option<u64> {
         .find_map(|key| data.get(key)?.as_u64())
 }
 
-/// The options of a task's session in `dir`, under `policy` (its access, workspace and MCP
-/// servers), on its model (if it names one) out of `allowed` (empty: any), at `effort` (none:
-/// the model's own), on context tier `tier` (none: the model's own). It is offered the
-/// built-in tools of its access (none for a chat question) and the allowed tools of its MCP
-/// servers, and the policy decides every permission request. Shell commands at full access
-/// run in the OS sandbox (`deny_paths`: one that denies the credential stores).
+/// The options of a task's session in `dir`, under `policy` (its access, workspace, MCP
+/// servers and the temp folder its shell commands get), on its model (if it names one) out of
+/// `allowed` (empty: any), at `effort` (none: the model's own), on context tier `tier` (none:
+/// the model's own). It is offered the built-in tools of its access (none for a chat question)
+/// and the allowed tools of its MCP servers, and the policy decides every permission request.
+/// Shell commands at full access run in the OS sandbox (`deny_paths`: one that denies the
+/// credential stores).
 fn session_options(
     task: &LlmTask,
     dir: &Path,
@@ -634,10 +639,7 @@ fn session_options(
     tools.extend(mcp_tool_allowlist(mcp));
     let sandbox = (access == Access::Full).then(|| sandbox_config(deny_paths));
     let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
-    // The shell's temp folder is the model's own, in its workspace.
-    let temp = (access == Access::Full && !task.question_only)
-        .then(|| std::path::absolute(temp_folder(dir)).ok())
-        .flatten();
+    let temp = policy.temp.clone();
     let handler: Arc<dyn PermissionHandler> = policy.clone();
     let hooks: Option<Arc<dyn SessionHooks>> = if patches || !mcp.is_empty() || temp.is_some() {
         Some(Arc::new(TaskHooks {
@@ -1075,6 +1077,7 @@ mod tests {
                 access,
                 workspace: ws.clone(),
                 mcp: mcp.clone(),
+                temp: None,
             })
         };
         let strings = |tools: Vec<&str>| tools.into_iter().map(String::from).collect::<Vec<_>>();
@@ -1192,6 +1195,7 @@ mod tests {
             access: Access::ReadOnly,
             workspace: ws,
             mcp: BTreeMap::new(),
+            temp: None,
         });
         let mut task = LlmTask::new(crate::llm::Provider::Copilot, "fix it");
         task.model = Some("claude-opus-5.5".into());

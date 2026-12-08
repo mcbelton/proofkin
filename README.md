@@ -9779,7 +9779,10 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   since the sandbox's own temp folder can be out of reach (the linker writes there). It
   needs no new grant, as the model may write in its workspace anyway; a task's commit
   always leaves it out, like a build cache, and it is removed when the model's run ends
-  unless it was there before.
+  unless it was there before. Each command is checked as the model sent it, so what this
+  setting names (the system temp folder the Copilot CLI takes `TMP` and `TEMP` for) doesn't
+  count against it, while a command that names that folder itself, or any other path
+  outside the workspace, is still refused (issue #1507).
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
   `OK   model linking (Rust) a model step can link and run tests: its sandbox reads
   C:\...\link.exe and 7 folders of Visual Studio and Windows Kits; Node.js in C:\Program
