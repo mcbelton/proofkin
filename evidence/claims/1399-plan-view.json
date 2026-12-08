@@ -93,9 +93,9 @@
     {
       "id": "UI-PLAN-VIEW-TABLE-1399",
       "area": "ui",
-      "claim": "The plan view's Table (issue #1399) fits: step names stay whole on one line in its Step, After and Applies columns (own-status never breaks at its hyphen), in a running plan's table, the plan editor's and a saved run's; its Model column shows each step's model and reasoning effort as they resolve, a default saying so (\"claude-opus-5.5 · high (default)\"), and \"—\" for a step that runs no model; a status shows in full, wrapping between its words; its links are an icon button at least 24 px square named for what it does, then the step's issue and pull request by number; and it scrolls in its own box, a region Tab stops on, with its header row and Step column kept in view, every cell staying a table cell so nothing spills past its row.",
+      "claim": "The plan view's Table (issue #1399) fits: step names stay whole on one line in its Step and Depends on columns (own-status never breaks at its hyphen), in a running plan's table, the plan editor's and a saved run's, Depends on naming what a step runs after and marking the step whose work it applies \"(applies)\" (issue #1539); its Model column shows each step's model and reasoning effort as they resolve, a default saying so (\"claude-opus-5.5 · high (default)\"), and \"—\" for a step that runs no model; a status shows in full, wrapping between its words; its links are an icon button at least 24 px square named for what it does, then the step's issue and pull request by number; and it scrolls in its own box, a region Tab stops on, with its header row and Step column kept in view, every cell staying a table cell so nothing spills past its row.",
       "tests": [
-        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_after_and_applies",
+        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_and_depends_on",
         "ui::the_plan_table_shows_each_steps_resolved_model_and_effort",
         "ui::the_plan_table_scrolls_in_its_own_box_with_its_step_column_in_view_and_compact_links",
         "lib::ui::plan_view::a_steps_card_says_what_runs_it_and_where_its_model_and_effort_come_from"

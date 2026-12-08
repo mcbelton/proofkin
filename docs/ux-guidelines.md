@@ -149,15 +149,21 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   Tab goes through each part's header and its steps in plan order, and the arrow keys follow
   the arrows across wrapped rows. Each card's accessible name says its kind, who runs it and
   its status in words. Arrows carry no labels: the legend says what each line means. It
-  always has a legend and a **Table** view of the same steps and links, keeps focus (on a step,
-  a part's header or a link), the view and its zoom when it is drawn again (a part with the
-  focus in it stays open), and sets SVG
-  text with `textContent` only, its size and weight as attributes so it draws as the layout
-  measured it. The table scrolls in its own box (a named `role="region"` with `tabindex="0"`),
+  always has a legend and a **Table** view of the same steps and links: the legend in short
+  (the arrows and the statuses) on one line under the toolbar while it fits, and in full behind
+  **How to read this**, a disclosure button of the toolbar (`aria-expanded`, `aria-controls`),
+  closed at first, with what the view shows, what each card says and the keys. Those stay the
+  drawing's description (its `aria-describedby` names them) while they are hidden. It keeps
+  focus (on a step, a part's header or a link), the view and its zoom when it is drawn again (a
+  part with the focus in it stays open), and sets SVG text with `textContent` only, its size
+  and weight as attributes so it draws as the layout measured it. The table scrolls in its own
+  box (a named `role="region"` with `tabindex="0"`),
   its header row and Step column sticky and opaque; its cells stay table cells (a row of links
   goes in a `div` inside its cell), names and other identifiers never break inside
   (`white-space: nowrap`), and a row's action is an icon button with an `aria-label`
-  (docs/plan-table.md).
+  (docs/plan-table.md). It has no column that would say "—" on every row (Model, where no step
+  has a model) and names in one column, Depends on, what a step runs after and the step whose
+  work it applies, so a long plan's table fits a 1024 px window without scrolling sideways.
   Zoom works from the keyboard too (+, −, 0). Over a running plan's graph, its
   summary strip (`ui/plan-summary.js`) has a segment per step: a button at least 24 × 24 px in
   its status's color and with its status's icon, named with the step and its status in words,
@@ -172,7 +178,9 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   `tabindex="0"` as the table's is. **View graph** shows the plan view in a `dialog.tall` up to
   1400 px wide (`#graph-dialog`), where the box of the view shown (canvas, Timeline or table)
   fills the height the heading, strip and tools leave, never under 200 px: a window too short
-  for it scrolls the dialog's body instead.
+  for it scrolls the dialog's body instead. Nothing that explains the view shows over or under
+  it until **How to read this** is opened, and the strip keeps its segments on one row and its
+  counts and waits on one line where they fit, so the graph gets most of the dialog.
 - **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
   editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
   text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.

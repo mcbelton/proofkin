@@ -2113,7 +2113,7 @@
     </div>
   </dialog>
 
-  <dialog id="graph-dialog" class="wide tall" aria-labelledby="graph-dialog-h" aria-describedby="graph-dialog-desc">
+  <dialog id="graph-dialog" class="wide tall" aria-labelledby="graph-dialog-h">
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="graph-dialog-h">Plan graph</h2>
@@ -2121,7 +2121,6 @@
           <button type="button" class="btn small" id="graph-close">Close</button>
         </span>
       </div>
-      <p class="muted small" id="graph-dialog-desc">Each step is a card with its status, its kind and who runs it. A solid arrow goes to a step that builds on another's work, a dotted one to a step that only runs after it; arrows another path already implies are hidden. A plan with several pull requests is shown in parts, one per pull request, each folding to its header. Over a running plan's graph, a strip has a segment per step, in its status's color, that goes to the step. Its Timeline shows when each step ran, its waits apart from its work, and what the steps not started wait for.</p>
       <div id="graph-dialog-graph"></div>
     </div>
   </dialog>

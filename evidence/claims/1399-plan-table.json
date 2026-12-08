@@ -3,9 +3,9 @@
     {
       "id": "UI-PLAN-TABLE-NAMES-1399",
       "area": "ui",
-      "claim": "The plan graph's Table tab (ui/plan-graph.js, issue #1399) keeps step names whole on one line in its Step, After and Applies columns: each name (own-status) is a text of its own that ui/app.css doesn't let wrap, at its hyphen or anywhere, with commas between the names of a cell where it may wrap, in a running plan's table, the plan editor's and a saved run's.",
+      "claim": "The plan graph's Table tab (ui/plan-graph.js, issue #1399) keeps step names whole on one line in its Step and Depends on columns: each name (own-status) is a text of its own that ui/app.css doesn't let wrap, at its hyphen or anywhere, with commas between the names of a cell where it may wrap, in a running plan's table, the plan editor's and a saved run's. Depends on (issue #1539) names the steps a step runs after and marks the one whose work it applies with an \"(applies)\" of its own (\"plan-view-data, plan-layout (applies)\"), naming that step last where it doesn't run after it too.",
       "tests": [
-        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_after_and_applies"
+        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_and_depends_on"
       ]
     },
     {
