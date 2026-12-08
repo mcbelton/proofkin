@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-VIEW-EDITOR-1399",
+      "area": "ui",
+      "claim": "The plan editor's Graph tab (ui/plan-builder.js, issue #1399) draws the plan view (ui/plan-graph.js) from the plan's text, and again as the text changes: a card per step with its name, what it does, its kind and who runs it and its checks, in parts with headers that count their steps, its arrows solid where a step builds on another's work and dotted where it only runs after it, with no status: no card shows one by its stripe's color, an icon or words, nor says one in its name, and there is no summary strip, no Timeline and no Status column. Its keys work as before: choosing the tab puts the focus on the first step, Right follows an arrow, Enter edits the step in the side panel at its first field, and Escape there goes back to it on the graph, not out of the editor.",
+      "tests": [
+        "ui::the_plan_editors_graph_tab_draws_the_plan_view_from_its_text_with_no_status"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-DIALOG-1399",
+      "area": "ui",
+      "claim": "A plan card's View graph (issue #1399) opens the running plan's view, titled as the plan's card is (\"Plan 7 · started 10:42\"): each step's status as an icon, a color stripe and words, the part that runs open, the summary strip with a segment per step, and the Graph, Timeline and Table tabs. Its dialog uses the window: up to about 1400 px wide and as tall as a dialog may be, its graph laid out for its width, and the box of the view shown (the drawing's canvas, the Timeline or the table) filling the height the heading, strip and tools leave, scrolling in itself as a region Tab stops on, never shrunk below 200 px (a window too short for it scrolls the dialog instead). Its keys work as before: it opens with the focus on the first step, Right follows an arrow, Enter shows the step's task in Tasks, and Escape closes it with the focus back on View graph, even after the card was drawn again. The view is named by its plan, so another plan in its place, even one started the same minute, starts with its parts as the layout opens them.",
+      "tests": [
+        "ui::view_graph_opens_a_running_plans_view_with_its_strip_and_tabs_in_a_dialog_using_the_window"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-LIVE-1399",
+      "area": "ui",
+      "claim": "View graph is drawn again as the run changes (issue #1399), from each task the agent sends live: its cards' statuses and what they are doing now, the summary strip's segments (changed in place), each part's progress (\"2/3 done · 1 running\"), the Timeline's rows and the table's statuses, keeping the view chosen, the parts its owner opened and the focus on its step; another plan's step changing leaves it as it is.",
+      "tests": [
+        "ui::view_graph_is_drawn_again_as_the_run_changes"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-PLAYBOOK-1399",
+      "area": "ui",
+      "claim": "A playbook's View graph in Start from a playbook (issue #1399) draws the plan view of its plan, its variables filled in by their defaults, with no status, in the same dialog as a running plan's: its parts, each step's kind and who runs it, its arrows solid for an apply and dotted for an after, no summary strip and no Timeline. Its keys work as before: the focus on its first step, Right along an arrow, and Escape back to View graph in the playbook's details, which say nothing of the parts a built-in playbook doesn't have (no \"null\").",
+      "tests": [
+        "ui::a_playbooks_view_graph_draws_the_plan_view_of_its_plan_with_no_status"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-RUN-1399",
+      "area": "ui",
+      "claim": "An evidence run's report (issue #1399) draws the plan view of its steps, named by its run (\"Evidence run r7's steps\"): each card with how its step ended as an icon, a color stripe and words, the part with the failed step open and the skipped one folded, a legend for each status, and no summary strip or Timeline; the dialog opens on Close and Tab reaches each step, as before. Another run opened in its place starts with its parts as the layout opens them.",
+      "tests": [
+        "ui::an_evidence_runs_report_draws_the_plan_view_of_its_steps"
+      ]
+    }
+  ]
+}

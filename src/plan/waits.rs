@@ -277,6 +277,9 @@ pub struct Running {
     pub pulls: Vec<u64>,
     /// The plans its `wait: plan N` lines wait for.
     pub waits_for: Vec<u64>,
+    /// The issues it works on (#1399): the one its run is tracked on, those its steps name or
+    /// are tracked on, each in its repository where known.
+    pub issues: Vec<NamedIssue>,
 }
 
 /// A saved run as a wait reads it: only its id, plan and the run it resumes.
@@ -334,6 +337,50 @@ pub fn run_problem(run: &RunRecord) -> Option<String> {
 /// The newest of `runs` (run ids sort by when they started).
 fn newest<'a>(runs: impl Iterator<Item = &'a Saved>) -> Option<&'a Saved> {
     runs.max_by(|a, b| a.id.cmp(&b.id))
+}
+
+/// The plan running here that works on what `wait` waits for (#1399), if one does: for a
+/// plan, that plan or the run that goes on with it (it was resumed, maybe again), as
+/// [`plan_status`] follows it; for an issue, a plan working on it (see [`Running::issues`]).
+/// `repo` is the plans' tracker repository, which a bare `#N` is in.
+pub fn working_plan<'a>(
+    runs_dir: &Path,
+    running: &'a [Running],
+    wait: &Wait,
+    repo: Option<&str>,
+) -> Option<&'a Running> {
+    let n = match wait {
+        Wait::Plan(n) => *n,
+        Wait::Issue(issue) => {
+            let (repo, number) = issue.identity(repo);
+            return running.iter().find(|r| {
+                r.issues.iter().any(|theirs| {
+                    let (other, at) = theirs.identity(None);
+                    at == number && (repo.is_none() || other.is_none() || other == repo)
+                })
+            });
+        }
+    };
+    if let Some(r) = running.iter().find(|r| r.plan == n) {
+        return Some(r);
+    }
+    let saved = saved_runs(runs_dir);
+    let mut run = newest(saved.iter().filter(|s| s.plan == Some(n)))?;
+    let mut seen = HashSet::new();
+    loop {
+        if let Some(r) = running
+            .iter()
+            .find(|r| r.resumes.as_deref() == Some(run.id.as_str()))
+        {
+            return Some(r);
+        }
+        run = newest(
+            saved
+                .iter()
+                .filter(|s| s.resumes.as_deref() == Some(run.id.as_str())),
+        )
+        .filter(|by| seen.insert(by.id.clone()))?;
+    }
 }
 
 /// Where a wait for plan `n` is: running here (or resumed by a plan running here), done with
@@ -1178,6 +1225,60 @@ mod tests {
             panic!("a cancelled plan waits for the owner")
         };
         assert!(text.ends_with("was cancelled"), "{text}");
+    }
+
+    /// The plan view names the plan running here that works on what a wait waits for (#1399):
+    /// the plan it waits for, or the run that goes on with it once it was resumed, and for an
+    /// issue a plan working on it, in the plans' tracker repository unless the wait names
+    /// another.
+    #[test]
+    fn the_plan_working_on_a_wait_is_that_plan_its_resume_or_one_working_on_the_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
+        let failed = saved(
+            dir.path(),
+            text,
+            7,
+            None,
+            &[
+                ("make", StepState::failed(Some("w".into()), "boom".into())),
+                ("ship", StepState::Skipped { reason: "x".into() }),
+            ],
+        );
+        let running = vec![
+            Running {
+                plan: 9,
+                run: "run-9".into(),
+                resumes: Some(failed),
+                ..Running::default()
+            },
+            Running {
+                plan: 11,
+                issues: vec![NamedIssue::Qualified {
+                    repo: "Acme/App".into(),
+                    number: 1393,
+                }],
+                ..Running::default()
+            },
+        ];
+        let (runs, repo) = (dir.path(), Some("acme/app"));
+        let working = |wait: Wait| working_plan(runs, &running, &wait, repo).map(|r| r.plan);
+        assert_eq!(working(Wait::Plan(9)), Some(9));
+        assert_eq!(working(Wait::Plan(7)), Some(9), "resumed as plan 9");
+        assert_eq!(working(Wait::Plan(8)), None);
+        let issue = |repo: Option<&str>, number| {
+            Wait::Issue(match repo {
+                Some(repo) => NamedIssue::Qualified {
+                    repo: repo.into(),
+                    number,
+                },
+                None => NamedIssue::Local(number),
+            })
+        };
+        assert_eq!(working(issue(None, 1393)), Some(11));
+        assert_eq!(working(issue(Some("acme/app"), 1393)), Some(11));
+        assert_eq!(working(issue(Some("other/repo"), 1393)), None);
+        assert_eq!(working(issue(None, 1394)), None);
     }
 
     #[test]

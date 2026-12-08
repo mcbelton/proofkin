@@ -242,6 +242,10 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.note = None;
         }
     }
+    // What the plan view shows of it beyond its card (#1399).
+    plan_view::show_state(t, state, now_ms(), |name| {
+        shared.agent.peers().into_iter().find(|p| p.name == name)
+    });
 }
 
 /// A sign-off waits while the steps sent back have only their earlier results.
@@ -313,6 +317,7 @@ pub(super) fn step_view(
     step: &crate::plan::Step,
     via: Option<&'static str>,
 ) -> TaskView {
+    let target = first_target(step);
     TaskView {
         id,
         provider: step.provider,
@@ -321,7 +326,7 @@ pub(super) fn step_view(
         prompt: step
             .availability_line()
             .unwrap_or_else(|| step.prompt.clone()),
-        target: first_target(step),
+        target: target.clone(),
         status: "waiting",
         output: None,
         started_ms: now_ms(),
@@ -356,6 +361,8 @@ pub(super) fn step_view(
         resumes: None,
         shape: StepShape::of(step, None),
         paused: StepPauses::default(),
+        card: StepCard::of(step, target),
+        plan_run: PlanRunView::default(),
     }
 }
 
@@ -438,11 +445,17 @@ pub(super) fn start_plan_for(
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let mut ids = HashMap::new();
     let repos = project_repos(s, &plan);
+    let peers = s.agent.peers();
+    let plan_run = PlanRunView::starting(now_ms(), &plan.waits);
     for step in &plan.steps {
         let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
         ids.insert(step.id.clone(), id);
         let mut view = step_view(id, plan_id, step, via);
         view.shape = StepShape::in_plan(step, &plan, &repos);
+        let prepared = ready.steps.iter().find(|r| r.id == step.id);
+        let peer = plan_view::named_peer(step, &peers);
+        view.card.choose(step, &plan, prepared, peer);
+        view.plan_run = plan_run.clone();
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();

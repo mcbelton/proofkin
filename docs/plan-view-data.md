@@ -1,0 +1,59 @@
+# The plan view's data
+
+The plan view (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399)) draws a plan's
+step cards, a summary strip, a Timeline and a table. Its layout is in
+[plan-layout.md](plan-layout.md), its summary strip in [plan-summary.md](plan-summary.md),
+its Timeline in [plan-timeline.md](plan-timeline.md), and its table in
+[plan-table.md](plan-table.md).
+This page says what the web UI gets of a plan and its run to
+fill them in, and where each part is. The plan graph's step cards (`ui/plan-graph.js`, see
+[The plan graph](../README.md#the-plan-graph)) show each step's part of it.
+
+## Where the page gets a plan and its run
+
+A running plan's steps are tasks. `GET /api/state` lists them in `tasks`, and each change comes
+as a live message, `{ "type": "task", "task": … }`. A step's task has `plan` (the plan's ID) and
+`step` (the step's name). What belongs to the plan as a whole is on each of its steps, as
+`paused` already is. A saved run's `GET /api/runs/ID` gives its steps as `graph`, as before.
+
+Times are milliseconds since 1970 by the agent's clock. Fields that would be empty are left out.
+
+## Each step
+
+| What the view shows | Where it is |
+| --- | --- |
+| Its kind | `card.kind`: `model`, `squad`, `approval` (a sign-off), `pr` (a pull request step), `team`, `availability` or `workiq`. |
+| Who runs it | `card.who`, as the plan names them: `@alice:app`, `#qa:app`, `@carol` for a sign-off, the lead of a team step. A step moved before it started names where it goes now. |
+| The peer it runs or ran on | `card.peer`, once it was sent. `target` also says `peer:folder` from then on. |
+| Its model and reasoning effort | `card.model` and `card.effort`, each `{ name, from, default }`. `from` is where it comes from, first to last: `step` (its own `model=` or `effort=`), `plan` (the plan's `model:` or `effort:`), `agent` (the model of its `agent=`), or `peer` (its peer's default for the step's provider; for the effort, else the model's own). `default` is true for all but `step`. A step that runs no model has neither. Without one, the peer's default isn't known yet, for example for a squad step before a member has it. The model that did the work, as its peer said, is `model`, such as `gpt-5.1 (high reasoning)`. |
+| Its attempt and attempts | `card.attempt` (the one it is on, or ended on) and `card.attempts` (how many it may make), for a step that runs a model. A running step's `progress.attempt` and `progress.attempts` say the same as they change. |
+| When it started and ended | `card.started_ms`: when it was first sent to its peer, or a sign-off to its approver. None until then. It ended at `finished_ms`. The task's own `started_ms` is when it last began running, or when its task was made. |
+| What it is doing now | `progress.text`, with `progress.phase`, `progress.since_ms` (since when) and `progress.activity`. A sign-off waiting for an answer has `approval_wait`, and a pull request step's last round is `last_round`. |
+| Why it failed | `card.failure`: one line, such as what stopped it, `check lint failed`, `pull request #12 closed without being merged`, or the first line of its error. The whole error is `output`. |
+| What it waits for | The plan's `wait:` lines, in `plan_run.waits` (below), hold every step that hasn't started. The steps before it are `after`, with each one's `status`. What it waits for now is the last of `card.waits` with no `until_ms`, as `progress.waiting` and `progress.phase` (`queued`) say. A held or paused step or plan has `paused.step` or `paused.plan`, and a held merge has `paused.merge`. |
+| What it waited for, with times | `card.waits`, oldest first, each `{ kind, since_ms, until_ms }`. `until_ms` is left out while it still waits. `kind` is `slot` (a free task slot on its peer), `folder` (a free folder), `ci` (its pull request's CI to finish or start), `github` (a review, or what GitHub reports), `merge`, `person`, `signoff`, `retry`, `peer` (its peer to finish its work), `peer_paused` (its peer to resume), `approval` (a sign-off's answer) or `other`. It keeps the last 50. |
+| Its checks | The checks it asks for are `shape.checks`. Once it ended, `card.checks` has each one as its signed record says: `{ name, passed, millis }`. While it runs, `progress.activity.checks` says how each is going. |
+| Its issue | `issue` (`{ number, url }`). The issue the plan's record is kept on is `plan_issue`. |
+| Its pull request | `pull` (`{ number, url }`) once it is open, and `card.pull`: `state` is `not_open`, `open`, `merged` or `closed` (without being merged). `ci` is how CI stands on its head as its agent last read it from GitHub (or the boss, when it follows the pull request itself): `not_started`, `pending`, `passing`, `failing`, or `other` from a newer agent. It is passing once its agent found the head ready to merge. It is left out until an agent says. |
+
+## The plan
+
+These are the same on each of its steps.
+
+| What the view shows | Where it is |
+| --- | --- |
+| When it started and ended | `plan_run.started_ms` and `plan_run.ended_ms`. `ended_ms` is left out while it runs. |
+| Its `wait:` lines | `plan_run.waits`: its `wait:` lines, then the waits added with **Run after it**. Each is `{ wait, state, text, open, by }`. `wait` is what it waits for (`#12`, `owner/repo#12` or `plan 7`). `state` is `waiting`, `blocked` (it waits for its owner), `met`, or `dropped` (its owner started the plan without waiting). `text` is what the card says. `open` says, for an issue, whether GitHub said it's open. `by` is the plan running here that works on what it waits for, while the plan waits: the plan it names, or the run that resumed it, or for an issue a plan tracked on it or with a step that works on it. It is `{ plan, title, steps, done, failed }`. A run that resumes another waits for nothing, as that run did. |
+| What it changes alongside other work | `paused.overlaps`, as before. |
+
+## Where it is made
+
+- [src/ui/plan_view.rs](../src/ui/plan_view.rs) makes `card` and `plan_run`. A step's card
+  starts from the plan when its task is made. It then takes in each state the step goes
+  through, in `apply_state`, and its peer's defaults once it is sent there. The wait lines are
+  made as the plan's waits are looked at (`watch_waits`), and when what it waits for changes.
+- A pull request step's agent says how CI stands in each progress it reports
+  (`progress.ci`, from each poll of GitHub). Older agents don't say. The boss says it too
+  when it follows a pull request itself, in a resumed run where no peer can take it over.
+- Both are kept in `tasks.json`, so they are still there after the agent restarts. A wait that
+  was going on when the agent stopped ends then.

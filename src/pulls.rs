@@ -587,6 +587,22 @@ impl Status {
         self.is_draft && (self.merge_state.as_deref() == Some("CLEAN") || self.draft_mergeable)
     }
 
+    /// How CI stands on the head (#1399): failing once a check failed, else not started
+    /// until a check other than the step's own status appears, pending while one runs, else
+    /// passing.
+    pub(crate) fn ci(&self) -> crate::protocol::Ci {
+        use crate::protocol::Ci;
+        if self.checks_failed {
+            Ci::Failing
+        } else if !self.ci_started {
+            Ci::NotStarted
+        } else if self.checks_pending_or_failed {
+            Ci::Pending
+        } else {
+            Ci::Passing
+        }
+    }
+
     /// Whether the step's own `proofkin` status is the only check on the head that isn't
     /// passing: CI's checks passed.
     fn only_own_status_fails(&self) -> bool {
@@ -1882,6 +1898,32 @@ mod tests {
             draft.merge_wait(),
             Some("the draft to be marked ready for review")
         );
+    }
+
+    /// What a pull request step's card says of its CI (#1399), from GitHub's rollup of the
+    /// head's checks: a failed check wins over one still running, and the step's own status
+    /// alone isn't CI.
+    #[test]
+    fn a_heads_ci_is_failing_pending_passing_or_not_started() {
+        use crate::protocol::Ci;
+        let head = |ci_started, checks_pending_or_failed, checks_failed| Status {
+            state: "OPEN".into(),
+            ci_started,
+            checks_pending_or_failed,
+            checks_failed,
+            ..Default::default()
+        };
+        assert_eq!(head(false, false, false).ci(), Ci::NotStarted);
+        assert_eq!(head(true, true, false).ci(), Ci::Pending);
+        assert_eq!(head(true, true, true).ci(), Ci::Failing);
+        assert_eq!(head(true, false, false).ci(), Ci::Passing);
+        // Only the step's own `proofkin` status failing keeps it from GitHub's CLEAN.
+        let own_failing = Status {
+            merge_state: Some("UNSTABLE".into()),
+            own_status: Some("FAILURE".into()),
+            ..head(true, false, false)
+        };
+        assert_eq!(own_failing.ci(), Ci::Passing);
     }
 
     #[test]

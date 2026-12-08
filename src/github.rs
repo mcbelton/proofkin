@@ -40,7 +40,7 @@ pub(crate) use git::{PUSH_PROGRESS, PushRefused, first_line};
 pub use proof::{Proof, ProofContext, branch_proof};
 pub use pull_requests::login_ok;
 pub(crate) use pull_requests::{
-    BranchUpdate, MergeRefusal, PlanMergeCheck, UnattendedPull, pull_head_author,
+    BranchUpdate, MergeRefusal, PlanMergeCheck, UnattendedPull, UnattendedSeen, pull_head_author,
 };
 use pull_requests::{full_commit_id, safe_branch};
 

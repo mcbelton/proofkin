@@ -210,9 +210,16 @@ pub(super) fn start_resumed(
         }
     }
     let repos = project_repos(s, &resumed.plan);
+    let peers = s.agent.peers();
+    // It waits for nothing: the run it resumes did.
+    let plan_run = PlanRunView::starting(now_ms(), &[]);
     for step in &resumed.plan.steps {
         let mut view = step_view(ids[&step.id], plan_id, step, None);
         view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
+        let prepared = ready.steps.iter().find(|r| r.id == step.id);
+        let peer = plan_view::named_peer(step, &peers);
+        view.card.choose(step, &resumed.plan, prepared, peer);
+        view.plan_run = plan_run.clone();
         view.resumes = Some(earlier.clone());
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
@@ -387,11 +394,12 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
         .map(|(plan, control)| {
             let mut changed = control.changed.lock().unwrap().clone();
             let mut pulls: Vec<u64> = Vec::new();
+            let mut tracked: Vec<&crate::tracker::IssueRef> = Vec::new();
             for (step, id) in &control.steps {
-                let pull = tasks
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .and_then(|t| t.pull.as_ref());
+                let task = tasks.iter().find(|t| t.id == *id);
+                tracked.extend(task.and_then(|t| t.issue.as_ref()));
+                tracked.extend(task.and_then(|t| t.plan_issue.as_ref()));
+                let pull = task.and_then(|t| t.pull.as_ref());
                 if let Some(pull) = pull {
                     // Its pull request's diff stands for what the step changes.
                     changed.entry(step.clone()).or_default();
@@ -400,6 +408,11 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
             }
             pulls.sort_unstable();
             pulls.dedup();
+            let issues = plan_view::plan_issues(
+                &control.written,
+                control.wait_repo.as_deref(),
+                tracked.into_iter(),
+            );
             crate::plan::waits::Running {
                 plan,
                 run: control.run,
@@ -409,6 +422,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                 files: crate::plan::waits::plan_files(&control.written, &changed),
                 pulls,
                 waits_for: control.waits_for,
+                issues,
             }
         })
         .collect();
@@ -421,12 +435,16 @@ const WAIT_POLL: Duration = Duration::from_secs(60);
 
 /// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
 /// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
-/// and lets the plan start once all are met. `repo` is the plans' tracker repository.
+/// and lets the plan start once all are met. `repo` is the plans' tracker repository. The
+/// plan view shows what it was started waiting for (`asked`, none for a run that resumes
+/// another) and the waits added since, each with whether GitHub said its issue is open and
+/// the plan here working on what it waits for (#1399).
 async fn watch_waits(
     shared: AppState,
     plan_id: u64,
     repo: Option<String>,
     pauses: crate::plan::RunPauses,
+    asked: Vec<crate::plan::Wait>,
 ) {
     use crate::plan::waits::{self, Status};
     let runs_dir = shared.info.profile.runs_dir();
@@ -435,11 +453,16 @@ async fn watch_waits(
     // saved a moment later.
     let mut seen_running: HashMap<u64, String> = HashMap::new();
     let mut issues: HashMap<String, (std::time::Instant, Status)> = HashMap::new();
+    // Whether GitHub last said each issue waited for is open.
+    let mut open: HashMap<String, bool> = HashMap::new();
     loop {
         // Made before looking, so a change while it looks wakes it.
         let changed_tasks = shared.changed.notified();
         let waiting = changes.borrow_and_update().waits.clone();
         if waiting.is_empty() {
+            let is_open = |wait: &crate::plan::Wait| open.get(&wait.to_string()).copied();
+            let lines = plan_view::wait_lines(&asked, &pauses.now(), is_open, |_| None);
+            plan_view::show_waits(&shared, plan_id, &lines);
             // Nothing to wait for now; a wait added later wakes it.
             if changes.changed().await.is_err() {
                 return;
@@ -462,7 +485,11 @@ async fn watch_waits(
                 crate::plan::Wait::Issue(issue) => match issues.get(&on.wait.to_string()) {
                     Some((at, status)) if at.elapsed() < WAIT_POLL => status.clone(),
                     _ => {
-                        let status = issue_wait_status(&shared, issue, repo.as_deref()).await;
+                        let (status, is_open) =
+                            issue_wait_status(&shared, issue, repo.as_deref()).await;
+                        if let Some(is_open) = is_open {
+                            open.insert(on.wait.to_string(), is_open);
+                        }
                         let at = std::time::Instant::now();
                         issues.insert(on.wait.to_string(), (at, status.clone()));
                         status
@@ -482,10 +509,32 @@ async fn watch_waits(
                 format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
             );
         }
-        let follows_plans = pauses
-            .waits()
+        let going = pauses.waits();
+        // The plans here working on what it still waits for, as the plan view shows them.
+        let working: Vec<(crate::plan::Wait, waits::Running)> = going
             .iter()
-            .any(|w| !w.blocked && matches!(w.wait, crate::plan::Wait::Plan(_)));
+            .filter_map(|on| {
+                let r = waits::working_plan(&runs_dir, &running, &on.wait, repo.as_deref())?;
+                (r.plan != plan_id).then(|| (on.wait.clone(), r.clone()))
+            })
+            .collect();
+        let paused = pauses.now();
+        let lines = {
+            let tasks = shared.tasks.lock().unwrap();
+            let is_open = |wait: &crate::plan::Wait| open.get(&wait.to_string()).copied();
+            let by = |wait: &crate::plan::Wait| {
+                let (_, r) = working.iter().find(|(on, _)| on == wait)?;
+                Some(plan_view::plan_seen(r, &tasks))
+            };
+            plan_view::wait_lines(&asked, &paused, is_open, by)
+        };
+        plan_view::show_waits(&shared, plan_id, &lines);
+        // A plan waited for, or one working on what it waits for, shows its progress as it
+        // goes.
+        let follows_plans = going
+            .iter()
+            .any(|w| !w.blocked && matches!(w.wait, crate::plan::Wait::Plan(_)))
+            || !working.is_empty();
         // Its own change above wakes it once more; that look changes nothing.
         let tasks_changed = async {
             if follows_plans {
@@ -508,17 +557,17 @@ async fn watch_waits(
     }
 }
 
-/// Where a wait for `issue` (in the plans' tracker repository `repo`) is, as GitHub says.
+/// Where a wait for `issue` (in the plans' tracker repository `repo`) is, as GitHub says, and
+/// whether GitHub said it's open.
 async fn issue_wait_status(
     shared: &Shared,
     issue: &crate::plan::NamedIssue,
     repo: Option<&str>,
-) -> crate::plan::waits::Status {
+) -> (crate::plan::waits::Status, Option<bool>) {
     use crate::plan::waits::{self, Status};
     let Some(repo) = issue.repo().or(repo) else {
-        return Status::Blocked(format!(
-            "Waiting for you: {issue} needs the plans' tracker repository"
-        ));
+        let why = format!("Waiting for you: {issue} needs the plans' tracker repository");
+        return (Status::Blocked(why), None);
     };
     let seen = match shared.profile_now().github() {
         Ok(creds) => {
@@ -527,7 +576,11 @@ async fn issue_wait_status(
         }
         Err(e) => Err(e),
     };
-    waits::issue_status(issue, repo, seen)
+    let open = match &seen {
+        Ok(Some(seen)) => Some(seen.open),
+        _ => None,
+    };
+    (waits::issue_status(issue, repo, seen), open)
 }
 
 /// The running plans (not plan `this`) and the open pull requests of its repository (not
@@ -801,11 +854,17 @@ async fn run_plan_here(
     let wait_repo = crate::tracker::plans_repository(&profile, &plan)
         .ok()
         .flatten();
+    // A run that resumes another waits for nothing: that run did.
+    let asked = match &resuming {
+        Some(_) => Vec::new(),
+        None => plan.waits.clone(),
+    };
     let watcher = tokio::spawn(watch_waits(
         shared.clone(),
         plan_id,
         wait_repo.clone(),
         pauses.clone(),
+        asked,
     ));
     // Checked again each time one of its steps commits (#1171): what it changed replaces
     // what its text names.
@@ -931,6 +990,8 @@ async fn run_plan_here(
                     apply_state(&shared, t, state);
                     if let Some(to) = &moved {
                         t.target = moved_target(&t.target, to);
+                        let who = moved_target(&t.card.who, to);
+                        t.card.moved(to, who);
                     }
                 });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
@@ -976,6 +1037,11 @@ async fn run_plan_here(
     moves.set_keep(|_| {});
     shared.plans.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
+    // When it ended, as the plan view shows it (#1399).
+    let ended = now_ms();
+    for id in step_ids.values() {
+        shared.update_task(*id, |t| t.plan_run.ended_ms = Some(ended));
+    }
     let mut run = RunRecord::new(
         shared.agent.name(),
         &shared.agent.id().to_string(),
@@ -1175,11 +1241,14 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         .map_err(|e| format!("{e:#}"))?;
     let work = crate::plan::work_context(profile, &running).map_err(|e| format!("{e:#}"))?;
     let recipients = crate::plan::Recipients::of(&shared.agent, profile);
+    // Its tasks kept when it started, unless they were kept by an older release (#1399).
+    let started = u128::from(progress.started) * 1000;
     let mut open = 0;
     for (step, id) in &progress.steps {
         match progress.finished.get(step) {
             // It ended after the tasks were last kept: shown as it ended.
             Some(state) => shared.update_task(*id, |t| {
+                t.plan_run.started_ms.get_or_insert(started);
                 if t.output.as_deref() == Some(STOPPED) {
                     apply_state(shared, t, state);
                 }
@@ -1187,6 +1256,7 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
             None => {
                 open += 1;
                 shared.update_task(*id, |t| {
+                    t.plan_run.started_ms.get_or_insert(started);
                     t.status = "waiting";
                     t.output = None;
                     t.finished_ms = None;

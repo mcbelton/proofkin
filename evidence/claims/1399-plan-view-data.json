@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-VIEW-STEP-CARD-1399",
+      "area": "web-ui",
+      "claim": "Each plan step's task in the web UI (GET /api/state and its live task messages) carries a card for the plan view (issue #1399): its kind (model, squad, sign-off, pull request, team, availability or Microsoft 365 step) and who runs it as the plan names them, or where it was moved before it started; its model and reasoning effort as they resolve, each with where it comes from (its own, the plan's model: or effort:, its agent's model, or its peer's default, for a squad step once a member has it) and whether it is a default; the peer it runs or ran on; the model attempt it is on or ended on and how many it may make; when it was first sent; each wait it went through (a task slot, a folder, CI, GitHub, a person, a sign-off, the merge, its peer, an approver's answer) with since and until when; its checks as its signed record has them once it ended; and why it failed, in a line. The card, and its plan's start, end and wait lines, are kept in tasks.json after a restart, where a wait going on when the agent stopped ends.",
+      "tests": [
+        "lib::ui::plan_view::a_steps_card_says_what_runs_it_and_where_its_model_and_effort_come_from",
+        "lib::ui::plan_view::a_steps_card_follows_its_run_with_the_times_of_its_waits_its_checks_and_its_failure",
+        "lib::ui::kept_tasks::a_plan_steps_card_and_its_plans_run_are_kept_after_a_restart"
+      ]
+    },
+    {
+      "id": "PLAN-VIEW-PULL-STATE-1399",
+      "area": "web-ui",
+      "claim": "A pull request step's card for the plan view (issue #1399) says whether its pull request is not open yet, open, merged or closed without being merged, and how CI stands on its head (not started, pending, passing or failing): a pull request step's agent says so in each progress it reports from its poll of GitHub, a failed check before one still running, and an older agent that doesn't say counts as passing once it found the head ready to merge; the boss says so too when it follows the pull request itself, from GitHub's rollup of the head's checks. A state from a newer agent still reads.",
+      "tests": [
+        "lib::ui::plan_view::a_pull_request_steps_card_says_if_it_is_open_how_its_ci_stands_and_if_it_merged",
+        "lib::pulls::a_heads_ci_is_failing_pending_passing_or_not_started",
+        "lib::github::pull_requests::a_pull_request_the_boss_follows_says_how_its_ci_stands",
+        "lib::protocol::a_pull_request_steps_ci_state_is_optional_and_newer_states_still_read"
+      ]
+    },
+    {
+      "id": "PLAN-VIEW-WAIT-LINES-1399",
+      "area": "plans",
+      "claim": "Each step of a plan carries the plan's start and end and its wait: lines for the plan view (issue #1399), then the waits added with Run after it: each says what it waits for, whether the plan still waits for it, waits for its owner, met it, or was started without waiting (kept across restarts), what the card says, whether GitHub said its issue is open, and, while the plan waits, the plan running here that works on it with how many of its steps are done and failed: the plan it names or the run that resumed it, or for an issue a plan tracked on it or with a step that works on it, in the plans' tracker repository unless the wait names another. A run that resumes another waits for nothing.",
+      "tests": [
+        "lib::ui::plan_view::a_plans_wait_lines_say_how_each_stands_and_which_plan_works_on_it",
+        "lib::plan::waits::the_plan_working_on_a_wait_is_that_plan_its_resume_or_one_working_on_the_issue"
+      ]
+    }
+  ]
+}

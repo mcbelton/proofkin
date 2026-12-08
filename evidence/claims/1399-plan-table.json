@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-TABLE-NAMES-1399",
+      "area": "ui",
+      "claim": "The plan graph's Table tab (ui/plan-graph.js, issue #1399) keeps step names whole on one line in its Step, After and Applies columns: each name (own-status) is a text of its own that ui/app.css doesn't let wrap, at its hyphen or anywhere, with commas between the names of a cell where it may wrap, in a running plan's table, the plan editor's and a saved run's.",
+      "tests": [
+        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_after_and_applies"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TABLE-MODEL-1399",
+      "area": "ui",
+      "claim": "The plan graph's Table tab (issue #1399) shows in its Model column each step's model and reasoning effort as they resolve (its own, the plan's, its agent's or its peer's), a default saying so (\"claude-opus-5.5 · high (default)\"), each whole on one line; else the model its peer said did the work, or the effort alone while the model isn't known; and \"—\" for a step that runs no model. The plan editor's table shows those the plan's text gives, and a saved run's the model each ran with.",
+      "tests": [
+        "ui::the_plan_table_shows_each_steps_resolved_model_and_effort"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TABLE-FIT-1399",
+      "area": "ui",
+      "claim": "The plan graph's Table tab (issue #1399) scrolls in its own box, a region named by the table's caption that Tab stops on, with its header row and Step column kept in view on an opaque background. Every cell stays a table cell, so nothing spills past its row; a status shows in full, with room for a line of words, wrapping between them. Its links are an icon button at least 24 px square named for what it does (\"Show its task: step own-status\") and the step's issue and pull request by number (\"Issue #1399\", \"PR #1528\"), each opening a new tab and named with whose it is and how it stands. Drawn again as the plan moves on, the control that had the focus has it again, or the table's box where it is gone.",
+      "tests": [
+        "ui::the_plan_table_scrolls_in_its_own_box_with_its_step_column_in_view_and_compact_links"
+      ]
+    }
+  ]
+}

@@ -1420,9 +1420,12 @@ function openGraphDialog() {
   if (!planGraph.focusFirst($("#graph-dialog-graph"))) $("#graph-close").focus();
 }
 
-/// Draws the graph dialog's graph, again as a plan's steps change: each step with its
-/// status, linked to its task, issue and pull request; a step that a later run did again
-/// says which plan resumed it.
+/// Draws the graph dialog's plan view (ui/plan-graph.js), again as a plan's steps change: its
+/// summary strip and its Graph, Timeline and Table, each step with its status, linked to its
+/// task, issue and pull request; a step that a later run did again says which plan resumed it.
+/// It is titled as the plan's card is, and named by its plan alone (the title says when its
+/// first step started, which can change), so the parts opened and folded stay as the plan runs,
+/// and another plan in its place starts with its parts as the layout opens them.
 function drawGraphDialog() {
   const shown = graphShown;
   if (!shown) return;
@@ -1441,14 +1444,14 @@ function drawGraphDialog() {
   }
   const later = fam.children.at(-1) ?? null;
   const resumedIn = (t) => (later != null && planFamilyStatus(t, fam, shownStatus) === "resumed" ? later : null);
-  const title = fam.parent != null ? planFamilyTitle(fam) : `Plan · started ${stamp(fam.steps[0].started_ms)}`;
+  const title = fam.parent != null ? planFamilyTitle(fam) : planTitle(shown.plan, fam.steps);
   const caption = [
     fam.parent != null ? `It resumes plan ${fam.parent}.` : "",
     later != null ? `Plan ${later} resumes it: the steps it runs again say so.` : "",
   ].filter(Boolean).join(" ");
   $("#graph-dialog-h").textContent = title;
   planGraph.show(box, planGraph.fromTasks(fam.steps, { resumedIn }), {
-    label: title,
+    label: `Plan ${shown.plan}`,
     caption,
     actionLabel: "Show its task",
     onActivate: (n) => {

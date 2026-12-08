@@ -1,23 +1,69 @@
-// Cases for the plan graph (ui/plan-graph.js), run by tests/ui.rs, one section at a time:
-// `text`: a plan's text gives the expected nodes, arrows and layers; `large`: a 30-step plan
-// lays out without overlapping nodes; `live`: a running plan's statuses show on its nodes;
-// `keys`: keyboard focus, the arrow keys, the table and the plan check's problems, on the
-// small fake page of tests/fake-page.cjs. Each prints "ok: <section>".
+// Cases for the plan graph (ui/plan-graph.js), drawn from the plan view's layout
+// (ui/plan-layout.js, #1399), run by tests/ui.rs one section at a time in node: the scripts
+// are loaded after app.js's functions (tests/app-loader.cjs), as the page loads them, on the
+// small fake page of tests/fake-page.cjs, where text is measured at a fixed width per
+// character (planGraph.measure). Each prints "ok: <section>".
+// - `text`: a plan's text gives the expected nodes and arrows, its parts and layers, and the
+//   arrows no other path implies;
+// - `large`: a 30-step plan is drawn at 100%, never shrunk, its cards apart, growing downward;
+// - `live`: a running plan's statuses on its cards (an icon, a stripe and words) and in their
+//   accessible names, its parts' headers and its links; drawn again, focus stays on its step
+//   or link;
+// - `keys`: keyboard focus, the arrow keys, zoom never under 100%, the plan check's problems
+//   and the table;
+// - `labels`: no text in the drawing is outlined;
+// - `wrap`: plan 698's shape: Tab in plan order, the arrow keys across wrapped rows and into the
+//   next part, Enter opening a step's task, part headers that fold, Expand all, and the headers
+//   of a plan that moved on (progress, pull requests and how they stand);
+// - `implied`: plan 668's shape: a hovered or focused step's implied arrows shown and listed,
+//   the steps it waits for and that wait for it lit, and Show every dependency;
+// - `whole`: no card cuts its name or its kind and who runs it, at any width;
+// - `status`: a running plan's cards say where each step runs or ran, its attempt, how long it
+//   has run (kept up as time passes) or took, what it is doing now, and why it failed;
+// - `waits`: a waiting step's card says what it waits for, for each kind of wait;
+// - `pulls`: a pull request step's card says how its pull request stands;
+// - `details`: what each step does (the first sentence of its task on two lines, the whole
+//   task on hover or focus), its checks, its model and effort, and each card as tall as its
+//   lines, nothing cut, at any width.
+"use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, document, fire } = require("./fake-page.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
+const { Element, Node, document, fire } = require("./fake-page.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const sandbox = { document, setTimeout, clearTimeout, console };
-vm.createContext(sandbox);
-for (const file of ["plan-text.js", "plan-graph.js"]) {
+// A running plan's graph has the summary strip (ui/plan-summary.js) over it, built with
+// app.js's el() and saying when it started with stamp().
+const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
+for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-graph.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const G = vm.runInContext("planGraph", sandbox);
+const L = vm.runInContext("planLayout", sandbox);
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const arrows = (graph) => plain(graph.edges.map((e) => `${e.from}->${e.to}${e.kind === "apply" ? " (apply)" : ""}`));
+
+/// A box on the fake page to draw a graph in, `width` CSS pixels wide (760 when not given:
+/// the graph's own width while its view can't be measured).
+function boxOf(width) {
+  const box = new Element("div");
+  if (width) box.clientWidth = width;
+  document.body.append(box);
+  return box;
+}
+const nodeIn = (box, id) => box.querySelectorAll(".pg-node").find((g) => g.getAttribute("data-step") === id);
+const toggleIn = (box, key) => box.querySelectorAll(".pg-part-toggle").find((t) => t.getAttribute("data-part") === key);
+/// Presses `key` where the focus is: the step it is on then, or whether the page took the key.
+const press = async (key) => {
+  const event = await fire(document.activeElement, "keydown", { key });
+  return document.activeElement.getAttribute("data-step") ?? event.defaultPrevented;
+};
+/// Where Tab goes in `box`'s drawing, in order: a step by its name, a part's header as
+/// part:<key>, a link by its text.
+const tabStops = (box) => box.querySelectorAll('.pg-svg [tabindex="0"], .pg-svg a').map((el) => el.getAttribute("data-step")
+  ?? (el.getAttribute("data-part") ? `part:${el.getAttribute("data-part")}` : `link:${el.textContent}`));
 
 function textCases() {
   const text = [
@@ -44,36 +90,47 @@ function textCases() {
     ["ship", "pr", "@bob:app", null, []],
     ["again", "model", "@bob:app", "gpt-5.1", []],
   ]);
-  // Each after is an arrow; an apply of a step it runs after is that arrow, dashed.
+  // Each after is an arrow; an apply of a step it runs after is that arrow, an apply one.
   assert.deepEqual(arrows(graph), [
     "design->impl", "impl->review (apply)", "design->docs", "design->lead",
     "review->ok", "docs->ok", "ok->ship", "ok->again", "impl->again (apply)",
   ]);
-  const laid = G.layout(graph);
-  // Left to right in layers: the steps that can run at once share a column.
-  assert.deepEqual(plain(laid.layers), [["design"], ["impl", "docs", "lead"], ["review"], ["ok"], ["ship", "again"]]);
-  const at = new Map(laid.nodes.map((n) => [n.id, n]));
-  for (const e of laid.edges) {
-    assert.ok(at.get(e.to).x > at.get(e.from).x + at.get(e.from).w, `${e.from}->${e.to} points right`);
-    assert.match(e.path, /^M[\d.]+ [\d.]+ C/);
-  }
-  // A column sits by the steps it runs after: review after impl, not after the ones below it.
-  assert.equal(at.get("impl").row, 0);
-  assert.ok(at.get("review").y < at.get("docs").y + at.get("docs").h);
+  // Laid out for the plan view: its pull request step with the steps that lead to it is a
+  // part, the steps after it another; in a part, layers left to right, the steps that can run
+  // at once stacked in one.
+  const laid = G.layout(graph, { width: 1440 });
+  assert.deepEqual(plain(laid.parts.map((p) => [p.pr, p.layers])), [
+    ["ship", [["design"], ["impl", "docs"], ["review"], ["ok"], ["ship"]]],
+    [null, [["lead", "again"]]],
+  ]);
+  // Only the arrows no other path implies, solid where a step builds on another's work and
+  // dotted where it only runs after it: again builds on impl's work through review and ok.
+  assert.deepEqual(plain(laid.arrows.map((a) => `${a.from}->${a.to} ${a.style}`)), [
+    "design->impl dotted", "impl->review solid", "design->docs dotted", "design->lead dotted",
+    "review->ok dotted", "docs->ok dotted", "ok->ship dotted", "ok->again dotted",
+  ]);
+  assert.deepEqual(plain(laid.implied.map((l) => l.text)), ["again builds on impl's work: implied by impl → review → ok → again"]);
+  // Each card says its kind and who runs it.
+  const kindOf = (id) => plain(laid.cards.find((c) => c.id === id).lines.filter((l) => l.role === "kind").map((l) => l.text));
+  assert.deepEqual([kindOf("review"), kindOf("ok")], [["Squad step · #qa:app"], ["Approval · @me"]]);
 
   // An apply of a step further back than the ones it runs after has its own arrow.
   const far = G.fromText("a @w:app do\nb after a @w:app do more\nc after b @w:app apply=a check");
   assert.deepEqual(arrows(far), ["a->b", "b->c", "a->c (apply)"]);
-  assert.deepEqual(plain(G.layout(far).layers), [["a"], ["b"], ["c"]]);
+  const farLaid = G.layout(far);
+  assert.deepEqual(plain(farLaid.parts[0].layers), [["a"], ["b"], ["c"]]);
+  assert.deepEqual(plain(farLaid.implied.map((l) => l.text)), ["c builds on a's work: implied by a → b → c"]);
 
   // Microsoft 365 and availability steps, unnamed steps, and after a step that isn't there.
   const odd = G.fromText("ask @workiq What changed?\noffline @bob now\nnotes after ask,ghost @carol Write it up");
   assert.deepEqual(plain(odd.nodes.map((n) => [n.id, n.kind])), [["ask", "workiq"], ["step1", "availability"], ["notes", "model"]]);
   assert.deepEqual(arrows(odd), ["ask->notes"]);
 
-  // A cycle (the plan check refuses it) still lays out, every node once.
+  // A cycle (the plan check refuses it) still lays out, every step once, the link that
+  // closes it set apart.
   const cycle = G.layout(G.fromText("a after b @w do\nb after a @w do"));
-  assert.deepEqual(plain(cycle.nodes.map((n) => n.id)).sort(), ["a", "b"]);
+  assert.deepEqual(plain(cycle.cards.map((c) => c.id)), ["a", "b"]);
+  assert.deepEqual(plain(cycle.back), [{ from: "b", to: "a", kind: "after" }]);
   assert.ok(cycle.height > 0 && cycle.width > 0);
 
   // A playbook's plan, with its {{var}} parts filled in by name, draws too.
@@ -96,24 +153,25 @@ function largeCases() {
   }
   const graph = G.fromText(lines.join("\n"));
   assert.equal(graph.nodes.length, 30);
-  const laid = G.layout(graph);
-  assert.equal(laid.nodes.length, 30);
-  for (const [i, a] of laid.nodes.entries()) {
-    for (const b of laid.nodes.slice(i + 1)) assert.ok(!overlap(a, b), `steps ${a.id} and ${b.id} overlap`);
+  const box = boxOf(760);
+  const laid = G.show(box, graph, { label: "Big plan" });
+  // At 100%, never shrunk: as wide as its view, growing downward to scroll.
+  assert.equal(laid.scale, 1);
+  assert.equal(laid.cards.length, 30);
+  assert.equal(laid.parts[0].layers[1].length, 11, "the fan-out shares one layer");
+  const svgEl = box.querySelector(".pg-svg");
+  assert.deepEqual([svgEl.getAttribute("width"), svgEl.getAttribute("height"), svgEl.getAttribute("viewBox")],
+    ["760", String(laid.height), `0 0 760 ${laid.height}`]);
+  assert.ok(laid.height > laid.width, `a long plan grows downward: ${laid.height} px`);
+  for (const [i, a] of laid.cards.entries()) {
+    for (const b of laid.cards.slice(i + 1)) assert.ok(!overlap(a, b), `steps ${a.id} and ${b.id} overlap`);
     assert.ok(a.x >= 0 && a.y >= 0 && a.x + a.w <= laid.width && a.y + a.h <= laid.height, `step ${a.id} is inside the drawing`);
   }
-  // No arrow inside a column: its steps can run at once.
-  const layer = new Map(laid.nodes.map((n) => [n.id, n.layer]));
-  for (const e of laid.edges) assert.ok(layer.get(e.to) > layer.get(e.from), `${e.from}->${e.to} goes to a later column`);
-  assert.equal(laid.layers.flat().length, 30);
-  assert.equal(laid.layers[1].length, 11, "the fan-out shares one column");
-  // Drawn, each node has its place and every arrow is drawn.
-  const box = new Element("div");
-  document.body.append(box);
-  G.show(box, graph, { label: "Big plan" });
+  // Drawn: a card each, each arrow the layout draws, and no text under 12 px.
   assert.equal(box.querySelectorAll(".pg-node").length, 30);
-  assert.equal(box.querySelectorAll(".pg-edge").length, laid.edges.length + 2, "an arrow each, and two in the legend");
-  assert.match(box.querySelector(".pg-svg").getAttribute("aria-label"), /^Big plan: 30 steps in \d+ columns$/);
+  assert.equal(box.querySelectorAll(".pg-edges .pg-edge").length, laid.arrows.filter((a) => a.d).length);
+  assert.ok(box.querySelectorAll(".pg-svg text").every((t) => Number(t.getAttribute("font-size")) >= 12), "no text under 12 px");
+  assert.equal(svgEl.getAttribute("aria-label"), "Big plan: 30 steps");
   box.remove();
 }
 
@@ -155,36 +213,58 @@ function liveCases() {
   assert.equal(graph.nodes[1].model, "gpt-5.1", "the model it asks for, until one did the work");
   assert.equal(graph.nodes[0].model, "claude-sonnet-5.5", "the model that did the work");
 
-  const box = new Element("div");
-  document.body.append(box);
+  const box = boxOf();
   const activated = [];
   G.show(box, graph, { label: "Plan 1", onActivate: (n) => activated.push(n.task), actionLabel: "Show its task" });
-  const node = (id) => box.querySelectorAll(".pg-node").find((g) => g.getAttribute("data-step") === id);
-  // Each node's status: on it, in its accessible name, and in its words.
+  const node = (id) => nodeIn(box, id);
+  // Each card's status: on it as an icon, a stripe and words (never color alone), and in its
+  // accessible name in words, with what it is doing; a waiting step says what it waits for.
   const expected = {
-    design: "Done", impl: "Running: editing src/lib.rs", review: "Waiting", night: "Paused: bob is paused",
-    ok: "Failed", ship: "Skipped", lead: "Cancelled", gh: "Waiting: waiting for CI", late: "Resumed in plan 20",
+    design: ["Done", "Done"], impl: ["Running", "Running: editing src/lib.rs"],
+    review: ["Waiting for impl to finish", "Waiting for impl to finish"],
+    night: ["Paused", "Paused: bob is paused"], ok: ["Failed", "Failed"], ship: ["Skipped", "Skipped"],
+    lead: ["Cancelled", "Cancelled"], gh: ["Waiting on GitHub", "Waiting on GitHub: waiting for CI"],
+    late: ["Resumed in plan 20", "Resumed in plan 20"],
   };
-  for (const [id, words] of Object.entries(expected)) {
+  for (const [id, [word, words]] of Object.entries(expected)) {
     const g = node(id);
-    assert.equal(g.getAttribute("data-status"), graph.nodes.find((n) => n.id === id).status);
+    const status = graph.nodes.find((n) => n.id === id).status;
+    assert.equal(g.getAttribute("data-status"), status);
+    assert.equal(g.querySelectorAll('text[data-role="status"]').map((t) => t.textContent).join(" "), word, `${id} says ${word}`);
+    assert.equal(g.querySelector(".pg-icon").getAttribute("data-status"), status, `${id} has its status's icon`);
+    assert.ok(g.querySelector(".pg-bar"), `${id} has its status's stripe`);
     assert.ok(g.getAttribute("aria-label").includes(`, ${words}`), `${id}: ${g.getAttribute("aria-label")}`);
     assert.equal(g.getAttribute("role"), "button");
     assert.ok(g.getAttribute("aria-label").endsWith(". Show its task"));
-    assert.ok(g.querySelectorAll("text").some((t) => t.textContent === words || words.startsWith(t.textContent.replace(/…$/, ""))), `${id} shows ${words}`);
   }
   assert.match(node("impl").getAttribute("aria-label"), /^Step impl, Model step on @bob:app, Running: editing src\/lib\.rs, model gpt-5\.1, checks test, lint, after design\. Show its task$/);
   assert.match(node("review").getAttribute("aria-label"), /Squad step on #qa \(qa1\).*applies the work of impl/);
-  // Its issue and pull request link out, each in a new tab.
+  // Its kind and who runs it, on the card.
+  assert.deepEqual(node("review").querySelectorAll('text[data-role="kind"]').map((t) => t.textContent), ["Squad step · #qa (qa1)"]);
+  // Two parts: the pull request step ship with the steps that lead to it, and the steps after
+  // it. Each header says its number and title, its progress, and its pull request; both parts
+  // run, so both are open.
+  assert.deepEqual(box.querySelectorAll(".pg-part-toggle").map((t) => [t.getAttribute("data-part"), t.getAttribute("aria-expanded"), t.getAttribute("aria-label")]), [
+    ["ship", "true", "Part 1 of 2: do ship. 1/5 done, 1 running, 1 failed. Pull request #12"],
+    ["*", "true", "Part 2 of 2: after the last pull request. 0/4 done, after part 1"],
+  ]);
+  assert.deepEqual(box.querySelectorAll(".pg-part").map((p) => p.querySelectorAll("text").map((t) => t.textContent)), [
+    ["Part 1 of 2 · do ship", "1/5 done · 1 running · 1 failed", "Pull request #12"],
+    ["Part 2 of 2 · after the last pull request", "0/4 done · after part 1"],
+  ]);
+  // Its issue and pull request link out, each in a new tab: a part's from its header, a step's
+  // from its card.
   const links = box.querySelectorAll(".pg-nodes a");
   assert.deepEqual(links.map((a) => [a.getAttribute("href"), a.getAttribute("target"), a.textContent]), [
+    ["https://github.com/o/r/pull/12", "_blank", "Pull request #12"],
     ["https://github.com/o/r/issues/7", "_blank", "Issue #7"],
     ["https://github.com/o/r/pull/12", "_blank", "PR #12"],
   ]);
-  assert.equal(links[1].getAttribute("aria-label"), "Step ship's pull request, #12 (opens a new tab)");
-  // The legend names the statuses it shows.
+  assert.equal(links[0].getAttribute("aria-label"), "Part 1's pull request, #12 (opens a new tab)");
+  assert.equal(links[2].getAttribute("aria-label"), "Step ship's pull request, #12 (opens a new tab)");
+  // The legend says what each line means and names the statuses it shows.
   const legend = box.querySelector(".pg-legend").textContent;
-  for (const word of ["Done", "Running", "Waiting", "Paused", "Failed", "Skipped", "Cancelled", "Resumed", "apply"]) {
+  for (const word of ["Solid arrow", "Dotted arrow", "apply", "Done", "Running", "Waiting", "Paused", "Failed", "Skipped", "Cancelled", "Resumed"]) {
     assert.ok(legend.includes(word), `the legend says ${word}`);
   }
 
@@ -198,6 +278,13 @@ function liveCases() {
   assert.equal(document.activeElement, node("impl"));
   assert.equal(node("impl").getAttribute("data-status"), "done");
   assert.ok(node("review").getAttribute("aria-label").includes(", Running: running test"));
+  // So does focus on a link: a step's issue or pull request, or a part's pull request.
+  const linkIn = (label) => box.querySelectorAll(".pg-nodes a").find((a) => a.getAttribute("aria-label").startsWith(label));
+  for (const label of ["Step design's issue", "Step ship's pull request", "Part 1's pull request"]) {
+    linkIn(label).focus();
+    G.show(box, G.fromTasks(moved), { label: "Plan 1", onActivate: (n) => activated.push(n.task) });
+    assert.equal(document.activeElement, linkIn(label), `the focus stays on ${label}`);
+  }
   // Enter or a click shows the step's task.
   fire(node("review"), "keydown", { key: "Enter" });
   fire(node("ok").querySelector("text"), "click");
@@ -217,8 +304,7 @@ function liveCases() {
 
 async function keyCases() {
   const text = "a @w:app one\nb after a @w:app two\nc after a @w:app three\nd after b,c approve @me four\ne after d pr @w:app five";
-  const box = new Element("div");
-  document.body.append(box);
+  const box = boxOf();
   const went = [];
   const problems = [
     { step: "c", error: true, message: "line 3: no peer w" },
@@ -230,41 +316,55 @@ async function keyCases() {
   // Tab goes through the steps in plan order.
   assert.deepEqual(nodes.map((g) => [g.getAttribute("data-step"), g.getAttribute("tabindex")]),
     [["a", "0"], ["b", "0"], ["c", "0"], ["d", "0"], ["e", "0"]]);
+  assert.deepEqual(tabStops(box), ["a", "b", "c", "d", "e"], "one part: no header");
   const at = (id) => nodes.find((g) => g.getAttribute("data-step") === id);
-  const press = async (key) => {
-    const event = await fire(document.activeElement, "keydown", { key });
-    return document.activeElement.getAttribute("data-step") ?? event.defaultPrevented;
-  };
   at("a").focus();
-  // The arrow keys follow the arrows: right along one, left back, up and down in a column.
+  // The arrow keys follow the arrows: right along one, left back, up and down in a stack.
   assert.equal(await press("ArrowRight"), "b");
   assert.equal(await press("ArrowDown"), "c");
-  assert.equal(await press("ArrowDown"), "c", "nothing below the last in a column");
+  assert.equal(await press("ArrowDown"), "c", "nothing below the last in a stack");
   assert.equal(await press("ArrowUp"), "b");
   assert.equal(await press("ArrowRight"), "d");
-  assert.equal(await press("ArrowLeft"), "b", "back along the arrow nearest its row");
+  assert.equal(await press("ArrowLeft"), "b", "back along the arrow nearest its place in the stack");
   assert.equal(await press("End"), "e");
   assert.equal(await press("ArrowRight"), "e", "nothing after the last step");
   assert.equal(await press("Home"), "a");
   await press("Enter");
   assert.deepEqual(went, ["a"]);
-  // + and - zoom, 0 fits: the view box changes and comes back.
+  // + zooms in and 0 goes back to 100%; − never goes under it, so no text is under 12 px.
   const svgEl = box.querySelector(".pg-svg");
-  const fitted = svgEl.getAttribute("viewBox");
+  const size = () => [svgEl.getAttribute("width"), svgEl.getAttribute("height")].map(Number);
+  const [w, h] = size();
+  assert.equal(w, 760, "at 100%, as wide as its view");
+  assert.equal(svgEl.getAttribute("viewBox"), `0 0 ${w} ${h}`);
   await press("+");
-  assert.notEqual(svgEl.getAttribute("viewBox"), fitted);
+  assert.deepEqual(size(), [950, Math.round(h * 1.25)]);
+  assert.equal(box.querySelector(".pg-zoom-level").textContent, "125%");
+  assert.equal(svgEl.getAttribute("viewBox"), `0 0 ${w} ${h}`, "zoomed, the drawing is the same, larger");
   await press("0");
-  assert.equal(svgEl.getAttribute("viewBox"), fitted);
-  await fire(box.querySelector(".pg-zoom").querySelectorAll("button")[1], "click");
-  assert.notEqual(svgEl.getAttribute("viewBox"), fitted);
-  await fire(box.querySelector(".pg-zoom").querySelectorAll("button")[2], "click");
-  assert.equal(svgEl.getAttribute("viewBox"), fitted);
+  assert.deepEqual(size(), [w, h]);
+  await press("-");
+  assert.deepEqual(size(), [w, h], "never under 100%");
+  const [zoomIn, zoomOut, reset] = box.querySelector(".pg-zoom").querySelectorAll("button");
+  assert.equal(zoomOut.getAttribute("aria-disabled"), "true");
+  await fire(zoomIn, "click");
+  await fire(zoomIn, "click");
+  assert.equal(size()[0], 1140);
+  assert.equal(zoomOut.getAttribute("aria-disabled"), "false");
+  await fire(zoomOut, "click");
+  assert.equal(size()[0], 950);
+  await fire(reset, "click");
+  assert.deepEqual(size(), [w, h]);
+  assert.equal(box.querySelector(".pg-zoom-level").textContent, "100%");
 
-  // The plan check's problems are marked on their steps, in their accessible names.
+  // The plan check's problems are marked on their steps, in words on their cards and in
+  // their accessible names.
   assert.equal(at("c").getAttribute("data-problem"), "error");
   assert.equal(at("e").getAttribute("data-problem"), "warning");
   assert.equal(at("a").getAttribute("data-problem"), null);
   assert.match(at("c").getAttribute("aria-label"), /, error: line 3: no peer w\. Go to its line$/);
+  const said = (id, role) => at(id).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" ");
+  assert.deepEqual([said("c", "error"), said("e", "warning")], ["Error: line 3: no peer w", "Warning: line 5: no reviewers"]);
   assert.ok(box.querySelector(".pg-legend").textContent.includes("A problem the plan check found"));
 
   // The table lists the same steps, in plan order, with what each does.
@@ -321,29 +421,700 @@ function labelCases() {
     }
     return ["none", "(initial)"];
   };
-  const text = "a @w:app model=gpt-5.1 verify=test one\nb after a @w:app apply=a two\nc after b approve @me three";
-  const box = new Element("div");
-  document.body.append(box);
+  const text = [
+    "a @w:app model=gpt-5.1 verify=test one",
+    "b after a @w:app apply=a two",
+    "c after b approve @me three",
+    "d after c pr @w:app Ship it",
+    "e after d @w:app Clean up",
+  ].join("\n");
+  const box = boxOf(760);
   const graph = G.fromText(text);
   graph.nodes[0].issue = { number: 7, url: "https://github.com/o/r/issues/7" };
+  graph.nodes[3].pull = { number: 9, url: "https://github.com/o/r/pull/9" };
+  graph.nodes.forEach((n, i) => {
+    n.status = ["done", "done", "running", "waiting", "waiting"][i];
+  });
   const problems = [{ step: "b", error: true, message: "line 2: no peer w" }];
   G.show(box, graph, { label: "Plan", problems, marks: { a: "added", c: "changed" } });
   const texts = box.querySelectorAll(".pg-svg text");
-  const classes = new Set(texts.map((t) => t.getAttribute("class")).filter(Boolean));
-  for (const c of ["pg-name", "pg-line", "pg-mark"]) assert.ok(classes.has(c), `no ${c} label drawn`);
-  assert.ok(box.querySelector(".pg-link text"), "no issue link drawn");
-  assert.ok(box.querySelector(".pg-badge text"), "no problem badge drawn");
-  assert.ok(box.querySelector(".pg-edge-label text"), "no apply label drawn");
+  const classes = new Set(texts.flatMap((t) => (t.getAttribute("class") ?? "").split(" ")).filter(Boolean));
+  for (const c of ["pg-name", "pg-mono", "pg-line", "pg-kind", "pg-status-line", "pg-mark", "pg-problem", "pg-part-name", "pg-part-line"]) {
+    assert.ok(classes.has(c), `no ${c} label drawn`);
+  }
+  assert.deepEqual(box.querySelectorAll(".pg-link").map((a) => [a.textContent, a.getAttribute("href")]), [
+    ["Pull request #9", "https://github.com/o/r/pull/9"],
+    ["Issue #7", "https://github.com/o/r/issues/7"],
+    ["PR #9", "https://github.com/o/r/pull/9"],
+  ], "a part's pull request, and a step's issue and pull request, are links drawn");
   for (const t of texts) {
     const [value, sel] = strokeOf(t);
     assert.equal(value, "none", `"${t.textContent}" (${t.getAttribute("class") ?? t.parentNode.getAttribute("class")}) is outlined by ${sel}`);
   }
   // The boxes keep their outline.
   assert.notEqual(strokeOf(box.querySelector(".pg-box"))[0], "none");
+  assert.notEqual(strokeOf(box.querySelector(".pg-part-box"))[0], "none");
   box.remove();
 }
 
-const sections = { text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases };
+/// Plan 698's shape (as tests/plan_layout.test.cjs has it): 19 steps in three parts, each
+/// ending in a pull request step.
+const PLAN_698 = [
+  "layout Lay out the plan view",
+  "layout-check after layout apply=layout Check the layout",
+  "layout-review after layout-check,layout Review the layout",
+  "layout-fix after layout-review apply=layout Fix what the review found",
+  "layout-docs after layout-fix Document the layout",
+  "layout-signoff after layout-docs approve Sign off the layout",
+  "layout-pr after layout-signoff pr Open the layout's pull request",
+  "draw after layout-pr Draw the plan view",
+  "draw-check after draw apply=draw Check the drawing",
+  "draw-review after draw-check Review the drawing",
+  "draw-fix after draw-review apply=draw Fix what the review found",
+  "draw-signoff after draw-fix approve Sign off the drawing",
+  "draw-pr after draw-signoff pr Open the drawing's pull request",
+  "wire after draw-pr Wire the view into the page",
+  "wire-docs after draw-pr Write the user guide",
+  "wire-check after wire,wire-docs apply=wire Check the page",
+  "wire-review after wire-check Review the page",
+  "wire-signoff after wire-review approve Sign off the page",
+  "wire-pr after wire-signoff pr Open the page's pull request",
+];
+const NAMES_698 = PLAN_698.map((line) => line.split(" ")[0]);
+
+/// Plan 698's steps as GET /api/tasks gives them: step `i` is task 100 + i, with status
+/// `statusOf(i)`, and what `more` has for it by its name.
+function tasks698(statusOf, more = {}) {
+  return PLAN_698.map((line, i) => {
+    const [step, ...words] = line.split(" ");
+    const t = { id: 100 + i, plan: 698, step, status: statusOf(i), target: "@w:app", after: [], provider: "copilot", started_ms: 1 };
+    const title = [];
+    for (let k = 0; k < words.length; k += 1) {
+      if (words[k] === "after") {
+        k += 1;
+        t.after = words[k].split(",");
+      } else if (words[k].startsWith("apply=")) t.shape = { apply: words[k].slice("apply=".length) };
+      else if (words[k] === "approve") Object.assign(t, { approval: true, target: "@me" });
+      else if (words[k] === "pr") t.pull_request = true;
+      else title.push(words[k]);
+    }
+    return { ...t, prompt: title.join(" "), ...more[step] };
+  });
+}
+
+async function wrapCases() {
+  const box = boxOf(760);
+  const opened = [];
+  const running = tasks698((i) => (i < 2 ? "done" : i === 2 ? "running" : "waiting"));
+  // Part 1 runs: its first two steps are done and its review is running.
+  const laid = G.show(box, G.fromTasks(running), { label: "Plan 698", onActivate: (n) => opened.push(n.task), actionLabel: "Show its task" });
+  assert.equal(laid.columns, 3, "three layers to a row at 760 px: part 1's seven wrap onto three rows");
+  // Tab goes to part 1's header, then its steps in plan order across its wrapped rows, then
+  // the headers of parts 2 and 3, folded while part 1 runs.
+  assert.deepEqual(tabStops(box), ["part:layout-pr", ...NAMES_698.slice(0, 7), "part:draw-pr", "part:wire-pr"]);
+  // Each header: its number and title (its pull request step's), its progress and its pull
+  // request, and whether it is open.
+  assert.deepEqual(["layout-pr", "draw-pr", "wire-pr"].map((k) => [toggleIn(box, k).getAttribute("aria-expanded"), toggleIn(box, k).getAttribute("aria-label")]), [
+    ["true", "Part 1 of 3: Open the layout's pull request. 2/7 done, 1 running. Pull request not open yet"],
+    ["false", "Part 2 of 3: Open the drawing's pull request. 0/6 done, after part 1. Pull request not open yet"],
+    ["false", "Part 3 of 3: Open the page's pull request. 0/6 done, after part 2. Pull request not open yet"],
+  ]);
+  assert.deepEqual(toggleIn(box, "layout-pr").querySelectorAll("text").map((t) => t.textContent),
+    ["Part 1 of 3 · Open the layout's pull request", "2/7 done · 1 running", "Pull request not open yet"]);
+  const expand = box.querySelector(".pg-tools").querySelectorAll("button").find((b) => b.textContent === "Expand all");
+  assert.ok(!expand.hidden && expand.getAttribute("aria-disabled") === "false", "Expand all, while parts are folded");
+  // Each card's accessible name says its status in words.
+  assert.equal(nodeIn(box, "layout-review").getAttribute("aria-label"),
+    "Step layout-review, Model step on @w:app, Running, after layout-check, layout. Show its task");
+  assert.match(nodeIn(box, "layout").getAttribute("aria-label"), /^Step layout, Model step on @w:app, Done\. Show its task$/);
+  assert.match(nodeIn(box, "layout-signoff").getAttribute("aria-label"), /^Step layout-signoff, Approval on @me, Waiting for layout-docs to finish, after layout-docs\. /);
+
+  // The arrow keys follow the drawn arrows, onto the next row where they wrap.
+  nodeIn(box, "layout-review").focus();
+  assert.equal(await press("ArrowRight"), "layout-fix", "Right follows the arrow onto the next row");
+  assert.equal(await press("ArrowLeft"), "layout-review", "Left goes back along it");
+  assert.equal(await press("Home"), "layout");
+  assert.equal(await press("ArrowRight"), "layout-check", "along the drawn arrow, not an implied one");
+  assert.equal(await press("End"), "layout-pr");
+  assert.equal(await press("ArrowRight"), "layout-pr", "part 2 is folded");
+  // Enter, or a click, opens a step's task.
+  nodeIn(box, "layout-review").focus();
+  await press("Enter");
+  await fire(nodeIn(box, "layout-fix").querySelector("text"), "click");
+  assert.deepEqual(opened, [102, 103]);
+
+  // Enter on a part's header folds the part, and its header keeps the focus; a click opens one.
+  toggleIn(box, "layout-pr").focus();
+  await press("Enter");
+  assert.equal(document.activeElement, toggleIn(box, "layout-pr"));
+  assert.equal(toggleIn(box, "layout-pr").getAttribute("aria-expanded"), "false");
+  assert.equal(box.querySelectorAll(".pg-node").length, 0);
+  await fire(toggleIn(box, "draw-pr"), "click");
+  assert.equal(toggleIn(box, "draw-pr").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(box.querySelectorAll(".pg-node").map((g) => g.getAttribute("data-step")), NAMES_698.slice(7, 13));
+  // Expand all opens every part: Tab goes through all 19 steps, and Right follows the arrow
+  // into the next part.
+  await fire(expand, "click");
+  assert.equal(box.querySelectorAll(".pg-node").length, 19);
+  assert.equal(expand.getAttribute("aria-disabled"), "true", "every part is open");
+  assert.deepEqual(tabStops(box), [
+    "part:layout-pr", ...NAMES_698.slice(0, 7), "part:draw-pr", ...NAMES_698.slice(7, 13), "part:wire-pr", ...NAMES_698.slice(13),
+  ]);
+  nodeIn(box, "layout-pr").focus();
+  assert.equal(await press("ArrowRight"), "draw", "Right follows the arrow into the next part");
+  assert.equal(await press("ArrowLeft"), "layout-pr");
+  box.remove();
+
+  // The plan moves on: part 1 done and its pull request merged, part 2 running with its pull
+  // request open and its CI failing. The part with the focus in it stays open (focus never
+  // moves by itself) until the focus leaves; then part 1 folds and part 2 opens.
+  const moved = tasks698((i) => (i < 12 ? "done" : i === 12 ? "running" : "waiting"), {
+    "layout-pr": { pull: { number: 41, url: "https://github.com/o/r/pull/41" }, card: { pull: { state: "merged", ci: "passing" } } },
+    "draw-pr": { pull: { number: 42, url: "https://github.com/o/r/pull/42" }, card: { pull: { state: "open", ci: "failing" } } },
+  });
+  const again = boxOf(760);
+  G.show(again, G.fromTasks(running), { label: "Plan 698" });
+  nodeIn(again, "layout-pr").focus();
+  G.show(again, G.fromTasks(moved), { label: "Plan 698" });
+  assert.equal(document.activeElement, nodeIn(again, "layout-pr"), "the focus stays on its step");
+  assert.equal(toggleIn(again, "layout-pr").getAttribute("aria-expanded"), "true", "and its part stays open");
+  document.body.focus();
+  G.show(again, G.fromTasks(moved), { label: "Plan 698" });
+  assert.deepEqual(["layout-pr", "draw-pr", "wire-pr"].map((k) => toggleIn(again, k).getAttribute("aria-expanded")), ["false", "true", "false"]);
+  assert.deepEqual(["layout-pr", "draw-pr"].map((k) => toggleIn(again, k).getAttribute("aria-label")), [
+    "Part 1 of 3: Open the layout's pull request. 7/7 done. Pull request #41, merged",
+    "Part 2 of 3: Open the drawing's pull request. 5/6 done, 1 running, after part 1. Pull request #42, open, CI failing",
+  ]);
+  // A part's pull request is a link of its own, saying how it stands.
+  assert.deepEqual(again.querySelectorAll(".pg-part .pg-link").map((a) => [a.getAttribute("href"), a.textContent, a.getAttribute("aria-label")]), [
+    ["https://github.com/o/r/pull/41", "Pull request #41 · merged", "Part 1's pull request, #41 (opens a new tab)"],
+    ["https://github.com/o/r/pull/42", "Pull request #42 · open, CI failing", "Part 2's pull request, #42 (opens a new tab)"],
+  ]);
+  again.remove();
+}
+
+async function impliedCases() {
+  // Plan 668's shape: seven steps that each list every earlier step, then a pull request step
+  // after the last.
+  const names = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+  const text = [
+    ...names.map((s, i) => `${s}${i ? ` after ${names.slice(0, i).join(",")}` : ""} @w:app Step ${i + 1}`),
+    "ship after s7 pr @w:app Open the pull request",
+  ].join("\n");
+  const graph = G.fromText(text);
+  assert.equal(graph.edges.length, 22, "22 after links");
+  const box = boxOf(1440);
+  G.show(box, graph, { label: "Plan 668" });
+  assert.equal(box.querySelectorAll(".pg-part-toggle").length, 0, "one part: no header");
+  const pairs = (list) => list.map((p) => `${p.getAttribute("data-from")}->${p.getAttribute("data-to")}`);
+  // 7 arrows, each dotted (each step only runs after the other); 15 implied ones hidden.
+  const drawn = box.querySelectorAll(".pg-edges .pg-edge");
+  assert.deepEqual(pairs(drawn), ["s1->s2", "s2->s3", "s3->s4", "s4->s5", "s5->s6", "s6->s7", "s7->ship"]);
+  assert.ok(drawn.every((p) => p.getAttribute("class") === "pg-edge pg-edge-after"));
+  const implied = () => box.querySelectorAll(".pg-implied-edges .pg-edge");
+  assert.equal(implied().length, 15);
+  assert.ok(implied().every((p) => /^M[\d.]+ [\d.]+( L[\d.]+ [\d.]+)+$/.test(p.getAttribute("d"))), "each routed, to show");
+  const shown = () => pairs(implied().filter((p) => p.getAttribute("data-shown") === "true"));
+  const listed = () => {
+    const list = box.querySelector(".pg-implied-list");
+    return list.hidden ? [] : list.querySelectorAll("li").map((li) => li.textContent);
+  };
+  const lit = () => Object.fromEntries(box.querySelectorAll(".pg-node").map((g) => [g.getAttribute("data-step"), g.getAttribute("data-lit")]));
+  const svgEl = box.querySelector(".pg-svg");
+  assert.ok(!box.querySelector(".pg-deps").hidden);
+  assert.equal(box.querySelector(".pg-implied-count").textContent, "15 implied arrows hidden");
+  assert.deepEqual([shown(), listed(), svgEl.getAttribute("data-tracing")], [[], [], null]);
+  // Hovering s4 shows its implied arrows and lists them, and lights up the steps it waits for
+  // and those that wait for it, with its own arrows, dimming the rest.
+  await fire(nodeIn(box, "s4"), "pointerenter");
+  assert.deepEqual(shown(), ["s1->s4", "s2->s4", "s4->s6", "s4->s7"]);
+  assert.deepEqual(listed(), [
+    "s4 runs after s1: implied by s1 → s2 → s3 → s4",
+    "s4 runs after s2: implied by s2 → s3 → s4",
+    "s6 runs after s4: implied by s4 → s5 → s6",
+    "s7 runs after s4: implied by s4 → s5 → s6 → s7",
+  ]);
+  assert.equal(svgEl.getAttribute("data-tracing"), "true");
+  assert.deepEqual(lit(), { s1: "near", s2: "near", s3: "near", s4: "self", s5: "near", s6: "near", s7: "near", ship: null });
+  assert.deepEqual(pairs(drawn.filter((p) => p.getAttribute("data-lit"))), ["s3->s4", "s4->s5"]);
+  await fire(nodeIn(box, "s4"), "pointerleave");
+  assert.deepEqual([shown(), listed(), svgEl.getAttribute("data-tracing")], [[], [], null]);
+  // Focusing a step does the same, until it loses the focus.
+  await fire(nodeIn(box, "s2"), "focus");
+  assert.deepEqual(shown(), ["s2->s4", "s2->s5", "s2->s6", "s2->s7"]);
+  await fire(nodeIn(box, "s2"), "blur");
+  assert.deepEqual(shown(), []);
+  // Show every dependency shows and lists all 15, and hides them again.
+  const every = box.querySelector(".pg-deps").querySelector("button");
+  assert.deepEqual([every.textContent, every.getAttribute("aria-pressed")], ["Show every dependency", "false"]);
+  await fire(every, "click");
+  assert.equal(every.getAttribute("aria-pressed"), "true");
+  assert.deepEqual([shown().length, listed().length], [15, 15]);
+  assert.equal(box.querySelector(".pg-implied-count").textContent, "15 implied arrows shown, dashed");
+  await fire(every, "click");
+  assert.deepEqual([shown(), listed(), every.getAttribute("aria-pressed")], [[], [], "false"]);
+  assert.ok(box.querySelector(".pg-legend").textContent.includes("Dashed arrow: an implied dependency"));
+  box.remove();
+}
+
+function wholeCases() {
+  const name = "implement-the-plan-view-layout-with-parts-and-wrapped-rows";
+  const who = "@worker-with-a-long-name:folder-with-a-very-long-name";
+  const graph = G.fromSteps([
+    { id: "start", kind: "model", target: "@w:app", status: "done" },
+    { id: name, kind: "squad", target: who, status: "running", after: ["start"] },
+    { id: "ship", kind: "pr", target: who, status: "waiting", after: [name] },
+  ]);
+  const box = boxOf();
+  for (const width of [150, 320, 760, 1440]) {
+    const at = `${width} px`;
+    box.clientWidth = width;
+    const laid = G.show(box, graph, { label: "Long names" });
+    assert.equal(laid.scale, 1, `${at}: at 100%`);
+    assert.equal(Number(box.querySelector(".pg-svg").getAttribute("width")), Math.max(width, 2 * L.SIZE.pad + L.SIZE.minW),
+      `${at}: never narrower than a card, so a narrow view scrolls sideways`);
+    const cards = box.querySelectorAll(".pg-node");
+    assert.equal(cards.length, 3);
+    for (const g of cards) {
+      const id = g.getAttribute("data-step");
+      const node = graph.nodes.find((n) => n.id === id);
+      const [w, h] = ["width", "height"].map((k) => Number(g.querySelector(".pg-box").getAttribute(k)));
+      // No text under 12 px, none past its card's edges, none cut short.
+      for (const t of g.querySelectorAll("text")) {
+        const font = {
+          size: Number(t.getAttribute("font-size")),
+          weight: Number(t.getAttribute("font-weight")),
+          mono: t.getAttribute("class").split(" ").includes("pg-mono"),
+        };
+        const [x, y] = [Number(t.getAttribute("x")), Number(t.getAttribute("y"))];
+        const said = `${at}: ${id}'s "${t.textContent}"`;
+        assert.ok(font.size >= 12, `${said} is ${font.size} px`);
+        assert.ok(x >= 16 && x + G.measure(t.textContent, font) <= w - 12, `${said} runs past its card's edge`);
+        assert.ok(y - font.size >= 0 && y + font.size / 4 <= h, `${said} is cut at its card's top or bottom`);
+        assert.ok(!t.textContent.includes("…"), `${said} is cut short`);
+      }
+      const role = (r) => g.querySelectorAll(`text[data-role="${r}"]`).map((t) => t.textContent);
+      // Its name and its kind and who runs it, whole, on as many lines as they need.
+      assert.equal(role("name").join(""), id, `${at}: ${id}'s name`);
+      if (id === name) assert.ok(role("name").length > 1, `${at}: the long name wraps`);
+      const kind = `${G.KINDS[node.kind]} · ${node.target}`;
+      assert.equal(role("kind").join("").replace(/\s+/g, ""), kind.replace(/\s+/g, ""), `${at}: ${id}'s kind and who runs it`);
+      if (node.target === who) assert.ok(role("kind").length > 1, `${at}: ${id}'s kind and who runs it wrap`);
+      // Its status in words, beside its icon.
+      assert.deepEqual(role("status"), [G.STATUSES[node.status]]);
+      assert.equal(g.querySelector(".pg-icon").getAttribute("data-status"), node.status);
+    }
+  }
+  box.remove();
+}
+
+/// The time the cases of a running plan's cards are drawn as of (show's `now`), and the time
+/// `minutes` before it.
+const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
+const ago = (minutes) => NOW - minutes * 60_000;
+
+/// `tasks` (a running plan's steps, as GET /api/tasks gives them) drawn as of `now` in a new
+/// box `width` px wide, every part open: the box, its layout, a step's card, what a card says
+/// in a role (its lines joined), and the links drawn on a card.
+function liveBox(tasks, { width = 1440, now = NOW } = {}) {
+  const box = boxOf(width);
+  const graph = G.fromTasks(tasks);
+  const opts = { label: `Plan ${tasks[0].plan}`, now, onActivate: () => {}, actionLabel: "Show its task" };
+  G.show(box, graph, opts);
+  const expand = box.querySelector(".pg-tools").querySelectorAll("button").find((b) => b.textContent === "Expand all");
+  if (!expand.hidden) fire(expand, "click");
+  const laid = G.show(box, graph, opts);
+  const card = (id) => nodeIn(box, id);
+  return {
+    box,
+    laid,
+    card,
+    said: (id, role) => card(id).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" "),
+    links: (id) => box.querySelectorAll(".pg-nodes a").filter((a) => a.getAttribute("transform") === card(id).getAttribute("transform")),
+  };
+}
+
+/// Every card of `laid` drawn in `box` holds what it says (`at` names the case): each of its
+/// lines drawn, none under 12 px, none past its card's edges or cut at its top or bottom, and
+/// none cut short but the last line of what it does, which takes two lines at most; and the
+/// card is as tall as its lines.
+function fits(box, laid, at) {
+  for (const c of laid.cards) {
+    const g = nodeIn(box, c.id);
+    const [w, h] = ["width", "height"].map((k) => Number(g.querySelector(".pg-box").getAttribute(k)));
+    const links = box.querySelectorAll(".pg-nodes a").filter((a) => a.getAttribute("transform") === g.getAttribute("transform"));
+    const texts = [...g.querySelectorAll("text"), ...links.flatMap((a) => a.querySelectorAll("text"))];
+    assert.equal(texts.length, c.lines.length, `${at}: step ${c.id} draws each of its lines`);
+    const titles = texts.filter((t) => t.getAttribute("data-role") === "title");
+    assert.ok(titles.length <= 2, `${at}: step ${c.id} says what it does on two lines at most`);
+    for (const t of texts) {
+      const font = {
+        size: Number(t.getAttribute("font-size")),
+        weight: Number(t.getAttribute("font-weight")),
+        mono: t.getAttribute("class").split(" ").includes("pg-mono"),
+      };
+      const [x, y] = [Number(t.getAttribute("x")), Number(t.getAttribute("y"))];
+      const said = `${at}: step ${c.id}'s "${t.textContent}"`;
+      assert.ok(font.size >= 12, `${said} is ${font.size} px`);
+      assert.ok(x >= 16 && x + G.measure(t.textContent, font) <= w - 12, `${said} runs past its card's edge`);
+      assert.ok(y - font.size >= 0 && y + font.size / 4 <= h, `${said} is cut at its card's top or bottom`);
+      assert.ok(!t.textContent.includes("…") || t === titles.at(-1), `${said} is cut short`);
+    }
+    const last = c.lines.at(-1);
+    assert.equal(h, last.top + last.lineHeight + L.SIZE.cardY, `${at}: step ${c.id} is as tall as its lines`);
+  }
+}
+
+function statusCases() {
+  const tasks = [
+    task(41, "design", "done", {
+      prompt: "Write the design.", finished_ms: ago(40),
+      card: { kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(40) - 245_000, attempt: 1, attempts: 1 },
+    }),
+    task(42, "impl", "running", {
+      after: ["design"], target: "w2", prompt: "Build the parser. Then wire it in.",
+      progress: { phase: "running", text: "editing src/parser.rs", attempt: 2, attempts: 3 },
+      card: { kind: "model", who: "@w2:app", peer: "w2", started_ms: ago(14) - 20_000, attempt: 1, attempts: 3 },
+    }),
+    task(43, "lint", "failed", {
+      after: ["design"], squad: "qa", target: "qa1", finished_ms: ago(2),
+      output: "I changed it.\n\nAttempt 2 of 2, after these checks failed: lint",
+      card: {
+        kind: "squad", who: "#qa:app", peer: "qa1", started_ms: ago(20), attempt: 2, attempts: 2, failure: "check lint failed",
+        checks: [{ name: "test", passed: true, millis: 3000 }, { name: "lint", passed: false, millis: 500 }],
+      },
+    }),
+    task(44, "ok", "done", {
+      after: ["design"], approval: true, target: "carol", finished_ms: ago(1),
+      card: { kind: "approval", who: "@carol", peer: "carol", started_ms: ago(6), waits: [{ kind: "approval", since_ms: ago(6), until_ms: ago(1) }] },
+    }),
+    // Kept from before its card was: why it failed is the first line of its error.
+    task(45, "old", "failed", { after: ["design"], output: "\n  the peer w3 stopped  \nThe model had changed two files." }),
+    task(46, "fresh", "running", {
+      after: ["design"], target: "w1", progress: { phase: "running", text: "the model is working" },
+      card: { kind: "model", who: "@w1:app", peer: "w1", started_ms: NOW - 20_000 },
+    }),
+  ];
+  const { box, laid, card, said } = liveBox(tasks);
+  // Beside its status's icon: where each runs, its attempt and for how long; where each ran
+  // (a sign-off, who approved it) and how long it took; why each failed.
+  assert.deepEqual(Object.fromEntries(tasks.map((t) => [t.step, said(t.step, "status")])), {
+    design: "Done on w1 in 4 min 5 s",
+    impl: "Running on w2 for 14 min · attempt 2 of 3",
+    lint: "Failed: check lint failed",
+    ok: "Done by carol in 5 min",
+    old: "Failed: the peer w3 stopped",
+    fresh: "Running on w1 for less than a minute",
+  });
+  for (const t of tasks) assert.equal(card(t.step).querySelector(".pg-icon").getAttribute("data-status"), t.status);
+  // What a running step is doing now, under its status's words; a step that ended does nothing.
+  assert.deepEqual(["impl", "fresh", "design", "lint"].map((id) => said(id, "now")), ["editing src/parser.rs", "the model is working", "", ""]);
+  const [words, now] = ["status", "now"].map((role) => card("impl").querySelector(`text[data-role="${role}"]`));
+  assert.equal(now.getAttribute("x"), words.getAttribute("x"), "it starts where the status's words do");
+  // The failed step's checks, how each ended.
+  assert.equal(said("lint", "checks"), "Checks: test passed (3.0 s), lint failed (0.5 s)");
+  // The same in each card's accessible name.
+  assert.equal(card("impl").getAttribute("aria-label"),
+    "Step impl, Model step on w2, Running on w2 for 14 min, attempt 2 of 3: editing src/parser.rs, after design. Show its task");
+  assert.equal(card("design").getAttribute("aria-label"), "Step design, Model step on @bob:app, Done on w1 in 4 min 5 s. Show its task");
+  assert.equal(card("lint").getAttribute("aria-label"),
+    "Step lint, Squad step on #qa (qa1), Failed: check lint failed, checks test passed (3.0 s), lint failed (0.5 s), after design. Show its task");
+  fits(box, laid, "status");
+  // Drawn again later, how long each has run keeps up; how long one took stays.
+  G.show(box, G.fromTasks(tasks), { label: "Plan 1", now: NOW + 6 * 60_000, onActivate: () => {}, actionLabel: "Show its task" });
+  assert.deepEqual(["impl", "fresh", "design"].map((id) => said(id, "status")), [
+    "Running on w2 for 20 min · attempt 2 of 3", "Running on w1 for 6 min", "Done on w1 in 4 min 5 s",
+  ]);
+  box.remove();
+}
+
+function waitsCases() {
+  // The plan's wait: lines hold each step that hasn't started: the issues it waits for, and
+  // whether each is open, and the plans; one that waits for you says so.
+  const waits = [
+    { wait: "#1393", state: "waiting", text: "Waiting for #1393 (Plan view) to merge", open: true, by: { plan: 701, title: "Plan view", steps: 3, done: 1, failed: 0 } },
+    { wait: "acme/app#12", state: "waiting", text: "Waiting for acme/app#12" },
+    { wait: "plan 698", state: "waiting", text: "Waiting for plan 698 (Layout) to finish and merge its pull requests" },
+    { wait: "#1402", state: "blocked", text: "Waiting for you: #1402 (Old idea) was closed as not planned", open: false },
+    { wait: "#1400", state: "met", text: "#1400 is done", open: false },
+    { wait: "#1401", state: "dropped", text: "Started without waiting for #1401" },
+  ];
+  const held = (planRun) => [
+    task(51, "build", "waiting", { plan: 7, plan_run: planRun }),
+    task(52, "check", "waiting", { plan: 7, after: ["build"], plan_run: planRun }),
+  ];
+  let page = liveBox(held({ started_ms: ago(30), waits }));
+  const holding = "Waiting for #1393 (open), acme/app#12 and plan 698; Waiting for you: #1402 (Old idea) was closed as not planned";
+  assert.deepEqual([page.said("build", "status"), page.said("check", "status")], [holding, holding]);
+  assert.ok(page.card("check").getAttribute("aria-label").includes(`, ${holding}, after build. `));
+  fits(page.box, page.laid, "the plan's waits");
+  page.box.remove();
+  // Once they are met, a step waits for the steps before it that haven't ended.
+  page = liveBox(held({ started_ms: ago(30), waits: waits.map((w) => ({ ...w, state: "met" })) }));
+  assert.deepEqual([page.said("build", "status"), page.said("check", "status")], ["Waiting", "Waiting for build to finish"]);
+  page.box.remove();
+  // Its owner paused the plan.
+  page = liveBox([task(53, "later", "waiting", { plan: 8, paused: { plan: { by: "alice", at_ms: ago(9) } } })]);
+  assert.equal(page.said("later", "status"), "Waiting: alice paused the plan");
+  page.box.remove();
+
+  // Each step under way that only waits says what for, and since how long where known.
+  const pull = (n) => ({ number: n, url: `https://github.com/o/r/pull/${n}` });
+  const pr = (id, step, more) => task(id, step, "running", { pull_request: true, target: "w", pull: pull(id), ...more });
+  const tasks = [
+    task(61, "design", "done"),
+    task(62, "impl", "running", { after: ["design"], progress: { phase: "running", text: "editing src/lib.rs" } }),
+    task(63, "docs", "waiting", { after: ["design"] }),
+    task(64, "review", "waiting", { after: ["impl", "docs", "design"] }),
+    task(65, "queued", "running", {
+      after: ["design"], target: "w1", progress: { phase: "queued", text: "waiting for a free slot (1 task ahead)" },
+      card: { kind: "model", peer: "w1", started_ms: ago(3), waits: [{ kind: "slot", since_ms: ago(3) }] },
+    }),
+    pr(66, "ci", {
+      progress: { phase: "pull_request", waiting: "github", ci: "pending", text: "waiting for CI on #66" },
+      card: { kind: "pr", peer: "w", started_ms: ago(40), waits: [{ kind: "ci", since_ms: ago(7) }], pull: { state: "open", ci: "pending" } },
+    }),
+    pr(67, "person", {
+      progress: { phase: "pull_request", waiting: "person", text: "a check failed that a person must fix" },
+      card: {
+        kind: "pr", peer: "w", started_ms: ago(40),
+        waits: [{ kind: "ci", since_ms: ago(40), until_ms: ago(25) }, { kind: "person", since_ms: ago(25) }], pull: { state: "open", ci: "failing" },
+      },
+    }),
+    pr(68, "merge", {
+      progress: { phase: "pull_request", waiting: "merge", text: "ready to merge" },
+      card: { kind: "pr", peer: "w", started_ms: ago(40), waits: [{ kind: "merge", since_ms: ago(1) }], pull: { state: "open", ci: "passing" } },
+    }),
+    task(69, "carol", "waiting", {
+      after: ["design"], approval: true, target: "carol", approval_wait: { kind: "answer", owner: false },
+      card: { kind: "approval", who: "@carol", peer: "carol", started_ms: ago(65), waits: [{ kind: "approval", since_ms: ago(65) }] },
+    }),
+    task(70, "mine", "waiting", {
+      after: ["design"], approval: true, target: "me", approval_wait: { kind: "answer", owner: true },
+      card: { kind: "approval", who: "@me", peer: "me", started_ms: ago(2), waits: [{ kind: "approval", since_ms: ago(2) }] },
+    }),
+    task(71, "redo", "waiting", {
+      after: ["design"], approval: true, target: "carol",
+      approval_wait: { kind: "redo", text: "asks carol again once impl is redone (round 1 of 2)" },
+    }),
+    task(72, "held", "waiting", { after: ["design"], paused: { step: { by: "alice", at_ms: ago(9) } } }),
+    // From agents that kept no card yet: what its progress says it waits for.
+    task(73, "github", "running", {
+      after: ["design"], waiting_since_ms: ago(4), progress: { phase: "pull_request", waiting: "github", text: "waiting for a review" },
+    }),
+    task(74, "slot", "running", { after: ["design"], target: "w4", waiting_since_ms: ago(2), progress: { phase: "queued", text: "waiting for a free slot" } }),
+    task(75, "checks", "running", { after: ["design"], progress: { phase: "pull_request", waiting: "github", ci: "pending", text: "waiting for CI" } }),
+  ];
+  page = liveBox(tasks);
+  const waiting = tasks.filter((t) => !["design", "impl"].includes(t.step));
+  assert.deepEqual(Object.fromEntries(waiting.map((t) => [t.step, page.said(t.step, "status")])), {
+    docs: "Waiting",
+    review: "Waiting for impl and docs to finish",
+    queued: "Waiting for a free slot on w1 for 3 min",
+    ci: "Waiting for CI for 7 min",
+    person: "Waiting for a person for 25 min",
+    merge: "Waiting to merge for 1 min",
+    carol: "Waiting for carol's approval for 1 h 5 min",
+    mine: "Waiting for your approval for 2 min",
+    redo: "Waiting: it asks carol again once impl is redone (round 1 of 2)",
+    held: "Waiting: alice paused it",
+    github: "Waiting on GitHub for 4 min",
+    slot: "Waiting for a free slot on w4 for 2 min",
+    checks: "Waiting for CI",
+  });
+  for (const t of waiting) {
+    assert.equal(page.card(t.step).getAttribute("data-status"), "waiting", `${t.step} waits`);
+    assert.equal(page.card(t.step).querySelector(".pg-icon").getAttribute("data-status"), "waiting", `${t.step} has the waiting icon`);
+  }
+  // With what its peer says, under it, and in its accessible name.
+  assert.equal(page.said("ci", "now"), "waiting for CI on #66");
+  assert.ok(page.card("ci").getAttribute("aria-label").includes(", Waiting for CI for 7 min: waiting for CI on #66, "));
+  assert.ok(page.card("carol").getAttribute("aria-label").startsWith("Step carol, Approval on carol, Waiting for carol's approval for 1 h 5 min, "));
+  fits(page.box, page.laid, "waits");
+  page.box.remove();
+}
+
+function pullsCases() {
+  const pull = (n) => ({ number: n, url: `https://github.com/o/r/pull/${n}` });
+  const pr = (id, step, status, more) => task(id, step, status, { pull_request: true, target: "w", ...more });
+  const tasks = [
+    pr(91, "unopened", "waiting", { card: { kind: "pr", pull: { state: "not_open" } } }),
+    pr(92, "opening", "running", {
+      progress: { phase: "pull_request", text: "opening the pull request" },
+      card: { kind: "pr", peer: "w", started_ms: ago(1), pull: { state: "not_open" } },
+    }),
+    pr(93, "passing", "running", {
+      pull: pull(41), progress: { phase: "pull_request", waiting: "merge", text: "ready to merge" },
+      card: { kind: "pr", peer: "w", started_ms: ago(30), pull: { state: "open", ci: "passing" } },
+    }),
+    pr(94, "failing", "running", {
+      pull: pull(42), progress: { phase: "pull_request", waiting: "person", text: "a check failed" },
+      card: { kind: "pr", peer: "w", started_ms: ago(30), pull: { state: "open", ci: "failing" } },
+    }),
+    pr(95, "pending", "running", {
+      pull: pull(45), progress: { phase: "pull_request", waiting: "github", ci: "pending", text: "waiting for CI" },
+      card: { kind: "pr", peer: "w", started_ms: ago(30), pull: { state: "open", ci: "pending" } },
+    }),
+    pr(96, "merged", "done", {
+      pull: pull(43), finished_ms: ago(5), card: { kind: "pr", peer: "w", started_ms: ago(65), pull: { state: "merged", ci: "passing" } },
+    }),
+    pr(97, "closed", "failed", {
+      pull: pull(44), finished_ms: ago(5),
+      card: { kind: "pr", peer: "w", started_ms: ago(65), pull: { state: "closed", ci: "passing" }, failure: "pull request #44 closed without being merged" },
+    }),
+    pr(98, "none", "failed", { card: { kind: "pr", pull: { state: "not_open" }, failure: "the peer w stopped" } }),
+  ];
+  const { box, laid, card, said, links } = liveBox(tasks);
+  // Not open yet (or none opened, by a step that ended) in words; once open, its link says how
+  // CI stands on it, or that it merged or closed without merging.
+  const pulls = Object.fromEntries(tasks.map((t) => [t.step, said(t.step, "pull-state") || links(t.step).map((a) => a.textContent).join(" | ")]));
+  assert.deepEqual(pulls, {
+    unopened: "Pull request not open yet",
+    opening: "Pull request not open yet",
+    passing: "PR #41 · open, CI passing",
+    failing: "PR #42 · open, CI failing",
+    pending: "PR #45 · open, CI running",
+    merged: "PR #43 · merged",
+    closed: "PR #44 · closed without merging",
+    none: "No pull request opened",
+  });
+  assert.deepEqual(links("passing").map((a) => [a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("aria-label")]), [
+    ["https://github.com/o/r/pull/41", "_blank", "Step passing's pull request, #41, open, CI passing (opens a new tab)"],
+  ]);
+  assert.deepEqual([said("merged", "status"), said("closed", "status")], ["Done on w in 1 h", "Failed: pull request #44 closed without being merged"]);
+  // The same in each card's accessible name, and in its part's header.
+  const named = (id) => card(id).getAttribute("aria-label");
+  assert.ok(named("unopened").includes(", pull request not open yet. "), named("unopened"));
+  assert.ok(named("failing").includes(", pull request #42, open, CI failing. "), named("failing"));
+  assert.ok(named("merged").includes(", pull request #43, merged. "), named("merged"));
+  assert.ok(named("none").includes(", no pull request opened. "), named("none"));
+  assert.equal(toggleIn(box, "failing").getAttribute("aria-label"), "Part 4 of 8: do failing. 0/1 done. Pull request #42, open, CI failing");
+  fits(box, laid, "pulls");
+  box.remove();
+}
+
+async function detailsCases() {
+  const first = "Lay out the plan view's parts, layers and arrows so that every step reads at full size with nothing cut off, however many steps the plan has.";
+  const long = `${first} Then check it at 760 px.\n\n- parts\n- arrows`;
+  const tasks = [
+    task(101, "layout", "running", {
+      prompt: long, target: "w1", shape: { checks: ["test", "lint"] },
+      progress: {
+        phase: "checking", text: "running check lint",
+        activity: { tool_calls: 4, edits: 2, files: ["a.js"], idle_secs: 3, checks: [{ name: "test", status: "passed" }, { name: "lint", status: "running" }] },
+      },
+      card: {
+        kind: "model", peer: "w1", started_ms: ago(9),
+        model: { name: "gpt-5.1", from: "plan", default: true }, effort: { name: "high", from: "peer", default: true },
+      },
+    }),
+    task(102, "docs", "waiting", {
+      after: ["layout"], prompt: "Write the docs", shape: { checks: ["test"] },
+      card: { kind: "model", model: { name: "claude-sonnet-5.5", from: "step", default: false }, effort: { name: "low", from: "step", default: false } },
+    }),
+    task(103, "review", "done", {
+      after: ["layout"], prompt: "Review it.\n\nCheck the parts and the arrows.", finished_ms: ago(20),
+      card: {
+        kind: "model", peer: "w2", started_ms: ago(30), model: { name: "gpt-5.1-mini", from: "agent", default: true },
+        checks: [{ name: "test", passed: true, millis: 3000 }, { name: "lint", passed: false, millis: 500 }],
+      },
+    }),
+    // Kept from before its card was: the model its peer said did the work.
+    task(104, "older", "done", { after: ["layout"], prompt: "Do the older thing", model: "gpt-5.1 (high reasoning)" }),
+  ];
+  const { box, laid, card, said } = liveBox(tasks);
+  // What each does: the first sentence of its task, on two lines at most.
+  const titles = (id) => card(id).querySelectorAll('text[data-role="title"]').map((t) => t.textContent);
+  assert.equal(titles("layout").length, 2);
+  assert.ok(titles("layout")[1].endsWith("…"), titles("layout")[1]);
+  const shown = titles("layout").join(" ").slice(0, -1);
+  assert.ok(shown.length > 40 && first.startsWith(shown), `"${shown}" starts its first sentence`);
+  assert.deepEqual([titles("docs"), titles("review"), titles("older")], [["Write the docs"], ["Review it."], ["Do the older thing"]]);
+  // Its checks: how each is going, the ones it asks for, or how each ended.
+  assert.deepEqual(["layout", "docs", "review", "older"].map((id) => said(id, "checks")), [
+    "Checks: test passed, lint running", "Checks: test", "Checks: test passed (3.0 s), lint failed (0.5 s)", "",
+  ]);
+  // Its model and effort as they resolve, saying which are defaults and whose; or the model
+  // its peer said did the work.
+  assert.deepEqual(["layout", "docs", "review", "older"].map((id) => said(id, "model")), [
+    "Model gpt-5.1 (plan default) · effort high (peer default)",
+    "Model claude-sonnet-5.5 · effort low",
+    "Model gpt-5.1-mini (its agent's)",
+    "Model gpt-5.1 (high reasoning)",
+  ]);
+  assert.ok(card("layout").getAttribute("aria-label")
+    .endsWith(", model gpt-5.1 (plan default), effort high (peer default), checks test passed, lint running. Show its task"));
+
+  // The whole task shows under its card on focus, and on hover after a moment; its card's
+  // description says the same to screen readers.
+  const tip = box.querySelector(".pg-tip");
+  assert.equal(card("layout").querySelector("desc").textContent, long);
+  assert.deepEqual([tip.hidden, tip.getAttribute("aria-hidden")], [true, "true"]);
+  const at = laid.cards.find((c) => c.id === "layout");
+  card("layout").focus();
+  await fire(card("layout"), "focus");
+  assert.deepEqual([tip.hidden, tip.textContent, tip.getAttribute("data-step")], [false, long, "layout"]);
+  assert.deepEqual([tip.style.top, tip.style.left], [`${at.y + at.h - 1}px`, `${at.x}px`], "under its card");
+  // Escape hides it and leaves the dialog it is in open; another Escape is the dialog's.
+  const escape = await fire(card("layout"), "keydown", { key: "Escape" });
+  assert.ok(escape.defaultPrevented && tip.hidden, "Escape hides it");
+  assert.ok(!(await fire(card("layout"), "keydown", { key: "Escape" })).defaultPrevented);
+  await fire(card("layout"), "blur");
+  card("review").focus();
+  await fire(card("review"), "focus");
+  assert.deepEqual([tip.hidden, tip.textContent], [false, "Review it.\n\nCheck the parts and the arrows."]);
+  await fire(card("review"), "blur");
+  assert.ok(tip.hidden);
+  // A card that shows all of its task has nothing more to show.
+  await fire(card("docs"), "focus");
+  assert.ok(tip.hidden, "Write the docs is all of it");
+  await fire(card("docs"), "blur");
+  document.body.focus();
+  await fire(card("layout"), "pointerenter");
+  assert.ok(tip.hidden, "not at once on hover");
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.deepEqual([tip.hidden, tip.getAttribute("data-step")], [false, "layout"]);
+  // The pointer can move onto it; it goes as the pointer leaves it.
+  await fire(card("layout"), "pointerleave", { relatedTarget: tip });
+  assert.ok(!tip.hidden, "the pointer moved onto it");
+  await fire(tip, "pointerleave", { relatedTarget: card("docs") });
+  assert.ok(tip.hidden);
+
+  // Each card is as tall as its lines, nothing cut, at any width.
+  for (const width of [150, 320, 760, 1440]) {
+    box.clientWidth = width;
+    fits(box, G.show(box, G.fromTasks(tasks), { label: "Plan 1", now: NOW, onActivate: () => {}, actionLabel: "Show its task" }), `${width} px`);
+  }
+  box.remove();
+
+  // The plan editor's graph: what each step does, its checks, and the model and effort the
+  // plan's text gives it, whole on focus.
+  const text = [
+    "model: gpt-5.1",
+    "effort: high",
+    "impl @w:app model=claude-sonnet-5.5 verify=test,lint Build it. Then test it.",
+    "docs after impl @w:app Write the docs",
+    "ok after docs approve @me Sign it off",
+  ].join("\n");
+  const editor = boxOf(760);
+  const drawn = G.show(editor, G.fromText(text), { label: "Plan" });
+  const line = (id, role) => nodeIn(editor, id).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" ");
+  assert.deepEqual(["impl", "docs", "ok"].map((id) => [line(id, "title"), line(id, "checks"), line(id, "model"), line(id, "status")]), [
+    ["Build it.", "Checks: test, lint", "Model claude-sonnet-5.5 · effort high (plan default)", ""],
+    ["Write the docs", "", "Model gpt-5.1 (plan default) · effort high (plan default)", ""],
+    ["Sign it off", "", "", ""],
+  ]);
+  await fire(nodeIn(editor, "impl"), "focus");
+  assert.equal(editor.querySelector(".pg-tip").textContent, "Build it. Then test it.");
+  fits(editor, drawn, "the editor's graph");
+  editor.remove();
+}
+
+const sections = {
+  text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
+  wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
+  pulls: pullsCases, details: detailsCases,
+};
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {

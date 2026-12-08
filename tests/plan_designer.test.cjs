@@ -17,7 +17,7 @@ const root = path.join(__dirname, "..");
 const ui = path.join(root, "ui");
 const sandbox = { document, setTimeout, clearTimeout, console };
 vm.createContext(sandbox);
-for (const file of ["plan-text.js", "plan-graph.js", "plan-designer.js"]) {
+for (const file of ["plan-text.js", "plan-layout.js", "plan-graph.js", "plan-designer.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const D = vm.runInContext("planDesigner", sandbox);

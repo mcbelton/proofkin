@@ -1,0 +1,105 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-VIEW-698-1399",
+      "area": "ui",
+      "claim": "Plan 698's shape (19 steps in three parts, each ending in a pull request step) reads at 100% in the plan view (issue #1399) at 760 and 1440 px wide, as wide as the view with nothing to scroll sideways: its three parts in plan order, each a pull request step with the steps that lead to it; while part 1 runs it is open and parts 2 and 3 are folded to their headers, and once it is finished it folds and part 2 opens; a plan that isn't running has every part open, and Expand all and the user's own choices open and fold them. Part 1's seven layers wrap onto rows, 3 to a row at 760 px and 6 at 1440 px, the cards sharing the width; no text is under 12 px, no card or header overlaps another or is cut, and every arrow ends at its step and crosses no card, one to a later row leaving its card's bottom for the other card's top. Drawn as a running plan's graph at 760 px, Tab goes to part 1's header and its steps in plan order, then to the folded parts' headers; the arrow keys follow the arrows onto the next row, and into the next part once Expand all opens it; Enter opens a step's task; and each part's header says its number and title, its progress and how its pull request stands, linked.",
+      "tests": [
+        "ui::the_plan_layout_wraps_plan_698_into_open_and_folded_parts_at_760_and_1440_px",
+        "ui::the_plan_graph_goes_through_plan_698_in_plan_order_across_wrapped_rows_and_opens_tasks"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-668-1399",
+      "area": "ui",
+      "claim": "Plan 668's shape (seven steps that each list every earlier step, then a pull request step after the last: 22 after links) gets 7 arrows in the plan view (issue #1399), s1 → s2 → … → s7 → ship: the links no other path implies, each dotted as its step only runs after the other, in one part with no header. The other 15 are hidden and counted (\"15 implied arrows hidden\"), each with the path that implies it (\"s4 runs after s1: implied by s1 → s2 → s3 → s4\"). Hovering or focusing a step shows its own implied arrows and lists them, and lights up the steps it waits for and those that wait for it, with its arrows, dimming the rest; Show every dependency shows and lists all 15, dashed, and hides them again.",
+      "tests": [
+        "ui::the_plan_layout_draws_only_the_arrows_no_other_path_implies",
+        "ui::hovering_a_step_of_plan_668_shows_its_implied_arrows"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-FAN-1399",
+      "area": "ui",
+      "claim": "A fan-out and fan-in plan (issue #1399: a step, five steps after it that can run at once, a join after four of them and the first step, and a pull request step after the join and the fifth) is laid out at 760 and 1440 px with its five parallel steps stacked in one layer, one under another. Each of its 11 needed arrows is drawn once, the one from the fifth step past the join too, and the join's link to the first step, which a path already implies, is counted (\"1 implied arrow hidden\"); Up and Down move in the stack, and Right and Left follow the arrows. In a view one card wide each layer is a row, and the arrows go round the stacked cards, crossing none. A 30-step plan with a wide fan-out (11 steps in one layer), joins and applies is drawn at 100% at 760 px: as wide as its view, growing downward, no two cards overlapping and no text under 12 px.",
+      "tests": [
+        "ui::the_plan_layout_stacks_parallel_steps_and_draws_each_needed_arrow_once",
+        "ui::the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-CARDS-1399",
+      "area": "ui",
+      "claim": "Each step of the plan view (issue #1399) is a card as tall as its lines, with no text under 12 px and nothing cut at 150, 320, 760 and 1440 px: its status as an icon, a color stripe and words; its name, and its kind and who runs it, wrapped onto as many lines as they need; what it does, the first sentence of its task on two lines at most, with the whole task under the card on hover or focus; its checks; and its model and reasoning effort as they resolve, saying which are defaults and whose. In a running plan a running step's card says the peer it runs on, its attempt (\"attempt 2 of 3\"), how long it has run, kept up as time passes, and what it is doing now; a done one where it ran (a sign-off, who approved it) and how long it took; a failed one why, with how its checks ended; a waiting one what it waits for, for each kind of wait (the plan's wait: issues and whether each is open, the steps before it, its owner's pause, a free slot, CI, a person, the merge, GitHub, an approver); and a pull request step's how its pull request stands: not open yet, open with CI passing, failing or running, merged, or closed without merging. The agent gives each plan step's task what its card shows: its kind and who runs it, where its model and effort come from, its peer, attempts, times, waits, checks and failure, and its pull request's state and CI.",
+      "tests": [
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes",
+        "ui::no_plan_graph_card_cuts_its_name_or_its_kind_and_who_runs_it",
+        "ui::the_plan_layout_never_shrinks_and_wraps_long_names_so_nothing_is_cut",
+        "ui::a_plan_graph_card_shows_what_its_step_does_its_checks_and_its_model_and_effort",
+        "ui::a_plan_graph_card_says_where_its_step_runs_its_attempt_how_long_and_why_it_failed",
+        "ui::a_waiting_plan_graph_card_says_what_it_waits_for",
+        "ui::a_pull_request_steps_graph_card_says_how_its_pull_request_stands",
+        "lib::ui::plan_view::a_steps_card_says_what_runs_it_and_where_its_model_and_effort_come_from",
+        "lib::ui::plan_view::a_steps_card_follows_its_run_with_the_times_of_its_waits_its_checks_and_its_failure",
+        "lib::ui::plan_view::a_pull_request_steps_card_says_if_it_is_open_how_its_ci_stands_and_if_it_merged"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-SUMMARY-1399",
+      "area": "ui",
+      "claim": "A running plan's view (issue #1399) has a summary strip over its graph: a segment per step in plan order, in its status's color as its card's stripe is and with its status's icon, named with its step and its status in words as its card says it, that goes to its step's card, opening its folded part, from the table too; the steps counted by status in words; the running steps with where they run; when the plan started, or how long it took once it ended; and the plan's wait: lines as chips, each naming the issue or plan it waits for, whether the issue is open, and the plan that works on it with its progress, which the agent finds and gives each step of the plan. The plan editor's graph and a saved run's have no strip.",
+      "tests": [
+        "ui::the_plan_summary_strip_has_a_segment_per_step_by_status_that_goes_to_its_step",
+        "ui::the_plan_summary_strip_counts_the_steps_by_status_and_says_when_the_plan_started",
+        "ui::the_plan_summary_strip_shows_the_plans_wait_lines_as_chips",
+        "lib::ui::plan_view::a_plans_wait_lines_say_how_each_stands_and_which_plan_works_on_it",
+        "lib::plan::waits::the_plan_working_on_a_wait_is_that_plan_its_resume_or_one_working_on_the_issue"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-TIMELINE-1399",
+      "area": "ui",
+      "claim": "A running plan's view (issue #1399) offers a Timeline between Graph and Table, kept chosen as the plan moves on (the plan editor's offers Graph and Table only): a row per step, folded parts' too, grouped by part in plan order; for each step that started, a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is, labeled in words with its status, its peer and how long it took, and why it failed; the waits its agent recorded for a free slot, CI or a person striped on its bar, apart from its work, and said in words; a line for now in every row while the plan runs, keeping up as time passes, and none once it ended; and, for a step that hasn't started, what it waits for in its card's words.",
+      "tests": [
+        "ui::the_plan_timeline_tab_shows_a_row_per_step_grouped_by_part_in_plan_order",
+        "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work",
+        "ui::the_plan_timeline_has_a_line_for_now_where_the_running_bars_end",
+        "ui::the_plan_timeline_says_what_the_steps_not_started_wait_for",
+        "lib::ui::plan_view::a_steps_card_follows_its_run_with_the_times_of_its_waits_its_checks_and_its_failure"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-KEYBOARD-1399",
+      "area": "ui",
+      "claim": "The plan view (issue #1399) works from the keyboard as the plan graph did, and says in words what it shows. In the graph, Tab goes through each part's header and its steps in plan order; Right follows a drawn arrow out of a step, onto a wrapped row and into the next part, Left goes back along one, Up and Down move in a stack, and Home and End go to the first and last steps; Enter on a step opens its task (in the plan editor, edits it in the side panel, where Escape goes back to it), and on a part's header folds or opens the part; + zooms in, − zooms out but never below 100%, and 0 goes back to 100%. Graph, Timeline and Table are one radio group the arrow keys go round; the Timeline's and the table's boxes are named regions Tab stops on; and the summary strip's segments are one toolbar, Tab stopping on one and the arrow keys, Home and End moving along them. View graph opens with the focus on the first step; Escape hides a card's whole task without closing the dialog, then closes it with the focus back on View graph; and drawn again as the plan moves on, the focus stays where it was. Each card's accessible name says its step, its kind and who runs it, its status in words, its model and effort, its checks and pull request, what it runs after and applies, and its problems, and its description is its whole task; each part's header says its number, title, progress and pull request, and whether it is open; each segment says its step and status; and the Timeline's bars and its line for now are hidden from screen readers, its rows saying the same in words.",
+      "tests": [
+        "ui::the_plan_graph_goes_through_plan_698_in_plan_order_across_wrapped_rows_and_opens_tasks",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view",
+        "ui::the_plan_layout_stacks_parallel_steps_and_draws_each_needed_arrow_once",
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes",
+        "ui::a_plan_graph_card_says_where_its_step_runs_its_attempt_how_long_and_why_it_failed",
+        "ui::a_pull_request_steps_graph_card_says_how_its_pull_request_stands",
+        "ui::a_plan_graph_card_shows_what_its_step_does_its_checks_and_its_model_and_effort",
+        "ui::the_plan_summary_strip_has_a_segment_per_step_by_status_that_goes_to_its_step",
+        "ui::the_plan_timeline_tab_shows_a_row_per_step_grouped_by_part_in_plan_order",
+        "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work",
+        "ui::the_plan_timeline_has_a_line_for_now_where_the_running_bars_end",
+        "ui::the_plan_table_scrolls_in_its_own_box_with_its_step_column_in_view_and_compact_links",
+        "ui::the_plan_editors_graph_tab_draws_the_plan_view_from_its_text_with_no_status",
+        "ui::view_graph_opens_a_running_plans_view_with_its_strip_and_tabs_in_a_dialog_using_the_window",
+        "ui::view_graph_is_drawn_again_as_the_run_changes"
+      ]
+    },
+    {
+      "id": "UI-PLAN-VIEW-TABLE-1399",
+      "area": "ui",
+      "claim": "The plan view's Table (issue #1399) fits: step names stay whole on one line in its Step, After and Applies columns (own-status never breaks at its hyphen), in a running plan's table, the plan editor's and a saved run's; its Model column shows each step's model and reasoning effort as they resolve, a default saying so (\"claude-opus-5.5 · high (default)\"), and \"—\" for a step that runs no model; a status shows in full, wrapping between its words; its links are an icon button at least 24 px square named for what it does, then the step's issue and pull request by number; and it scrolls in its own box, a region Tab stops on, with its header row and Step column kept in view, every cell staying a table cell so nothing spills past its row.",
+      "tests": [
+        "ui::the_plan_table_keeps_step_names_whole_on_one_line_in_step_after_and_applies",
+        "ui::the_plan_table_shows_each_steps_resolved_model_and_effort",
+        "ui::the_plan_table_scrolls_in_its_own_box_with_its_step_column_in_view_and_compact_links",
+        "lib::ui::plan_view::a_steps_card_says_what_runs_it_and_where_its_model_and_effort_come_from"
+      ]
+    }
+  ]
+}

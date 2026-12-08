@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-LAYOUT-1399",
+      "area": "ui",
+      "claim": "The plan view's layout (ui/plan-layout.js, issue #1399) is worked out with no DOM, apart from its drawing, from a plan's steps (name, title, kind, after, apply, pull request or not), their statuses, the view's width, the parts the user opened or folded (or Expand all) and a function that measures text. It cuts the plan into parts, in plan order: each pull request step with the steps that lead to it, then the steps after the last pull request; a plan of one part has no part headers. Its arrows are only the dependencies no other path implies (the transitive reduction of the after and apply links), solid where a step builds on the other's work and dotted where it only runs after it; the implied ones are counted (\"15 implied arrows hidden\") and listed with the path that implies each, a hovered or focused step's own and all of them for Show every dependency. In a part the steps go in layers left to right by the longest path to each, parallel steps stacked in their layer, and the layers wrap onto rows like text, as many as fit the width at 100%, the cards sharing it; an arrow to a later row leaves its card's bottom and enters the other card at the top, and no arrow crosses a card. It never shrinks below 100% and no text is under 12 px: each card is as tall as its wrapped name and lines, nothing cut, and a long plan grows downward. With several parts, the part a running plan is in is open and finished parts and parts not reached yet are folded to their headers; a plan that isn't running has every part open, the user's own choice wins and Expand all opens the rest. Tab goes through each part's header and then its steps in plan order, and it gives the step each arrow key goes to, following the arrows across wrapped rows and into the next part. It gives the place of every card, part header and arrow, and the canvas's size.",
+      "tests": [
+        "ui::the_plan_layout_wraps_plan_698_into_open_and_folded_parts_at_760_and_1440_px",
+        "ui::the_plan_layout_draws_only_the_arrows_no_other_path_implies",
+        "ui::the_plan_layout_stacks_parallel_steps_and_draws_each_needed_arrow_once",
+        "ui::the_plan_layout_never_shrinks_and_wraps_long_names_so_nothing_is_cut",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    }
+  ]
+}

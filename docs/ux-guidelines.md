@@ -134,14 +134,45 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
-- **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, a
-  focusable node (`role="button"` when it does something, else `role="img"`) per step,
-  laid out left to right in columns of steps that can run at once. Tab goes through the
-  nodes in plan order, and the arrow keys follow the arrows. Each node's accessible name
-  says its kind, who runs it and its status in words; color and the bar beside it come
-  second. It always has a legend and a **Table** view of the same steps and links, keeps
-  focus, the view and how it was moved when it is drawn again, and sets SVG text with
-  `textContent` only. Pan, zoom and fit to view work from the keyboard too (+, −, 0).
+- **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, drawn
+  from the plan view's layout (`ui/plan-layout.js`) at 100% and never shrunk (no text under
+  12 px, nothing cut; a long plan scrolls, and zoom never goes below 100%). A focusable card
+  (`role="button"` when it does something, else `role="img"`) per step, as tall as its lines,
+  shows its status as an icon, a color stripe and words, its name, what it does (the first
+  sentence of its task on two lines at most, ending with "…" when cut), its kind and who runs
+  it, its checks, and its model and effort. A running plan's status line says where a step
+  runs, its attempt, for how long and what it is doing now; how long it took; why it failed;
+  or what it waits for. Hovering (after a moment) or focusing a card shows its whole task
+  under it: the pointer can move onto it, and Escape hides it without closing the dialog; the
+  card's `desc` says it to screen readers, so the tip is `aria-hidden`. A plan of
+  several parts has a header per part, a `role="button"` with `aria-expanded` that folds it.
+  Tab goes through each part's header and its steps in plan order, and the arrow keys follow
+  the arrows across wrapped rows. Each card's accessible name says its kind, who runs it and
+  its status in words. Arrows carry no labels: the legend says what each line means. It
+  always has a legend and a **Table** view of the same steps and links, keeps focus (on a step,
+  a part's header or a link), the view and its zoom when it is drawn again (a part with the
+  focus in it stays open), and sets SVG
+  text with `textContent` only, its size and weight as attributes so it draws as the layout
+  measured it. The table scrolls in its own box (a named `role="region"` with `tabindex="0"`),
+  its header row and Step column sticky and opaque; its cells stay table cells (a row of links
+  goes in a `div` inside its cell), names and other identifiers never break inside
+  (`white-space: nowrap`), and a row's action is an icon button with an `aria-label`
+  (docs/plan-table.md).
+  Zoom works from the keyboard too (+, −, 0). Over a running plan's graph, its
+  summary strip (`ui/plan-summary.js`) has a segment per step: a button at least 24 × 24 px in
+  its status's color and with its status's icon, named with the step and its status in words,
+  that goes to the step's card and opens its part. The segments are one `role="toolbar"` with
+  a single Tab stop (the arrow keys, Home and End move along it), and an update changes them in
+  place, keeping the focus. Under them, the counts by status in words, each with the same
+  swatch. A running plan's graph also offers a **Timeline** (`ui/plan-timeline.js`) in the
+  same `role="radiogroup"` as **Graph** and **Table**: a list of rows, a step's name then its
+  words (its status, peer and how long it took, or what it waits for), with its bar, its
+  stripes for waits and the line for now `aria-hidden`; bars are placed in percent through the
+  CSSOM, never a style attribute. Its box scrolls in itself, a named `role="region"` with
+  `tabindex="0"` as the table's is. **View graph** shows the plan view in a `dialog.tall` up to
+  1400 px wide (`#graph-dialog`), where the box of the view shown (canvas, Timeline or table)
+  fills the height the heading, strip and tools leave, never under 200 px: a window too short
+  for it scrolls the dialog's body instead.
 - **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
   editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
   text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.

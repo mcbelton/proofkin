@@ -678,16 +678,19 @@ impl Inner {
         said
     }
 
-    /// Reports progress to the requester and keeps the last live update for a reconnect.
+    /// Reports progress to the requester and keeps the last live update for a reconnect. A
+    /// pull request step's progress names its pull request and how CI stands on its head.
     pub(super) fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
-        if progress.pull.is_none() {
-            progress.pull = self
-                .served
-                .lock()
-                .unwrap()
-                .pulls
-                .get(&(*peer, task_id))
-                .map(|(pull, ..)| pull.clone());
+        if progress.pull.is_none() || progress.ci.is_none() {
+            let served = self.served.lock().unwrap();
+            if let Some((pull, _, asks)) = served.pulls.get(&(*peer, task_id)) {
+                if progress.pull.is_none() {
+                    progress.pull = Some(pull.clone());
+                }
+                if progress.ci.is_none() {
+                    progress.ci = *asks.ci.lock().unwrap();
+                }
+            }
         }
         if progress.retro.is_none() {
             // A round (or a chunk of a check's output, or a notice for the feed) is reported

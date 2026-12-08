@@ -1,17 +1,37 @@
-// The plan graph: a plan's steps drawn as SVG, each step a node and each `after` an
-// arrow (an `apply` a dashed one, labeled "apply"), in layers from left to right: the
-// steps in a column can run at once. Plain JavaScript, no library: drag to pan; zoom
-// with its buttons, Ctrl+wheel or + and -; 0 fits it to the view. A legend says what it
-// shows, and a table lists the same steps and links. The plan editor's Graph tab draws it
-// from the plan's text, a plan card's View graph from its steps as they run (each node
-// with its status), a playbook's from its plan and a run's report from the run. Text goes
-// in with textContent only.
+// The plan graph (#1042, drawn anew for #1399): a plan's steps as SVG, from the plan view's
+// layout (ui/plan-layout.js), at 100% and never shrunk: no text is under 12 px, nothing is
+// cut, and a long plan scrolls. Each step is a card as tall as its lines: its status as an
+// icon, a color stripe and words, its name, what it does (the first sentence of its task, on
+// two lines at most: the whole task shows on hover or focus), and its kind and who runs it.
+// A running plan's cards say more, from their steps' tasks (docs/plan-view-data.md): a running
+// step where it runs, its attempt, how long and what it is doing now; a done one where it ran
+// and how long it took; a failed one why; a waiting one what it waits for (the plan's wait:
+// issues and whether each is open, the steps before it, a free slot, CI, a person or an
+// approval); and each its checks, its model and effort (and whether they are defaults), and its
+// issue and pull request with how that stands. A plan of several parts (each pull request
+// step with the steps that lead to it) has a header per part, with its number and title, its
+// progress and its pull request, that folds and opens it, and Expand all. Only the arrows no
+// other path implies are drawn, solid where a step builds on another's work (apply) and dotted
+// where it only runs after it; the implied ones are counted, shown while their step is hovered
+// or focused, and all of them with Show every dependency. Hovering or focusing a card lights
+// up the steps it waits for and those that wait for it. Tab goes through the steps in plan
+// order, the arrow keys follow the arrows (onto wrapped rows too), Enter opens a step, and +,
+// − and 0 zoom (never below 100%). A legend says what it shows, and a table lists the same
+// steps and links (docs/plan-table.md), each step's model and effort as they resolve, in a box
+// of its own that scrolls with its Step column kept in view, no step name broken inside.
+// Over a running plan's graph, its summary strip (ui/plan-summary.js) has a
+// segment per step, colored by its status, that goes to its step and opens its part, the
+// steps counted by status, the running ones, the plan's wait: lines, and when it started or
+// how long it took; and its Timeline (ui/plan-timeline.js), a view beside the graph and the
+// table, has a row per step, grouped by part, with a bar from when it started to when it ended
+// or now, its waits apart from its work, a line for now, and what the steps not started wait
+// for. The plan editor's Graph tab draws it from the plan's text, a plan card's
+// View graph from its steps as they run, a playbook's from its plan and a run's report from
+// the run. Plain JavaScript, no library; text goes in with textContent only.
 "use strict";
 
 const planGraph = (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
-  /// A node's size and the gaps between them, in the drawing's units (CSS pixels at 100%).
-  const SIZE = { w: 224, h: 104, gapX: 72, gapY: 24, pad: 24 };
   const KINDS = {
     model: "Model step",
     squad: "Squad step",
@@ -31,9 +51,59 @@ const planGraph = (() => {
     cancelled: "Cancelled",
     resumed: "Resumed",
   };
+  /// The zoom levels + and − go through: never below 100%, so no text is under 12 px.
+  const ZOOMS = [1, 1.25, 1.5, 2, 3];
+  /// The width a graph is laid out for while its view can't be measured (it isn't shown yet).
+  const WIDTH = 760;
+  /// A status's icon beside its word, in 12 × 12: a check, a cross, a play mark, a clock, a
+  /// pause mark, a skip mark, a struck circle, a turning arrow, and a dot for any other.
+  const ICONS = {
+    done: "M2.5 6.5 L5 9 L9.5 3.5",
+    failed: "M3 3 L9 9 M9 3 L3 9",
+    running: "M3.5 2.5 L9.5 6 L3.5 9.5 Z",
+    waiting: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 3.5 V6 L8 7.5",
+    paused: "M4.5 2.5 V9.5 M7.5 2.5 V9.5",
+    skipped: "M2.5 3 L5.5 6 L2.5 9 M6.5 3 L9.5 6 L6.5 9",
+    cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
+    resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
+    other: "M5 6 H7",
+  };
+  /// How CI stands on a pull request's head (a step's card.pull.ci), in words.
+  const CI = { passing: "CI passing", failing: "CI failing", pending: "CI running", not_started: "CI not started" };
+  /// Where a step's model or effort comes from when it isn't the step's own (its card's
+  /// `from`).
+  const FROM = { plan: "plan default", agent: "its agent's", peer: "peer default" };
+  /// How each check of a step under way is going (its progress's activity.checks).
+  const CHECKING = { running: "running", passed: "passed", failed: "failed", no_result: "no result" };
+  /// The statuses of a step that hasn't ended: the steps after it wait for it.
+  const GOING = new Set(["waiting", "running", "paused"]);
+  /// What a step under way only waits for (the kind of its card's last wait, or what its
+  /// progress says), as its card says it: `t` is its task.
+  const WAITS = {
+    slot: (t) => `Waiting for a free slot${onPeer(t)}`,
+    folder: (t) => `Waiting for a free folder${onPeer(t)}`,
+    ci: () => "Waiting for CI",
+    github: () => "Waiting on GitHub",
+    merge: () => "Waiting to merge",
+    person: () => "Waiting for a person",
+    signoff: () => "Waiting for a sign-off",
+    approval: (t) => (approverOf(t) ? `Waiting for ${approverOf(t)}'s approval` : "Waiting for your approval"),
+    retry: () => "Waiting to try again",
+    peer: () => "Waiting for its peer to finish its work",
+    peer_paused: () => "Waiting for its peer to resume",
+    other: () => "Waiting",
+  };
+  /// The most lines a card gives what its step does: the whole task shows on hover or focus.
+  const TITLE_LINES = 2;
+  /// How often a drawing whose cards say how long something has gone on is drawn again (ms).
+  const TICK = 30_000;
+  /// How long the pointer rests on a card before its whole task shows (ms).
+  const TIP_DELAY = 400;
   /// Each graph on the page, by its container: what it shows, its view and how it is moved.
   const shown = new WeakMap();
   let seq = 0;
+
+  const hasOwn = (table, key) => typeof key === "string" && Object.hasOwn(table, key);
 
   // ---------- the steps and their arrows ----------
 
@@ -48,21 +118,60 @@ const planGraph = (() => {
     return "model";
   }
 
+  /// The first line of `text` with words in it, trimmed: a step's error in a line.
+  const firstLine = (text) => String(text ?? "").split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+
+  /// What a step does, in a sentence: the first sentence of its task `text` (of its first
+  /// paragraph, which ends at a blank line, a list item or a heading; a heading's #s left out).
+  function firstSentence(text) {
+    const lines = String(text ?? "").split("\n").map((line) => line.trim());
+    const start = lines.findIndex(Boolean);
+    if (start < 0) return "";
+    const paragraph = [];
+    for (const line of lines.slice(start)) {
+      if (!line || (paragraph.length && /^(#|[-*+>]\s|\d+[.)]\s)/.test(line))) break;
+      paragraph.push(line);
+      if (line.startsWith("#")) break;
+    }
+    const words = paragraph.join(" ").replace(/^#+\s*/, "").replace(/\s+/g, " ");
+    const end = words.search(/(?<!\b(?:e\.g|i\.e))[.!?](?=\s|$)/);
+    return end < 0 ? words : words.slice(0, end + 1);
+  }
+
+  /// `text` cut to `most` characters, ending with "…" when it was longer.
+  const clip = (text, most) => ([...text].length > most ? `${[...text].slice(0, most - 1).join("")}…` : text);
+
   /// The graph of `list` (steps in plan order): its nodes, and an arrow to each from each
   /// step it runs after. A step that applies the work of one it runs after has one arrow
-  /// from it, an "apply" one; an apply of a step further back has its own.
+  /// from it, an "apply" one; an apply of a step further back has its own. A node of a running
+  /// plan (`live`) also has what its card says of its run (see fromTasks).
   function graphOf(list) {
     const nodes = list.map((n, index) => ({
       index,
       target: "",
       model: null,
+      modelOf: null,
+      effortOf: null,
       apply: null,
       todo: "",
+      title: "",
       status: null,
       activity: null,
+      pullState: null,
+      live: false,
+      peer: null,
+      attempt: null,
+      attempts: null,
+      startedMs: null,
+      finishedMs: null,
+      failure: null,
+      wait: null,
+      waited: [],
       ...n,
       after: [...new Set(n.after ?? [])],
       checks: n.checks ?? [],
+      checkResults: n.checkResults ?? [],
+      checkLive: n.checkLive ?? [],
     }));
     const first = new Map();
     for (const n of nodes) if (!first.has(n.id)) first.set(n.id, n.index);
@@ -78,20 +187,29 @@ const planGraph = (() => {
   }
 
   /// The graph of a parsed plan (planText.parsePlan): a step that runs a model names the
-  /// model it asks for, or the plan's.
+  /// model and effort it asks for, its own or else the plan's (a default).
   function fromPlan(plan) {
     return graphOf(plan.steps.map((s) => {
       const kind = kindOfStep(s);
       const runsModel = kind === "model" || kind === "squad";
+      const chosen = (option, planValue) => {
+        const own = planText.valuesOf(s, option)[0];
+        if (!runsModel || !(own || planValue)) return null;
+        return own ? { name: own, from: "step", default: false } : { name: planValue, from: "plan", default: true };
+      };
+      const todo = planText.taskOf(s) ?? "";
       return {
         id: s.id,
         kind,
         target: s.target ?? "",
         model: runsModel ? (planText.valuesOf(s, "model")[0] ?? plan.model ?? null) : null,
+        modelOf: chosen("model", plan.model),
+        effortOf: chosen("effort", plan.effort),
         checks: planText.valuesOf(s, "verify"),
         after: s.after,
         apply: planText.valuesOf(s, "apply")[0] ?? null,
-        todo: [s.todo, s.more].filter(Boolean).join(" "),
+        todo,
+        title: firstSentence(todo),
       };
     }));
   }
@@ -123,136 +241,401 @@ const planGraph = (() => {
   }
 
   /// The graph of a plan's steps as the page has them (GET /api/tasks), live: each node with
-  /// its status and activity, and its task, issue and pull request. `resumedIn(t)` names the
-  /// plan that resumes step `t`, if one does.
+  /// its status and activity, and its task, issue and pull request (with how it stands, its
+  /// card's `pull`); and what its card says of its run (docs/plan-view-data.md): the peer it
+  /// runs or ran on, its attempt, when it started and ended, why it failed, what it waits for
+  /// and the waits its card recorded (`waited`, for the Timeline), its checks as they go and
+  /// end, and its model and effort as they resolve. Its `run` is the
+  /// plan's, for its summary strip: when it started (else when its first step's task did, as
+  /// its card says) and ended, and its wait: lines. `resumedIn(t)` names the plan that resumes
+  /// step `t`, if one does.
   function fromTasks(tasks, { resumedIn = null } = {}) {
-    return graphOf(tasks.filter((t) => t.step).map((t) => {
+    const steps = tasks.filter((t) => t.step).map((t) => {
       const later = resumedIn?.(t) ?? null;
+      return { t, later, status: later != null ? "resumed" : liveStatus(t) };
+    });
+    const statuses = new Map();
+    for (const s of steps) if (!statuses.has(s.t.step)) statuses.set(s.t.step, s.status);
+    const graph = graphOf(steps.map(({ t, later, status }) => {
       const kind = t.approval ? "approval" : t.pull_request ? "pr" : t.team_step ? "team"
         : t.availability ? "availability" : t.workiq ? "workiq"
           : t.squad || t.target?.startsWith("#") ? "squad" : "model";
+      const card = t.card ?? {};
+      const progress = t.progress ?? {};
       return {
         id: t.step,
         kind,
         target: t.squad ? `#${t.squad} (${t.target})` : t.target ?? "",
         model: t.model ?? t.shape?.model ?? null,
+        modelOf: card.model ?? null,
+        effortOf: card.effort ?? null,
         checks: t.shape?.checks ?? [],
+        checkResults: card.checks ?? [],
+        checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
         apply: t.shape?.apply ?? null,
         todo: t.prompt ?? "",
-        status: later != null ? "resumed" : liveStatus(t),
-        activity: ["running", "waiting"].includes(t.status) ? t.progress?.text || null : null,
+        title: firstSentence(t.prompt),
+        status,
+        activity: ["running", "waiting"].includes(t.status) ? progress.text || null : null,
         task: t.id,
         issue: t.issue ?? null,
         pull: t.pull ?? null,
+        pullState: card.pull ?? null,
         resumedIn: later,
+        live: true,
+        peer: card.peer ?? null,
+        attempt: progress.attempt ?? card.attempt ?? null,
+        attempts: progress.attempts ?? card.attempts ?? null,
+        startedMs: card.started_ms ?? null,
+        finishedMs: t.finished_ms ?? null,
+        // Why it failed: its card's line, or (kept from before cards were) its error's first.
+        failure: t.status === "failed" ? card.failure || clip(firstLine(t.output), 200) || null : null,
+        wait: waitOf(t, status, statuses),
+        waited: card.waits ?? [],
       };
     }));
+    const run = steps.find((s) => s.t.plan_run)?.t.plan_run ?? {};
+    graph.run = {
+      startedMs: run.started_ms ?? steps[0]?.t.started_ms ?? null,
+      endedMs: run.ended_ms ?? null,
+      waits: run.waits ?? [],
+    };
+    return graph;
   }
 
-  // ---------- the layout ----------
+  /// The peer task `t` runs on, as " on w1", if known.
+  function onPeer(t) {
+    const peer = t.card?.peer ?? (t.squad ? null : t.target);
+    return peer ? ` on ${peer}` : "";
+  }
 
-  /// Where each node goes: in the column after the last step it runs after (the longest
-  /// path to it), its column ordered by where the steps it runs after are, so arrows cross
-  /// less. Columns are centered on the tallest; nodes never overlap. A cycle (the plan
-  /// check refuses one) is cut where it closes.
-  function layout(graph) {
-    const { nodes, edges } = graph;
-    const preds = nodes.map(() => []);
-    for (const e of edges) preds[e.target].push(e.source);
-    const layer = nodes.map(() => null);
-    const visiting = new Set();
-    const layerOf = (i) => {
-      if (layer[i] != null) return layer[i];
-      if (visiting.has(i)) return -1;
-      visiting.add(i);
-      let l = 0;
-      for (const p of preds[i]) l = Math.max(l, layerOf(p) + 1);
-      visiting.delete(i);
-      layer[i] = l;
-      return l;
-    };
-    nodes.forEach((_, i) => layerOf(i));
-    const columns = [];
-    nodes.forEach((_, i) => (columns[layer[i]] ??= []).push(i));
-    for (let l = 0; l < columns.length; l++) columns[l] ??= [];
-    const row = nodes.map(() => 0);
-    columns.forEach((col, l) => {
-      if (l > 0) {
-        const key = new Map(col.map((i, at) => {
-          const before = preds[i].filter((p) => layer[p] < l);
-          return [i, before.length ? before.reduce((sum, p) => sum + row[p], 0) / before.length : at];
-        }));
-        col.sort((a, b) => key.get(a) - key.get(b) || a - b);
-      }
-      col.forEach((i, r) => {
-        row[i] = r;
-      });
-    });
-    const span = (k) => k * SIZE.h + Math.max(0, k - 1) * SIZE.gapY;
-    const tall = Math.max(1, ...columns.map((c) => c.length));
-    const placed = nodes.map((n, i) => ({
-      ...n,
-      layer: layer[i],
-      row: row[i],
-      w: SIZE.w,
-      h: SIZE.h,
-      x: SIZE.pad + layer[i] * (SIZE.w + SIZE.gapX),
-      y: SIZE.pad + (span(tall) - span(columns[layer[i]].length)) / 2 + row[i] * (SIZE.h + SIZE.gapY),
-    }));
-    let height = SIZE.pad * 2 + span(tall);
-    const laid = edges.map((e) => {
-      const [a, b] = [placed[e.source], placed[e.target]];
-      if (b.layer > a.layer) {
-        const [x1, y1, x2, y2] = [a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2];
-        const dx = Math.max(24, (x2 - x1) / 2);
-        return { ...e, path: `M${x1} ${y1} C${x1 + dx} ${y1} ${x2 - dx} ${y2} ${x2} ${y2}`, mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 } };
-      }
-      // Back along a cycle: under the nodes, bottom to bottom.
-      const [x1, y1, x2, y2] = [a.x + a.w / 2, a.y + a.h, b.x + b.w / 2, b.y + b.h];
-      const below = Math.max(y1, y2) + 48;
-      height = Math.max(height, below + SIZE.pad);
-      return { ...e, path: `M${x1} ${y1} C${x1} ${below} ${x2} ${below} ${x2} ${y2}`, mid: { x: (x1 + x2) / 2, y: below - 12 } };
-    });
-    return {
-      nodes: placed,
-      edges: laid,
-      layers: columns.map((c) => c.map((i) => nodes[i].id)),
-      width: SIZE.pad * 2 + columns.length * SIZE.w + Math.max(0, columns.length - 1) * SIZE.gapX,
-      height,
-    };
+  /// Who sign-off task `t` waits for: its approver's name, or null when that is you.
+  function approverOf(t) {
+    const name = String(t.card?.peer ?? t.target ?? "").replace(/^@/, "");
+    return t.approval_wait?.owner || !name || name === "me" ? null : name;
+  }
+
+  /// What step task `t`, under way, only waits for, by its progress (as the agent reads it:
+  /// GitHub while its pull request's CI runs is CI), or its sign-off for an answer; if it does.
+  function waitKindOf(t) {
+    const p = t.progress ?? {};
+    if (p.waiting === "github" && (p.ci === "pending" || p.ci === "not_started")) return "ci";
+    if (p.waiting) return hasOwn(WAITS, p.waiting) ? p.waiting : "other";
+    if (t.status === "running" && p.phase === "queued") return "slot";
+    return t.approval_wait?.kind === "answer" ? "approval" : null;
+  }
+
+  /// What step task `t`, whose card shows `status`, waits for now, in its card's words
+  /// ("Waiting for CI"), and since when (by the agent's clock) where that is known; null unless
+  /// it waits. `statuses` are the statuses its plan's cards show, by step. A step under way
+  /// waits for what its card's last wait (or its progress) says, and a sign-off for its
+  /// approver's answer, or for the steps it sent back to be redone. One that hasn't started
+  /// waits for its owner, who paused it or its plan, else for the plan's wait: lines that
+  /// still hold it, else for the steps before it that haven't ended.
+  function waitOf(t, status, statuses) {
+    if (status !== "waiting") return null;
+    if (t.approval_wait?.kind === "redo" && t.approval_wait.text) return { text: `Waiting: it ${t.approval_wait.text}`, since: null };
+    const last = t.card?.waits?.at(-1);
+    const open = last && last.until_ms == null ? last : null;
+    const kind = open?.kind ?? waitKindOf(t);
+    if (kind) return { text: (hasOwn(WAITS, kind) ? WAITS[kind] : WAITS.other)(t), since: open?.since_ms ?? t.waiting_since_ms ?? null };
+    const held = t.paused?.step ? `${t.paused.step.by} paused it` : t.paused?.plan ? `${t.paused.plan.by} paused the plan` : null;
+    if (held) return { text: `Waiting: ${held}`, since: null };
+    const lines = (t.plan_run?.waits ?? []).filter((w) => w.state === "waiting" || w.state === "blocked");
+    if (lines.length) return { text: planWaitsText(lines), since: null };
+    const before = (t.after ?? []).filter((id) => GOING.has(statuses.get(id)));
+    return before.length ? { text: `Waiting for ${andList(before)} to finish`, since: null } : null;
+  }
+
+  /// A plan's wait: lines that hold its steps (plan_run.waits), in words: "Waiting for #12
+  /// (open) and plan 7"; one that waits for its owner, in the agent's words.
+  function planWaitsText(lines) {
+    const open = (w) => (w.open === true ? " (open)" : w.open === false ? " (closed)" : "");
+    const waiting = lines.filter((w) => w.state === "waiting").map((w) => `${w.wait}${open(w)}`);
+    const blocked = lines.filter((w) => w.state === "blocked").map((w) => w.text || `Waiting for you: ${w.wait}`);
+    return [waiting.length ? `Waiting for ${andList(waiting)}` : null, ...blocked].filter(Boolean).join("; ");
   }
 
   // ---------- words ----------
 
-  const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
-
   /// The changes a model suggests (show's marks): on the step, in its name and in the legend.
   const MARKS = {
-    added: { short: "Added", said: "suggested: add it", legend: "Added: a step the model suggests adding" },
-    removed: { short: "Removed", said: "suggested: remove it", legend: "Removed: a step the model suggests removing" },
-    changed: { short: "Changed", said: "suggested: change it", legend: "Changed: a step the model suggests changing" },
+    added: { short: "Added", said: "suggested: add it", line: "Suggested: add it", legend: "Added: a step the model suggests adding" },
+    removed: { short: "Removed", said: "suggested: remove it", line: "Suggested: remove it", legend: "Removed: a step the model suggests removing" },
+    changed: { short: "Changed", said: "suggested: change it", line: "Suggested: change it", legend: "Changed: a step the model suggests changing" },
   };
 
-  /// A node's status in words: with what it is doing, or the plan that resumed it.
-  function statusText(n) {
-    if (!n.status) return "";
-    if (n.status === "resumed") return n.resumedIn != null ? `Resumed in plan ${n.resumedIn}` : "Resumed";
-    const word = STATUSES[n.status] ?? n.status;
-    return n.activity ? `${word}: ${n.activity}` : word;
+  /// The mark `marks` (show's) puts on step `id`, if any.
+  const markOf = (marks, id) => {
+    const mark = marks && Object.hasOwn(marks, id) ? marks[id] : null;
+    return hasOwn(MARKS, mark) ? mark : null;
+  };
+
+  /// "1", "1 and 2", "1, 2 and 3".
+  const andList = (items) => (items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : items.join(""));
+
+  /// How long something took, `ms`, in words, as the Tasks list says it: "3.1 s", "12 s",
+  /// "4 min 5 s", "12 min", "1 h 5 min".
+  function span(ms) {
+    if (ms < 9950) return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+    const secs = Math.floor((ms + 500) / 1000);
+    if (secs < 60) return `${secs} s`;
+    if (secs < 600) return secs % 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs / 60} min`;
+    const mins = Math.floor((secs + 30) / 60);
+    const [h, m] = [Math.floor(mins / 60), mins % 60];
+    return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
   }
 
-  /// A node's accessible name: the step, its kind and who runs it, its status, model,
-  /// checks, what it runs after and applies, and the plan check's problems with it.
-  function describe(n, problems = []) {
+  /// How long something has gone on, `ms`, in words to the minute ("less than a minute",
+  /// "4 min", "1 h 5 min"): its card is drawn again every so often (TICK), not every second.
+  function elapsed(ms) {
+    const mins = Math.floor(Math.max(0, ms) / 60_000);
+    if (mins < 1) return "less than a minute";
+    const [h, m] = [Math.floor(mins / 60), mins % 60];
+    return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
+  }
+
+  /// What node `n`'s status line says on its card as of `now` (ms), and whether that says how
+  /// long something has gone on (`timed`: it changes as time passes). A running plan's step
+  /// (`live`) says the peer it runs on, for how long and its attempt (x of y) while it runs;
+  /// the peer it ran on (its approver or team lead: by) and how long it took once done; why it
+  /// failed; and what it waits for while it waits.
+  function statusLine(n, now) {
+    const word = hasOwn(STATUSES, n.status) ? STATUSES[n.status] : String(n.status);
+    if (n.status === "resumed") return { text: n.resumedIn != null ? `Resumed in plan ${n.resumedIn}` : word, timed: false };
+    if (!n.live) return { text: word, timed: false };
+    if (n.status === "running") {
+      const since = n.startedMs != null ? ` for ${elapsed(now - n.startedMs)}` : "";
+      const attempt = n.attempt != null && n.attempts != null ? ` · attempt ${n.attempt} of ${n.attempts}` : "";
+      return { text: `${word}${n.peer ? ` on ${n.peer}` : ""}${since}${attempt}`, timed: Boolean(since) };
+    }
+    if (n.status === "done") {
+      const where = n.peer ? ` ${n.kind === "approval" || n.kind === "team" ? "by" : "on"} ${n.peer}` : "";
+      const took = n.startedMs != null && n.finishedMs != null ? ` in ${span(n.finishedMs - n.startedMs)}` : "";
+      return { text: `${word}${where}${took}`, timed: false };
+    }
+    if (n.status === "failed" && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
+    if (n.status === "waiting" && n.wait) {
+      const since = n.wait.since != null ? ` for ${elapsed(now - n.wait.since)}` : "";
+      return { text: `${n.wait.text}${since}`, timed: Boolean(since) };
+    }
+    return { text: word, timed: false };
+  }
+
+  /// A node's status in one line, as its accessible name says it as of `now`: its card's
+  /// status line, with what it is doing.
+  function statusText(n, now = Date.now()) {
+    if (!n.status) return "";
+    const line = statusLine(n, now).text.replaceAll(" · ", ", ");
+    return n.activity && n.status !== "resumed" ? `${line}: ${n.activity}` : line;
+  }
+
+  /// Node `n`'s checks in words: how each ended once its step has ("test passed (3.0 s)"), how
+  /// each is going while they run ("lint running"), else the ones it asks for.
+  function checksWords(n) {
+    if (n.checkResults.length) {
+      return n.checkResults.map((c) => `${c.name} ${c.passed ? "passed" : "failed"}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`).join(", ");
+    }
+    if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");
+    return n.checks.join(", ");
+  }
+
+  /// Node `n`'s model and reasoning effort in words, each saying where it comes from when it
+  /// is a default: ["model gpt-5.1 (plan default)", "effort high (peer default)"].
+  function modelWords(n) {
+    const said = (what, c) => `${what} ${c.name}${c.default ? ` (${hasOwn(FROM, c.from) ? FROM[c.from] : "default"})` : ""}`;
+    return [
+      n.modelOf?.name ? said("model", n.modelOf) : n.model ? `model ${n.model}` : null,
+      n.effortOf?.name ? said("effort", n.effortOf) : null,
+    ].filter(Boolean);
+  }
+
+  /// Node `n`'s model and reasoning effort as the table says them: as they resolve, each saying
+  /// when it is a default (["claude-opus-5.5", "high (default)"]), else the model its peer said
+  /// did the work; none for a step that runs no model.
+  function modelParts(n) {
+    const said = (c) => `${c.name}${c.default ? " (default)" : ""}`;
+    const model = n.modelOf?.name ? said(n.modelOf) : n.model || null;
+    const effort = n.effortOf?.name ? said(n.effortOf) : null;
+    return model ? [model, effort].filter(Boolean) : effort ? [`effort ${effort}`] : [];
+  }
+
+  /// A node's accessible name, as of `now`: the step, its kind and who runs it, its status,
+  /// model and effort, checks, its pull request (a running plan's pull request step), what it
+  /// runs after and applies, and the plan check's problems with it.
+  function describe(n, problems = [], now = Date.now()) {
     const parts = [`Step ${n.id}`, `${KINDS[n.kind] ?? KINDS.model}${n.target ? ` on ${n.target}` : ""}`];
-    if (n.status) parts.push(statusText(n));
-    if (n.model) parts.push(`model ${n.model}`);
-    if (n.checks.length) parts.push(`checks ${n.checks.join(", ")}`);
+    if (n.status) parts.push(statusText(n, now));
+    parts.push(...modelWords(n));
+    const checks = checksWords(n);
+    if (checks) parts.push(`checks ${checks}`);
+    if (n.live && n.kind === "pr") {
+      const pull = pullText(n).replace(" · ", ", ");
+      parts.push(`${pull.charAt(0).toLowerCase()}${pull.slice(1)}`);
+    }
     if (n.after.length) parts.push(`after ${n.after.join(", ")}`);
     if (n.apply) parts.push(`applies the work of ${n.apply}`);
     for (const p of problems) parts.push(`${p.error ? "error" : "warning"}: ${p.message}`);
     return parts.join(", ");
+  }
+
+  /// How pull request step `n`'s pull request stands, in words: open (and how its CI stands),
+  /// merged or closed without merging; null while that isn't known.
+  function pullWords(n) {
+    const state = n.pullState?.state;
+    const ci = hasOwn(CI, n.pullState?.ci) ? CI[n.pullState.ci] : null;
+    return state === "open" ? (ci ? `open, ${ci}` : "open")
+      : state === "merged" ? "merged" : state === "closed" ? "closed without merging" : null;
+  }
+
+  /// That pull request step `n` has no pull request: not open yet, or none opened by a step
+  /// that ended.
+  const notOpen = (n) => (["failed", "skipped", "cancelled"].includes(n.status) ? "No pull request opened" : "Pull request not open yet");
+
+  /// How pull request step `n`'s pull request stands, in words: its number, and whether it is
+  /// open (and how its CI stands), merged or closed; or that it isn't open (yet).
+  function pullText(n) {
+    if (!n.pull?.number) return notOpen(n);
+    const words = pullWords(n);
+    return words ? `Pull request #${n.pull.number} · ${words}` : `Pull request #${n.pull.number}`;
+  }
+
+  /// What part `part` of `graph`'s layout (planLayout's heading) says in its header: its
+  /// number and title (its pull request step's), its progress and the parts it runs after,
+  /// and, in a running plan, its pull request and how it stands. `into` keeps, by the part's
+  /// number, the same in one line (the header's accessible name), its name and progress (the
+  /// Timeline's part headings) and its pull request step.
+  function heading(graph, part, into) {
+    const pr = part.pr == null ? null : graph.nodes[part.pr];
+    const nodes = part.members.map((i) => graph.nodes[i]);
+    const live = graph.nodes.some((n) => n.status);
+    const count = (status) => nodes.filter((n) => n.status === status).length;
+    const title = pr ? pr.title || `pull request step ${pr.id}` : "after the last pull request";
+    const progress = [
+      live ? `${count("done")}/${nodes.length} done` : `${nodes.length} step${nodes.length === 1 ? "" : "s"}`,
+      ...(live ? ["running", "failed"] : []).filter((s) => count(s)).map((s) => `${count(s)} ${s}`),
+      part.after.length ? `after part${part.after.length === 1 ? "" : "s"} ${andList(part.after)}` : "",
+    ].filter(Boolean);
+    const pull = pr && live ? pullText(pr) : "";
+    const name = `Part ${part.number} of ${part.count} · ${title}`;
+    into.set(part.number, {
+      pr: part.pr,
+      name,
+      progress: progress.join(" · "),
+      label: [`Part ${part.number} of ${part.count}: ${title}`, progress.join(", "), pull.replace(" · ", ", ")]
+        .filter(Boolean).join(". "),
+    });
+    return [
+      { role: "name", text: name },
+      { role: "progress", text: progress.join(" · ") },
+      { role: "pull", text: pull },
+    ];
+  }
+
+  /// The links of node `n`: its issue and its pull request (with how that stands), each a line
+  /// of its card, and in short (`short`, its number) in the table, where its name still says
+  /// how it stands.
+  const linksOf = (n) => {
+    const words = n.pull?.url ? pullWords(n) : null;
+    return [
+      n.issue?.url ? {
+        role: "issue", href: n.issue.url, text: `Issue #${n.issue.number}`, short: `Issue #${n.issue.number}`,
+        label: `Step ${n.id}'s issue, #${n.issue.number}`,
+      } : null,
+      n.pull?.url ? {
+        role: "pull", href: n.pull.url, text: `PR #${n.pull.number}${words ? ` · ${words}` : ""}`, short: `PR #${n.pull.number}`,
+        label: `Step ${n.id}'s pull request, #${n.pull.number}${words ? `, ${words}` : ""}`,
+      } : null,
+    ].filter(Boolean);
+  };
+
+  /// What node `n`'s card says under its name, title, kind and status: what it is doing now
+  /// (under its status's words), the change a model suggests (`mark`), the plan check's
+  /// `problems` with it, its checks, its model and effort, and its issue and pull request (a
+  /// running plan's pull request step says when it has none yet).
+  function cardLines(n, problems, mark) {
+    const checks = checksWords(n);
+    const model = modelWords(n).join(" · ");
+    return [
+      n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
+      mark ? { role: "mark", text: MARKS[mark].line } : null,
+      ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
+      checks ? { role: "checks", text: `Checks: ${checks}` } : null,
+      model ? { role: "model", text: `${model.charAt(0).toUpperCase()}${model.slice(1)}` } : null,
+      ...linksOf(n).map((l) => ({ role: l.role, text: l.text })),
+      n.live && n.kind === "pr" && !n.pull?.url ? { role: "pull-state", text: notOpen(n) } : null,
+    ].filter(Boolean);
+  }
+
+  // ---------- measuring text ----------
+
+  /// The page's way of measuring text, made once: false where it has no canvas.
+  let measurer = null;
+
+  /// The width of `text` in `font` ({ size, weight, mono }) in CSS pixels, as the graph draws
+  /// it: measured on a canvas in the page's fonts, or, where there is no canvas (the page's
+  /// tests), at a fixed width per character.
+  function measure(text, font) {
+    measurer ??= canvasMeasurer() ?? false;
+    if (measurer) return measurer(text, font);
+    return [...String(text)].length * font.size * (font.mono ? 0.62 : 0.6);
+  }
+
+  /// Measures text on a canvas in the page's fonts (--font, and --mono for monospace), keeping
+  /// what it measured.
+  function canvasMeasurer() {
+    const ctx = document.createElement("canvas").getContext?.("2d");
+    if (typeof ctx?.measureText !== "function") return null;
+    const css = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement) : null;
+    const family = (name, fallback) => css?.getPropertyValue(name)?.trim() || fallback;
+    const families = { mono: family("--mono", "monospace"), text: family("--font", "sans-serif") };
+    const widths = new Map();
+    return (text, font) => {
+      const key = `${font.weight} ${font.size} ${font.mono ? "mono" : "text"} ${text}`;
+      if (!widths.has(key)) {
+        if (widths.size > 20000) widths.clear();
+        ctx.font = `${font.weight} ${font.size}px ${font.mono ? families.mono : families.text}`;
+        widths.set(key, ctx.measureText(String(text)).width);
+      }
+      return widths.get(key);
+    };
+  }
+
+  // ---------- the layout ----------
+
+  /// The layout of `graph` (planLayout's, ui/plan-layout.js) for a view `width` CSS pixels
+  /// wide, as of `now` (ms): each card with what its step does (on TITLE_LINES lines at most),
+  /// its kind and who runs it, its status line, what it is doing now, the change a model
+  /// suggests (`marks`), the plan check's `problems` with it, its checks, model and effort, and
+  /// its issue and pull request; each part header with its number and title, progress and pull
+  /// request. `open` and `expandAll` say which parts the user opened or folded. Its `headings`
+  /// keep each header's accessible name, and `timed` says whether a card says how long
+  /// something has gone on.
+  function layout(graph, { width = WIDTH, open = null, expandAll = false, problems = null, marks = null, now = Date.now() } = {}) {
+    const byStep = new Map();
+    for (const p of problems ?? []) if (p.step) (byStep.get(p.step) ?? byStep.set(p.step, []).get(p.step)).push(p);
+    const headings = new Map();
+    let timed = false;
+    const laid = planLayout.layout(graph.nodes.map((n) => {
+      const status = n.status ? statusLine(n, now) : null;
+      timed ||= Boolean(status?.timed);
+      return {
+        id: n.id,
+        title: n.title,
+        kind: n.kind,
+        who: n.target,
+        after: n.after,
+        apply: n.apply,
+        pr: n.kind === "pr",
+        status: n.status,
+        statusText: status?.text ?? "",
+        lines: cardLines(n, byStep.get(n.id) ?? [], markOf(marks, n.id)),
+      };
+    }), { width, measure, open, expandAll, titleLines: TITLE_LINES, heading: (part) => heading(graph, part, headings) });
+    laid.headings = headings;
+    laid.timed = timed;
+    return laid;
   }
 
   // ---------- drawing ----------
@@ -287,33 +670,55 @@ const planGraph = (() => {
     return inSvg ? svg("a", { ...attrs, class: "pg-link" }) : html("a", { ...attrs, text });
   }
 
-  /// The links of node `n`: its issue and its pull request.
-  const linksOf = (n) => [
-    n.issue?.url ? { href: n.issue.url, text: `Issue #${n.issue.number}`, label: `Step ${n.id}'s issue, #${n.issue.number}` } : null,
-    n.pull?.url ? { href: n.pull.url, text: `PR #${n.pull.number}`, label: `Step ${n.id}'s pull request, #${n.pull.number}` } : null,
-  ].filter(Boolean);
-
-  /// Builds the graph's frame in `box` once: the toolbar, the drawing, the table and the legend.
+  /// Builds the graph's frame in `box` once: the summary strip over a running plan's graph,
+  /// the toolbar (Graph, a running plan's Timeline, or Table; Expand all and the zoom), the
+  /// canvas the drawing scrolls in, the implied arrows' count with Show every dependency, the
+  /// keys' help, the table, the Timeline and the legend.
   function frame(box) {
     const id = `pg-${++seq}`;
-    const st = { id, box, view: "graph", vb: null, moved: false, laid: null, opts: {}, problems: new Map() };
+    const st = {
+      id, box, view: "graph", zoom: 1, width: null, size: null, laid: null, graph: { nodes: [], edges: [] }, opts: {},
+      problems: new Map(), open: new Map(), expandAll: false, showEvery: false, hover: null, focus: null,
+      label: undefined, link: null, dragged: false, nodesG: null, observer: null, now: 0, tick: null,
+      tipAt: null, tipHover: null, tipGone: null, tipWait: null, timelineTimed: false,
+    };
     const pick = (view, label) => html("button", { type: "button", role: "radio", "data-pg-view": view, "aria-checked": String(view === "graph"), tabindex: view === "graph" ? "0" : "-1", text: label });
-    st.switch = html("div", { class: "segmented", role: "radiogroup", "aria-label": "Show the steps as" }, pick("graph", "Graph"), pick("table", "Table"));
+    // The Timeline is offered for a running plan only (offerViews).
+    st.picks = { graph: pick("graph", "Graph"), timeline: pick("timeline", "Timeline"), table: pick("table", "Table") };
+    st.switch = html("div", { class: "segmented", role: "radiogroup", "aria-label": "Show the steps as" }, st.picks.graph, st.picks.table);
+    st.expand = html("button", { type: "button", class: "btn small", hidden: true, title: "Open every part of the plan", text: "Expand all" });
     st.zoomIn = html("button", { type: "button", class: "btn small", "aria-label": "Zoom in", title: "Zoom in (+)", text: "+" });
-    st.zoomOut = html("button", { type: "button", class: "btn small", "aria-label": "Zoom out", title: "Zoom out (−)", text: "−" });
-    st.fitBtn = html("button", { type: "button", class: "btn small", title: "Show the whole plan (0)", text: "Fit to view" });
-    st.zoom = html("span", { class: "pg-zoom" }, st.zoomIn, st.zoomOut, st.fitBtn);
-    st.help = html("p", { class: "muted small pg-help", id: `${id}-help`, text: "Tab moves through the steps in plan order; the arrow keys follow the arrows (Up and Down stay in a column); drag to pan, Ctrl+wheel or + and − zoom, 0 fits it to the view." });
+    st.zoomOut = html("button", { type: "button", class: "btn small", "aria-label": "Zoom out", title: "Zoom out (−), down to 100%", text: "−" });
+    st.zoomReset = html("button", { type: "button", class: "btn small", title: "Back to 100% (0)", text: "Reset zoom" });
+    st.level = html("span", { class: "muted small pg-zoom-level", text: "100%" });
+    st.zoomBar = html("span", { class: "pg-zoom" }, st.zoomIn, st.zoomOut, st.zoomReset, st.level);
+    st.help = html("p", { class: "muted small pg-help", id: `${id}-help`, text: "Tab moves through the steps in plan order, and to each part's header, where Enter folds or opens the part; the arrow keys follow the arrows, onto the next row too (Up and Down move in a stack of steps); + and − zoom, and 0 goes back to 100%." });
     st.caption = html("p", { class: "small pg-caption", hidden: true });
-    st.svg = svg("svg", { class: "pg-svg", role: "group", "aria-describedby": `${id}-help`, preserveAspectRatio: "xMidYMid meet" });
-    st.canvas = html("div", { class: "pg-canvas" }, st.svg);
-    st.tableBox = html("div", { class: "pg-table-box", hidden: true });
+    st.svg = svg("svg", { class: "pg-svg", role: "group", "aria-describedby": `${id}-help` });
+    // A card's whole task, under it while it is hovered or focused: its card's description
+    // (its desc) says the same to screen readers.
+    st.tip = html("div", { class: "pg-tip", "aria-hidden": "true", hidden: true });
+    st.canvas = html("div", { class: "pg-canvas" }, html("div", { class: "pg-stage" }, st.svg, st.tip));
+    st.count = html("span", { class: "pg-implied-count" });
+    st.everyBtn = html("button", { type: "button", class: "btn small", "aria-pressed": "false", "aria-controls": `${id}-implied`, text: "Show every dependency" });
+    st.impliedList = html("ul", { class: "pg-implied-list", id: `${id}-implied`, hidden: true });
+    st.backLine = html("p", { class: "muted small pg-back", hidden: true });
+    st.depsLine = html("p", { class: "small pg-deps-line" }, st.count, st.everyBtn);
+    st.deps = html("div", { class: "pg-deps", hidden: true }, st.depsLine, st.impliedList, st.backLine);
+    // The table scrolls in its box, a region named by the table's caption that Tab stops on, so
+    // the keys scroll it too.
+    st.tableBox = html("div", { class: "pg-table-box", role: "region", tabindex: "0", "aria-labelledby": `${id}-table`, hidden: true });
+    // The Timeline scrolls in its box too, a named region Tab stops on (it holds no control).
+    st.timelineBox = html("div", { class: "pg-timeline-box", role: "region", tabindex: "0", "aria-label": "Timeline", hidden: true });
     st.legend = html("ul", { class: "pg-legend", "aria-label": "Legend" });
-    st.root = html("div", { class: "pg" },
-      html("div", { class: "pg-tools" }, st.switch, st.zoom), st.caption, st.canvas, st.help, st.tableBox, st.legend);
+    st.summary = html("div", { class: "pg-summary", hidden: true });
+    st.root = html("div", { class: "pg" }, st.summary,
+      html("div", { class: "pg-tools" }, st.switch, st.expand, st.zoomBar), st.caption, st.canvas, st.deps, st.help, st.tableBox,
+      st.timelineBox, st.legend);
     box.replaceChildren(st.root);
 
-    const setView = (view, focus) => {
+    st.setView = (view, focus) => {
+      const changed = view !== st.view;
       st.view = view;
       for (const b of st.switch.children) {
         const on = b.getAttribute("data-pg-view") === view;
@@ -321,102 +726,94 @@ const planGraph = (() => {
         b.setAttribute("tabindex", on ? "0" : "-1");
         if (on && focus) b.focus();
       }
-      st.canvas.hidden = view !== "graph";
-      st.help.hidden = view !== "graph";
-      st.zoom.hidden = view !== "graph";
+      const graph = view === "graph";
+      st.canvas.hidden = !graph;
+      st.help.hidden = !graph;
+      st.zoomBar.hidden = !graph;
       st.tableBox.hidden = view !== "table";
-      if (view === "graph") fit(st, { keep: true });
+      st.timelineBox.hidden = view !== "timeline";
+      // The legend says what the graph's lines and icons mean: the Timeline says what its own do.
+      st.legend.hidden = view === "timeline";
+      showTools(st);
+      if (graph) relayout(st);
+      else if (view === "timeline" && changed) refreshTimeline(st);
     };
-    st.setView = setView;
     st.switch.addEventListener("click", (e) => {
       const b = e.target.closest?.("[data-pg-view]");
-      if (b) setView(b.getAttribute("data-pg-view"), false);
+      if (b) st.setView(b.getAttribute("data-pg-view"), false);
     });
+    // The arrow keys move to the next view the switch offers, or the one before, round.
     st.switch.addEventListener("keydown", (e) => {
-      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+      const by = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+      if (!by) return;
       e.preventDefault();
-      setView(st.view === "graph" ? "table" : "graph", true);
+      const views = [...st.switch.children].map((b) => b.getAttribute("data-pg-view"));
+      st.setView(views[(views.indexOf(st.view) + by + views.length) % views.length], true);
     });
-    st.zoomIn.addEventListener("click", () => zoom(st, 1.25));
-    st.zoomOut.addEventListener("click", () => zoom(st, 0.8));
-    st.fitBtn.addEventListener("click", () => fit(st));
+    st.expand.addEventListener("click", () => {
+      if (!st.laid || st.laid.parts.every((p) => p.open)) return;
+      st.open = new Map();
+      st.expandAll = true;
+      draw(st);
+    });
+    st.everyBtn.addEventListener("click", () => {
+      st.showEvery = !st.showEvery;
+      trace(st);
+    });
+    st.zoomIn.addEventListener("click", () => zoomBy(st, 1));
+    st.zoomOut.addEventListener("click", () => zoomBy(st, -1));
+    st.zoomReset.addEventListener("click", () => setZoom(st, ZOOMS[0]));
     st.svg.addEventListener("keydown", (e) => onKey(st, e));
-    st.svg.addEventListener("click", (e) => {
-      if (st.dragged) return;
-      const g = e.target.closest?.(".pg-node");
-      if (g && st.opts.onActivate) st.opts.onActivate(st.laid.nodes[Number(g.getAttribute("data-index"))]);
+    st.svg.addEventListener("click", (e) => onClick(st, e));
+    st.svg.addEventListener("pointerleave", () => hover(st, null, st.hover));
+    // The tip stays while the pointer is on it, and Escape hides it without moving anything.
+    st.tip.addEventListener("pointerleave", (e) => {
+      if (st.tipHover != null) tipLeave(st, st.tipHover, e.relatedTarget);
     });
-    st.svg.addEventListener("focusin", (e) => {
-      const g = e.target.closest?.(".pg-node");
-      if (g) reveal(st, st.laid.nodes[Number(g.getAttribute("data-index"))]);
-    });
-    st.svg.addEventListener("wheel", (e) => {
-      if (!e.ctrlKey && !e.metaKey) return;
+    st.root.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || e.defaultPrevented || st.tipAt == null) return;
       e.preventDefault();
-      zoom(st, e.deltaY < 0 ? 1.1 : 1 / 1.1);
-    }, { passive: false });
+      st.tipGone = st.tipAt;
+      showTip(st);
+    });
     st.svg.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest?.(".pg-link")) return;
-      const port = e.target.closest?.(".pg-port");
-      if (port && st.opts.onConnect) {
-        // From a step's handle: drawing an arrow to the step that is to run after it.
-        e.preventDefault?.();
-        st.link = { from: Number(port.closest(".pg-node").getAttribute("data-index")) };
-        st.svg.setPointerCapture?.(e.pointerId);
-        return;
-      }
-      st.drag = { x: e.clientX, y: e.clientY, vb: { ...st.vb } };
-      st.dragged = false;
+      const port = e.button === 0 && st.opts.onConnect ? e.target.closest?.(".pg-port") : null;
+      if (!port) return;
+      // From a step's handle: drawing an arrow to the step that is to run after it.
+      e.preventDefault?.();
+      st.link = { from: Number(port.closest(".pg-node").getAttribute("data-index")) };
+      st.svg.setPointerCapture?.(e.pointerId);
     });
     st.svg.addEventListener("pointermove", (e) => {
-      if (st.link) {
-        drawLink(st, e);
-        return;
-      }
-      if (!st.drag) return;
-      const [dx, dy] = [e.clientX - st.drag.x, e.clientY - st.drag.y];
-      if (!st.dragged && Math.hypot(dx, dy) < 4) return;
-      if (!st.dragged) {
-        st.dragged = true;
-        st.svg.setPointerCapture?.(e.pointerId);
-        st.svg.setAttribute("class", "pg-svg pg-panning");
-      }
-      const k = unitsPerPixel(st);
-      st.vb = { ...st.drag.vb, x: st.drag.vb.x - dx * k, y: st.drag.vb.y - dy * k };
-      st.moved = true;
-      applyViewBox(st);
+      if (st.link) drawLink(st, e);
     });
     const endDrag = (e) => {
-      if (st.link) {
-        endLink(st, e);
-        return;
-      }
-      if (!st.drag) return;
-      st.drag = null;
-      st.svg.setAttribute("class", "pg-svg");
-      // The click that ends a drag doesn't activate the node it ends on.
-      setTimeout(() => {
-        st.dragged = false;
-      }, 0);
+      if (st.link) endLink(st, e);
     };
     st.svg.addEventListener("pointerup", endDrag);
     st.svg.addEventListener("pointercancel", endDrag);
+    // Laid out again for its view's width as that changes (a dialog opens, the window resizes),
+    // in the next frame, so the drawing's new size isn't seen while the change is.
+    if (typeof ResizeObserver === "function") {
+      st.observer = new ResizeObserver(() => {
+        if (!st.root.isConnected) st.observer.disconnect();
+        else requestAnimationFrame(() => relayout(st));
+      });
+      st.observer.observe(st.canvas);
+    }
     return st;
   }
 
-  /// Where pointer event `e` is, in the drawing's units (the view box is centered in the
-  /// element, at the scale that fits it).
+  /// Where pointer event `e` is, in the drawing's units (CSS pixels at 100%).
   function pointAt(st, e) {
     const r = st.svg.getBoundingClientRect?.();
-    if (!r?.width || !st.vb) return null;
-    const k = unitsPerPixel(st);
-    const [ox, oy] = [(r.width - st.vb.w / k) / 2, (r.height - st.vb.h / k) / 2];
-    return { x: st.vb.x + (e.clientX - r.left - ox) * k, y: st.vb.y + (e.clientY - r.top - oy) * k };
+    if (!r?.width) return null;
+    return { x: (e.clientX - r.left) / st.zoom, y: (e.clientY - r.top) / st.zoom };
   }
 
   /// The arrow being drawn from a step's handle, to the pointer.
   function drawLink(st, e) {
-    const from = st.laid.nodes[st.link.from];
+    const from = st.laid?.cards.find((c) => c.index === st.link.from);
     const p = pointAt(st, e);
     if (!from || !p) return;
     if (!st.link.line) {
@@ -441,268 +838,674 @@ const planGraph = (() => {
     setTimeout(() => {
       st.dragged = false;
     }, 0);
-    st.opts.onConnect(st.laid.nodes[from], st.laid.nodes[to]);
+    st.opts.onConnect(st.graph.nodes[from], st.graph.nodes[to]);
   }
 
-  const unitsPerPixel = (st) => {
-    const [cw, ch] = [st.svg.clientWidth || 0, st.svg.clientHeight || 0];
-    return cw && ch ? Math.max(st.vb.w / cw, st.vb.h / ch) : 1;
+  // ---------- size and zoom ----------
+
+  /// The width the graph has to fill: its canvas's (its box's while the canvas is hidden), or
+  /// 0 while it isn't shown.
+  const viewWidth = (st) => Math.floor(st.canvas.clientWidth || st.box.clientWidth || 0);
+
+  /// Lays the graph out again if its view's width changed (it was shown, or resized).
+  function relayout(st) {
+    const width = viewWidth(st);
+    if (st.view === "graph" && st.laid && width && width !== st.width) draw(st);
+  }
+
+  /// The drawing's size: its layout's at 100%, larger zoomed in.
+  function sizeSvg(st) {
+    const [w, h] = [st.size.w, st.size.h].map((v) => Math.round(v * st.zoom));
+    st.svg.setAttribute("width", w);
+    st.svg.setAttribute("height", h);
+    // Through the CSSOM (the page's CSP forbids style attributes): the page's bare svg rule
+    // sizes its icons, and the drawing's own size wins over it.
+    st.svg.style.width = `${w}px`;
+    st.svg.style.height = `${h}px`;
+    st.level.textContent = `${Math.round(st.zoom * 100)}%`;
+    st.zoomIn.setAttribute("aria-disabled", String(st.zoom >= ZOOMS.at(-1)));
+    st.zoomOut.setAttribute("aria-disabled", String(st.zoom <= ZOOMS[0]));
+    st.zoomReset.setAttribute("aria-disabled", String(st.zoom <= ZOOMS[0]));
+  }
+
+  /// Zooms to `zoom` (one of ZOOMS), the focused step kept in view, and its tip under it.
+  function setZoom(st, zoom) {
+    if (!st.size) return;
+    st.zoom = zoom;
+    sizeSvg(st);
+    showTip(st);
+    const active = document.activeElement;
+    if (active && st.svg.contains(active)) active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+
+  /// One zoom level in (`by` 1) or out (-1): never under 100%.
+  const zoomBy = (st, by) => setZoom(st, ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, ZOOMS.indexOf(st.zoom) + by))]);
+
+  // ---------- the drawing ----------
+
+  /// The class of each kind of line on a card; a link's lines are links of their own.
+  const CARD_TEXT = {
+    name: "pg-name",
+    title: "pg-line pg-title",
+    kind: "pg-line pg-kind",
+    status: "pg-line pg-status-line",
+    mark: "pg-line pg-mark",
+    error: "pg-line pg-problem",
+    warning: "pg-line pg-problem",
+    now: "pg-line pg-now",
+    checks: "pg-line pg-checks",
+    model: "pg-line pg-model",
+    "pull-state": "pg-line pg-pull-state",
   };
+  const LINKED = new Set(["issue", "pull"]);
 
-  function applyViewBox(st) {
-    const { x, y, w, h } = st.vb;
-    st.svg.setAttribute("viewBox", [x, y, w, h].map((v) => Math.round(v * 10) / 10).join(" "));
-  }
+  /// Line `l` of the layout (its text, place and font) as SVG text of class `cls`: its font's
+  /// size and weight are attributes, so the page draws it as the layout measured it.
+  const textOf = (l, cls) => svgText({
+    class: l.mono ? `${cls} pg-mono` : cls, x: l.x, y: l.y, "font-size": l.size, "font-weight": l.weight, "data-role": l.role,
+  }, l.text);
 
-  /// The whole graph in view, at most at its own size: a small plan isn't blown up.
-  /// `keep`: a view the user moved stays as it is.
-  function fit(st, { keep = false } = {}) {
-    if (!st.laid || (keep && st.moved && st.vb)) return;
-    const { width, height } = st.laid;
-    const [cw, ch] = [st.svg.clientWidth || 0, st.svg.clientHeight || 0];
-    const w = Math.max(width, cw);
-    const h = Math.max(height, ch);
-    st.vb = { x: (width - w) / 2, y: (height - h) / 2, w, h };
-    st.moved = false;
-    applyViewBox(st);
-  }
+  /// The icon of `status` at `x`, `y` (its 12 × 12 box's corner).
+  const statusIcon = (status, x, y) => svg("g", {
+    class: "pg-icon", "data-status": status, "aria-hidden": "true", transform: `translate(${x} ${y})`,
+  }, svg("path", { d: hasOwn(ICONS, status) ? ICONS[status] : ICONS.other }));
 
-  /// Zooms by `factor` (above 1 zooms in) around the view's center.
-  function zoom(st, factor) {
-    if (!st.vb) return;
-    const most = 4 * Math.max(st.laid.width, st.laid.height, SIZE.w);
-    const w = Math.min(most, Math.max(SIZE.w, st.vb.w / factor));
-    const h = st.vb.h * (w / st.vb.w);
-    const [cx, cy] = [st.vb.x + st.vb.w / 2, st.vb.y + st.vb.h / 2];
-    st.vb = { x: cx - w / 2, y: cy - h / 2, w, h };
-    st.moved = true;
-    applyViewBox(st);
-  }
-
-  /// Moves the view so node `n` is in it (keyboard focus never goes out of sight).
-  function reveal(st, n) {
-    if (!st.vb || !n) return;
-    const v = st.vb;
-    if (n.x >= v.x && n.y >= v.y && n.x + n.w <= v.x + v.w && n.y + n.h <= v.y + v.h) return;
-    st.vb = { ...v, x: n.x + n.w / 2 - v.w / 2, y: n.y + n.h / 2 - v.h / 2 };
-    st.moved = true;
-    applyViewBox(st);
-  }
-
-  /// The node the key `key` goes to from node `i`: Right along an arrow out of it, Left
-  /// back along one into it (the nearest in its column first), Up and Down in its column,
-  /// Home and End the plan's first and last steps.
-  function neighbour(laid, i, key) {
-    const n = laid.nodes[i];
-    const nearest = (list) => list.sort((a, b) => Math.abs(laid.nodes[a].row - n.row) - Math.abs(laid.nodes[b].row - n.row)
-      || laid.nodes[a].row - laid.nodes[b].row)[0];
-    switch (key) {
-      case "ArrowRight": return nearest(laid.edges.filter((e) => e.source === i).map((e) => e.target));
-      case "ArrowLeft": return nearest(laid.edges.filter((e) => e.target === i).map((e) => e.source));
-      case "ArrowDown":
-      case "ArrowUp": {
-        const row = n.row + (key === "ArrowDown" ? 1 : -1);
-        return laid.nodes.find((m) => m.layer === n.layer && m.row === row)?.index;
-      }
-      case "Home": return 0;
-      case "End": return laid.nodes.length - 1;
-      default: return undefined;
+  /// Lays the graph out for its view's width and draws it: each part's header and its cards in
+  /// tab order, over the arrows and the implied arrows (shown when asked for), with what is
+  /// traced. The focused step, part header or link keeps the focus, and the part a focused step
+  /// (or a link on its card) is in stays open as the plan moves on: focus never moves by itself.
+  function draw(st) {
+    const active = document.activeElement;
+    const attr = (name) => active.getAttribute?.(name) ?? null;
+    const kept = active && active !== st.svg && st.svg.contains(active)
+      ? { step: attr("data-step"), part: attr("data-part"), link: attr("data-link"), of: attr("data-link-of") }
+      : null;
+    // No card has the focus unless one is focused now (one drawn before may be gone).
+    if (!kept?.step) st.focus = null;
+    st.width = viewWidth(st) || st.width || WIDTH;
+    st.now = st.opts.now ?? Date.now();
+    // A link on a step's card is that step's; on a part's header, that part's.
+    const step = kept?.step ?? (kept?.link != null && kept.link !== "part" ? kept.of : null);
+    const part = kept?.part ?? (kept?.link === "part" ? kept.of : null);
+    const held = step == null ? null : st.laid?.parts.find((p) => p.steps.includes(step))?.key ?? null;
+    const open = held != null && !st.open.has(held) ? new Map([...st.open, [held, true]]) : st.open;
+    const laid = layout(st.graph, {
+      width: st.width, open, expandAll: st.expandAll, problems: st.opts.problems, marks: st.opts.marks, now: st.now,
+    });
+    st.laid = laid;
+    const count = st.graph.nodes.length;
+    st.size = { w: laid.width, h: count ? laid.height : Math.max(laid.height, 48) };
+    st.svg.setAttribute("viewBox", `0 0 ${st.size.w} ${st.size.h}`);
+    sizeSvg(st);
+    const parts = laid.parts.length;
+    st.svg.setAttribute("aria-label", `${st.opts.label ?? "Plan graph"}: ${count} step${count === 1 ? "" : "s"}${parts > 1 ? ` in ${parts} parts` : ""}`);
+    st.nodesG = svg("g", { class: "pg-nodes" });
+    for (const p of laid.parts) {
+      if (p.header) st.nodesG.append(drawHeader(st, p));
+      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c));
     }
+    st.svg.replaceChildren(
+      svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied")),
+      svg("g", { class: "pg-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.arrows, (a) => a.kind)),
+      svg("g", { class: "pg-implied-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.impliedArrows, () => "implied")),
+      st.nodesG,
+      ...(count ? [] : [svgText({ class: "pg-line", x: 16, y: 30, "font-size": 12 }, "No steps yet")]));
+    const back = laid.back.map((l) => `${l.from} → ${l.to}`);
+    st.backLine.textContent = back.length
+      ? `Not drawn: ${back.join(", ")}, which ${back.length === 1 ? "closes a loop" : "close loops"} the plan check refuses`
+      : "";
+    st.backLine.hidden = !back.length;
+    showTools(st);
+    if (kept) {
+      const home = step == null ? null : laid.parts.find((p) => p.steps.includes(step));
+      const again = (kept.link != null && linkEl(st, kept.link, kept.of)) || (step != null && stepEl(st, step))
+        || (part != null && partEl(st, part)) || (home?.header ? partEl(st, home.key) : null);
+      // Back where it was, without scrolling: an update never moves the view.
+      if (again) again.focus({ preventScroll: true });
+    }
+    trace(st);
+    showTip(st);
+    keepTime(st);
+    drawSummary(st);
   }
 
-  function onKey(st, e) {
-    if (e.key === "+" || e.key === "=") zoom(st, 1.25);
-    else if (e.key === "-" || e.key === "_") zoom(st, 0.8);
-    else if (e.key === "0") fit(st);
-    else {
-      const g = e.target.closest?.(".pg-node");
-      if (!g) return;
-      const i = Number(g.getAttribute("data-index"));
-      if ((e.key === "Enter" || e.key === " ") && st.opts.onActivate) {
-        e.preventDefault();
-        st.opts.onActivate(st.laid.nodes[i]);
-        return;
-      }
-      const next = neighbour(st.laid, i, e.key);
-      if (next === undefined) return;
-      e.preventDefault();
-      nodeEl(st, next)?.focus();
+  // ---------- the summary strip ----------
+
+  /// The icon of `status` for the summary strip's segments and counts (aria-hidden: the words
+  /// are on them), as the cards draw it.
+  const summaryIcon = (status) => svg("svg", { class: "psum-icon", viewBox: "0 0 12 12", "aria-hidden": "true" },
+    svg("path", { d: hasOwn(ICONS, status) ? ICONS[status] : ICONS.other }));
+
+  /// Draws the summary strip (ui/plan-summary.js) over a running plan's graph (fromTasks's,
+  /// with its plan's `run`), as of the drawing: each step's segment named with its status as
+  /// its card says it, the counts, the running steps with where they run, the plan's wait:
+  /// lines and its time. A segment goes to its step. Other graphs have none.
+  function drawSummary(st) {
+    const run = st.graph.run ?? null;
+    st.summary.hidden = !run || !st.graph.nodes.length;
+    if (st.summary.hidden) {
+      st.summary.replaceChildren();
       return;
     }
-    e.preventDefault();
+    const steps = st.graph.nodes.map((n) => ({
+      id: n.id,
+      status: n.status,
+      said: n.status ? statusLine(n, st.now).text.replaceAll(" · ", ", ") : "",
+      where: n.peer ?? (n.target || null),
+    }));
+    planSummary.draw(st.summary, planSummary.of(steps, run), { goTo: (id) => goTo(st, id), icon: summaryIcon });
   }
 
-  const nodeEl = (st, i) => [...(st.nodesG?.children ?? [])].find((g) => g.getAttribute("data-index") === String(i)) ?? null;
+  // ---------- the Timeline ----------
 
-  /// The SVG of laid-out node `n`: a focusable group, then its links.
-  function drawNode(st, n) {
+  /// The views the switch offers: the graph and the table, and between them a running plan's
+  /// Timeline (fromTasks's graph, with its plan's `run`). A view no longer offered (another
+  /// plan is drawn in its place) gives way to the graph.
+  function offerViews(st) {
+    const views = st.graph.run ? ["graph", "timeline", "table"] : ["graph", "table"];
+    if (!views.includes(st.view)) st.view = "graph";
+    const offered = [...st.switch.children].map((b) => b.getAttribute("data-pg-view"));
+    if (offered.join() !== views.join()) st.switch.replaceChildren(...views.map((v) => st.picks[v]));
+  }
+
+  /// Draws the Timeline (ui/plan-timeline.js) of a running plan's graph, as of the drawing: a
+  /// row per step, grouped by the layout's parts (each headed as its header is, when there are
+  /// several), each step as its card says it, with the waits its card recorded. Keeps whether
+  /// it changes as time passes (`timelineTimed`).
+  function drawTimeline(st) {
+    const parts = st.laid.parts.map((p) => {
+      const said = st.laid.headings.get(p.number);
+      return { key: p.key, title: said?.name ?? null, progress: said?.progress ?? "", steps: p.steps };
+    });
+    const steps = st.graph.nodes.map((n) => ({
+      id: n.id,
+      status: n.status,
+      said: n.status ? statusLine(n, st.now).text.replaceAll(" · ", ", ") : "",
+      peer: n.peer,
+      startedMs: n.startedMs,
+      endedMs: n.finishedMs,
+      waits: n.waited,
+      failure: n.failure,
+    }));
+    const timeline = planTimeline.of(steps, { parts, run: st.graph.run, now: st.now });
+    planTimeline.draw(st.timelineBox, timeline);
+    st.timelineTimed = timeline.timed;
+  }
+
+  /// Draws the Timeline again as of now (the page's clock, unless the drawing is as of a set
+  /// time), with the summary strip over it, kept up to date while it shows.
+  function refreshTimeline(st) {
+    st.now = st.opts.now ?? Date.now();
+    drawSummary(st);
+    drawTimeline(st);
+    keepTime(st);
+  }
+
+  /// Goes to step `id`, from its segment in the summary strip: the graph shows (from the
+  /// table or the Timeline too), the step's part opens, as its header would open it (it stays
+  /// open as the plan moves on), and its card takes the focus, scrolled into view.
+  function goTo(st, id) {
+    if (st.view !== "graph") st.setView("graph", false);
+    const part = st.laid?.parts.find((p) => p.steps.includes(id));
+    if (part && !part.open) {
+      st.open.set(part.key, true);
+      draw(st);
+    }
+    const g = stepEl(st, id);
+    if (!g) return;
+    g.focus({ preventScroll: true });
+    g.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+
+  /// Draws the graph again in a while (TICK) when its cards say how long something has gone on
+  /// by the page's clock (its layout is `timed`), so they keep up, while it shows; or the
+  /// Timeline, with the summary strip, while that shows and its cards or the Timeline are
+  /// timed. Never for a drawing as of a set time (show's `now`).
+  function keepTime(st) {
+    clearTimeout(st.tick);
+    st.tick = null;
+    const timed = Boolean(st.laid?.timed) || (st.view === "timeline" && st.timelineTimed);
+    if (!timed || st.opts.now != null) return;
+    st.tick = setTimeout(() => {
+      st.tick = null;
+      // Not while it doesn't show (its dialog closed): it is drawn, and ticks, again once shown.
+      if (!st.root.isConnected || !viewWidth(st)) return;
+      if (st.view === "graph") draw(st);
+      else if (st.view === "timeline") refreshTimeline(st);
+    }, TICK);
+    // Node's timers (the page's tests) have unref, so they never wait for it; a browser's are
+    // numbers.
+    st.tick?.unref?.();
+  }
+
+  /// The SVG of part `p`'s header: a button that folds and opens the part, with its chevron and
+  /// its lines (its number and title, progress and pull request), and its pull request, a link
+  /// of its own after it.
+  function drawHeader(st, p) {
+    const h = p.header;
+    const said = st.laid.headings.get(p.number);
+    const pr = said?.pr == null ? null : st.graph.nodes[said.pr];
+    const href = pr?.pull?.url ?? null;
+    const linked = (l) => href != null && l.role === "pull";
+    const toggle = svg("g", {
+      class: "pg-part-toggle", tabindex: "0", role: "button", "aria-expanded": String(p.open),
+      "aria-label": said?.label ?? h.label, "data-part": p.key,
+    },
+    svg("rect", { class: "pg-part-box", width: h.w, height: h.h, rx: 6 }),
+    svg("path", { class: "pg-chevron", d: p.open ? "M13 15.5 L18 20.5 L23 15.5" : "M15.5 13 L20.5 18 L15.5 23" }),
+    ...h.lines.filter((l) => !linked(l)).map((l) => textOf(l, l.role === "name" ? "pg-part-name" : "pg-part-line")));
+    const pulls = h.lines.filter(linked);
+    const link = pulls.length ? svg("a", {
+      class: "pg-link", href, target: "_blank", rel: "noopener",
+      "aria-label": `Part ${p.number}'s pull request, #${pr.pull.number} (opens a new tab)`,
+      "data-link": "part", "data-link-of": p.key,
+    }, ...pulls.map((l) => textOf(l, "pg-line"))) : null;
+    return svg("g", { class: "pg-part", "data-part": p.key, "data-state": p.state, transform: `translate(${h.x} ${h.y})` }, toggle, link);
+  }
+
+  /// The SVG of card `c` (the layout's): a focusable group with its box, its status stripe,
+  /// icon and words, its name, what it does, its kind and who runs it and its other lines, and
+  /// its whole task as its description; then its issue and pull request, links of their own.
+  /// Hovering or focusing it traces it, and shows its whole task under it.
+  function drawCard(st, c) {
+    const n = st.graph.nodes[c.index];
     const problems = st.problems.get(n.id) ?? [];
     const worst = problems.some((p) => p.error) ? "error" : problems.length ? "warning" : null;
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
-    const mark = MARKS[st.opts.marks?.[n.id]] ? st.opts.marks[n.id] : null;
-    const name = [describe(n, problems), mark ? MARKS[mark].said : null].filter(Boolean).join(", ");
-    const lines = [
-      svgText({ class: "pg-name", x: 16, y: 24 }, clip(n.id, mark ? 14 : 22)),
-      svgText({ class: n.status ? "pg-line pg-status-line" : "pg-line", x: 16, y: 44 },
-        clip(n.status ? statusText(n) : n.todo || "No task yet", 30)),
-      svgText({ class: "pg-line", x: 16, y: 63 }, clip(`${KINDS[n.kind] ?? KINDS.model}${n.target ? ` · ${n.target}` : ""}`, 30)),
-      svgText({ class: "pg-line", x: 16, y: 82 }, clip([n.model, n.checks.length ? `verify ${n.checks.join(",")}` : ""].filter(Boolean).join(" · ") || "—", 30)),
-    ];
-    const title = svg("title");
-    title.textContent = [name, n.todo].filter(Boolean).join(". ");
+    const mark = markOf(st.opts.marks, n.id);
+    const name = [describe(n, problems, st.now), mark ? MARKS[mark].said : null].filter(Boolean).join(", ");
+    const task = String(n.todo ?? "").trim();
+    const desc = task ? svg("desc") : null;
+    if (desc) desc.textContent = task;
     const selected = st.opts.selected != null && st.opts.selected === n.id;
+    const status = c.lines.find((l) => l.role === "status");
     const port = st.opts.onConnect ? svg("title") : null;
     if (port) port.textContent = `Drag to another step to make it run after ${n.id}`;
     const g = svg("g", {
       class: "pg-node", tabindex: "0", role: action ? "button" : "img",
       "aria-label": action ? `${name}. ${action}` : name,
-      "data-index": n.index, "data-step": n.id, "data-kind": n.kind, "data-status": n.status, "data-problem": worst,
+      "data-index": c.index, "data-step": c.id, "data-kind": c.kind, "data-status": c.status, "data-problem": worst,
       "data-mark": mark,
       "data-selected": selected ? "true" : null, "aria-current": selected ? "true" : null,
-      transform: `translate(${n.x} ${n.y})`,
-    }, title,
-    svg("rect", { class: "pg-box", width: n.w, height: n.h, rx: 8 }),
-    svg("rect", { class: "pg-bar", width: 6, height: n.h - 16, x: 4, y: 8, rx: 3 }),
-    ...lines,
-    // A suggested change says which in words, not only in its border (WCAG 1.4.1).
-    mark ? svgText({ class: "pg-mark", x: n.w - (worst ? 32 : 12), y: 24, "text-anchor": "end", "aria-hidden": "true" }, MARKS[mark].short) : null,
-    worst ? svg("g", { class: "pg-badge", "aria-hidden": "true" },
-      svg("circle", { cx: n.w - 16, cy: 18, r: 10 }), svgText({ x: n.w - 16, y: 23, "text-anchor": "middle" }, "!")) : null,
+      transform: `translate(${c.x} ${c.y})`,
+    }, desc,
+    svg("rect", { class: "pg-box", width: c.w, height: c.h, rx: 8 }),
+    svg("rect", { class: "pg-bar", x: 4, y: 8, width: 6, height: Math.max(0, c.h - 16), rx: 3 }),
+    status ? statusIcon(c.status, status.x - planLayout.SIZE.statusIcon, status.top + (status.lineHeight - 12) / 2) : null,
+    ...c.lines.filter((l) => !LINKED.has(l.role)).map((l) => textOf(l, hasOwn(CARD_TEXT, l.role) ? CARD_TEXT[l.role] : "pg-line")),
     // A handle to drag an arrow from (a shortcut: the designer's panel does the same).
-    st.opts.onConnect ? svg("circle", { class: "pg-port", cx: n.w, cy: n.h / 2, r: 8, "aria-hidden": "true" }, port) : null);
-    // Its issue and pull request: links of their own, after it in the tab order.
-    let x = n.x + 16;
-    const links = linksOf(n).map((l) => {
-      const a = outLink(l.href, l.text, l.label, true);
-      a.append(svgText({ x, y: n.y + n.h - 6 }, l.text));
-      x += l.text.length * 7 + 14;
-      return a;
+    st.opts.onConnect ? svg("circle", { class: "pg-port", cx: c.w, cy: c.h / 2, r: 8, "aria-hidden": "true" }, port) : null);
+    g.addEventListener("pointerenter", () => {
+      hover(st, c.index);
+      tipSoon(st, c.index);
     });
+    g.addEventListener("pointerleave", (e) => {
+      hover(st, null, c.index);
+      tipLeave(st, c.index, e.relatedTarget);
+    });
+    g.addEventListener("focus", () => focusOn(st, c.index));
+    g.addEventListener("blur", () => focusOn(st, null, c.index));
+    const links = linksOf(n).map((l) => {
+      const lines = c.lines.filter((x) => x.role === l.role);
+      return lines.length ? svg("a", {
+        class: "pg-link", href: l.href, target: "_blank", rel: "noopener", "aria-label": `${l.label} (opens a new tab)`,
+        "data-link": l.role, "data-link-of": c.id, transform: `translate(${c.x} ${c.y})`,
+      }, ...lines.map((x) => textOf(x, "pg-line"))) : null;
+    }).filter(Boolean);
     return [g, ...links];
   }
 
-  function drawEdges(st) {
-    const out = [];
-    for (const e of st.laid.edges) {
-      out.push(svg("path", { class: `pg-edge pg-edge-${e.kind}`, d: e.path, "marker-end": `url(#${st.id}-${e.kind})` }));
-      if (e.kind === "apply") {
-        const label = svgText({ x: e.mid.x, y: e.mid.y + 4, "text-anchor": "middle" }, "apply");
-        out.push(svg("g", { class: "pg-edge-label", "aria-hidden": "true" },
-          svg("rect", { x: e.mid.x - 20, y: e.mid.y - 9, width: 40, height: 17, rx: 4 }), label));
-      }
-    }
-    return out;
-  }
+  /// The paths of `arrows` that are drawn (both ends in open parts), each with its kind's line
+  /// and arrowhead (`kindOf`: "after", "apply" or "implied") and the steps it joins.
+  const drawEdges = (st, arrows, kindOf) => arrows.filter((a) => a.d).map((a) => svg("path", {
+    class: `pg-edge pg-edge-${kindOf(a)}`, d: a.d, "marker-end": `url(#${st.id}-${kindOf(a)})`, "data-from": a.from, "data-to": a.to,
+  }));
 
   const marker = (st, kind) => svg("marker", {
-    id: `${st.id}-${kind}`, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 8, markerHeight: 8, orient: "auto-start-reverse",
+    id: `${st.id}-${kind}`, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 9, markerHeight: 9,
+    markerUnits: "userSpaceOnUse", orient: "auto-start-reverse",
   }, svg("path", { d: "M0 0L10 5L0 10z", class: `pg-arrowhead pg-arrowhead-${kind}` }));
 
-  /// The table of the same steps, in plan order, with the same links.
+  const setFlag = (node, name, value) => (value == null ? node.removeAttribute(name) : node.setAttribute(name, value));
+  const stepEl = (st, id) => [...(st.nodesG?.querySelectorAll(".pg-node") ?? [])].find((g) => g.getAttribute("data-step") === id) ?? null;
+  const partEl = (st, key) => [...(st.nodesG?.querySelectorAll(".pg-part-toggle") ?? [])].find((g) => g.getAttribute("data-part") === key) ?? null;
+  /// The link of kind `kind` (issue or pull on a step's card, part on a part's header) on step
+  /// or part `of`.
+  const linkEl = (st, kind, of) => [...(st.nodesG?.querySelectorAll("a") ?? [])]
+    .find((a) => a.getAttribute("data-link") === kind && a.getAttribute("data-link-of") === of) ?? null;
+  const cardOf = (st, g) => (g ? st.laid?.cards.find((c) => c.index === Number(g.getAttribute("data-index"))) ?? null : null);
+
+  /// Lights up the card hovered, or else focused: it, the steps it waits for and those that
+  /// wait for it, and its arrows, dimming the rest; its implied arrows are shown and listed.
+  /// With Show every dependency, every implied arrow is shown and listed.
+  function trace(st) {
+    const laid = st.laid;
+    if (!laid || !st.nodesG) return;
+    const at = st.hover ?? st.focus;
+    const card = at == null ? null : laid.cards.find((c) => c.index === at) ?? null;
+    const near = new Set();
+    if (card) {
+      for (const a of laid.arrows) {
+        if (a.from === card.id) near.add(a.to);
+        if (a.to === card.id) near.add(a.from);
+      }
+      for (const l of card.implied) near.add(l.from === card.id ? l.to : l.from);
+    }
+    setFlag(st.svg, "data-tracing", card ? "true" : null);
+    for (const g of st.nodesG.querySelectorAll(".pg-node")) {
+      const self = card && Number(g.getAttribute("data-index")) === card.index;
+      setFlag(g, "data-lit", self ? "self" : card && near.has(g.getAttribute("data-step")) ? "near" : null);
+    }
+    for (const p of st.svg.querySelectorAll(".pg-edges .pg-edge")) {
+      const touches = card && (p.getAttribute("data-from") === card.id || p.getAttribute("data-to") === card.id);
+      setFlag(p, "data-lit", touches ? "true" : null);
+    }
+    const own = new Set((card?.implied ?? []).map((l) => `${l.from} ${l.to}`));
+    for (const p of st.svg.querySelectorAll(".pg-implied-edges .pg-edge")) {
+      const shown = st.showEvery || own.has(`${p.getAttribute("data-from")} ${p.getAttribute("data-to")}`);
+      setFlag(p, "data-shown", shown ? "true" : null);
+    }
+    const n = laid.implied.length;
+    st.count.textContent = st.showEvery ? `${n} implied arrow${n === 1 ? "" : "s"} shown, dashed` : laid.impliedText;
+    st.everyBtn.setAttribute("aria-pressed", String(st.showEvery));
+    const listed = st.showEvery ? laid.implied : card?.implied ?? [];
+    st.impliedList.replaceChildren(...listed.map((l) => html("li", { text: l.text })));
+    st.impliedList.hidden = !listed.length;
+  }
+
+  /// The card the pointer is over (`index`), or none as it leaves card `from`: traced.
+  function hover(st, index, from = null) {
+    if (index == null && st.hover !== from) return;
+    st.hover = index;
+    trace(st);
+  }
+
+  /// The card with the focus (`index`), or none as card `from` loses it: traced, and its whole
+  /// task shown under it (again, after Escape hid another's).
+  function focusOn(st, index, from = null) {
+    if (index == null && st.focus !== from) return;
+    st.focus = index;
+    if (index != null && index !== st.tipGone) st.tipGone = null;
+    trace(st);
+    showTip(st);
+  }
+
+  // ---------- the whole task, on hover or focus ----------
+
+  /// Shows card `index`'s whole task once the pointer has rested on it a moment (TIP_DELAY),
+  /// even after Escape hid it: resting on a card again asks for it again.
+  function tipSoon(st, index) {
+    clearTimeout(st.tipWait);
+    st.tipWait = setTimeout(() => {
+      st.tipWait = null;
+      if (st.hover !== index) return;
+      st.tipGone = null;
+      st.tipHover = index;
+      showTip(st);
+    }, TIP_DELAY);
+  }
+
+  /// The pointer left card `index`, or the tip that shows its task, for `to`: the tip goes
+  /// unless the pointer went onto it, or back onto the card.
+  function tipLeave(st, index, to) {
+    if (to && (st.tip.contains(to) || to.closest?.(".pg-node")?.getAttribute("data-index") === String(index))) return;
+    clearTimeout(st.tipWait);
+    st.tipWait = null;
+    if (st.tipHover === index) st.tipHover = null;
+    showTip(st);
+  }
+
+  /// Shows the whole task of the card the pointer rests on, else of the focused card, under it
+  /// (unless Escape hid it); hides the tip when there is none, or when the card already shows
+  /// all of it.
+  function showTip(st) {
+    const at = st.tipHover ?? st.focus;
+    const card = at == null || at === st.tipGone ? null : st.laid?.cards.find((c) => c.index === at) ?? null;
+    const n = card ? st.graph.nodes[card.index] : null;
+    const task = String(n?.todo ?? "").trim();
+    const squash = (text) => text.replace(/\s+/g, " ").trim();
+    const title = card?.lines.filter((l) => l.role === "title").map((l) => l.text) ?? [];
+    const more = Boolean(task) && (title.at(-1)?.endsWith("…") || squash(task) !== squash(n.title));
+    st.tipAt = more ? card.index : null;
+    st.tip.hidden = !more;
+    if (!more) {
+      st.tip.textContent = "";
+      setFlag(st.tip, "data-step", null);
+      return;
+    }
+    st.tip.textContent = task;
+    setFlag(st.tip, "data-step", card.id);
+    // Under its card, from its left edge, or its right edge for a card on the right half.
+    const z = st.zoom;
+    const right = card.x + card.w / 2 > st.size.w / 2;
+    st.tip.style.top = `${Math.round((card.y + card.h - 1) * z)}px`;
+    st.tip.style.left = right ? "auto" : `${Math.round(card.x * z)}px`;
+    st.tip.style.right = right ? `${Math.round((st.size.w - card.x - card.w) * z)}px` : "auto";
+  }
+
+  /// Expand all, for a plan of several parts (offered while one is folded), and the implied
+  /// arrows' line, while the graph shows.
+  function showTools(st) {
+    const graph = st.view === "graph";
+    const laid = st.laid;
+    st.expand.hidden = !graph || !laid || laid.parts.length < 2;
+    st.expand.setAttribute("aria-disabled", String(!laid || laid.parts.every((p) => p.open)));
+    st.deps.hidden = !graph || !laid || !(laid.implied.length || laid.back.length);
+    st.depsLine.hidden = !laid?.implied.length;
+  }
+
+  /// Folds part `key` if it is open, else opens it: the user's own choice, kept as the graph
+  /// is drawn again.
+  function fold(st, key) {
+    const part = st.laid?.parts.find((p) => p.key === key);
+    if (!part) return;
+    st.open.set(key, !part.open);
+    draw(st);
+  }
+
+  /// The keys: + and − zoom and 0 goes back to 100%; on a part's header, Enter or Space folds or
+  /// opens it; on a step, Enter or Space activates it, the arrow keys follow the arrows (and Up
+  /// and Down its stack), and Home and End go to the first and last steps.
+  function onKey(st, e) {
+    if (e.key === "+" || e.key === "=") zoomBy(st, 1);
+    else if (e.key === "-" || e.key === "_" || e.key === "−") zoomBy(st, -1);
+    else if (e.key === "0") setZoom(st, ZOOMS[0]);
+    else {
+      const toggle = e.target.closest?.(".pg-part-toggle");
+      if (toggle) {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        fold(st, toggle.getAttribute("data-part"));
+        return;
+      }
+      const card = cardOf(st, e.target.closest?.(".pg-node"));
+      if (!card) return;
+      if (e.key === "Enter" || e.key === " ") {
+        if (!st.opts.onActivate) return;
+        e.preventDefault();
+        st.opts.onActivate(st.graph.nodes[card.index]);
+        return;
+      }
+      const to = e.key === "Home" ? st.laid.first : e.key === "End" ? st.laid.last
+        : hasOwn(card.keys, e.key) ? card.keys[e.key] : undefined;
+      if (to === undefined) return;
+      e.preventDefault();
+      if (to != null) stepEl(st, to)?.focus();
+      return;
+    }
+    e.preventDefault();
+  }
+
+  /// A click on a part's header folds or opens it; on a step, it activates the step.
+  function onClick(st, e) {
+    if (st.dragged) return;
+    const toggle = e.target.closest?.(".pg-part-toggle");
+    if (toggle) {
+      fold(st, toggle.getAttribute("data-part"));
+      return;
+    }
+    const card = cardOf(st, e.target.closest?.(".pg-node"));
+    if (card && st.opts.onActivate) st.opts.onActivate(st.graph.nodes[card.index]);
+  }
+
+  /// `items` for a cell of the table, each whole on one line (a step name such as own-status
+  /// never wraps at its hyphen), with `between` them where the cell may wrap; "—" for none.
+  const wholes = (items, between = ", ") => (items.length
+    ? items.flatMap((text, i) => [...(i ? [between] : []), html("span", { class: "pg-whole", text })])
+    : ["—"]);
+
+  /// The icon of the table's button that activates a step, an arrow to it: its button is named.
+  const goIcon = () => svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" },
+    svg("path", { d: "M5 12h14" }), svg("path", { d: "M13 6l6 6-6 6" }));
+
+  /// The control of the table that has the focus, if one has: its step's row and which of the
+  /// row's buttons and links it is.
+  function tableFocus(st) {
+    const active = document.activeElement;
+    const row = active && active !== st.tableBox && st.tableBox.contains(active) ? active.closest?.("tr") : null;
+    return row ? { step: row.getAttribute("data-step"), at: [...row.querySelectorAll("button, a")].indexOf(active) } : null;
+  }
+
+  /// The table of the same steps, in plan order, with the same links, in its box, which scrolls
+  /// with its header row and Step column kept in view (ui/app.css). Step names (in Step, After
+  /// and Applies), kinds, peers, models and efforts and checks never break inside: a cell of
+  /// several wraps between them only, and a status or a problem between its words. Each step's
+  /// model and effort are as they resolve ("claude-opus-5.5 · high (default)"). Its links are
+  /// an icon button, named for what activating the step does, and its issue and pull request
+  /// by number. Drawn again, the control that had the focus has it again, without scrolling.
   function drawTable(st) {
-    const live = st.laid.nodes.some((n) => n.status);
+    const nodes = st.graph.nodes;
+    const live = nodes.some((n) => n.status);
     const checked = st.problems.size > 0;
-    const marked = st.laid.nodes.some((n) => MARKS[st.opts.marks?.[n.id]]);
+    const marked = nodes.some((n) => markOf(st.opts.marks, n.id));
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
     const heads = ["Step", "Kind", "Runs on", "After", "Applies", "Model", "Checks",
       ...(marked ? ["Suggested"] : []),
       ...(live ? ["Status"] : []), ...(checked ? ["Problems"] : []), ...(action || live ? ["Links"] : [])];
-    const rows = st.laid.nodes.map((n) => {
-      const links = linksOf(n).map((l) => outLink(l.href, l.text, l.label, false));
-      const go = action ? html("button", { type: "button", class: "btn small", "aria-label": `${action}: step ${n.id}`, text: action }) : null;
+    const kept = tableFocus(st);
+    const rows = nodes.map((n) => {
+      const named = action && `${action}: step ${n.id}`;
+      const go = named ? html("button", { type: "button", class: "btn small pg-go", "aria-label": named, title: named }, goIcon()) : null;
       go?.addEventListener("click", () => st.opts.onActivate(n));
+      const links = linksOf(n).map((l) => outLink(l.href, l.short, l.label, false));
+      const mark = markOf(st.opts.marks, n.id);
+      const problems = (st.problems.get(n.id) ?? []).map((p) => `${p.error ? "Error" : "Warning"}: ${p.message}`).join(" ");
       const cells = [
-        html("th", { scope: "row", class: "mono", text: n.id }),
-        html("td", { text: KINDS[n.kind] ?? KINDS.model }),
-        html("td", { class: "mono", text: n.target || "—" }),
-        html("td", { text: n.after.join(", ") || "—" }),
-        html("td", { text: n.apply ?? "—" }),
-        html("td", { text: n.model ?? "—" }),
-        html("td", { text: n.checks.join(", ") || "—" }),
-        marked ? html("td", { text: MARKS[st.opts.marks?.[n.id]]?.short ?? "—" }) : null,
-        live ? html("td", { text: statusText(n) || "—" }) : null,
-        checked ? html("td", { text: (st.problems.get(n.id) ?? []).map((p) => `${p.error ? "Error" : "Warning"}: ${p.message}`).join(" ") || "—" }) : null,
-        action || live ? html("td", { class: "pg-links" }, go, ...links) : null,
+        html("th", { scope: "row", class: "pg-step-cell mono", text: n.id }),
+        html("td", { class: "pg-whole", text: KINDS[n.kind] ?? KINDS.model }),
+        html("td", { class: "pg-whole mono", text: n.target || "—" }),
+        html("td", {}, ...wholes(n.after)),
+        html("td", {}, ...wholes(n.apply ? [n.apply] : [])),
+        html("td", {}, ...wholes(modelParts(n), " · ")),
+        html("td", {}, ...wholes(n.checks)),
+        marked ? html("td", { text: mark ? MARKS[mark].short : "—" }) : null,
+        live ? html("td", { class: "pg-said", text: statusText(n, st.now) || "—" }) : null,
+        checked ? html("td", { class: "pg-said", text: problems || "—" }) : null,
+        action || live ? html("td", {}, html("div", { class: "pg-links" }, go, ...links)) : null,
       ];
       return html("tr", { "data-step": n.id }, ...cells);
     });
     st.tableBox.replaceChildren(html("table", { class: "pg-table" },
-      html("caption", { class: "visually-hidden", text: st.opts.label ?? "The plan's steps" }),
-      html("thead", {}, html("tr", {}, ...heads.map((h) => html("th", { scope: "col", text: h })))),
+      html("caption", { class: "visually-hidden", id: `${st.id}-table`, text: st.opts.label ?? "The plan's steps" }),
+      html("thead", {}, html("tr", {}, ...heads.map((h) => html("th", { scope: "col", class: h === "Step" ? "pg-step-cell" : null, text: h })))),
       html("tbody", {}, ...rows)));
+    if (!kept) return;
+    const row = [...st.tableBox.querySelectorAll("tbody tr")].find((r) => r.getAttribute("data-step") === kept.step);
+    // Back where it was, or on the table's box if it is gone: an update never moves the view.
+    const again = row ? [...row.querySelectorAll("button, a")][kept.at] : null;
+    (again ?? st.tableBox).focus({ preventScroll: true });
   }
 
+  /// What the lines, statuses and marks mean, and what each card says.
   function drawLegend(st) {
     const line = (kind) => svg("svg", { viewBox: "0 0 28 10", "aria-hidden": "true" },
       svg("line", { x1: 1, y1: 5, x2: 27, y2: 5, class: `pg-edge pg-edge-${kind}` }));
-    const statuses = Object.keys(STATUSES).filter((s) => st.laid.nodes.some((n) => n.status === s));
-    const marks = Object.keys(MARKS).filter((m) => st.laid.nodes.some((n) => st.opts.marks?.[n.id] === m));
+    const nodes = st.graph.nodes;
+    const statuses = Object.keys(STATUSES).filter((s) => nodes.some((n) => n.status === s));
+    const marks = Object.keys(MARKS).filter((m) => nodes.some((n) => markOf(st.opts.marks, n.id) === m));
     st.legend.replaceChildren(...[
-      html("li", {}, line("after"), "Runs after the step the arrow comes from"),
-      html("li", {}, line("apply"), "apply: builds on that step's work"),
-      ...statuses.map((s) => html("li", {}, html("span", { class: "pg-dot", "data-status": s, "aria-hidden": "true" }), STATUSES[s])),
+      html("li", {}, line("apply"), "Solid arrow: builds on the work of the step it comes from (apply)"),
+      html("li", {}, line("after"), "Dotted arrow: runs after the step it comes from"),
+      st.laid.implied.length
+        ? html("li", {}, line("implied"), "Dashed arrow: an implied dependency, which a path of other arrows already makes it wait for")
+        : null,
+      ...statuses.map((s) => html("li", {},
+        svg("svg", { class: "pg-icon", "data-status": s, viewBox: "0 0 12 12", "aria-hidden": "true" }, svg("path", { d: ICONS[s] })),
+        STATUSES[s])),
       ...marks.map((m) => html("li", {}, html("span", { class: "pg-swatch", "data-mark": m, "aria-hidden": "true" }), MARKS[m].legend)),
       st.problems.size ? html("li", {}, html("span", { class: "pg-dot pg-dot-problem", "aria-hidden": "true", text: "!" }), "A problem the plan check found") : null,
       st.opts.onConnect ? html("li", {}, html("span", { class: "pg-dot pg-dot-port", "aria-hidden": "true" }), "Drag from a step's handle to another step to make that one run after it") : null,
-      html("li", { text: "Each step: its name, its task or status, its kind and who runs it, its model and checks" }),
+      html("li", { text: "Each step: its name, what it does (hover or focus it for its whole task), its kind and who runs it, its status (what it is doing, what it waits for, or why it failed), its checks, its model and reasoning effort, and its issue and pull request" }),
     ].filter(Boolean));
   }
 
-  /// Draws `graph` in `box`, or draws it again there: the view (graph or table), how it
-  /// was panned and zoomed, and the focused step stay. `opts`: label (the graph's name),
-  /// caption, problems (the plan check's, marked on their steps), onActivate(node) and
-  /// actionLabel (what activating a step does), selected (the step marked as chosen) and
-  /// onConnect(from, to) (each step gets a handle to drag an arrow from to another step),
-  /// and marks ({step: "added" | "removed" | "changed"}: the changes a model suggests,
-  /// marked on their steps in words and in the legend).
+  /// Draws `graph` in `box`, or draws it again there: while it shows the same plan (`label`),
+  /// the view (graph, table, or a running plan's Timeline), its zoom, the parts opened and
+  /// folded and the focused step stay. `opts`: label (the graph's name), caption, problems (the
+  /// plan check's, on their steps), onActivate(node) and actionLabel (what activating a step
+  /// does), selected (the step marked as chosen), onConnect(from, to) (each step gets a handle
+  /// to drag an arrow from to another step), marks ({step: "added" | "removed" | "changed"}:
+  /// the changes a model suggests, marked on their steps in words and in the legend), and now
+  /// (the time in ms the cards say how long things have gone on as of; by default the page's
+  /// clock, read as it draws and again every so often while a card or the Timeline says how
+  /// long something has gone on).
   function show(box, graph, opts = {}) {
     let st = shown.get(box);
     if (!st || !box.contains(st.root)) {
       st = frame(box);
       shown.set(box, st);
     }
-    const focused = st.nodesG?.contains(document.activeElement) ? document.activeElement.getAttribute?.("data-step") : null;
+    // Another plan in its place starts with its parts as the layout opens them.
+    if (st.label !== (opts.label ?? null)) {
+      st.label = opts.label ?? null;
+      st.open = new Map();
+      st.expandAll = false;
+      st.showEvery = false;
+      st.hover = null;
+      st.tipHover = null;
+      st.tipGone = null;
+    }
     st.opts = opts;
+    st.graph = graph;
     st.problems = new Map();
     for (const p of opts.problems ?? []) if (p.step) (st.problems.get(p.step) ?? st.problems.set(p.step, []).get(p.step)).push(p);
-    st.laid = layout(graph);
-    st.svg.setAttribute("aria-label", `${opts.label ?? "Plan graph"}: ${st.laid.nodes.length} step${st.laid.nodes.length === 1 ? "" : "s"} in ${st.laid.layers.length} column${st.laid.layers.length === 1 ? "" : "s"}`);
     st.caption.textContent = opts.caption ?? "";
     st.caption.hidden = !opts.caption;
-    st.nodesG = svg("g", { class: "pg-nodes" });
-    for (const n of st.laid.nodes) st.nodesG.append(...drawNode(st, n));
-    st.svg.replaceChildren(
-      svg("defs", {}, marker(st, "after"), marker(st, "apply")),
-      svg("g", { class: "pg-edges", "aria-hidden": "true" }, ...drawEdges(st)),
-      st.nodesG,
-      ...(st.laid.nodes.length ? [] : [svgText({ class: "pg-line", x: 24, y: 40 }, "No steps yet")]));
+    offerViews(st);
+    draw(st);
     drawTable(st);
     drawLegend(st);
-    st.setView(st.view, false);
-    fit(st, { keep: true });
-    if (focused != null) {
-      const again = [...st.nodesG.children].find((g) => g.getAttribute("data-step") === focused);
-      again?.focus();
+    // The Timeline is drawn only while it shows, and kept up to date then.
+    if (st.view === "timeline") {
+      drawTimeline(st);
+      keepTime(st);
     }
+    st.setView(st.view, false);
     return st.laid;
   }
 
-  /// Fits the graph in `box` to its view (after the dialog it is in opens).
+  /// Lays the graph in `box` out again for its view, at 100% (after the dialog it is in opens).
   const fitShown = (box) => {
     const st = shown.get(box);
-    if (st) fit(st);
+    if (!st?.laid) return;
+    st.zoom = ZOOMS[0];
+    draw(st);
   };
 
-  /// Focuses the first step of the graph in `box`, if it has one.
+  /// Focuses the first step of the graph in `box` (its first part's header when every part is
+  /// folded), or the chosen view's switch while the table or the Timeline shows; whether there
+  /// was one.
   const focusFirst = (box) => {
     const st = shown.get(box);
-    const first = st?.view === "graph" ? st.nodesG?.children[0] : st?.switch.children[1];
+    const first = st?.view === "graph"
+      ? st.nodesG?.querySelector(".pg-node") ?? st.nodesG?.querySelector(".pg-part-toggle") ?? null
+      : st?.switch.querySelector('[aria-checked="true"]') ?? null;
     first?.focus();
     return Boolean(first);
   };
 
   return {
-    KINDS, STATUSES, MARKS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, describe, statusText, neighbour,
+    KINDS, STATUSES, MARKS, ZOOMS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, measure, describe, statusText,
     show, fit: fitShown, focusFirst,
   };
 })();

@@ -1,0 +1,144 @@
+# The plan view's layout
+
+The plan view (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399)) shows a
+plan's steps so that each one reads at full size, however many steps the plan has. The
+[plan graph](../README.md#the-plan-graph) used to put every step in one row and shrink it to
+fit: plan 698's 19 steps ended up at about 0.13×. It also drew every dependency a step lists.
+
+The view's layout is in [ui/plan-layout.js](../ui/plan-layout.js), kept apart from any drawing.
+It is plain JavaScript with no DOM. Given the plan's steps and the view's width, it works out
+where every part header, card and arrow goes. The plan graph ([ui/plan-graph.js](../ui/plan-graph.js))
+draws what it gives, and nothing else. The node tests in
+[tests/plan_layout.test.cjs](../tests/plan_layout.test.cjs) cover it, and those in
+[tests/plan_graph.test.cjs](../tests/plan_graph.test.cjs) its drawing, run by `tests/ui.rs`.
+
+## What it does
+
+- **Parts.** Each pull request step and the steps that lead to it make a part. Parts are in
+  plan order. The steps after the last pull request (a sign-off after the merge, for example)
+  make a last part. A plan of one part has no part headers.
+- **Arrows.** An arrow is drawn only for a dependency no other path already implies. These are
+  the transitive reduction of the `after` and `apply=` links. An arrow is solid when the step
+  builds on the other's work (`apply=`) and dotted when it only runs after it. Implied links are
+  counted ("15 implied arrows hidden") and listed, each with the path of arrows that implies it.
+  A hovered or focused step lists its own; **Show every dependency** lists them all.
+- **Layers and rows.** Inside a part, steps go in layers from left to right by the longest
+  path to each step. Steps that can run at the same time are stacked in their layer. The layers
+  wrap onto new rows like text, as many to a row as fit the width at 100%, and the cards share
+  the width. An arrow within a row goes from a card's right side to the next card's left side.
+  If layers lie between them, it goes under the row. An arrow to a later row leaves its card's
+  bottom and enters the other card at the top. If rows or a part header lie between them, it
+  runs down the drawing's left margin. Arrows only use the gaps between cards and never cross
+  a card or a header.
+- **Sizes.** The layout is never below 100%, and no text is under 12 px. Each card is as tall
+  as its wrapped name and lines need, so nothing is cut. A long name breaks after a `-`, `_`,
+  `.` or `/` where it can. Only a card's title can be held to a few lines, when the drawing
+  asks with `titleLines`: its last line then ends with "…", and the drawing shows the whole
+  elsewhere. A long plan grows downward to scroll. A view narrower than one card scrolls
+  sideways.
+- **Folds.** When a plan has several parts and is running, the part it is in is open. That is
+  the first part that isn't finished, and any other part with a step under way. Finished parts
+  and parts not reached yet fold to their header. A plan that isn't running, such as one open
+  in the editor, has every part open. The user's own choice for a part always wins, and
+  **Expand all** opens every other part.
+- **Keys.** Tab goes to each part header and then to its steps in plan order. Right follows a
+  drawn arrow out of a step, even onto a wrapped row or into the next open part. Left goes back
+  along one. Up and Down move within a layer's stack.
+
+## What it takes
+
+`planLayout.layout(steps, { width, measure, status, open, expandAll, heading, titleLines })`
+
+- `steps`: the plan's steps in plan order, each `{ id, title, kind, who, after, apply, pr,
+  status, statusText, lines }`:
+  - `id`: the step's name, shown first on its card in monospace.
+  - `title`: what it does, shown under its name. Optional.
+  - `kind`: `model`, `squad`, `approval`, `pr`, `team`, `availability` or `workiq`. Any other
+    value counts as `model`.
+  - `who`: who runs it (`@alice:app`, `#qa:app`), shown after its kind on the same line
+    ("Model step · @alice:app"). Optional.
+  - `after`: the names of the steps it runs after.
+  - `apply`: the step whose work it builds on. Optional.
+  - `pr`: true for a pull request step. Kind `pr` counts too.
+  - `status`: where a running step is (`waiting`, `running`, `paused`, `done`, `failed`,
+    `skipped`, `cancelled` or `resumed`). Optional. Its line starts `SIZE.statusIcon` (18 px)
+    further in than the card's other lines, leaving room for the drawing's status icon.
+  - `statusText`: what the status line says, in place of the status's own word ("Running on
+    w1 for 4 min · attempt 2 of 3"). Optional. It wraps like the rest, every line of it after
+    the icon's room.
+  - `lines`: more lines for its card, such as its checks or the plan check's problems.
+    Optional. Each is a string, or `{ text, role, indent }` to tell the drawing what it is:
+    the lines it gives keep that `role` (`line` for a string). With `indent` true, the line
+    starts where the status line's words do, as what a running step is doing now does.
+- `width`: the view's width in CSS pixels.
+- `measure(text, font)`: the width of `text` in CSS pixels. `font` is `{ size, weight, mono }`.
+  The page should measure with its real fonts, for example on a canvas whose font is the
+  weight, the size in px and the page's font family (its monospace family when `mono` is
+  true). Tests pass a fixed width per character.
+- `status`: statuses by step name (a `Map` or an object), for steps that don't carry their own.
+- `open`: the user's choices by part key (a `Map` or an object): `true` if they opened the
+  part, `false` if they folded it. A part's key is its pull request step's name, or `"*"` for
+  the steps after the last pull request (`planLayout.REST`).
+- `expandAll`: true after **Expand all**. It opens every part the user hasn't folded. Clear
+  `open` when **Expand all** is pressed so that it opens them all.
+- `heading(part)`: the lines of a part's header in the drawing's own words, in place of the
+  layout's. It gets `{ key, number, count, pr, members, after, state }` (`pr` and `members`
+  are indexes into `steps`) and gives `[{ role, text }]`: the first line in the header's
+  name font, the others under it in its smaller one. Empty lines are left out. Optional.
+- `titleLines`: the most lines a card's title takes. A longer title ends with "…" on its last
+  line, cut after a word where it can. Optional: by default a title takes all the lines it
+  needs. The plan graph gives 2, and shows the whole task on hover or focus.
+
+It throws a `TypeError` without `measure` or a positive `width`.
+
+## What it gives
+
+All sizes are CSS pixels at 100% (`scale` is always 1). Positions are from the canvas's top left.
+
+- `width`, `height`: the canvas. It is as wide as the view, or wider when the view is narrower
+  than one card.
+- `columns`: how many layers a row holds. `cardWidth`: every card's width.
+- `parts`: in plan order, each with:
+  - `key`, `number` (from 1), `pr` (its pull request step's name, or `null` for the last
+    part), `steps` (names, in plan order) and `layers` (the layers left to right, each its
+    steps' names top to bottom).
+  - `after`: the numbers of the parts it runs after.
+  - `state`: `"done"`, `"active"`, `"waiting"`, or `null` when the plan isn't running.
+  - `open`, and `chosen` (the user's choice: `true`, `false` or `null`).
+  - `header`: `{ x, y, w, h, lines, label }`, or `null` in a plan of one part. Its text starts
+    after a 36 px space on the left, room for the fold button's chevron. `label` is its
+    accessible name, for example "Part 2 of 3 · pull request draw-pr: 6 steps · after part 1
+    · 6 waiting".
+  - `y`, `h`: the part's area, from its header to its last row.
+- `cards`: the steps of open parts, in tab order, each with:
+  - `id`, `index` (its place in the plan), `part`, `layer`, `stack` (its place in its
+    layer), `row`, `slot` (its place in its row), `kind` and `status`.
+  - `x`, `y`, `w`, `h`: its box. Leave a 6 px status bar at its left; text starts at 16 px.
+  - `lines`: its text, each `{ text, role, x, top, y, maxWidth, size, weight, mono,
+    lineHeight }`. `x` and `top` are from the card's corner, and `y` is the baseline. `role` is
+    `name`, `title`, `kind`, `status`, or the role a line of `lines` was given (`line` for a
+    string).
+  - `keys`: the step each arrow key goes to, `{ ArrowRight, ArrowLeft, ArrowDown, ArrowUp }`,
+    or `null` when there is none.
+  - `implied`: the implied links into and out of it, to list when it is hovered or focused.
+- `arrows`: the needed links in plan order, each with:
+  - `from`, `to`, `kind` (`"after"` or `"apply"`) and `style` (`"dotted"` or `"solid"`).
+  - `cross`: true when it goes from one part to another. `wrap`: true when it goes to a later
+    row of its part.
+  - `points` (`[{ x, y }]`, straight lines across and down) and `d` (the same as an SVG path).
+    Both are `null` when an end is in a folded part, because that arrow isn't drawn.
+  - `leaves` (`"right"` or `"bottom"`) and `enters` (`"left"` or `"top"`): which sides of the
+    cards the arrow uses. It ends on the card's edge, so put its arrowhead there.
+- `implied`: every implied link, `{ from, to, kind, via, text }`. `via` is the steps on the
+  path of arrows that implies it, and `text` says so, for example "s4 runs after s1: implied by
+  s1 → s2 → s3 → s4". `impliedText` gives their count ("15 implied arrows hidden"), or is `""`
+  when there are none.
+- `impliedArrows`: the same links in the same order, routed as arrows are (`{ from, to, kind,
+  points, d }`), to draw while their step is hovered or focused or every one is shown.
+  `points` and `d` are `null` when an end is in a folded part.
+- `back`: links that close a cycle, which the plan check refuses. They aren't drawn.
+- `tabOrder`: `{ type: "part", key }` and `{ type: "step", id }` in the order Tab takes them.
+  `first` and `last` are the steps Home and End go to.
+
+`planLayout.SIZE` and `planLayout.FONTS` hold the sizes and fonts it uses, and
+`planLayout.wrap(text, width, font, measure)` wraps text the way its cards and headers do.

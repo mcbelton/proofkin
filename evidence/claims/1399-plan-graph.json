@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-GRAPH-DRAWN-1399",
+      "area": "ui",
+      "claim": "The plan graph (ui/plan-graph.js, issue #1399) is drawn from the plan view's layout (ui/plan-layout.js) wherever a graph shows (a plan card's View graph, the plan editor's Graph view and its designer, a playbook's and a run's), at 100% and never shrunk: no text under 12 px, nothing cut, a long plan scrolling, and + and 0 zooming in and back while − never goes below 100%. Each step is a card: its status as an icon, a color stripe and words, never color alone; its name; and its kind and who runs it, wrapped onto as many lines as they need. A plan without status (the plan editor's) draws too. A plan of several parts has a header per part with its number and title (its pull request step's), its progress (\"5/6 done\"), its pull request and how it stands (not open yet, open and how its CI stands, merged), linked, and a fold toggle; Expand all opens every part, and a part with the focus in it stays open as the plan moves on. Only the arrows no other path implies are drawn, solid where a step builds on another's work (apply) and dotted where it only runs after it, with no label over an arrowhead; the legend says what each line means, \"N implied arrows hidden\" comes with Show every dependency, and a hovered or focused step shows and lists its implied arrows. Hovering or focusing a card lights up the steps it waits for and those that wait for it and dims the rest. Tab goes through each part's header and its steps in plan order, the arrow keys follow the arrows across wrapped rows and into the next part, Enter opens a step's task, and each card's accessible name says its status in words.",
+      "tests": [
+        "ui::the_plan_graph_goes_through_plan_698_in_plan_order_across_wrapped_rows_and_opens_tasks",
+        "ui::hovering_a_step_of_plan_668_shows_its_implied_arrows",
+        "ui::no_plan_graph_card_cuts_its_name_or_its_kind_and_who_runs_it",
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view",
+        "ui::the_plan_graph_lays_out_a_30_step_plan_without_overlapping_nodes",
+        "ui::the_plan_graph_draws_after_apply_approval_team_and_pull_request_steps_from_the_plan_text",
+        "ui::the_plan_designer_edits_steps_from_the_keyboard_with_undo_and_redo"
+      ]
+    }
+  ]
+}

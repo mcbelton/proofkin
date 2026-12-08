@@ -436,6 +436,8 @@ pub(super) fn standalone_task(
         resumes: None,
         shape: StepShape::default(),
         paused: StepPauses::default(),
+        card: StepCard::default(),
+        plan_run: PlanRunView::default(),
     }
 }
 
