@@ -2,6 +2,7 @@
 //! issues they need.
 
 use super::*;
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 
 impl Tracker {
     /// Issue `n` of the tracker repository as a lead session reads it (see
@@ -56,6 +57,7 @@ impl Tracker {
             .flatten()
             .filter_map(|s| {
                 Some(SubIssue {
+                    id: None,
                     number: s.get("number")?.as_u64()?,
                     title: text_of(s, "title").unwrap_or_default(),
                     state: state_of(s).unwrap_or_default(),
@@ -94,99 +96,167 @@ impl Tracker {
     /// The board's items (or, without a board, the repository's open issues), each issue
     /// with its sub-issues to [`TREE_DEPTH`] levels and the issues it needs.
     pub async fn items(&self) -> Result<Items> {
+        self.read_items(&ItemsRead::default()).await
+    }
+
+    /// The items `read` asks for, [`ITEM_PAGE`] to a page, up to `read.pages` pages from
+    /// `read.after`, each issue with its sub-issues and the issues it needs. `next` says
+    /// where the pages after them start.
+    pub async fn read_items(&self, read: &ItemsRead) -> Result<Items> {
         let mut blocked_by = true;
         let mut notes = Vec::new();
         let mut found = Vec::new();
-        let Some(board) = &self.board else {
-            let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
-            let query = |fields: &str| {
-                format!(
-                    "query OpenIssues($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ issues(first: 100, states: OPEN, orderBy: {{ field: CREATED_AT, direction: ASC }}) {{ nodes {{ {fields} }} }} }} }}"
-                )
+        let mut at = Some(match &read.after {
+            Some(after) => ItemsCursor::parse(after)?,
+            None => ItemsCursor::first(read, self.board.is_some()),
+        });
+        for _ in 0..read.pages {
+            let Some(cursor) = at.take() else {
+                break;
             };
-            let data = self
-                .ask_items(
-                    &query,
-                    json!({ "owner": owner, "name": name }),
-                    &mut blocked_by,
-                    &mut notes,
-                )
+            at = self
+                .items_page(read, cursor, &mut found, &mut blocked_by, &mut notes)
                 .await?;
-            for node in data
-                .pointer("/repository/issues/nodes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                found.push((self.item(node, None, None, "Issue"), node.clone()));
-            }
-            let items = self.with_trees_and_needs(found, &mut notes).await;
-            return Ok(Items { items, notes });
+        }
+        let items = self.with_trees_and_needs(found, read, &mut notes).await;
+        Ok(Items {
+            items,
+            notes,
+            next: at.map(|cursor| cursor.to_string()),
+        })
+    }
+
+    /// Reads the page of items at `cursor` into `found` (each with the issue it was read
+    /// from), keeping those `read` asks for, and says where the next page starts. Where
+    /// GitHub can't filter a board's items, it reads them all from the start, keeps those
+    /// asked for, and `notes` say so.
+    async fn items_page(
+        &self,
+        read: &ItemsRead,
+        mut cursor: ItemsCursor,
+        found: &mut Vec<(Item, Value)>,
+        blocked_by: &mut bool,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<ItemsCursor>> {
+        let Some(board) = &self.board else {
+            return self
+                .issues_page(read, cursor, found, blocked_by, notes)
+                .await;
         };
         let status = board
             .status
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Status".into());
-        let query = |fields: &str| {
-            format!(
-                "query Items($id: ID!, $after: String) {{ node(id: $id) {{ ... on ProjectV2 {{ items(first: 100, after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived \
-                 status: fieldValueByName(name: {}) {{ ... on ProjectV2ItemFieldSingleSelectValue {{ name }} }} \
-                 agent: fieldValueByName(name: {}) {{ ... on ProjectV2ItemFieldTextValue {{ text }} }} \
-                 content {{ __typename ... on Issue {{ {fields} }} ... on PullRequest {{ number title url state repository {{ nameWithOwner }} assignees(first: 5) {{ nodes {{ login }} }} }} ... on DraftIssue {{ title }} }} }} }} }} }} }}",
-                Value::String(status.clone()),
-                Value::String(AGENT_FIELD.into())
-            )
-        };
-        let mut after = Value::Null;
-        for _ in 0..10 {
-            let data = self
-                .ask_items(
-                    &query,
-                    json!({ "id": board.id, "after": after }),
-                    &mut blocked_by,
-                    &mut notes,
+        let data = loop {
+            let filter = cursor.phase.filter(read.since);
+            let query = |fields: &str| {
+                let filter = filter
+                    .as_ref()
+                    .map(|f| format!(", query: {}", Value::String(f.clone())))
+                    .unwrap_or_default();
+                format!(
+                    "query Items($id: ID!, $after: String) {{ node(id: $id) {{ ... on ProjectV2 {{ items(first: {ITEM_PAGE}, after: $after{filter}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isArchived updatedAt \
+                     status: fieldValueByName(name: {}) {{ ... on ProjectV2ItemFieldSingleSelectValue {{ name }} }} \
+                     agent: fieldValueByName(name: {}) {{ ... on ProjectV2ItemFieldTextValue {{ text }} }} \
+                     content {{ __typename ... on Issue {{ {fields} }} ... on PullRequest {{ number title url state updatedAt repository {{ nameWithOwner }} assignees(first: 5) {{ nodes {{ login }} }} }} ... on DraftIssue {{ title updatedAt }} }} }} }} }} }} }}",
+                    Value::String(status.clone()),
+                    Value::String(AGENT_FIELD.into())
                 )
-                .await?;
-            let page = data.pointer("/node/items").cloned().unwrap_or_default();
-            for node in page
-                .get("nodes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if node.get("isArchived").and_then(Value::as_bool) == Some(true) {
-                    continue;
+            };
+            let variables = json!({ "id": board.id, "after": cursor.after });
+            match self.ask_items(&query, variables, blocked_by, notes).await {
+                Err(e) if filter.is_some() && cant_filter_items(&e) => {
+                    notes.push(NO_ITEM_FILTER.to_owned());
+                    cursor = ItemsCursor {
+                        phase: Phase::Every,
+                        after: None,
+                    };
                 }
-                let content = node.get("content").cloned().unwrap_or_default();
-                let kind = content
-                    .get("__typename")
-                    .and_then(Value::as_str)
-                    .unwrap_or("DraftIssue")
-                    .to_owned();
-                let item = self.item(
-                    &content,
-                    node.pointer("/status/name").and_then(Value::as_str),
-                    node.pointer("/agent/text").and_then(Value::as_str),
-                    &kind,
-                );
+                reply => break reply?,
+            }
+        };
+        let page = data.pointer("/node/items").cloned().unwrap_or_default();
+        for node in page
+            .get("nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if node.get("isArchived").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let content = node.get("content").cloned().unwrap_or_default();
+            let kind = content
+                .get("__typename")
+                .and_then(Value::as_str)
+                .unwrap_or("DraftIssue")
+                .to_owned();
+            let mut item = self.item(
+                &content,
+                node.pointer("/status/name").and_then(Value::as_str),
+                node.pointer("/agent/text").and_then(Value::as_str),
+                &kind,
+            );
+            item.updated = later(
+                item.updated.as_deref(),
+                node.get("updatedAt").and_then(Value::as_str),
+            );
+            // GitHub filtered the other phases' items already.
+            let asked =
+                cursor.phase != Phase::Every || item.open || read.state != Some(ItemState::Open);
+            if asked && read.wants(&item) {
                 found.push((item, content));
             }
-            match page
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-            {
-                Some(true) => {
-                    after = page
-                        .pointer("/pageInfo/endCursor")
-                        .cloned()
-                        .unwrap_or_default()
-                }
-                _ => break,
+        }
+        Ok(cursor.after_page(&page, read))
+    }
+
+    /// Reads the page of the repository's issues at `cursor` (the open ones, or in the
+    /// `rest` phase the closed ones), for a tracker without a board, into `found`.
+    async fn issues_page(
+        &self,
+        read: &ItemsRead,
+        cursor: ItemsCursor,
+        found: &mut Vec<(Item, Value)>,
+        blocked_by: &mut bool,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<ItemsCursor>> {
+        let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+        let (label, states) = match cursor.phase {
+            Phase::Rest => ("ClosedIssues", "CLOSED"),
+            _ => ("OpenIssues", "OPEN"),
+        };
+        let (since_param, since_filter) = match read.since {
+            Some(_) => (", $since: DateTime", " filterBy: { since: $since },"),
+            None => ("", ""),
+        };
+        let query = |fields: &str| {
+            format!(
+                "query {label}($owner: String!, $name: String!, $after: String{since_param}) {{ repository(owner: $owner, name: $name) {{ issues(first: {ITEM_PAGE}, after: $after, states: {states},{since_filter} orderBy: {{ field: CREATED_AT, direction: ASC }}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
+            )
+        };
+        let mut variables = json!({ "owner": owner, "name": name, "after": cursor.after });
+        if let Some(since) = read.since {
+            variables["since"] = json!(since.to_rfc3339_opts(SecondsFormat::Secs, true));
+        }
+        let data = self.ask_items(&query, variables, blocked_by, notes).await?;
+        let page = data
+            .pointer("/repository/issues")
+            .cloned()
+            .unwrap_or_default();
+        for node in page
+            .get("nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let item = self.item(node, None, None, "Issue");
+            if read.wants(&item) {
+                found.push((item, node.clone()));
             }
         }
-        let items = self.with_trees_and_needs(found, &mut notes).await;
-        Ok(Items { items, notes })
+        Ok(cursor.after_page(&page, read))
     }
 
     /// Asks `query`, made with the fields [`Tracker::items`] reads of an issue. Those hold
@@ -216,12 +286,41 @@ impl Tracker {
             .ok()
     }
 
-    /// `found`'s items (each with the issue it was read from) with their sub-issues and
-    /// the issues they need. What can't be read of those leaves them out, and `notes` say
-    /// why.
+    /// Issue `id`'s sub-issues and theirs, [`TREE_DEPTH`] levels down, as
+    /// [`Tracker::read_items`] lists an item's (the closed ones only if `closed`): for an
+    /// item read with fewer levels, when its tree is opened. Their status on the board isn't
+    /// read.
+    pub async fn sub_issue_tree(&self, id: &str, closed: bool) -> Result<SubIssueTree> {
+        let mut notes = Vec::new();
+        // How many it has, and of them closed, isn't known: every page is read until each
+        // open one is.
+        let root = (id.to_owned(), u64::MAX, 0);
+        let fetched = self
+            .sub_issue_levels(vec![root], closed, TREE_DEPTH, &mut notes)
+            .await;
+        let Some(&(_, total, _)) = fetched.get(id) else {
+            match notes.first() {
+                Some(note) => bail!("{note}"),
+                None => bail!("GitHub has no issue with id {id}"),
+            }
+        };
+        let (children, more_children, more_closed) =
+            self.children(id, (0, total), 1, TREE_DEPTH, &fetched, &HashMap::new());
+        Ok(SubIssueTree {
+            children,
+            more_children,
+            more_closed,
+            notes,
+        })
+    }
+
+    /// `found`'s items (each with the issue it was read from) with their sub-issues, as
+    /// `read` asks for them, and the issues they need. What can't be read of those leaves
+    /// them out, and `notes` say why.
     async fn with_trees_and_needs(
         &self,
         mut found: Vec<(Item, Value)>,
+        read: &ItemsRead,
         notes: &mut Vec<String>,
     ) -> Vec<Item> {
         let statuses: HashMap<(String, u64), String> = found
@@ -241,13 +340,15 @@ impl Tracker {
                 Some((v.get("id")?.as_str()?.to_owned(), total, closed))
             })
             .collect();
-        let fetched = self.sub_issue_levels(roots, notes).await;
+        let fetched = self
+            .sub_issue_levels(roots, read.closed, read.depth, notes)
+            .await;
         for (item, v) in &mut found {
-            if let (Some(id), Some((_, total))) =
+            if let (Some(id), Some(summary)) =
                 (v.get("id").and_then(Value::as_str), item.sub_issues)
             {
                 (item.children, item.more_children, item.more_closed) =
-                    self.children(id, total, 1, &fetched, &statuses);
+                    self.children(id, summary, 1, read.depth, &fetched, &statuses);
             }
         }
 
@@ -297,26 +398,32 @@ impl Tracker {
     }
 
     /// The sub-issues of the issues `roots` (`(id, how many sub-issues it has, how many of
-    /// them are closed)`) and of theirs, [`TREE_DEPTH`] levels down: each issue's listed
+    /// them are closed)`) and of theirs, `depth` levels down: each issue's listed
     /// sub-issues, how many it has and whether every open one is listed, by its id. Each
     /// issue's first [`TREE_SUB_ISSUES`] are read, then more until every open one is (the
-    /// closed ones past the first are only counted). At most [`TREE_LOOKUPS`] issues are
-    /// read at each level, so the rest only say how many they have; what GitHub doesn't
-    /// answer stops the reading, and `notes` say why.
+    /// closed ones past the first are only counted). Unless `closed`, an issue with no open
+    /// sub-issue isn't read, and a closed sub-issue is kept only while an open one is under
+    /// it. At most [`TREE_LOOKUPS`] issues are read at each level, so the rest only say how
+    /// many they have; what GitHub doesn't answer stops the reading, and `notes` say why.
     async fn sub_issue_levels(
         &self,
         roots: Vec<(String, u64, u64)>,
+        closed: bool,
+        depth: usize,
         notes: &mut Vec<String>,
     ) -> SubIssuesRead {
         let mut fetched: SubIssuesRead = HashMap::new();
         let mut level = roots;
-        for _ in 0..TREE_DEPTH {
+        for _ in 0..depth {
             let mut seen = HashSet::new();
             let mut open_of = HashMap::new();
             let ids: Vec<String> = level
                 .into_iter()
-                .filter(|(id, total, _)| {
-                    *total > 0 && !fetched.contains_key(id) && seen.insert(id.clone())
+                .filter(|(id, total, done)| {
+                    *total > 0
+                        && (closed || total > done)
+                        && !fetched.contains_key(id)
+                        && seen.insert(id.clone())
                 })
                 .take(TREE_LOOKUPS)
                 .map(|(id, total, closed)| {
@@ -351,11 +458,14 @@ impl Tracker {
                     ) else {
                         continue;
                     };
-                    let list = subs
+                    let mut list = subs
                         .get("nodes")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
+                    if !closed {
+                        list.retain(|s| is_open(s) || open_below(s));
+                    }
                     let total = subs
                         .get("totalCount")
                         .and_then(Value::as_u64)
@@ -433,36 +543,43 @@ impl Tracker {
         fetched
     }
 
-    /// The sub-issues of issue `id`, at level `depth` under an item, as `fetched` has them
-    /// (with their status on the board, from `statuses`), how many of its `total` it
-    /// leaves out, and how many of those are known to be closed.
+    /// The sub-issues of issue `id`, at level `depth` under an item (of at most
+    /// `max_depth`), as `fetched` has them (with their status on the board, from
+    /// `statuses`), how many of its `summary`'s (closed, all) it leaves out, and how many of
+    /// those are known to be closed.
     fn children(
         &self,
         id: &str,
-        total: u64,
+        summary: (u64, u64),
         depth: usize,
+        max_depth: usize,
         fetched: &SubIssuesRead,
         statuses: &HashMap<(String, u64), String>,
     ) -> (Vec<SubIssue>, u64, u64) {
-        let Some((list, count, every_open)) = fetched.get(id).filter(|_| depth <= TREE_DEPTH)
-        else {
-            return (Vec::new(), total, 0);
+        let (closed, total) = summary;
+        let Some((list, count, every_open)) = fetched.get(id).filter(|_| depth <= max_depth) else {
+            return (Vec::new(), total, if closed >= total { total } else { 0 });
         };
         let subs: Vec<SubIssue> = list
             .iter()
             .map(|v| {
                 let repo = self.other_repo(v);
                 let number = v.get("number").and_then(Value::as_u64).unwrap_or(0);
-                let total = v
-                    .pointer("/subIssuesSummary/total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let (children, more_children, more_closed) =
-                    match v.get("id").and_then(Value::as_str) {
-                        Some(id) => self.children(id, total, depth + 1, fetched, statuses),
-                        None => (Vec::new(), total, 0),
-                    };
+                let id = text_of(v, "id");
+                let summary = (
+                    v.pointer("/subIssuesSummary/completed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    v.pointer("/subIssuesSummary/total")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                let (children, more_children, more_closed) = match &id {
+                    Some(id) => self.children(id, summary, depth + 1, max_depth, fetched, statuses),
+                    None => (Vec::new(), summary.1, 0),
+                };
                 SubIssue {
+                    id,
                     number,
                     title: text_of(v, "title").unwrap_or_default(),
                     state: state_of(v).unwrap_or_default(),
@@ -596,6 +713,7 @@ impl Tracker {
                 "PullRequest" => "pull_request",
                 _ => "draft",
             },
+            id: text_of(v, "id"),
             number: v.get("number").and_then(Value::as_u64),
             title: v
                 .get("title")
@@ -656,11 +774,12 @@ impl Tracker {
             more_children: 0,
             more_closed: 0,
             needs: Vec::new(),
+            updated: text_of(v, "updatedAt"),
         }
     }
 }
 
-const ITEM_ISSUE: &str = "id number title url state body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
+const ITEM_ISSUE: &str = "id number title url state updatedAt body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
 
 /// The fields [`Tracker::items`] reads of an issue: with GitHub's blocked-by relationship
 /// (`blocked_by`), or without it where GitHub has none.
@@ -687,8 +806,206 @@ fn lacks_blocked_by(reply: &Reply) -> bool {
 const NO_BLOCKED_BY: &str = "This GitHub has no blocked-by relationship between issues, so \
                              what an item needs comes only from \"Needs #N\" in its text";
 
+/// What [`Tracker::read_items`] says, once, when GitHub can't filter a board's items.
+const NO_ITEM_FILTER: &str = "This GitHub can't filter a board's items, so every page of \
+                              them was read";
+
+/// Whether GitHub answered that a board's items take no filter (`query`).
+fn cant_filter_items(e: &anyhow::Error) -> bool {
+    let said = e.to_string();
+    said.contains("argument 'query'") && said.contains("doesn't accept")
+}
+
+/// How many items [`Tracker::read_items`] reads a page.
+const ITEM_PAGE: usize = 100;
+/// How many pages of items [`Tracker::items`] reads.
+const ITEM_PAGES: usize = 10;
+
+/// Which items [`Tracker::read_items`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemState {
+    /// The open ones.
+    Open,
+    /// The open ones first, then the rest: closed and merged (without a board, the closed
+    /// issues).
+    All,
+}
+
+/// What [`Tracker::read_items`] reads. The default is what [`Tracker::items`] lists: a
+/// board's every item (without a board, the open issues), with their sub-issues
+/// [`TREE_DEPTH`] levels down, closed ones too, in at most [`ITEM_PAGES`] pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemsRead {
+    /// Which items; none for the default's.
+    pub state: Option<ItemState>,
+    /// Whether closed sub-issues are read. Without them, an issue with no open sub-issue
+    /// isn't read, and a closed sub-issue is listed only while an open one is under it; the
+    /// others are counted (`more_children`, `more_closed`).
+    pub closed: bool,
+    /// How many levels of sub-issues are read under an item, 1 to [`TREE_DEPTH`].
+    pub depth: usize,
+    /// Only the items changed since then, on GitHub or on the board.
+    pub since: Option<DateTime<Utc>>,
+    /// Where to start: an earlier read's `next`, asked with the same `state` and `since`.
+    pub after: Option<String>,
+    /// How many pages to read at most.
+    pub pages: usize,
+}
+
+impl Default for ItemsRead {
+    fn default() -> Self {
+        ItemsRead {
+            state: None,
+            closed: true,
+            depth: TREE_DEPTH,
+            since: None,
+            after: None,
+            pages: ITEM_PAGES,
+        }
+    }
+}
+
+impl ItemsRead {
+    /// Whether it reads `item`, by when it changed.
+    fn wants(&self, item: &Item) -> bool {
+        match (self.since, item.updated.as_deref().and_then(time_of)) {
+            (Some(since), Some(updated)) => updated >= since,
+            _ => true,
+        }
+    }
+}
+
+/// The part of the items [`Tracker::read_items`] is reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The open items.
+    Open,
+    /// The rest, after the open ones.
+    Rest,
+    /// Every item of the board.
+    All,
+    /// Every item of the board, as GitHub gives them unfiltered: it can't filter them.
+    Every,
+}
+
+impl Phase {
+    const EACH: [Phase; 4] = [Phase::Open, Phase::Rest, Phase::All, Phase::Every];
+
+    fn name(self) -> &'static str {
+        match self {
+            Phase::Open => "open",
+            Phase::Rest => "rest",
+            Phase::All => "all",
+            Phase::Every => "every",
+        }
+    }
+
+    /// The filter GitHub reads a board's items with in this phase, for those changed since
+    /// `since`; none for every item. GitHub's filter takes a day, so it starts the day
+    /// before and [`ItemsRead::wants`] keeps those after the time.
+    fn filter(self, since: Option<DateTime<Utc>>) -> Option<String> {
+        let state = match self {
+            Phase::Open => Some("is:open".to_owned()),
+            Phase::Rest => Some("-is:open".to_owned()),
+            Phase::All => None,
+            Phase::Every => return None,
+        };
+        let since =
+            since.map(|t| format!("updated:>={}", (t - TimeDelta::days(1)).format("%Y-%m-%d")));
+        let filter: Vec<String> = state.into_iter().chain(since).collect();
+        (!filter.is_empty()).then(|| filter.join(" "))
+    }
+}
+
+/// Where [`Tracker::read_items`] goes on: its phase and GitHub's cursor in it (none for
+/// its first page). As text, `<phase>:<cursor>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ItemsCursor {
+    phase: Phase,
+    after: Option<String>,
+}
+
+impl ItemsCursor {
+    /// Where reading `read` starts, on a board or not.
+    fn first(read: &ItemsRead, board: bool) -> Self {
+        let phase = if board && read.state.is_none() {
+            Phase::All
+        } else {
+            Phase::Open
+        };
+        ItemsCursor { phase, after: None }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let not_one = || format!("{text:?} isn't where a read of the items stopped");
+        let (name, after) = text.split_once(':').with_context(not_one)?;
+        let phase = Phase::EACH
+            .into_iter()
+            .find(|p| p.name() == name)
+            .with_context(not_one)?;
+        Ok(ItemsCursor {
+            phase,
+            after: (!after.is_empty()).then(|| after.to_owned()),
+        })
+    }
+
+    /// Where reading `read` goes on after `page` (as GitHub gave it): its next page, else
+    /// the next phase's first, else nowhere.
+    fn after_page(&self, page: &Value, read: &ItemsRead) -> Option<Self> {
+        if let Some(after) = next_cursor(page) {
+            return Some(ItemsCursor {
+                phase: self.phase,
+                after: Some(after),
+            });
+        }
+        (self.phase == Phase::Open && read.state == Some(ItemState::All)).then_some(ItemsCursor {
+            phase: Phase::Rest,
+            after: None,
+        })
+    }
+}
+
+impl std::fmt::Display for ItemsCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.phase.name(),
+            self.after.as_deref().unwrap_or_default()
+        )
+    }
+}
+
+/// Time `text` (RFC 3339), if it is one.
+fn time_of(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// The later of times `a` and `b` (RFC 3339), as GitHub gave it.
+fn later(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    [a, b]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| Some((time_of(text)?, text)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, text)| text.to_owned())
+}
+
+/// Whether issue `s` has open sub-issues, by its sub-issue summary.
+fn open_below(s: &Value) -> bool {
+    let count = |key: &str| {
+        s.pointer(&format!("/subIssuesSummary/{key}"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    count("total") > count("completed")
+}
+
 /// How many levels of sub-issues [`Tracker::items`] lists under an item.
-const TREE_DEPTH: usize = 3;
+pub const TREE_DEPTH: usize = 3;
 /// What [`Tracker::sub_issue_levels`] read, by issue id: its listed sub-issues, how many it
 /// has, and whether every open one is listed.
 type SubIssuesRead = HashMap<String, (Vec<Value>, u64, bool)>;
@@ -873,6 +1190,8 @@ pub struct IssueDetail {
 pub struct Item {
     /// `issue`, `pull_request` or `draft`.
     pub kind: &'static str,
+    /// An issue's GitHub id, which [`Tracker::sub_issue_tree`] reads its tree by.
+    pub id: Option<String>,
     pub number: Option<u64>,
     pub title: String,
     pub url: Option<String>,
@@ -889,7 +1208,7 @@ pub struct Item {
     pub pull_requests: Vec<u64>,
     /// Its labels (an issue's), so a plan for it can take its kind.
     pub labels: Vec<String>,
-    /// An issue's sub-issues, [`TREE_DEPTH`] levels down.
+    /// An issue's sub-issues, as many levels down as it was read with ([`TREE_DEPTH`]).
     pub children: Vec<SubIssue>,
     /// How many of its sub-issues `children` leaves out.
     pub more_children: u64,
@@ -898,6 +1217,8 @@ pub struct Item {
     pub more_closed: u64,
     /// The issues an issue needs done first.
     pub needs: Vec<Need>,
+    /// When it last changed, on GitHub or on the board (RFC 3339), when GitHub said.
+    pub updated: Option<String>,
 }
 
 /// What [`Tracker::items`] found, and what it couldn't read (each said once).
@@ -905,11 +1226,26 @@ pub struct Item {
 pub struct Items {
     pub items: Vec<Item>,
     pub notes: Vec<String>,
+    /// Where the items after them start ([`ItemsRead::after`]); none after the last.
+    pub next: Option<String>,
+}
+
+/// An issue's sub-issue tree, as [`Tracker::sub_issue_tree`] reads it: its sub-issues,
+/// how many of them it leaves out and how many of those are closed (as an [`Item`]'s), and
+/// what it couldn't read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubIssueTree {
+    pub children: Vec<SubIssue>,
+    pub more_children: u64,
+    pub more_closed: u64,
+    pub notes: Vec<String>,
 }
 
 /// A sub-issue under an item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubIssue {
+    /// Its GitHub id, when it was read with it.
+    pub id: Option<String>,
     pub number: u64,
     pub title: String,
     /// `open` or `closed`.
@@ -1499,5 +1835,268 @@ mod tests {
                 json!(["I-acme/app-160"])
             ]
         );
+    }
+
+    /// Board item #1's sub-issues: #2 open, #3 closed, #4 closed with open #5 under it, and
+    /// #6 closed with closed #8 under it; item #7's are #9 and #10, both closed.
+    fn closed_and_open_tree(id: &str) -> Vec<Value> {
+        match id {
+            "I-acme/app-1" => vec![
+                gh_issue("acme/app", 2, true, 0, ""),
+                gh_issue("acme/app", 3, false, 0, ""),
+                gh_issue("acme/app", 4, false, 1, ""),
+                with_closed(gh_issue("acme/app", 6, false, 1, ""), 1),
+            ],
+            "I-acme/app-4" => vec![gh_issue("acme/app", 5, true, 0, "")],
+            "I-acme/app-6" => vec![gh_issue("acme/app", 8, false, 0, "")],
+            "I-acme/app-7" => vec![
+                gh_issue("acme/app", 9, false, 0, ""),
+                gh_issue("acme/app", 10, false, 0, ""),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_sub_issues_are_read_only_when_show_closed_is_on() {
+        let answer = |name: &str, query: &str, variables: &Value| match name {
+            "Items" => board_page(
+                vec![
+                    (
+                        Some("Todo"),
+                        with_closed(gh_issue("acme/app", 1, true, 4, ""), 2),
+                    ),
+                    (
+                        Some("Todo"),
+                        with_closed(gh_issue("acme/app", 7, true, 2, ""), 2),
+                    ),
+                ],
+                None,
+            ),
+            "SubIssues" => sub_issues_reply(query, variables, closed_and_open_tree),
+            other => panic!("unexpected query {other}"),
+        };
+        let ids = |asked: Vec<(String, Value)>| -> Vec<Value> {
+            asked.into_iter().map(|(_, v)| v["ids"].clone()).collect()
+        };
+
+        // Off: an issue whose sub-issues are all closed isn't read, and a closed sub-issue
+        // stays only while an open one is under it; the others are counted as closed.
+        let (api, tracker) = canned(true, answer).await;
+        let off = ItemsRead {
+            closed: false,
+            ..ItemsRead::default()
+        };
+        let found = tracker.read_items(&off).await.unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        let [epic, done] = &found.items[..] else {
+            panic!("{:?}", found.items);
+        };
+        assert_eq!(
+            outline(&epic.children, epic.more_children),
+            "#2 open -, #4 closed - [#5 open -], +2"
+        );
+        assert_eq!(epic.more_closed, 2);
+        assert_eq!(
+            (done.children.len(), done.more_children, done.more_closed),
+            (0, 2, 2)
+        );
+        assert_eq!(
+            ids(api.asked("SubIssues")),
+            [json!(["I-acme/app-1"]), json!(["I-acme/app-4"])]
+        );
+
+        // On: every sub-issue, and theirs.
+        let (api, tracker) = canned(true, answer).await;
+        let found = tracker.read_items(&ItemsRead::default()).await.unwrap();
+        let [epic, done] = &found.items[..] else {
+            panic!("{:?}", found.items);
+        };
+        assert_eq!(
+            outline(&epic.children, epic.more_children),
+            "#2 open -, #3 closed -, #4 closed - [#5 open -], #6 closed - [#8 closed -]"
+        );
+        assert_eq!(
+            outline(&done.children, done.more_children),
+            "#9 closed -, #10 closed -"
+        );
+        assert_eq!(
+            ids(api.asked("SubIssues")),
+            [
+                json!(["I-acme/app-1", "I-acme/app-7"]),
+                json!(["I-acme/app-4", "I-acme/app-6"])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_items_tree_past_the_first_level_is_read_when_it_is_opened() {
+        let (api, tracker) = canned(true, |name, query, variables| match name {
+            "Items" => board_page(
+                vec![(
+                    Some("Todo"),
+                    with_closed(gh_issue("acme/app", 1, true, 4, ""), 2),
+                )],
+                None,
+            ),
+            "SubIssues" if variables["ids"] == json!(["nothing"]) => json!({
+                "data": { "nodes": [null] },
+                "errors": [{ "message": "Could not resolve to a node with the global id of 'nothing'" }],
+            }),
+            "SubIssues" => sub_issues_reply(query, variables, closed_and_open_tree),
+            other => panic!("unexpected query {other}"),
+        })
+        .await;
+        let one = ItemsRead {
+            depth: 1,
+            closed: false,
+            ..ItemsRead::default()
+        };
+        let found = tracker.read_items(&one).await.unwrap();
+        let epic = &found.items[0];
+        // One level: #4 says how many it has, and the item its id, to read the rest by.
+        assert_eq!(
+            outline(&epic.children, epic.more_children),
+            "#2 open -, #4 closed - [+1], +2"
+        );
+        assert_eq!(epic.id.as_deref(), Some("I-acme/app-1"));
+        assert_eq!(epic.children[1].id.as_deref(), Some("I-acme/app-4"));
+        assert_eq!(api.asked("SubIssues").len(), 1);
+
+        let tree = tracker.sub_issue_tree("I-acme/app-1", false).await.unwrap();
+        assert_eq!(
+            outline(&tree.children, tree.more_children),
+            "#2 open -, #4 closed - [#5 open -], +2"
+        );
+        assert_eq!(tree.more_closed, 2);
+        let tree = tracker.sub_issue_tree("I-acme/app-1", true).await.unwrap();
+        assert_eq!(
+            outline(&tree.children, tree.more_children),
+            "#2 open -, #3 closed -, #4 closed - [#5 open -], #6 closed - [#8 closed -]"
+        );
+        // An id GitHub has no issue for says so.
+        let err = tracker.sub_issue_tree("nothing", true).await.unwrap_err();
+        assert!(err.to_string().contains("no issue"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn board_items_are_read_open_first_a_page_at_a_time_and_since_a_time() {
+        let changed = |mut v: Value, at: &str| {
+            v["updatedAt"] = json!(at);
+            v
+        };
+        let (api, tracker) = canned(true, move |name, _, variables| {
+            let after = variables["after"].as_str().unwrap_or_default();
+            match name {
+                // The open ones, on two pages.
+                "Items" => board_page(
+                    match after {
+                        "" => vec![(None, gh_issue("acme/app", 1, true, 0, ""))],
+                        "o2" => vec![(
+                            None,
+                            changed(gh_issue("acme/app", 2, true, 0, ""), "2026-12-08T09:00:00Z"),
+                        )],
+                        other => panic!("unexpected cursor {other}"),
+                    },
+                    after.is_empty().then_some("o2"),
+                ),
+                other => panic!("unexpected query {other}"),
+            }
+        })
+        .await;
+        let all = ItemsRead {
+            state: Some(ItemState::All),
+            pages: 1,
+            ..ItemsRead::default()
+        };
+        let first = tracker.read_items(&all).await.unwrap();
+        assert_eq!(first.items[0].number, Some(1));
+        assert_eq!(first.next.as_deref(), Some("open:o2"));
+        let second = tracker
+            .read_items(&ItemsRead {
+                after: first.next.clone(),
+                ..all.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.items[0].number, Some(2));
+        // The open ones done, the rest come next.
+        assert_eq!(second.next.as_deref(), Some("rest:"));
+        let asked = api.asked("Items");
+        assert!(
+            asked[0].0.contains(r#"after: $after, query: "is:open")"#),
+            "{}",
+            asked[0].0
+        );
+
+        let (api, tracker) = canned(true, move |name, query, _| match name {
+            "Items" => {
+                assert!(
+                    query.contains(r#"query: "-is:open updated:>=2026-12-07")"#),
+                    "{query}"
+                );
+                board_page(
+                    vec![
+                        (
+                            None,
+                            changed(
+                                gh_issue("acme/app", 3, false, 0, ""),
+                                "2026-12-08T09:00:00Z",
+                            ),
+                        ),
+                        (
+                            None,
+                            changed(
+                                gh_issue("acme/app", 4, false, 0, ""),
+                                "2026-12-07T23:00:00Z",
+                            ),
+                        ),
+                    ],
+                    None,
+                )
+            }
+            other => panic!("unexpected query {other}"),
+        })
+        .await;
+        let since = ItemsRead {
+            state: Some(ItemState::All),
+            since: time_of("2026-12-08T08:00:00Z"),
+            after: Some("rest:".into()),
+            ..ItemsRead::default()
+        };
+        let found = tracker.read_items(&since).await.unwrap();
+        // GitHub filters by the day; the items changed before the time are left out.
+        let numbers: Vec<_> = found.items.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [Some(3)]);
+        assert_eq!(
+            found.items[0].updated.as_deref(),
+            Some("2026-12-08T09:00:00Z")
+        );
+        assert_eq!(found.next, None);
+        assert_eq!(api.asked("Items").len(), 1);
+
+        // A GitHub that can't filter a board's items: every page, keeping the open ones.
+        let (api, tracker) = canned(true, |name, query, _| match name {
+            "Items" if query.contains("query:") => json!({ "errors": [{
+                "message": "Field 'items' doesn't accept argument 'query'" }] }),
+            "Items" => board_page(
+                vec![
+                    (None, gh_issue("acme/app", 5, true, 0, "")),
+                    (None, gh_issue("acme/app", 6, false, 0, "")),
+                ],
+                None,
+            ),
+            other => panic!("unexpected query {other}"),
+        })
+        .await;
+        let open = ItemsRead {
+            state: Some(ItemState::Open),
+            ..ItemsRead::default()
+        };
+        let found = tracker.read_items(&open).await.unwrap();
+        let numbers: Vec<_> = found.items.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [Some(5)]);
+        assert_eq!(found.notes, [NO_ITEM_FILTER]);
+        assert_eq!(api.asked("Items").len(), 2);
     }
 }

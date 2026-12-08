@@ -3510,7 +3510,7 @@
     {
       "id": "TRK-14",
       "area": "tracking",
-      "claim": "Board items (the web UI's Tracker card) says in one sentence how many items are open, and shows each item on one line: its number and title cut with an ellipsis (the full title in its tooltip), \"N of M done\" with a small progress bar, what it still needs and its actions. Its sub-issue tree (TRK-12) opens and closes under it with a labelled toggle (aria-expanded), and starts closed when it has more than 5 open sub-issues. The tree is nested lists three levels down of its open sub-issues; a closed one shows only where an open one sits under it, dimmed, and the tree says how many closed sub-issues it hides (\"N closed hidden\"). The Show closed sub-issues switch shows them all and is remembered in the browser. Each sub-issue is a link to it on GitHub (a new tab, said in its name, its title in its tooltip), reached by Tab in tree order, with its status on the board (else open, or closed) and its needs that are still open (\"needs #836\"; met needs are left out), and how many open sub-issues aren't shown (below the third level, or not read from GitHub). Items still open with every sub-issue done go in a last group, All sub-issues done (N), closed at first. A labelled filter box keeps the items and open sub-issues whose number or title matches, and the groups' counts and a status line follow it. The item's own facts say what it still needs. Plan it and Draft with a model… on the item's line work on its tree (TRK-13), and each open sub-issue has its own (TRK-15); a cycle is said in the item's row (role=alert), and an error reading the board in the dialog in the agent's words. Text is set with textContent, styles come from app.css classes and its theme tokens.",
+      "claim": "Board items (the web UI's Tracker card) says in one sentence how many items are open, and shows each item on one line: its number and title cut with an ellipsis (the full title in its tooltip), \"N of M done\" with a small progress bar, what it still needs and its actions. Its sub-issue tree (TRK-12) opens and closes under it with a labelled toggle (aria-expanded), and starts closed when it has more than 5 open sub-issues. The tree is nested lists three levels down of its open sub-issues; a closed one shows only where an open one sits under it, dimmed, and the tree says how many closed sub-issues it hides (\"N closed hidden\"). The Show closed sub-issues switch shows them all and is remembered in the browser. Each sub-issue is a link to it on GitHub (a new tab, said in its name, its title in its tooltip), reached by Tab in tree order, with its status on the board (else open, or closed) and its needs that are still open (\"needs #836\"; met needs are left out), and how many open sub-issues aren't shown (below the third level, or not read from GitHub). Items still open with every sub-issue done go in a last group, All sub-issues done (N), closed at first. A labelled filter box keeps the items and open sub-issues whose number or title matches, and the groups' counts and a status line follow it. The item's own facts say what it still needs. Plan it and Draft with a model… on the item's line work on its tree (TRK-13), and each open sub-issue has its own (TRK-15); a cycle is said in the item's row (role=alert), and an error reading the board above the list read last, which stays, in the agent's words. Text is set with textContent, styles come from app.css classes and its theme tokens.",
       "tests": [
         "ui::board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs"
       ]
@@ -3526,6 +3526,41 @@
               "ui::board_items_never_plan_work_a_plan_has_again"
             ]
           },
+    {
+      "id": "TRK-19",
+      "area": "tracking",
+      "claim": "GET /api/tracker/items reads the board as a cache needs it (src/tracker/items.rs); with no parameters it reads as before (TRK-12). state=open reads open items only, and state=all the open ones first, then the rest; pages=N reads N pages of 100 and after=<next> goes on from the answer's next (null after the last page); since=<RFC 3339 time> reads only the items updated since then; depth=1..3 sets how many levels of sub-issues are read. Closed sub-issues are read only when closed=true (Show closed sub-issues): otherwise the sub-issues of an issue with no open sub-issue aren't read, a closed one is kept only where an open one is under it, and the rest are counted (more_children, more_closed). Items carry their GitHub id and updated time, and sub-issues their id. GET /api/tracker/items/tree?id=&closed= reads one issue's sub-issues three levels down when the page opens it. Where GitHub refuses the board's items query filter, every page is read unfiltered, the server filters the items, and the notes say so.",
+      "tests": [
+        "lib::tracker::items::closed_sub_issues_are_read_only_when_show_closed_is_on",
+        "lib::tracker::items::an_items_tree_past_the_first_level_is_read_when_it_is_opened",
+        "lib::tracker::items::board_items_are_read_open_first_a_page_at_a_time_and_since_a_time"
+      ]
+    },
+    {
+      "id": "TRK-20",
+      "area": "tracking",
+      "claim": "GET /api/tracker/items answers at once from the board's items kept in memory (src/tracker/cache.rs), per profile, repository and project and per state, closed and depth, with read_at (when the read they come from started), without asking GitHub, and never waits for a refresh: one in progress is said with refreshing: true. Refreshes run in the background and read only the items updated since the last read (less 2 minutes), with TRK-19's reads: on refresh=true, when the items are over 60 s old, on a 60 s timer until they haven't been asked for in 10 minutes, and about 2 s after Proofkin files, plans or closes an issue or changes one on the board (src/tracker/issues.rs), and again right after a running one for changes made during it. An item closed since leaves the open list, the tree of the item a changed issue sits under is read again, sub-issues take their status from their own kept item, and every 30 minutes a refresh reads every item, as a since read can't see removed ones. A first load with nothing kept answers, after the first page or 20 s, with the items read so far and more: true, and the rest arrive in later answers;       one that reads nothing and fails answers the error, and a refresh's failure is said in refresh_error; a read whose task stops before it is done (a panic, or its runtime ending) says so there and leaves the items to the next read instead of refreshing for ever. since, after or pages read GitHub directly.",
+      "tests": [
+        "lib::tracker::cache::a_second_open_of_board_items_answers_from_the_cache_without_asking_github",
+        "lib::tracker::cache::a_refresh_after_an_issue_changes_brings_the_change",
+        "lib::tracker::cache::an_answer_from_the_cache_does_not_wait_for_a_refresh_in_progress",
+              "lib::tracker::cache::a_first_load_answers_with_items_before_the_last_page_is_read",
+              "lib::tracker::cache::a_read_that_stops_before_it_is_done_leaves_the_items_to_the_next_read"
+      ]
+    },
+    {
+      "id": "TRK-21",
+      "area": "tracking",
+      "claim": "Board items (ui/app/60-workiq.js) keeps its last list between opens and shows it at once, saying when it was read (\"Updated 3 minutes ago · refreshing…\", the time in its tooltip); while the agent says more pages are coming or a refresh is running, it asks again every 1.5 s and swaps in the new list, keeping what had focus, and closing the dialog stops asking. A first load with nothing kept says \"Loading board items…\", then shows the first page's items while more are coming (\"more items coming…\"). Neither the dialog nor the page behind it blanks while loading: the list stays while the switch or a refresh asks again, and errors show above it in the agent's words. The filter works on the items shown, at once and asking nothing, and on items that arrive later. Every request asks for closed sub-issues (closed=true) only while Show closed sub-issues is on. The list reads one level of sub-issues (TRK-19); an item's tree past it is read (GET /api/tracker/items/tree) when its toggle opens it or Show N more sub-issues is clicked, its sub-issues taking their status from their own board items, and Plan it and Draft with a model… read the item's whole tree before planning.",
+      "tests": [
+        "ui::board_items_first_load_shows_items_before_the_last_page_arrives",
+        "ui::board_items_second_open_shows_the_last_list_at_once_then_swaps_in_the_new_one",
+        "ui::board_items_never_blank_the_dialog_or_the_page_while_loading",
+        "ui::board_items_filter_what_is_shown_at_once",
+        "ui::board_items_read_a_sub_issue_tree_past_the_first_level_when_it_opens",
+        "ui::board_items_ask_for_closed_sub_issues_only_when_the_switch_is_on"
+      ]
+    },
     {
       "id": "REL-1",
       "area": "tracking",

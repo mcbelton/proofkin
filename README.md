@@ -5981,7 +5981,21 @@ when a run passes. An issue GitHub refuses to make is left out, and the run's tr
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status, and says how many items are
-open. Each item is one line: its number and title (cut with an ellipsis; the full title is
+open. It opens at once with the list it read last, which the agent keeps for each
+repository and board, and says when that list was read (*Updated 3 minutes ago ·
+refreshing…*, the time in its tooltip). The agent refreshes the list in the background,
+reading only the items changed since its last read: when you open the dialog and the list
+is more than a minute old, every minute while someone has looked at it in the last 10
+minutes, and a few seconds after Proofkin files, plans or closes an issue or changes one on
+the board. A refresh never holds up the dialog: it shows the list it has, then swaps in the
+new one when it arrives, keeping your place. Every 30 minutes a refresh reads every item
+again, as a read of changed items can't see removed ones, and changes made outside this
+agent show up with the timer. The first time, with no list kept, it shows items as each
+page of 100 arrives (*more items coming…*). The dialog and the page behind it never go
+blank while it loads, and an error shows above the list, which stays. It reads closed
+sub-issues from GitHub only while **Show closed sub-issues** is on, and one level of
+sub-issues at first: an item's deeper tree is read when you open it, or click *Show N more
+sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is one line: its number and title (cut with an ellipsis; the full title is
 in its tooltip), *N of M done* with a small progress bar, and its actions. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
@@ -5992,7 +6006,8 @@ a new tab) with its status on the board (else *open* or *closed*) and what it st
 needs, when it is on the board too (*needs #836*; needs already met are left out). Items
 still open with every sub-issue done go in a last group, **All sub-issues done (N)**,
 closed at first, so you can see what to close. **Filter** keeps the items and open
-sub-issues whose number or title has what you type, and the groups' counts follow it. The
+sub-issues whose number or title has what you type, at once, from the items shown, and the
+groups' counts follow it. The
 tracker reads every open sub-issue of an issue, past the first 50, up to GitHub's 100.
 The tree says how many open sub-issues it doesn't show, and the item's
 own line what it still needs. Tab walks the tree in order, and screen readers hear each list's
@@ -6057,6 +6072,10 @@ open sub-issue is listed; the rest are counted. It
 reads the sub-issues of at most 200 issues at each level, and lists at most 20 needs per
 item (100 looked up in all). Where GitHub has no *blocked by* relationship (an older GitHub
 Enterprise Server), needs come only from `Needs #N` lines, and the list says so once.
+The web UI's list asks for less: open items first, a page at a time, only those changed
+since its last read when it refreshes, one level of sub-issues, and closed ones only while
+**Show closed sub-issues** is on. It reads an item's deeper tree when you open it
+(`GET /api/tracker/items/tree`).
 
 GitHub sometimes answers a batch of board adds with an error after carrying out some or
 all of them (an HTTP 502), and a board whose **Auto-add sub-issues** workflow is on puts

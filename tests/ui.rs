@@ -15291,7 +15291,7 @@ fn board_items_cases(section: &str) {
 /// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
 /// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
 /// toggle. Plan it and Draft with a model… on the item's line work on the tree; a cycle
-/// shows in its row and an error in the dialog.
+/// shows in its row and an error over the list read last, which stays.
 #[test]
 fn board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs() {
     board_items_cases("shown");
@@ -15318,6 +15318,52 @@ fn board_items_plan_a_parent_only_when_its_open_sub_issues_are_one_unit() {
 #[test]
 fn board_items_never_plan_work_a_plan_has_again() {
     board_items_cases("claims");
+}
+
+/// On a first load with nothing kept, Board items shows the first page's items as soon as
+/// the agent answers that more are coming, says so, and asks again until the last page is
+/// read; closing the dialog stops asking.
+#[test]
+fn board_items_first_load_shows_items_before_the_last_page_arrives() {
+    board_items_cases("pages");
+}
+
+/// A second open of Board items shows the list kept from the last at once, with when it was
+/// read ("Updated 3 minutes ago · refreshing…", its time in the tooltip), keeps asking while
+/// the agent refreshes, then swaps in the new list, keeping what had focus.
+#[test]
+fn board_items_second_open_shows_the_last_list_at_once_then_swaps_in_the_new_one() {
+    board_items_cases("kept");
+}
+
+/// Neither Board items nor the page behind it blanks while loading: a first load says it is
+/// loading, the list stays while the switch or a refresh asks again, and errors show above
+/// it in the agent's words.
+#[test]
+fn board_items_never_blank_the_dialog_or_the_page_while_loading() {
+    board_items_cases("blank");
+}
+
+/// Board items' filter works on the items shown, at once and asking nothing, while pages
+/// still arrive; the items that come later are filtered the same.
+#[test]
+fn board_items_filter_what_is_shown_at_once() {
+    board_items_cases("filter");
+}
+
+/// Board items reads one level of sub-issues, and an item's tree past it only when it opens
+/// (its toggle or Show N more sub-issues), its sub-issues' status from their board items;
+/// Plan it on such an item reads its whole tree first.
+#[test]
+fn board_items_read_a_sub_issue_tree_past_the_first_level_when_it_opens() {
+    board_items_cases("trees");
+}
+
+/// Board items asks for closed sub-issues, in its list and in the trees it reads, only while
+/// Show closed sub-issues is on.
+#[test]
+fn board_items_ask_for_closed_sub_issues_only_when_the_switch_is_on() {
+    board_items_cases("closed");
 }
 
 /// Runs one section of the plan colors' cases (tests/plan_colors.test.cjs) in node, which

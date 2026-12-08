@@ -1435,6 +1435,9 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-items-filter { flex: 1 1 16rem; }
 .tracker-items-filter input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
 #tracker-items-status { margin: 0 0 4px; }
+#tracker-items-fresh { margin-top: 0; }
+#tracker-items-fresh:empty, #tracker-items-error:empty { display: none; }
+#tracker-items-error { margin: 0 0 4px; }
 .list li.tracker-item { display: block; padding: 4px 8px; border: 1px solid var(--border); background: var(--surface); }
 .tracker-item p { margin: 2px 0 0; }
 /* An item on one line: its toggle, its title cut with an ellipsis, its progress, facts and actions. */
