@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-STATE-HOLDS-1477",
+      "area": "lead sessions",
+      "claim": "The lead's state read tool says on each waiting plan's line what holds it (issue #1477). A plan its wait: lines hold names each issue and plan it waits for, with whether it is still open as the boss last found it (#15 (open), plan 21 (not finished)), or, once it closed otherwise or failed, that it needs the owner and why: a plan held by wait: #N is waiting for #N (open), never running. A wait GitHub couldn't be asked about says so, and why, not that it is open. A paused plan says paused, by whom and since when, running or not, and names its steps paused on their own. A plan whose run stopped and resumes on its own waits, with when its resume is due, which try it is, its run and why it stopped; a stopped run whose plan's steps aren't kept any more gets a line of its own. The plans kept with run_plan_after and the live checks kept with upgrade_peers follow among the plans waiting, the latest first, each with what it waits for and the session that kept it and when (live checks: until when). Each is listed once: state has no other list of them. get_plan gives each plan the line state gives it.",
+      "tests": [
+        "lib::ui::develop::reads::a_plan_held_by_wait_lines_is_waiting_for_each_and_a_paused_plan_says_paused",
+        "lib::ui::develop::reads::state_lists_kept_plans_and_runs_resuming_on_their_own_among_the_waiting_once_each",
+        "lib::ui::develop::reads::state_lists_every_plan_running_then_waiting_then_the_latest_ended_a_line_each"
+      ]
+    }
+  ]
+}

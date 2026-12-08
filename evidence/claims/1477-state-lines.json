@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-STATE-LINES-1477",
+      "area": "lead sessions",
+      "claim": "The lead's state read tool gives each plan in a line, with its id, title, issue and state, and lists none of its steps but those running and those waiting for more than the steps before them, which get_plan gives in full (issue #1477). It never leaves out a plan that runs or waits, however many plans there are: first every plan running (one of its steps has started, or asks a person to approve it), each with its steps running, where they run and their progress in short; then every plan none of whose steps has started, such as one its wait: lines hold, as waiting and never running; last the latest 10 plans that ended. Under its line, a plan lists its steps that wait for their peer (paused, offline, upgrading or with its queue full), a free folder or a person to approve it, each in a short line with what it waits for, so a plan held that way says what holds it. Each peer is a line too: its name and providers, its free slots of its slots, its running and queued tasks, and why it is paused. With 11 plans of 7 steps each, two of them held by wait: lines, its answer stays under 2,500 characters.",
+      "tests": [
+        "lib::ui::develop::reads::state_lists_every_plan_running_then_waiting_then_the_latest_ended_a_line_each",
+        "lib::ui::develop::reads::state_lists_under_each_plan_its_steps_waiting_for_their_peer_or_a_free_folder",
+        "lib::ui::develop::reads::a_peer_is_a_line_with_its_providers_free_slots_and_pause",
+        "lib::ui::develop::reads::get_plan_gives_one_plans_line_and_steps_only_while_state_stays_short"
+      ]
+    }
+  ]
+}
