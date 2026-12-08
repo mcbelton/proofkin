@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PR-ALREADY-FIXED-AFTER-COMMENT-1388",
+      "area": "plans",
+      "claim": "A review round's already_fixed answer resolves a person's thread only when the commit it names is on the pull request's branch and came after the thread's latest comment from a person: the step reads each comment's originalCommit from GitHub, shows it to the model, and accepts the answer only when the named commit isn't that commit or one of its ancestors. An answer naming the commit the person commented on, or an older one, counts as declined: its reply says the commit predates the comment, the thread stays open for a person or the boss's delegated judgment, and the step's proofkin status fails. A commit that came after the comment still shows the thread fixed and resolves it (issue #1388).",
+      "tests": [
+        "pull_reviews::an_already_fixed_answer_naming_the_commit_a_person_commented_on_is_declined",
+        "pull_reviews::a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_branch"
+      ]
+    }
+  ]
+}

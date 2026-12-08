@@ -1555,21 +1555,41 @@ impl Worktree {
     /// that commit is `head` or one of its ancestors: on the branch whose head is `head`.
     /// None when `named` isn't a commit id or names no commit (or more than one) here.
     pub(crate) async fn commit_on(&self, named: &str, head: &str) -> Result<Option<String>> {
-        if !(4..=64).contains(&named.len()) || !named.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(full) = self.full_commit(named).await else {
             return Ok(None);
+        };
+        Ok(self.is_ancestor(&full, head).await?.then_some(full))
+    }
+
+    /// Whether `commit`, a full commit id, came after `earlier`, a full or abbreviated
+    /// commit id: it isn't `earlier` or one of its ancestors. None when `earlier` isn't a
+    /// commit id or names no commit (or more than one) here.
+    pub(crate) async fn came_after(&self, commit: &str, earlier: &str) -> Result<Option<bool>> {
+        let Some(earlier) = self.full_commit(earlier).await else {
+            return Ok(None);
+        };
+        Ok(Some(!self.is_ancestor(commit, &earlier).await?))
+    }
+
+    /// The full id of the commit that `named`, a full or abbreviated commit id, names here.
+    async fn full_commit(&self, named: &str) -> Option<String> {
+        if !(4..=64).contains(&named.len()) || !named.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
         let commit = format!("{named}^{{commit}}");
-        let Ok(full) = git(
+        let full = git(
             &self.path,
             &self.hooks,
             &["rev-parse", "--verify", "--quiet", &commit],
         )
         .await
-        else {
-            return Ok(None);
-        };
-        let full = full.trim().to_owned();
-        let args = ["merge-base", "--is-ancestor", full.as_str(), head];
+        .ok()?;
+        Some(full.trim().to_owned())
+    }
+
+    /// Whether commit `ancestor` is `commit` or one of its ancestors.
+    async fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
+        let args = ["merge-base", "--is-ancestor", ancestor, commit];
         let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
         cmd.kill_on_drop(true);
         let out = cmd
@@ -1577,8 +1597,8 @@ impl Worktree {
             .await
             .context("running git (is it installed and on PATH?)")?;
         match out.status.code() {
-            Some(0) => Ok(Some(full)),
-            Some(1) => Ok(None),
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
             _ => bail!(
                 "git merge-base failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()

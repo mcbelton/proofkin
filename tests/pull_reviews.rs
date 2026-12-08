@@ -227,7 +227,7 @@ impl Executor for Reviewer {
                 "fix" | "second" | "third" => "fixed",
                 // Its change breaks the folder's check: the round's checks fail it.
                 "breaks" if attempt == 1 => "fixed",
-                "already" | "stale" => "already_fixed",
+                "already" | "stale" | "predates" => "already_fixed",
                 "redo" if attempt > 1 => {
                     let last = thread["comments"].as_array().unwrap().last().unwrap();
                     assert!(
@@ -255,6 +255,11 @@ impl Executor for Reviewer {
                 }
                 "stale" => {
                     answer["commit"] = json!(NOT_ON_BRANCH);
+                    answer["check"] = json!(CHECK);
+                }
+                // The commit the person commented on, as the prompt shows it.
+                "predates" => {
+                    answer["commit"] = thread["comments"][0]["originalCommit"]["oid"].clone();
                     answer["check"] = json!(CHECK);
                 }
                 "breaks" if attempt > 1 => {
@@ -6673,10 +6678,10 @@ const NOT_ON_BRANCH: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// Issue #1388: a round resolves a person's thread only when it pushed a fix for it, or when
 /// the commit its answer names (with the check that proves it) is on the pull request's
-/// branch. Then the thread no longer counts as declined: with nothing else for a person, the
-/// step's status is success and the pull request is ready, with no new commit. An answer
-/// naming a commit that isn't on the branch is declined: its thread stays open and the
-/// status fails until a person or the boss decides.
+/// branch and came after the person's comment. Then the thread no longer counts as declined:
+/// with nothing else for a person, the step's status is success and the pull request is
+/// ready, with no new commit. An answer naming a commit that isn't on the branch is declined:
+/// its thread stays open and the status fails until a person or the boss decides.
 #[test]
 fn a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_branch() {
     with_fake_gh(
@@ -6688,6 +6693,10 @@ fn a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_bra
                     threads.push(thread("stale", "maintainer", "User"));
                 }
                 let mut f = Fixture::new(gh, Mode::Replies, threads).await;
+                // The person commented before the signed work, on its parent: the signed
+                // commit the answer names came after the comment.
+                f.state["threads"][0]["comments"][0]["originalCommit"] =
+                    json!({"oid": f.reviewer.initial});
                 f.state["mergeStateStatus"] = json!("CLEAN");
                 f.save();
                 let run = f.start();
@@ -6739,6 +6748,59 @@ fn a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_bra
                 }
                 f.shutdown().await;
             }
+        },
+    );
+}
+
+/// Issue #1388: an already_fixed answer that names the commit a person commented on doesn't
+/// show their thread fixed, though that commit is on the branch: a person's thread is never
+/// resolved as it is. The answer counts as declined, its reply says the commit predates the
+/// comment, the thread stays open and the step's status fails until a person or the boss
+/// decides.
+#[test]
+fn an_already_fixed_answer_naming_the_commit_a_person_commented_on_is_declined() {
+    with_fake_gh(
+        "an_already_fixed_answer_naming_the_commit_a_person_commented_on_is_declined",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![thread("predates", "writer", "User")],
+            )
+            .await;
+            // The person commented on the signed work, the branch's head.
+            f.state["threads"][0]["comments"][0]["originalCommit"] = json!({"oid": f.signed});
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let run = f.start();
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed, "no new commit");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["id"], "predates");
+            let body = replies[0]["body"].as_str().unwrap();
+            assert!(body.starts_with("Not changed: Reviewed."), "{body}");
+            let predates = format!("(commit `{}` predates the comment)", f.signed);
+            assert!(body.contains(&predates), "{body}");
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(summary.contains("0 fixed, 1 declined"), "{summary}");
+            assert!(summary.contains("Declined: `README.md:1`."), "{summary}");
+            let status = f.calls("CommitStatus").last().cloned().unwrap();
+            assert_eq!(status["commit"], f.signed);
+            assert_eq!(status["state"], "failure");
+            assert!(
+                status["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(DECLINED_STATUS),
+                "{status}"
+            );
+            assert!(f.ready_comments().is_empty());
+            f.finish(run, true).await;
+            f.shutdown().await;
         },
     );
 }
@@ -6823,6 +6885,9 @@ fn address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_op
             f.rebind_boss_keeping_steps().await;
             f.state["permissions"]["boss"] = json!("admin");
             f.state["mergeStateStatus"] = json!("CLEAN");
+            // The person commented on `already` before the signed work, which came after.
+            f.state["threads"][1]["comments"][0]["originalCommit"] =
+                json!({"oid": f.reviewer.initial});
             // Three earlier rounds: its automatic rounds are used up.
             f.state["conversation"] = json!(
                 (1..=3)

@@ -3979,11 +3979,15 @@ ship after ok pr @alice:shop
   `already_fixed` (naming the commit on the branch that fixed the cause and the check that
   proves it) or `declined` (with its reasons and evidence). The step enforces this where it
   applies the answer: a person's thread is resolved only for a pushed, checked fix, or when
-  the commit the answer names is on the pull request's branch (the reply says `Already fixed
-  in <sha>, as <check> shows`). An answer naming a commit that isn't on the branch counts as
-  declined (`Not changed: … (commit <sha> isn't on this branch)`) and its thread stays open for
-  a person or the boss's delegated judgment. Threads shown already fixed don't count as
-  declined, so the step's `proofkin` status is success without a new commit.
+  the commit the answer names is on the pull request's branch and came after the thread's
+  latest comment from a person, so isn't the commit GitHub says they commented on (its
+  `originalCommit`, which the model sees) or an older one (the reply says `Already fixed in
+  <sha>, as <check> shows`). Any other `already_fixed` answer counts as declined, saying why:
+  `Not changed: … (commit <sha> isn't on this branch)`, `… predates the comment)`, or `… isn't
+  shown to come after the comment)` when GitHub doesn't report the comment's commit or the
+  clone lacks it. Its thread stays open for a person or the boss's delegated judgment.
+  Threads shown already fixed don't count as declined, so the step's `proofkin` status is
+  success without a new commit.
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
   go on by itself (it waits for a person, for example for threads a round declined; its rounds
   are used up or stopped; or the boss's judgment of a decline failed), its card offers

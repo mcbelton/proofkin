@@ -59,6 +59,35 @@ fn paused_note(dropped: Option<&str>) -> String {
     }
 }
 
+/// Whether `named`, the commit an already_fixed answer for `thread` names, shows the thread
+/// fixed (#1388): its full id when it is on the branch whose head is `head` and came after
+/// the thread's latest comment from a person, not the commit they commented on or one of
+/// its ancestors. Otherwise why not, for the reply: the answer counts as declined.
+async fn shown_fixed(
+    wt: &Worktree,
+    thread: &ReviewThread,
+    named: &str,
+    head: &str,
+) -> Result<Result<String, &'static str>> {
+    let Some(commit) = wt.commit_on(named, head).await? else {
+        return Ok(Err("isn't on this branch"));
+    };
+    // A thread of Copilot code review's that no person answered.
+    let Some(comment) = thread.person_comment() else {
+        return Ok(Ok(commit));
+    };
+    let after = match comment.original_commit() {
+        Some(commented_on) => wt.came_after(&commit, commented_on).await?,
+        None => None,
+    };
+    Ok(match after {
+        Some(true) => Ok(commit),
+        Some(false) => Err("predates the comment"),
+        // GitHub didn't say which commit the comment was made on, or it isn't in this clone.
+        None => Err("isn't shown to come after the comment"),
+    })
+}
+
 impl Inner {
     /// Runs pull request step `task` from `from` (see [`crate::pulls`]): opens the pull
     /// request from the branch an earlier task of `from`'s committed to in this folder (or
@@ -1937,16 +1966,22 @@ impl Inner {
             .iter()
             .filter(|a| a.answer == Decision::Fixed)
             .count();
-        // A thread counts as already fixed only if the commit its answer names is on the
-        // pull request's branch; otherwise it is declined and stays open for a person.
+        // A thread counts as already fixed only if the commit its answer names is on the pull
+        // request's branch and came after the thread's latest comment from a person;
+        // otherwise it is declined, saying why, and stays open for a person.
         let mut shown = Vec::with_capacity(result.answers.len());
-        for answer in &result.answers {
+        for (thread, answer) in threads.iter().zip(&result.answers) {
             shown.push(match answer.answer {
-                Decision::AlreadyFixed => wt.commit_on(answer.named_commit(), &tip.commit).await?,
+                Decision::AlreadyFixed => {
+                    Some(shown_fixed(&wt, thread, answer.named_commit(), &tip.commit).await?)
+                }
                 Decision::Fixed | Decision::Declined => None,
             });
         }
-        let already_count = shown.iter().flatten().count();
+        let already_count = shown
+            .iter()
+            .filter(|shown| matches!(shown, Some(Ok(_))))
+            .count();
         let declined_count = result.answers.len() - fixed_count - already_count;
         let addressed = if already_count == 0 {
             format!("Addressed review comments: {fixed_count} fixed, {declined_count} declined")
@@ -1982,7 +2017,8 @@ impl Inner {
         for ((thread, answer), shown) in threads.iter().zip(result.answers).zip(shown) {
             let location = thread.location();
             let reply = answer.reply.trim();
-            // A person's thread is resolved only for a pushed fix or a commit on the branch.
+            // A person's thread is resolved only for a pushed fix or a commit on the branch
+            // that came after their comment.
             let (body, resolve) = match (answer.answer, shown) {
                 (Decision::Fixed, _) => {
                     fixed.push(location);
@@ -1994,7 +2030,7 @@ impl Inner {
                         .collect();
                     (format!("Fixed in `{short}`: {reply}"), true)
                 }
-                (Decision::AlreadyFixed, Some(on_branch)) => {
+                (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
                     already.push(location);
                     let check = answer
                         .check
@@ -2010,21 +2046,15 @@ impl Inner {
                         true,
                     )
                 }
-                (Decision::AlreadyFixed, None) => {
+                (_, not_shown) => {
                     declined.push(location);
                     declined_human |= !thread.copilot;
-                    (
-                        format!(
-                            "Not changed: {reply} (commit `{}` isn't on this branch)",
-                            answer.named_commit()
-                        ),
-                        thread.copilot,
-                    )
-                }
-                (Decision::Declined, _) => {
-                    declined.push(location);
-                    declined_human |= !thread.copilot;
-                    (format!("Not changed: {reply}"), thread.copilot)
+                    // An already_fixed answer whose commit doesn't show the thread fixed.
+                    let why = match not_shown {
+                        Some(Err(why)) => format!(" (commit `{}` {why})", answer.named_commit()),
+                        _ => String::new(),
+                    };
+                    (format!("Not changed: {reply}{why}"), thread.copilot)
                 }
             };
             let body = crate::redact::redact(&body).0;
