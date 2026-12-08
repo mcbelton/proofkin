@@ -827,7 +827,11 @@ cat answer.json
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", test, "--nocapture"]);
+    child
+        .args(["--exact", test, "--nocapture"])
+        // The test thread there gets 16 MiB, not 2: its runtime polls the boss's plan runs
+        // on it, whose futures are large in debug builds, as in pull_reviews.rs (#1519).
+        .env("RUST_MIN_STACK", "16777216");
     let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         .output()
         .unwrap();
