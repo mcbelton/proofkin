@@ -1599,6 +1599,34 @@ impl Fixture {
         self.run_merge_plan(&lines, ctx)
     }
 
+    /// Runs a plan of the signed work `impl` and `steps`, among them the pull request step
+    /// `ship`, resumed with `ship`'s pull request #7 open and no peer to take it over: the boss
+    /// watches it without its peer, and merges it on its own once it's ready.
+    fn unattended_merge_plan(&mut self, steps: &[&str]) -> MergePlan {
+        let profile = self.queue_profile(PlanMergeQueue::Strict);
+        let mut ctx = RunContext {
+            owner_profile: Some(profile),
+            run_id: Some("boss-merge-test".into()),
+            ..RunContext::default()
+        };
+        let pull = json!({
+            "request": {
+                "pull": {"number": 7, "url": "https://github.com/acme/app/pull/7"},
+                "signed": self.signed_work,
+                "from": "worker",
+                "why": "worker was gone",
+            },
+            "repo": {"host": "github.com", "slug": "acme/app"},
+            "on_boss": true,
+        });
+        ctx.resume
+            .pulls
+            .insert("ship".into(), serde_json::from_value(pull).unwrap());
+        let mut lines = vec!["track: off", "impl @worker:app Signed work"];
+        lines.extend_from_slice(steps);
+        self.run_merge_plan(&lines, ctx)
+    }
+
     fn run_merge_plan(&self, lines: &[&str], mut ctx: RunContext) -> MergePlan {
         let plan = Plan::parse(&lines.join("\n")).unwrap();
         ctx.resume.finished.insert(
@@ -2006,6 +2034,123 @@ fn signoffs_before_or_alongside_a_pull_request_step_hold_its_merge_and_its_note_
             run.says("merges it once it's green").await;
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1517: a pull request the boss watches without its peer, here in a run resumed with
+/// it open, doesn't wait for a sign-off that runs after its step either: the boss merges it
+/// once it's ready, and the sign-off then starts.
+#[test]
+fn an_unattended_pull_request_merges_before_the_signoffs_that_run_after_its_step() {
+    with_fake_gh(
+        "an_unattended_pull_request_merges_before_the_signoffs_that_run_after_its_step",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let run = f.unattended_merge_plan(&[
+                "ship after impl pr @worker:app update=off comments=off ci=off",
+                "ok after ship approve @me Sign off on the merged work",
+            ]);
+            run.says("the boss is watching for merging only because worker was gone")
+                .await;
+            wait_for("the sign-off after the merge", || {
+                !f.boss.approvals().is_empty()
+            })
+            .await;
+            // The boss merged it on its own first: only then did the sign-off after it start.
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.waiting != Some(Waiting::Signoff)),
+                "no sign-off held the merge"
+            );
+            let approvals = f.boss.approvals();
+            assert_eq!(approvals.len(), 1, "{approvals:?}");
+            assert_eq!(approvals[0].title, "Plan step ok");
+            f.boss
+                .answer_approval(approvals[0].id, true, "Merged as it should be")
+                .await
+                .unwrap();
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1517: in the same unattended watch, a sign-off that doesn't run after the pull
+/// request step still holds its merge until it is approved: one before it (the boss watches
+/// the pull request only once it is), and one alongside it, which the step's note names while
+/// the pull request is ready. Once that one is approved, the boss merges it at once: the
+/// approval wakes the watch, whose next look at GitHub is an hour away while the token's rate
+/// limit runs low.
+#[test]
+fn an_unattended_pull_request_waits_for_signoffs_before_or_alongside_its_step_and_names_them() {
+    with_fake_gh(
+        "an_unattended_pull_request_waits_for_signoffs_before_or_alongside_its_step_and_names_them",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let run = f.unattended_merge_plan(&[
+                "ok after impl approve @me Sign off before the pull request",
+                "ship after ok pr @worker:app update=off comments=off ci=off",
+                "along after impl approve @me Sign off alongside the pull request",
+            ]);
+            let signoff = |step: &str| {
+                let title = format!("Plan step {step}");
+                let found = f.boss.approvals().into_iter().find(|a| a.title == title);
+                found.map(|a| a.id)
+            };
+            wait_for("both sign-offs", || {
+                signoff("ok").is_some() && signoff("along").is_some()
+            })
+            .await;
+            // The boss watches the pull request only once the sign-off before it is approved.
+            assert!(run.updates.lock().unwrap().is_empty());
+            // One call left on the boss's token until it resets in an hour: the watch looks at
+            // GitHub again only then (#1212), unless something wakes it.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let low = proofkin::github::rate_limit::RateLimit {
+                resource: "graphql".into(),
+                limit: 5_000,
+                remaining: 1,
+                reset: now + 3_600,
+            };
+            proofkin::github::rate_limit::note("github.com", "boss", low);
+            f.boss
+                .answer_approval(signoff("ok").unwrap(), true, "Go on")
+                .await
+                .unwrap();
+            // Ready, it waits for the sign-off alongside it, and says so.
+            run.says("ready to merge once sign-off `along` is approved")
+                .await;
+            assert!(f.calls("MergeAttempt").is_empty(), "the boss waits for it");
+            f.boss
+                .answer_approval(signoff("along").unwrap(), true, "Merge it")
+                .await
+                .unwrap();
+            // Woken by the approval, it merges long before that, within the test's wait.
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             f.shutdown().await;

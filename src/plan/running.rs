@@ -1,7 +1,7 @@
 //! Running a plan: starting it, and the run loop that sends its steps, waits for their results
 //! and keeps what each step waits for meanwhile.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -793,7 +793,9 @@ pub(crate) async fn run_plan_reporting(
     let mut peer_reviewing = peer_reviews::PeerReviews::default();
     // Peers that approve pull requests for this agent approve the plan's (#1128).
     let mut peer_approving = peer_approvals::PeerApprovals::default();
-    let (approvals, approved) = tokio::sync::watch::channel(false);
+    // Which of the plan's sign-offs are approved, for the pull requests the boss watches
+    // without their peers: each waits for those that hold its merge (#1510).
+    let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
@@ -1043,12 +1045,14 @@ pub(crate) async fn run_plan_reporting(
                     let pull = pull.clone();
                     let approved = approved.clone();
                     let record_checks = record_pull_request_checks && plan.claims.is_empty();
-                    approvals.send_replace(merges::all_approved(plan, &states));
+                    merges::send_approved(&approvals, plan, &states);
+                    let plan = plan.clone();
                     running.spawn(async move {
                         let pauses = ctx.pauses.clone();
                         let work = merges::watch_without_peer(
                             &agent,
                             &ctx,
+                            &plan,
                             &step,
                             &pull,
                             sent,
@@ -2031,7 +2035,7 @@ pub(crate) async fn run_plan_reporting(
             }
         }
         if !ctx.resume.pulls.is_empty() {
-            approvals.send_replace(merges::all_approved(plan, &states));
+            merges::send_approved(&approvals, plan, &states);
         }
         tokio::select! {
             biased;
