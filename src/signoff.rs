@@ -19,7 +19,7 @@ use crate::llm::{
 use crate::models::{EFFORTS, fit_effort};
 use crate::plan::{StepState, cut_text};
 use crate::profile::Profile;
-use crate::pulls::reviews::{DeclineAnswer, ReviewThread, decline_answers};
+use crate::pulls::reviews::{DeclineAnswer, NoAnswers, ReviewThread, decline_answers};
 use crate::signoff_changes::signed_patch;
 use crate::worktree::MAX_PATCH_BYTES;
 
@@ -299,35 +299,92 @@ pub(crate) async fn review_declines(
     }
     let folder = EmptyFolder::new()?;
     let started = SystemTime::now();
-    let mut task = review_task(&profile, guard(&prompt))?;
+    let mut run = DeclineRun {
+        task: review_task(&profile, guard(&prompt))?,
+        threads,
+        model: None,
+        usage: None,
+    };
     let ctx = TaskContext::for_review(folder.path());
-    let result = with_review_model(
+    let answers = with_review_model(
         profile,
         executor,
-        task.provider,
-        &mut task,
+        run.task.provider,
+        &mut run,
         &ctx,
-        |executor, task, ctx| {
-            Box::pin(async move {
-                if task.effort.is_none() {
-                    task.effort = review_effort(executor, task).await;
-                }
-                executor.execute(task, ctx).await
-            })
-        },
+        |executor, run, ctx| Box::pin(run.ask(executor, ctx)),
     )
     .await;
-    let model = result.as_ref().ok().and_then(|ran| ran.model.clone());
-    let usage = result.as_ref().ok().and_then(|ran| ran.usage.clone());
     Ok(DeclineVerdict {
-        answers: result.and_then(|ran| decline_answers(&ran.output, threads)),
-        model: model
-            .or_else(|| task.model.clone())
+        answers,
+        model: run
+            .model
+            .or_else(|| run.task.model.clone())
             .unwrap_or_else(|| "default model".to_owned()),
-        task,
+        task: run.task,
         started,
-        usage,
+        usage: run.usage,
     })
+}
+
+/// How many times the boss asks its model to review declines, when its answers can't be read.
+const DECLINE_ATTEMPTS: usize = 2;
+
+struct DeclineRun<'t> {
+    task: LlmTask,
+    threads: &'t [&'t ReviewThread],
+    model: Option<String>,
+    usage: Option<Usage>,
+}
+
+impl DeclineRun<'_> {
+    /// The model's decisions on the declined threads. After a malformed answer (one it can't
+    /// read, or that doesn't answer each thread exactly once), it asks the model again, saying
+    /// what was wrong, before it leaves the declines to a person.
+    async fn ask(
+        &mut self,
+        executor: &dyn Executor,
+        ctx: &TaskContext,
+    ) -> Result<Vec<DeclineAnswer>> {
+        if self.task.effort.is_none() {
+            self.task.effort = review_effort(executor, &self.task).await;
+        }
+        let asked = self.task.prompt.clone();
+        let mut attempt = 1;
+        loop {
+            let ran = executor.execute(&self.task, ctx).await?;
+            self.model = ran.model.clone().or_else(|| self.model.take());
+            self.usage = Usage::sum(self.usage.iter().chain(ran.usage.iter()));
+            match decline_answers(&ran.output, self.threads) {
+                Err(error) if attempt < DECLINE_ATTEMPTS && !error.is::<NoAnswers>() => {
+                    attempt += 1;
+                    self.task.prompt = decline_retry_prompt(&asked, &error);
+                }
+                answers => return answers,
+            }
+        }
+    }
+}
+
+/// The decline review's prompt `asked` again, after an answer that failed with `error`.
+fn decline_retry_prompt(asked: &str, error: &anyhow::Error) -> String {
+    let why = crate::redact::redact(&format!("{error:#}")).0;
+    let why: String = crate::runs::one_line(&why)
+        .chars()
+        .take(MAX_REASON_CHARS)
+        .collect();
+    let note = format!(
+        "Your previous answer couldn't be used: {why}. Answer again: return only the JSON list, \
+         with exactly one decision for each thread's id.\n\n"
+    );
+    let offset = if asked.starts_with(DIRECTIVE) {
+        DIRECTIVE.len()
+    } else {
+        0
+    };
+    let mut prompt = asked.to_owned();
+    prompt.insert_str(offset, &note);
+    prompt
 }
 
 fn review_task(profile: &Profile, prompt: String) -> Result<LlmTask> {

@@ -104,7 +104,7 @@ impl PullTask<'_> {
         let fixed = answers.iter().any(|a| a.answer == Decision::Fixed);
         match (fixed, changed) {
             (true, false) => bail!("the model said it fixed review comments but changed no files"),
-            (false, true) => bail!("the model changed files but declined all review comments"),
+            (false, true) => bail!("the model changed files but fixed no review comment"),
             _ => Ok(answers),
         }
     }
@@ -885,19 +885,64 @@ pub(super) struct PullStatuses<'a> {
     pub(super) report: &'a (dyn Fn(&str) + Sync),
     pub(super) leftovers: &'a workspace::Leftovers,
     pub(super) warned: bool,
+    /// The head GitHub last took a status for, and that status's state.
+    pub(super) last: Option<(String, CommitStatus)>,
 }
 
 impl PullStatuses<'_> {
     pub(super) async fn set(&mut self, head: &str, state: CommitStatus, description: &str) {
-        if let Err(error) = self
+        match self
             .pulls
             .set_commit_status(self.share, head, state, description)
             .await
-            && !self.warned
         {
-            self.warned = true;
-            let note = format!("couldn't set the proofkin commit status: {error:#}");
-            (self.report)(&crate::redact::redact(&note).0);
+            Ok(()) => self.last = Some((head.to_owned(), state)),
+            // A status GitHub refused is worked out again on the next poll.
+            Err(error) => {
+                self.last = None;
+                if !self.warned {
+                    self.warned = true;
+                    let note = format!("couldn't set the proofkin commit status: {error:#}");
+                    (self.report)(&crate::redact::redact(&note).0);
+                }
+            }
+        }
+    }
+
+    /// Works the step's own status on `head` out again from its state (#1388): what a person
+    /// is needed for (`needs`; none: nothing), against the state GitHub `reported` for it.
+    /// Once nothing needs a person, a status that isn't passing is success again. A person's
+    /// ask for another try (`asked`) sets it whatever GitHub reports: success, or a failure
+    /// that says what the step waits for, unless GitHub shows a failure already, in the words
+    /// of the round that set it.
+    pub(super) async fn work_out(
+        &mut self,
+        head: &str,
+        reported: Option<&str>,
+        needs: &[String],
+        asked: bool,
+    ) {
+        let state = if needs.is_empty() {
+            CommitStatus::Success
+        } else {
+            CommitStatus::Failure
+        };
+        let set_already = self
+            .last
+            .as_ref()
+            .is_some_and(|(at, last)| at == head && *last == state);
+        let go = match state {
+            _ if set_already && !asked => false,
+            CommitStatus::Success => asked || reported.is_some_and(|github| github != "SUCCESS"),
+            _ => asked && !reported.is_some_and(|github| matches!(github, "FAILURE" | "ERROR")),
+        };
+        if go {
+            let description = if needs.is_empty() {
+                "Nothing needs a person now".to_owned()
+            } else {
+                format!("Needs a person: {}", needs.join("; "))
+            };
+            self.set(head, state, &description).await;
         }
     }
 }

@@ -477,7 +477,8 @@ switch (op) {
     }
     assert.equal(variables.number, 7);
     assert.ok(query.includes("mergeStateStatus isDraft"));
-    assert.ok(query.includes("contexts(first: 10)"));
+    assert.ok(query.includes("contexts(first: 100) { pageInfo { hasNextPage }"));
+    assert.ok(query.includes("... on StatusContext { context state }"));
     const current = head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
@@ -490,8 +491,10 @@ switch (op) {
     const rollup = (state.checkHead === current ? state.ciRollup : state.draftChecks)
       ?? (state.honorProofkinStatus ? proofkin?.state : undefined)
       ?? (givenChecks(current) ? undefined : ciState(current)) ?? (checks.length ? "SUCCESS" : undefined);
-    const contexts = { nodes: checks.map((check) =>
-      check.context === undefined ? { name: check.name } : { context: check.context }) };
+    const contexts = { pageInfo: { hasNextPage: false }, nodes: checks.map((check) =>
+      check.context === undefined
+        ? { name: check.name, status: check.status, conclusion: check.conclusion }
+        : { context: check.context, state: check.state }) };
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;

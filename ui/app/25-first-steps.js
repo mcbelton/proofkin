@@ -313,11 +313,28 @@ function stepRetryChoice(task, progress, runs) {
   return { kind: "resume", url: `/api/runs/${encodeURIComponent(run.id)}/resume`, body: {} };
 }
 
+/** Address review comments on a running pull request step whose handling of its review
+ * threads doesn't go on by itself (#1388): it waits for a person, its rounds stopped, or the
+ * boss's judgment of a decline failed. A round then judges every open thread its rounds act
+ * on, the declined ones included. */
+function addressReviewsChoice(task, progress) {
+  if (task.plan == null || task.status !== "running" || !task.pull_request) return null;
+  const pr = progress?.pull?.url ?? task.pull?.url;
+  if (!pr || progress?.address_reviews !== true) return null;
+  return { kind: "reviews", url: "/api/pr/address-reviews", body: { pr } };
+}
+
 const stepRetryRequests = new Set();
 const stepRetryErrors = new Map();
 
 function stepRetryKey(t, choice) {
-  return choice.kind === "resume" ? `run:${t.run}` : `step:${t.id}`;
+  return choice.kind === "resume" ? `run:${t.run}` : choice.kind === "reviews" ? `reviews:${t.id}` : `step:${t.id}`;
+}
+
+/** Where a step action's refusal is kept: Address review comments shows its own, beside
+ * the card's other action. */
+function stepRetryErrorKey(t, choice) {
+  return choice.kind === "reviews" ? `reviews:${t.id}` : t.id;
 }
 
 function stepRetryNode(t, choice) {
@@ -339,19 +356,22 @@ function stepRetryNode(t, choice) {
   const round = choice.kind === "round";
   const merge = choice.kind === "merge";
   const ci = choice.kind === "ci";
+  const reviews = choice.kind === "reviews";
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
   const label = merge ? (busy ? "Merging…" : "Try the merge again")
     : ci ? (busy ? "Asking…" : "Run CI again")
+    : reviews ? (busy ? "Asking…" : "Address review comments")
     : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
   const title = merge ? "Ask the boss to check the pull request and merge it again"
     : ci ? "Push an empty commit with the head's tree so GitHub starts the pull request's CI again"
+    : reviews ? "Run a review round on every open review thread, the declined ones included: it fixes each comment that holds, resolves those a commit on the branch already fixed, and answers the others with its reasons"
     : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {
       type: "button", class: "btn small", disabled: busy, title,
       onclick: () => retryStep(t, choice),
     }, label),
-    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) }));
+    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }));
 }
 
 function reviewText(t) {
@@ -610,6 +630,8 @@ function taskNode(t, planGoing = false) {
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
+  const addressNode = stepRetryNode(t, addressReviewsChoice(t, t.progress));
+  if (addressNode) node.append(addressNode);
   if (paused && t.plan && !t.for_peer) {
     node.append(el("button", {
       type: "button", class: "btn small", title: "Resume this plan on another peer or squad",

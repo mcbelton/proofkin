@@ -3915,7 +3915,8 @@ ship after ok pr @alice:shop
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix or review threads
-  it couldn't address, its card offers **Try another round**. There is no button while
+  it couldn't address, its card offers **Try another round** (and, for review threads,
+  **Address review comments**, below). There is no button while
   the model works or while the step is only waiting for checks or a merge. You can also
   run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
   matches more than one repository. If the step stopped, **Try again** or `proofkin pr retry`
@@ -3970,11 +3971,37 @@ ship after ok pr @alice:shop
   answer a reply to bring their thread back for another round. If all threads are declined,
   nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
+- **Each comment is judged first** (#1388). The round's model takes each comment in turn and
+  reads it against the code and the tests: is it right, would the change break something that
+  works, is it already done on the branch? It fixes only what holds and runs the checks and the
+  tests the fix touches; a change that breaks the round's checks isn't pushed, and the model
+  declines it, naming the check or test it breaks. It answers each thread `fixed`,
+  `already_fixed` (naming the commit on the branch that fixed the cause and the check that
+  proves it) or `declined` (with its reasons and evidence). The step enforces this where it
+  applies the answer: a person's thread is resolved only for a pushed, checked fix, or when
+  the commit the answer names is on the pull request's branch (the reply says `Already fixed
+  in <sha>, as <check> shows`). An answer naming a commit that isn't on the branch counts as
+  declined (`Not changed: … (commit <sha> isn't on this branch)`) and its thread stays open for
+  a person or the boss's delegated judgment. Threads shown already fixed don't count as
+  declined, so the step's `proofkin` status is success without a new commit.
+- **Address review comments** (#1388). When the step's handling of its review threads doesn't
+  go on by itself (it waits for a person, for example for threads a round declined; its rounds
+  are used up or stopped; or the boss's judgment of a decline failed), its card offers
+  **Address review comments**, beside **Try another round**. `POST /api/pr/address-reviews`
+  with `{"pr": "<number or URL>"}` does the same; a pull request no running step follows is
+  refused. The step runs one round at once, past the round limit, on every open thread its
+  rounds act on, the declined ones included, and judges each comment as above: one that holds
+  is fixed, checked, pushed and resolved; one whose cause a commit on the branch already fixed
+  is resolved, naming that commit and the check; one that doesn't hold is answered with its
+  reasons and stays open for a person or the boss. Threads with comments from collaborators
+  its rounds don't act on stay for a person. Unlike **Try another round**, it starts no
+  conflict or CI round. A step with `comments=off` says it did nothing.
 - A failed round says why a person is needed and the pull request stays open. The step tries
   a thread automatically only once per new reviewer comment, with at most three automatic
   rounds per pull request shared with CI fixes. It counts earlier rounds from its own summary
   comments. If the agent serves no model or the limit is reached, it leaves the remaining
-  threads to people. If it serves a model, you can ask for another round for open threads.
+  threads to people. If it serves a model, you can ask for another round for open threads, or
+  use **Address review comments** to have one round judge them all, declined ones included.
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
@@ -4114,6 +4141,14 @@ ship after ok pr @alice:shop
   status on the head says why. Descriptions are redacted and limited to 140 characters.
   Proofkin doesn't make this a required check. If GitHub refuses the status, the step
   reports that once in its progress and keeps working.
+- The step works its own `proofkin` status out again each time it reads the review threads
+  (#1388). Once nothing needs a person, for example after a person resolved the review
+  threads a round declined, a failing or pending status on the head becomes success, and
+  the step goes on to merge with no new round and no new commit. That status never counts
+  as a failed GitHub check to fix or to wait for: only CI's checks do. **Retry** on a step
+  that waits for a person (`POST /api/pr/retry`) works it out at once, whatever GitHub
+  shows: success, or a failure that says what the step waits for, unless a round's
+  failure there already says why.
 - **Ask Copilot to review each pull request your plans open, on any of your peers** on the
   GitHub card (or `proofkin github copilot-review on --profile P`) is off by default. When
   on, the agent that runs the step asks GitHub Copilot to review each pull request it opens
@@ -4187,7 +4222,11 @@ ship after ok pr @alice:shop
   resolves the thread, or asks the worker to address it in the next review round. The
   boss reviews each thread once per run and records the decision and reason in its audit
   log. A redo waits for a person if the worker declines it again or the round limit is
-  reached. When delegation is off or the worker doesn't report declines, a person decides
+  reached. If the model's answer is malformed (it can't be read, or doesn't decide each thread
+  exactly once), the boss asks it again (#1388), saying what was wrong, before it leaves the
+  declines to a person, whose card then offers **Address review comments**; an empty list, which
+  the model returns when it has too little to judge, isn't asked
+  again. When delegation is off or the worker doesn't report declines, a person decides
   as before. Use `delegate=off` on the pull request step or `delegate: off` on the plan to
   keep these decisions for people.
 - Only opening the pull request needs the peer that signed the work. On [resume](#plan-resume),

@@ -219,12 +219,27 @@ impl Watching {
             eprintln!("could not clear the ask to run CI again: {error}");
         }
     }
+
+    /// Its owner asked the step to address its review comments (#1388; see
+    /// [`request_address_reviews`]).
+    pub(crate) fn reviews_asked(&self) -> bool {
+        self.request.with_extension("reviews").is_file()
+    }
+
+    pub(crate) fn clear_reviews(&self) {
+        if let Err(error) = std::fs::remove_file(self.request.with_extension("reviews"))
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("could not clear the ask to address review comments: {error}");
+        }
+    }
 }
 
 impl Drop for Watching {
     fn drop(&mut self) {
         self.clear();
         self.clear_ci();
+        self.clear_reviews();
     }
 }
 
@@ -286,6 +301,25 @@ pub fn request_ci(profile: &Profile, pr: &str) -> Result<PullRef> {
     }
     let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("ci");
     crate::store::write_atomic(&path, b"ci")?;
+    Ok(receipt.pull)
+}
+
+/// Asks the live step following pull request `pr` (a number or its URL, as [`request`]
+/// takes) to run a review round now on every open review thread its rounds act on, the
+/// ones it declined included, as when its automatic handling stopped (#1388).
+pub fn request_address_reviews(profile: &Profile, pr: &str) -> Result<PullRef> {
+    let (live, receipt) = latest(profile, pr)?;
+    let number = receipt.pull.number;
+    if !live {
+        bail!("the pull request step for #{number} isn't running: resume its run first");
+    }
+    if receipt.merge_only {
+        bail!(
+            "the boss is watching pull request #{number} for merging only: no peer holds its branch to address its review comments"
+        );
+    }
+    let path = receipt_path(&profile.pull_retries_dir(), receipt.task).with_extension("reviews");
+    crate::store::write_atomic(&path, b"reviews")?;
     Ok(receipt.pull)
 }
 

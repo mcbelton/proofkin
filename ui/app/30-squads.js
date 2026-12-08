@@ -678,9 +678,10 @@ async function cancelTask(t, button) {
 
 async function retryStep(t, choice) {
   const key = stepRetryKey(t, choice);
+  const errorKey = stepRetryErrorKey(t, choice);
   if (stepRetryRequests.has(key)) return;
   stepRetryRequests.add(key);
-  stepRetryErrors.delete(t.id);
+  stepRetryErrors.delete(errorKey);
   renderTasks();
   try {
     const result = await api(choice.url, { method: "POST", body: JSON.stringify(choice.body) });
@@ -692,7 +693,7 @@ async function retryStep(t, choice) {
       await loadRuns().catch((err) => toast(err.message, "error"));
     } else if (result.message) toast(result.message);
   } catch (err) {
-    stepRetryErrors.set(t.id, err.message);
+    stepRetryErrors.set(errorKey, err.message);
   } finally {
     stepRetryRequests.delete(key);
     renderTasks();

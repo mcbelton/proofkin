@@ -1047,6 +1047,36 @@
       ]
     },
     {
+      "id": "PR-OWN-STATUS",
+      "area": "plans",
+      "claim": "A pull request step never waits on its own proofkin status (#1388). That status never counts as a failed GitHub check to fix or to wait for: only CI's checks make the step wait for failed GitHub checks to be fixed. Each time the step reads the review threads it works the status out again from its state: once nothing needs a person, for example after a person resolved the threads a round declined, a failing or pending status on the head becomes success, and with CI green the pull request goes on to merge with no new round and no new commit. Retry on a step that waits for a person (POST /api/pr/retry) works the status out again at once: success, or a failure that says what the step waits for, unless a round's failure already says why.",
+      "tests": [
+        "pull_reviews::a_proofkin_failure_status_does_not_trigger_a_ci_fix",
+        "pull_reviews::the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks",
+        "pull_reviews::a_resolved_declined_thread_clears_the_steps_status_and_it_merges_without_a_new_round",
+        "pull_reviews::retry_on_a_step_waiting_for_a_person_works_its_status_out_again"
+      ]
+    },
+    {
+      "id": "PR-JUDGED-ROUNDS",
+      "area": "plans",
+      "claim": "Every review round judges each comment before it fixes or resolves anything (#1388): its model reads the comment against the code and the tests, fixes only what holds and runs the checks and the tests the fix touches before the round pushes it; a change that breaks a check isn't pushed, and the model declines it, naming the check. It answers fixed, already_fixed (naming the commit on the branch that fixed the cause and the check that proves it) or declined (with its reasons and evidence). Where the answer is applied, a person's thread is resolved only for a pushed, checked fix or when the named commit is on the pull request's branch; an already_fixed answer without a commit and a check is malformed, and one naming a commit that isn't on the branch is declined and stays open for a person or the boss's delegated judgment. Threads shown fixed don't count as declined, so the step's proofkin status is success without a new commit.",
+      "tests": [
+        "lib::pulls::reviews::an_already_fixed_answer_must_name_a_commit_and_the_check_that_proves_it",
+        "pull_reviews::a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_branch",
+        "pull_reviews::a_comment_whose_change_would_break_a_test_is_declined_with_that_test_named_not_applied"
+      ]
+    },
+    {
+      "id": "PR-ADDRESS-REVIEWS",
+      "area": "plans",
+      "claim": "When a pull request step's handling of its review threads doesn't go on by itself (it waits for a person, its rounds are used up or stopped, or the boss's judgment of a decline failed), its card offers Address review comments beside its other action, and POST /api/pr/address-reviews {pr} does the same (\"Asking…\" meanwhile, the server's answer as a toast, its refusal inline; a pull request no live step follows is refused with 400). The boss passes the ask to the live step's agent, which runs one judged review round, past the round limit, on every open thread its rounds act on, the declined ones included: a comment that holds is fixed, checked, pushed and resolved; one whose cause a commit on the branch already fixed is resolved, naming that commit and the check; one that doesn't hold is answered with its reasons and stays open for a person (#1388).",
+      "tests": [
+        "pull_reviews::address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_open_and_declined_threads",
+        "ui::the_pull_request_card_offers_address_review_comments_while_its_review_handling_stopped"
+      ]
+    },
+    {
       "id": "PR-ROUND-CHECKS",
       "area": "plans",
       "claim": "A folder's owner can name checks every pull request round must pass: proofkin share pull-requests <folder> --checks <names> stores them on the share (share list shows them); each must be one of the folder's checks, an unknown name is refused, and --checks \"\" clears them. Review rounds, conflict resolutions and CI fixes run the signed work's checks plus those, each once. Without them, a CI fix also runs the folder's check named like the failed CI check (or the job part of a workflow / job name), when there is one. When the pull request's base has commits its head lacks, a review round or CI fix first merges the fetched base into its worktree as Merge <base> into <branch>, so the model works and the checks run on what CI builds; a base that conflicts is left to the conflict update. The round pushes the merge and its change together, after the sign-offs, and its comment says it merged the base first. The round's report and comment name every check it ran.",
@@ -1153,12 +1183,13 @@
     {
       "id": "PR-4",
       "area": "plans",
-      "claim": "With delegated sign-offs on, the boss reviews the review comments a pull request round declined: its model upholds a decline (the thread is resolved with the reason) or asks for the change (the worker's next round makes it), each decline once and audited, so the pull request can merge without a person; with delegation off, a person decides as before.",
+      "claim": "With delegated sign-offs on, the boss reviews the review comments a pull request round declined: its model upholds a decline (the thread is resolved with the reason) or asks for the change (the worker's next round makes it), each decline once and audited, so the pull request can merge without a person; with delegation off, a person decides as before. After a malformed answer (one it can't read, or that doesn't decide each thread exactly once), the boss asks its model again, saying what was wrong, before it leaves the declines to a person (#1388).",
       "tests": [
         "pull_reviews::delegated_declines_are_upheld_or_redone_and_the_boss_merges_after_ci",
         "pull_reviews::delegating_declines_can_be_turned_off_for_the_profile_plan_or_step",
         "pull_reviews::a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart",
         "pull_reviews::invalid_decline_verdicts_leave_all_threads_open_for_a_person",
+        "pull_reviews::the_boss_asks_its_model_again_after_a_malformed_decline_verdict",
         "pull_reviews::upholding_all_declines_clears_the_decline_status_without_pushing",
         "ui::the_plan_parser_accepts_only_delegate_off_on_signoffs_and_pull_request_steps",
         "ui::the_plan_editor_keeps_plans_valid"

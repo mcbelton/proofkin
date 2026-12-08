@@ -225,6 +225,9 @@ impl Executor for Reviewer {
             assert_eq!(thread["comments"][0]["diffHunk"], "@@ -1 +1 @@");
             let decision = match id {
                 "fix" | "second" | "third" => "fixed",
+                // Its change breaks the folder's check: the round's checks fail it.
+                "breaks" if attempt == 1 => "fixed",
+                "already" | "stale" => "already_fixed",
                 "redo" if attempt > 1 => {
                     let last = thread["comments"].as_array().unwrap().last().unwrap();
                     assert!(
@@ -239,10 +242,31 @@ impl Executor for Reviewer {
                         "declined"
                     }
                 }
-                "copilot" | "human" | "uphold" | "redo" => "declined",
+                "copilot" | "human" | "uphold" | "redo" | "breaks" => "declined",
                 _ => panic!("the model saw a thread that doesn't count: {id}"),
             };
-            answers.push(json!({"thread_id": id, "answer": decision, "reply": format!("Reviewed. {REDACTED_SAMPLE}")}));
+            let mut answer = json!({"thread_id": id, "answer": decision, "reply": format!("Reviewed. {REDACTED_SAMPLE}")});
+            match id {
+                // The signed work, the worktree's head, is on the branch; the other commit isn't.
+                "already" => {
+                    answer["commit"] =
+                        json!(git(&ctx.workspace, &["rev-parse", "--short=7", "HEAD"]));
+                    answer["check"] = json!(CHECK);
+                }
+                "stale" => {
+                    answer["commit"] = json!(NOT_ON_BRANCH);
+                    answer["check"] = json!(CHECK);
+                }
+                "breaks" if attempt > 1 => {
+                    answer["reply"] = json!(format!(
+                        "Changing it breaks `{CHECK}`: the README must keep valid text."
+                    ));
+                    // Undo the change that broke the check.
+                    fs::write(ctx.workspace.join("README.md"), "valid signed work\n")?;
+                }
+                _ => {}
+            }
+            answers.push(answer);
         }
         if self.mode == Mode::Replies && ids.iter().any(|id| id == "copilot") {
             assert_eq!(
@@ -253,6 +277,7 @@ impl Executor for Reviewer {
         }
         if answers.iter().any(|answer| answer["answer"] == "fixed") {
             let text = match self.mode {
+                Mode::Replies if ids.iter().any(|id| id == "breaks") => "broken",
                 Mode::FailingCheck => "broken",
                 Mode::Markers => "<<<<<<< HEAD",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
@@ -590,8 +615,14 @@ fn thread(id: &str, login: &str, kind: &str) -> Value {
 }
 
 fn recorded_review_round(tried: &str) -> Value {
+    recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", tried)
+}
+
+/// The summary comment of review round `id` (a UUID in simple form), which tried comment
+/// `tried`.
+fn recorded_round(id: &str, tried: &str) -> Value {
     let round = json!({
-        "id": "f40a476a9f6b41a19cf8a7b3a5f5c2d1",
+        "id": id,
         "tried": [tried],
     });
     let encoded = BASE64URL_NOPAD.encode(round.to_string().as_bytes());
@@ -1863,15 +1894,20 @@ const REDO_REASON: &str = "Fix this in the signed work's README.";
 struct DeclineBoss {
     calls: AtomicUsize,
     threads: Vec<String>,
-    answer: Value,
+    /// The model's answer to each call in turn.
+    answers: Vec<Value>,
 }
 
 impl DeclineBoss {
     fn new(threads: &[&str], answer: Value) -> Arc<Self> {
+        Self::answering(threads, vec![answer])
+    }
+
+    fn answering(threads: &[&str], answers: Vec<Value>) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
             threads: threads.iter().map(|id| (*id).to_owned()).collect(),
-            answer,
+            answers,
         })
     }
 
@@ -1899,7 +1935,14 @@ impl Executor for DeclineBoss {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
-        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = self
+            .answers
+            .get(call)
+            .unwrap_or_else(|| panic!("the boss asked its model {} times", call + 1));
+        // After a malformed answer, the boss asks again, saying what was wrong.
+        let again = "Your previous answer couldn't be used: ";
+        assert_eq!(task.prompt.contains(again), call > 0, "{}", task.prompt);
         assert_eq!(task.model.as_deref(), Some("boss-reviewer"));
         assert_eq!(ctx.access, Access::ReadOnly);
         assert!(ctx.review_files && ctx.mcp.is_empty());
@@ -1934,7 +1977,7 @@ impl Executor for DeclineBoss {
             assert!(decline.ends_with(REPLY_MARKER));
         }
         Ok(Ran::new(
-            self.answer.to_string(),
+            answer.to_string(),
             Some("boss-reviewer-v2".into()),
         ))
     }
@@ -2275,13 +2318,15 @@ fn invalid_decline_verdicts_leave_all_threads_open_for_a_person() {
                 } else {
                     answer[1][field] = invalid;
                 }
-                let model = DeclineBoss::new(&["uphold", "redo"], answer);
+                // The boss asks again after a malformed answer, then leaves it to a person.
+                let model =
+                    DeclineBoss::answering(&["uphold", "redo"], vec![answer.clone(), answer]);
                 let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
                 let profile = f.decline_profile(true);
                 let run = f.decline_plan(&profile, "", "", RunContext::default());
                 run.says("the boss left the declined comments to you").await;
                 f.waits_for_owner(run, error).await;
-                assert_eq!(model.calls(), 1);
+                assert_eq!(model.calls(), 2);
                 assert!(f.calls("BossReplyToReviewThread").is_empty());
                 assert!(f.calls("BossResolveReviewThread").is_empty());
                 let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
@@ -2293,6 +2338,37 @@ fn invalid_decline_verdicts_leave_all_threads_open_for_a_person() {
             }
         },
     );
+}
+
+/// The round's failure for the declined threads on the signed head was cleared once the boss
+/// resolved them: by the boss, or by the step, which works its status out again on its next
+/// poll (#1388) and may get there first. Its last `proofkin` status there is success.
+fn declines_status_cleared(f: &Fixture) {
+    let statuses: Vec<Value> = all_calls(f)
+        .into_iter()
+        .filter(|c| {
+            matches!(c["op"].as_str(), Some("CommitStatus" | "BossCommitStatus"))
+                && c["variables"]["commit"] == f.signed
+        })
+        .map(|c| c["variables"].clone())
+        .collect();
+    let declined = statuses
+        .iter()
+        .position(|s| s["state"] == "failure")
+        .expect("no failure for the declined threads");
+    assert!(
+        statuses[declined]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with(DECLINED_STATUS),
+        "{statuses:?}"
+    );
+    let last = statuses.last().unwrap();
+    assert_eq!(last["context"], "proofkin");
+    assert_eq!(last["state"], "success", "{statuses:?}");
+    let boss = f.calls("BossCommitStatus");
+    assert!(boss.len() <= 1, "{boss:?}");
+    assert!(boss.iter().all(|s| s["state"] == "success"), "{boss:?}");
 }
 
 #[test]
@@ -2315,11 +2391,43 @@ fn upholding_all_declines_clears_the_decline_status_without_pushing() {
             assert!(matches!(run.finish().await, StepState::Done { .. }));
             assert_eq!(model.calls(), 1);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
-            let statuses = f.calls("BossCommitStatus");
-            assert_eq!(statuses.len(), 1);
-            assert_eq!(statuses[0]["context"], "proofkin");
-            assert_eq!(statuses[0]["state"], "success");
+            declines_status_cleared(&f);
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1388: the boss's model answered the same declined thread twice ("the model must
+/// answer each review thread exactly once"). The boss asks it again, saying what was wrong,
+/// and acts on its second answer instead of leaving the decline to a person: it upholds it,
+/// clears the step's status and merges.
+#[test]
+fn the_boss_asks_its_model_again_after_a_malformed_decline_verdict() {
+    with_fake_gh(
+        "the_boss_asks_its_model_again_after_a_malformed_decline_verdict",
+        async |gh| {
+            let upheld = json!({"thread_id":"uphold", "decision":"uphold", "reason":UPHOLD_REASON});
+            let model =
+                DeclineBoss::answering(&["uphold"], vec![json!([upheld, upheld]), json!([upheld])]);
+            let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+            f.state["honorProofkinStatus"] = json!(true);
+            f.save();
+            let profile = f.decline_profile(true);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(model.calls(), 2);
+            assert_eq!(
+                f.calls("BossResolveReviewThread"),
+                [json!({"id": "uphold"})]
+            );
+            declines_status_cleared(&f);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].outcome, proofkin::audit::Outcome::Done);
+            let note = audit[0].approval_note.as_deref().unwrap();
+            assert!(note.contains(&format!("uphold: uphold: {UPHOLD_REASON}")));
             f.shutdown().await;
         },
     );
@@ -4875,13 +4983,15 @@ fn a_proofkin_failure_status_does_not_trigger_a_ci_fix() {
             f.state["checks"] =
                 json!([{"context": "Proofkin", "state": "FAILURE", "isRequired": false}]);
             let run = f.start();
-            wait_for("GitHub's check contexts to be read", || {
-                !f.calls("PullRequestFailedChecks").is_empty()
-            })
-            .await;
-            f.wait_polls(3).await;
+            f.wait_polls(4).await;
+            // Its own status isn't a check to fix: GitHub isn't even asked for a failed one.
+            assert!(f.calls("PullRequestFailedChecks").is_empty());
             assert!(f.ci_comments().is_empty());
-            assert!(f.calls("CommitStatus").is_empty());
+            // Nothing needs a person, so the step works its status out again, once.
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(statuses.len(), 1, "{statuses:?}");
+            assert_eq!(statuses[0]["commit"], f.signed);
+            assert_eq!(statuses[0]["state"], "success");
             assert_eq!(f.head(), f.signed);
             f.finish(run, false).await;
             f.shutdown().await;
@@ -6285,6 +6395,540 @@ fn a_pull_request_step_can_leave_failing_checks_to_people() {
             assert!(f.ci_comments().is_empty());
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
             assert_eq!(f.head(), f.signed);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The failure status a review round leaves on a head whose declined threads from people are
+/// still open.
+const DECLINED_STATUS: &str =
+    "review comments need a person: declined review threads from people are still open";
+
+/// The calls the fake GitHub recorded, in order.
+fn all_calls(f: &Fixture) -> Vec<Value> {
+    fs::read_to_string(f.gh.join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// Issue #1388: the step's own `proofkin` status, failing on its head while CI passed, isn't
+/// a failed GitHub check to fix. While a person is needed (here for an open review thread) it
+/// stays as a round left it, and the step says it waits for that thread, never for failed
+/// GitHub checks to be fixed. Once the thread is resolved, the step sets it to success and
+/// calls the pull request ready.
+#[test]
+fn the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks() {
+    with_fake_gh(
+        "the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![thread("open", "writer", "User")]).await;
+            f.state["honorProofkinStatus"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            // An earlier round left a failure on the head; CI's `ci` check passed there.
+            let left = json!({"commit": f.signed, "state": "failure", "context": "proofkin",
+                "description": DECLINED_STATUS});
+            let line = json!({"op": "CommitStatus", "variables": left});
+            fs::OpenOptions::new()
+                .append(true)
+                .open(gh.join("calls.jsonl"))
+                .unwrap()
+                .write_all(format!("{line}\n").as_bytes())
+                .unwrap();
+            let run = f.start();
+            f.wait_polls(4).await;
+            assert!(f.calls("PullRequestFailedChecks").is_empty());
+            assert_eq!(f.calls("CommitStatus"), [left]);
+            assert!(f.ready_comments().is_empty());
+
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.save();
+            wait_for("a ready comment", || f.ready_comments().len() == 1).await;
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(statuses.len(), 2, "{statuses:?}");
+            assert_eq!(statuses[1]["commit"], f.signed);
+            assert_eq!(statuses[1]["state"], "success");
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.text.contains("waiting for 1 unresolved review thread")),
+                "{progress:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.text.contains("ready for you to merge"))
+            );
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("failed GitHub checks")
+                        && !p.text.contains("GitHub checks to pass")),
+                "{progress:?}"
+            );
+            assert!(f.calls("PullRequestFailedChecks").is_empty());
+            assert_eq!(f.head(), f.signed);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1388: a round declines a person's thread, so the step sets its `proofkin` status to
+/// failure and waits for the person; the person resolves the thread on GitHub. Within a poll
+/// the status is success again and, with CI green, the boss merges the pull request at the
+/// same head: no new round and no new commit.
+#[test]
+fn a_resolved_declined_thread_clears_the_steps_status_and_it_merges_without_a_new_round() {
+    with_fake_gh(
+        "a_resolved_declined_thread_clears_the_steps_status_and_it_merges_without_a_new_round",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![thread("human", "maintainer", "User")],
+            )
+            .await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["honorProofkinStatus"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            wait_for(
+                "the step to wait for a person on the declined thread",
+                || {
+                    run.updates.lock().unwrap().iter().any(|p| {
+                        p.waiting == Some(Waiting::Person) && p.declined_reviews.len() == 1
+                    })
+                },
+            )
+            .await;
+            let declined = f.calls("CommitStatus").last().cloned().unwrap();
+            assert_eq!(declined["commit"], f.signed);
+            assert_eq!(declined["state"], "failure");
+            assert!(
+                declined["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(DECLINED_STATUS),
+                "{declined}"
+            );
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert_eq!(f.calls("CommitStatus").last(), Some(&declined));
+
+            // The person resolves the thread on GitHub.
+            let polls = f.calls("PullRequestState").len();
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            let cleared = calls
+                .iter()
+                .position(|c| c["op"] == "CommitStatus" && c["variables"]["state"] == "success")
+                .expect("the step didn't set its status to success");
+            assert_eq!(calls[cleared]["variables"]["commit"], f.signed);
+            let read = calls[..cleared]
+                .iter()
+                .filter(|c| c["op"] == "PullRequestState")
+                .count();
+            assert!(read <= polls + 1, "{} polls to clear it", read - polls);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.head(), f.signed, "no new commit");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "no new round");
+            assert_eq!(f.summaries().len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The boss's web UI, serving `profile`, for a test to call its API.
+struct UiApi {
+    _server: ui::UiServer,
+    url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl UiApi {
+    async fn start(f: &mut Fixture, profile: &Profile) -> Self {
+        let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
+        let server = ui::start(
+            f.boss.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: profile.dir.clone(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (url, token) = server.url.split_once("/#t=").unwrap();
+        let (url, token) = (url.to_owned(), token.to_owned());
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .build()
+            .unwrap();
+        Self {
+            _server: server,
+            url,
+            token,
+            http,
+        }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .bearer_auth(&self.token)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (
+            status,
+            serde_json::from_str(&response.text().await.unwrap()).unwrap(),
+        )
+    }
+}
+
+/// Issue #1388: Retry (`POST /api/pr/retry`) on a step that waits for a person works its
+/// `proofkin` status out again, whatever GitHub showed: a failure that says what it waits for.
+/// Once the person resolved the thread, the status is success and the step is ready.
+#[test]
+fn retry_on_a_step_waiting_for_a_person_works_its_status_out_again() {
+    with_fake_gh(
+        "retry_on_a_step_waiting_for_a_person_works_its_status_out_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![thread("open", "writer", "User")]).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["honorProofkinStatus"] = json!(true);
+            let (profile, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            run.says("waiting for 1 unresolved review thread").await;
+            f.wait_polls(2).await;
+            assert!(f.calls("CommitStatus").is_empty());
+
+            let api = UiApi::start(&mut f, &profile).await;
+            let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                body["message"],
+                "Asked the pull request step for #7 to try again."
+            );
+            wait_for("the step's status after the Retry", || {
+                !f.calls("CommitStatus").is_empty()
+            })
+            .await;
+            f.wait_polls(2).await;
+            let statuses = f.calls("CommitStatus");
+            assert_eq!(statuses.len(), 1, "set once, on the Retry: {statuses:?}");
+            assert_eq!(statuses[0]["commit"], f.signed);
+            assert_eq!(statuses[0]["state"], "failure");
+            assert_eq!(
+                statuses[0]["description"],
+                "Needs a person: waiting for 1 unresolved review thread"
+            );
+
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.save();
+            wait_for("the step's status to be success", || {
+                f.calls("CommitStatus").len() == 2
+            })
+            .await;
+            let cleared = f.calls("CommitStatus").pop().unwrap();
+            assert_eq!(cleared["commit"], f.signed);
+            assert_eq!(cleared["state"], "success");
+            f.waits_for_owner(run, "ready for you to merge").await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A commit id that names no commit in the test's repositories.
+const NOT_ON_BRANCH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Issue #1388: a round resolves a person's thread only when it pushed a fix for it, or when
+/// the commit its answer names (with the check that proves it) is on the pull request's
+/// branch. Then the thread no longer counts as declined: with nothing else for a person, the
+/// step's status is success and the pull request is ready, with no new commit. An answer
+/// naming a commit that isn't on the branch is declined: its thread stays open and the
+/// status fails until a person or the boss decides.
+#[test]
+fn a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_branch() {
+    with_fake_gh(
+        "a_round_resolves_only_threads_it_fixed_or_showed_fixed_by_a_commit_on_the_branch",
+        async |gh| {
+            for stale in [false, true] {
+                let mut threads = vec![thread("already", "writer", "User")];
+                if stale {
+                    threads.push(thread("stale", "maintainer", "User"));
+                }
+                let mut f = Fixture::new(gh, Mode::Replies, threads).await;
+                f.state["mergeStateStatus"] = json!("CLEAN");
+                f.save();
+                let run = f.start();
+                wait_for("the round's summary", || !f.summaries().is_empty()).await;
+                f.wait_polls(2).await;
+                assert_eq!(f.head(), f.signed, "no new commit");
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+                let replies = f.calls("ReplyToReviewThread");
+                assert_eq!(replies.len(), 1 + usize::from(stale), "{replies:?}");
+                assert_eq!(replies[0]["id"], "already");
+                let shown = format!(
+                    "Already fixed in `{}`, as `{CHECK}` shows: Reviewed.",
+                    &f.signed[..7]
+                );
+                let body = replies[0]["body"].as_str().unwrap();
+                assert!(body.starts_with(&shown), "{body}");
+                assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "already"})]);
+                let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                assert!(
+                    summary.contains("Already fixed on the branch: `README.md:1`."),
+                    "{summary}"
+                );
+                let status = f.calls("CommitStatus").last().cloned().unwrap();
+                assert_eq!(status["commit"], f.signed);
+                if stale {
+                    assert!(summary.contains("0 fixed, 1 already fixed, 1 declined"));
+                    assert_eq!(replies[1]["id"], "stale");
+                    let body = replies[1]["body"].as_str().unwrap();
+                    assert!(body.starts_with("Not changed: Reviewed."), "{body}");
+                    assert!(
+                        body.contains(&format!("(commit `{NOT_ON_BRANCH}` isn't on this branch)")),
+                        "{body}"
+                    );
+                    assert_eq!(status["state"], "failure");
+                    assert!(
+                        status["description"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(DECLINED_STATUS),
+                        "{status}"
+                    );
+                    assert!(f.ready_comments().is_empty());
+                    f.finish(run, true).await;
+                } else {
+                    assert!(summary.contains("0 fixed, 1 already fixed, 0 declined"));
+                    assert_eq!(status["state"], "success");
+                    wait_for("a ready comment", || f.ready_comments().len() == 1).await;
+                    f.finish(run, true).await;
+                }
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// A person's comment asks for a change that breaks the folder's check. The round's checks
+/// fail the change, so it isn't pushed; the model undoes it and declines, naming the check.
+/// The thread gets that reply and stays open for a person, and the step's status fails.
+#[test]
+fn a_comment_whose_change_would_break_a_test_is_declined_with_that_test_named_not_applied() {
+    with_fake_gh(
+        "a_comment_whose_change_would_break_a_test_is_declined_with_that_test_named_not_applied",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("breaks", "writer", "User")]).await;
+            let run = f.start();
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.head(), f.signed, "the breaking change isn't pushed");
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["id"], "breaks");
+            let body = replies[0]["body"].as_str().unwrap();
+            let named = format!("Not changed: Changing it breaks `{CHECK}`");
+            assert!(body.starts_with(&named), "{body}");
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(summary.contains("0 fixed, 1 declined"), "{summary}");
+            let status = f.calls("CommitStatus").last().cloned().unwrap();
+            assert_eq!(status["commit"], f.signed);
+            assert_eq!(status["state"], "failure");
+            assert!(
+                status["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(DECLINED_STATUS),
+                "{status}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Thread `id`, started by `login`, that an earlier round declined: its latest comment is
+/// the step's own marked reply.
+fn declined_thread(id: &str, login: &str) -> Value {
+    let mut declined = thread(id, login, "User");
+    declined["comments"].as_array_mut().unwrap().push(comment(
+        &format!("{id}-declined"),
+        "Worker",
+        "User",
+        "Not changed: Out of scope.\n\n<!-- proofkin-review-reply -->",
+    ));
+    declined
+}
+
+/// Issue #1388: a step whose rounds are used up waits for a person, with an open thread no
+/// round tried (`fix`) and two its rounds declined (`already` and `human`). Its card offers
+/// Address review comments, which asks through `POST /api/pr/address-reviews`: one round
+/// judges all three. The comment that holds is fixed, checked, pushed and resolved; the one
+/// whose cause the branch's signed commit already fixed is resolved, naming that commit and
+/// the check; the one that doesn't hold is answered with reasons and stays open. Once a
+/// person resolves it, the boss merges the round's head. A pull request no live step
+/// follows is refused.
+#[test]
+fn address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_open_and_declined_threads()
+ {
+    with_fake_gh(
+        "address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_open_and_declined_threads",
+        async |gh| {
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![
+                    thread("fix", "writer", "User"),
+                    declined_thread("already", "writer"),
+                    declined_thread("human", "maintainer"),
+                ],
+            )
+            .await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            // Three earlier rounds: its automatic rounds are used up.
+            f.state["conversation"] = json!(
+                (1..=3)
+                    .map(|n| recorded_round(
+                        &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                        &format!("earlier-{n}"),
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the pull request's maintenance rounds are used up")
+                .await;
+            let offered = || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.waiting == Some(Waiting::Person)
+                        && p.address_reviews
+                        && p.declined_reviews.len() == 2
+                })
+            };
+            wait_for("the card to offer Address review comments", offered).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+
+            let api = UiApi::start(&mut f, &profile).await;
+            let ask = |pr: &str| json!({ "pr": pr });
+            let (status, body) = api.post("/api/pr/address-reviews", ask("8")).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("no pull request step for 8")),
+                "{body}"
+            );
+            let (status, body) = api.post("/api/pr/address-reviews", ask("7")).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                body["message"],
+                "Asked the pull request step for #7 to address its review comments."
+            );
+
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            run.says("review round 4, asked for: addressing 3 review comments")
+                .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one round");
+            let head = f.head();
+            assert_ne!(head, f.signed);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                f.signed
+            );
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", &format!("{head}:README.md")]),
+                "valid reviewed work"
+            );
+            let replies = f.calls("ReplyToReviewThread");
+            let ids: Vec<_> = replies.iter().map(|reply| reply["id"].clone()).collect();
+            assert_eq!(ids, ["fix", "already", "human"], "{replies:?}");
+            let body = |i: usize| replies[i]["body"].as_str().unwrap().to_owned();
+            let fixed = format!("Fixed in `{}`: Reviewed.", &head[..7]);
+            assert!(body(0).starts_with(&fixed), "{}", body(0));
+            let shown = format!(
+                "Already fixed in `{}`, as `{CHECK}` shows: Reviewed.",
+                &f.signed[..7]
+            );
+            assert!(body(1).starts_with(&shown), "{}", body(1));
+            assert!(body(2).starts_with("Not changed: Reviewed."), "{}", body(2));
+            assert_eq!(
+                f.calls("ResolveReviewThread"),
+                [json!({"id": "fix"}), json!({"id": "already"})]
+            );
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            for expected in [
+                "1 fixed, 1 already fixed, 1 declined",
+                CHECK,
+                "Fix locations: `README.md:1`.",
+                "Already fixed on the branch: `README.md:1`.",
+                "Declined: `README.md:1`.",
+            ] {
+                assert!(summary.contains(expected), "{expected}: {summary}");
+            }
+            // The declined thread stays open for a person: the boss doesn't merge.
+            wait_for(
+                "the step to wait for a person on the declined thread",
+                || {
+                    run.updates.lock().unwrap().iter().any(|p| {
+                        p.waiting == Some(Waiting::Person)
+                            && p.text.contains("1 unresolved review thread")
+                            && p.declined_reviews.len() == 1
+                            && p.declined_reviews[0].thread_id == "human"
+                    })
+                },
+            )
+            .await;
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+
+            // The person resolves it on GitHub; the boss merges the round's head.
+            f.state["threads"][2]["isResolved"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            drop(api);
             f.shutdown().await;
         },
     );

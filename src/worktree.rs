@@ -1551,6 +1551,41 @@ impl Worktree {
         Ok(common.trim() == commit)
     }
 
+    /// The full id of the commit that `named`, a full or abbreviated commit id, names, if
+    /// that commit is `head` or one of its ancestors: on the branch whose head is `head`.
+    /// None when `named` isn't a commit id or names no commit (or more than one) here.
+    pub(crate) async fn commit_on(&self, named: &str, head: &str) -> Result<Option<String>> {
+        if !(4..=64).contains(&named.len()) || !named.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let commit = format!("{named}^{{commit}}");
+        let Ok(full) = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--verify", "--quiet", &commit],
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let full = full.trim().to_owned();
+        let args = ["merge-base", "--is-ancestor", full.as_str(), head];
+        let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
+        cmd.kill_on_drop(true);
+        let out = cmd
+            .output()
+            .await
+            .context("running git (is it installed and on PATH?)")?;
+        match out.status.code() {
+            Some(0) => Ok(Some(full)),
+            Some(1) => Ok(None),
+            _ => bail!(
+                "git merge-base failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
     /// Whether the task's patch changed manifest dependencies but left Cargo.lock as it was.
     pub(crate) async fn missing_cargo_lock_update(&self, commit: &GitCommit) -> Result<bool> {
         use crate::cargo_deps::{LOCK, dependencies_changed};
