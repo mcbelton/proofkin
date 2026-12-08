@@ -3083,7 +3083,7 @@ A plan's steps show as a graph, the plan view. It is the same view wherever it s
   move on, keeping the view you chose, the parts you opened and the focus. It opens in a dialog
   titled as the card is, which uses the window: up to about 1400 px wide and most of its
   height. The graph, the Timeline or the table fills it under the strip and the tools, and
-  scrolls in itself.
+  scrolls in itself: in a 1024 × 768 window the graph gets more than half the dialog's height.
 - **A playbook**: **View graph** in **Start from a playbook…** shows its plan, its variables
   filled in by their defaults, with no status, in the same dialog.
 - **An evidence run's report**: its steps, each with how it ended.
@@ -3094,6 +3094,10 @@ again when that changes; a long plan grows downward and scrolls, and a view narr
 card scrolls sideways. **+** and **−** zoom in and back out, never below 100%, and **Reset
 zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/plan-layout.md).
 
+- **How to read this**: a button of the view's toolbar opens, under it, what explains the view:
+  what it shows, the legend in full, what each card says and the keys. It is closed at first, so
+  the drawing has the room, and stays as you left it while the plan moves on. Screen readers
+  get the same words, open or closed, as the drawing's description.
 - **Parts**: a plan with pull request steps is shown in parts, in plan order: each pull
   request step with the steps that lead to it, then the steps after the last one (a sign-off
   after the merge, for example). Each part has a header with its number and title (its pull
@@ -3110,10 +3114,12 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
   arrow is drawn only where no other path already makes a step wait: solid where a step builds
   on another's work (`apply=`), dotted where it only runs after it, with no label over its
   head. An arrow to a later row leaves its card's bottom and enters the other card's top, and
-  no arrow crosses a card. A legend says what the lines, icons and colors mean.
-- **Implied arrows**: the dependencies another path already implies are hidden and counted
-  ("15 implied arrows hidden"). Hovering or focusing a step shows its own, dashed, and lists
-  each with the path that implies it ("s4 runs after s1: implied by s1 → s2 → s3 → s4").
+  no arrow crosses a card. A legend in short under the toolbar says what the lines and the
+  status icons mean, on one line while that fits; **How to read this** has the legend in full.
+- **Implied arrows**: the dependencies another path already implies are hidden and counted in
+  the toolbar ("15 implied arrows hidden"). Hovering or focusing a step shows its own, dashed,
+  and lists each under the drawing, in the box it scrolls in, with the path that implies it
+  ("s4 runs after s1: implied by s1 → s2 → s3 → s4"), so the graph keeps its room.
   **Show every dependency** shows and lists them all. Hovering or focusing a step also lights
   up the steps it waits for and those that wait for it, and dims the rest.
 - **Step cards**: each step is a card as tall as what it says:
@@ -3140,12 +3146,13 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
   edits the step.
 - **Summary strip**: over a running plan's graph, a strip shows how the plan stands. It has a
   segment per step, in plan order, in its status's color and with its icon, named with the
-  step and its status in words ("Step impl: Running on w2 for 14 min, attempt 2 of 3").
-  Choosing one goes to its step's card, opening its part, from the Timeline or the table too.
-  Under the segments are the steps counted by status, when the plan started (or how long it
-  took), the running steps with where they run, and the plan's `wait:` lines as chips, each
-  saying whether its issue is open and which plan works on it, with that plan's progress
-  ("#1393 · open · plan 701 (Plan view) works on it: 1/3 done"). See
+  step and its status in words ("Step impl: Running on w2 for 14 min, attempt 2 of 3"), all on
+  one row, which scrolls sideways when a long plan has more than fit. Choosing one goes to its
+  step's card, opening its part, from the Timeline or the table too.
+  Under the segments, on one line where they fit, are the steps counted by status, the running
+  steps with where they run, the plan's `wait:` lines as chips, each saying whether its issue
+  is open and which plan works on it, with that plan's progress ("#1393 · open · plan 701
+  (Plan view) works on it: 1/3 done"), and when the plan started (or how long it took). See
   [docs/plan-summary.md](docs/plan-summary.md).
 - **Timeline**: a running plan's view also offers a **Timeline** view, between **Graph** and
   **Table**. It has a row per step, grouped by part in plan order, with a bar from when the
@@ -3155,11 +3162,13 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
   striped on its bar, apart from its work, and a step that hasn't started says what it waits
   for. It keeps up as the plan runs. See [docs/plan-timeline.md](docs/plan-timeline.md).
 - **Table**: the **Table** view lists the same steps, a row each: its kind, who runs it, what
-  it runs after and applies, its model and effort as they resolve ("claude-opus-5.5 · high
-  (default)"), its checks, its status in a running plan or its problems in the editor, and its
-  links: a button that shows its task (or edits the step, in the editor), then its issue and
-  pull request by number. It scrolls in its own box with its header row and Step column kept
-  in view, and never breaks a step's name (`own-status` stays whole). See
+  it depends on (the steps it runs after, the one whose work it applies marked "(applies)"),
+  its model and effort as they resolve ("claude-opus-5.5 · high (default)", a column shown when
+  a step has one), its checks, its status in a running plan or its problems in the editor, and
+  its links: a button that shows its task (or edits the step, in the editor), then its issue
+  and pull request by number. It scrolls in its own box with its header row and Step column
+  kept in view, never breaks a step's name (`own-status` stays whole), and a plan of 19 steps
+  fits a 1024 px window without scrolling sideways. See
   [docs/plan-table.md](docs/plan-table.md).
 
 With the keyboard:

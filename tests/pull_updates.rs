@@ -659,11 +659,13 @@ fn with_fake_gh(test: &str, cases: &[Case]) {
 fn with_fake_gh_run(test: &str, run: impl AsyncFnOnce(&Path)) {
     const DIR: &str = "PROOFKIN_TEST_UPDATE_GH_DIR";
     if let Some(gh) = std::env::var_os(DIR) {
+        // Boxed, as in pull_reviews.rs: `block_on` keeps its future on this test thread's
+        // stack, and the futures of these tests are large in debug builds.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run(Path::new(&gh)));
+            .block_on(Box::pin(run(Path::new(&gh))));
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -827,11 +829,7 @@ cat answer.json
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
-    child
-        .args(["--exact", test, "--nocapture"])
-        // The test thread there gets 16 MiB, not 2: its runtime polls the boss's plan runs
-        // on it, whose futures are large in debug builds, as in pull_reviews.rs (#1519).
-        .env("RUST_MIN_STACK", "16777216");
+    child.args(["--exact", test, "--nocapture"]);
     let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         .output()
         .unwrap();
@@ -1461,7 +1459,9 @@ impl StoppedPull<'_> {
         let mut allowed = worker.trusted().get(&self.boss.id()).unwrap().clone();
         allowed.shares = vec![folder.into()];
         config.trust.allow(allowed);
-        let (peer, _events) = Agent::bind(config).await.unwrap();
+        // Boxed: an agent's future is large, and in a debug build each async function's stack
+        // frame holds copies of the futures it awaits, up the whole chain of them (#1532).
+        let (peer, _events) = Box::pin(Agent::bind(config)).await.unwrap();
         self.boss.connect(peer.addr()).await.unwrap();
         wait_for(self.case, "the replacement to advertise its folder", || {
             self.boss.peers().iter().any(|peer| {
@@ -2758,8 +2758,8 @@ async fn run_chain(gh: &Path, merge_first: bool, check: Option<PlanCheck>) {
         .as_str()
         .unwrap();
     fs::write(gh.join("create-url.txt"), url).unwrap();
-    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
-    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+    let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
     wait_for(Case::Clean, "the peer handshake", || {
         !boss.peers().is_empty() && !worker.peers().is_empty()
@@ -3337,8 +3337,8 @@ async fn run_case(gh: &Path, case: Case) {
     } else {
         reply(gh, "OPEN", "UNKNOWN", &initial, &signed);
     }
-    let (worker, _worker_events) = Agent::bind(worker).await.unwrap();
-    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+    let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
     wait_for(case, "the peer handshake", || {
         !boss.peers().is_empty() && !worker.peers().is_empty()

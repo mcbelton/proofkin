@@ -3,9 +3,11 @@
 // the page loads them, on the small fake page of tests/fake-page.cjs, and ui/app.css's rules are
 // applied to what the table draws as the browser applies them (the most specific rule that
 // matches an element, or its parent's for a property that inherits). Each prints "ok: <section>".
-// - `names`: step names stay whole on one line in Step, After and Applies (own-status never
-//   breaks at its hyphen): each a text of its own that doesn't wrap, with ", " between names
-//   where the cell may wrap; in a running plan's table, the plan editor's and a saved run's;
+// - `names`: step names stay whole on one line in Step and Depends on (own-status never breaks
+//   at its hyphen): each a text of its own that doesn't wrap, with ", " between names where the
+//   cell may wrap, and in Depends on, the one column for what a step runs after and applies
+//   (#1539), the step whose work it applies marked "(applies)", whole too; in a running plan's
+//   table, the plan editor's and a saved run's;
 // - `models`: the Model column shows each step's model and effort as they resolve, saying which
 //   are defaults ("claude-opus-5.5 · high (default)"), each whole, or the model its peer said
 //   did the work; "—" for a step that runs no model;
@@ -141,6 +143,22 @@ function wholeNames(cell, names, at) {
   }
 }
 
+/// That `cell` (`at` names it), a step's Depends on, has each step's name, and the "(applies)"
+/// that marks the one whose work it applies, whole on one line: texts of their own that don't
+/// wrap, with ", " between the steps and " " before the mark, where the cell may wrap; or "—"
+/// alone.
+function wholeDeps(cell, at) {
+  const pieces = texts(cell);
+  if (cell.textContent === "—") {
+    assert.deepEqual(pieces.map((p) => [p.text, p.in]), [["—", cell]], at);
+    return;
+  }
+  pieces.forEach((p, i) => {
+    if (i % 2) assert.ok([", ", " "].includes(p.text) && p.in === cell, `${at}: "${p.text}" is between names, where the cell may wrap`);
+    else assert.equal(cssOf(p.in, "white-space"), "nowrap", `${at}: ${p.text} wraps, at its hyphen or anywhere`);
+  });
+}
+
 /// A running plan whose step names have hyphens: one runs after two steps, one applies
 /// another's work, and its pull request step is open.
 function hyphenated() {
@@ -163,39 +181,43 @@ function hyphenated() {
 }
 
 async function namesCases() {
-  // A running plan's table: each name whole in its Step cell, and in each After and Applies
-  // cell it is in.
+  // A running plan's table: each name whole in its Step cell, and in each Depends on cell it is
+  // in, where the step whose work a step applies is marked "(applies)", whole too.
   const tasks = hyphenated();
   const page = await tableOf(G.fromTasks(tasks), { label: "Plan 1399", onActivate: () => {}, actionLabel: "Show its task" });
   for (const t of tasks) {
     wholeNames(page.cell(t.step, "Step"), [t.step], `step ${t.step}'s name`);
-    wholeNames(page.cell(t.step, "After"), t.after ?? [], `what ${t.step} runs after`);
-    wholeNames(page.cell(t.step, "Applies"), t.shape?.apply ? [t.shape.apply] : [], `what ${t.step} applies`);
+    wholeDeps(page.cell(t.step, "Depends on"), `what ${t.step} depends on`);
   }
-  assert.equal(page.cell("own-status", "After").textContent, "plan-view-data, plan-layout");
+  assert.deepEqual(tasks.map((t) => page.cell(t.step, "Depends on").textContent), [
+    "—", "plan-view-data", "plan-view-data, plan-layout (applies)", "own-status (applies)", "own-status-review",
+  ]);
   // So are the checks it asks for.
   wholeNames(page.cell("own-status", "Checks"), ["unit-tests", "lint"], "own-status's checks");
   page.box.remove();
 
-  // The plan editor's table, from the plan's text, and a saved run's.
+  // The plan editor's table, from the plan's text, where a step that applies the work of one it
+  // doesn't run after names it last; and a saved run's.
   const text = [
     "plan-view-data @w:app Gather the data",
     "plan-layout after plan-view-data @w:app Lay it out",
     "own-status after plan-view-data,plan-layout @w:app apply=plan-layout Show its status",
+    "own-status-docs after own-status @w:app apply=plan-layout Document it",
   ].join("\n");
   const editor = await tableOf(G.fromText(text), { label: "Plan", onActivate: () => {}, actionLabel: "Go to its line" });
   wholeNames(editor.cell("own-status", "Step"), ["own-status"], "the editor's step name");
-  wholeNames(editor.cell("own-status", "After"), ["plan-view-data", "plan-layout"], "the editor's after");
-  wholeNames(editor.cell("own-status", "Applies"), ["plan-layout"], "the editor's apply");
-  wholeNames(editor.cell("plan-view-data", "After"), [], "a first step's after");
+  const ids = ["plan-view-data", "own-status", "own-status-docs"];
+  assert.deepEqual(ids.map((id) => editor.cell(id, "Depends on").textContent),
+    ["—", "plan-view-data, plan-layout (applies)", "own-status, plan-layout (applies)"]);
+  for (const id of ids) wholeDeps(editor.cell(id, "Depends on"), `what the editor's ${id} depends on`);
   editor.box.remove();
   const run = await tableOf(G.fromSteps([
     { id: "plan-view-data", kind: "model", target: "@w:app", status: "done" },
     { id: "own-status", kind: "model", target: "@w:app", status: "failed", after: ["plan-view-data"], apply: "plan-view-data" },
   ]), { label: "The run's steps" });
   wholeNames(run.cell("own-status", "Step"), ["own-status"], "a saved run's step name");
-  wholeNames(run.cell("own-status", "After"), ["plan-view-data"], "a saved run's after");
-  wholeNames(run.cell("own-status", "Applies"), ["plan-view-data"], "a saved run's apply");
+  assert.equal(run.cell("own-status", "Depends on").textContent, "plan-view-data (applies)");
+  wholeDeps(run.cell("own-status", "Depends on"), "what a saved run's step depends on");
   run.box.remove();
 }
 
@@ -272,9 +294,10 @@ async function fitCases() {
   assert.equal(cssOf(tableBox, "overflow"), "auto");
   assert.ok(cssOf(tableBox, "max-height"), "it scrolls down too, in its box");
   // Every cell stays a table cell: a row is as tall as what its cells hold, and nothing spills
-  // past it.
+  // past it. No step sets a model, so there is no Model column (#1539).
+  assert.deepEqual(page.heads(), ["Step", "Kind", "Runs on", "Depends on", "Checks", "Status", "Links"]);
   const cells = tableBox.querySelectorAll("th").concat(tableBox.querySelectorAll("td"));
-  assert.equal(cells.length, 6 * 9, "a header row and 5 steps, each with 9 columns");
+  assert.equal(cells.length, 6 * 7, "a header row and 5 steps, each with 7 columns");
   for (const c of cells) assert.equal(cssOf(c, "display"), null, `"${c.textContent}" stays a table cell`);
   // The header row and the Step column are kept in view as it scrolls, opaque so what scrolls
   // under them doesn't show through.

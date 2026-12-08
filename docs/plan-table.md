@@ -4,7 +4,9 @@ The plan graph (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399))
 view beside **Graph** (and a running plan's **Timeline**). It lists the same steps in plan order,
 one row each, with the same links. [ui/plan-graph.js](../ui/plan-graph.js) draws it and
 [ui/app.css](../ui/app.css) styles it. The node tests in
-[tests/plan_table.test.cjs](../tests/plan_table.test.cjs), run by `tests/ui.rs`, cover it.
+[tests/plan_table.test.cjs](../tests/plan_table.test.cjs), run by `tests/ui.rs`, cover it, and the
+`table` case of [tests/plan_view_places.test.cjs](../tests/plan_view_places.test.cjs) measures its
+width in the **View graph** dialog of a 1024 × 768 window.
 
 ## Its columns
 
@@ -13,9 +15,8 @@ one row each, with the same links. [ui/plan-graph.js](../ui/plan-graph.js) draws
 | Step | The step's name. |
 | Kind | Model step, squad step, approval, pull request step, team step, availability step or Microsoft 365 step. |
 | Runs on | Who runs it. |
-| After | The steps it runs after. |
-| Applies | The step whose work it builds on (`apply=`). |
-| Model | Its model and reasoning effort as they resolve: its own, else the plan's, its agent's or its peer's, a default saying so. "claude-opus-5.5 · high (default)" is its own model with its peer's default effort. A step whose card doesn't say shows the model its peer said did the work. A squad step whose member isn't known yet shows only its effort ("effort low (default)"). A step that runs no model shows "—". Where each comes from is in [plan-view-data.md](plan-view-data.md). |
+| Depends on | The steps it runs after, and the step whose work it builds on (`apply=`) marked "(applies)": "account (applies)". A step that applies the work of one it doesn't run after names that step last: "layout-review, layout (applies)". |
+| Model | Its model and reasoning effort as they resolve: its own, else the plan's, its agent's or its peer's, a default saying so. "claude-opus-5.5 · high (default)" is its own model with its peer's default effort. A step whose card doesn't say shows the model its peer said did the work. A squad step whose member isn't known yet shows only its effort ("effort low (default)"). A step that runs no model shows "—". The column shows only when a step has a model or an effort to show: where none has, it would say "—" on every row. Where each comes from is in [plan-view-data.md](plan-view-data.md). |
 | Checks | The checks it asks for. |
 | Suggested | In the plan editor, while a model suggests changes: Added, Removed or Changed. |
 | Status | In a running plan, what its card says: where it runs, for how long and its attempt, with what it is doing now; how long it took; why it failed; or what it waits for. |
@@ -27,16 +28,23 @@ one row each, with the same links. [ui/plan-graph.js](../ui/plan-graph.js) draws
 The table takes its box's width, wrapping only where a cell may wrap, and scrolls where it needs
 more:
 
+- **It is as narrow as its words let it be** (issue
+  [#1539](https://github.com/mcbelton/proofkin/issues/1539)). What a step runs after and the
+  step it applies share the Depends on column, so a step that is both is named once. The Model
+  column shows only when a step has a model or an effort, and a status wraps in a column 12 em
+  wide at least. So a plan of 19 steps in three parts fits the **View graph** dialog of a
+  1024 × 768 window without scrolling sideways.
 - **It scrolls in its own box**, sideways and down, as tall as the graph's canvas at most. In the
   **View graph** dialog it fills the room the dialog has left (200 px at least), so its last rows
   and its scroll bar stay in view. The box is a region named by the table's caption, and Tab stops
   on it, so the arrow keys scroll it too.
 - **Its header row and Step column stay in view** as it scrolls. They have the page's surface
   color, so what scrolls under them doesn't show through.
-- **Names are never broken.** A step's name stays whole on one line in Step, After and Applies:
-  `own-status` never breaks at its hyphen. Kinds, peers, the model and the effort, and each check
-  stay whole too. A cell with several of them wraps only between them, after a comma or a "·".
-- **A status or a problem wraps between its words.** Its column is at least 16 em wide, enough
+- **Names are never broken.** A step's name stays whole on one line in Step and Depends on:
+  `own-status` never breaks at its hyphen, and neither does "(applies)". Kinds, peers, the model
+  and the effort, and each check stay whole too. A cell with several of them wraps only between
+  them, after a comma, before "(applies)" or at a "·".
+- **A status or a problem wraps between its words.** Its column is at least 12 em wide, enough
   for a line of words. A word longer than the column, such as a long path, breaks to fit.
 - **Every cell stays a table cell.** A row is as tall as its tallest cell, and nothing spills
   past the row's lines, whatever the width (900 to 1920 px, at 80 to 125% zoom).

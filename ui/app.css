@@ -1894,11 +1894,21 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .pg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pg-tools .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
-.pg-zoom { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: auto; }
+/* How to read this, while what it opens shows. */
+.pg-tools .btn[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+/* The zoom and How to read this, at the toolbar's end. */
+.pg-tools-end { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.pg-zoom { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .pg-zoom .btn { min-width: 32px; }
 .pg-zoom-level { min-width: 40px; text-align: right; }
 .pg-caption { margin: 0; }
-.pg-help { margin: 0; }
+/* What How to read this opens (#1539), under the toolbar: what the view shows, the legend in
+   full, what each card says and the keys. */
+.pg-about {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.pg-about p { margin: 0; }
 .pg-canvas {
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
   overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; max-height: clamp(320px, 70vh, 900px);
@@ -1972,16 +1982,25 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-svg .pg-link text { fill: var(--accent); text-decoration: underline; }
 .pg-link:focus { outline: none; }
 .pg-svg .pg-link:focus-visible text, .pg-svg .pg-link:hover text { fill: var(--accent-hover); text-decoration-thickness: 2px; }
-/* The implied arrows: how many are hidden, Show every dependency, and the ones shown. */
-.pg-deps { display: flex; flex-direction: column; gap: 4px; }
-.pg-deps-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; color: var(--muted); }
+/* The implied arrows: in the toolbar, how many are hidden and Show every dependency; under the
+   drawing, in its canvas, so they take none of the canvas's room (#1539), the ones listed (a
+   step's, or every one) and the links not drawn, from the drawing's left margin. */
+.pg-deps { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12.5px; color: var(--muted); }
 .pg-deps .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pg-notes { display: flex; flex-direction: column; gap: 4px; padding: 0 16px 12px; }
 .pg-implied-list { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .pg-back { margin: 0; }
 .pg-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--muted); }
-.pg-legend li { display: inline-flex; align-items: center; gap: 6px; }
-.pg-legend svg { width: 28px; height: 10px; }
-.pg-legend svg.pg-icon { width: 14px; height: 14px; }
+/* The legend in short, under the toolbar: the arrows and the statuses on one line, which never
+   wraps; it shows only while it fits (planGraph's fitKey), How to read this having it in full. */
+.pg-key {
+  display: flex; flex-wrap: nowrap; gap: 16px; margin: 0; padding: 0; list-style: none; overflow: hidden;
+  white-space: nowrap; font-size: 12.5px; color: var(--muted);
+}
+.pg-key li { flex: none; }
+.pg-legend li, .pg-key li { display: inline-flex; align-items: center; gap: 6px; }
+.pg-legend svg, .pg-key svg { width: 28px; height: 10px; }
+.pg-legend svg.pg-icon, .pg-key svg.pg-icon { width: 14px; height: 14px; }
 .pg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .pg-dot-problem {
   display: inline-grid; place-items: center; width: 16px; height: 16px; background: var(--danger); color: var(--on-danger);
@@ -1993,7 +2012,10 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
    it holds and nothing spills past it. Step names, kinds, peers, models and efforts, checks and
    links never break inside (a name such as own-status never wraps at its hyphen): a cell of
    several wraps between them, and a status or a problem, with room for a line of words, between
-   its words. Separate borders, so the kept cells' lines stay with them. */
+   its words. It is as narrow as that lets it be, so a long plan's fits a 1024 px window without
+   scrolling sideways (#1539): a status wraps in a column 12em wide at least, and the step a step
+   applies is marked in its Depends on cell, in muted words. Separate borders, so the kept cells'
+   lines stay with them. */
 .pg-table-box {
   overflow: auto; overscroll-behavior: contain; max-height: clamp(320px, 70vh, 900px);
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
@@ -2007,16 +2029,18 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-table .pg-step-cell { position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--border); white-space: nowrap; }
 .pg-table thead .pg-step-cell { z-index: 3; }
 .pg-whole { white-space: nowrap; }
-.pg-table .pg-said { min-width: 16em; overflow-wrap: anywhere; }
+.pg-table .pg-applies { color: var(--muted); }
+.pg-table .pg-said { min-width: 12em; overflow-wrap: anywhere; }
 .pg-links { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 /* The button that activates a step: its icon only, named for what it does, 24 px square at least. */
 .pg-links .pg-go { min-width: 24px; min-height: 24px; padding: 3px; align-self: center; }
 /* View graph (#1399): the dialog uses the window, up to about 1400 px wide and as tall as a
-   dialog may be (dialog.tall). Its graph takes the height the heading and description leave,
-   and the box of the view shown (the drawing's canvas, the Timeline or the table) fills it,
-   scrolling in itself, its last rows and its scroll bar in view: the summary strip and the
-   tools stay over it, the legend under it. That box never shrinks to a sliver: in a window too
-   short for all of them, the dialog's body scrolls instead. */
+   dialog may be (dialog.tall). Its graph takes the height the heading leaves, and under the
+   summary strip and the tools (and the legend in short, with the graph), the box of the view
+   shown (the drawing's canvas, the Timeline or the table) fills it, scrolling in itself, its
+   last rows and its scroll bar in view: what explains the view is behind How to read this, and
+   nothing goes under the box (#1539). That box never shrinks to a sliver: in a window too short
+   for all of them, the dialog's body scrolls instead. */
 #graph-dialog { width: min(1400px, calc(100vw - 32px)); }
 #graph-dialog .dialog-body { overflow-y: auto; overscroll-behavior: contain; }
 #graph-dialog-graph { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
@@ -2026,14 +2050,19 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 }
 /* The summary strip over a running plan's graph (ui/plan-summary.js, #1399): a segment per step
    in plan order, a button at least 24 px square in its status's color with its status's icon
-   (a step that hasn't started is only outlined), named in words; then the steps counted by
-   status (each with the same swatch), when the plan started or how long it took, the running
-   steps, and the plan's wait: lines as chips, tinted by how each stands. */
+   (a step that hasn't started is only outlined), named in words, all on one row, which scrolls
+   sideways when a long plan has more than fit (#1539); then, on one line where they fit, the
+   steps counted by status (each with the same swatch), the running steps, the plan's wait:
+   lines as chips, tinted by how each stands, and when the plan started or how long it took. */
 .psum {
   display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
 }
-.psum-segs { display: grid; grid-template-columns: repeat(auto-fit, minmax(24px, 1fr)); gap: 2px; }
+/* Its padding keeps a segment's focus outline in the box that scrolls; its margin, the room. */
+.psum-segs {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(24px, 1fr); gap: 2px;
+  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; padding: 3px; margin: -3px;
+}
 .psum-seg {
   display: grid; place-items: center; min-width: 24px; height: 24px; padding: 0; box-sizing: border-box;
   border: 1px solid var(--muted); border-radius: 4px; background: var(--surface); color: var(--muted); cursor: pointer;

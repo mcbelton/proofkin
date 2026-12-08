@@ -672,6 +672,37 @@ async fn change_availability(
     })
 }
 
+/// What a step's work gives when it ends: the step's id, its peer and its result.
+type StepEnd = (String, String, Result<Delivered>);
+
+/// What ended a plan run's wait (see [`run_plan_reporting`]). The run waits in a future of its
+/// own, on the heap, to keep the run's future small (#1532).
+// Each one is handled as soon as it comes: boxing the large ones would only add allocations.
+#[allow(clippy::large_enum_variant)]
+enum Woke {
+    /// The run was cancelled, or this agent stops its work.
+    Stopped,
+    /// A pause or a move changed, or it is time to look again.
+    Changed,
+    /// A step's work ended.
+    Ended(Option<Result<StepEnd, tokio::task::JoinError>>),
+    /// A merge attempt ended.
+    Merged(Option<Result<merges::Attempt, tokio::task::JoinError>>),
+    /// A peer's review job ended.
+    Reviewed(Option<Result<peer_reviews::Job, tokio::task::JoinError>>),
+    /// A peer's approval job ended.
+    Approved(Option<Result<peer_approvals::Job, tokio::task::JoinError>>),
+    /// A running step's peer said what it does.
+    Progress(String, Progress),
+}
+
+/// The future `make` makes, made and kept on the heap. In a debug build, a future made in
+/// [`run_plan_reporting`] itself takes its whole size in that function's stack frame, which is
+/// on the stack whenever the run is polled (#1532).
+fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Reports a change request with the updates to the sign-off and each step it needs
 /// to see again. Callers using that information don't need the old progress lines.
 pub(crate) async fn run_plan_reporting(
@@ -699,9 +730,10 @@ pub(crate) async fn run_plan_reporting(
             for step in &mut resolved.steps {
                 plan.apply_model_defaults(step);
             }
-            resolved
+            // On the heap, like the run's state below.
+            Box::new(resolved)
         });
-    let plan = resolved.as_ref().unwrap_or(plan);
+    let plan = resolved.as_deref().unwrap_or(plan);
     let pr_routes = PullRequestRoutes::new(plan, squads);
     // A step moved elsewhere (#1050) takes its pull request steps with it.
     let moved_away = |step: &Step| {
@@ -762,15 +794,18 @@ pub(crate) async fn run_plan_reporting(
             },
         )
     };
+    // The run's state lives on the heap from here on, to keep the run's future small: polling
+    // a large one overflowed a test thread's stack in a debug build (#1532).
     // A resumed run's finished steps stay as they ended.
-    let mut states: BTreeMap<String, StepState> = plan
-        .steps
-        .iter()
-        .map(|s| {
-            let before = ctx.resume.finished.get(&s.id).filter(|st| st.finished());
-            (s.id.clone(), before.cloned().unwrap_or(StepState::Waiting))
-        })
-        .collect();
+    let mut states: Box<BTreeMap<String, StepState>> = Box::new(
+        plan.steps
+            .iter()
+            .map(|s| {
+                let before = ctx.resume.finished.get(&s.id).filter(|st| st.finished());
+                (s.id.clone(), before.cloned().unwrap_or(StepState::Waiting))
+            })
+            .collect(),
+    );
     for step in &plan.steps {
         on_update(&step.id, &states[&step.id], None);
     }
@@ -781,44 +816,46 @@ pub(crate) async fn run_plan_reporting(
     let checks_mode = || plan_checks(plan, ctx);
     let learns = plan.steps.iter().any(|s| !s.checks.is_empty());
     let history_dir = ctx.recipients.runs_dir.as_deref().filter(|_| learns);
-    let mut history = history_dir
-        .map(|dir| CheckHistory::load(dir, crate::runs::unix_now()))
-        .unwrap_or_default();
+    let mut history = Box::new(
+        history_dir
+            .map(|dir| CheckHistory::load(dir, crate::runs::unix_now()))
+            .unwrap_or_default(),
+    );
     if learns {
         history.with_run(&plan.steps, &states);
     }
     // The work it was waiting for before the restart, waited for again (once).
-    let mut sent_before = ctx.resume.sent.clone();
-    let mut merges = merges::Merges::default();
+    let mut sent_before = Box::new(ctx.resume.sent.clone());
+    let mut merges = Box::<merges::Merges>::default();
     // Peers that review pull requests for this agent review the plan's (#1127).
-    let mut peer_reviewing = peer_reviews::PeerReviews::default();
+    let mut peer_reviewing = Box::<peer_reviews::PeerReviews>::default();
     // Peers that approve pull requests for this agent approve the plan's (#1128).
-    let mut peer_approving = peer_approvals::PeerApprovals::default();
+    let mut peer_approving = Box::<peer_approvals::PeerApprovals>::default();
     // Which of the plan's sign-offs are approved, for the pull requests the boss watches
     // without their peers: each waits for those that hold its merge (#1510).
     let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
     let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
-    let mut routes: HashMap<String, StepRoute> = HashMap::new();
+    let mut routes: Box<HashMap<String, StepRoute>> = Box::default();
     // Squad steps sent to a member, while they may wait there for its machine.
-    let mut machine_waits: HashMap<String, MachineWait> = HashMap::new();
+    let mut machine_waits: Box<HashMap<String, MachineWait>> = Box::default();
     // How to stop each running step to move it (#1309), and the open pull request each pull
     // request step follows, as its peer last said.
-    let mut stops: HashMap<String, tokio::sync::oneshot::Sender<String>> = HashMap::new();
-    let mut open_pulls: HashMap<String, crate::pulls::retry::PullRef> = HashMap::new();
+    let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<String>>> = Box::default();
+    let mut open_pulls: Box<HashMap<String, crate::pulls::retry::PullRef>> = Box::default();
     // What each running pull request step's task asks its peer for (#1519): the work it opens
     // its pull request from, or the open one it takes over. A move hands that work on with the
     // pull request, taken over where the step goes (`handing`, while its peer stops it), in the
     // repository its peer said the step's folder is linked to (`handovers`: as worked out while
     // that peer was connected, for a move once it has dropped).
-    let mut pull_asks: HashMap<String, crate::pulls::PullRequestAsk> = HashMap::new();
-    let mut handovers: HashMap<String, crate::resume::ContinuedPull> = HashMap::new();
-    let mut handing: HashMap<String, crate::resume::ContinuedPull> = HashMap::new();
+    let mut pull_asks: Box<HashMap<String, crate::pulls::PullRequestAsk>> = Box::default();
+    let mut handovers: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
+    let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
-    let mut upgrade_waits: HashMap<String, UpgradeWait> = HashMap::new();
+    let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
     // What a running step's card and result say about where it runs (see [`Choice`]).
-    let mut notes: HashMap<String, String> = HashMap::new();
+    let mut notes: Box<HashMap<String, String>> = Box::default();
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
     let control_run = ctx.run_id.clone().or_else(|| {
         plan.steps
@@ -831,19 +868,20 @@ pub(crate) async fn run_plan_reporting(
     let record_pull_request_checks = ctx.chain.is_empty() || ctx.record_pull_request_checks;
     // The rounds of changes each sign-off's approver asked for, the note of their last
     // one, and the steps to do again for them (see [`Step::changes`]).
-    let mut rounds: HashMap<String, u32> = HashMap::new();
-    let mut asked: HashMap<String, String> = HashMap::new();
-    let mut reworks: HashMap<String, Rework> = ctx
-        .resume
-        .redo
-        .iter()
-        .filter(|(step, _)| !states.get(*step).is_some_and(StepState::finished))
-        .map(|(step, rework)| (step.clone(), rework.clone()))
-        .collect();
+    let mut rounds: Box<HashMap<String, u32>> = Box::default();
+    let mut asked: Box<HashMap<String, String>> = Box::default();
+    let mut reworks: Box<HashMap<String, Rework>> = Box::new(
+        ctx.resume
+            .redo
+            .iter()
+            .filter(|(step, _)| !states.get(*step).is_some_and(StepState::finished))
+            .map(|(step, rework)| (step.clone(), rework.clone()))
+            .collect(),
+    );
     // The request each sign-off was asked with: an apply step makes the Microsoft 365
     // changes only if your signed answer is for a request that showed exactly them (see
     // [`signed_changes`]).
-    let mut asked_texts: HashMap<String, String> = HashMap::new();
+    let mut asked_texts: Box<HashMap<String, String>> = Box::default();
     // `merge=hold` holds its step's merge once (#1125): released, it stays released.
     if let Some(profile) = &ctx.owner_profile {
         for step in plan.steps.iter().filter(|step| step.pr && step.merge_hold) {
@@ -859,11 +897,11 @@ pub(crate) async fn run_plan_reporting(
     // Where steps that hadn't started were moved, as this run applied it (#1050), and the
     // running steps taken back from their peer to move: where to, why, and whether their
     // owner moved them (#1309).
-    let mut targets = ctx.moves.now();
-    let mut moving: HashMap<String, (Target, String, bool)> = HashMap::new();
+    let mut targets = Box::new(ctx.moves.now());
+    let mut moving: Box<HashMap<String, (Target, String, bool)>> = Box::default();
     // Steps waiting at the boss because their peer is gone on purpose, with why (#1309).
-    let mut peer_gone: HashMap<String, String> = HashMap::new();
-    let mut pin_waits = PinWaits::default();
+    let mut peer_gone: Box<HashMap<String, String>> = Box::default();
+    let mut pin_waits = Box::<PinWaits>::default();
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
     'run: loop {
@@ -992,8 +1030,10 @@ pub(crate) async fn run_plan_reporting(
                 ) {
                     continue;
                 }
-                let routed_step = routed(plan, original, &targets, &states);
-                let step = &*routed_step;
+                // On the heap, as its pull request and peer below: each is kept while the
+                // step's Work IQ search runs.
+                let routed_step = Box::new(routed(plan, original, &targets, &states));
+                let step = &**routed_step;
                 if let Some(dep) = step.after.iter().find(|d| {
                     matches!(
                         states[*d],
@@ -1026,9 +1066,12 @@ pub(crate) async fn run_plan_reporting(
                     }
                     continue;
                 }
-                let moved_pull = routes.get(&step.id).and_then(|route| route.pull.clone());
+                let moved_pull = routes
+                    .get(&step.id)
+                    .and_then(|route| route.pull.clone())
+                    .map(Box::new);
                 let pull = moved_pull
-                    .as_ref()
+                    .as_deref()
                     .or_else(|| ctx.resume.pulls.get(&step.id));
                 if let Some(pull) = pull
                     && let Err(error) = pull.repository()
@@ -1103,7 +1146,7 @@ pub(crate) async fn run_plan_reporting(
                     let record_checks = record_pull_request_checks && plan.claims.is_empty();
                     merges::send_approved(&approvals, plan, &states);
                     let plan = plan.clone();
-                    running.spawn(async move {
+                    running.spawn(on_heap(move || async move {
                         let pauses = ctx.pauses.clone();
                         let work = merges::watch_without_peer(
                             &agent,
@@ -1118,7 +1161,7 @@ pub(crate) async fn run_plan_reporting(
                         );
                         let work = within_pauses(step.timeout, pauses, id.clone(), false, work);
                         (id, peer, work.await)
-                    });
+                    }));
                     continue;
                 }
                 if let Some(mut sent) = sent_before.remove(&step.id) {
@@ -1365,7 +1408,7 @@ pub(crate) async fn run_plan_reporting(
                             let review = delegated_review(plan, step, &earlier, ctx);
                             (
                                 name,
-                                Box::pin(async move {
+                                on_heap(move || async move {
                                     if let Some((notices, notice)) = notice {
                                         let (told, title) = (agent.clone(), notice.title.clone());
                                         notices.spawn(notice, move |error| {
@@ -1506,7 +1549,7 @@ pub(crate) async fn run_plan_reporting(
                             peer_gone.remove(&step.id);
                             note = choice.note;
                             reason = choice.why;
-                            choice.peer
+                            Box::new(choice.peer)
                         }
                         Err(error) if pause_wait(&error).is_some() => {
                             let text = pause_wait(&error).expect("paused peer");
@@ -1592,9 +1635,10 @@ pub(crate) async fn run_plan_reporting(
                     let (prompt, context) = if step.workiq.is_empty() {
                         (prompt, None)
                     } else {
-                        match search_work(agent, ctx, step, &peer, &mut |id, state| {
+                        // Boxed: awaited here, its future would be part of the run's (#1532).
+                        match Box::pin(search_work(agent, ctx, step, &peer, &mut |id, state| {
                             on_update(id, state, None);
-                        })
+                        }))
                         .await
                         {
                             Ok(work) => {
@@ -2010,7 +2054,7 @@ pub(crate) async fn run_plan_reporting(
         }
         // A squad step held back on its member's machine for long moves, if another can run it.
         let now = std::time::Instant::now();
-        for (id, wait) in &mut machine_waits {
+        for (id, wait) in machine_waits.iter_mut() {
             let (Some(step), Some(StepState::Running { peer, .. })) =
                 (plan.steps.iter().find(|s| &s.id == id), states.get(id))
             else {
@@ -2134,17 +2178,35 @@ pub(crate) async fn run_plan_reporting(
         if !ctx.resume.pulls.is_empty() {
             merges::send_approved(&approvals, plan, &states);
         }
-        tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => break,
-            () = interruption.wait() => break,
-            Ok(()) = pause_changes.changed() => {}
-            Ok(()) = move_changes.changed() => {}
-            () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
-                if waiting || machine_waiting || pin_waits.any() => {}
-            // Queued pull requests watch for their turn.
-            () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => {}
-            joined = running.join_next(), if !running.is_empty() => {
+        let woke = Box::pin(async {
+            tokio::select! {
+                biased;
+                _ = ctx.cancellation.cancelled() => Woke::Stopped,
+                () = interruption.wait() => Woke::Stopped,
+                Ok(()) = pause_changes.changed() => Woke::Changed,
+                Ok(()) = move_changes.changed() => Woke::Changed,
+                () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
+                    if waiting || machine_waiting || pin_waits.any() => Woke::Changed,
+                // Queued pull requests watch for their turn.
+                () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => Woke::Changed,
+                joined = running.join_next(), if !running.is_empty() => Woke::Ended(joined),
+                attempt = merges.jobs.join_next(), if !merges.jobs.is_empty() => {
+                    Woke::Merged(attempt)
+                }
+                job = peer_reviewing.jobs.join_next(), if !peer_reviewing.jobs.is_empty() => {
+                    Woke::Reviewed(job)
+                }
+                job = peer_approving.jobs.join_next(), if !peer_approving.jobs.is_empty() => {
+                    Woke::Approved(job)
+                }
+                Some((id, progress)) = progress_rx.recv() => Woke::Progress(id, progress),
+            }
+        })
+        .await;
+        match woke {
+            Woke::Stopped => break,
+            Woke::Changed => {}
+            Woke::Ended(joined) => {
                 let Some(Ok((id, peer, result))) = joined else {
                     continue;
                 };
@@ -2201,18 +2263,28 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 }
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
-                let blocked = result.as_ref().ok()
+                let blocked = result
+                    .as_ref()
+                    .ok()
                     .filter(|delivered| delivered.refused && !step.approve)
-                    .and_then(|delivered| PeerPaused::from_refusal(agent, &peer, &delivered.output));
-                if matches!(step.target, Target::Peer(_)) && let Some(pause) = &blocked {
+                    .and_then(|delivered| {
+                        PeerPaused::from_refusal(agent, &peer, &delivered.output)
+                    });
+                if matches!(step.target, Target::Peer(_))
+                    && let Some(pause) = &blocked
+                {
                     wait_for_peer(&id, &mut states, pause.waiting(), &mut on_update);
                     continue;
                 }
                 // Refused for a full queue: it waits here and goes when the queue has room.
-                let queue_full = result.as_ref().ok()
+                let queue_full = result
+                    .as_ref()
+                    .ok()
                     .filter(|delivered| delivered.refused)
                     .and_then(|delivered| queue_full_wait(&peer, &delivered.output));
-                if matches!(step.target, Target::Peer(_)) && let Some(text) = &queue_full {
+                if matches!(step.target, Target::Peer(_))
+                    && let Some(text) = &queue_full
+                {
                     wait_for_peer(&id, &mut states, text.clone(), &mut on_update);
                     continue;
                 }
@@ -2242,7 +2314,9 @@ pub(crate) async fn run_plan_reporting(
                     upgrade_waits.remove(&id);
                     None
                 };
-                if matches!(step.target, Target::Peer(_)) && let Some(text) = &upgrade_wait {
+                if matches!(step.target, Target::Peer(_))
+                    && let Some(text) = &upgrade_wait
+                {
                     wait_for_peer(&id, &mut states, text.clone(), &mut on_update);
                     continue;
                 }
@@ -2272,14 +2346,20 @@ pub(crate) async fn run_plan_reporting(
                     if let StepMove::Stopped { result, .. } = &movement {
                         route.kept = Some(KeptWork {
                             patch: result.patch.clone(),
-                            labels: result.evidence.as_ref().map(evidence_labels).unwrap_or_default(),
+                            labels: result
+                                .evidence
+                                .as_ref()
+                                .map(evidence_labels)
+                                .unwrap_or_default(),
                         });
                     }
                     let next = pick_for_step(step, &states, Some(route), &history);
                     // Every other member's folder is busy: it waits here for one (#1286).
                     if next.is_ok() || next.as_ref().is_err_and(|e| e.is::<FolderWait>()) {
                         match movement {
-                            StepMove::Unstarted(why) => route.moved = Some(format!("{peer}: {why}")),
+                            StepMove::Unstarted(why) => {
+                                route.moved = Some(format!("{peer}: {why}"))
+                            }
                             StepMove::Stopped { why, .. } => {
                                 route.handoff = Some(Handoff {
                                     peer: peer.clone(),
@@ -2447,28 +2527,28 @@ pub(crate) async fn run_plan_reporting(
                     history.with_run(&plan.steps, &states);
                 }
             }
-            attempt = merges.jobs.join_next(), if !merges.jobs.is_empty() => {
+            Woke::Merged(attempt) => {
                 if let Some(Ok(attempt)) = attempt
                     && let Some(id) = merges.complete(agent, ctx, &mut states, attempt)
                 {
                     on_update(&id, &states[&id], None);
                 }
             }
-            job = peer_reviewing.jobs.join_next(), if !peer_reviewing.jobs.is_empty() => {
+            Woke::Reviewed(job) => {
                 if let Some(Ok(job)) = job
                     && let Some(id) = peer_reviewing.complete(agent, ctx, &mut states, job)
                 {
                     on_update(&id, &states[&id], None);
                 }
             }
-            job = peer_approving.jobs.join_next(), if !peer_approving.jobs.is_empty() => {
+            Woke::Approved(job) => {
                 if let Some(Ok(job)) = job
                     && let Some(id) = peer_approving.complete(agent, ctx, &mut states, job)
                 {
                     on_update(&id, &states[&id], None);
                 }
             }
-            Some((id, mut progress)) = progress_rx.recv() => {
+            Woke::Progress(id, mut progress) => {
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }
@@ -2484,7 +2564,8 @@ pub(crate) async fn run_plan_reporting(
                             progress = card;
                         }
                     }
-                    if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref()) {
+                    if let Some(handoff) = routes.get(&id).and_then(|route| route.handoff.as_ref())
+                    {
                         progress.text = format!("{}; {}", handoff.note(), progress.text);
                     }
                     // Who moved it, from where and why, stays on its card (#1309).
@@ -2569,7 +2650,7 @@ pub(crate) async fn run_plan_reporting(
         // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
         // Results not yet taken by the runner cannot change the run after this point.
         running.shutdown().await;
-        for (id, state) in &mut states {
+        for (id, state) in states.iter_mut() {
             if !state.finished() {
                 let peer = match state {
                     StepState::Running { peer, .. } => Some(peer.clone()),
@@ -2585,7 +2666,7 @@ pub(crate) async fn run_plan_reporting(
     } else if interruption.stopped() || agent.standby() {
         running.shutdown().await;
         let stopped = agent.work_stopped();
-        for (id, state) in &mut states {
+        for (id, state) in states.iter_mut() {
             if !state.finished() {
                 // This agent, not a chosen squad member, stopped the run.
                 *state = StepState::from_error(None, &stopped);
@@ -2596,7 +2677,7 @@ pub(crate) async fn run_plan_reporting(
     merges.finish().await;
     peer_reviewing.finish().await;
     peer_approving.finish().await;
-    for (id, state) in &states {
+    for (id, state) in states.iter() {
         if let StepState::Failed { error, .. } = state
             && !ctx.resume.finished.contains_key(id)
         {
@@ -2604,7 +2685,7 @@ pub(crate) async fn run_plan_reporting(
         }
     }
     debug_assert!(states.values().all(StepState::finished));
-    states
+    *states
 }
 
 #[cfg(test)]
@@ -2832,5 +2913,34 @@ mod tests {
         assert_eq!(folder_queue_card(&slot, "worker3", &own), None);
         let running = Progress::new(Phase::Running, "the model is working");
         assert_eq!(folder_queue_card(&running, "worker3", &own), None);
+    }
+
+    /// The most bytes [`run_plan_with`]'s future may take (#1532). It took 7,208 before the run
+    /// kept its state and the futures it awaits on the heap, and 1,688 after, in a debug build
+    /// on Windows.
+    const PLAN_RUN_FUTURE_LIMIT: usize = 2048;
+
+    /// Issue #1532: the plan run's future stays small, so polling it doesn't overflow a test
+    /// thread's stack (2 MiB) in a debug build. What the run keeps across an `.await`, and the
+    /// future it awaits there, are part of that future unless they live on the heap.
+    #[tokio::test]
+    async fn the_plan_runs_future_stays_under_its_size_limit() {
+        use crate::agent::{AgentConfig, Network};
+        let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        let plan = Plan::parse("build @w1:app Build it").unwrap();
+        let (squads, ctx) = (SquadStore::default(), RunContext::default());
+        // Built and never polled: the run doesn't start.
+        let run = run_plan_with(&agent, &squads, &plan, &ctx, |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= PLAN_RUN_FUTURE_LIMIT,
+            "run_plan_with's future takes {size} bytes, over its limit of \
+             {PLAN_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
+        );
     }
 }
