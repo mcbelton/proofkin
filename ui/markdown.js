@@ -6,10 +6,12 @@
 // names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
 // `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, and `breaks`
 // keeps a paragraph's line breaks (a chat message's bubble shows them). Without them, @name
-// and #N are text. The Documents view (ui/docs-reader.js) passes two more: `fence(lang,
+// and #N are text. The Documents view (ui/docs-reader.js) passes three more: `fence(lang,
 // code)` draws a fenced block with a language (a Mermaid diagram) as the node it returns, or
-// as code when it returns null; and `outline`, an array, gets each heading as { level, text,
-// node }, with the heading at the level it was written (# to ######).
+// as code when it returns null; `outline`, an array, gets each heading as { level, text,
+// node }, with the heading at the level it was written (# to ######); and `link(target,
+// label)` makes a link to anything but a web address (another document) the node it returns,
+// or leaves it as written when it returns null.
 "use strict";
 
 // GitHub's owner/repo, as a tracker's repository is named: nothing else becomes a link.
@@ -65,9 +67,18 @@ function mdRefs(text, refs) {
   return nodes;
 }
 
-// Inline Markdown: `code`, [text](https://…) (a web address only: nothing else becomes a
-// link), **bold** and *italic* (its stars next to its words, so 2 * 3 * 4 stays text).
-const MD_INLINE = /`[^`]+`|\[(?<label>[^\]\n]+)\]\((?<url>https?:\/\/[^\s()<>"]+)\)|\*\*[^*]+\*\*|(?<![\w*])\*(?![\s*])(?:[^*]*?[^\s*])?\*(?![\w*])/g;
+// Inline Markdown: `code`, [text](https://…) and <https://…> (a web address only: any other
+// target, such as a path, becomes a link only through `refs.link(target, label)`, which returns
+// its node or null), **bold** and *italic* (its stars next to its words, so 2 * 3 * 4 stays
+// text), whose text may hold code and links.
+const MD_INLINE = /`[^`]+`|\[(?<label>[^\]\n]+)\]\((?<url>[^\s()<>"]+)\)|<(?<auto>https?:\/\/[^\s<>"]+)>|\*\*[^*]+\*\*|(?<![\w*])\*(?![\s*])(?:[^*]*?[^\s*])?\*(?![\w*])/g;
+
+function mdLink(label, url) {
+  return mdEl("a", {
+    class: "md-link", href: url, target: "_blank", rel: "noopener noreferrer",
+    "aria-label": `${label} (opens a new tab)`, text: label,
+  });
+}
 
 function inlineMd(text, refs = {}) {
   const nodes = [];
@@ -75,18 +86,24 @@ function inlineMd(text, refs = {}) {
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
-    if (m.index > last) nodes.push(...mdRefs(text.slice(last, m.index), refs));
     const t = m[0];
-    const { label, url } = m.groups;
+    const { label, url, auto } = m.groups;
+    let node;
     // Code stays as written: an @name or #N in it is code.
-    if (t.startsWith("`")) nodes.push(mdEl("code", { text: t.slice(1, -1) }));
+    if (t.startsWith("`")) node = mdEl("code", { text: t.slice(1, -1) });
+    else if (auto) node = mdLink(auto, auto);
+    else if (url && /^https?:\/\/./.test(url)) node = mdLink(label, url);
     else if (url) {
-      nodes.push(mdEl("a", {
-        class: "md-link", href: url, target: "_blank", rel: "noopener noreferrer",
-        "aria-label": `${label} (opens a new tab)`, text: label,
-      }));
-    } else if (t.startsWith("**")) nodes.push(mdEl("strong", {}, mdRefs(t.slice(2, -2), refs)));
-    else nodes.push(mdEl("em", {}, mdRefs(t.slice(1, -1), refs)));
+      node = typeof refs.link === "function" ? refs.link(url, inlineMd(label, refs)) : null;
+      // No one takes it: its text stays as written, read on from just after its "[".
+      if (!node) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
+    } else if (t.startsWith("**")) node = mdEl("strong", {}, inlineMd(t.slice(2, -2), refs));
+    else node = mdEl("em", {}, inlineMd(t.slice(1, -1), refs));
+    if (m.index > last) nodes.push(...mdRefs(text.slice(last, m.index), refs));
+    nodes.push(node);
     last = m.index + t.length;
   }
   if (last < text.length) nodes.push(...mdRefs(text.slice(last), refs));

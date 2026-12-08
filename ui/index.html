@@ -2748,6 +2748,7 @@
       <div class="card-head">
         <h2 id="docs-h">Documents</h2>
         <span class="head-actions">
+          <button type="button" class="btn small" id="docs-full" aria-pressed="false" title="Let the documents take the whole window">Full screen</button>
           <button type="button" class="btn small" id="docs-tab" hidden title="Open these documents in a sandboxed tab of their own">Open in a new tab</button>
           <button type="button" class="btn small" id="docs-close">Close</button>
         </span>
@@ -2774,33 +2775,39 @@
           <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>
         </label>
         <div class="dialog-actions">
-          <button type="button" class="btn" id="docs-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="docs-submit">Show documents</button>
         </div>
       </form>
       <p class="form-error" id="docs-error" role="alert"></p>
       <p class="muted small" id="docs-status" role="status"></p>
-      <iframe id="docs-frame" class="docs-frame" title="Documents" sandbox="allow-scripts" allow="clipboard-write" referrerpolicy="no-referrer" hidden></iframe>
-      <section id="docs-review" class="docs-review" aria-labelledby="docs-review-h" hidden>
-        <div class="docs-review-row">
-          <h3 id="docs-review-h">Review with a model</h3>
-          <label class="field docs-review-pick"><span>Review</span>
-            <select id="docs-review-docs" aria-describedby="docs-review-hint"></select>
-          </label>
-          <button type="button" class="btn" id="docs-review-start">Review with a model…</button>
-        </div>
-        <p class="muted small" id="docs-review-hint">A peer's model reads the documents with the code and the spec, and writes review/ai-review.md: findings with their severity, where they are and a suggested change, and the diagrams checked against the code. Next you choose the peer and its folder.</p>
-        <fieldset class="docs-findings" id="docs-findings" aria-describedby="docs-findings-hint" hidden>
-          <legend>Findings of the review</legend>
-          <p class="muted small" id="docs-findings-hint">Pick the findings to apply. Improve asks for your approval first, then changes the documents, or the code where a finding says the product should change, and opens a pull request.</p>
-          <ul class="docs-findings-list" id="docs-findings-list"></ul>
-          <div class="dialog-actions">
-            <button type="button" class="btn small" id="docs-findings-all">Pick all</button>
-            <button type="button" class="btn primary" id="docs-improve">Improve…</button>
+      <div class="docs-main" id="docs-main">
+        <iframe id="docs-frame" class="docs-frame" title="Documents" sandbox="allow-scripts" allow="clipboard-write" referrerpolicy="no-referrer" hidden></iframe>
+        <div class="docs-loading" id="docs-loading" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="docs-loading-text"></span></div>
+        <section id="docs-review" class="docs-review" aria-labelledby="docs-review-h" hidden>
+          <h3 id="docs-review-h" class="docs-review-head">
+            <button type="button" class="docs-review-toggle" id="docs-review-toggle" aria-expanded="true" aria-controls="docs-review-body" title="Show or hide Review with a model beside the documents">Review with a model</button>
+          </h3>
+          <div class="docs-review-body" id="docs-review-body">
+            <label class="field"><span>Review</span>
+              <select id="docs-review-docs" aria-describedby="docs-review-hint"></select>
+            </label>
+            <p class="muted small" id="docs-review-hint">A peer's model reads the documents with the code and the spec, and writes review/ai-review.md: findings with their severity, where they are and a suggested change, and the diagrams checked against the code. Next you choose the peer and its folder.</p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="docs-review-start">Review with a model…</button>
+            </div>
+            <fieldset class="docs-findings" id="docs-findings" aria-describedby="docs-findings-hint" hidden>
+              <legend>Findings of the review</legend>
+              <p class="muted small" id="docs-findings-hint">Pick the findings to apply. Improve asks for your approval first, then changes the documents, or the code where a finding says the product should change, and opens a pull request.</p>
+              <ul class="docs-findings-list" id="docs-findings-list"></ul>
+              <div class="dialog-actions">
+                <button type="button" class="btn small" id="docs-findings-all">Pick all</button>
+                <button type="button" class="btn primary" id="docs-improve">Improve…</button>
+              </div>
+            </fieldset>
+            <p class="form-error" id="docs-review-error" role="alert"></p>
           </div>
-        </fieldset>
-        <p class="form-error" id="docs-review-error" role="alert"></p>
-      </section>
+        </section>
+      </div>
     </div>
   </dialog>
 

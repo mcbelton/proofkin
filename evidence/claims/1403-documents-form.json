@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-FORM-1403",
+      "area": "ui",
+      "claim": "The Documents dialog's form (issue #1403) has one action, Show documents: no Cancel, the dialog's Close closes it. When the dialog opens again without a given source, it fills in the kind of documents shown last and the repository and branch (or pull request) last read, kept in the browser, while that repository is still linked. A request that failed isn't remembered, and opening on a given repository shows its own tracked branch. The form's row aligns at the top with each hint under its field, its inputs and its button have one height, and at 1024, 1440 and 1920 px wide each row's labels fit on one line, so its labels, inputs and button line up.",
+      "tests": [
+        "ui::the_documents_form_has_one_action_and_fills_in_the_last_repository_and_branch",
+        "ui::the_documents_forms_labels_inputs_and_button_line_up"
+      ]
+    }
+  ]
+}

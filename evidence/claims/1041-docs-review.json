@@ -24,7 +24,7 @@
     {
       "id": "UI-DOCS-FINDINGS-1041",
       "area": "ui",
-      "claim": "The Documents view (issue #1041) answers a package's review findings with its documents and gives them to the sandbox as inert data. In the sandbox each document shows its findings beside it (severity, place, suggestion, Go to the section) and the tree counts them. Under the view, Review with a model starts review-docs on all or one document, and the findings are checkboxes: Improve fills in improve-docs with the picked ones (none picked says so inline). Text is set with textContent, the controls work with the keyboard and keep focus visible.",
+      "claim": "The Documents view (issue #1041) answers a package's review findings with its documents and gives them to the sandbox as inert data. In the sandbox each document shows its findings beside it (severity, place, suggestion, Go to the section) and the tree counts them. In the Review with a model panel beside the reader, Review with a model… starts review-docs on all or one document, and the findings are checkboxes: Improve fills in improve-docs with the picked ones (none picked says so inline). Text is set with textContent, the controls work with the keyboard and keep focus visible.",
       "tests": [
         "ui::the_documents_view_answers_the_reviews_findings_with_their_documents",
         "ui::the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_improve",

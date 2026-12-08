@@ -113,6 +113,15 @@ const findings = [
     MutationObserver: class {
       observe() {}
     },
+    localStorage: {
+      items: new Map(),
+      getItem(key) {
+        return this.items.get(key) ?? null;
+      },
+      setItem(key, value) {
+        this.items.set(key, String(value));
+      },
+    },
     signIn: Promise.resolve(), authLost: false, token: "token",
     SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
     fetch: async (p, options = {}) => {

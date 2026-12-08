@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-READER-MARKDOWN-1403",
+      "area": "ui",
+      "claim": "The Markdown renderer (issue #1403) shows a link inside bold or italic text as a link, and an autolink such as <https://iroh.computer> as a link to its address without its brackets; any other link target stays text outside the Documents reader. In the reader, the README's bold \"New here?\" line links to the get-started guide, table cells keep their words whole (the provider table's first column shows \"Provider\", not \"Provi\") and a wide table scrolls in its own focusable box, and a relative link between documents opens the other document in the reader, drawing it first if needed, at the heading its GitHub anchor names. The reader's sandbox is unchanged: its links are buttons, and nothing in it loads an address.",
+      "tests": [
+        "ui::a_link_inside_bold_markdown_shows_as_a_link",
+        "ui::an_autolink_shows_as_its_address_without_brackets",
+        "ui::the_documents_reader_sizes_table_columns_to_their_words_and_scrolls_wide_tables",
+        "ui::a_relative_link_opens_the_other_document_in_the_reader_at_its_heading"
+      ]
+    }
+  ]
+}
