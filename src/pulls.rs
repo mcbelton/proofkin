@@ -83,11 +83,34 @@ pub(crate) fn has_claims_gate(dir: &Path, checks: &BTreeMap<String, String>) -> 
         || evidence.join("claims").is_dir()
 }
 
+/// Whether a pull request's CI runs its checks rather than this worker: the plan left some of
+/// the work's checks to that CI, as its `checks: ci` does (`left_to_ci`, from the work's
+/// signed record), or the repository checked out in `dir` keeps plan conventions that say
+/// `checks: ci` (see [`crate::plan::conventions`]). Conventions that can't be read count as
+/// none here: the plan drafter reports them.
+pub(crate) fn checks_run_in_ci(dir: &Path, left_to_ci: &[String]) -> bool {
+    !left_to_ci.is_empty()
+        || crate::plan::conventions::Conventions::read(dir)
+            .ok()
+            .flatten()
+            .is_some_and(|conventions| conventions.checks == Some(crate::profile::PlanChecks::Ci))
+}
+
 /// What a review round's or CI fix's model is told about this worker's checks. With the
 /// claims gate (`gate`), a test it adds must be named in a claim, and when the claims check
 /// is `offered` through the model's `run_check` tool, it runs that check before finishing.
-pub(crate) fn check_guidance(gate: bool, offered: bool) -> String {
+/// Where the pull request's CI runs its checks (`in_ci`, see [`checks_run_in_ci`]), it runs
+/// only the tests it adds or changes, by name, and leaves to that CI a test that fails only
+/// in a parallel run on this worker (#1583).
+pub(crate) fn check_guidance(gate: bool, offered: bool, in_ci: bool) -> String {
     let mut guidance = crate::evidence::WORKER_CHECK_GUIDANCE.to_owned();
+    if in_ci {
+        guidance += " Run the checks and, by name, only the tests you add or change, never \
+                      whole test files: the pull request's CI runs the whole suite. A test \
+                      that fails only in a parallel run on this worker, and passes when run \
+                      alone, isn't evidence against your fix: note it in your reply, leave it \
+                      to the pull request's CI, and don't change unrelated tests for it.";
+    }
     if gate {
         guidance += " A test you add must be named in a claim in the claims files, or the \
                       claims gate fails: put new claims in a file of their own in \

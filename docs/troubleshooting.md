@@ -454,7 +454,12 @@ with the model's `Reason:`, or `CI needs a person: ...`.
 ### What a CI fix may change
 
 A CI fix is told to fix the cause of the failed check, change nothing else, and never
-skip, weaken or delete a test. Expected changes:
+skip, weaken or delete a test. Where the pull request's CI runs its checks, it is also told
+to run the checks and, by name, only the tests it adds or changes, and to leave to that CI a
+test that fails only in a parallel run on the worker but passes alone, noting it in its reply
+instead of changing unrelated tests for it (see **Which tests a review round or CI fix runs**
+in [Pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+Expected changes:
 
 - lint and format fixes;
 - a test corrected to match the design, when the test was wrong.
