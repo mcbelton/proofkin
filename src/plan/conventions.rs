@@ -380,8 +380,10 @@ impl Linked {
     /// isn't a sign-off, a team or `@workiq` step and has no fallback runs on the
     /// conventions' squad, unless `owner_words` name the peer or squad it is on; its model
     /// steps get the conventions' `verify=` checks; the plan gets their `checks:` line if
-    /// it has none and they agree on one, and a `wait:` line for each running plan
-    /// and open pull request that changes the same files. `tracker` is the plans' tracker
+    /// it has none and they agree on one, and for each running plan and open pull request
+    /// that changes the same files, the `wait:` lines that settle it waiting least: for a
+    /// running plan's open pull requests when the files come only from them, else for the
+    /// plan or pull request ([`Overlap::narrowest_waits`]). `tracker` is the plans' tracker
     /// repository, which a plan can wait for a pull request of. A plan that doesn't parse
     /// is left as it is.
     pub fn apply(
@@ -481,12 +483,12 @@ impl Linked {
             let waitable = tracker.is_some_and(|t| t.eq_ignore_ascii_case(&repo.repo));
             let waited = [plan.waits.as_slice(), added.as_slice()].concat();
             for overlap in waits::overlaps(&files, &waited, &running, pulls, waitable) {
-                if let Some(wait) = overlap.wait
-                    && !added.contains(&wait)
-                {
-                    headers.push(format!("wait: {wait}"));
-                    added.push(wait);
-                    changed_by.insert(&repo.repo);
+                for wait in overlap.narrowest_waits() {
+                    if !added.contains(&wait) {
+                        headers.push(format!("wait: {wait}"));
+                        added.push(wait);
+                        changed_by.insert(&repo.repo);
+                    }
                 }
             }
         }
@@ -1024,6 +1026,7 @@ mod tests {
             sure: Default::default(),
             plan: Some(7),
             pull: None,
+            pulls: Vec::new(),
             message: "This plan changes src/parser.rs, like plan 7 (Speed up the parser)".into(),
             wait: Some(Wait::Plan(7)),
         };
@@ -1042,6 +1045,68 @@ mod tests {
         assert_eq!(
             linked.overlap_problems(&elsewhere, &[], &squads, overlaps),
             [overlap.problem()]
+        );
+    }
+
+    /// Plan 698 runs here with open pull request #7, which changes src/x.rs: a step of it
+    /// committed the file, and no step's text names it (#1582). With `wait: overlapping`, a
+    /// plan of folder app that changes src/x.rs and waits for #7 doesn't overlap with plan
+    /// 698, and gets no `wait: plan 698`; one that doesn't wait gets `wait: #7`, not the plan.
+    /// Once a later step of plan 698 names src/x.rs, the plan waits for plan 698 as well.
+    #[test]
+    fn a_plan_sharing_only_a_running_plans_pull_request_waits_for_it_not_the_plan() {
+        let running = |named: &[&str]| {
+            let mut files = waits::PlanFiles::guessed(named.iter().copied());
+            files.add_sure(&BTreeSet::from(["src/x.rs".to_owned()]));
+            Running {
+                plan: 698,
+                title: "Repository links".into(),
+                repo: Some("acme/app".into()),
+                files,
+                pulls: vec![7],
+                ..Running::default()
+            }
+        };
+        let pull = OpenPull {
+            number: 7,
+            title: "Open repository links in a new tab".into(),
+            files: BTreeSet::from(["src/x.rs".to_owned()]),
+        };
+        let mut linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse("---\nwait: overlapping\n---\n").unwrap(),
+            }],
+            running: vec![running(&["docs/links.md"])],
+            pulls: BTreeMap::from([("acme/app".to_owned(), vec![pull])]),
+            ..Linked::default()
+        };
+        let apply = |linked: &Linked, text: &str| {
+            let squads = SquadStore::default();
+            linked.apply(text, "", &[], &squads, Some("acme/app")).text
+        };
+        let applied =
+            "// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied";
+
+        let waiting = "wait: #7\nfix @w1:app Change src/x.rs";
+        let plan = Plan::parse(waiting).unwrap();
+        let files = waits::plan_files(&plan, &Default::default());
+        let pulls = &linked.pulls["acme/app"];
+        let found = waits::overlaps(&files, &plan.waits, &linked.running, pulls, true);
+        assert!(found.is_empty(), "{found:#?}");
+        assert_eq!(apply(&linked, waiting), waiting);
+
+        assert_eq!(
+            apply(&linked, "fix @w1:app Change src/x.rs"),
+            format!("{applied}\nwait: #7\nfix @w1:app Change src/x.rs")
+        );
+
+        linked.running = vec![running(&["docs/links.md", "src/x.rs"])];
+        assert_eq!(
+            apply(&linked, waiting),
+            format!("wait: #7\n{applied}\nwait: plan 698\nfix @w1:app Change src/x.rs")
         );
     }
 }

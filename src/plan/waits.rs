@@ -12,6 +12,8 @@
 //! that adds the `wait:` line (see [`overlaps`]). A step's text says what it changes (paths
 //! named as reading, after "Read first" or "Follow", don't count: see [`files_changed`]);
 //! once a step has a commit or a pull request, what they change replaces that guess (#1171).
+//! A wait for one of a running plan's open pull requests settles the files it changes, and an
+//! overlap only through such pull requests offers to wait for them before the plan (#1582).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -617,14 +619,24 @@ pub struct PlanFiles {
     pub files: BTreeSet<String>,
     /// Those a commit or a pull request's diff changes, not guessed from a step's text.
     pub sure: BTreeSet<String>,
+    /// Those the text of a step without a commit or a pull request names: a step may still
+    /// change them, whatever its plan's pull requests change (#1582).
+    pub named: BTreeSet<String>,
 }
 
 impl PlanFiles {
     /// Files guessed from steps' text.
     pub fn guessed<S: Into<String>>(files: impl IntoIterator<Item = S>) -> Self {
-        Self {
-            files: files.into_iter().map(Into::into).collect(),
-            sure: BTreeSet::new(),
+        let mut guessed = Self::default();
+        guessed.add_named(files.into_iter().map(Into::into));
+        guessed
+    }
+
+    /// Adds files a step's text names.
+    fn add_named(&mut self, files: impl IntoIterator<Item = String>) {
+        for file in files {
+            self.files.insert(file.clone());
+            self.named.insert(file);
         }
     }
 
@@ -633,6 +645,27 @@ impl PlanFiles {
         for file in files {
             self.files.insert(file.clone());
             self.sure.insert(file.clone());
+        }
+    }
+
+    /// These files but those `pulls` change that no step's text names: waiting for those pull
+    /// requests settles them, with the commits that went into them (#1582).
+    fn without(&self, pulls: &[&OpenPull]) -> Self {
+        let settled = |file: &String| pulls.iter().any(|pull| pull.files.contains(file));
+        Self {
+            files: self
+                .files
+                .iter()
+                .filter(|file| !settled(file) || self.named.contains(*file))
+                .cloned()
+                .collect(),
+            sure: self
+                .sure
+                .iter()
+                .filter(|file| !settled(file))
+                .cloned()
+                .collect(),
+            named: self.named.clone(),
         }
     }
 }
@@ -662,7 +695,7 @@ pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
     for step in &plan.steps {
         match changed.get(&step.id) {
             Some(real) => files.add_sure(real),
-            None => files.files.extend(files_changed(&step.prompt)),
+            None => files.add_named(files_changed(&step.prompt)),
         }
     }
     files
@@ -734,6 +767,11 @@ pub struct Overlap {
     /// The open pull request (the running plan's, or one of its own) that touches them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<u64>,
+    /// The running plan's open pull requests, in the plans' tracker repository, when the
+    /// files come only from their diffs: waiting for them settles it without waiting for the
+    /// rest of the plan (#1582).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<u64>,
     /// What the warning says.
     pub message: String,
     /// The `wait:` line **Run after it** adds; none when the plan can't wait for it (a pull
@@ -743,25 +781,53 @@ pub struct Overlap {
 }
 
 impl Overlap {
-    /// The plan check's warning, with **Run after it** when the plan can wait for it.
+    /// The plan check's warning, with **Run after it** when the plan can wait for it; when it
+    /// comes only from the running plan's [`Self::pulls`], **Wait for #N** for each of them
+    /// first, then **Run after plan N**.
     pub fn problem(&self) -> Problem {
+        let fix = |label: String, wait: &Wait| Fix {
+            label,
+            edits: vec![Edit::AddHeader {
+                header: "wait",
+                value: wait.to_string(),
+            }],
+        };
+        let mut fixes: Vec<Fix> = self
+            .pull_waits()
+            .map(|wait| fix(format!("Wait for {wait}"), &wait))
+            .collect();
+        if let Some(wait) = &self.wait {
+            let label = if fixes.is_empty() {
+                "Run after it".to_owned()
+            } else {
+                format!("Run after {wait}")
+            };
+            fixes.push(fix(label, wait));
+        }
         Problem {
             step: None,
             claim: None,
             code: Some("plan_overlap"),
             error: false,
             message: self.message.clone(),
-            fixes: self
-                .wait
-                .iter()
-                .map(|wait| Fix {
-                    label: "Run after it".to_owned(),
-                    edits: vec![Edit::AddHeader {
-                        header: "wait",
-                        value: wait.to_string(),
-                    }],
-                })
-                .collect(),
+            fixes,
+        }
+    }
+
+    /// The waits for each of [`Self::pulls`].
+    fn pull_waits(&self) -> impl Iterator<Item = Wait> + '_ {
+        self.pulls
+            .iter()
+            .map(|number| Wait::Issue(NamedIssue::Local(*number)))
+    }
+
+    /// The `wait:` lines that settle it waiting least: one for each of [`Self::pulls`], else
+    /// [`Self::wait`].
+    pub fn narrowest_waits(&self) -> Vec<Wait> {
+        if self.pulls.is_empty() {
+            self.wait.iter().cloned().collect()
+        } else {
+            self.pull_waits().collect()
         }
     }
 
@@ -769,6 +835,8 @@ impl Overlap {
     pub fn waited_by(&self, wait: &Wait) -> bool {
         match wait {
             Wait::Plan(n) => self.plan == Some(*n),
+            // One of a running plan's pull requests settles it only when it is all it shares.
+            Wait::Issue(issue) if self.plan.is_some() => self.pulls == [issue.number()],
             Wait::Issue(issue) => self.pull == Some(issue.number()),
         }
     }
@@ -779,7 +847,10 @@ impl Overlap {
 /// repository (`pulls`, not its own): one overlap for each, a running plan with its open pull
 /// requests, whose diffs stand for the files their steps change. Those changed for sure on
 /// more sides come first. `pulls_waitable` says whether those pull requests are in the plans'
-/// tracker repository, so that the plan can wait for one.
+/// tracker repository, so that the plan can wait for one. Waiting for one of a running plan's
+/// pull requests leaves out the files it changes, but those its steps' text names; when the
+/// files come only from its pull requests, the overlap names them ([`Overlap::pulls`]), so that
+/// the plan can wait for them rather than the whole plan (#1582).
 pub fn overlaps(
     files: &PlanFiles,
     waits: &[Wait],
@@ -809,25 +880,45 @@ pub fn overlaps(
         both.retain(|_, sure| *sure > 0);
         (names, both)
     };
+    // Whether the plan changes any of `theirs`.
+    let touches = |theirs: &BTreeSet<String>| {
+        files
+            .files
+            .iter()
+            .any(|mine| theirs.iter().any(|other| same_file(mine, other)))
+    };
+    // Whether the plan waits for pull request `number`: it can wait only for those of the
+    // plans' tracker repository.
+    let waits_for = |number: u64| pulls_waitable && waits.iter().any(|w| w.is_issue(number));
     let changes = |files: &[String]| format!("This plan changes {}", files.join(", "));
     let mut found = Vec::new();
     let mut theirs: BTreeSet<u64> = BTreeSet::new();
     for plan in running {
-        let mut touched = plan.files.clone();
         let own: Vec<&OpenPull> = pulls
             .iter()
             .filter(|p| plan.pulls.contains(&p.number))
             .collect();
-        for pull in &own {
-            touched.add_sure(&pull.files);
-            theirs.insert(pull.number);
-        }
+        theirs.extend(own.iter().map(|p| p.number));
         let wait = Wait::Plan(plan.plan);
-        let (both, sure) = shared(&touched);
-        if both.is_empty() || waits.contains(&wait) {
+        if waits.contains(&wait) {
             continue;
         }
-        let what = match own.first() {
+        let (waited, open): (Vec<&OpenPull>, Vec<&OpenPull>) =
+            own.into_iter().partition(|p| waits_for(p.number));
+        let mut touched = plan.files.without(&waited);
+        for pull in &open {
+            touched.add_sure(&pull.files);
+        }
+        let (both, sure) = shared(&touched);
+        if both.is_empty() {
+            continue;
+        }
+        let from: Vec<&OpenPull> = open.into_iter().filter(|p| touches(&p.files)).collect();
+        // Waiting for those pull requests too settles it when its steps' text names none of
+        // the files, nor a commit outside them changed one.
+        let settled: Vec<&OpenPull> = waited.iter().chain(&from).copied().collect();
+        let only_pulls = pulls_waitable && !touches(&plan.files.without(&settled).files);
+        let what = match from.first() {
             Some(pull) => format!("open pull request #{}", pull.number),
             None => plan.title.clone(),
         };
@@ -836,7 +927,12 @@ pub fn overlaps(
             files: both,
             sure,
             plan: Some(plan.plan),
-            pull: own.first().map(|p| p.number),
+            pull: from.first().map(|p| p.number),
+            pulls: if only_pulls {
+                from.iter().map(|p| p.number).collect()
+            } else {
+                Vec::new()
+            },
             wait: Some(wait),
         });
     }
@@ -844,7 +940,7 @@ pub fn overlaps(
         let mut touched = PlanFiles::default();
         touched.add_sure(&pull.files);
         let (both, sure) = shared(&touched);
-        if both.is_empty() || waits.iter().any(|w| w.is_issue(pull.number)) {
+        if both.is_empty() || waits_for(pull.number) {
             continue;
         }
         found.push(Overlap {
@@ -858,6 +954,7 @@ pub fn overlaps(
             sure,
             plan: None,
             pull: Some(pull.number),
+            pulls: Vec::new(),
             wait: pulls_waitable.then_some(Wait::Issue(NamedIssue::Local(pull.number))),
         });
     }
@@ -1350,14 +1447,15 @@ mod tests {
         assert_eq!(found[0].sure, BTreeMap::from([("ui/app.js".to_owned(), 1)]));
         assert!(found[2].sure.is_empty());
 
-        // Run after it adds the wait: line for the plan, or the pull request.
-        let fix = &found[0].problem().fixes[0];
+        // Run after it adds the wait: line for the plan, or the pull request. (Plan 175 shares
+        // only #1082's diff, so waiting for #1082 comes first there.)
+        let fix = &found[2].problem().fixes[0];
         assert_eq!(fix.label, "Run after it");
         assert_eq!(
             fix.edits,
             [Edit::AddHeader {
                 header: "wait",
-                value: "plan 175".into()
+                value: "plan 176".into()
             }]
         );
         let problem = found[1].problem();
@@ -1381,6 +1479,127 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].plan, Some(176));
         assert!(left[0].waited_by(&Wait::Plan(176)));
+    }
+
+    /// Plan 698, running (#1582): its step `links` committed src/x.rs, which its open pull
+    /// request #7 changes, and no step's text names that file; a later step changes
+    /// docs/links.md and the files `more` names.
+    fn plan_698(more: &str) -> (Running, OpenPull) {
+        let plan = Plan::parse(&format!(
+            "links @w:f Open repository links in a new tab\nship after links pr @w:f\n\
+             docs after ship @w:f Change docs/links.md{more}"
+        ))
+        .unwrap();
+        // The commit, and the pull request's diff standing for its step.
+        let changed = ChangedFiles::from([
+            ("links".to_owned(), BTreeSet::from(["src/x.rs".to_owned()])),
+            ("ship".to_owned(), BTreeSet::new()),
+        ]);
+        let running = Running {
+            plan: 698,
+            title: "Repository links".into(),
+            files: plan_files(&plan, &changed),
+            pulls: vec![7],
+            ..Running::default()
+        };
+        let pull = OpenPull {
+            number: 7,
+            title: "Open repository links in a new tab".into(),
+            files: BTreeSet::from(["src/x.rs".to_owned()]),
+        };
+        (running, pull)
+    }
+
+    /// A plan that changes src/x.rs and waits for #7 still overlaps with plan 698 when a later
+    /// step of plan 698 names src/x.rs too (#1582): only waiting for the plan settles that.
+    #[test]
+    fn a_running_plans_step_naming_the_file_still_overlaps_past_a_wait_for_its_pull_request() {
+        let (running, pull) = plan_698(" and src/x.rs");
+        let plan = Plan::parse("wait: #7\nfix @w:f Change src/x.rs").unwrap();
+        let files = plan_files(&plan, &ChangedFiles::new());
+        let found = overlaps(&files, &plan.waits, &[running], &[pull], true);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(
+            found[0].message,
+            "This plan changes src/x.rs, like plan 698 (Repository links)"
+        );
+        assert_eq!((found[0].plan, found[0].pull), (Some(698), None));
+        // #7's diff, and the commit in it, are left out: what is left is the later step's guess.
+        assert!(found[0].sure.is_empty(), "{found:#?}");
+        assert!(found[0].pulls.is_empty());
+        assert_eq!(
+            found[0].problem().fixes,
+            [Fix {
+                label: "Run after it".into(),
+                edits: vec![Edit::AddHeader {
+                    header: "wait",
+                    value: "plan 698".into()
+                }],
+            }]
+        );
+        assert!(!found[0].waited_by(&plan.waits[0]));
+    }
+
+    /// A plan that doesn't wait shares src/x.rs and src/y.rs with plan 698 only through its open
+    /// pull requests #7 and #8 (#1582): the plan check offers to wait for each first, then for
+    /// the plan; not for #9, which changes neither. Waiting for #7 leaves #8 to wait for. A
+    /// pull request outside the plans' tracker repository can't be waited for: only the plan.
+    #[test]
+    fn an_overlap_only_through_open_pull_requests_offers_waiting_for_each_before_the_plan() {
+        let (mut running, seven) = plan_698("");
+        running.pulls.extend([8, 9]);
+        let pull = |number: u64, file: &str| OpenPull {
+            number,
+            title: format!("Pull request {number}"),
+            files: BTreeSet::from([file.to_owned()]),
+        };
+        let pulls = [seven, pull(8, "src/y.rs"), pull(9, "docs/z.md")];
+        let running = [running];
+        let plan = Plan::parse("fix @w:f Change src/x.rs and src/y.rs").unwrap();
+        let files = plan_files(&plan, &ChangedFiles::new());
+        let fix = |label: &str, value: &str| Fix {
+            label: label.into(),
+            edits: vec![Edit::AddHeader {
+                header: "wait",
+                value: value.into(),
+            }],
+        };
+        let seven = Wait::Issue(NamedIssue::Local(7));
+
+        let found = overlaps(&files, &[], &running, &pulls, true);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(
+            found[0].message,
+            "This plan changes src/x.rs, src/y.rs, like plan 698 (open pull request #7)"
+        );
+        assert_eq!(found[0].pulls, [7, 8]);
+        assert_eq!(
+            found[0].problem().fixes,
+            [
+                fix("Wait for #7", "#7"),
+                fix("Wait for #8", "#8"),
+                fix("Run after plan 698", "plan 698"),
+            ]
+        );
+        assert!(!found[0].waited_by(&seven));
+
+        let left = overlaps(&files, std::slice::from_ref(&seven), &running, &pulls, true);
+        assert_eq!(left.len(), 1, "{left:#?}");
+        assert_eq!(left[0].files, ["src/y.rs"]);
+        assert_eq!(
+            left[0].problem().fixes,
+            [
+                fix("Wait for #8", "#8"),
+                fix("Run after plan 698", "plan 698")
+            ]
+        );
+        assert!(left[0].waited_by(&Wait::Issue(NamedIssue::Local(8))));
+
+        let elsewhere = overlaps(&files, &[], &running, &pulls, false);
+        assert_eq!(
+            elsewhere[0].problem().fixes,
+            [fix("Run after it", "plan 698")]
+        );
     }
 
     #[test]

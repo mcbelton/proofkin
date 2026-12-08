@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-PULL-WAITS-1582",
+      "area": "plans",
+      "claim": "A plan that waits for one of a running plan's open pull requests (wait: #N) doesn't overlap with that plan through the files that pull request changes, even where the running plan's commits changed them, unless the text of a step of the running plan without a commit names them: then it still overlaps that plan, and wait: overlapping adds wait: plan N. When the files a plan shares with a running plan come only from its open pull requests in the plans' tracker repository, the plan check offers Wait for #N for each of them first, then Run after plan N, and wait: overlapping adds a wait: #N line for each of them rather than wait: plan N; waiting for one leaves the others to wait for.",
+      "tests": [
+        "lib::plan::conventions::a_plan_sharing_only_a_running_plans_pull_request_waits_for_it_not_the_plan",
+        "lib::plan::waits::a_running_plans_step_naming_the_file_still_overlaps_past_a_wait_for_its_pull_request",
+        "lib::plan::waits::an_overlap_only_through_open_pull_requests_offers_waiting_for_each_before_the_plan"
+      ]
+    }
+  ]
+}

@@ -2421,17 +2421,26 @@ is signed in to its GitHub host). A path a step names only to read doesn't count
 *Read first*, *Follow*, *see* or *following*, between *as* and *does* (*as ui/plan.js
 does*), and the list under a `Read first:` line. Once a step has a commit, the files it
 changed replace the guess from its text, on both sides; a step with an open pull request,
-and an open pull request of the repository, count that pull request's diff. The plan
-drafter writes what a step changes apart from what it reads, so its plans count right.
+and an open pull request of the repository, count that pull request's diff. A plan that
+waits for one of a running plan's open pull requests (`wait: #1082`) doesn't count the
+files that pull request changes as shared with that plan, even where that plan's commits
+changed them, unless the text of that plan's steps names them, as those steps may still
+change them. The plan drafter writes what a step changes apart from what it reads, so its
+plans count right.
 The plan check lists each overlap, for example *This plan changes ui/app.js, like plan
-175 (open pull request #1082)*, with **Run after it**. The plan's card shows them on one
+175 (open pull request #1082)*, with **Run after it**, or, when the files come only from
+the running plan's open pull requests, with **Wait for #N** for each of them first, such
+as **Wait for #1082**, then **Run after plan 175**. The plan's card shows them on one
 line marked *Warning*, files that both sides change for sure first, for example *Shares
 files with 2 plans: ui/app.css (plan 284, #1167), docs/ux-guidelines.md (plan 241). Both
 run: their pull requests may conflict.* Its **Details** list each overlap with **Run
 after it**:
 
-- In the plan check, **Run after it** adds the `wait:` line (`wait: plan 175`, or
-  `wait: #1082` for a pull request of the plans' tracker repository).
+- In the plan check, **Run after it**, or **Run after plan 175** beside **Wait for #N**,
+  adds the `wait:` line (`wait: plan 175`, or `wait: #1082` for a pull request of the
+  plans' tracker repository). **Wait for #1082**, offered only for pull requests of that
+  repository, adds `wait: #1082`: the plan waits for that pull request to merge, not for
+  the rest of plan 175.
 - On a running plan's card, it holds the plan the same way: steps already running
   finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
@@ -2441,8 +2450,10 @@ after it**:
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
 `blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
-or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, and
-`sure`: for each file both sides or one side change for sure, 2 or 1).
+or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
+`pulls` the plan could wait for instead when the files come only from the running plan's
+open pull requests, and `sure`: for each file both sides or one side change for sure,
+2 or 1).
 
 <a id="plan-move"></a>
 
