@@ -893,13 +893,18 @@ The boss reviews its peers' machines every minute. It proposes a change at most 
 hour per peer, in two cases:
 - **Pressure.** Work on a machine waited for memory, disk or the processors 3 times in the
   last hour, or 2 of its checks are running past twice their usual time. The boss proposes
-  a machine task budget one lower.
+  a machine task budget one less than the most tasks that ran at once under that pressure
+  (while the machine was past a floor or its ceiling, or, when only checks running long put
+  it under pressure, now), so that it would have run fewer. It proposes none when at most 1
+  task ran at once (a single task's pressure is the task's, not the budget's), or when the
+  machine already works within that budget or a lower one: its task budget, or without one
+  its agents' slots, leaving out paused agents. A machine under pressure gets no slot more.
 - **The hourly review.** A peer's tasks waited for its slots in at least half of 10 or more
   looks while its machine stayed within its limits. The boss proposes one slot more.
 
 Each proposal comes with its evidence, for example *the machine of w1 and w2: memory went
-under 2 GiB 4 times in the last hour while 2 checks ran at once; suggest a machine task
-budget of 3*. It goes to the boss's feed and to the machine's card under **Connected
+under 2 GiB 4 times in the last hour while 3 tasks ran at once; suggest a machine task
+budget of 2*. It goes to the boss's feed and to the machine's card under **Connected
 peers**. The card shows what was proposed, the evidence, the limits it changes, when, and
 what became of it: *Applied within w1's owner's ranges*, *Sent to w1's owner to apply on its
 own page: …* or *Not sent: …*.
