@@ -4194,8 +4194,10 @@ ship after ok pr @alice:shop
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
   reads it against the code and the tests: is it right, would the change break something that
   works, is it already done on the branch? It fixes only what holds and runs the checks and the
-  tests the fix touches; a change that breaks the round's checks isn't pushed, and the model
-  declines it, naming the check or test it breaks. It answers each thread `fixed`,
+  tests the fix touches (where the pull request's CI runs its checks, only the tests it adds
+  or changes: see **Which tests a review round or CI fix runs** below); a change that breaks
+  the round's checks isn't pushed, and the model declines it, naming the check or test it
+  breaks. It answers each thread `fixed`,
   `already_fixed` (naming the commit on the branch that fixed the cause and the check that
   proves it) or `declined` (with its reasons and evidence). The step enforces this where it
   applies the answer: a person's thread is resolved only for a pushed, checked fix, or when
@@ -4352,6 +4354,18 @@ ship after ok pr @alice:shop
   the repository has that folder. When the
   claims check is offered to it through `run_check`, it is also told to run it before
   finishing. Elsewhere these prompts don't mention claims.
+- **Which tests a review round or CI fix runs** (#1583). Where the pull request's CI runs its
+  checks, because the step that made the branch's work left some of them to that CI (see
+  **Checks left to the pull request's CI** above) or the repository's
+  [plan conventions](docs/plan-conventions.md) on the pull request's branch say
+  `checks: ci`, the model of a review round or a CI fix is told to run the checks and, by
+  name, only the tests it adds or changes, never whole test files: the pull request's CI runs
+  the whole suite. A test that fails only in a parallel run on the worker, and passes when
+  run alone, isn't evidence against its fix: the model notes the test in its reply, leaves it
+  to the pull request's CI, and changes no unrelated test for it. Proofkin still runs the
+  round's checks, as above. Where the checks run on the worker instead (`checks: local`, or
+  `auto` that left none to CI, in a repository whose conventions don't say `checks: ci`), the
+  prompts say none of this, and a review round runs the checks and the tests its fix touches.
 - A check that times out or runs out of disk space or memory, or a model that runs out of
   time, doesn't spend a conflict, CI or review attempt. The step says when and why it
   will try again: after 10 minutes, then after 30 more minutes if the machine stops it

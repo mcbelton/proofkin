@@ -2125,9 +2125,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             && checks.iter().any(|(name, command)| {
                 name.as_str() == crate::pulls::CLAIMS_CHECK && command.is_some()
             });
+        // Where the pull request's CI runs the checks, a review round or CI fix runs only the
+        // tests it adds or changes (#1583).
+        let in_ci = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_))
+            && crate::pulls::checks_run_in_ci(&wt.path, &signed.left_to_ci);
         let guidance = crate::pulls::check_guidance(
             crate::pulls::has_claims_gate(&wt.path, &share.checks),
             claims_offered,
+            in_ci,
         );
         let failed_check;
         let (asked, action, label) = match work {
@@ -2169,7 +2174,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 )
             }
             PullTask::Reviews(threads) => (
-                reviews::prompt(threads, &guidance),
+                reviews::prompt(threads, &guidance, in_ci),
                 "addressing pull request review comments",
                 "review changes",
             ),

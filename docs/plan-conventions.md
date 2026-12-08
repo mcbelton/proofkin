@@ -30,7 +30,7 @@ steps: 3-5
 | Key | What it does | Plan text it gives |
 |---|---|---|
 | `squad: name` | Steps in the folder run on this squad (`#name` also works) | `#name:folder` as who runs the step |
-| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format) | A `checks:` line |
+| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs | `verify=a,b` on each model step |
 | `wait: overlapping` (or `off`) | The plan waits for running plans and open pull requests that change the same files | A `wait: plan N` or `wait: #N` line for each one; for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
@@ -81,7 +81,9 @@ the linked repository with the folder's name.
    - A comment says which conventions changed the plan:
      `// Plan conventions of proofkin (mcbelton/proofkin, .proofkin/plan-conventions.md) applied`.
 
-The plan is still yours to change before **Run plan**. Conventions only shape the draft.
+The plan is still yours to change before **Run plan**. Conventions only shape the draft,
+except `checks: ci`, which also guides the review rounds and CI fixes of the repository's
+pull requests, whatever the plan's own `checks:` line says.
 
 ## How the plan check warns
 

@@ -162,6 +162,12 @@ impl Case {
         matches!(self, Self::WaitLoad | Self::CiBaseline)
     }
 
+    /// The repository's plan conventions say `checks: ci`: its pull requests' CI runs the
+    /// checks, which a review round's or CI fix's prompt then says (#1583).
+    fn checks_in_ci(self) -> bool {
+        matches!(self, Self::ReviewBaseline | Self::CiBaseline)
+    }
+
     fn stops_after_opening(self) -> bool {
         self.takeover()
             || matches!(
@@ -226,6 +232,19 @@ impl Executor for Resolver {
         }
         if self.case.reviews() {
             assert_worker_check_guidance(&task.prompt);
+            assert_round_tests(&task.prompt, self.case.checks_in_ci());
+            let tests = if self.case.checks_in_ci() {
+                "the tests you add or change"
+            } else {
+                "the tests the change touches"
+            };
+            assert!(
+                task.prompt.contains(&format!(
+                    "Then run the checks and {tests}, and keep it only if they pass."
+                )),
+                "{}",
+                task.prompt
+            );
             assert!(task.prompt.contains("## Pull request review comments"));
             if n > 0 {
                 assert!(task.prompt.contains("### Check `both-intents`"));
@@ -241,6 +260,7 @@ impl Executor for Resolver {
         }
         if self.case.fixes_ci() {
             assert_worker_check_guidance(&task.prompt);
+            assert_round_tests(&task.prompt, self.case.checks_in_ci());
             assert!(task.prompt.contains("Fix a failing pull request check"));
             assert!(task.prompt.contains("fake CI failure"));
             if n == 0 {
@@ -2611,6 +2631,25 @@ fn assert_worker_check_guidance(prompt: &str) {
     )));
 }
 
+/// Where the pull request's CI runs the checks (`in_ci`), a review round's or CI fix's model
+/// is told to run, by name, only the tests it adds or changes, and to leave to that CI a test
+/// that fails only in a parallel run on the worker; elsewhere its prompt says neither (#1583).
+fn assert_round_tests(prompt: &str, in_ci: bool) {
+    for rule in [
+        concat!(
+            "Run the checks and, by name, only the tests you add or change, never whole test ",
+            "files: the pull request's CI runs the whole suite.",
+        ),
+        concat!(
+            "A test that fails only in a parallel run on this worker, and passes when run alone, ",
+            "isn't evidence against your fix: note it in your reply, leave it to the pull ",
+            "request's CI, and don't change unrelated tests for it.",
+        ),
+    ] {
+        assert_eq!(prompt.contains(rule), in_ci, "{prompt}");
+    }
+}
+
 #[derive(Default)]
 struct ChainedFeatures {
     calls: AtomicUsize,
@@ -3084,6 +3123,17 @@ async fn run_case(gh: &Path, case: Case) {
             "evidence/claims.json",
             &claims_with(&[("AC-1", "the first claim")]),
             "Add claims",
+        );
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
+    }
+    if case.checks_in_ci() {
+        fs::create_dir_all(seed.join(".proofkin")).unwrap();
+        commit(
+            &seed,
+            ".proofkin/plan-conventions.md",
+            "---\nchecks: ci\n---\n",
+            "Add plan conventions",
         );
         git(&seed, &["push", "-q", "origin", "main"]);
         git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
