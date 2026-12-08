@@ -6,6 +6,10 @@
 //! [`plan`] checks everything and says what would be made, and makes nothing: the web UI
 //! and the CLI show it, and only once the owner confirms the name, the visibility and the
 //! owner do they call [`create`].
+//!
+//! A new repository can also go to a worker: a digital worker of the owner's
+//! ([`create_for_worker`]), or a connected worker that isn't one ([`create_on_peer`]), which
+//! its own agent links when the owner's agent asks it ([`link_for_peer`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +18,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::github::GithubCredentials;
+use crate::repo_access::RepoAccess;
 use crate::tracker::GhApi;
 use crate::{Access, EndpointId, Profile};
 
@@ -468,6 +474,12 @@ fn check_owner(owner: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_folder(folder: &str) -> Result<()> {
+    crate::profile::validate_name(folder).map_err(|_| {
+        anyhow!("a folder name may only use letters, digits, '-', '_' and '.' (at most 64)")
+    })
+}
+
 fn check_license(key: &str) -> Result<()> {
     if key.is_empty()
         || key.len() > 40
@@ -499,9 +511,58 @@ fn not_found(error: &anyhow::Error) -> bool {
 /// the name is free on GitHub and as a folder of `target`, and the license exists. Makes
 /// nothing.
 pub async fn plan(target: &Profile, new: &NewRepo) -> Result<Planned> {
+    plan_on(target, &target.name, new, Folders::Of(target)).await
+}
+
+/// The folders a new repository's folder name must not be one of.
+enum Folders<'a> {
+    /// Those `profile` links or shares.
+    Of(&'a Profile),
+    /// Those a connected worker shares with the owner.
+    Shared(&'a [String]),
+}
+
+impl Folders<'_> {
+    /// Ok if worker `on` has no folder `folder` among these.
+    fn free(&self, on: &str, folder: &str) -> Result<()> {
+        match self {
+            Self::Of(target) => {
+                let repos = crate::github::RepoStore::load(&target.repos_path())?;
+                if repos.repos.iter().any(|r| r.name == folder) {
+                    bail!(
+                        "a repository named '{folder}' is already linked: pick another folder name"
+                    );
+                }
+                if target.shares()?.get(folder).is_some() {
+                    bail!(
+                        "'{}' already shares a folder named '{folder}': pick another folder name",
+                        target.name
+                    );
+                }
+            }
+            Self::Shared(folders) => {
+                if folders.iter().any(|f| f == folder) {
+                    bail!(
+                        "{on} already shares a folder named '{folder}': pick another folder name"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`plan`], made with `account`'s GitHub account and linked on `on` as a folder none of
+/// `taken` is.
+async fn plan_on(
+    account: &Profile,
+    on: &str,
+    new: &NewRepo,
+    taken: Folders<'_>,
+) -> Result<Planned> {
     let name = new.name.trim().to_owned();
     check_name(&name)?;
-    let creds = target.github()?;
+    let creds = account.github()?;
     let owner = given(new.owner.as_deref()).unwrap_or_else(|| creds.user.clone());
     check_owner(&owner)?;
     let slug = format!("{owner}/{name}");
@@ -510,23 +571,12 @@ pub async fn plan(target: &Profile, new: &NewRepo) -> Result<Planned> {
     }
     let folder = match given(new.folder.as_deref()) {
         Some(folder) => {
-            crate::profile::validate_name(&folder).map_err(|_| {
-                anyhow!("a folder name may only use letters, digits, '-', '_' and '.' (at most 64)")
-            })?;
+            check_folder(&folder)?;
             folder
         }
         None => crate::github::default_name(&slug)?,
     };
-    let repos = crate::github::RepoStore::load(&target.repos_path())?;
-    if repos.repos.iter().any(|r| r.name == folder) {
-        bail!("a repository named '{folder}' is already linked: pick another folder name");
-    }
-    if target.shares()?.get(&folder).is_some() {
-        bail!(
-            "'{}' already shares a folder named '{folder}': pick another folder name",
-            target.name
-        );
-    }
+    taken.free(on, &folder)?;
     let license = given(new.license.as_deref()).map(|l| l.to_ascii_lowercase());
     if let Some(key) = &license {
         check_license(key)?;
@@ -590,10 +640,7 @@ pub async fn plan(target: &Profile, new: &NewRepo) -> Result<Planned> {
     if new.spec {
         summary.push_str(", with the spec and design starters");
     }
-    summary.push_str(&format!(
-        ", and link it as folder {folder} on {}",
-        target.name
-    ));
+    summary.push_str(&format!(", and link it as folder {folder} on {on}"));
     if checks.is_empty() {
         summary.push_str(" (no checks).");
     } else {
@@ -613,7 +660,7 @@ pub async fn plan(target: &Profile, new: &NewRepo) -> Result<Planned> {
         starter_label: new.starter.label(),
         license,
         spec: new.spec,
-        profile: target.name.clone(),
+        profile: on.to_owned(),
         folder,
         checks,
         files,
@@ -683,10 +730,47 @@ pub async fn create(
 ) -> Result<Made> {
     let planned = plan(target, new).await?;
     let creds = target.github()?;
+    let (slug, url) = make_on_github(&creds, &planned).await?;
+    let (repo, _) = crate::github::link_url(
+        target,
+        &creds,
+        &creds.url(&slug),
+        &planned.host,
+        &slug,
+        Some(&planned.folder),
+        access,
+        planned.checks.clone(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "{slug} was created and seeded ({url}), but linking it failed: link it with \
+             `proofkin repo link {slug}`"
+        )
+    })?;
+    if let Some(owner) = owner {
+        hand_to_owner(target, &repo.name, owner)?;
+    }
+    Ok(Made {
+        slug,
+        url,
+        private: planned.private,
+        starter: planned.starter,
+        folder: repo.name,
+        branch: repo.branch,
+        path: repo.path,
+        checks: planned.checks,
+        files: planned.files,
+    })
+}
+
+/// Creates `planned` on GitHub with `creds` and pushes its first commit from the starter to
+/// `main`: its `owner/name` and its page.
+async fn make_on_github(creds: &GithubCredentials, planned: &Planned) -> Result<(String, String)> {
     let scratch =
         Scratch(std::env::temp_dir().join(format!("proofkin-new-repo-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&scratch.0)?;
-    seed(&scratch.0, &planned).context("writing the starter's files")?;
+    seed(&scratch.0, planned).context("writing the starter's files")?;
     let api = GhApi::new(creds.clone());
     let endpoint = if planned.owner.eq_ignore_ascii_case(&planned.login) {
         "user/repos".to_owned()
@@ -721,48 +805,24 @@ pub async fn create(
         .with_context(|| {
             format!("{slug} was created on GitHub ({url}), but its first commit wasn't pushed")
         })?;
-    drop(scratch);
-    let (repo, _) = crate::github::link_url(
-        target,
-        &creds,
-        &creds.url(&slug),
-        &planned.host,
-        &slug,
-        Some(&planned.folder),
-        access,
-        planned.checks.clone(),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "{slug} was created and seeded ({url}), but linking it failed: link it with \
-             `proofkin repo link {slug}`"
-        )
-    })?;
-    if let Some(owner) = owner {
-        let folder = repo.name.clone();
-        target.update_shares(|shares| shares.set_pull_requests(&folder, true, false))?;
-        target.update_trust(|trust| {
-            if let Some(entry) = trust.peers.iter_mut().find(|p| p.id == owner) {
-                if !entry.shares.contains(&folder) {
-                    entry.shares.push(folder.clone());
-                }
-                entry.access = Access::Full;
+    Ok((slug, url))
+}
+
+/// Readies folder `folder`, a repository just linked on digital worker `worker`, for its
+/// owner `owner`: it takes pull request steps, and the owner gets full access to it, so a
+/// flow from an idea or a plan can do its work there.
+pub(crate) fn hand_to_owner(worker: &Profile, folder: &str, owner: EndpointId) -> Result<()> {
+    worker.update_shares(|shares| shares.set_pull_requests(folder, true, false))?;
+    worker.update_trust(|trust| {
+        if let Some(entry) = trust.peers.iter_mut().find(|p| p.id == owner) {
+            if !entry.shares.iter().any(|s| s == folder) {
+                entry.shares.push(folder.to_owned());
             }
-            Ok(())
-        })?;
-    }
-    Ok(Made {
-        slug,
-        url,
-        private: planned.private,
-        starter: planned.starter,
-        folder: repo.name,
-        branch: repo.branch,
-        path: repo.path,
-        checks: planned.checks,
-        files: planned.files,
-    })
+            entry.access = Access::Full;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Makes `new` for `owner`'s digital worker `worker` (as [`create`]): the worker's folder
@@ -786,6 +846,266 @@ pub async fn create_for_worker(
     }
     let made = create(&profile, new, Access::Full, Some(owner_id)).await?;
     Ok((profile, made))
+}
+
+/// What the owner's agent asks a connected worker that isn't a digital worker of theirs to
+/// link (see [`link_for_peer`]): a repository just made on GitHub, as folder `folder` with
+/// `starter`'s checks, as the worker runs them (the requester sends no commands). With
+/// `check`, the worker only says whether it could, and changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkAsk {
+    pub host: String,
+    /// `owner/name`.
+    pub slug: String,
+    pub folder: String,
+    #[serde(default)]
+    pub starter: Starter,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
+}
+
+/// What a connected worker linked for a [`LinkAsk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Linked {
+    pub folder: String,
+    pub branch: String,
+    /// The checks its folder runs, with the worker's commands.
+    #[serde(default)]
+    pub checks: BTreeMap<String, String>,
+    /// The access the requester gets to the folder.
+    pub access: Access,
+}
+
+/// A connected worker's answer to a [`LinkAsk`]: what it linked (nothing for a check), or why
+/// it didn't.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Linked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LinkAnswer {
+    pub fn refused(why: impl Into<String>) -> Self {
+        Self {
+            linked: None,
+            error: Some(why.into()),
+        }
+    }
+
+    pub fn into_result(self) -> Result<Option<Linked>> {
+        match self.error {
+            Some(why) => Err(anyhow!(why)),
+            None => Ok(self.linked),
+        }
+    }
+}
+
+/// Whether `worker`, a connected worker's own profile, can link `ask` for its allowlisted
+/// peer `requester`: it is signed in to GitHub on the repository's host, `requester` may
+/// delegate tasks to it, and the folder name is free. When `repo_access` checks other
+/// people's peers' GitHub access (#1207) and `requester` isn't the owner's own, `requester`
+/// must also have proven a GitHub account on the repository's host, and, to link (not for
+/// `ask.check`, which [`create_on_peer`] asks before the repository is made), that account
+/// must read the repository as GitHub says: that check is recorded, and Ok says whether the
+/// account can only read it (then `requester` gets the folder read-only, without pull
+/// request steps). Changes nothing else.
+pub async fn check_link(
+    worker: &Profile,
+    repo_access: Option<&RepoAccess>,
+    requester: &EndpointId,
+    ask: &LinkAsk,
+) -> Result<(GithubCredentials, bool)> {
+    if !crate::github::valid_repo_slug(&ask.slug) {
+        bail!("'{}' isn't a GitHub repository", ask.slug);
+    }
+    check_folder(&ask.folder)?;
+    let creds = worker.github().map_err(|e| {
+        anyhow!(
+            "{} isn't signed in to GitHub, so it can't clone {}: {e:#}",
+            worker.name,
+            ask.slug
+        )
+    })?;
+    if !creds.host.eq_ignore_ascii_case(&ask.host) {
+        bail!(
+            "{} is signed in to GitHub on {}, not on {}",
+            worker.name,
+            creds.host,
+            ask.host
+        );
+    }
+    let trust = worker.trust()?;
+    let peer = trust
+        .get(requester)
+        .with_context(|| format!("you aren't on {}'s allowlist", worker.name))?;
+    if !peer.can_delegate {
+        bail!(
+            "{} doesn't let you delegate tasks to it, so a folder there would be of no use",
+            worker.name
+        );
+    }
+    let folder = &ask.folder;
+    let linked = crate::github::RepoStore::load(&worker.repos_path())?
+        .repos
+        .iter()
+        .any(|r| &r.name == folder);
+    if linked || worker.shares()?.get(folder).is_some() {
+        bail!(
+            "{} already has a folder '{folder}': pick another folder name",
+            worker.name
+        );
+    }
+    let Some(repo_access) = repo_access.filter(|a| !a.owns(&trust, requester)) else {
+        return Ok((creds, false));
+    };
+    let repo = crate::github::Repo {
+        name: folder.clone(),
+        slug: ask.slug.clone(),
+        host: ask.host.clone(),
+        path: PathBuf::new(),
+        branch: String::new(),
+    };
+    if ask.check {
+        repo_access
+            .check_account(&trust, &peer.id, &peer.name, folder, &repo)
+            .map_err(anyhow::Error::msg)?;
+        return Ok((creds, false));
+    }
+    let read_only = repo_access
+        .check_folder(&trust, &peer.id, &peer.name, folder, &repo)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok((creds, read_only.is_some()))
+}
+
+/// Links `ask` on `worker`, a connected worker's own profile, for its allowlisted peer
+/// `requester` (whom its agent lets control it), once [`check_link`] passes for it as a
+/// link: clones the repository with the worker's GitHub account as folder `ask.folder` with
+/// full access, the starter's checks and pull request steps, and grants the folder to
+/// `requester` at the access its allowlist gives it, at most read-only when its GitHub
+/// account can only read the repository (unlike [`hand_to_owner`], which gives a digital
+/// worker's owner full access). Returns what it linked, and the worker's shared folders now.
+pub async fn link_for_peer(
+    worker: &Profile,
+    repo_access: Option<&RepoAccess>,
+    requester: &EndpointId,
+    ask: &LinkAsk,
+) -> Result<(Linked, crate::shares::ShareStore)> {
+    // Checked as a link whatever `ask.check` says, so nothing is cloned unchecked.
+    let ask = &LinkAsk {
+        check: false,
+        ..ask.clone()
+    };
+    let (creds, read_only) = check_link(worker, repo_access, requester, ask).await?;
+    let checks = ask.starter.checks();
+    let (repo, _) = crate::github::link_url(
+        worker,
+        &creds,
+        &creds.url(&ask.slug),
+        &creds.host,
+        &ask.slug,
+        Some(&ask.folder),
+        Access::Full,
+        checks.clone(),
+    )
+    .await
+    .with_context(|| format!("{} couldn't clone {}", worker.name, ask.slug))?;
+    let (_, shares) =
+        worker.update_shares(|shares| shares.set_pull_requests(&repo.name, true, false))?;
+    let (access, _) = worker.update_trust(|trust| {
+        let entry = trust
+            .peers
+            .iter_mut()
+            .find(|p| &p.id == requester)
+            .context("you left its allowlist")?;
+        if !entry.shares.iter().any(|s| s == &repo.name) {
+            entry.shares.push(repo.name.clone());
+        }
+        Ok(entry.access)
+    })?;
+    // An account that can only read gets the folder read-only: the recorded check keeps it so.
+    let access = if read_only {
+        access.min(Access::ReadOnly)
+    } else {
+        access
+    };
+    let linked = Linked {
+        folder: repo.name,
+        branch: repo.branch,
+        checks,
+        access,
+    };
+    Ok((linked, shares))
+}
+
+/// Sends a connected worker a [`LinkAsk`] (see [`create_on_peer`]): what it linked (none
+/// for a check), or why it didn't.
+#[async_trait::async_trait]
+pub trait LinkOnPeer: Send + Sync {
+    async fn link(&self, ask: LinkAsk) -> Result<Option<Linked>>;
+}
+
+/// [`plan`] for `peer`, a connected worker that links a new repository for the owner (see
+/// [`create_on_peer`]): made with `owner`'s GitHub account, and linked on `peer` by a folder
+/// name none of `folders` (those it shares with the owner) has. Makes nothing.
+pub async fn plan_on_peer(
+    owner: &Profile,
+    peer: &str,
+    folders: &[String],
+    new: &NewRepo,
+) -> Result<Planned> {
+    plan_on(owner, peer, new, Folders::Shared(folders)).await
+}
+
+/// Makes `new` with `owner`'s GitHub account (as [`create`]) for `peer`, a connected worker
+/// that isn't a digital worker of theirs, which links it as its folder: `link` sends `peer`
+/// a [`LinkAsk`] and gives what it linked. `peer` is asked first whether it could, so a
+/// refusal makes nothing.
+pub async fn create_on_peer(
+    owner: &Profile,
+    peer: &str,
+    folders: &[String],
+    new: &NewRepo,
+    link: &dyn LinkOnPeer,
+) -> Result<Made> {
+    let planned = plan_on_peer(owner, peer, folders, new).await?;
+    let mut ask = LinkAsk {
+        host: planned.host.clone(),
+        slug: planned.slug.clone(),
+        folder: planned.folder.clone(),
+        starter: planned.starter,
+        check: true,
+    };
+    link.link(ask.clone()).await?;
+    let creds = owner.github()?;
+    let (slug, url) = make_on_github(&creds, &planned).await?;
+    ask.slug = slug.clone();
+    ask.check = false;
+    let linked = link
+        .link(ask)
+        .await
+        .and_then(|linked| linked.with_context(|| format!("{peer} said it linked nothing")));
+    let linked = linked.with_context(|| {
+        format!(
+            "{slug} was created and seeded ({url}), but {peer} didn't link it: link it on its \
+             agent with `proofkin repo link {slug} --as {}`",
+            planned.folder
+        )
+    })?;
+    Ok(Made {
+        slug,
+        url,
+        private: planned.private,
+        starter: planned.starter,
+        folder: linked.folder,
+        branch: linked.branch,
+        // The clone is on the peer's machine.
+        path: PathBuf::new(),
+        checks: linked.checks,
+        files: planned.files,
+    })
 }
 
 /// What to tell the owner about `made`, linked on `on`.

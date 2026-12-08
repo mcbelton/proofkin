@@ -1771,6 +1771,36 @@ impl Profile {
         self.secret_delete(&provider.to_string())
     }
 
+    /// The secret `key` from the OS credential store, never from a file: fails when this
+    /// profile's secrets aren't kept there (see [`SecretStore`]).
+    pub fn os_secret(&self, key: &str) -> Result<Option<String>> {
+        self.require_os_store()?;
+        self.secret_get(key)
+    }
+
+    /// Keeps `value` as secret `key` in the OS credential store, never in a file.
+    pub fn set_os_secret(&self, key: &str, value: &str) -> Result<()> {
+        self.require_os_store()?;
+        self.secret_set(key, value)
+    }
+
+    /// Deletes secret `key` from the OS credential store.
+    pub fn delete_os_secret(&self, key: &str) -> Result<()> {
+        self.require_os_store()?;
+        self.secret_delete(key)
+    }
+
+    fn require_os_store(&self) -> Result<()> {
+        if SecretStore::for_profile(self) != SecretStore::Keyring {
+            bail!(
+                "profile '{}' keeps its secrets in {}, not in the OS credential store",
+                self.name,
+                SecretStore::Files.describe()
+            );
+        }
+        Ok(())
+    }
+
     /// This profile's agent identity (ed25519 key), created on first use and
     /// kept in the secret store. Its public half is the endpoint id. With
     /// `PROOFKIN_IDENTITY_FILE` set it comes from that file instead (see

@@ -117,10 +117,19 @@ function ideaFillFolders() {
     : share && !share.pull_requests
       ? "This folder doesn't take pull request steps: each stage's work stays on its plan's branches."
       : "";
+  ideaRepoNote();
 }
 
 function ideaWhere() {
   return document.querySelector('input[name="idea-where"]:checked')?.value ?? "folder";
+}
+
+/** Says when the chosen peer can't link a new repository for you. The server decides. */
+function ideaRepoNote() {
+  const peer = ideaPeers().find((p) => p.name === $("#idea-peer").value);
+  $("#idea-repo-note").textContent = ideaWhere() === "new" && peer?.new_repo === false
+    ? `${peer.name} doesn't link a new repository for you: pick one of your digital workers, or a connected worker that lets you control it and runs a release that links one.`
+    : "";
 }
 
 function ideaSyncWhere() {
@@ -129,6 +138,7 @@ function ideaSyncWhere() {
   for (const id of ["#idea-repo-field", "#idea-repo-starter-field", "#idea-repo-visibility-field", "#idea-repo-owner-field"]) {
     $(id).hidden = !fresh;
   }
+  ideaRepoNote();
 }
 
 /** The new repository as the owner asked for it, for the flow and for its check first. */

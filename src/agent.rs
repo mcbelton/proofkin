@@ -38,6 +38,7 @@ mod peer_reviews;
 mod peer_upgrade;
 mod pull_requests;
 mod pull_rounds;
+mod repo_links;
 mod slots;
 mod tasks;
 mod workspace;
@@ -248,6 +249,10 @@ pub struct AgentConfig {
     /// The folder owner's GitHub account, whom its tasks' commits are authored by (see
     /// [`crate::authorship`]). None: their git identity.
     pub commit_author: Option<Arc<dyn crate::authorship::OwnerAccount>>,
+    /// The profile a new repository is linked in when a peer that may control this agent
+    /// asks (see [`crate::repo_new::link_for_peer`]). None: it links none, and doesn't say
+    /// it would.
+    pub repo_link_profile: Option<crate::profile::Profile>,
 }
 
 impl AgentConfig {
@@ -307,6 +312,7 @@ impl AgentConfig {
             watch_delegation: false,
             repo_access: None,
             commit_author: None,
+            repo_link_profile: None,
         }
     }
 }
@@ -746,6 +752,8 @@ struct PeerHandle {
     lead_turns: bool,
     /// It runs its folders' checks on demand.
     check_runs: bool,
+    /// It links a new repository this agent made, when asked.
+    repo_links: bool,
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
@@ -1018,6 +1026,10 @@ struct Inner {
     review_waits: Mutex<HashMap<u64, peer_reviews::ReviewWait>>,
     /// Pull request approvals asked of peers and not answered yet, by request id.
     approve_waits: Mutex<HashMap<u64, peer_approvals::ApproveWait>>,
+    /// See [`AgentConfig::repo_link_profile`].
+    repo_link_profile: Option<crate::profile::Profile>,
+    /// New repositories asked of peers to link and not answered yet, by request id.
+    repo_link_waits: Mutex<HashMap<u64, repo_links::LinkWait>>,
     /// Approvals peers asked of this agent that wait for its owner, by approval id.
     pull_approvals: Mutex<BTreeMap<u64, peer_approvals::PendingPull>>,
     /// When it approved a pull request for a peer: (requester, repository, Unix ms), for
@@ -1224,6 +1236,8 @@ impl Agent {
             reviewer: config.reviewer,
             review_waits: Mutex::new(HashMap::new()),
             approve_waits: Mutex::new(HashMap::new()),
+            repo_link_profile: config.repo_link_profile,
+            repo_link_waits: Mutex::new(HashMap::new()),
             pull_approvals: Mutex::new(BTreeMap::new()),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),

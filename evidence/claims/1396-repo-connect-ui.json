@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REPO-CONNECT-UI-FLOW",
+      "area": "connect a repository",
+      "claim": "Connect a repository in the web UI (Settings › GitHub) offers the accounts the agent offers for the URL's host, refusing an Azure DevOps URL inline in the server's words, and connects none the owner hasn't seen. Then each stage (clone, checks, skill, CI, first plan) says what it found and waits for the owner's OK: the checks' OK saves just the checks kept, as edited; a skipped, unconfirmed or failed stage sends nothing that changes anything.",
+      "tests": [
+        "ui::connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for"
+      ]
+    },
+    {
+      "id": "REPO-CONNECT-ACCOUNT-CHOICES",
+      "area": "connect a repository",
+      "claim": "The agent offers the accounts of a repository URL's host for Connect a repository: for GitHub, a GitHub CLI account (its accounts signed in on that host to pick from, or how to sign one in) and a token kept as a secret, with the account the repository keeps already and the stages; an Azure DevOps URL is refused before any account is offered.",
+      "tests": [
+        "lib::repo_connect::the_flow_offers_the_accounts_of_the_urls_host_and_the_one_the_repository_keeps"
+      ]
+    }
+  ]
+}

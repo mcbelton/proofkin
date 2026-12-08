@@ -78,6 +78,10 @@ pub enum Message {
         /// don't, and aren't sent them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         check_runs: bool,
+        /// The sender links a new repository a peer that may control it made, when asked
+        /// (`repo_link_request`); older peers don't, and aren't asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repo_links: bool,
         /// The repositories whose pull requests the sender reviews for the receiver, as
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -390,6 +394,19 @@ pub enum Message {
     },
     /// The connection is closing deliberately, not waiting on a network recovery.
     Goodbye,
+    /// Asks a connected worker that lets the sender control it to link a repository the
+    /// sender just made on GitHub, as its folder for the sender (see
+    /// [`crate::repo_new::link_for_peer`]); answered with `repo_link_answer`. Older peers
+    /// ignore it.
+    RepoLinkRequest {
+        request_id: u64,
+        ask: Box<crate::repo_new::LinkAsk>,
+    },
+    /// What the worker linked for a `repo_link_request`, or why it didn't.
+    RepoLinkAnswer {
+        request_id: u64,
+        answer: Box<crate::repo_new::LinkAnswer>,
+    },
     /// A message type from a newer version; ignored so mixed versions keep working.
     #[serde(other)]
     Unknown,
@@ -2577,6 +2594,7 @@ mod tests {
             can_control: true,
             lead_turns: true,
             check_runs: true,
+            repo_links: true,
             reviews: Vec::new(),
             recovery: None,
         };
@@ -2597,6 +2615,7 @@ mod tests {
             .replace(r#","can_control":true"#, "")
             .replace(r#","lead_turns":true"#, "")
             .replace(r#","check_runs":true"#, "")
+            .replace(r#","repo_links":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -2613,6 +2632,7 @@ mod tests {
             can_control,
             lead_turns,
             check_runs,
+            repo_links,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -2630,6 +2650,7 @@ mod tests {
                 && !can_control
                 && !lead_turns
                 && !check_runs
+                && !repo_links
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

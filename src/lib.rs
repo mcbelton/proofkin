@@ -65,6 +65,8 @@ pub mod release_notes;
 pub mod release_publish;
 pub mod render;
 pub mod repo_access;
+pub mod repo_account;
+pub mod repo_connect;
 pub mod repo_new;
 pub mod repo_skill;
 pub mod repository_skills;

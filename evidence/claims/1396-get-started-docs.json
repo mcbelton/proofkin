@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DOCS-REPO-COMMANDS",
+      "area": "docs",
+      "claim": "The README's list of the CLI's commands names every proofkin repo command, connect among them, and the README and docs/ (the get-started guide, which starts a GitHub repository with proofkin repo connect, among them) name only proofkin repo commands the CLI has.",
+      "tests": [
+        "new_repo::the_docs_name_each_repo_command_the_cli_has"
+      ]
+    }
+  ]
+}

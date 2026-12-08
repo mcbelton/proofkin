@@ -158,7 +158,8 @@ pub(super) struct NewBody {
     /// A folder the peer shares.
     #[serde(default)]
     folder: Option<String>,
-    /// Or a new GitHub repository by that name, for a digital worker's folder.
+    /// Or a new GitHub repository by that name, as a folder of the peer: a digital worker of
+    /// the owner's, or a connected worker that links it for this agent.
     #[serde(default)]
     new_repo: Option<String>,
     /// The new repository's starter, owner, visibility (private unless `false`), license
@@ -265,13 +266,14 @@ pub(super) async fn create(
     ))
 }
 
-/// Makes the new GitHub repository `repo` with the owner's account and links it on their
-/// digital worker, the peer of `flow`, taking pull request steps, with full access for the
-/// owner: what to tell them.
+/// Makes the new GitHub repository `repo` with the owner's account and has the peer of
+/// `flow` link it, taking pull request steps: a digital worker of the owner's, with full
+/// access for the owner, or a connected worker that links it for this agent (see
+/// [`super::repo_links::make_new_repo`]). What to tell the owner.
 async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<String> {
     let me = s.info.profile.reload()?;
     let peer = flow.peer.as_str();
-    let (worker, made) = crate::repo_new::create_for_worker(&me, s.agent.id(), peer, repo).await?;
+    let (made, worker) = super::repo_links::make_new_repo(s, &me, peer, repo).await?;
     let (slug, name) = (&made.slug, &made.folder);
     s.system("info", crate::repo_new::made_text(&made, peer));
     let missing: Vec<&str> = [flow.test.as_str(), flow.lint.as_str()]
@@ -286,16 +288,19 @@ async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<Strin
             missing.join(" or ")
         )
     };
-    Ok(if worker.is_running() {
-        format!(
+    Ok(match worker {
+        Some(worker) if worker.is_running() => format!(
             " Made {slug} as folder {name} on {peer}: restart {peer} so it lets you use the \
              folder; the spec starts once it does.{checks}"
-        )
-    } else {
-        format!(
+        ),
+        Some(_) => format!(
             " Made {slug} as folder {name} on {peer}: start {peer}; the spec starts once it \
              runs.{checks}"
-        )
+        ),
+        None => format!(
+            " Made {slug} as folder {name} on {peer}, which shares it with you; the spec \
+             starts once it does.{checks}"
+        ),
     })
 }
 

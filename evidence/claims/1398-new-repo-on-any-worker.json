@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "NEW-REPO-ON-CONNECTED-WORKER",
+      "area": "from an idea",
+      "claim": "From an idea's A new repository can go to a connected worker that isn't a digital worker of the owner's: the page's check asks the worker whether it could link it and makes nothing; once confirmed, the owner's GitHub account makes the repository, and the worker's own agent clones it with its own account and shares it at once as a folder with the starter's checks and pull request steps, at the access its allowlist gives the owner. The flow runs on that folder of that worker. A worker that is neither a digital worker nor connected is refused before anything is made.",
+      "tests": [
+        "new_repo::an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_worker"
+      ]
+    },
+    {
+      "id": "NEW-REPO-LINK-NEEDS-CONTROL",
+      "area": "from an idea",
+      "claim": "A connected worker links a new repository only for a peer it lets control it, and refuses any other allowlisted peer before reading its profile. For a peer that may control it, it first checks it can (signed in to GitHub on the repository's host, the folder name free), and links and shares nothing when a check fails.",
+      "tests": [
+        "lib::agent::repo_links::a_worker_links_a_new_repository_only_for_a_peer_that_may_control_it"
+      ]
+    },
+    {
+      "id": "NEW-REPO-ON-CONNECTED-WORKER-UI",
+      "area": "from an idea",
+      "claim": "New from an idea's A new repository names connected workers that let you control them, besides digital workers, and says under the name when the chosen peer doesn't link a new repository for you. The server's refusal shows inline and keeps what was typed. Declining the confirmation makes nothing. Once confirmed, the flow is asked for on that worker with the new repository.",
+      "tests": [
+        "ui::an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it"
+      ]
+    }
+  ]
+}

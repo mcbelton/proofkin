@@ -32,6 +32,7 @@
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
   <script src="/repo-skill.js?v={{version}}" defer></script>
+  <script src="/repo-connect.js?v={{version}}" defer></script>
   <script src="/m365.js?v={{version}}" defer></script>
   <script src="/link.js?v={{version}}" defer></script>
   <script src="/menu.js?v={{version}}" defer></script>
@@ -853,6 +854,7 @@
             <div class="card-head">
               <h3 id="github-h">GitHub</h3>
               <span class="head-actions">
+                <button type="button" class="btn small" id="connect-repo-btn">Connect a repository</button>
                 <button type="button" class="btn small" id="new-repo-btn" hidden>New repository</button>
                 <button type="button" class="btn small" id="link-repo-btn" hidden>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
@@ -2586,6 +2588,60 @@
     </div>
   </dialog>
 
+  <dialog id="repo-connect-dialog" class="wide" aria-labelledby="repo-connect-h">
+    <form method="dialog" id="repo-connect-form" novalidate>
+      <h2 id="repo-connect-h">Connect a repository</h2>
+      <p class="muted small">Brings a repository you have into Proofkin: it is cloned on the digital workers that work on it, and Proofkin finds how to build, test and lint it, drafts its skill, finds its CI and offers a first plan. Each stage says what it found and changes nothing until you OK it.</p>
+      <label class="field">
+        <span>Repository URL</span>
+        <input id="repo-connect-url" type="text" maxlength="300" spellcheck="false" autocomplete="off" aria-describedby="repo-connect-url-hint">
+        <span class="muted small" id="repo-connect-url-hint">Such as https://github.com/owner/repo, git@github.com:owner/repo.git or owner/repo.</span>
+      </label>
+      <fieldset class="field" id="repo-connect-account" aria-describedby="repo-connect-account-hint">
+        <legend>Account</legend>
+        <div class="share-checks" id="repo-connect-choices"></div>
+        <span class="muted small" id="repo-connect-account-hint">The account the workers clone it with. Give its URL to see the accounts its host takes.</span>
+      </fieldset>
+      <fieldset class="field" aria-describedby="repo-connect-workers-hint">
+        <legend>Digital workers</legend>
+        <div class="share-checks" id="repo-connect-workers"></div>
+        <span class="muted small" id="repo-connect-workers-hint">Each one clones it and shares it as a folder, with full access for you and pull request steps.</span>
+      </fieldset>
+      <label class="field">
+        <span>Or a squad <span class="muted">(optional)</span></span>
+        <select id="repo-connect-squad" aria-describedby="repo-connect-squad-hint"></select>
+        <span class="muted small" id="repo-connect-squad-hint">Its members that are your digital workers work on it too. Others are named and left out.</span>
+      </label>
+      <label class="field">
+        <span>Folder name <span class="muted">(optional)</span></span>
+        <input id="repo-connect-folder" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="repo-connect-folder-hint">
+        <span class="muted small" id="repo-connect-folder-hint">Empty: the repository's name.</span>
+      </label>
+      <p class="form-error" id="repo-connect-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-connect-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-connect-submit">Connect and review…</button>
+      </div>
+    </form>
+    <div class="dialog-body" id="repo-connect-run" hidden>
+      <h2 id="repo-connect-run-h" tabindex="-1">Connect a repository</h2>
+      <ol class="repo-connect-steps" id="repo-connect-steps"></ol>
+      <section class="repo-connect-stage" aria-labelledby="repo-connect-stage-h">
+        <h3 id="repo-connect-stage-h"></h3>
+        <p class="muted small" id="repo-connect-progress" role="status"></p>
+        <ul class="small repo-connect-lines" id="repo-connect-lines"></ul>
+        <div id="repo-connect-detail"></div>
+        <p class="small" id="repo-connect-ask"></p>
+      </section>
+      <p class="form-error" id="repo-connect-stage-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-connect-close">Close</button>
+        <button type="button" class="btn" id="repo-connect-skip">Skip: change nothing</button>
+        <button type="button" class="btn primary" id="repo-connect-ok">OK</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="repo-skill-dialog" class="wide" aria-labelledby="repo-skill-h">
     <form method="dialog" id="repo-skill-form" novalidate>
       <h2 id="repo-skill-h">Learn this repository</h2>
@@ -2767,8 +2823,9 @@
       </label>
       <label class="field" id="idea-repo-field" hidden>
         <span>Repository name</span>
-        <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint">
-        <span class="muted small" id="idea-repo-hint">A GitHub repository made with your account and linked as a folder of the peer, one of your digital workers, taking pull requests. Letters, digits, '-', '_' and '.' You confirm its name, visibility and owner before it is made.</span>
+        <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint idea-repo-note">
+        <span class="muted small" id="idea-repo-hint">A GitHub repository made with your account and linked as a folder of the peer, taking pull requests: one of your digital workers, or a connected worker that lets you control it. Letters, digits, '-', '_' and '.' You confirm its name, visibility and owner before it is made.</span>
+        <span class="warn-text small" id="idea-repo-note"></span>
       </label>
       <label class="field" id="idea-repo-starter-field" hidden>
         <span>Starter</span>

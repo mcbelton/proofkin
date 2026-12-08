@@ -5,8 +5,10 @@
 //! GitHub's `GET /repos/{slug}/collaborators/{login}/permission` counts it (as a
 //! collaborator, through a team or through its organization):
 //!
-//! - sharing the folder with it (`proofkin peers allow --share`, the web UI and its API)
-//!   checks first, and is refused without read access or without a proven account;
+//! - sharing the folder with it (`proofkin peers allow --share`, the web UI and its API, and
+//!   a connected worker linking a repository for a peer that controls it: see
+//!   [`crate::repo_new::check_link`]) checks first, and is refused without read access or
+//!   without a proven account;
 //! - before a task or pull request step from it runs there, the check is made again when
 //!   the last one is more than [`RECHECK_AFTER`] old;
 //! - an account that can read but not write gets the folder read-only at most, and no pull
@@ -390,20 +392,15 @@ impl RepoAccess {
             why: None,
             checked_ms: crate::check_history::now_ms(),
         };
-        let Some(account) = trust.proven_github(peer) else {
-            check.why = Some(format!(
-                "{name} has proven no GitHub account to read {shown} with"
-            ));
-            return Ok(check);
+        let account = match proven_on(trust, peer, name, repo) {
+            Ok(account) => account,
+            Err((why, login)) => {
+                check.login = login;
+                check.why = Some(why);
+                return Ok(check);
+            }
         };
         check.login = Some(account.login.clone());
-        if !account.host.eq_ignore_ascii_case(&repo.host) {
-            check.why = Some(format!(
-                "{name}'s proven GitHub account {} is on {}, not on {}",
-                account.login, account.host, repo.host
-            ));
-            return Ok(check);
-        }
         check.permission = self
             .github
             .permission(&repo.host, &repo.slug, &account.login)
@@ -442,6 +439,23 @@ impl RepoAccess {
             )
         })?;
         verdict
+    }
+
+    /// Before `peer` (named `name`) gets folder `folder` of `repo`, a repository that may not
+    /// be made on GitHub yet: whether it proved a GitHub account on the repository's host,
+    /// which [`Self::check_folder`] checks once the repository is made. Asks GitHub nothing
+    /// and records nothing. Err: why not.
+    pub fn check_account(
+        &self,
+        trust: &TrustStore,
+        peer: &EndpointId,
+        name: &str,
+        folder: &str,
+        repo: &Repo,
+    ) -> Result<(), String> {
+        proven_on(trust, peer, name, repo)
+            .map(drop)
+            .map_err(|(why, _)| format!("{why}, so it can't have folder {folder}"))
     }
 
     /// Before `peer` (named `name`), which had folders `before`, is granted `folders`:
@@ -784,6 +798,31 @@ impl RepoAccess {
             OwnSource::Fixed(_) => String::new(),
         }
     }
+}
+
+/// The GitHub account `peer` (named `name`) proved on `repo`'s host, to check its access
+/// with. Err: why it has none there, and the account it proved on another host, if any.
+fn proven_on(
+    trust: &TrustStore,
+    peer: &EndpointId,
+    name: &str,
+    repo: &Repo,
+) -> Result<ProvenGithub, (String, Option<String>)> {
+    let Some(account) = trust.proven_github(peer) else {
+        let why = format!(
+            "{name} has proven no GitHub account to read {} with",
+            shown(repo)
+        );
+        return Err((why, None));
+    };
+    if !account.host.eq_ignore_ascii_case(&repo.host) {
+        let why = format!(
+            "{name}'s proven GitHub account {} is on {}, not on {}",
+            account.login, account.host, repo.host
+        );
+        return Err((why, Some(account.login)));
+    }
+    Ok(account)
 }
 
 /// What `check` lets the peer (named `name`) have of `folder`, which holds `repo`: Err why

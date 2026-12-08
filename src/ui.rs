@@ -65,6 +65,7 @@ mod plan_view;
 mod playbooks;
 mod proxy;
 mod releases;
+mod repo_connect;
 mod repo_links;
 mod repo_skill;
 mod retro;
@@ -218,6 +219,7 @@ const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
 const IDEA_JS: &str = include_str!("../ui/idea.js");
 const REPO_SKILL_JS: &str = include_str!("../ui/repo-skill.js");
+const REPO_CONNECT_JS: &str = include_str!("../ui/repo-connect.js");
 /// The Documents view's reader and Mermaid, served only to the documents sandbox (see
 /// [`crate::docs`]).
 const DOCS_READER_JS: &str = include_str!("../ui/docs-reader.js");
@@ -878,6 +880,7 @@ impl Shared {
         let chat_context = self.agent.chat_context_peers();
         let chat_workiq = self.agent.chat_workiq_peers();
         let check_runs = self.agent.check_run_peers();
+        let repo_links = self.agent.repo_link_peers();
         let upgrade_waits = self.agent.upgrade_waits();
         let reviewing = self.agent.review_peers();
         let mut peers_json: Vec<Value> = peers
@@ -958,6 +961,10 @@ impl Shared {
                     "chat_workiq": chat_context.contains(&p.id) && chat_workiq.contains(&p.id),
                     // It runs its folders' checks on demand (Run checks…).
                     "check_runs": check_runs.contains(&p.id),
+                    // A new repository can be linked on it (From an idea's A new repository):
+                    // it is a digital worker of this profile, or it links one for this agent.
+                    "new_repo": p.owner.as_deref() == Some(self.info.profile.name.as_str())
+                        || (repo_links.contains(&p.id) && p.can_control),
                     "capabilities": p.capabilities,
                     "owner": p.owner,
                     "role": p.role,
@@ -1969,6 +1976,12 @@ async fn start_inner(
         )
         .route("/api/repos", post(link_repo))
         .route("/api/new-repo", post(new_repo))
+        .route("/api/repo-connect/accounts", post(repo_connect::accounts))
+        .route(
+            "/api/repo-connect/account",
+            post(repo_connect::connect_account),
+        )
+        .route("/api/repo-connect/{stage}", post(repo_connect::stage))
         .route("/api/start", get(start::state))
         .route("/api/start/machine", put(start::machine))
         .route("/api/start/repos", get(start::repos))
@@ -2397,6 +2410,10 @@ async fn start_inner(
         .route(
             "/repo-skill.js",
             get(|| async { asset("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
+        )
+        .route(
+            "/repo-connect.js",
+            get(|| async { asset("text/javascript; charset=utf-8", REPO_CONNECT_JS) }),
         )
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).

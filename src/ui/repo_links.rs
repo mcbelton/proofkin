@@ -122,8 +122,9 @@ pub(super) struct NewRepoBody {
 }
 
 /// `POST /api/new-repo` (#1155): a new GitHub repository from a starter, linked as a folder
-/// with the starter's checks, on this agent or a digital worker of its profile. Without
-/// `confirm`, it says what it would make and makes nothing.
+/// with the starter's checks, on this agent, a digital worker of its profile, or a connected
+/// worker that links it for this agent. Without `confirm`, it says what it would make and
+/// makes nothing.
 pub(super) async fn new_repo(
     State(s): State<AppState>,
     Json(body): Json<NewRepoBody>,
@@ -137,30 +138,25 @@ pub(super) async fn new_repo(
         .filter(|p| !p.is_empty())
         .map(str::to_owned);
     if !body.confirm {
-        let target = match &peer {
-            Some(name) => crate::workers::worker_of(&me, name).map_err(|_| {
-                bad_request(format!(
-                    "'{name}' isn't a digital worker of yours: link the repository on its agent"
-                ))
-            })?,
-            None => me.clone(),
-        };
-        let planned = crate::repo_new::plan(&target, &body.repo)
-            .await
-            .map_err(refused)?;
+        let planned = match &peer {
+            Some(name) => plan_new_repo(&s, &me, name, &body.repo).await,
+            None => crate::repo_new::plan(&me, &body.repo).await,
+        }
+        .map_err(refused)?;
         let message = format!("{} Nothing is created until you confirm.", planned.summary);
         return Ok(Json(json!({ "plan": planned, "message": message })));
     }
     let (made, on, note) = match &peer {
         Some(name) => {
-            let (worker, made) =
-                crate::repo_new::create_for_worker(&me, s.agent.id(), name, &body.repo)
-                    .await
-                    .map_err(refused)?;
-            let note = if worker.is_running() {
-                format!(" Restart {name} so it lets you use the folder.")
-            } else {
-                format!(" Start {name} to work in it.")
+            let (made, worker) = make_new_repo(&s, &me, name, &body.repo)
+                .await
+                .map_err(refused)?;
+            let note = match worker {
+                Some(worker) if worker.is_running() => {
+                    format!(" Restart {name} so it lets you use the folder.")
+                }
+                Some(_) => format!(" Start {name} to work in it."),
+                None => String::new(),
             };
             (made, name.clone(), note)
         }
@@ -181,6 +177,122 @@ pub(super) async fn new_repo(
     Ok(Json(
         json!({ "made": made, "peer": peer, "message": message }),
     ))
+}
+
+/// Where a new repository for the worker named `name` goes: a digital worker of the
+/// owner's, or a connected worker that links it for this agent.
+enum NewRepoOn {
+    Worker,
+    Peer {
+        id: crate::EndpointId,
+        /// The folders it shares with this agent.
+        folders: Vec<String>,
+    },
+}
+
+/// Where a new repository for the worker named `name` goes, or why it can't go there.
+fn new_repo_on(s: &Shared, me: &crate::Profile, name: &str) -> anyhow::Result<NewRepoOn> {
+    if crate::workers::worker_of(me, name).is_ok() {
+        return Ok(NewRepoOn::Worker);
+    }
+    let Some(peer) = s.agent.peers().into_iter().find(|p| p.name == name) else {
+        anyhow::bail!(
+            "'{name}' isn't a digital worker of yours, and isn't connected: connect it, or link \
+             the repository on its agent"
+        );
+    };
+    if !s.agent.repo_link_peers().contains(&peer.id) {
+        anyhow::bail!(
+            "{name} runs a Proofkin release that doesn't link a new repository for you: \
+             upgrade it, or link the repository on its agent"
+        );
+    }
+    if !peer.can_control {
+        anyhow::bail!(
+            "{name} doesn't let you control it, so it doesn't link a new repository for you: \
+             let {} control it on its agent (proofkin peers control), or link the repository \
+             there",
+            s.agent.name()
+        );
+    }
+    let folders = peer.shares.into_iter().map(|share| share.name).collect();
+    Ok(NewRepoOn::Peer {
+        id: peer.id,
+        folders,
+    })
+}
+
+/// What making `new` for the worker named `name` would make (see
+/// [`crate::repo_new::plan`]). A connected worker that isn't a digital worker of the owner's
+/// is asked whether it could link it. Makes nothing.
+pub(super) async fn plan_new_repo(
+    s: &Shared,
+    me: &crate::Profile,
+    name: &str,
+    new: &crate::repo_new::NewRepo,
+) -> anyhow::Result<crate::repo_new::Planned> {
+    match new_repo_on(s, me, name)? {
+        NewRepoOn::Worker => {
+            let worker = crate::workers::worker_of(me, name)?;
+            crate::repo_new::plan(&worker, new).await
+        }
+        NewRepoOn::Peer { id, folders } => {
+            let planned = crate::repo_new::plan_on_peer(me, name, &folders, new).await?;
+            let ask = crate::repo_new::LinkAsk {
+                host: planned.host.clone(),
+                slug: planned.slug.clone(),
+                folder: planned.folder.clone(),
+                starter: planned.starter,
+                check: true,
+            };
+            s.agent.request_repo_link(id, ask).await?;
+            Ok(planned)
+        }
+    }
+}
+
+/// Makes `new` with the owner's GitHub account for the worker named `name`, which links it
+/// as its folder, taking pull request steps: a digital worker of the owner's (see
+/// [`crate::repo_new::create_for_worker`], returned too: it lets the owner use the folder
+/// once it restarts), or a connected worker that links it for this agent at once (see
+/// [`crate::repo_new::create_on_peer`]).
+pub(super) async fn make_new_repo(
+    s: &Shared,
+    me: &crate::Profile,
+    name: &str,
+    new: &crate::repo_new::NewRepo,
+) -> anyhow::Result<(crate::repo_new::Made, Option<crate::Profile>)> {
+    match new_repo_on(s, me, name)? {
+        NewRepoOn::Worker => {
+            let (worker, made) =
+                crate::repo_new::create_for_worker(me, s.agent.id(), name, new).await?;
+            Ok((made, Some(worker)))
+        }
+        NewRepoOn::Peer { id, folders } => {
+            let link = AskPeer {
+                agent: &s.agent,
+                id,
+            };
+            let made = crate::repo_new::create_on_peer(me, name, &folders, new, &link).await?;
+            Ok((made, None))
+        }
+    }
+}
+
+/// Asks connected worker `id` to link a new repository.
+struct AskPeer<'a> {
+    agent: &'a crate::Agent,
+    id: crate::EndpointId,
+}
+
+#[async_trait::async_trait]
+impl crate::repo_new::LinkOnPeer for AskPeer<'_> {
+    async fn link(
+        &self,
+        ask: crate::repo_new::LinkAsk,
+    ) -> anyhow::Result<Option<crate::repo_new::Linked>> {
+        self.agent.request_repo_link(self.id, ask).await
+    }
 }
 
 /// Of the allowlisted peers named `grant`, those that may have folder `folder`, which holds

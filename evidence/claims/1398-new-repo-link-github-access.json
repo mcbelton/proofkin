@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "NEW-REPO-LINK-GITHUB-ACCESS-1207",
+      "area": "shared folders",
+      "claim": "A connected worker asked to link a repository for a peer that may control it but is another person's, not its owner's own, links it only as far as the GitHub account the peer proved may read it, as GitHub says (a fake GitHub in the test), as sharing a linked repository's folder does (#1207). Asked whether it could, before the repository is made, it refuses a peer that proved no account (\"owner has proven no GitHub account to read octo/wishlist with, so it can't have folder wishlist\"), so nothing is made. Asked to link a repository the peer's account can't read, it refuses before anything is cloned (\"owner's GitHub account octo can't read acme/secret, so it can't have folder secret\"), shares nothing and records the check. A new repository the peer made passes when asked before it is made, and is checked once made and linked. One the peer's account can only read is linked read-only for it, without pull request steps, and its allowlist access stays as it was.",
+      "tests": [
+        "new_repo::a_connected_worker_links_a_repository_for_another_persons_peer_only_if_its_account_can_read_it"
+      ]
+    }
+  ]
+}
