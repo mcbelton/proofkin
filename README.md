@@ -8251,8 +8251,33 @@ kept plans change.
   When the conversation is too long, the oldest messages are left out first, and a note
   says how many.
 - **Its tools**: the lead tools, from an MCP server of the turn's own on `127.0.0.1`:
-  - `state`: peers online and their free slots; plans and tasks with their live progress;
-    the automatic resumes coming; the plans kept with `run_plan_after`.
+  - `state`: what the peers and the plans are doing now, in about a line per peer and per
+    plan, so its answer stays short. A plan's line has its id, title, issue and state, with
+    what holds it and how many of its steps are done, running, waiting, failed, skipped or
+    cancelled. A paused plan, running or waiting, says it is paused, by whom and since
+    when, and names its paused steps. Under its line, a plan lists its steps that wait for
+    their peer (paused, offline, upgrading or with its queue full), a free folder or
+    someone's approval, a short line each with what it waits for. It lists no other steps:
+    `get_plan` gives them. Its answer has, in this order:
+    - **Peers** online, a line each: its providers, how many of its slots are free, its
+      running and queued tasks, and why it is paused, if it is.
+    - **Plans running**: every plan one of whose steps has started (or waits for someone's
+      approval), until it ends, each with its steps running, a short line each: the step
+      and its task, where it runs and its progress.
+    - **Plans waiting**: every plan none of whose steps has started, and every plan whose
+      run stopped and resumes on its own, each with what holds it: the issues and plans its
+      `wait:` lines wait for, and whether each is still open
+      (`waiting for #15 (open) and plan 4 (not finished)`) or needs you, and why, or that
+      GitHub couldn't be asked about it, and why; a pause; its steps waiting for their peer
+      or a free folder; or when its automatic resume is due, which try it is, its run and
+      why it stopped. The plans kept with `run_plan_after`, and live checks kept with
+      `upgrade_peers`, come last among them, each once: what it waits for (live checks:
+      until when, at the latest), and the session that kept it and when.
+    - **Plans ended**: the latest 10.
+    - **Tasks** in no plan: the latest 20, with their status and live progress.
+  - `get_plan`: one plan's steps in full, by its id (`{"id": 12}`): the line `state` gives
+    the plan, then each of its steps with its task, status, where it runs, its live
+    progress and its run. For an id no plan has, it says the plan isn't found.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log
@@ -8403,14 +8428,14 @@ theme's colors in both themes.
   start one plan after another's work lands. One already closed as completed or merged
   starts the plan at once; one closed otherwise refuses it. The plans are kept in the
   profile's `develop/waiting.json`, so they outlive a restart. Tasks shows them under
-  **Waiting to start**, with **Cancel**. Every 2 minutes, and sooner when the tracker sees
-  issues close, the agent asks GitHub how each one's issue or pull request is. When the
-  issue closes as completed or the pull request merges, the plan runs, and the session
-  follows it. When the issue closes as not planned or the pull request closes without
-  merging, the plan doesn't start. Either way the session wakes with a **Waiting plan
-  started** or **Waiting plan not started** event, and the feed says so. A plan that
-  can't start, or that you cancel, wakes the session too. Why GitHub couldn't be asked
-  shows on the plan, and the agent asks again later.
+  **Waiting to start**, with **Cancel**, and the lead's `state` among the plans waiting.
+  Every 2 minutes, and sooner when the tracker sees issues close, the agent asks GitHub
+  how each one's issue or pull request is. When the issue closes as completed or the pull
+  request merges, the plan runs, and the session follows it. When the issue closes as not
+  planned or the pull request closes without merging, the plan doesn't start. Either way
+  the session wakes with a **Waiting plan started** or **Waiting plan not started** event,
+  and the feed says so. A plan that can't start, or that you cancel, wakes the session
+  too. Why GitHub couldn't be asked shows on the plan, and the agent asks again later.
 
 [skills/lead.md](skills/lead.md) tells the lead how to use them:
 

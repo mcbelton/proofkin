@@ -27,9 +27,20 @@ First decide what the owner wants:
 Read the code the work touches before you plan it: the files, their tests and the docs that
 describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 
-- `state`: the agents online with their folders and free slots, the plans and tasks with
-  their status and live progress, the automatic resumes coming (each stopped run's, with when
-  it is due) and the plans kept with `run_plan_after`.
+- `state`: the agents online, a line each with their providers and free slots; the plans, a
+  line each with their id, title, issue and state: every plan running (one of its steps has
+  started) with its running steps, then every plan waiting with what holds it, then the
+  latest that ended; the tasks with their status and live progress. A plan its `wait:` lines
+  hold says what each waits for and whether it is still open (`#15 (open)`,
+  `plan 4 (not finished)`), or that it needs the owner, or that GitHub couldn't be asked,
+  and why. A paused plan says paused, and by whom. A plan lists its steps that wait for their
+  peer (paused, offline, upgrading or with its queue full), a free folder or someone's
+  approval, with what each waits for. A plan whose run stopped and resumes on its own says
+  when (with its run, for `resume_run` or `cancel_retry`). The plans kept with
+  `run_plan_after` are among the plans waiting, with what each waits for and when it was
+  kept.
+- `get_plan`: one plan by its id (as `state` shows it): the line `state` gives it, then each
+  of its steps in full, with where it runs, its live progress and its run.
 - `capacity`: one peer's or squad's capacity in numbers: its load (running, queued, slots),
   its machine (the agents sharing it, memory, disk, processors), the last hour (waits for
   resources), its checks' typical times and costs per folder, and when it is expected to have
@@ -147,10 +158,10 @@ unfinished steps, which you follow. In `steps`, say how each failed step goes on
 result back to the model steps that made its work, to be done again, with your `note` if
 you give one. `cancel_retry` cancels the automatic resume a stopped run has coming.
 
-- **A step ran out of time and an automatic resume is coming** (`state` lists it): leave it,
-  as it tries again by itself. Or, when it would fail the same way (a peer too slow, one
-  that stopped), resume it with `resume_run` on another peer, then cancel the automatic
-  resume it replaces with `cancel_retry`.
+- **A step ran out of time and an automatic resume is coming** (its plan's line in `state`
+  says when, with its run): leave it, as it tries again by itself. Or, when it would fail
+  the same way (a peer too slow, one that stopped), resume it with `resume_run` on another
+  peer, then cancel the automatic resume it replaces with `cancel_retry`.
 - **A peer went offline**: resume the run with its steps `on` another peer that shares the
   folder and has free slots (see `state`).
 - **Parallel pull requests conflict**: say which ones and where, then plan the fix: a plan
