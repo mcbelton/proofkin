@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-GRAPH-CARD-RUN-1399",
+      "area": "ui",
+      "claim": "A running plan's step cards on the plan graph (ui/plan-graph.js, issue #1399) say how each step runs, from its task's card, beside its status's icon: a running step the peer it runs on, its attempt (\"attempt 2 of 3\"), how long it has run, kept up as time passes, and under that what it is doing now; a done step the peer it ran on (a sign-off, who approved it) and how long it took; a failed step why, from its card or else the first line of its error. A pull request step's card says how its pull request stands: not open yet, open with CI passing, failing or running, merged, or closed without merging, on its link, or that none was opened by a step that ended. Each card's accessible name, and a part's header, say the same.",
+      "tests": [
+        "ui::a_plan_graph_card_says_where_its_step_runs_its_attempt_how_long_and_why_it_failed",
+        "ui::a_pull_request_steps_graph_card_says_how_its_pull_request_stands",
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes"
+      ]
+    },
+    {
+      "id": "UI-PLAN-GRAPH-CARD-WAITS-1399",
+      "area": "ui",
+      "claim": "A waiting step's card on the plan graph (issue #1399) says what it waits for, for each kind of wait: the plan's wait: issues and whether each is open, and the plans it waits for, or that the plan waits for you; the steps before it that haven't ended; its owner's pause of the step or of the plan; a free slot on its peer, CI, a person, the merge, GitHub, a sign-off's approver (or you) and the steps a sign-off sent back to be redone; each with how long it has waited where that is known, and the same in its accessible name.",
+      "tests": [
+        "ui::a_waiting_plan_graph_card_says_what_it_waits_for",
+        "ui::the_plan_graph_goes_through_plan_698_in_plan_order_across_wrapped_rows_and_opens_tasks"
+      ]
+    },
+    {
+      "id": "UI-PLAN-GRAPH-CARD-DETAILS-1399",
+      "area": "ui",
+      "claim": "Each step card on the plan graph (issue #1399) says what its step does: the first sentence of its task on two lines at most, ending with \"…\" when cut, with the whole task under the card on focus and on hover (the pointer can move onto it, and Escape hides it without closing the dialog it is in) and as the card's description for screen readers. It shows its checks (as asked, how each goes while they run, and how each ended, with its time) and its model and reasoning effort, saying which are defaults and whose (the plan's, its agent's or its peer's), in a running plan and in the plan editor. Each card is as tall as its lines (ui/plan-layout.js), with nothing else cut and no text under 12 px, at 150, 320, 760 and 1440 px.",
+      "tests": [
+        "ui::a_plan_graph_card_shows_what_its_step_does_its_checks_and_its_model_and_effort",
+        "ui::the_plan_layout_never_shrinks_and_wraps_long_names_so_nothing_is_cut"
+      ]
+    }
+  ]
+}

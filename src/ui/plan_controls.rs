@@ -515,7 +515,11 @@ pub(super) fn show_moves(
         if let Some((target, before)) = target
             && target != before
         {
-            shared.update_task(*id, |t| t.target = target);
+            shared.update_task(*id, |t| {
+                t.target = target;
+                let who = moved_target(&t.card.who, to);
+                t.card.moved(to, who);
+            });
         }
     }
 }

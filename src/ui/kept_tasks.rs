@@ -59,6 +59,10 @@ struct StoredTask {
     resumes: Option<String>,
     #[serde(default, skip_serializing_if = "StepShape::is_empty")]
     shape: StepShape,
+    #[serde(default, skip_serializing_if = "StepCard::is_empty")]
+    card: StepCard,
+    #[serde(default, skip_serializing_if = "PlanRunView::is_empty")]
+    plan_run: PlanRunView,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -110,6 +114,8 @@ impl From<&TaskView> for StoredTask {
             note: t.note.clone(),
             resumes: t.resumes.clone(),
             shape: t.shape.clone(),
+            card: t.card.clone(),
+            plan_run: t.plan_run.clone(),
         }
     }
 }
@@ -125,6 +131,11 @@ impl StoredTask {
             Some(self.status.as_str()),
             &["done", "failed", "cancelled", "skipped"],
         );
+        // What it waited for when its work stopped with the agent ends now.
+        let mut card = self.card;
+        if finished.is_none() {
+            card.stopped(now_ms());
+        }
         TaskView {
             id: self.id,
             provider: self.provider,
@@ -170,6 +181,8 @@ impl StoredTask {
             resumes: self.resumes,
             shape: self.shape,
             paused: StepPauses::default(),
+            card,
+            plan_run: self.plan_run,
         }
     }
 }
@@ -322,5 +335,43 @@ mod tests {
                 json!({ "state": "offline", "now": true })
             );
         }
+    }
+
+    /// What the plan view shows of a plan step and of its plan is kept after a restart
+    /// (#1399): what the step waited for when its work stopped with the agent ends then.
+    #[test]
+    fn a_plan_steps_card_and_its_plans_run_are_kept_after_a_restart() {
+        use crate::protocol::{Phase, Progress};
+        let plan =
+            Plan::parse("wait: #1393\nbuild #qa:app verify=test attempts=2 Build it").unwrap();
+        let mut task = step_view(1, 1, &plan.steps[0], None);
+        task.plan_run = PlanRunView::starting(1_000, &plan.waits);
+        let queued = StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress::new(Phase::Queued, "waiting for a free slot")),
+        };
+        plan_view::show_state(&mut task, &queued, 2_000, |_| None);
+        task.status = "running";
+        let saved = serde_json::to_value(StoredTask::from(&task)).unwrap();
+        let restored = serde_json::from_value::<StoredTask>(saved)
+            .unwrap()
+            .into_view();
+        assert_eq!(restored.plan_run, task.plan_run);
+        assert_eq!(restored.plan_run.waits.len(), 1);
+        let [wait] = &restored.card.waits[..] else {
+            panic!("one wait: {:?}", restored.card.waits);
+        };
+        assert_eq!((wait.kind.as_str(), wait.since_ms), ("slot", 2_000));
+        assert!(
+            wait.until_ms.is_some_and(|until| until > 2_000),
+            "it ends with the agent: {wait:?}"
+        );
+        let mut kept = task.card.clone();
+        kept.waits[0].until_ms = wait.until_ms;
+        assert_eq!(restored.card, kept);
+        assert_eq!(
+            (kept.who.as_str(), kept.peer.as_deref(), kept.started_ms),
+            ("#qa:app", Some("w1"), Some(2_000))
+        );
     }
 }

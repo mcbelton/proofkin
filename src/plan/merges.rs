@@ -16,7 +16,7 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
     BatchBuild, BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull,
-    rate_limit,
+    UnattendedSeen, rate_limit,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
@@ -1962,7 +1962,7 @@ impl MergeFor<'_> {
                     signed,
                 } => {
                     let since = Instant::now();
-                    let mut seen = None;
+                    let mut seen = UnattendedSeen::default();
                     loop {
                         match creds
                             .check_unattended_pull(host, slug, pull, branch, signed, &mut seen)
@@ -2532,20 +2532,14 @@ pub(super) async fn watch_without_peer(
             }
         }
     });
-    let mut last = String::new();
-    let mut waiting = |text: String, kind: Waiting, left: bool| {
-        if last != text {
-            let mut progress = watch_progress(pull, &text, kind);
-            progress.merge_left = left;
-            report(progress);
-            last = text;
-        }
-    };
+    // What it last said, and how CI stood on the head then.
+    let mut last = (String::new(), None);
     let mut pause_changes = ctx.pauses.subscribe();
     // Only a sign-off approved from now on wakes it: it reads which are once it is ready.
     approved.mark_unchanged();
-    // The head it last saw without CI checks, and since when (#1367).
-    let mut head_seen = None;
+    // What it last saw of the pull request: the head without CI checks, and since when
+    // (#1367), and how CI stands on its head (#1399).
+    let mut head_seen = UnattendedSeen::default();
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
         // Its owner asked the boss to try a merge it left to them again (#1132).
@@ -2569,6 +2563,17 @@ pub(super) async fn watch_without_peer(
             ))
         }
         .await;
+        // Each progress says how CI stands on the head, as its step's card shows it.
+        let ci = head_seen.ci;
+        let mut waiting = |text: String, kind: Waiting, left: bool| {
+            if last.0 != text || last.1 != ci {
+                let mut progress = watch_progress(pull, &text, kind);
+                progress.merge_left = left;
+                progress.ci = ci;
+                report(progress);
+                last = (text, ci);
+            }
+        };
         match checked {
             Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds),
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),

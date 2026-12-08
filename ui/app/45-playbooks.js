@@ -135,7 +135,8 @@ function showPlaybookDetail(name) {
   const o = p.outline;
   const remove = p.saved ? el("button", { type: "button", class: "btn small danger", text: "Remove playbook", "aria-label": `Remove the saved playbook ${p.name}` }) : null;
   remove?.addEventListener("click", () => removePlaybook(p.name));
-  $("#playbook-detail").replaceChildren(
+  // Without the parts a playbook doesn't have: replaceChildren would show a null as "null".
+  $("#playbook-detail").replaceChildren(...[
     el("h3", { text: p.name }),
     p.saved ? el("p", { class: "muted small", text: "Saved from a plan in this profile (Graph view › Save as a playbook…)." }) : null,
     el("p", { class: "muted", text: p.description }),
@@ -150,7 +151,8 @@ function showPlaybookDetail(name) {
     p.text || remove ? el("p", { class: "pb-detail-actions" }, p.text ? el("button", {
       type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
       onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
-    }, "View graph") : null, remove) : null);
+    }, "View graph") : null, remove) : null,
+  ].filter(Boolean));
 }
 
 /// Removes saved playbook `name`, once its owner confirms; the built-in ones stay.

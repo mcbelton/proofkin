@@ -1826,64 +1826,228 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .editor-body[data-view="graph"] .palette { display: none; }
 .editor-body[data-view="graph"] .pg-view { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; }
 
-/* The plan graph (ui/plan-graph.js): SVG nodes and arrows, a legend and a table. */
+/* The plan graph (ui/plan-graph.js): the plan view's layout (ui/plan-layout.js) drawn as SVG at
+   100%, never shrunk; a long plan scrolls in its canvas. Its text gets its size and weight
+   from the layout as attributes, so no rule here sets them: the page draws it as measured. */
 .pg { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .pg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pg-zoom { display: inline-flex; gap: 4px; margin-left: auto; }
+.pg-tools .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.pg-zoom { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: auto; }
 .pg-zoom .btn { min-width: 32px; }
+.pg-zoom-level { min-width: 40px; text-align: right; }
 .pg-caption { margin: 0; }
 .pg-help { margin: 0; }
-.pg-canvas { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
-.pg-svg { display: block; width: 100%; height: clamp(240px, 52vh, 640px); cursor: grab; touch-action: none; user-select: none; }
-.pg-svg.pg-panning { cursor: grabbing; }
-.pg-svg text { stroke: none; }
-.editor-body[data-view="graph"] .pg-svg { height: clamp(240px, 56vh, 760px); }
+.pg-canvas {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+  overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; max-height: clamp(320px, 70vh, 900px);
+}
+/* The drawing and the tip with a card's whole task, placed under the card it is for. */
+.pg-stage { position: relative; width: max-content; }
+.pg-tip {
+  position: absolute; z-index: 2; box-sizing: border-box; width: max-content; max-width: min(480px, 80vw);
+  max-height: min(50vh, 360px); overflow: auto; overscroll-behavior: contain; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow-lg); font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.pg-tip[hidden] { display: none; }
+.pg-svg { display: block; max-width: none; stroke: none; }
+.pg-svg text { stroke: none; fill: var(--text); font-family: var(--font); }
+.pg-svg .pg-mono { font-family: var(--mono); }
+.editor-body[data-view="graph"] .pg-canvas, .editor-body[data-view="graph"] .pg-table-box { max-height: clamp(320px, 60vh, 900px); }
 .pg-edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
-.pg-edge-apply { stroke: var(--accent); stroke-dasharray: 6 4; stroke-width: 2; }
-.pg-arrowhead-after { fill: var(--muted); }
+.pg-edge-after { stroke-width: 2; stroke-dasharray: 1 5; stroke-linecap: round; }
+.pg-edge-apply { stroke: var(--accent); stroke-width: 2; }
+.pg-edge-implied { stroke-width: 1.5; stroke-dasharray: 7 4; }
+.pg-svg .pg-edge-implied:not([data-shown]) { visibility: hidden; }
+.pg-edge[data-lit] { stroke-width: 3; }
+.pg-arrowhead { fill: var(--muted); }
 .pg-arrowhead-apply { fill: var(--accent); }
-.pg-edge-label rect { fill: var(--surface-2); }
-.pg-edge-label text { fill: var(--accent); font-size: 11px; font-weight: 600; }
 .pg-node { cursor: pointer; outline: none; }
 .pg-node[role="img"] { cursor: default; }
 .pg-box { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; }
 .pg-node:hover .pg-box { stroke: var(--muted); }
+.pg-node[data-lit="near"] .pg-box { stroke: var(--accent); stroke-width: 2; }
 .pg-node:focus-visible .pg-box, .pg-node:focus .pg-box { stroke: var(--focus); stroke-width: 3; }
 .pg-node[data-problem="warning"] .pg-box { stroke: var(--warn); stroke-width: 2; }
 .pg-node[data-problem="error"] .pg-box { stroke: var(--danger); stroke-width: 2; }
 .pg-node[data-problem]:focus .pg-box { stroke: var(--focus); stroke-width: 3; }
-.pg-name { fill: var(--text); font: 600 14px var(--mono); }
-.pg-line { fill: var(--muted); font-size: 12px; }
-.pg-status-line { fill: var(--text); font-weight: 600; }
+/* Hovering or focusing a step lights up the steps it waits for and those waiting for it. */
+.pg-node, .pg-edges .pg-edge { transition: opacity .12s; }
+.pg-svg[data-tracing] .pg-node:not([data-lit]) { opacity: 0.4; }
+.pg-svg[data-tracing] .pg-edges .pg-edge:not([data-lit]) { opacity: 0.25; }
+.pg-name { fill: var(--text); }
+.pg-svg .pg-line { fill: var(--muted); }
+.pg-svg .pg-status-line, .pg-svg .pg-mark { fill: var(--text); }
+/* What a step does, and why a failed step failed: in the text's color, the reason in red too. */
+.pg-svg .pg-title { fill: var(--text); }
+.pg-node[data-status="failed"] .pg-status-line { fill: var(--danger); }
+.pg-svg .pg-problem[data-role="error"] { fill: var(--danger); }
+.pg-svg .pg-problem[data-role="warning"] { fill: var(--warn); }
 .pg-bar { fill: var(--border); }
-.pg-node[data-status="done"] .pg-bar, .pg-dot[data-status="done"] { fill: var(--success); background: var(--success); }
-.pg-node[data-status="failed"] .pg-bar, .pg-dot[data-status="failed"] { fill: var(--danger); background: var(--danger); }
-.pg-node[data-status="running"] .pg-bar, .pg-dot[data-status="running"] { fill: var(--accent); background: var(--accent); }
-.pg-node[data-status="paused"] .pg-bar, .pg-dot[data-status="paused"] { fill: var(--warn); background: var(--warn); }
-.pg-node[data-status="resumed"] .pg-bar, .pg-dot[data-status="resumed"] { fill: var(--info); background: var(--info); }
-.pg-node[data-status="waiting"] .pg-bar, .pg-node[data-status="skipped"] .pg-bar, .pg-node[data-status="cancelled"] .pg-bar,
-.pg-dot[data-status="waiting"], .pg-dot[data-status="skipped"], .pg-dot[data-status="cancelled"] { fill: var(--muted); background: var(--muted); }
+.pg-icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
+.pg-node[data-status="done"] .pg-bar { fill: var(--success); }
+.pg-node[data-status="failed"] .pg-bar { fill: var(--danger); }
+.pg-node[data-status="running"] .pg-bar { fill: var(--accent); }
+.pg-node[data-status="paused"] .pg-bar { fill: var(--warn); }
+.pg-node[data-status="resumed"] .pg-bar { fill: var(--info); }
+.pg-node[data-status="waiting"] .pg-bar, .pg-node[data-status="skipped"] .pg-bar, .pg-node[data-status="cancelled"] .pg-bar { fill: var(--muted); }
+.pg-icon[data-status="done"] { color: var(--success); }
+.pg-icon[data-status="failed"] { color: var(--danger); }
+.pg-icon[data-status="running"] { color: var(--accent); }
+.pg-icon[data-status="paused"] { color: var(--warn); }
+.pg-icon[data-status="resumed"] { color: var(--info); }
 .pg-node[data-status="running"] .pg-bar { animation: pg-pulse 1.6s ease-in-out infinite; }
 @keyframes pg-pulse { 50% { opacity: 0.35; } }
-.pg-badge circle { fill: var(--danger); }
-.pg-node[data-problem="warning"] .pg-badge circle { fill: var(--warn); }
-.pg-badge text { fill: var(--on-danger); font-size: 14px; font-weight: 700; }
-.pg-link text { fill: var(--accent); font-size: 12px; text-decoration: underline; }
+/* A part's header: a button that folds and opens the part. */
+.pg-part-toggle { cursor: pointer; outline: none; }
+.pg-part-box { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
+.pg-part[data-state="active"] .pg-part-box { stroke: var(--accent); }
+.pg-part-toggle:hover .pg-part-box { stroke: var(--muted); }
+.pg-part-toggle:focus-visible .pg-part-box, .pg-part-toggle:focus .pg-part-box { stroke: var(--focus); stroke-width: 3; }
+.pg-chevron { fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.pg-svg .pg-part-name { fill: var(--text); }
+.pg-svg .pg-part-line { fill: var(--muted); }
+.pg-svg .pg-link text { fill: var(--accent); text-decoration: underline; }
 .pg-link:focus { outline: none; }
-.pg-link:focus-visible text, .pg-link:hover text { fill: var(--accent-hover); font-weight: 600; }
+.pg-svg .pg-link:focus-visible text, .pg-svg .pg-link:hover text { fill: var(--accent-hover); text-decoration-thickness: 2px; }
+/* The implied arrows: how many are hidden, Show every dependency, and the ones shown. */
+.pg-deps { display: flex; flex-direction: column; gap: 4px; }
+.pg-deps-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; color: var(--muted); }
+.pg-deps .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pg-implied-list { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.pg-back { margin: 0; }
 .pg-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--muted); }
 .pg-legend li { display: inline-flex; align-items: center; gap: 6px; }
 .pg-legend svg { width: 28px; height: 10px; }
+.pg-legend svg.pg-icon { width: 14px; height: 14px; }
 .pg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .pg-dot-problem {
   display: inline-grid; place-items: center; width: 16px; height: 16px; background: var(--danger); color: var(--on-danger);
   font-size: 11px; font-weight: 700;
 }
-.pg-table-box { overflow-x: auto; }
-.pg-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.pg-table th, .pg-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-.pg-table thead th { color: var(--muted); font-weight: 600; }
-.pg-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* The table of the same steps (#1399): in a box of its own that scrolls both ways (a region Tab
+   stops on), its header row and Step column kept in view, on the surface's color so what scrolls
+   under them doesn't show through. Every cell stays a table cell, so its row is as tall as what
+   it holds and nothing spills past it. Step names, kinds, peers, models and efforts, checks and
+   links never break inside (a name such as own-status never wraps at its hyphen): a cell of
+   several wraps between them, and a status or a problem, with room for a line of words, between
+   its words. Separate borders, so the kept cells' lines stay with them. */
+.pg-table-box {
+  overflow: auto; overscroll-behavior: contain; max-height: clamp(320px, 70vh, 900px);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.pg-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.pg-table th, .pg-table td {
+  padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; background: var(--surface);
+}
+.pg-table tbody tr:last-child > * { border-bottom: 0; }
+.pg-table thead th { position: sticky; top: 0; z-index: 2; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.pg-table .pg-step-cell { position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--border); white-space: nowrap; }
+.pg-table thead .pg-step-cell { z-index: 3; }
+.pg-whole { white-space: nowrap; }
+.pg-table .pg-said { min-width: 16em; overflow-wrap: anywhere; }
+.pg-links { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+/* The button that activates a step: its icon only, named for what it does, 24 px square at least. */
+.pg-links .pg-go { min-width: 24px; min-height: 24px; padding: 3px; align-self: center; }
+/* View graph (#1399): the dialog uses the window, up to about 1400 px wide and as tall as a
+   dialog may be (dialog.tall). Its graph takes the height the heading and description leave,
+   and the box of the view shown (the drawing's canvas, the Timeline or the table) fills it,
+   scrolling in itself, its last rows and its scroll bar in view: the summary strip and the
+   tools stay over it, the legend under it. That box never shrinks to a sliver: in a window too
+   short for all of them, the dialog's body scrolls instead. */
+#graph-dialog { width: min(1400px, calc(100vw - 32px)); }
+#graph-dialog .dialog-body { overflow-y: auto; overscroll-behavior: contain; }
+#graph-dialog-graph { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+#graph-dialog-graph .pg { flex: 1 1 auto; min-height: 0; }
+#graph-dialog-graph .pg-canvas, #graph-dialog-graph .pg-table-box, #graph-dialog-graph .pg-timeline-box {
+  flex: 1 1 0; min-height: 200px; max-height: none;
+}
+/* The summary strip over a running plan's graph (ui/plan-summary.js, #1399): a segment per step
+   in plan order, a button at least 24 px square in its status's color with its status's icon
+   (a step that hasn't started is only outlined), named in words; then the steps counted by
+   status (each with the same swatch), when the plan started or how long it took, the running
+   steps, and the plan's wait: lines as chips, tinted by how each stands. */
+.psum {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.psum-segs { display: grid; grid-template-columns: repeat(auto-fit, minmax(24px, 1fr)); gap: 2px; }
+.psum-seg {
+  display: grid; place-items: center; min-width: 24px; height: 24px; padding: 0; box-sizing: border-box;
+  border: 1px solid var(--muted); border-radius: 4px; background: var(--surface); color: var(--muted); cursor: pointer;
+}
+.psum-seg:focus-visible { outline-offset: 1px; }
+.psum-icon { width: 12px; height: 12px; stroke-width: 1.8; }
+.psum-swatch {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; box-sizing: border-box;
+  border: 1px solid var(--muted); border-radius: 3px; background: var(--surface); color: var(--muted);
+}
+.psum-swatch .psum-icon { width: 10px; height: 10px; }
+/* The same colors as the cards' status stripes. */
+.psum-seg[data-status="done"], .psum-swatch[data-status="done"] { background: var(--success); border-color: var(--success); color: var(--surface); }
+.psum-seg[data-status="failed"], .psum-swatch[data-status="failed"] { background: var(--danger); border-color: var(--danger); color: var(--surface); }
+.psum-seg[data-status="running"], .psum-swatch[data-status="running"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.psum-seg[data-status="paused"], .psum-swatch[data-status="paused"] { background: var(--warn); border-color: var(--warn); color: var(--surface); }
+.psum-seg[data-status="resumed"], .psum-swatch[data-status="resumed"] { background: var(--info); border-color: var(--info); color: var(--surface); }
+.psum-seg[data-status="skipped"], .psum-swatch[data-status="skipped"],
+.psum-seg[data-status="cancelled"], .psum-swatch[data-status="cancelled"] { background: var(--muted); border-color: var(--muted); color: var(--surface); }
+.psum-seg:hover, .psum-seg[data-status]:hover { border-color: var(--text); }
+.psum-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.psum-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; }
+.psum-total { font-weight: 600; }
+.psum-count { display: inline-flex; align-items: center; gap: 6px; }
+.psum-time { margin: 0 0 0 auto; font-size: 12.5px; color: var(--muted); }
+.psum-running { margin: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.psum-waits { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.psum-label { font-size: 12.5px; font-weight: 600; }
+.psum-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.psum-chip {
+  max-width: 100%; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface-2); color: var(--text); font-size: 12.5px; overflow-wrap: anywhere;
+}
+.psum-chip .psum-wait { font-weight: 600; }
+.psum-chip[data-state="waiting"] { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 55%, var(--border)); }
+.psum-chip[data-state="blocked"] { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
+.psum-chip[data-state="met"] { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 55%, var(--border)); }
+.psum-chip[data-state="dropped"] { color: var(--muted); }
+.psum-chip-state { font-weight: 600; }
+/* The Timeline of a running plan's graph (ui/plan-timeline.js, #1399): a row per step, grouped
+   by part, its name beside its bar, which runs from when it started to when it ended, or to
+   now, in its status's color, the same as its card's stripe; the waits its agent recorded are
+   striped on it, apart from its solid work, and its words go under it. Each row's stretch of
+   the line for now meets the next row's. Where a bar goes comes through the CSSOM, in percent
+   of its track; a track stops short of the edge, so the line for now stands apart from it. */
+/* Its box scrolls in itself, as the table's does (a region Tab stops on, so the keys scroll it). */
+.pg-timeline-box { overflow: auto; overscroll-behavior: contain; max-height: clamp(320px, 70vh, 900px); }
+.ptl { --ptl-name: 10rem; display: flex; flex-direction: column; min-width: 0; }
+.ptl-head, .ptl-row { display: grid; grid-template-columns: var(--ptl-name) minmax(0, 1fr); column-gap: 12px; }
+.ptl-head { padding-bottom: 4px; font-size: 12px; color: var(--muted); }
+.ptl-axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; margin-right: 16px; }
+.ptl-part-h { margin: 12px 0 0; font-size: 14px; }
+.ptl-part-progress { margin: 0 0 4px; font-size: 12.5px; color: var(--muted); }
+.ptl-rows { margin: 0; padding: 0; list-style: none; }
+.ptl-row { padding: 6px 0; border-top: 1px solid var(--border); }
+.ptl-name { font-weight: 600; overflow-wrap: anywhere; }
+.ptl-track { position: relative; min-width: 0; margin-right: 16px; }
+.ptl-lane { position: relative; height: 14px; }
+.ptl-bar { position: absolute; top: 0; bottom: 0; min-width: 4px; overflow: hidden; border-radius: 3px; background: var(--muted); }
+/* The same colors as the cards' status stripes. */
+.ptl-bar[data-status="done"] { background: var(--success); }
+.ptl-bar[data-status="failed"] { background: var(--danger); }
+.ptl-bar[data-status="running"] { background: var(--accent); }
+.ptl-bar[data-status="paused"] { background: var(--warn); }
+.ptl-bar[data-status="resumed"] { background: var(--info); }
+.ptl-bar[data-status="waiting"], .ptl-bar[data-status="skipped"], .ptl-bar[data-status="cancelled"] { background: var(--muted); }
+/* A wait: its bar's color in stripes, apart from the solid work. */
+.ptl-wait { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(135deg, transparent 0 3px, var(--surface) 3px 6px); }
+.ptl-label { margin: 4px 0 0; padding-right: 6px; font-size: 12.5px; overflow-wrap: anywhere; }
+.ptl-label-end { text-align: right; }
+.ptl-not-started { margin: 0; color: var(--muted); }
+.ptl-now { position: absolute; top: -7px; bottom: -7px; width: 2px; margin-left: -1px; background: var(--text); }
+.ptl-key { margin: 8px 0 0; }
+@media (max-width: 600px) {
+  .ptl { --ptl-name: 6.5rem; }
+}
 /* The workflow designer (ui/plan-designer.js): the graph, editable, with a side panel. */
 .pd { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .pd-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
@@ -1935,7 +2099,6 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pd-suggest-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .pd-suggest-none { margin: 0; }
 .pd-preview { min-width: 0; }
-.pg-mark { fill: var(--text); font-size: 11px; font-weight: 700; }
 .pg-node[data-mark="added"] .pg-box { stroke: var(--success); stroke-width: 2.5; }
 .pg-node[data-mark="removed"] .pg-box { stroke: var(--danger); stroke-width: 2.5; stroke-dasharray: 6 4; }
 .pg-node[data-mark="changed"] .pg-box { stroke: var(--info); stroke-width: 2.5; }
@@ -1947,7 +2110,7 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pb-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .pg-node[data-selected="true"] .pg-box { stroke: var(--accent); stroke-width: 3; }
 .pg-node[data-selected="true"]:focus .pg-box { stroke: var(--focus); stroke-width: 4; }
-.pg-port { fill: var(--surface); stroke: var(--accent); stroke-width: 2; cursor: crosshair; }
+.pg-port { fill: var(--surface); stroke: var(--accent); stroke-width: 2; cursor: crosshair; touch-action: none; }
 .pg-port:hover { fill: var(--accent); }
 .pg-linking { stroke: var(--accent); stroke-dasharray: 4 3; stroke-width: 2; pointer-events: none; }
 .pg-dot-port { background: var(--surface); border: 2px solid var(--accent); }
@@ -1956,28 +2119,37 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .pd-panel { max-height: none; }
 }
 .run-graph h3 { font-size: 14px; margin: 12px 0 6px; }
+/* An evidence run's graph, over its report: its view's box no taller than the graph it replaced,
+   so the report keeps its room under it. */
+.run-graph .pg-canvas, .run-graph .pg-table-box { max-height: clamp(240px, 52vh, 640px); }
 @media (prefers-reduced-motion: reduce) {
   .pg-node[data-status="running"] .pg-bar { animation: none; }
+  .pg-node, .pg-edges .pg-edge { transition: none; }
 }
 @media (forced-colors: active) {
-  .pg-box { fill: Canvas; stroke: CanvasText; }
-  .pg-node:focus .pg-box { stroke: Highlight; }
-  .pg-name, .pg-line, .pg-status-line, .pg-edge-label text, .pg-badge text { fill: CanvasText; }
-  .pg-edge { stroke: CanvasText; }
-  .pg-arrowhead-after, .pg-arrowhead-apply, .pg-bar, .pg-badge circle { fill: CanvasText; }
-  .pg-badge text { fill: Canvas; }
-  .pg-edge-label rect { fill: Canvas; }
-  .pg-link text { fill: LinkText; }
+  .pg-box, .pg-part-box { fill: Canvas; stroke: CanvasText; }
+  .pg-node:focus .pg-box, .pg-part-toggle:focus .pg-part-box { stroke: Highlight; }
+  .pg-svg text, .pg-svg .pg-line, .pg-svg .pg-part-line, .pg-svg .pg-problem[data-role] { fill: CanvasText; }
+  .pg-node[data-status="failed"] .pg-status-line { fill: CanvasText; }
+  .pg-tip { border-color: CanvasText; }
+  .pg-table-box { border-color: CanvasText; }
+  .pg-edge, .pg-chevron { stroke: CanvasText; }
+  .pg-arrowhead, .pg-arrowhead-apply, .pg-bar { fill: CanvasText; }
+  .pg-icon, .pg-icon[data-status] { color: CanvasText; }
+  .pg-svg .pg-link text { fill: LinkText; }
   .pg-dot { forced-color-adjust: none; background: CanvasText; }
-  .pg-node[data-selected="true"] .pg-box { stroke: Highlight; stroke-width: 3; }
+  .pg-node[data-selected="true"] .pg-box, .pg-node[data-lit="near"] .pg-box { stroke: Highlight; stroke-width: 3; }
   .pg-port { fill: Canvas; stroke: CanvasText; }
   .pg-linking { stroke: Highlight; }
   .pd-panel { border-color: CanvasText; }
   .pd-form, .pd-suggestion { border-color: CanvasText; }
-  .pg-mark { fill: CanvasText; }
   .pg-node[data-mark] .pg-box { stroke: CanvasText; stroke-width: 3; }
   .pg-node[data-mark]:focus .pg-box { stroke: Highlight; }
   .pg-swatch { border-color: CanvasText; }
+  .psum, .psum-chip, .psum-seg, .psum-swatch { border-color: CanvasText; }
+  .ptl-bar, .ptl-bar[data-status] { forced-color-adjust: none; background: CanvasText; }
+  .ptl-wait { forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; }
+  .ptl-now { forced-color-adjust: none; background: Highlight; }
 }
 #plan-draft-status:empty,
 #plan-draft-list-error:empty { display: none; }

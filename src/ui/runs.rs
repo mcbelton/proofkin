@@ -396,6 +396,8 @@ pub(super) async fn open_run_pull_request(
         resumes: None,
         shape: StepShape::default(),
         paused: StepPauses::default(),
+        card: StepCard::default(),
+        plan_run: PlanRunView::default(),
     };
     s.add_task(&view);
     s.system(

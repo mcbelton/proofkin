@@ -10,6 +10,9 @@
   <link rel="icon" id="favicon" href="data:,">
   <link rel="stylesheet" href="/app.css?v={{version}}">
   <script src="/plan-text.js?v={{version}}" defer></script>
+  <script src="/plan-layout.js?v={{version}}" defer></script>
+  <script src="/plan-summary.js?v={{version}}" defer></script>
+  <script src="/plan-timeline.js?v={{version}}" defer></script>
   <script src="/plan-graph.js?v={{version}}" defer></script>
   <script src="/plan-designer.js?v={{version}}" defer></script>
   <script src="/plan-colors.js?v={{version}}" defer></script>
@@ -2110,7 +2113,7 @@
     </div>
   </dialog>
 
-  <dialog id="graph-dialog" class="wide" aria-labelledby="graph-dialog-h" aria-describedby="graph-dialog-desc">
+  <dialog id="graph-dialog" class="wide tall" aria-labelledby="graph-dialog-h" aria-describedby="graph-dialog-desc">
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="graph-dialog-h">Plan graph</h2>
@@ -2118,7 +2121,7 @@
           <button type="button" class="btn small" id="graph-close">Close</button>
         </span>
       </div>
-      <p class="muted small" id="graph-dialog-desc">Each step is a box, each arrow goes to a step from one it runs after, and a dashed arrow labeled apply to one that builds on that step's work. The steps in a column can run at once.</p>
+      <p class="muted small" id="graph-dialog-desc">Each step is a card with its status, its kind and who runs it. A solid arrow goes to a step that builds on another's work, a dotted one to a step that only runs after it; arrows another path already implies are hidden. A plan with several pull requests is shown in parts, one per pull request, each folding to its header. Over a running plan's graph, a strip has a segment per step, in its status's color, that goes to the step. Its Timeline shows when each step ran, its waits apart from its work, and what the steps not started wait for.</p>
       <div id="graph-dialog-graph"></div>
     </div>
   </dialog>

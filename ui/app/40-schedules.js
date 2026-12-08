@@ -329,7 +329,7 @@ async function openRun(id) {
       }, `Documents (${run.documents})`) : "");
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
-    renderRunGraph(run.graph ?? []);
+    renderRunGraph(id, run.graph ?? []);
     await renderRunE2e(id, run.e2e ?? 0);
     await renderRunPerf(id, run.perf ?? 0);
     $("#run-report").replaceChildren(renderMarkdown(run.report));
@@ -341,10 +341,11 @@ async function openRun(id) {
   }
 }
 
-/// The run's steps as a graph, over its report: each with how it ended, and its issue.
-function renderRunGraph(steps) {
+/// Run `id`'s steps as a graph, over its report: each with how it ended, and its issue. Named by
+/// its run, so another run's starts with its parts as the layout opens them.
+function renderRunGraph(id, steps) {
   $("#run-graph").hidden = !steps.length;
-  if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: "The run's steps" });
+  if (steps.length) planGraph.show($("#run-graph-view"), planGraph.fromSteps(steps), { label: `Evidence run ${id}'s steps` });
 }
 
 /** A file's size, rounded: "820 KiB", "3.4 MiB". */

@@ -141,8 +141,8 @@ impl GithubCredentials {
     }
 
     /// Reads an adopted PR without relying on a connected worker's readiness report. `seen`
-    /// is the head the caller saw last and since when: CI that never started on a head
-    /// without checks is told apart from CI that hasn't started yet (#1367).
+    /// is what the caller saw of it last (see [`UnattendedSeen`]): this sets how CI stands
+    /// on its head once GitHub reports it open, though it then finds the PR isn't ready.
     pub(crate) async fn check_unattended_pull(
         &self,
         host: &str,
@@ -150,7 +150,7 @@ impl GithubCredentials {
         pull: &crate::pulls::retry::PullRef,
         branch: &str,
         signed: &str,
-        seen: &mut Option<(String, std::time::Instant)>,
+        seen: &mut UnattendedSeen,
     ) -> Result<UnattendedPull> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
@@ -168,6 +168,7 @@ impl GithubCredentials {
             .as_str()
             .filter(|head| full_commit_id(head))
             .context("GitHub didn't identify the pull request's head")?;
+        seen.ci = Some(unattended_ci(pr));
         if pr["mergeable"].as_str() == Some("CONFLICTING") {
             bail!("merge conflicts need to be resolved");
         }
@@ -191,10 +192,11 @@ impl GithubCredentials {
         // peer holds the branch here to start it again.
         let mut unread = String::new();
         if !crate::pulls::ci_started(pr) {
-            if seen.as_ref().is_none_or(|(at, _)| at != head) {
-                *seen = Some((head.to_owned(), std::time::Instant::now()));
+            if seen.bare.as_ref().is_none_or(|(at, _)| at != head) {
+                seen.bare = Some((head.to_owned(), std::time::Instant::now()));
             }
             let waited = seen
+                .bare
                 .as_ref()
                 .map_or(Duration::ZERO, |(_, since)| since.elapsed());
             match self.ci_not_started(slug, head, waited, CI_START_WAIT).await {
@@ -702,6 +704,32 @@ pub(crate) enum UnattendedPull {
     Closed,
 }
 
+/// What the boss saw last of a pull request it follows itself (see
+/// [`GithubCredentials::check_unattended_pull`]).
+#[derive(Debug, Default)]
+pub(crate) struct UnattendedSeen {
+    /// The head it saw without CI checks, and since when: CI that never started on a head
+    /// without checks is told apart from CI that hasn't started yet (#1367).
+    pub(crate) bare: Option<(String, std::time::Instant)>,
+    /// How CI stands on its head, which its step's card shows (#1399).
+    pub(crate) ci: Option<crate::protocol::Ci>,
+}
+
+/// How CI stands on the head of pull request `pr` (as
+/// [`GithubCredentials::pull_request_state`] reads it): failing once GitHub's rollup of its
+/// checks failed, else not started until a check other than Proofkin's own status appears,
+/// pending while one hasn't finished, else passing.
+fn unattended_ci(pr: &serde_json::Value) -> crate::protocol::Ci {
+    use crate::protocol::Ci;
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+    match rollup.as_str() {
+        Some("FAILURE" | "ERROR") => Ci::Failing,
+        _ if !crate::pulls::ci_started(pr) => Ci::NotStarted,
+        Some("PENDING" | "EXPECTED") => Ci::Pending,
+        _ => Ci::Passing,
+    }
+}
+
 /// What the boss's check of a ready pull request found.
 pub(crate) enum PlanMergeCheck {
     /// Its CI passed: the pull request's ID, to merge it.
@@ -899,6 +927,37 @@ fn reviewer_refusal(said: &str, slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How CI stands on a pull request the boss follows itself, for its step's card (#1399):
+    /// from GitHub's rollup of its head's checks, a failure first, and Proofkin's own status
+    /// alone isn't CI.
+    #[test]
+    fn a_pull_request_the_boss_follows_says_how_its_ci_stands() {
+        use crate::protocol::Ci;
+        let head = "a".repeat(40);
+        let pr = |state: &str, checks: &[&str]| {
+            let nodes: Vec<serde_json::Value> = checks
+                .iter()
+                .map(|name| serde_json::json!({ "context": name }))
+                .collect();
+            serde_json::json!({
+                "headRefOid": head,
+                "commits": { "nodes": [{ "commit": {
+                    "oid": head,
+                    "statusCheckRollup": { "state": state, "contexts": { "nodes": nodes } },
+                } }] },
+            })
+        };
+        let ci = |state: &str, checks: &[&str]| unattended_ci(&pr(state, checks));
+        assert_eq!(ci("SUCCESS", &[]), Ci::NotStarted);
+        assert_eq!(ci("SUCCESS", &["proofkin"]), Ci::NotStarted);
+        assert_eq!(ci("PENDING", &["proofkin", "build"]), Ci::Pending);
+        assert_eq!(ci("EXPECTED", &["build"]), Ci::Pending);
+        assert_eq!(ci("FAILURE", &["build", "lint"]), Ci::Failing);
+        assert_eq!(ci("ERROR", &["build"]), Ci::Failing);
+        assert_eq!(ci("SUCCESS", &["proofkin", "build"]), Ci::Passing);
+        assert_eq!(unattended_ci(&serde_json::Value::Null), Ci::NotStarted);
+    }
 
     #[test]
     fn only_merge_refusals_that_pass_are_retried() {

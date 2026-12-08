@@ -3071,37 +3071,125 @@ and the goal's SHA-256 (never its text).
 
 #### The plan graph
 
-A plan's steps can be seen as a graph: in the plan editor's **Graph** view, with **View
-graph** on a plan's card in **Tasks** and on a playbook in **Start from a playbook…**, and
-over the report of an **Evidence run**.
+A plan's steps show as a graph, the plan view. It is the same view wherever it shows:
 
-- Each step is a box with its name, what it does (or, in a running plan, its status), its
-  kind (model step, squad step, approval, pull request step, team step, availability step
-  or Microsoft 365 step), who runs it and where, and its model and checks (`verify=`).
-- Each `after` is an arrow from the step it waits for; an `apply=` is a dashed arrow
-  labeled **apply**, from the step whose work it builds on.
-- It reads left to right in columns: the steps in one column can run at once.
-- The editor's graph is drawn from the plan's text, and again as the text changes. The plan
-  check's problems are marked on their steps, red for an error and amber for a warning.
-  You can edit the plan there too: see [Editing a plan on its graph](#editing-a-plan-on-its-graph).
-- A running plan's graph is live. Each step shows its status as its card does: waiting,
-  running with what it is doing, paused (its peer is paused), done, failed, skipped,
-  cancelled, or resumed, naming the plan that ran it again. Each links to its issue and pull
-  request, and Enter or a click shows its task. An evidence run's graph shows how each
-  step ended.
-- Drag to pan. **+** and **−** (or Ctrl+wheel, or the + and - keys) zoom, and **Fit to view**
-  (or 0) shows the whole plan. A legend says what the arrows and colors mean, and **Table**
-  lists the same steps, what each runs after and applies, its model, checks, status,
-  problems and links.
-- Tab goes through the steps in plan order. **Right** follows an arrow out of a step,
-  **Left** goes back along one, **Up** and **Down** move in a column, and **Home** and
-  **End** go to the first and last steps. Each step's name for screen readers says its kind,
-  who runs it, its status, model, checks, what it runs after and applies, and its problems.
-  Colors never say anything alone, and the graph follows the light and dark themes and
-  Windows high contrast.
+- **The plan editor**: its **Graph** view draws the plan from its text, and again as the text
+  changes, with no status. You can edit the plan there too: see
+  [Editing a plan on its graph](#editing-a-plan-on-its-graph).
+- **A plan's card in Tasks**: **View graph** shows the plan live as it runs, with its summary
+  strip and its **Graph**, **Timeline** and **Table** views. They are drawn again as its steps
+  move on, keeping the view you chose, the parts you opened and the focus. It opens in a dialog
+  titled as the card is, which uses the window: up to about 1400 px wide and most of its
+  height. The graph, the Timeline or the table fills it under the strip and the tools, and
+  scrolls in itself.
+- **A playbook**: **View graph** in **Start from a playbook…** shows its plan, its variables
+  filled in by their defaults, with no status, in the same dialog.
+- **An evidence run's report**: its steps, each with how it ended.
 
-The page draws it as SVG in plain JavaScript (ui/plan-graph.js), with no library. The cards
-it draws from carry each step's `apply=`, checks and model, and `GET /api/runs/ID` gives a
+The view is drawn at 100% and never shrunk, so every step reads at full size: no text is under
+12 px, and names and lines wrap instead of being cut. It is laid out for the width it has, and
+again when that changes; a long plan grows downward and scrolls, and a view narrower than a
+card scrolls sideways. **+** and **−** zoom in and back out, never below 100%, and **Reset
+zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/plan-layout.md).
+
+- **Parts**: a plan with pull request steps is shown in parts, in plan order: each pull
+  request step with the steps that lead to it, then the steps after the last one (a sign-off
+  after the merge, for example). Each part has a header with its number and title (its pull
+  request step's), its progress ("3/7 done · 1 running"), and its pull request and how it
+  stands (not open yet, open with how its CI stands, or merged), linked. A plan of one part
+  has no headers.
+- **Folds**: a part's header folds and opens it, and **Expand all** opens every part. In a
+  running plan, and in a run's report, the part the plan is in is open, and finished parts and
+  parts not reached yet are folded to their headers. A part you opened or folded stays so, and
+  a part with the focus in it stays open until the focus leaves. A plan with no status (the
+  editor's or a playbook's) has every part open.
+- **Arrows**: in a part, the steps go left to right in layers, the steps that can run at once
+  stacked in one, and the layers wrap onto new rows like text, as many to a row as fit. An
+  arrow is drawn only where no other path already makes a step wait: solid where a step builds
+  on another's work (`apply=`), dotted where it only runs after it, with no label over its
+  head. An arrow to a later row leaves its card's bottom and enters the other card's top, and
+  no arrow crosses a card. A legend says what the lines, icons and colors mean.
+- **Implied arrows**: the dependencies another path already implies are hidden and counted
+  ("15 implied arrows hidden"). Hovering or focusing a step shows its own, dashed, and lists
+  each with the path that implies it ("s4 runs after s1: implied by s1 → s2 → s3 → s4").
+  **Show every dependency** shows and lists them all. Hovering or focusing a step also lights
+  up the steps it waits for and those that wait for it, and dims the rest.
+- **Step cards**: each step is a card as tall as what it says:
+  - its status as an icon, a color stripe and words: waiting, running, paused (its peer is
+    paused), done, failed, skipped, cancelled, or resumed (in the plan that runs it again);
+  - its name, wrapped when it is long, and its kind (model step, squad step, approval, pull
+    request step, team step, availability step or Microsoft 365 step) and who runs it;
+  - what it does: the first sentence of its task, on two lines at most, ending in "…" when it
+    is longer. Hovering or focusing the card shows its whole task under it;
+  - in a running plan, more on its status: where it runs, its attempt ("attempt 2 of 3") and
+    for how long, with what it is doing now under it; where it ran and how long it took; why
+    it failed; or what it waits for and for how long: the plan's `wait:` issues (and whether
+    each is open) and plans, the steps before it, its owner's pause, a free slot, CI, a person,
+    the merge, GitHub or a sign-off's approver;
+  - its checks: those it asks for, how each is going, or how each ended and how long it took;
+  - its model and reasoning effort as they resolve, saying which are defaults and whose (the
+    plan's, its agent's or its peer's);
+  - its issue and pull request, linked, a pull request step's saying how it stands: not open
+    yet, open with CI passing, failing or running, merged, or closed without merging;
+  - in the plan editor, the plan check's problems with it, in words, with a red border for an
+    error and amber for a warning.
+
+  In a running plan, a click on a step shows its task in **Tasks**; in the plan editor, it
+  edits the step.
+- **Summary strip**: over a running plan's graph, a strip shows how the plan stands. It has a
+  segment per step, in plan order, in its status's color and with its icon, named with the
+  step and its status in words ("Step impl: Running on w2 for 14 min, attempt 2 of 3").
+  Choosing one goes to its step's card, opening its part, from the Timeline or the table too.
+  Under the segments are the steps counted by status, when the plan started (or how long it
+  took), the running steps with where they run, and the plan's `wait:` lines as chips, each
+  saying whether its issue is open and which plan works on it, with that plan's progress
+  ("#1393 · open · plan 701 (Plan view) works on it: 1/3 done"). See
+  [docs/plan-summary.md](docs/plan-summary.md).
+- **Timeline**: a running plan's view also offers a **Timeline** view, between **Graph** and
+  **Table**. It has a row per step, grouped by part in plan order, with a bar from when the
+  step started to when it ended, or to now while it runs, where a line marks now. Each bar is
+  in its status's color and says its status, peer and how long it took ("Done · w1 · 20 min"),
+  and, for a failed step, why. The time a step waited for a free slot, CI or a person is
+  striped on its bar, apart from its work, and a step that hasn't started says what it waits
+  for. It keeps up as the plan runs. See [docs/plan-timeline.md](docs/plan-timeline.md).
+- **Table**: the **Table** view lists the same steps, a row each: its kind, who runs it, what
+  it runs after and applies, its model and effort as they resolve ("claude-opus-5.5 · high
+  (default)"), its checks, its status in a running plan or its problems in the editor, and its
+  links: a button that shows its task (or edits the step, in the editor), then its issue and
+  pull request by number. It scrolls in its own box with its header row and Step column kept
+  in view, and never breaks a step's name (`own-status` stays whole). See
+  [docs/plan-table.md](docs/plan-table.md).
+
+With the keyboard:
+
+- Tab goes through each part's header and its steps in plan order, and **View graph** and the
+  editor's **Graph** view start with the focus on the first step. **Right** follows an arrow
+  out of a step, onto the next row or into the next part too, **Left** goes back along one,
+  **Up** and **Down** move in a stack, and **Home** and **End** go to the first and last steps.
+- Enter on a step shows its task in **Tasks** (in the plan editor, it edits the step in the
+  side panel, where Escape goes back to it). Enter on a part's header folds or opens the part.
+  **+** and **−** zoom, and **0** goes back to 100%.
+- **Graph**, **Timeline** and **Table** are one group: Tab stops on the chosen one, and the
+  arrow keys move round them. The Timeline and the table scroll in their own boxes, which Tab
+  stops on, so the arrow keys scroll them too.
+- The summary strip's segments are one toolbar: Tab stops on one of them, **Left** and
+  **Right** move along them, **Home** and **End** go to the first and last, and Enter goes to
+  its step.
+- Escape hides a card's whole task, and then closes **View graph**, with the focus back on
+  the button that opened it. Drawn again as the plan moves on, the view keeps the focus where
+  it was.
+- Each step's name for screen readers says its kind, who runs it, its status in words, its
+  model and effort, checks and pull request, what it runs after and applies, and its problems,
+  and its description is its whole task. A part's header says its number, title, progress and
+  pull request, and whether it is open. The Timeline's rows say in words what its bars show.
+  Colors never say anything alone, and the view follows the light and dark themes and Windows
+  high contrast.
+
+The page draws it as SVG in plain JavaScript (ui/plan-graph.js), with no library, from the
+plan view's layout (ui/plan-layout.js), a running plan's summary strip from
+ui/plan-summary.js, and its Timeline from ui/plan-timeline.js. The cards
+it draws from carry each step's `apply=`, checks and model, and a running plan's steps what
+[docs/plan-view-data.md](docs/plan-view-data.md) lists. `GET /api/runs/ID` gives a
 saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
 `after`, `apply`, `status`, `activity` and `issue`.
 
@@ -3124,11 +3212,12 @@ graph again.
   leave its field. If it doesn't fit, for example a target of the wrong kind, the error shows
   under the field and what you typed stays. Escape goes back to the step on the graph.
 - **Connect steps**: in the panel, **Runs after** has a box for each step this one could run
-  after. Check one to draw an arrow, or uncheck it to remove the arrow. Dragging from a step's
-  round handle to another step is a shortcut that makes the second run after the first. A
-  loop or a step after itself is refused, and the editor says why.
+  after. Check one to draw an arrow, or uncheck it to remove the arrow. When another path
+  already makes the step wait, the arrow is counted with the implied ones instead of drawn.
+  Dragging from a step's round handle to another step is a shortcut that makes the second
+  run after the first. A loop or a step after itself is refused, and the editor says why.
 - **Builds on the work of** sets what the step applies (`apply=`). The step runs after that
-  step too, and its arrow is dashed.
+  step too, and its arrow is solid.
 - **Delete a step**: **Delete step** in the toolbar or the panel, or Delete on a focused step.
   Steps that ran after it or applied its work no longer do.
 - **Undo** and **Redo** (Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z) go back and forth through your
@@ -10226,8 +10315,13 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its layout, drawing, keys and table), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
+- [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
+- [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines
+- [docs/plan-summary.md](docs/plan-summary.md): the plan view's summary strip ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a segment per step that goes to it, the counts by status, the running steps, the plan's `wait:` lines as chips, and when it started or how long it took
+- [docs/plan-timeline.md](docs/plan-timeline.md): the plan view's Timeline ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a row per step grouped by part, bars from start to end or now by status, waits apart from work, the line for now, and what the steps not started wait for
+- [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows

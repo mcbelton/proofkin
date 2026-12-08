@@ -91,6 +91,10 @@ pub struct Paused {
     /// says it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<WaitOn>,
+    /// The waits that were met, in the order they were: they hold nothing, and the plan view
+    /// says so (#1399).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<Wait>,
     /// The running plans and open pull requests that touch the files its steps name (#1094):
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -126,13 +130,15 @@ impl Paused {
         self.holds_plan() || self.steps.contains_key(id)
     }
 
-    /// Whether there is nothing to keep: no pause, and no merge hold or what goes with one.
+    /// Whether there is nothing to keep: no pause, and no merge hold or what goes with one,
+    /// and no wait that was met.
     pub fn is_unset(&self) -> bool {
         self.is_empty()
             && self.merge_holds.is_empty()
             && self.planned_holds.is_empty()
             && self.merge_told.is_empty()
             && self.merge_retries.is_empty()
+            && self.met.is_empty()
     }
 
     /// Only the pauses, without merge holds.
@@ -329,6 +335,7 @@ impl RunPauses {
                 return false;
             }
             p.overlaps.retain(|o| !o.waited_by(&wait));
+            p.met.retain(|met| *met != wait);
             p.waits.push(WaitOn::new(wait));
             true
         })
@@ -354,6 +361,9 @@ impl RunPauses {
                 let (text, is_blocked) = match status {
                     waits::Status::Met => {
                         p.waits.remove(at);
+                        if !p.met.contains(&wait) {
+                            p.met.push(wait.clone());
+                        }
                         met.push(wait);
                         changed = true;
                         continue;

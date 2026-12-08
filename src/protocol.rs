@@ -1462,6 +1462,10 @@ pub struct Progress {
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
+    /// For a pull request step: how CI stands on its head, as the folder's agent last read
+    /// it from GitHub (#1399). None before its first look, and from agents that don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<Ci>,
     /// What the step waits for outside the agent running it, while no model or check runs
     /// for it there. None while it works, and from agents that don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1576,6 +1580,34 @@ impl<'de> Deserialize<'de> for Waiting {
             "peer" => Waiting::Peer,
             "folder" => Waiting::Folder,
             _ => Waiting::Other,
+        })
+    }
+}
+
+/// How CI stands on a pull request's head (see [`Progress::ci`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ci {
+    /// GitHub reports no CI check on it yet.
+    NotStarted,
+    /// A check hasn't finished, and none failed.
+    Pending,
+    /// Every check passed.
+    Passing,
+    /// A check failed.
+    Failing,
+    /// A state from a newer version.
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Ci {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(d)?.as_str() {
+            "not_started" => Ci::NotStarted,
+            "pending" => Ci::Pending,
+            "passing" => Ci::Passing,
+            "failing" => Ci::Failing,
+            _ => Ci::Other,
         })
     }
 }
@@ -2222,6 +2254,33 @@ mod tests {
         let round_trip: Progress =
             serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
         assert_eq!(round_trip, progress);
+    }
+
+    /// A pull request step's CI state (#1399) is optional on the wire: an older peer's
+    /// progress has none, and a state from a newer peer reads as one this agent doesn't know.
+    #[test]
+    fn a_pull_request_steps_ci_state_is_optional_and_newer_states_still_read() {
+        let read = |ci: serde_json::Value| -> Progress {
+            serde_json::from_value(serde_json::json!({
+                "phase": "pull_request", "text": "waiting for GitHub checks to pass", "ci": ci,
+            }))
+            .unwrap()
+        };
+        assert_eq!(read(serde_json::json!("failing")).ci, Some(Ci::Failing));
+        assert_eq!(
+            read(serde_json::json!("not_started")).ci,
+            Some(Ci::NotStarted)
+        );
+        assert_eq!(read(serde_json::json!("flaky")).ci, Some(Ci::Other));
+        let older = serde_json::json!({ "phase": "pull_request", "text": "x" });
+        let older: Progress = serde_json::from_value(older).unwrap();
+        assert_eq!(older.ci, None);
+        assert!(serde_json::to_value(&older).unwrap().get("ci").is_none());
+        let passing = Progress {
+            ci: Some(Ci::Passing),
+            ..older
+        };
+        assert_eq!(serde_json::to_value(&passing).unwrap()["ci"], "passing");
     }
 
     /// Progress, load, origins and models are new: older peers skip them (an unknown

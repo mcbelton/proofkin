@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-TIMELINE-VIEW-1399",
+      "area": "ui",
+      "claim": "A running plan's graph (ui/plan-graph.js, issue #1399) offers a Timeline view between Graph and Table (ui/plan-timeline.js, served and loaded before the plan graph); the arrow keys go round the three, and the plan editor's graph offers the graph and the table only. The Timeline has one row per step, folded parts' too, grouped by the layout's parts in plan order, each part headed with its number, title and progress as its header in the graph is; a plan of one part has no headings. It stays chosen as the plan moves on.",
+      "tests": [
+        "ui::the_plan_timeline_tab_shows_a_row_per_step_grouped_by_part_in_plan_order",
+        "ui::the_page_follows_the_ux_guidelines"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TIMELINE-BARS-1399",
+      "area": "ui",
+      "claim": "On a running plan's Timeline (issue #1399) each step that started has a bar from when it started to when it ended, or to now while it runs, in its status's color as its card's stripe is, labeled in words with its status, its peer and how long it took (\"Done · w1 · 20 min\", \"Running · w3 · 20 min so far\"), and why it failed. The waits its agent recorded for a free slot, CI or a person are striped on its bar, apart from its solid work, and said in words (\"waited 15 min for CI, waiting for a person for 25 min\").",
+      "tests": [
+        "ui::the_plan_timeline_draws_each_steps_bar_by_status_with_its_waits_apart_from_its_work"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TIMELINE-NOW-1399",
+      "area": "ui",
+      "claim": "While a plan runs, its Timeline (issue #1399) has a line for now in every row, where the running steps' bars end, and keeps up as time passes; once the plan ended there is none, and the Timeline ends when the plan did.",
+      "tests": [
+        "ui::the_plan_timeline_has_a_line_for_now_where_the_running_bars_end"
+      ]
+    },
+    {
+      "id": "UI-PLAN-TIMELINE-WAITING-1399",
+      "area": "ui",
+      "claim": "A step that hasn't started says on its plan's Timeline (issue #1399) what it waits for, in its card's words: the steps before it, its owner's pause of it or of the plan, the plan's wait: lines (whether each issue is open, and one that waits for you), or only to start; a skipped or cancelled one says so. A step under way that only waits has its bar, with its wait striped on it.",
+      "tests": [
+        "ui::the_plan_timeline_says_what_the_steps_not_started_wait_for"
+      ]
+    }
+  ]
+}

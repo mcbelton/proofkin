@@ -61,6 +61,7 @@ mod peers;
 mod plan_controls;
 mod plan_runs;
 mod plan_start;
+mod plan_view;
 mod playbooks;
 mod proxy;
 mod releases;
@@ -116,6 +117,7 @@ use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
     show_tracked, start_plan, start_plan_for, step_view, wait_problems,
 };
+use plan_view::{PlanRunView, StepCard};
 use playbooks::{
     agent_def, delete_playbook, delete_topic, import_workiq, kb_topic, list_playbooks, list_skills,
     render_playbook, save_playbook, skill_text,
@@ -182,6 +184,9 @@ const PLAN_TEXT_JS: &str = include_str!("../ui/plan-text.js");
 const PLAN_COLORS_JS: &str = include_str!("../ui/plan-colors.js");
 const PLAN_SUGGEST_JS: &str = include_str!("../ui/plan-suggest.js");
 const PLAN_TREE_JS: &str = include_str!("../ui/plan-tree.js");
+const PLAN_LAYOUT_JS: &str = include_str!("../ui/plan-layout.js");
+const PLAN_SUMMARY_JS: &str = include_str!("../ui/plan-summary.js");
+const PLAN_TIMELINE_JS: &str = include_str!("../ui/plan-timeline.js");
 const PLAN_GRAPH_JS: &str = include_str!("../ui/plan-graph.js");
 const PLAN_DESIGNER_JS: &str = include_str!("../ui/plan-designer.js");
 const CHAT_AUDIENCE_JS: &str = include_str!("../ui/chat-audience.js");
@@ -340,6 +345,14 @@ struct TaskView {
     /// For a step of a running plan: whether its owner paused the plan or the step (#1035).
     #[serde(skip_serializing_if = "StepPauses::is_empty")]
     paused: StepPauses,
+    /// For a plan step: what the plan view's step card, Timeline and table show of it beyond
+    /// the fields above (#1399, see [`plan_view`]).
+    #[serde(skip_serializing_if = "StepCard::is_empty")]
+    card: StepCard,
+    /// For a plan step: its plan as a whole, as the plan view shows it: when it started and
+    /// ended, and its `wait:` lines (#1399).
+    #[serde(skip_serializing_if = "PlanRunView::is_empty")]
+    plan_run: PlanRunView,
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -1269,11 +1282,13 @@ impl Shared {
     fn show_team_run(&self, from: &str, task_id: u64, run: &str, steps: &[crate::plan::Step]) {
         let plan_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let mut ids = HashMap::new();
+        let plan_run = PlanRunView::starting(now_ms(), &[]);
         for step in steps {
             let id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
             ids.insert(step.id.clone(), id);
             let mut view = step_view(id, plan_id, step, None);
             view.for_peer = Some(from.to_owned());
+            view.plan_run = plan_run.clone();
             self.add_task(&view);
         }
         self.team_runs
@@ -1301,16 +1316,18 @@ impl Shared {
         else {
             return;
         };
+        let ended = now_ms();
         for id in ids.values() {
             self.update_task(*id, |t| {
                 if !t.finished() {
                     t.status = "cancelled";
                     t.output = Some(format!("The team run stopped: {from}'s team step {verb}."));
-                    t.finished_ms = Some(now_ms());
+                    t.finished_ms = Some(ended);
                     t.progress = None;
                     t.clear_review();
                 }
                 t.run = Some(run.clone());
+                t.plan_run.ended_ms = Some(ended);
             });
         }
         self.runs_changed();
@@ -2246,6 +2263,18 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
+            "/plan-layout.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_LAYOUT_JS) }),
+        )
+        .route(
+            "/plan-summary.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUMMARY_JS) }),
+        )
+        .route(
+            "/plan-timeline.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TIMELINE_JS) }),
+        )
+        .route(
             "/plan-graph.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
         )
@@ -2858,6 +2887,8 @@ mod tests {
             resumes: None,
             shape: StepShape::default(),
             paused: StepPauses::default(),
+            card: StepCard::default(),
+            plan_run: PlanRunView::default(),
         }
     }
 }

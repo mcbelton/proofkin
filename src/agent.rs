@@ -857,6 +857,8 @@ struct PullAsks {
     run_ci: AtomicBool,
     /// Run a review round now on every open thread, the declined ones included (#1388).
     address_reviews: AtomicBool,
+    /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
+    ci: Mutex<Option<crate::protocol::Ci>>,
     /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
     /// the retry signal is.
     wake: Notify,

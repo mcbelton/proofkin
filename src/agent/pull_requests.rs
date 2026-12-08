@@ -655,6 +655,8 @@ impl Inner {
                     .filter(|_| now.state == "MERGED");
                 return (now.state, checked);
             }
+            // Each progress it reports from now on says how CI stands on the head (#1399).
+            *asks.ci.lock().unwrap() = Some(now.ci());
             if *paused.borrow_and_update() {
                 report(
                     &mut last_wait,
