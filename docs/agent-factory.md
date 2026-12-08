@@ -325,8 +325,14 @@ An eval case names the requirement it proves:
   slots) and confirms.
 - **The gate** (defaults, set per blueprint): pass rate at least 90% overall, every
   requirement passing at least 2 of 3 runs, every adversarial case passing, p95 duration
-  within the timeout. The report shows, per candidate: pass rate per requirement,
-  adversarial results, p95 duration, attempts, cost multiplier and judge score.
+  within the timeout. The defaults are the same for every agent, whatever its access; a
+  blueprint may set a stricter gate. The report shows, per candidate: pass rate per
+  requirement, adversarial results, p95 duration, attempts, cost multiplier and judge score.
+- **An agent that leads a team** (its blueprint brings a team plan) is evaluated as one case
+  per team run: each run is a team step on the evaluation worker, which leads the team with
+  the agent's team plan in the evaluation's folder, and the run is scored on the lead's final
+  result, what a requester gets. Each team step's result stays in the report as evidence,
+  inside the lead's signed evidence; the steps aren't scored as cases of their own.
 - The report is signed by the evaluating agent, keeps each run's signed evidence, and keeps
   outputs for 30 days (hashes after).
 
@@ -631,13 +637,19 @@ store, templates and drafts; then builds, capabilities, model policy and memory;
 evaluation; then releases and deployments; then observation, sharing and the interfaces,
 with one release and one live check per phase. The items marked later come after that.
 
-## Open questions
+## Decisions
 
-- The default gate: 90% overall and 2 of 3 runs per requirement, or stricter for agents with
-  edit access?
-- How to evaluate an agent that leads a team: one case per team run, or per team step?
-- Should the catalog travel by gossip to peers of peers (with the publisher's consent), or
-  stay one hop? (It is one hop.)
+The owner decided the design's open questions
+([#802](https://github.com/mcbelton/proofkin/issues/802)):
+
+- **The default gate** is the same for every agent, with or without edit access: 90% of runs
+  passing overall and each requirement passing 2 of 3 runs, unless its blueprint sets a
+  stricter gate. Agents with edit access get no stricter default, because a blueprint can
+  already ask for one.
+- **An agent that leads a team** is evaluated as one case per team run, scored on the lead's
+  final result, what a requester gets. Each team step's result is kept in the report as
+  evidence; the steps aren't scored as cases of their own.
+- **The catalog** stays one hop: it doesn't travel by gossip to peers of peers.
 
 Decided while building: an imported agent keeps its publisher's name and versions (a local
 version made from it would collide with their next one), so it is improved and published
