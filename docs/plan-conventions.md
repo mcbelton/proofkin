@@ -32,7 +32,7 @@ steps: 3-5
 | `squad: name` | Steps in the folder run on this squad (`#name` also works) | `#name:folder` as who runs the step |
 | `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs | `verify=a,b` on each model step |
-| `wait: overlapping` (or `off`) | The plan waits for running plans and open pull requests that change the same files | A `wait: plan N` or `wait: #N` line for each one |
+| `wait: overlapping` (or `off`) | The plan waits for running plans and open pull requests that change the same files | A `wait: plan N` or `wait: #N` line for each one; for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
 
 The text after the front matter covers everything else, in the repository's own words. The
@@ -69,8 +69,15 @@ the linked repository with the folder's name.
      agent and each open pull request of the repository that changes the same files as its
      steps. It can wait for a pull request only in the plans' tracker repository. These are
      the same overlaps the plan check warns about, with their **Run after it** fix already
-     applied. `plan draft` on the command line sees no running plans, only open pull
-     requests.
+     applied. When the files a running plan shares come only from its open pull requests,
+     the plan gets their **Wait for #N** fixes instead: a `wait: #N` line for each, so it
+     waits for those pull requests to merge rather than for the whole plan. `plan draft` on
+     the command line sees no running plans, only open pull requests.
+   - With `wait: overlapping`, a plan that already waits for an open pull request of a
+     running plan, such as `wait: #1082` for plan 175's, gets no `wait: plan 175` for the
+     files #1082 changes, even where plan 175's commits changed them. It still gets
+     `wait: plan 175` when files named in the text of plan 175's steps overlap with its
+     own, as those steps may still change them.
    - A comment says which conventions changed the plan:
      `// Plan conventions of proofkin (mcbelton/proofkin, .proofkin/plan-conventions.md) applied`.
 
@@ -91,7 +98,7 @@ under the plan in the web UI (the composer and the plan editor), and in the cons
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
-| With `wait: overlapping`, a running plan or open pull request changes the same files and the plan could wait for it | `(wait: overlapping)`, on the overlap warning | **Run after it** |
+| With `wait: overlapping`, a running plan or open pull request changes the same files and the plan could wait for it | `(wait: overlapping)`, on the overlap warning | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
 
 ## This repository's conventions
 
