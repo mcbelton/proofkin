@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-STEP-MOVES-1519-1",
+      "area": "plans",
+      "claim": "Move to… hands a running pull request step to another peer together with the open pull request it follows, however the step came to follow it (issue #1519): it opened the pull request itself, or it had taken it over from another peer, through any number of moves, across a restart of the boss, and while the boss waits for the step's peer that dropped to come back (the boss keeps the repository that peer said the step's folder is linked to while it was connected). The boss takes the signed work the step's task carries (the work it opened the pull request from, or that of the pull request it took over), not work the peer it moves from committed, so the new peer takes the same pull request over (took over the pull request from <its last peer>: moved by you…), its next round runs there and its plan goes on.",
+      "tests": [
+        "pull_updates::a_pull_request_step_that_took_its_pull_request_over_moves_on_with_it",
+        "pull_updates::a_pull_request_step_whose_peer_dropped_moves_on_with_its_pull_request",
+        "lib::resume::a_moved_pull_request_step_hands_on_the_work_its_task_carries"
+      ]
+    },
+    {
+      "id": "PLAN-STEP-MOVES-1519-2",
+      "area": "plans",
+      "claim": "A move that can't take a running pull request step's open pull request over is refused up front, with the reason, before anything stops the step (issue #1519): Move to… refuses a place whose folder can't take it over, and, with a 409 (step ship can't move: …), a step whose run says it can't hand that pull request on (the signed work it carries or its folder's linked repository isn't known, or the boss itself watches it for merging only). A move that reaches the run all the same stops nothing: the step keeps running where it was and its plan goes on there.",
+      "tests": [
+        "pull_updates::a_move_the_new_peer_cant_take_over_is_refused_and_the_step_runs_on_where_it_was",
+        "lib::ui::plan_controls::moving_and_pausing_a_running_pull_request_step_through_the_api"
+      ]
+    }
+  ]
+}

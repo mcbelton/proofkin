@@ -11,7 +11,8 @@ use tokio::task::JoinSet;
 
 use super::checking::{copilot_version_note, preflight, same_peer_note};
 use super::controls::{
-    MoveAsk, Moves, StepMoved, StepStopped, moved_takeover, stops_to_move, unless_stopped,
+    MoveAsk, Moves, StepMoved, StepStopped, keep_handover, moved_takeover, stops_to_move,
+    unless_stopped,
 };
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
@@ -806,6 +807,14 @@ pub(crate) async fn run_plan_reporting(
     // request step follows, as its peer last said.
     let mut stops: HashMap<String, tokio::sync::oneshot::Sender<String>> = HashMap::new();
     let mut open_pulls: HashMap<String, crate::pulls::retry::PullRef> = HashMap::new();
+    // What each running pull request step's task asks its peer for (#1519): the work it opens
+    // its pull request from, or the open one it takes over. A move hands that work on with the
+    // pull request, taken over where the step goes (`handing`, while its peer stops it), in the
+    // repository its peer said the step's folder is linked to (`handovers`: as worked out while
+    // that peer was connected, for a move once it has dropped).
+    let mut pull_asks: HashMap<String, crate::pulls::PullRequestAsk> = HashMap::new();
+    let mut handovers: HashMap<String, crate::resume::ContinuedPull> = HashMap::new();
+    let mut handing: HashMap<String, crate::resume::ContinuedPull> = HashMap::new();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: HashMap<String, UpgradeWait> = HashMap::new();
     // What a running step's card and result say about where it runs (see [`Choice`]).
@@ -890,6 +899,41 @@ pub(crate) async fn run_plan_reporting(
             match states.get(&id) {
                 Some(StepState::Running { peer, .. }) => {
                     let why = ask.said_for(peer);
+                    // A pull request step moves with the open pull request it follows, taken
+                    // over where it goes (#1309); where it can't be, the step keeps running
+                    // where it is (#1519).
+                    let original = plan.steps.iter().find(|step| step.id == id);
+                    let handover = original.filter(|step| step.pr).map(|step| {
+                        let before = routes
+                            .get(&id)
+                            .and_then(|route| route.pull.as_ref())
+                            .or_else(|| ctx.resume.pulls.get(&id))
+                            .or_else(|| handovers.get(&id));
+                        moved_takeover(
+                            agent,
+                            plan,
+                            step,
+                            &states,
+                            squads,
+                            peer,
+                            Some(&to),
+                            open_pulls.get(&id),
+                            pull_asks.get(&id),
+                            before,
+                            &why,
+                        )
+                    });
+                    if let Some(Err(_)) = &handover {
+                        let here = targets
+                            .get(&id)
+                            .cloned()
+                            .or_else(|| original.map(|step| step.target.clone()));
+                        if let Some(here) = here {
+                            ctx.moves.move_step(&id, here.clone());
+                            targets.insert(id, here);
+                        }
+                        continue;
+                    }
                     let taken = machine_waits
                         .get_mut(&id)
                         .is_some_and(|wait| wait.take_back(why.clone()));
@@ -898,6 +942,9 @@ pub(crate) async fn run_plan_reporting(
                             .remove(&id)
                             .is_some_and(|stop| stop.send(why.clone()).is_ok());
                     if taken || stopped {
+                        if let Some(Ok(takeover)) = handover {
+                            handing.insert(id.clone(), takeover);
+                        }
                         moving.insert(id, (to, why, true));
                     } else {
                         targets.insert(id, to);
@@ -1035,6 +1082,15 @@ pub(crate) async fn run_plan_reporting(
                             crate::protocol::Waiting::Github,
                         )),
                     };
+                    // No peer follows it to hand on to another (#1519).
+                    ctx.moves.set_pull_refusal(
+                        &id,
+                        Some(format!(
+                            "the boss is watching pull request #{} for merging only: stop the \
+                             run and resume it on a peer that can take it over",
+                            pull.request.pull.number
+                        )),
+                    );
                     on_update(&id, &state, None);
                     states.insert(id.clone(), state);
                     ctx.retro.started(&id, &peer);
@@ -1103,6 +1159,11 @@ pub(crate) async fn run_plan_reporting(
                     } else {
                         resumed.to_owned()
                     };
+                    // What its task asks its peer for, as kept: a move hands it on (#1519).
+                    let pull_ask = match &sent.work {
+                        SentWork::Task { task, .. } => task.pull_request.as_deref().cloned(),
+                        _ => None,
+                    };
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -1113,6 +1174,23 @@ pub(crate) async fn run_plan_reporting(
                         review,
                         step.pr.then_some(&ctx.pauses),
                     );
+                    if let Some(ask) = pull_ask {
+                        let handover = moved_takeover(
+                            agent,
+                            plan,
+                            step,
+                            &states,
+                            squads,
+                            &peer_name,
+                            None,
+                            open_pulls.get(&step.id),
+                            Some(&ask),
+                            pull,
+                            "",
+                        );
+                        keep_handover(&ctx.moves, &mut handovers, &step.id, handover);
+                        pull_asks.insert(step.id.clone(), ask);
+                    }
                     if let Some(note) = pr_note {
                         text.push_str("; ");
                         text.push_str(&note);
@@ -1783,6 +1861,7 @@ pub(crate) async fn run_plan_reporting(
                     let keep_work =
                         ctx.journal.is_some() || (ctx.owner_profile.is_some() && step.pr);
                     let sent_work = keep_work.then(|| (task.clone(), origin.clone()));
+                    let pull_ask = task.pull_request.as_deref().cloned();
                     let delegation = match agent.send_task(peer.id, task, Some(origin)) {
                         Ok(delegation) => delegation,
                         Err(error) if error.is::<PeerPaused>() => {
@@ -1800,6 +1879,24 @@ pub(crate) async fn run_plan_reporting(
                     };
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
+                    }
+                    // What a move hands on with the pull request it follows (#1519).
+                    if let Some(ask) = pull_ask {
+                        let handover = moved_takeover(
+                            agent,
+                            plan,
+                            step,
+                            &states,
+                            squads,
+                            &peer.name,
+                            None,
+                            open_pulls.get(&step.id),
+                            Some(&ask),
+                            pull,
+                            "",
+                        );
+                        keep_handover(&ctx.moves, &mut handovers, &step.id, handover);
+                        pull_asks.insert(step.id.clone(), ask);
                     }
                     if let Some((task, origin)) = sent_work {
                         let sent = SentStep {
@@ -2053,6 +2150,11 @@ pub(crate) async fn run_plan_reporting(
                 };
                 machine_waits.remove(&id);
                 stops.remove(&id);
+                // Its task ended: a move hands on what its next task asks for (#1519).
+                pull_asks.remove(&id);
+                handovers.remove(&id);
+                ctx.moves.set_pull_refusal(&id, None);
+                let handed = handing.remove(&id);
                 // Taken back from its peer to move (#1050), or stopped there (#1309): it goes
                 // there next.
                 if let Some((to, why, by_owner)) = moving.remove(&id) {
@@ -2065,21 +2167,8 @@ pub(crate) async fn run_plan_reporting(
                             merges.stop(agent, ctx, &id);
                             peer_reviewing.stop(&id);
                             peer_approving.stop(&id);
-                            let original =
-                                plan.steps.iter().find(|s| s.id == id).expect("known step");
-                            let open = if original.pr { open_pulls.get(&id) } else { None };
-                            let taken = open.and_then(|pull| {
-                                let before = routes
-                                    .get(&id)
-                                    .and_then(|route| route.pull.as_ref())
-                                    .or_else(|| ctx.resume.pulls.get(&id));
-                                moved_takeover(agent, plan, original, &states, &peer, pull, before, &why)
-                            });
-                            let route = routes.entry(id.clone()).or_default();
-                            route.moved_by = Some(format!("moved {why}"));
-                            if taken.is_some() {
-                                route.pull = taken;
-                            }
+                            routes.entry(id.clone()).or_default().moved_by =
+                                Some(format!("moved {why}"));
                         } else if by_owner {
                             // Taken back from the queue of the peer its owner moved it from:
                             // its card and result say who, from where and why (#1309).
@@ -2087,6 +2176,11 @@ pub(crate) async fn run_plan_reporting(
                                 Some(format!("moved {why}"));
                         } else {
                             routes.entry(id.clone()).or_default().moved = Some(why);
+                        }
+                        // A pull request step takes the open pull request it followed over
+                        // where it goes, with the work its task carried (#1519).
+                        if handed.is_some() {
+                            routes.entry(id.clone()).or_default().pull = handed;
                         }
                         on_update(&id, &StepState::Waiting, None);
                         states.insert(id, StepState::Waiting);
@@ -2399,9 +2493,35 @@ pub(crate) async fn run_plan_reporting(
                     {
                         progress.text = format!("{moved}; {}", progress.text);
                     }
-                    // The pull request it follows, to take over if it is moved (#1309).
+                    // The pull request it follows, to take over if it is moved (#1309): Move
+                    // to… is told when it can't be (#1519).
                     if let Some(pull) = &progress.pull {
-                        open_pulls.insert(id.clone(), pull.clone());
+                        let before = open_pulls.insert(id.clone(), pull.clone());
+                        let new = before.as_ref() != Some(pull);
+                        if (new || ctx.moves.pull_refusal(&id).is_some())
+                            && let Some(asked) = pull_asks.get(&id)
+                            && let Some(step) = plan.steps.iter().find(|step| step.id == id)
+                        {
+                            let taken = routes
+                                .get(&id)
+                                .and_then(|route| route.pull.as_ref())
+                                .or_else(|| ctx.resume.pulls.get(&id))
+                                .or_else(|| handovers.get(&id));
+                            let handover = moved_takeover(
+                                agent,
+                                plan,
+                                step,
+                                &states,
+                                squads,
+                                peer,
+                                None,
+                                Some(pull),
+                                Some(asked),
+                                taken,
+                                "",
+                            );
+                            keep_handover(&ctx.moves, &mut handovers, &id, handover);
+                        }
                     }
                     if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
