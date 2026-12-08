@@ -1975,6 +1975,10 @@ async fn start_inner(
             post(repo_skill::draft_skill).delete(repo_skill::discard_draft),
         )
         .route(
+            "/api/repos/{name}/skill/pull-request",
+            post(repo_skill::propose_skill),
+        )
+        .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
         )

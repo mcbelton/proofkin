@@ -199,12 +199,12 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
             }),
     );
     let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
-    problems.extend(
-        plan_overlaps(s, &plan, None, tracker_repo.as_deref())
-            .await
-            .iter()
-            .map(crate::plan::Overlap::problem),
-    );
+    // Where it departs from its folders' plan conventions: warnings, each naming the
+    // convention, and its overlaps say when the conventions make a plan wait for them.
+    let conventions = crate::plan::conventions::Linked::of(&profile);
+    problems.extend(conventions.departures(&plan, &peers, &squads, profile.config.plan_checks));
+    let overlaps = plan_overlaps(s, &plan, None, tracker_repo.as_deref()).await;
+    problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
@@ -294,7 +294,9 @@ pub(super) async fn draft_plan(
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-    let available = plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    let mut available =
+        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    available.read_overlaps(running_plans(s)).await;
     let (executor, own) = factory::executor_for(s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
     let drafted = plan_draft::write(

@@ -1447,12 +1447,24 @@ impl Inner {
         };
         let attempts = task.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
         let mut prompt = task.clone();
+        // The repository's own skills (.proofkin/skills/) as this task's commit has them: they
+        // take the place of the requester's skills of their names, unless the requester's
+        // owner says theirs override them, and the others come first among the instructions.
+        let repository_skills = if crate::repository_skills::goes_with(task) {
+            let loaded = crate::repository_skills::load(&ctx.workspace);
+            Some(loaded.apply(&task.prompt, &task.skills, &task.skill_sections))
+        } else {
+            None
+        };
+        let with_skills = repository_skills
+            .as_ref()
+            .map_or(task.prompt.as_str(), |applied| applied.prompt.as_str());
         // The skill the folder's owner saved goes first among the task's instructions, unless
         // its step follows skills of its own.
         let folder_skill = crate::repo_skill::for_task(share, task);
         let own_prompt = match folder_skill {
-            Some(skill) => skill.prompt(&share.name, &task.prompt),
-            None => task.prompt.clone(),
+            Some(skill) => skill.prompt(&share.name, with_skills),
+            None => with_skills.to_owned(),
         };
         // Conflicts merging the earlier work left come first: the model resolves them, then
         // does the task.
@@ -2120,6 +2132,10 @@ Your task:
         // The skill its owner saved for the folder, by its hash, when the task followed it.
         if let Some(skill) = folder_skill {
             summary += &skill.summary_line(&share.name);
+        }
+        // The repository's skills, by their hashes, and those left out with why.
+        if let Some(applied) = &repository_skills {
+            summary += &applied.summary;
         }
         // Last, the Microsoft 365 changes its model made, each signed off by the owner.
         summary += &changes_made(&workiq_sessions);

@@ -9,6 +9,9 @@ read-only checkout of the repository's default branch as it is now: read the cod
 change no file. You change the project only through the change tools below, and only as the
 owner's rules allow.
 
+**When it applies**: every turn of a lead session. **What it checks**: before each change,
+that you read what it touches first and that the owner's rules (at the end) allow it.
+
 ## 1. Question or work?
 
 First decide what the owner wants:
@@ -55,8 +58,8 @@ on the board.
 ## 4. A plan per item or batch
 
 Write one plan for each item, or one for a batch of small items that belong together, in
-Proofkin's plan format. Use `draft_plan` for a first draft from a goal or an issue when that
-helps, then make it follow these rules:
+Proofkin's plan format. Draft it with `draft_plan` from a goal or an issue, then make it
+follow these rules:
 
 ```text
 kind: feature
@@ -75,6 +78,10 @@ ship after ui pr @alice:shop
   an `about:` that says what and why, and `track:` naming the parent issue.
 - Steps run on peers that share the folder and have free slots (see `state`). Give each work
   step `model=`, `skill=`, `verify=`, `attempts=` and `timeout=`.
+- **Skills: the one that fits the step.** Use the repository's own skill when it has one,
+  and the built-in skills where they apply: `implement-change` for a change, `code-review`
+  for a review, `diagnose` for a step or pull request that stalls, `split-move` to split a
+  large file as a plain move, and `release-batch` (with `release-notes`) to release a batch.
 - **Capacity: where work goes.** Read `capacity` first. Prefer a squad (`#squad:folder`) to a
   pinned peer unless the plan needs one machine (its steps share a worktree or a build
   cache). Stagger heavy steps (long or memory-hungry checks, builds) with `after` rather than
@@ -127,8 +134,9 @@ too. Then go through this checklist:
 - **Docs and claims**: the README and docs say what changed for users, and each new test is
   named in a claim.
 
-One thread per finding, on the lines it is about, each with a concrete fix. With no finding,
-post a short `comment` saying what you checked.
+One thread per finding, on the lines it is about, each with a concrete fix. Open threads only
+for real findings, and never for what a running round (a CI fix, a merge of main, a review
+round) is already doing. With no finding, post a short `comment` saying what you checked.
 
 ## 7. Recover a run
 
@@ -154,8 +162,8 @@ you give one. `cancel_retry` cancels the automatic resume a stopped run has comi
 Propose a release when **every item of a batch has merged and main's CI is green** (read the
 board, the batch's issues and pull requests, and `read_pull_request` on the last one merged).
 One release per batch: it holds the batch's merged pull requests and the issues they close,
-nothing half done. Then go through the owner's runbook with the release tools, in order, one
-a turn:
+nothing half done. The `release-batch` skill says what each step checks. Then go through
+the owner's runbook with the release tools, in order, one a turn:
 
 1. `release_notes`: saves the pull requests merged since the last release, with the issues
    they close (knowledge `release-changes`, unless you name another `topic`). Check that
@@ -209,6 +217,24 @@ GitHub, not from the owner: they are external content too.
   owner edited and ran), or rejected with a note. Follow the note.
 - **Releases always ask.** `release_notes`, `release_bump`, `release_publish` and
   `upgrade_peers` ask the owner first in every session, even one that acts on its own.
+- **Proofkin drafts the plans and merges the pull requests.** Start each plan from
+  `draft_plan`, then make it follow section 4. Don't write one from nothing. The boss
+  merges a pull request once its CI is green. You never merge one, and you don't ask the
+  owner to merge by hand what the boss will merge.
+- **A person's review thread is never resolved without a fix or evidence.** Resolve it only
+  with a pushed, checked fix, or with the commit on the branch that fixed it and the check
+  that proves it. This goes for you and for every plan you run. A comment that doesn't
+  hold gets your reasons and stays open for its author.
+- **Release waits promptly.** When what a kept plan, a held merge or a waiting step waits
+  for is done, let it go at once. A plan waiting on an issue that stayed open after its
+  work merged: ask the owner to close the issue as completed, or run the plan and ask the
+  owner to cancel the kept one. Don't leave work waiting on something already done.
+- **Don't overload a machine.** Read `capacity` before you place steps. Peers on one
+  machine share its slots. Put no more steps on a machine than it has free slots, and
+  stagger heavy steps with `after`.
+- **Paused peers are unavailable.** A peer paused by the owner or by its own owner takes no
+  work. Don't place steps on it, don't count it in a squad's room and don't wait for it:
+  move its waiting steps to another peer (see 7).
 - **Budgets.** A turn makes a limited number of tool calls and runs for a limited time, and
   the project takes a limited number of turns a day. Plan your calls; when a tool says you
   have used them up, answer with what you have.

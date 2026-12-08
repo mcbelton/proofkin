@@ -2503,9 +2503,20 @@
   <dialog id="repo-skill-dialog" class="wide" aria-labelledby="repo-skill-h">
     <form method="dialog" id="repo-skill-form" novalidate>
       <h2 id="repo-skill-h">Learn this repository</h2>
-      <p class="muted small">Your model reads the repository read-only: its README, CONTRIBUTING, AGENTS.md, <span class="mono">.github/copilot-instructions.md</span>, its build and CI files and the names in its folder layout, nothing else. From them it drafts a skill: the layout, how to build and test, the conventions and what not to touch. Nothing uses a draft: once you save the skill, the model tasks in this folder follow it, unless their step names skills of its own (<span class="mono">skill=</span>).</p>
+      <p class="muted small">Your model reads the repository read-only: its README, CONTRIBUTING, AGENTS.md, <span class="mono">.github/copilot-instructions.md</span>, its build and CI files and the names in its folder layout, nothing else. From them it drafts a skill: the layout, how to build and test, the conventions and what not to touch. Nothing uses a draft: once you save the skill, the model tasks in this folder follow it, unless their step names skills of its own (<span class="mono">skill=</span>). Or propose it to the repository by pull request, as one of its own skills.</p>
       <p class="small" id="repo-skill-state"></p>
       <p class="muted small repo-skill-files" id="repo-skill-files" hidden></p>
+      <fieldset class="field" id="repo-skill-to" aria-describedby="repo-skill-to-hint">
+        <legend>Where the skill goes</legend>
+        <label class="check"><input type="radio" name="repo-skill-to" id="repo-skill-to-folder" value="folder" checked><span>With this folder: your model tasks here follow it</span></label>
+        <label class="check"><input type="radio" name="repo-skill-to" id="repo-skill-to-repo" value="repository"><span>In the repository, by pull request: every model task in its folders follows it, whoever runs it</span></label>
+        <span class="muted small" id="repo-skill-to-hint">The repository keeps its skills in <span class="mono">.proofkin/skills/</span>, reviewed and merged like its code. Draft drafts the skill for where you pick, from the one already there.</span>
+      </fieldset>
+      <label class="field" id="repo-skill-name-field" hidden>
+        <span>Skill name</span>
+        <input id="repo-skill-name" class="mono" autocomplete="off" spellcheck="false" aria-describedby="repo-skill-name-hint">
+        <span class="muted small" id="repo-skill-name-hint"></span>
+      </label>
       <div class="repo-skill-ask">
         <button type="button" class="btn" id="repo-skill-draft">Draft a skill</button>
         <span class="muted small" id="repo-skill-progress" role="status"></span>
@@ -2513,13 +2524,13 @@
       <label class="field">
         <span>Skill</span>
         <textarea id="repo-skill-text" class="mono" rows="14" spellcheck="false" aria-describedby="repo-skill-hint"></textarea>
-        <span class="muted small" id="repo-skill-hint">Markdown, at most 64 KB. Each model task in this folder gets it in front of its task.</span>
+        <span class="muted small" id="repo-skill-hint">Markdown, at most 64 KB. Each model task in this folder gets it in front of its task. A skill in the repository starts with front matter naming it; it gets some if it has none.</span>
       </label>
       <div class="repo-skill-changes" id="repo-skill-changes" hidden>
-        <h3>Changes from the saved skill</h3>
+        <h3 id="repo-skill-changes-h">Changes from the saved skill</h3>
         <div id="repo-skill-diff"></div>
       </div>
-      <label class="check">
+      <label class="check" id="repo-skill-agents-md-field">
         <input type="checkbox" id="repo-skill-agents-md" aria-describedby="repo-skill-agents-md-hint">
         <span>Also commit it as AGENTS.md on a new branch</span>
       </label>

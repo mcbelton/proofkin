@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "SKILL-FILES-1",
+      "area": "skills",
+      "claim": "Every file in skills/ is a built-in skill, or the lead's instructions, and is built in from that file. Its front matter has only its own name and a one-line description, which the skill list shows as written, and a title follows it. Every Markdown link outside code goes somewhere that exists: a file beside it, a file on this repository's main branch, an issue, a pull request or another https page. Every skill it names as `name` skill is built in.",
+      "tests": [
+        "lib::skills::every_skill_file_has_its_name_and_description_and_links_only_to_what_exists"
+      ]
+    },
+    {
+      "id": "SKILLS-FROM-PRACTICE-1",
+      "area": "skills",
+      "claim": "The skills updated from practice each say when they apply and what they check, load, and are offered where they apply. diagnose gives each stall its signal and its safe fix: CI that never started (Run CI again, no CI fix), a step waiting on its own proofkin status (Retry, not a fix), a ship step waiting on paused peers (treated as unavailable, the step moved), and a plan waiting on an issue that stayed open after its work was done (close it only once the work is done). code-review opens inline threads only for real findings, never duplicates a running round, judges each comment against the code and the tests, and never resolves a person's thread without a fix or evidence. The new split-move skill verifies a split by script (the same tests by name, path-only edits outside it, parts concatenating byte-identical to the original). The new release-batch skill releases a batch through version gates, the bump, the tag, the assets verified, the boss deployed and the workers upgraded. All four are built in and listed for the plan drafter with their descriptions, and code-review is the peer review's skill. The lead's instructions carry the owner's rules (Proofkin drafts the plans and merges the pull requests, no review thread resolved without a fix or evidence, waits released promptly, no machine overloaded, paused peers unavailable) and name these built-in skills for the steps they fit.",
+      "tests": [
+        "lib::skills::the_skills_from_practice_load_and_are_offered_where_they_apply"
+      ]
+    }
+  ]
+}

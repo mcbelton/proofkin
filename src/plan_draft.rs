@@ -19,8 +19,11 @@ use crate::agent::{Network, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap, wrap_limited};
 use crate::factory::draft::{DraftModel, Reading, ask_until};
+use crate::github::RepoStore;
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
+use crate::plan::conventions::Linked;
+use crate::plan::waits::Running;
 use crate::plan::{
     ANY_SQUAD, FORMAT, NamedIssue, Plan, Problem, Recipients, SquadStore, preflight,
 };
@@ -231,6 +234,8 @@ pub struct Available {
     pub tasks_tracker: Option<Destination>,
     /// The profile's projects of several repositories, which plans name with `project:`.
     pub projects: ProjectStore,
+    /// The plan conventions of the profile's linked repositories, which drafts follow.
+    pub conventions: Linked,
     pub(crate) profile: Option<Profile>,
 }
 
@@ -251,6 +256,13 @@ impl Available {
             destination(profile, Slot::Main),
             destination(profile, Slot::Tasks),
         );
+        let conventions = match RepoStore::load(&profile.repos_path()) {
+            Ok(store) => Linked::load(&store),
+            Err(e) => Linked {
+                left_out: vec![format!("the linked repositories: {e:#}")],
+                ..Linked::default()
+            },
+        };
         Self {
             peers,
             squads,
@@ -260,8 +272,63 @@ impl Available {
             tracker,
             tasks_tracker,
             projects: ProjectStore::load(&profile.projects_path()).unwrap_or_default(),
+            conventions,
             profile: Some(profile.clone()),
         }
+    }
+
+    /// Reads what drafts need to apply the waits of plan conventions: the plans `running`
+    /// here, and the open pull requests of the repositories whose conventions wait on
+    /// overlapping work.
+    pub async fn read_overlaps(&mut self, running: Vec<Running>) {
+        self.conventions.running = running;
+        if let Some(profile) = &self.profile {
+            self.conventions.read_pulls(profile).await;
+        }
+    }
+
+    /// The plans' tracker repository of `plan`: the one it names, its project's, or the
+    /// linked default.
+    fn plans_tracker(&self, plan: &Plan) -> Option<String> {
+        let project = plan
+            .project
+            .as_deref()
+            .and_then(|name| self.projects.get(name));
+        plan.tracking_repo()
+            .map(str::to_owned)
+            .or_else(|| project.map(|project| project.tracker.clone()))
+            .or_else(|| self.default_destination(plan).map(|dest| dest.repo.clone()))
+    }
+
+    /// Plan `text` with the plan conventions of its folders applied (see
+    /// [`Linked::apply`]), and what couldn't be applied, as warnings.
+    fn with_conventions(&self, text: String, request: &Request) -> (String, Vec<Problem>) {
+        let tracker = Plan::parse(&text)
+            .ok()
+            .and_then(|plan| self.plans_tracker(&plan));
+        let applied = self.conventions.apply(
+            &text,
+            &owner_words(request),
+            &self.peers,
+            &self.squads,
+            tracker.as_deref(),
+        );
+        let mut notes = applied.notes;
+        for why in &self.conventions.left_out {
+            notes.push(format!("Plan conventions left out: {why}"));
+        }
+        let warnings = notes
+            .into_iter()
+            .map(|message| Problem {
+                step: None,
+                claim: None,
+                code: Some("plan_conventions"),
+                error: false,
+                message,
+                fixes: Vec::new(),
+            })
+            .collect();
+        (applied.text, warnings)
     }
 
     /// The problems of plan `text`, as Run plan's check finds them.
@@ -491,6 +558,16 @@ fn redacted(text: &str) -> String {
     crate::redact::redact(text.trim()).0
 }
 
+/// What the owner wrote for `request`: the goal, and a plan to change with the note. A step
+/// on a peer or squad named there stays there, whatever plan conventions say.
+fn owner_words(request: &Request) -> String {
+    let mut words = request.goal.clone();
+    if let Some(change) = &request.change {
+        words += &format!("\n{}\n{}", change.plan, change.note);
+    }
+    words
+}
+
 /// What the prompt asks of a plan's first lines: the kind of work it is, and its
 /// description in Markdown, with headings by kind.
 const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
@@ -645,6 +722,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
+    let conventions = available.conventions.prompt_text(&available.squads);
+    if !conventions.is_empty() {
+        text += "\n\n## Plan conventions\n\n";
+        text += &conventions;
+    }
     text += "\n\n## Capacity\n\n";
     text += crate::capacity::RULES;
     text += " Each connected peer now:\n\n";
@@ -782,6 +864,7 @@ pub(crate) async fn write(
             without_header(&written_plan(output)),
             request.project.as_ref(),
         );
+        let plan = available.with_conventions(plan, request).0;
         if plan.is_empty() {
             return Reading {
                 written: None,
@@ -820,6 +903,7 @@ pub(crate) async fn write(
     };
     let mut problems = available.problems(parsed);
     problems.extend(warning);
+    problems.extend(available.with_conventions(without_header(&plan), request).1);
     Ok(Drafted {
         problems,
         plan,
@@ -997,7 +1081,9 @@ pub async fn draft_offline(
     };
     let (peers, recipients) = connected(profile, wait, network).await?;
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
-    let available = Available::of(profile, peers, squads, recipients).await;
+    let mut available = Available::of(profile, peers, squads, recipients).await;
+    // This agent isn't running, so no plan runs here to overlap with.
+    available.read_overlaps(Vec::new()).await;
     let executor = SdkExecutor::start(ExecutorConfig {
         providers: vec![provider],
         bridge_script: bridge,
@@ -1093,6 +1179,7 @@ mod tests {
             }),
             tasks_tracker: None,
             projects: ProjectStore::default(),
+            conventions: Linked::default(),
             profile: None,
         };
         Fixture { dir, available }
@@ -1540,6 +1627,97 @@ mod tests {
             ),
             "{asked}"
         );
+    }
+
+    /// Folder app's repository, acme/app, keeps plan conventions with its code: its steps
+    /// run on #devs with `verify=test,lint`, checks run in CI, and its plans wait for
+    /// overlapping work. A plan drafted for issue #12, with no goal at all, follows them,
+    /// though the model put its steps on alice and plan 7, running here, changes the same
+    /// file.
+    #[tokio::test]
+    async fn a_plan_drafted_for_an_issue_follows_its_folders_plan_conventions() {
+        let mut f = fixture();
+        let share = &mut f.available.peers[0].shares[0];
+        share.access = Access::Full;
+        share.repo = Some("acme/app".into());
+        share.pull_requests = true;
+        let clone = f.dir.path().join("clones").join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        std::fs::write(
+            clone.join(crate::plan::conventions::FILE),
+            "---\nsquad: devs\nchecks: ci\nverify: test, lint\nwait: overlapping\n---\n\
+             A change gets a step for each area it changes, then its pull request.\n",
+        )
+        .unwrap();
+        let repos = RepoStore {
+            repos: vec![crate::github::Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: clone,
+                branch: "main".into(),
+            }],
+        };
+        f.available.conventions = Linked::load(&repos);
+        let running = Running {
+            plan: 7,
+            title: "Speed up the parser".into(),
+            repo: Some("acme/app".into()),
+            files: crate::plan::waits::PlanFiles::guessed(["src/parser.rs"]),
+            ..Running::default()
+        };
+        f.available.read_overlaps(vec![running]).await;
+        let written = "fix @alice:app issue=#12 Change src/parser.rs: keep empty lines\n\
+                       ship after fix pr @alice:app";
+        let model = Scripted::new(&[fenced(written)]);
+        let issue = IssueForDraft {
+            text: "Empty lines in a step's text go missing".into(),
+            parent: None,
+        };
+        let request = Request {
+            issue: Some((NamedIssue::Local(12), issue)),
+            ..Request::default()
+        };
+        let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(
+            drafted.plan.ends_with(
+                "\n// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied\n\
+                 checks: ci\nwait: plan 7\n\
+                 fix #devs:app verify=test,lint issue=#12 Change src/parser.rs: keep empty lines\n\
+                 ship after fix pr #devs:app\n"
+            ),
+            "{}",
+            drafted.plan
+        );
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        assert_eq!(plan.checks, Some(crate::profile::PlanChecks::Ci));
+        assert_eq!(plan.waits, [crate::plan::Wait::Plan(7)]);
+        for step in &plan.steps {
+            assert_eq!(step.target, crate::plan::Target::Squad("devs".into()));
+            assert_eq!(step.share.as_deref(), Some("app"));
+        }
+        assert_eq!(plan.steps[0].checks, ["test", "lint"]);
+        let asked = &model.asked()[0].0.prompt;
+        for said in [
+            "## Plan conventions",
+            "### Folder app (acme/app)",
+            "- Its steps run on `#devs:app`, unless the owner names",
+            "- `checks: ci`",
+            "- Each model step has `verify=test,lint`.",
+            "A change gets a step for each area it changes, then its pull request.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert!(!asked.contains("## What the plan should do"), "{asked}");
     }
 
     /// Project shop links acme/web, acme/api and acme/infra, whose changes land infra first,

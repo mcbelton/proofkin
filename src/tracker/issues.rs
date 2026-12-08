@@ -780,6 +780,7 @@ mod tests {
             }),
             tasks_tracker: None,
             projects: Default::default(),
+            conventions: Default::default(),
             profile: None,
         };
         let draft_prompt = |number, issue| {
