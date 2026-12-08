@@ -27,7 +27,7 @@ use crate::profile::{CopilotCredentials, DEFAULT_GITHUB_HOST, github_login};
 use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
-use cli::{client_options, path_with_real_node, start_client};
+use cli::{client_options, shell_env, start_client};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
@@ -142,8 +142,10 @@ impl SandboxSupport {
 /// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
 /// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files, the
 /// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself. On
-/// Windows they may also read and run, not write, the MSVC linker and Windows SDK folders
-/// rustc links with, and Node.js's folder ([`BuildTools`]).
+/// Windows they may also read and run, not write, the folders in Visual Studio and Windows Kits
+/// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
+/// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
+/// and Node.js's folder ([`BuildTools`]); no folder those variables name elsewhere.
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
 /// checks) run outside it, with the owner's rights, as at the other access levels and as the
 /// checks after the model do.
@@ -165,7 +167,10 @@ fn denied_paths(secrets: Vec<PathBuf>, rust: &RustToolchain) -> Vec<PathBuf> {
 
 /// [`sandbox_config`] with these credential stores, this toolchain and these build tools. No
 /// path it grants is or holds Cargo's home, or is, holds or lies in a credential store or
-/// Cargo's credential files, whether or not the backend can deny paths. It grants no write
+/// Cargo's credential files, whether or not the backend can deny paths. Of the build tools it
+/// grants read-only, which lets a command read and run but never write, the folders of
+/// [`BuildTools::readable`]: those of the developer prompt's MSVC environment (#1524) in Visual
+/// Studio or Windows Kits, the `INCLUDE` folders and `cl.exe`'s among them. It grants no write
 /// anywhere beyond the workspace: the model's temp folder is in it ([`temp_folder`]).
 fn sandbox_policy(
     deny_secrets: bool,
@@ -236,12 +241,9 @@ impl CopilotBackend {
         if creds.host != DEFAULT_GITHUB_HOST {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
         }
-        // The model's shell gets the Node.js this agent's `node` runs, not a shim of it.
-        if let Some(path) = std::env::var_os("PATH")
-            && let Some(path) = path_with_real_node(&path).await
-        {
-            env.push(("PATH".to_owned(), path));
-        }
+        // The model's shell gets the CLI's environment: a developer prompt's MSVC environment,
+        // and the Node.js this agent's `node` runs, not a shim of it.
+        env.extend(shell_env(&BuildTools::from_env(), std::env::var_os("PATH")).await);
         let started =
             start_client(|program| client_options(program, &env, Some(&creds.token))).await?;
         if let Some(note) = &started.note {
@@ -1728,14 +1730,15 @@ mod tests {
 
     /// Issue #1319: from the linker a discovery found and the `PATH` Node.js is on, the
     /// sandbox lets the shell read and run, never write, the linker's folders in Visual Studio
-    /// and Windows Kits and Node.js's folder, and nothing else of them; a credential store
-    /// stays denied, even inside such a folder. Each shell command gets the model's temp
-    /// folder, which is in its workspace.
+    /// and Windows Kits (with Visual C++'s, which `VCINSTALLDIR` names, #1524) and Node.js's
+    /// folder, and nothing else of them; a credential store stays denied, even inside such a
+    /// folder. Each shell command gets the model's temp folder, which is in its workspace.
     #[test]
     fn the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder() {
         let root = tempfile::tempdir().unwrap();
         let vs = root.path().join("Microsoft Visual Studio").join("2022");
-        let msvc = vs.join("BuildTools").join("VC").join("Tools").join("MSVC");
+        let vc = vs.join("BuildTools").join("VC");
+        let msvc = vc.join("Tools").join("MSVC");
         let (linker_bin, vc_lib) = (msvc.join("bin").join("x64"), msvc.join("lib").join("x64"));
         let kits = root.path().join("Windows Kits").join("10");
         let (ucrt, um) = (kits.join("Lib").join("ucrt"), kits.join("Lib").join("um"));
@@ -1767,17 +1770,19 @@ mod tests {
                 git_bin.clone(),
                 root.path().to_path_buf(),
             ],
+            ..Default::default()
         };
         let path = std::env::join_paths([&git_bin, &node_dir]).unwrap();
         let tools = BuildTools::locate(Some(found), Some(path.as_os_str()));
-        let linker_folders = [
+        let msvc_folders = [
             linker_bin.clone(),
             vc_lib.clone(),
             ucrt.clone(),
             um.clone(),
             sdk_bin.clone(),
+            vc.clone(),
         ];
-        assert_eq!(tools.linker_folders, linker_folders);
+        assert_eq!(tools.msvc_folders, msvc_folders);
         let node = tools.node.clone().expect("Node.js's folder");
         assert_eq!(
             std::fs::canonicalize(&node).unwrap(),
@@ -1790,7 +1795,7 @@ mod tests {
         let rust = RustToolchain::default();
         let config = sandbox_policy(true, vec![ssh.clone(), token.clone()], &rust, &tools);
         let config = serde_json::to_value(config).unwrap();
-        let readable = [linker_bin.clone(), vc_lib, ucrt, sdk_bin, node.clone()];
+        let readable = [linker_bin.clone(), vc_lib, ucrt, sdk_bin, vc, node.clone()];
         assert_eq!(policy_paths(&config, "readonlyPaths"), readable);
         assert_eq!(policy_paths(&config, "deniedPaths"), [ssh.clone(), token]);
         assert!(
@@ -1858,6 +1863,174 @@ mod tests {
             hooks
                 .before_tool("view", &json!({ "path": "src" }))
                 .is_none()
+        );
+    }
+
+    /// Issue #1524: from the toolset a discovery found, which gives `PATH`, `LIB` and `INCLUDE`
+    /// but not `LIBPATH` or `VCINSTALLDIR`, the Copilot CLI, whose environment the model's shell
+    /// gets, starts with the MSVC environment a developer prompt has: `PATH` with the toolset's
+    /// `bin\HostX64\x64` and the Windows SDK's `bin` first, `LIB` and `INCLUDE` as discovery
+    /// gives them, `LIBPATH` with the toolset's library folder, and `VCINSTALLDIR` naming
+    /// Visual C++'s folder, with which rustc and build scripts take the tools from `PATH`.
+    #[tokio::test]
+    async fn the_copilot_cli_starts_with_a_developer_prompts_msvc_environment_from_the_toolset() {
+        use crate::llm::policy::tests::FakeMsvc;
+        use std::ffi::OsString;
+        let root = tempfile::tempdir().unwrap();
+        let msvc = FakeMsvc::new(root.path());
+        let tools = BuildTools::locate(Some(msvc.found()), None);
+        assert_eq!(tools.compiler, Some(msvc.bin.join("cl.exe")));
+        let env = shell_env(&tools, std::env::var_os("PATH")).await;
+        let options = client_options(Path::new("copilot"), &env, None);
+        let Some(copilot_sdk::RuntimeConnection::SpawnedStdio(process)) = &options.runtime else {
+            panic!("the CLI runs as a child process");
+        };
+        let child_env = process.env.as_ref().expect("the CLI gets an environment");
+        // A variable's values in the CLI's environment, by this platform's case rules.
+        let values = |name: &str| -> Vec<OsString> {
+            child_env
+                .iter()
+                .filter(|(key, _)| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(name)
+                    } else {
+                        key == name
+                    }
+                })
+                .map(|(_, value)| value.clone())
+                .collect()
+        };
+        let joined = |folders: &[&PathBuf]| [std::env::join_paths(folders).unwrap()];
+        let [ucrt_lib, um_lib] = &msvc.sdk_lib;
+        let [ucrt_include, um_include] = &msvc.sdk_include;
+        let [other_bin, other_lib, other_include, other_libpath] = &msvc.elsewhere;
+        assert_eq!(
+            values("PATH"),
+            joined(&[&msvc.bin, &msvc.sdk_bin, other_bin]),
+            "the developer prompt's, in place of this process's"
+        );
+        assert_eq!(
+            values("LIB"),
+            joined(&[&msvc.lib, ucrt_lib, um_lib, other_lib])
+        );
+        assert_eq!(
+            values("INCLUDE"),
+            joined(&[&msvc.include, ucrt_include, um_include, other_include])
+        );
+        assert_eq!(
+            values("LIBPATH"),
+            joined(&[&msvc.lib, other_libpath]),
+            "the toolset's library folder, then this process's"
+        );
+        assert_eq!(
+            values("VCINSTALLDIR"),
+            [msvc.vc.join("").into_os_string()],
+            "Visual C++'s folder, ending in a separator as in a developer prompt"
+        );
+    }
+
+    /// Issue #1524: the sandbox lets the shell read and run, never write, each folder in
+    /// Visual Studio and Windows Kits that the MSVC environment the Copilot CLI starts with
+    /// names: the toolset's `bin`, where `link.exe` and `cl.exe` are, its library and `include`
+    /// folders, the Windows SDK's `bin`, libraries and headers, and Visual C++'s folder.
+    #[test]
+    fn the_sandbox_grants_read_only_the_msvc_environments_folders_in_visual_studio_and_kits() {
+        use crate::llm::policy::tests::FakeMsvc;
+        let root = tempfile::tempdir().unwrap();
+        let msvc = FakeMsvc::new(root.path());
+        let tools = BuildTools::locate(Some(msvc.found()), None);
+        let [ucrt_lib, um_lib] = msvc.sdk_lib.clone();
+        let [ucrt_include, um_include] = msvc.sdk_include.clone();
+        let readable = [
+            msvc.bin.clone(),
+            msvc.lib.clone(),
+            ucrt_lib,
+            um_lib,
+            msvc.sdk_bin.clone(),
+            msvc.include.clone(),
+            ucrt_include,
+            um_include,
+            msvc.vc.clone(),
+        ];
+        let ssh = root.path().join("home").join(".ssh");
+        let rust = RustToolchain::default();
+        for deny_secrets in [true, false] {
+            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &tools);
+            let config = serde_json::to_value(config).unwrap();
+            assert_eq!(
+                policy_paths(&config, "readonlyPaths"),
+                readable,
+                "denying paths: {deny_secrets}"
+            );
+            assert!(
+                policy_paths(&config, "readwritePaths").is_empty(),
+                "read and run, never write"
+            );
+        }
+    }
+
+    /// Issue #1524: the folders the MSVC environment's variables hold of the rest of the
+    /// machine, outside Visual Studio and Windows Kits, get no access, though the Copilot CLI
+    /// starts with them on its variables; nor do the folders of a toolset outside a folder
+    /// named `Microsoft Visual Studio…`, Visual C++'s among them.
+    #[test]
+    fn folders_the_msvc_environment_names_outside_visual_studio_and_windows_kits_get_no_access() {
+        use crate::llm::policy::tests::FakeMsvc;
+        let root = tempfile::tempdir().unwrap();
+        let msvc = FakeMsvc::new(root.path());
+        let granted = |tools: &BuildTools| {
+            let config = sandbox_policy(true, Vec::new(), &RustToolchain::default(), tools);
+            policy_paths(&serde_json::to_value(config).unwrap(), "readonlyPaths")
+        };
+        let tools = BuildTools::locate(Some(msvc.found()), None);
+        let readable = granted(&tools);
+        for folder in &msvc.elsewhere {
+            assert!(
+                tools
+                    .msvc_env
+                    .iter()
+                    .any(|(_, named)| named.contains(folder)),
+                "{} is on a variable",
+                folder.display()
+            );
+            assert!(
+                !readable
+                    .iter()
+                    .any(|path| path.starts_with(folder) || folder.starts_with(path)),
+                "{} gets no access",
+                folder.display()
+            );
+        }
+
+        // A toolset installed elsewhere: only the Windows SDK's folders are granted.
+        let vc = root.path().join("BuildTools").join("VC");
+        let toolset = vc.join("Tools").join("MSVC").join("14.44.35207");
+        let bin = toolset.join("bin").join("HostX64").join("x64");
+        let (lib, include) = (toolset.join("lib").join("x64"), toolset.join("include"));
+        for folder in [&bin, &lib, &include] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut found = msvc.found();
+        found.linker = bin.join("link.exe");
+        found.compiler = Some(bin.join("cl.exe"));
+        found.path[0] = bin;
+        found.lib[0] = lib;
+        found.include[0] = include;
+        let tools = BuildTools::locate(Some(found), None);
+        let [ucrt_lib, um_lib] = msvc.sdk_lib.clone();
+        let [ucrt_include, um_include] = msvc.sdk_include.clone();
+        let sdk = [
+            ucrt_lib,
+            um_lib,
+            msvc.sdk_bin.clone(),
+            ucrt_include,
+            um_include,
+        ];
+        assert_eq!(granted(&tools), sdk);
+        let env = tools.developer_env();
+        assert!(
+            env.contains(&("VCINSTALLDIR".to_owned(), vc.join("").into_os_string())),
+            "the CLI still starts with Visual C++'s folder: {env:?}"
         );
     }
 }

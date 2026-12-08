@@ -2,7 +2,7 @@
 //! workspace, never touch credential files, and never write files that make tools
 //! run code later (git hooks/config, editor tasks, agent settings).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 /// Directory names whose contents are credentials or agent state.
@@ -228,54 +228,103 @@ pub fn temp_folder(workspace: &Path) -> PathBuf {
 /// How Node.js's program is named in its folder.
 const NODE_PROGRAM: &str = if cfg!(windows) { "node.exe" } else { "node" };
 
-/// The MSVC linker rustc's MSVC target links with, as the cc crate finds it (the way rustc
-/// finds it): the linker, and the folders on the `LIB` and `PATH` it runs with.
+/// The variable of a developer prompt that names Visual C++'s folder.
+const VC_INSTALL_DIR: &str = "VCINSTALLDIR";
+
+/// The variables of the MSVC environment a Visual Studio developer prompt has, which the
+/// Copilot CLI starts with so that a model's shell, which gets the CLI's environment, has them
+/// too (#1524). With `VCINSTALLDIR` set, rustc and the cc crate take `link.exe` and `cl.exe`
+/// from `PATH`, as in a developer prompt, rather than search for Visual Studio with its setup
+/// API, `vswhere` and the registry, which fail in the sandbox.
+const MSVC_VARS: [&str; 5] = ["PATH", "LIB", "INCLUDE", "LIBPATH", VC_INSTALL_DIR];
+
+/// The MSVC linker rustc's MSVC target links with and the C compiler build scripts compile
+/// with, as the cc crate finds them (the way rustc and the cc crate in build scripts find
+/// them): the tools, and the folders on the variables of the MSVC environment they run with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoundLinker {
     pub linker: PathBuf,
+    /// `cl.exe`, if the linker's toolset has it.
+    pub compiler: Option<PathBuf>,
     pub lib: Vec<PathBuf>,
     pub path: Vec<PathBuf>,
+    pub include: Vec<PathBuf>,
+    pub libpath: Vec<PathBuf>,
+    /// Visual C++'s folder, if the tools run with a `VCINSTALLDIR` (in a developer prompt).
+    pub vc: Option<PathBuf>,
 }
 
 impl FoundLinker {
-    /// The `link.exe` for this machine's architecture, if Visual Studio (or its Build Tools)
-    /// has one.
+    /// The `link.exe` and `cl.exe` for this machine's architecture, if Visual Studio (or its
+    /// Build Tools) has a linker. Each variable holds the folders the cc crate's discovery
+    /// gives the tools (the toolset's and the Windows SDK's, then this process's), else, where
+    /// it gives none, this process's, which the tools inherit: so in a developer prompt, whose
+    /// tools discovery takes from `PATH`.
     #[cfg(windows)]
     pub fn discover() -> Option<Self> {
-        let tool = cc::windows_registry::find_tool(std::env::consts::ARCH, "link.exe")?;
-        // A later value of a variable wins over an earlier one, as when the tool runs.
+        let arch = std::env::consts::ARCH;
+        let linker = cc::windows_registry::find_tool(arch, "link.exe")?;
+        let compiler = cc::windows_registry::find_tool(arch, "cl.exe");
+        let tools: Vec<&cc::Tool> = std::iter::once(&linker).chain(&compiler).collect();
         let folders = |name: &str| -> Vec<PathBuf> {
-            tool.get_envs()
-                .rev()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| std::env::split_paths(value).collect())
-                .unwrap_or_default()
+            // A later value of a variable wins over an earlier one, as when the tool runs.
+            let given: Vec<OsString> = tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get_envs()
+                        .rev()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.to_os_string())
+                })
+                .collect();
+            let values = if given.is_empty() {
+                std::env::var_os(name).into_iter().collect()
+            } else {
+                given
+            };
+            values
+                .iter()
+                .flat_map(std::env::split_paths)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .collect()
         };
         Some(Self {
-            linker: tool.path().to_path_buf(),
+            linker: linker.path().to_path_buf(),
+            compiler: compiler.as_ref().map(|tool| tool.path().to_path_buf()),
             lib: folders("LIB"),
             path: folders("PATH"),
+            include: folders("INCLUDE"),
+            libpath: folders("LIBPATH"),
+            vc: folders(VC_INSTALL_DIR).into_iter().next(),
         })
     }
 }
 
 /// What a model's shell runs besides the Rust toolchain to build and test a project on a
-/// Windows worker, whose sandbox grants only what it is told to: the MSVC linker and Windows
-/// SDK rustc links with, and Node.js.
+/// Windows worker, whose sandbox grants only what it is told to: the MSVC linker and C
+/// compiler, with the MSVC environment a developer prompt has for them, the Windows SDK they
+/// use, and Node.js.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTools {
     /// The MSVC linker found, if one was.
     pub linker: Option<PathBuf>,
-    /// The folders in Visual Studio and Windows Kits the linker needs: its own, and those on
-    /// the `LIB` and `PATH` it runs with.
-    pub linker_folders: Vec<PathBuf>,
+    /// The C compiler found with it, if one was.
+    pub compiler: Option<PathBuf>,
+    /// The folders in Visual Studio and Windows Kits the tools need: their own, and those the
+    /// variables of their MSVC environment name.
+    pub msvc_folders: Vec<PathBuf>,
+    /// The MSVC environment of a developer prompt for the tools found, which the Copilot CLI
+    /// starts with ([`Self::developer_env`]): each of its variables (`PATH`, `LIB`, `INCLUDE`,
+    /// `LIBPATH` and `VCINSTALLDIR`) that names a folder, with the folders it names in order.
+    pub msvc_env: Vec<(&'static str, Vec<PathBuf>)>,
     /// Node.js's own folder, where `node` is found on `PATH` (links followed).
     pub node: Option<PathBuf>,
 }
 
 impl BuildTools {
-    /// This machine's: on Windows, the linker the cc crate finds and the Node.js on this
-    /// process's `PATH`; elsewhere none, since the sandboxes there read system folders anyway.
+    /// This machine's: on Windows, the linker and compiler the cc crate finds and the Node.js
+    /// on this process's `PATH`; elsewhere none, since the sandboxes there read system folders
+    /// anyway.
     pub fn from_env() -> Self {
         #[cfg(windows)]
         let (found, path) = (FoundLinker::discover(), std::env::var_os("PATH"));
@@ -284,36 +333,76 @@ impl BuildTools {
         Self::locate(found, path.as_deref())
     }
 
-    /// The build tools of linker discovery `found` and of `PATH` `path`. Of what the linker
-    /// runs with, only folders in Visual Studio or Windows Kits are kept (a folder that lies
-    /// in one named `Microsoft Visual Studio…` or `Windows Kits`): its `LIB` and `PATH` hold
-    /// the rest of the machine's too. Each kept folder is an existing one at an absolute path
-    /// in Unicode, which a sandbox policy can name.
+    /// The build tools of discovery `found` and of `PATH` `path`. What discovery doesn't give
+    /// comes from the toolset found: `PATH` has the tools' own folders first, `LIBPATH` the
+    /// toolset's library folders (those on `LIB` in Visual C++'s folder), and `VCINSTALLDIR` is
+    /// Visual C++'s folder (the nearest one named `VC` that holds the linker). Of the folders
+    /// the tools are in and these variables name, only those in Visual Studio or Windows Kits
+    /// are kept for the sandbox (a folder that lies in one named `Microsoft Visual Studio…` or
+    /// `Windows Kits`): the variables hold the rest of the machine's too. Each kept folder is
+    /// an existing one at an absolute path in Unicode, which a sandbox policy can name.
     pub fn locate(found: Option<FoundLinker>, path: Option<&OsStr>) -> Self {
         let mut tools = Self {
             node: path.and_then(node_folder),
             ..Self::default()
         };
-        if let Some(found) = found {
-            let own = found.linker.parent().map(Path::to_path_buf);
-            for folder in own.into_iter().chain(found.lib).chain(found.path) {
-                let known = tools
-                    .linker_folders
-                    .iter()
-                    .any(|kept| is_within(kept, &folder) && is_within(&folder, kept));
-                if !known && in_build_tools(&folder) && nameable_folder(&folder) {
-                    tools.linker_folders.push(folder);
-                }
+        let Some(found) = found else {
+            return tools;
+        };
+        let own: Vec<PathBuf> = std::iter::once(&found.linker)
+            .chain(&found.compiler)
+            .filter_map(|tool| tool.parent().map(Path::to_path_buf))
+            .collect();
+        let vc = found.vc.or_else(|| vc_folder(&found.linker));
+        let toolset_lib = found
+            .lib
+            .iter()
+            .filter(|folder| vc.as_ref().is_some_and(|dir| is_within(folder, dir)))
+            .cloned();
+        let libpath = distinct(toolset_lib.chain(found.libpath));
+        let path = distinct(own.iter().cloned().chain(found.path));
+        let (lib, include) = (distinct(found.lib), distinct(found.include));
+        let vc: Vec<PathBuf> = vc.into_iter().collect();
+        let named = [&lib, &path, &include, &libpath, &vc];
+        for folder in own.iter().chain(named.into_iter().flatten()) {
+            let known = tools
+                .msvc_folders
+                .iter()
+                .any(|kept| same_folder(kept, folder));
+            if !known && in_build_tools(folder) && nameable_folder(folder) {
+                tools.msvc_folders.push(folder.clone());
             }
-            tools.linker = Some(found.linker);
         }
+        tools.msvc_env = MSVC_VARS
+            .into_iter()
+            .zip([path, lib, include, libpath, vc])
+            .filter(|(_, folders)| !folders.is_empty())
+            .collect();
+        tools.linker = Some(found.linker);
+        tools.compiler = found.compiler;
         tools
     }
 
-    /// What a sandboxed shell may read and run of these tools, never write: the linker's
-    /// folders and Node.js's, except one that is, holds or lies in a `denied` path.
+    /// The variables of [`Self::msvc_env`] as the Copilot CLI starts with them: the folders
+    /// each names, joined as `PATH` joins them, and `VCINSTALLDIR` with a separator at its end,
+    /// as a developer prompt has it. One whose folders can't be joined is left out.
+    pub fn developer_env(&self) -> Vec<(String, OsString)> {
+        self.msvc_env
+            .iter()
+            .filter_map(|(name, folders)| {
+                let value = match *name {
+                    VC_INSTALL_DIR => folders.first()?.join("").into_os_string(),
+                    _ => std::env::join_paths(folders).ok()?,
+                };
+                Some(((*name).to_owned(), value))
+            })
+            .collect()
+    }
+
+    /// What a sandboxed shell may read and run of these tools, never write: their folders and
+    /// Node.js's, except one that is, holds or lies in a `denied` path.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
-        self.linker_folders
+        self.msvc_folders
             .iter()
             .chain(&self.node)
             .filter(|folder| {
@@ -326,7 +415,9 @@ impl BuildTools {
     }
 
     /// Whether a model step's shell can link Rust code, and so build and run its tests, in
-    /// the sandbox on this machine, under these denials; and why not when it can't.
+    /// the sandbox on this machine, under these denials; and why not when it can't. It can
+    /// only when the Copilot CLI starts with a developer prompt's MSVC environment and the
+    /// sandbox reads the folders it names in Visual Studio and Windows Kits (#1524).
     pub fn link_readiness(&self, denied: &[PathBuf]) -> (bool, String) {
         const CANT: &str = "a model step can't link Rust code, so it can't run tests";
         let Some(linker) = &self.linker else {
@@ -339,11 +430,7 @@ impl BuildTools {
             );
         };
         let readable = self.readable(denied);
-        let granted = |folder: &Path| {
-            readable
-                .iter()
-                .any(|kept| is_within(kept, folder) && is_within(folder, kept))
-        };
+        let granted = |folder: &Path| readable.iter().any(|kept| same_folder(kept, folder));
         if !linker.parent().is_some_and(granted) {
             return (
                 false,
@@ -368,6 +455,68 @@ impl BuildTools {
                 ),
             );
         }
+        let Some(compiler) = &self.compiler else {
+            return (
+                false,
+                format!(
+                    "{CANT}: no C compiler (cl.exe) was found with the linker {}, and build \
+                     scripts that compile C code need one; install the C++ workload (Desktop \
+                     development with C++) with Visual Studio's installer",
+                    linker.display()
+                ),
+            );
+        };
+        if !compiler.parent().is_some_and(granted) {
+            return (
+                false,
+                format!(
+                    "{CANT}: the sandbox grants only folders in Visual Studio and Windows Kits, \
+                     outside credential folders, and the C compiler {} isn't in one",
+                    compiler.display()
+                ),
+            );
+        }
+        let env = self.developer_env();
+        let missing: Vec<&str> = MSVC_VARS
+            .into_iter()
+            .filter(|var| !env.iter().any(|(name, _)| name == var))
+            .collect();
+        if !missing.is_empty() {
+            return (
+                false,
+                format!(
+                    "{CANT}: the Copilot CLI would start without {} of the MSVC environment a \
+                     developer prompt has, which its shell needs to find and run the tools; \
+                     repair the C++ workload and the Windows SDK with Visual Studio's installer",
+                    and_list(&missing)
+                ),
+            );
+        }
+        for (name, folders) in &self.msvc_env {
+            let ours: Vec<&PathBuf> = folders
+                .iter()
+                .filter(|folder| in_build_tools(folder) && nameable_folder(folder))
+                .collect();
+            if let Some(folder) = ours.iter().find(|folder| !granted(folder)) {
+                return (
+                    false,
+                    format!(
+                        "{CANT}: the sandbox can't read {}, which {name} names: it is, holds or \
+                         lies in a credential folder",
+                        folder.display()
+                    ),
+                );
+            }
+            if ours.is_empty() {
+                return (
+                    false,
+                    format!(
+                        "{CANT}: the sandbox grants only folders in Visual Studio and Windows \
+                         Kits, and none of the folders {name} names is in one"
+                    ),
+                );
+            }
+        }
         let node = match &self.node {
             Some(node) if granted(node) => format!("; Node.js in {}", node.display()),
             _ => "; no Node.js found on PATH".to_owned(),
@@ -375,12 +524,54 @@ impl BuildTools {
         (
             true,
             format!(
-                "a model step can link and run tests: its sandbox reads {} and {} folders of \
-                 Visual Studio and Windows Kits{node}",
+                "a model step can link and run tests: its shell gets a developer prompt's {} \
+                 from the Copilot CLI, and its sandbox reads {}, {} and {} folders of Visual \
+                 Studio and Windows Kits{node}",
+                and_list(&MSVC_VARS),
                 linker.display(),
-                self.linker_folders.len()
+                compiler.display(),
+                self.msvc_folders.len()
             ),
         )
+    }
+}
+
+/// Visual C++'s folder: the nearest one named `VC` that holds `linker`, as Visual Studio keeps
+/// its MSVC toolsets in `VC\Tools\MSVC`.
+fn vc_folder(linker: &Path) -> Option<PathBuf> {
+    linker
+        .ancestors()
+        .skip(1)
+        .find(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("vc"))
+        })
+        .map(Path::to_path_buf)
+}
+
+/// `folders` without repeats, each where it first is ([`same_folder`]).
+fn distinct(folders: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for folder in folders {
+        if !kept.iter().any(|seen| same_folder(seen, &folder)) {
+            kept.push(folder);
+        }
+    }
+    kept
+}
+
+/// Whether `a` and `b` are the same folder, regardless of case ([`is_within`]).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    is_within(a, b) && is_within(b, a)
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -693,8 +884,82 @@ fn is_protected(rel: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A fake discovery: an MSVC toolset and Windows SDK in a folder, laid out as Visual Studio
+    /// and Windows Kits lay them out, and folders of the rest of the machine that the variables
+    /// of their environment hold too.
+    pub(crate) struct FakeMsvc {
+        /// Visual C++'s folder, in `Microsoft Visual Studio`.
+        pub vc: PathBuf,
+        /// The toolset's `bin\HostX64\x64`, which has `link.exe` and `cl.exe`.
+        pub bin: PathBuf,
+        /// The toolset's `lib\x64`.
+        pub lib: PathBuf,
+        /// The toolset's `include`.
+        pub include: PathBuf,
+        /// The Windows SDK's `bin`.
+        pub sdk_bin: PathBuf,
+        /// The Windows SDK's `ucrt` and `um` libraries.
+        pub sdk_lib: [PathBuf; 2],
+        /// The Windows SDK's `ucrt` and `um` headers.
+        pub sdk_include: [PathBuf; 2],
+        /// Folders outside Visual Studio and Windows Kits: on `PATH`, `LIB`, `INCLUDE` and
+        /// `LIBPATH`, in that order.
+        pub elsewhere: [PathBuf; 4],
+    }
+
+    impl FakeMsvc {
+        /// The toolset and SDK in `root`, with their folders made.
+        pub(crate) fn new(root: &Path) -> Self {
+            let vc = root
+                .join("Microsoft Visual Studio")
+                .join("2022")
+                .join("BuildTools")
+                .join("VC");
+            let toolset = vc.join("Tools").join("MSVC").join("14.44.35207");
+            let (kits, version) = (root.join("Windows Kits").join("10"), "10.0.26100.0");
+            let sdk_lib = kits.join("Lib").join(version);
+            let sdk_include = kits.join("Include").join(version);
+            let other = root.join("tools");
+            let msvc = Self {
+                bin: toolset.join("bin").join("HostX64").join("x64"),
+                lib: toolset.join("lib").join("x64"),
+                include: toolset.join("include"),
+                sdk_bin: kits.join("bin").join(version).join("x64"),
+                sdk_lib: ["ucrt", "um"].map(|name| sdk_lib.join(name).join("x64")),
+                sdk_include: ["ucrt", "um"].map(|name| sdk_include.join(name)),
+                elsewhere: ["bin", "lib", "include", "libpath"].map(|name| other.join(name)),
+                vc,
+            };
+            let folders = [&msvc.bin, &msvc.lib, &msvc.include, &msvc.sdk_bin];
+            let lists: [&[PathBuf]; 3] = [&msvc.sdk_lib, &msvc.sdk_include, &msvc.elsewhere];
+            for folder in folders.into_iter().chain(lists.into_iter().flatten()) {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            msvc
+        }
+
+        /// What the cc crate's discovery finds of them: `link.exe` and `cl.exe`, and the
+        /// `PATH`, `LIB` and `INCLUDE` it gives them (the toolset's and the SDK's folders, then
+        /// the rest of the machine's), with this process's `LIBPATH` and no `VCINSTALLDIR`,
+        /// which it doesn't give.
+        pub(crate) fn found(&self) -> FoundLinker {
+            let [ucrt_lib, um_lib] = self.sdk_lib.clone();
+            let [ucrt_include, um_include] = self.sdk_include.clone();
+            let [path, lib, include, libpath] = self.elsewhere.clone();
+            FoundLinker {
+                linker: self.bin.join("link.exe"),
+                compiler: Some(self.bin.join("cl.exe")),
+                path: vec![self.bin.clone(), self.sdk_bin.clone(), path],
+                lib: vec![self.lib.clone(), ucrt_lib, um_lib, lib],
+                include: vec![self.include.clone(), ucrt_include, um_include, include],
+                libpath: vec![libpath],
+                vc: None,
+            }
+        }
+    }
 
     fn setup() -> (tempfile::TempDir, tempfile::TempDir, Workspace) {
         let ws = tempfile::tempdir().unwrap();
