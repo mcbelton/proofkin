@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-READER-LAYOUT-1403",
+      "area": "ui",
+      "claim": "The Documents dialog's reader (issue #1403) fills the dialog under its form, with its documents list beside the document at 1024, 1440 and 1920 px wide, with Review with a model open or collapsed and full screen or not. Review with a model is a side panel beside the reader, not under it: its heading collapses it to a rail and back, and its Review with a model… starts the review-docs playbook with the documents chosen. A Full screen toggle in the dialog's head makes the dialog take the window; Escape still closes it, and both choices are kept in the browser.",
+      "tests": [
+        "ui::the_documents_dialog_goes_full_screen_and_reviews_with_a_model_beside_the_reader",
+        "ui::the_documents_reader_fills_the_dialog_with_its_list_beside_it"
+      ]
+    }
+  ]
+}

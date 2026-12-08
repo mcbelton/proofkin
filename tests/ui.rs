@@ -15708,6 +15708,159 @@ fn the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_i
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Runs one section of the Documents form's cases (tests/docs_form.test.cjs, #1403) in node.
+fn run_docs_form_case(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_form.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Documents form's one action is Show documents (no Cancel; the dialog's Close closes
+/// it), and when the dialog opens again it fills in the kind of documents shown last and the
+/// repository and branch (or pull request) last read, while that repository is linked; a
+/// failed request isn't remembered, and opening on a given repository shows its own branch.
+#[test]
+fn the_documents_form_has_one_action_and_fills_in_the_last_repository_and_branch() {
+    run_docs_form_case("page");
+}
+
+/// The Documents form's row aligns at the top with each hint under its field, its inputs and
+/// its button have one height, and at 1024, 1440 and 1920 px wide each row's labels fit on
+/// one line, so its inputs and its button start at one height.
+#[test]
+fn the_documents_forms_labels_inputs_and_button_line_up() {
+    run_docs_form_case("stylesheet");
+}
+
+/// Runs one section of the Documents reader layout's cases (tests/docs_layout.test.cjs, #1403)
+/// in node.
+fn run_docs_layout_case(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_layout.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Documents dialog's Full screen is a toggle (aria-pressed) in its head that makes the
+/// dialog take the window, kept in the browser, and Escape still closes it. Review with a model
+/// is a side panel beside the reader, in the row under the form with nothing under it; its
+/// heading collapses it to a rail and back (aria-expanded), kept in the browser, and its
+/// Review with a model… starts the review-docs playbook with the documents chosen.
+#[test]
+fn the_documents_dialog_goes_full_screen_and_reviews_with_a_model_beside_the_reader() {
+    run_docs_layout_case("page");
+}
+
+/// The Documents reader fills the dialog (full screen, the window): the row of the reader and
+/// its side panel takes the dialog's height under the form, and at 1024, 1440 and 1920 px wide,
+/// with the panel open or collapsed and full screen or not, the reader is wide enough that its
+/// documents list stays beside the document.
+#[test]
+fn the_documents_reader_fills_the_dialog_with_its_list_beside_it() {
+    run_docs_layout_case("stylesheet");
+}
+
+/// Runs one section of the Documents reader loading's cases (tests/docs_loading.test.cjs,
+/// #1403) in node.
+fn run_docs_loading_case(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_loading.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Show documents puts a progress state (role status) in the reader's place at once, before
+/// the agent answers; the sandboxed frame loads under it, out of sight, and shows in its place
+/// with the focus once it has loaded. A failure puts back the documents shown with the server's
+/// error, and an answer that comes after the dialog closed is dropped.
+#[test]
+fn the_documents_reader_shows_its_progress_at_once_until_the_documents_have_loaded() {
+    run_docs_loading_case("page");
+}
+
+/// The sandboxed reader draws the first document at once and its diagrams only after the page
+/// has loaded and the browser has had a turn; each other document is drawn when it is opened
+/// from the list, and searching doesn't draw them.
+#[test]
+fn the_documents_reader_draws_the_first_document_first_and_the_others_when_opened() {
+    run_docs_loading_case("reader");
+}
+
+/// Runs one section of the Documents reader Markdown's cases (tests/docs_markdown.test.cjs,
+/// #1403) in node.
+fn run_docs_markdown_case(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_markdown.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Documents view's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A link inside bold or italic Markdown is a link: the README's bold "New here?" line shows
+/// its link to the get-started guide as a link in the reader, not as raw Markdown, while a
+/// link to a path elsewhere in the page stays text.
+#[test]
+fn a_link_inside_bold_markdown_shows_as_a_link() {
+    run_docs_markdown_case("bold");
+}
+
+/// An autolink (<https://…>) is a link to its address, shown without its brackets, in the
+/// page and in the reader; other brackets stay text.
+#[test]
+fn an_autolink_shows_as_its_address_without_brackets() {
+    run_docs_markdown_case("autolink");
+}
+
+/// The README's provider table keeps its first column's words whole ("Provider", not
+/// "Provi"): the reader's table cells don't break inside a word, and a table wider than the
+/// page scrolls in its own box, which takes the focus.
+#[test]
+fn the_documents_reader_sizes_table_columns_to_their_words_and_scrolls_wide_tables() {
+    run_docs_markdown_case("table");
+}
+
+/// A relative link between documents opens the other one in the reader, drawn then, at the
+/// heading its GitHub anchor names; a link within a document goes to its heading without
+/// drawing it again, and a link to a file that isn't one of the documents shows its address.
+#[test]
+fn a_relative_link_opens_the_other_document_in_the_reader_at_its_heading() {
+    run_docs_markdown_case("links");
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.

@@ -2073,31 +2073,72 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 /* Plugins & tools */
 dialog.tall { height: calc(100vh - 64px); overflow: hidden; }
 dialog.tall .dialog-body { height: 100%; max-height: none; }
-/* Documents view: the form in a row over the sandboxed reader, which takes the rest. */
+/* Documents view: the form in a row over the sandboxed reader, which fills the rest of the
+   dialog, with Review with a model in a side panel beside it that collapses to a rail. Full
+   screen, the dialog takes the whole window. */
 #docs-dialog { width: min(1280px, calc(100vw - 32px)); }
+#docs-dialog.full { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; border-radius: 0; }
 .docs-body { min-height: 0; }
 .docs-body > p { margin: 0; }
-.docs-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; padding: 0; }
-.docs-form .field { flex: 1 1 200px; min-width: 0; }
+/* The row aligns at the top, so a field's hint hangs under it without moving the others. A field
+   is wide enough for its label on one line; the button starts where the inputs do (under the
+   labels' 20px line and the field's 4px gap), and the inputs and the button share one height. */
+.docs-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; padding: 0; }
+.docs-form .field { flex: 1 1 240px; min-width: 0; }
+.docs-form .field > span:first-child { line-height: 20px; }
 .docs-form .field select, .docs-form .field input { min-width: 0; max-width: 100%; }
-.docs-form .dialog-actions { flex: 0 0 auto; margin-left: auto; }
-.docs-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.docs-form select, .docs-form input, .docs-form .btn { height: 36px; }
+.docs-form .btn { padding-block: 0; }
+.docs-form .dialog-actions { flex: 0 0 auto; margin-left: auto; margin-top: 24px; }
+.docs-main { flex: 1 1 auto; min-height: 320px; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); gap: 12px; }
+.docs-frame { grid-column: 1; grid-row: 1; width: 100%; height: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
 .docs-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .docs-frame[hidden] { display: none; }
-.docs-review { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
-.docs-review[hidden], .docs-findings[hidden] { display: none; }
-.docs-review h3 { margin: 0; font-size: 14px; flex: 1 1 100%; }
-.docs-review-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
-.docs-review-row .docs-review-pick { flex: 1 1 220px; min-width: 0; }
-.docs-review-row .docs-review-pick select { max-width: 100%; }
-.docs-review > p { margin: 0; }
+/* While the documents are on their way, their progress takes the reader's place; the frame
+   loads under it, out of sight, so it shows its first document drawn. */
+.docs-loading {
+  grid-column: 1; grid-row: 1; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--muted);
+}
+.docs-loading[hidden] { display: none; }
+.docs-frame.loading { visibility: hidden; }
+/* Its own scroll, so the reader keeps the dialog's height however long the findings are. */
+.docs-review {
+  grid-column: 2; grid-row: 1; width: 280px; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+  padding-left: 12px; border-left: 1px solid var(--border); overflow: auto; overscroll-behavior: contain;
+}
+.docs-review.collapsed { width: 36px; padding-left: 0; overflow: hidden; }
+.docs-review[hidden], .docs-review-body[hidden], .docs-findings[hidden] { display: none; }
+.docs-review-head { margin: 0; font-size: 14px; }
+.docs-review-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; padding: 4px 6px;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text);
+  font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.docs-review-toggle:hover { background: var(--surface-2); }
+.docs-review-toggle::before { content: "▸"; display: inline-block; width: 1em; text-align: center; color: var(--muted); }
+.docs-review-toggle[aria-expanded="false"]::before { content: "◂"; }
+.docs-review.collapsed .docs-review-toggle { writing-mode: vertical-rl; width: 36px; padding: 8px 0; }
+.docs-review-body { display: flex; flex-direction: column; gap: 8px; }
+.docs-review-body > p { margin: 0; }
+.docs-review-body .field select { min-width: 0; max-width: 100%; }
 .docs-findings { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .docs-findings legend { font-weight: 600; padding: 0 4px; }
 .docs-findings > p { margin: 0 0 6px; }
-.docs-findings-list { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.docs-findings-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .docs-finding { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: baseline; }
 .docs-finding > p { grid-column: 2; margin: 0; overflow-wrap: anywhere; }
 .docs-finding input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* A narrow window: the panel goes under the reader. */
+@media (max-width: 900px) {
+  .docs-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .docs-review, .docs-review.collapsed {
+    grid-column: 1; grid-row: 2; width: auto; max-height: 40vh;
+    padding: 8px 0 0; border-left: 0; border-top: 1px solid var(--border);
+  }
+  .docs-review.collapsed .docs-review-toggle { writing-mode: horizontal-tb; width: 100%; padding: 4px 6px; }
+}
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); }
 .tabs [role="tab"] {
   border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;

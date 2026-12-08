@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-READER-LOADING-1403",
+      "area": "ui",
+      "claim": "The Documents dialog's reader (issue #1403) shows a progress state in its place as soon as Show documents is pressed, before the agent answers, and until the sandboxed frame has loaded the reader, which then shows with the focus; a failure puts back the documents shown with the server's error, and an answer that comes after the dialog closed is dropped. The sandboxed reader draws the first document at once and its Mermaid diagrams only after its page has loaded and the browser has had a turn; each other document is drawn when it is opened from the list, not before, and searching doesn't draw them. The frame's sandbox is unchanged.",
+      "tests": [
+        "ui::the_documents_reader_shows_its_progress_at_once_until_the_documents_have_loaded",
+        "ui::the_documents_reader_draws_the_first_document_first_and_the_others_when_opened"
+      ]
+    }
+  ]
+}

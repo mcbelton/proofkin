@@ -3,7 +3,9 @@
 // sandbox's address and the documents' paths, never their text. The reader draws the documents
 // of #docs-data with ui/markdown.js (markup in them stays text) and their Mermaid diagrams with
 // the vendored Mermaid (vendor/mermaid, run with securityLevel "strict"), whose SVG it cleans
-// again before showing it. It talks to nothing outside its frame: it sends no messages and
+// again before showing it. It draws one document at a time: the first at once, each other one
+// when it is opened. A relative link between documents opens the other one in the reader, at
+// the heading it names. It talks to nothing outside its frame: it sends no messages and
 // makes no requests.
 "use strict";
 
@@ -176,7 +178,7 @@ const docsReader = (() => {
     const details = h("details", { class: "diagram-source-box" }, h("summary", { text: "Mermaid source" }), code);
     const canvas = h("div", {
       class: "diagram-canvas", role: "img", "aria-labelledby": caption.id, "aria-describedby": `${desc.id} ${code.id}`,
-    });
+    }, h("p", { class: "diagram-note", text: "Drawing the diagram…" }));
     const error = h("pre", { class: "diagram-error", hidden: true });
     const d = { source, title, info, svg: null };
     const large = h("button", {
@@ -231,9 +233,23 @@ const docsReader = (() => {
     }
   }
 
-  /// Draws `diagrams` one at a time (Mermaid draws one at once), while `still()` holds.
+  /// Resolves once the reader's page has loaded and the browser has had a turn to show what is
+  /// drawn: a document's text shows first, its diagrams after (Mermaid takes a while). The page
+  /// that opens the reader shows it once it has loaded.
+  function nextTurn() {
+    return new Promise((resolve) => {
+      const later = () => (typeof setTimeout === "function" ? setTimeout(resolve, 0) : resolve());
+      const loading = document.readyState === "loading" || document.readyState === "interactive";
+      if (loading && typeof addEventListener === "function") addEventListener("load", later, { once: true });
+      else later();
+    });
+  }
+
+  /// Draws `diagrams` one at a time (Mermaid draws one at once), each after the browser has
+  /// had a turn, while `still()` holds.
   async function drawAll(diagrams, renderer, theme, still = () => true) {
     for (const d of diagrams) {
+      if (renderer) await nextTurn();
       if (!still()) return;
       await draw(d, renderer, theme);
     }
@@ -273,14 +289,47 @@ const docsReader = (() => {
     return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "section";
   }
 
-  /// `text` (Markdown) as a document: its element, its outline (headings with ids), its
-  /// diagrams (a figure per ```mermaid block) and `drawn`, which resolves once they are drawn
-  /// with `renderer` (Mermaid; null when this build has none).
-  function renderDocument(text, { renderer = null, theme = "light", still, ui = {} } = {}) {
+  /// A heading's anchor as GitHub writes it, so a link written for GitHub (doc.md#a-heading)
+  /// finds it: lowercase, punctuation dropped, each space a hyphen.
+  function anchorOf(text) {
+    return text.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
+  }
+
+  /// Where a link from the document at `from` to `href` leads: { path, anchor } (anchor in
+  /// lowercase, "" for none), or null when it leads out of the documents' folder or to another
+  /// site.
+  function resolveLink(from, href) {
+    if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(href)) return null;
+    const decode = (s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    };
+    const at = href.indexOf("#");
+    const file = decode((at < 0 ? href : href.slice(0, at)).replace(/\?.*$/, ""));
+    const anchor = at < 0 ? "" : decode(href.slice(at + 1)).toLowerCase();
+    if (!file) return { path: from, anchor };
+    const parts = file.startsWith("/") ? [] : from.split("/").slice(0, -1);
+    for (const part of file.split("/")) {
+      if (!part || part === ".") continue;
+      if (part !== "..") parts.push(part);
+      else if (parts.pop() === undefined) return null;
+    }
+    return { path: parts.join("/"), anchor };
+  }
+
+  /// `text` (Markdown) as a document: its element, its outline (headings with ids and their
+  /// GitHub anchors), its diagrams (a figure per ```mermaid block) and `drawn`, which resolves
+  /// once they are drawn with `renderer` (Mermaid; null when this build has none). `link(href,
+  /// label)` makes a link to anything but a web address (another document) the node it returns.
+  function renderDocument(text, { renderer = null, theme = "light", still, ui = {}, link } = {}) {
     const outline = [];
     const diagrams = [];
     const root = renderMarkdown(text, {
       outline,
+      link,
       fence: (lang, code) => {
         if (lang.toLowerCase() !== "mermaid") return null;
         const d = diagramFigure(code, diagrams.length + 1, ui);
@@ -290,17 +339,34 @@ const docsReader = (() => {
     });
     root.className = "md doc-body";
     const used = new Map();
+    const anchors = new Map();
     for (const entry of outline) {
       const base = `h-${slug(entry.text)}`;
       const n = (used.get(base) ?? 0) + 1;
       used.set(base, n);
       entry.id = n === 1 ? base : `${base}-${n}`;
       entry.node.id = entry.id;
+      // GitHub numbers a repeated heading's anchor: a-heading, a-heading-1, …
+      const anchor = anchorOf(entry.text);
+      const seen = anchors.get(anchor) ?? 0;
+      anchors.set(anchor, seen + 1);
+      entry.anchor = seen ? `${anchor}-${seen}` : anchor;
     }
-    // A link would leave the sandbox, which can't open one: its address shows beside its text.
+    // A link would leave the sandbox, which can't open one: its address shows beside its text,
+    // or alone when it is its text (an autolink, <https://…>).
     for (const a of root.querySelectorAll("a")) {
-      a.replaceWith(h("span", { class: "ext-link" }, a.textContent, " ",
-        h("span", { class: "ext-url", text: `<${a.getAttribute("href")}>` })));
+      const href = a.getAttribute("href");
+      a.replaceWith(a.textContent === href
+        ? h("span", { class: "ext-link ext-url", text: href })
+        : h("span", { class: "ext-link" }, a.textContent, " ", h("span", { class: "ext-url", text: `<${href}>` })));
+    }
+    // A table as wide as its columns' words needs scrolls in its own box, which takes the focus
+    // so the keyboard scrolls it too.
+    for (const wrap of root.querySelectorAll(".table-wrap")) {
+      const heads = [...wrap.querySelectorAll("th")].map((th) => th.textContent.trim()).filter(Boolean);
+      wrap.setAttribute("tabindex", "0");
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", heads.length ? `Table: ${heads.join(", ")}` : "Table");
     }
     const drawn = drawAll(diagrams, renderer, theme, still);
     return { root, outline, diagrams, drawn };
@@ -426,6 +492,19 @@ const docsReader = (() => {
 
     // The documents' tree.
     const buttons = new Map();
+    const byPath = new Map(docs.map((doc) => [doc.path, doc]));
+    /// A link in `from` to `href` (a path, #heading or both): a button that opens the document
+    /// it names in the reader, at the heading it names; to anything else (a folder, a file that
+    /// isn't one of the documents) its text with its address.
+    const docLink = (from, href, label) => {
+      const target = resolveLink(from.path, href);
+      const doc = target ? byPath.get(target.path) : null;
+      if (!doc) return h("span", { class: "ext-link" }, label, " ", h("span", { class: "ext-url", text: `<${href}>` }));
+      return h("button", {
+        type: "button", class: "doc-xref", "data-path": doc.path, "data-anchor": target.anchor || null,
+        onclick: () => follow(doc, target.anchor),
+      }, label);
+    };
     const docButton = (doc) => {
       const name = doc.path.split("/").pop();
       const b = h("button", { type: "button", class: "doc-link", "data-path": doc.path, onclick: () => open(doc) },
@@ -519,10 +598,13 @@ const docsReader = (() => {
         })));
     }
 
-    function open(doc, { focus = true, find = "" } = {}) {
+    function open(doc, { focus = true, find = "", anchor = "" } = {}) {
       current = doc;
       const g = ++generation;
-      shown = renderDocument(doc.text, { renderer, theme: theme(), still: () => g === generation, ui });
+      shown = renderDocument(doc.text, {
+        renderer, theme: theme(), still: () => g === generation, ui,
+        link: (href, label) => docLink(doc, href, label),
+      });
       article.replaceChildren(h("p", { class: "doc-path", id: "doc-path", text: doc.path }), shown.root);
       for (const [path, b] of buttons) {
         if (path === doc.path) b.setAttribute("aria-current", "page");
@@ -539,11 +621,33 @@ const docsReader = (() => {
       article.scrollTop = 0;
       const hit = find ? [...shown.root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, td, th, pre, figcaption")]
         .find((n) => n.textContent.toLowerCase().includes(find.toLowerCase())) : null;
+      const at = headingAt(anchor);
       if (hit) {
         hit.classList.toggle("search-hit", true);
         goTo(hit);
-      } else if (focus) article.focus();
+      } else if (at) goTo(at.node);
+      else if (focus) article.focus();
       return shown;
+    }
+
+    /// The heading of the document shown whose GitHub anchor is `anchor`, if any.
+    function headingAt(anchor) {
+      return anchor ? shown?.outline.find((o) => o.anchor === anchor) ?? null : null;
+    }
+
+    /// Follows a link to `doc` at the heading `anchor` names: another document is drawn first;
+    /// within the one shown, it goes to the heading, or to the document's start.
+    function follow(doc, anchor) {
+      if (doc !== current) {
+        open(doc, { anchor });
+        return;
+      }
+      const at = headingAt(anchor);
+      if (at) goTo(at.node);
+      else {
+        article.scrollTop = 0;
+        article.focus();
+      }
     }
 
     function goTo(node) {
@@ -575,6 +679,9 @@ const docsReader = (() => {
     if (typeof addEventListener === "function") addEventListener("hashchange", redraw);
     osDark?.addEventListener?.("change", redraw);
 
+    // Only the first document is drawn now, its diagrams once the page shows it; each other one
+    // is drawn when it is opened (from the list, a search, a finding or a link in a document),
+    // never all at once.
     if (docs.length) open(docs.find((d) => d.path === "README.md") ?? docs[0], { focus: false });
     return { open, search: (q) => search(docs, q), get current() { return current; }, get shown() { return shown; }, ui };
   }

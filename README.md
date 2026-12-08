@@ -6465,6 +6465,44 @@ Escape clears) and a table of contents per document. The documents come from one
 
 It reads at most 400 documents and 2 MiB, and it doesn't follow symbolic links.
 
+**The form.** Choose the kind of documents and fill in its fields, then press **Show
+documents**. It is the form's only button; **Close** in the dialog's head closes the dialog.
+Each hint sits under its field. At 1024 px wide and more, the labels, fields and button line
+up in one row. This browser remembers the kind of documents you showed last and the
+repository and branch (or `#12`) you read last. The dialog fills them in when it opens again,
+as long as that repository is still linked. A request that failed isn't remembered. A
+repository's own **Documents** button opens on the branch that repository tracks.
+
+**Loading.** As soon as you press **Show documents**, the reader's place shows its progress:
+"Reading the documents…", then "Showing the first of n documents…". Meanwhile the button
+says **Opening…**. Once its frame has loaded, the reader shows and takes the focus. If the
+documents can't be shown, the ones shown before come back with the agent's error, and what
+you typed stays. If you close the dialog first, documents that arrive afterwards are dropped.
+The reader draws the first document at once, and its diagrams once the page has loaded. It
+draws each other document when you open it. Search reads their text without drawing them.
+
+**The reader.** The reader fills the dialog under the form, with its list of documents beside
+the document at 1024 px wide and more. **Review with a model** is a panel beside the reader.
+Its heading collapses it to a narrow rail and opens it again. **Full screen** in the dialog's
+head lets the dialog take the whole window; Escape still closes it. This browser keeps both
+choices.
+
+**Markdown.** In the reader:
+
+- A link inside bold or italic text is a link, so the README's bold **New here?** line links
+  to the get-started guide.
+- A relative link to another document, such as `docs/get-started.md` or
+  `../README.md#internet-p2p`, opens that document in the reader at the heading it names,
+  drawing the document first if needed. Heading names follow GitHub's rule, so
+  `#a-worker-that-cant-build` finds "A worker that can't build". A link within a document
+  goes to its heading. A link to a file that isn't one of the documents (such as `bridge/`)
+  shows its text and its address.
+- The sandbox opens no web address. A web link shows its text, then its address. An autolink
+  such as `<https://iroh.computer>` shows its address once, without the brackets.
+- Table columns are as wide as their words: a cell breaks between words, not inside one, and
+  only a web address in a cell may break. A table wider than the reader scrolls in its own
+  box, which you can focus and scroll from the keyboard.
+
 **Diagrams.** Flowchart, sequence, class, ER, state and C4 diagrams are drawn, and so are use
 case diagrams written as flowcharts with actors (see below). Each diagram has:
 
@@ -6489,7 +6527,8 @@ text never reaches the page itself, except the findings of `review/ai-review.md`
 [Review documents with a model](#review-documents-with-a-model)), which the page shows as
 text to pick from: in the sandbox it is inert JSON data that
 [ui/docs-reader.js](ui/docs-reader.js) draws with [ui/markdown.js](ui/markdown.js), so
-markup stays text and links show their address as text. Mermaid, vendored in
+markup stays text. Links to other documents are buttons, and other links show their address
+as text. Mermaid, vendored in
 [vendor/mermaid/](vendor/mermaid/) (pinned, with its MIT license and how to update it in
 `VENDORED.md`), runs with `securityLevel: "strict"` and without HTML labels. The reader
 cleans its SVG again: no scripts, event handlers, frames, media or links out. A build without
@@ -6531,7 +6570,8 @@ A use case diagram doesn't count as the workflows' activity diagram. The design 
 
 #### Review documents with a model
 
-**Review with a model**, under the Documents view, starts the `review-docs` playbook on all
+**Review with a model…**, in the panel beside the Documents view's reader, starts the
+`review-docs` playbook on all
 the documents or the one you choose. Next you choose the peer and its folder (shared with
 edit access). The peer's model reads the documents with the code and `spec/SPEC.md`, using
 the `design-doc` and `code-review` skills. It writes `review/ai-review.md`:
@@ -6571,7 +6611,7 @@ group once `review/ai-review.md` exists. `proofkin design init` writes an exampl
 each document's findings beside it: severity, place, suggestion and **Go to the section**.
 The tree counts them, and `review/ai-review.md` lists them all with **Open** buttons.
 
-**Improve.** Under the view, the findings are checkboxes (**Pick all** picks every one).
+**Improve.** In the same panel, the findings are checkboxes (**Pick all** picks every one).
 **Improve…** fills in the `improve-docs` playbook in Plan mode with the picked findings and the
 checks of the documents they name (`design:*`, or `spec:*` for the spec), so you can check
 the plan before you start it:
@@ -7412,7 +7452,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (see [Repositories without CI](#repositories-without-ci)).
 - Times show their day when it isn't today ("Yesterday, 9:25 PM", "Nov 18, 9:25 PM").
 - A task's prompt and a team step's text show as Markdown (code spans, bold, italics,
-  links to web addresses, lists, paragraphs; markup in the text stays text). A long prompt
+  links to web addresses, in bold and italics too, autolinks such as `<https://…>` shown
+  without their brackets, lists, paragraphs; markup in the text stays text). A long prompt
   is cut at about four lines
   with a fade until **Show all**.
 - **Write / Preview**: the text boxes whose text shows as Markdown (the chat composer, a

@@ -5,7 +5,8 @@
 // POST /api/documents puts them in a sandbox like the
 // previews' (an opaque origin with no network) and answers its address and the documents'
 // paths: their text never reaches this page, only the sandboxed frame, which draws them with
-// docs-reader.js.
+// docs-reader.js: the first document at once, each other one when it is opened. Until the
+// frame has loaded, the reader's place shows what goes on (#1403).
 // Loaded before app.js; it uses app.js's helpers ($, el, api, state, github…) once the page
 // has started: docsView.init() is called from app.js's init().
 "use strict";
@@ -17,11 +18,70 @@ const docsView = (() => {
   let shown = null;
   /// The folder to suggest to the playbook: the shared folder's or the repository's name.
   let folderHint = null;
+  /// Whether the frame is loading the documents shown: the reader's progress shows in its place
+  /// until it has loaded.
+  let loading = false;
+  /// Where the focus was when the documents arrived: the frame takes it once it has loaded,
+  /// unless it has moved since.
+  let focusWas = null;
+  /// Each Show documents, and each clearing of the view, starts a generation: an answer that
+  /// comes back after another started (the dialog closed, other documents asked for) is dropped.
+  let generation = 0;
+  /// The generation of the last Show documents, whose end puts its button back.
+  let showing = 0;
 
   const dialog = () => $("#docs-dialog");
 
+  /// The last documents shown, kept in this browser: their source's kind, and for a repository
+  /// its name and the branch or pull request typed for it.
+  const LAST_KEYS = { kind: "proofkin-docs-source", repo: "proofkin-docs-repo", at: "proofkin-docs-at" };
+  /// The dialog's layout, kept in this browser: full screen or not, and whether Review with a
+  /// model is open beside the reader or collapsed to a rail.
+  const LAYOUT_KEYS = { full: "proofkin-docs-full", review: "proofkin-docs-review" };
+
+  function lastShown() {
+    return {
+      kind: localStorage.getItem(LAST_KEYS.kind),
+      repo: localStorage.getItem(LAST_KEYS.repo),
+      at: localStorage.getItem(LAST_KEYS.at) ?? "",
+    };
+  }
+
+  function rememberShown(body) {
+    const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
+    localStorage.setItem(LAST_KEYS.kind, kind);
+    if (kind !== "repo") return;
+    localStorage.setItem(LAST_KEYS.repo, body.repo);
+    localStorage.setItem(LAST_KEYS.at, body.pull ? `#${body.pull}` : body.branch ?? "");
+  }
+
   function themeHash() {
     return `#theme=${document.documentElement.dataset.theme === "dark" ? "dark" : "light"}`;
+  }
+
+  /// Full screen: the dialog takes the whole window, so the reader does.
+  function setFull(on) {
+    dialog().classList.toggle("full", on);
+    $("#docs-full").setAttribute("aria-pressed", String(on));
+  }
+
+  function toggleFull() {
+    const on = $("#docs-full").getAttribute("aria-pressed") !== "true";
+    setFull(on);
+    localStorage.setItem(LAYOUT_KEYS.full, on ? "on" : "off");
+  }
+
+  /// Review with a model beside the reader: open, or collapsed to a rail with its toggle only.
+  function setReviewOpen(open) {
+    $("#docs-review").classList.toggle("collapsed", !open);
+    $("#docs-review-toggle").setAttribute("aria-expanded", String(open));
+    $("#docs-review-body").hidden = !open;
+  }
+
+  function toggleReview() {
+    const open = $("#docs-review-toggle").getAttribute("aria-expanded") !== "true";
+    setReviewOpen(open);
+    localStorage.setItem(LAYOUT_KEYS.review, open ? "open" : "closed");
   }
 
   /// "#12" or "12" is a pull request, anything else a branch; empty is the tracked branch.
@@ -60,21 +120,56 @@ const docsView = (() => {
     $("#docs-error").textContent = "";
   }
 
+  /// Fills the form from `preset`; without one, with the last documents shown (their kind, and
+  /// the repository and branch last read) while that repository is still linked.
   function fill(preset) {
     const lists = sources();
+    const presetKind = ["run", "share", "repo", "project"].find((k) => preset[k]);
+    const last = presetKind ? null : lastShown();
+    const lastRepo = last && lists.repo.some(([value]) => value === last.repo) ? last.repo : null;
     options($("#docs-run"), lists.run, preset.run);
     options($("#docs-share"), lists.share, preset.share);
-    options($("#docs-repo"), lists.repo, preset.repo);
+    options($("#docs-repo"), lists.repo, preset.repo ?? lastRepo);
     options($("#docs-project"), lists.project, preset.project);
-    const kind = preset.run ? "run" : preset.share ? "share" : preset.repo ? "repo" : preset.project ? "project"
-      : lists.share.length ? "share" : lists.repo.length ? "repo" : "run";
+    const lastKind = last && Object.hasOwn(lists, last.kind) && lists[last.kind].length ? last.kind : null;
+    const kind = presetKind ?? lastKind
+      ?? (lists.share.length ? "share" : lists.repo.length ? "repo" : "run");
     $("#docs-source").value = kind;
-    $("#docs-at").value = preset.pull ? `#${preset.pull}` : preset.branch ?? "";
+    $("#docs-at").value = preset.pull ? `#${preset.pull}`
+      : preset.branch ?? (lastRepo ? last.at : "");
     showSource();
+  }
+
+  /// The reader's progress, in its place: `text` while the documents are on their way, the frame
+  /// out of sight under it while it loads; none (null) once the frame shows them.
+  function setLoading(text) {
+    const box = $("#docs-loading");
+    box.hidden = !text;
+    $("#docs-loading-text").textContent = text ?? "";
+    const frame = $("#docs-frame");
+    frame.classList.toggle("loading", Boolean(text));
+    if (text) frame.setAttribute("aria-busy", "true");
+    else frame.removeAttribute("aria-busy");
+  }
+
+  /// The frame has loaded its reader, which has drawn the first document: it shows, in place of
+  /// the progress, and takes the focus unless the focus moved while it loaded.
+  function frameLoaded() {
+    if (!loading) return;
+    loading = false;
+    setLoading(null);
+    const frame = $("#docs-frame");
+    const active = document.activeElement;
+    if (dialog().open && (active === focusWas || !active || active === document.body)) frame.focus();
+    focusWas = null;
   }
 
   function clearFrame() {
     url = "";
+    generation += 1;
+    loading = false;
+    focusWas = null;
+    setLoading(null);
     const frame = $("#docs-frame");
     frame.hidden = true;
     frame.removeAttribute("src");
@@ -91,7 +186,7 @@ const docsView = (() => {
 
   const severityClass = { wrong: "danger", missing: "warn", inconsistent: "warn" };
 
-  /// Under the documents: what to review with a model, and the review's findings to pick.
+  /// Beside the documents: what to review with a model, and the review's findings to pick.
   function showReview(res, kind, value) {
     shown = {
       documents: res.documents ?? [],
@@ -212,24 +307,38 @@ const docsView = (() => {
     submit.disabled = true;
     submit.textContent = "Opening…";
     $("#docs-status").textContent = "";
+    const ticket = ++generation;
+    showing = ticket;
+    // The reader says what goes on at once, in its place: reading the documents can take a while.
+    loading = false;
+    setLoading("Reading the documents…");
     try {
       const res = await api("/api/documents", { method: "POST", body: JSON.stringify(body) });
+      if (ticket !== generation) return;
       url = res.url;
       const frame = $("#docs-frame");
+      const n = res.documents.length;
       frame.title = `Documents of ${res.source}`;
+      // The reader draws the first document, and each other one only when it is opened.
+      setLoading(n > 1 ? `Showing the first of ${n} documents…` : "Showing the document…");
+      loading = true;
+      focusWas = document.activeElement;
       frame.src = url + themeHash();
       frame.hidden = false;
       $("#docs-tab").hidden = false;
-      $("#docs-status").textContent =
-        `${res.documents.length} document${res.documents.length === 1 ? "" : "s"} of ${res.source}`;
+      $("#docs-status").textContent = `${n} document${n === 1 ? "" : "s"} of ${res.source}`;
       const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
       showReview(res, kind, body[kind]);
-      frame.focus();
+      rememberShown(body);
     } catch (err) {
+      if (ticket !== generation) return;
+      setLoading(null);
       error.textContent = err.message;
     } finally {
-      submit.disabled = false;
-      submit.textContent = "Show documents";
+      if (ticket === showing) {
+        submit.disabled = false;
+        submit.textContent = "Show documents";
+      }
     }
   }
 
@@ -255,9 +364,13 @@ const docsView = (() => {
     $("#docs-open").addEventListener("click", (e) => open({}, e.currentTarget));
     $("#docs-form").addEventListener("submit", show);
     $("#docs-source").addEventListener("change", showSource);
-    $("#docs-cancel").addEventListener("click", () => dialog().close());
     $("#docs-close").addEventListener("click", () => dialog().close());
+    $("#docs-full").addEventListener("click", toggleFull);
+    $("#docs-review-toggle").addEventListener("click", toggleReview);
+    setFull(localStorage.getItem(LAYOUT_KEYS.full) === "on");
+    setReviewOpen(localStorage.getItem(LAYOUT_KEYS.review) !== "closed");
     $("#docs-tab").addEventListener("click", openTab);
+    $("#docs-frame").addEventListener("load", frameLoaded);
     $("#docs-review-start").addEventListener("click", reviewWithModel);
     $("#docs-improve").addEventListener("click", improve);
     $("#docs-findings-all").addEventListener("click", pickAll);
