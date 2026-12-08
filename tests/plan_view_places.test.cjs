@@ -13,14 +13,29 @@
 // - `live`: View graph is drawn again as the run changes, its cards, strip, Timeline and table
 //   alike, keeping the view chosen, the parts opened and the focus;
 // - `playbook`: a playbook's View graph draws the plan view of its plan, with no status;
-// - `run`: an evidence run's report draws the plan view of its steps, with how each ended.
+// - `run`: an evidence run's report draws the plan view of its steps, with how each ended;
+// - `room`: plan 698's shape in a 1024 × 768 window, as View graph opens it (its first step
+//   focused, that step's implied arrows listed under the drawing, in the canvas): the graph's
+//   viewport takes at least 55% of the dialog's height, and so do the Timeline and the table,
+//   under a compact strip and the tools, and no paragraph that explains the view shows until
+//   How to read this is opened. The fake page lays nothing out, so the case measures heights as
+//   ui/app.css lays the dialog out (see "heights" below): each box from its rules, text at a
+//   fixed width per character;
+// - `help`: How to read this opens and closes what explains the view, which still describes
+//   its drawing to screen readers (aria-describedby), open or closed;
+// - `table`: plan 698's table (19 steps in three parts, 13 running after the step whose work
+//   they apply, none setting a model) in a 1024 × 768 window: one Depends on column for what a
+//   step runs after and applies, no Model column until a step sets a model, and no wider than
+//   its box, so it doesn't scroll sideways. The fake page lays nothing out, so the case measures
+//   the table's least width as a browser lays a table out (see "a table's width" below): each
+//   column as wide as its widest cell's longest run of text that can't wrap.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { app, loadApp, statement } = require("./app-loader.cjs");
-const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, Text, document, $, fire, mount } = require("./fake-page.cjs");
 
 const root = path.join(__dirname, "..");
 const ui = path.join(root, "ui");
@@ -178,26 +193,479 @@ function specificity(sel) {
   return ids * 10000 + classes * 100 + tags;
 }
 
-/// The value ui/app.css gives property `prop` (one that isn't inherited) on `el`: that of the
-/// most specific rule matching it, the last of equal ones; null where none sets it. The fake page
-/// reads no states (:hover) nor child or sibling combinators: a rule with one doesn't apply here.
-function cssOf(el, prop) {
-  let best = null;
+/// RULES' declarations by property: each selector setting it, ranked ([specificity, order]),
+/// with the tag, id and classes its last compound needs, which rule out most elements at once.
+const BY_PROP = (() => {
+  const index = new Map();
   RULES.forEach((rule, order) => {
-    const value = rule.declarations.get(prop);
-    if (value == null) return;
     for (const sel of rule.selectors) {
-      let hit = false;
-      try {
-        hit = el.matches(sel);
-      } catch {
-        hit = false;
+      const last = sel.replace(/:not\([^)]*\)|\[[^\]]*\]/g, "").split(/[\s>+~]+/).filter(Boolean).at(-1) ?? "";
+      const need = {
+        tag: /^[a-z][\w-]*/i.exec(last)?.[0].toLowerCase() ?? null,
+        id: /#([\w-]+)/.exec(last)?.[1] ?? null,
+        classes: [...last.matchAll(/\.([\w-]+)/g)].map((m) => m[1]),
+      };
+      for (const [prop, value] of rule.declarations) {
+        if (!index.has(prop)) index.set(prop, []);
+        index.get(prop).push({ sel, rank: [specificity(sel), order], value, ...need });
       }
-      const rank = [specificity(sel), order];
-      if (hit && (!best || rank[0] > best.rank[0] || (rank[0] === best.rank[0] && rank[1] >= best.rank[1]))) best = { rank, value };
     }
   });
-  return best?.value ?? null;
+  return index;
+})();
+/// What ruleOf found, by property and by what a selector's match depends on (signature).
+const found = new Map();
+/// What a selector's match on `el` depends on: the tag, attributes and checked state of it and
+/// of each element it is in.
+function signature(el) {
+  const parts = [];
+  for (let n = el; n instanceof Element; n = n.parentNode) parts.push(`${n.localName}${n.checked ? ":checked" : ""}[${[...n.attrs].join("|")}]`);
+  return parts.join(" < ");
+}
+
+/// The rule of ui/app.css that gives property `prop` (one that isn't inherited) its value on
+/// `el`: the most specific rule matching it, the last of equal ones, as { value, rank }; null
+/// where none sets it. The fake page reads no states (:hover) nor child or sibling combinators:
+/// a rule with one doesn't apply here.
+function ruleOf(el, prop) {
+  const key = `${prop} ${signature(el)}`;
+  if (found.has(key)) return found.get(key);
+  const classes = new Set(el.className.split(/\s+/));
+  let best = null;
+  for (const r of BY_PROP.get(prop) ?? []) {
+    if ((r.tag && r.tag !== el.localName) || (r.id && r.id !== el.id) || r.classes.some((c) => !classes.has(c))) continue;
+    let hit = false;
+    try {
+      hit = el.matches(r.sel);
+    } catch {
+      hit = false;
+    }
+    if (hit && (!best || wins(r.rank, best.rank))) best = { rank: r.rank, value: r.value };
+  }
+  found.set(key, best);
+  return best;
+}
+
+/// Whether a declaration ranked `a` ([specificity, order]) wins over one ranked `b`: it is more
+/// specific, or as specific and later.
+const wins = (a, b) => a[0] > b[0] || (a[0] === b[0] && a[1] >= b[1]);
+
+/// The value ui/app.css gives property `prop` (one that isn't inherited) on `el`, as ruleOf
+/// finds it; null where none sets it.
+const cssOf = (el, prop) => ruleOf(el, prop)?.value ?? null;
+
+// ---------- heights, as ui/app.css lays the dialog out ----------
+
+// The fake page lays nothing out, so the cases measure the dialog as ui/app.css lays it out, in
+// a window wider than 900 px (where none of its @media blocks touches the dialog), the dialog
+// no larger than a browser keeps a modal one (dialogSize), all boxes sized border to border (its
+// `*` rule): each box's padding, border, margins, height and min-height from its rules (a % of
+// the box it is in, vh and vw of the window), with the browser's own margins (a paragraph's and
+// a list's 1em above and under); flex columns, and blocks, one under another with their gap,
+// where the item that grows (flex: 1) takes the room the others leave; flex rows and grids side
+// by side, onto lines where they wrap; and text at the fixed width per character the plan graph
+// measures with here (planGraph.measure), on lines of its font size times its line height (the
+// page's 1.5). That width (0.6 of the font size) is wider than most fonts set text, so the model
+// errs toward less room for the view.
+
+const G = vm.runInContext("planGraph", sandbox);
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+/// The page's font: its size and its line height (body's font: 14px/1.5).
+const PAGE_FONT = (() => {
+  const font = RULES.find((r) => r.selectors.includes("body") && r.declarations.has("font")).declarations.get("font");
+  const [, size, line] = /([\d.]+)px\/([\d.]+)/.exec(font);
+  return { size: Number(size), line: Number(line) };
+})();
+
+/// `text` cut at each `sep` that isn't in parentheses, each part trimmed.
+function cut(text, sep) {
+  const parts = [""];
+  let depth = 0;
+  for (const ch of text) {
+    depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+    if (ch === sep && !depth) parts.push("");
+    else parts[parts.length - 1] += ch;
+  }
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/// CSS length `value` in CSS pixels: px, em (of `em`), % (of `of`), vh and vw (of the window
+/// `win`: { vw, vh }), and calc(), min(), max() and clamp() of them; null for auto, none and
+/// what it can't work out (a % of nothing known).
+function length(value, { win = null, em = PAGE_FONT.size, of = null } = {}) {
+  const v = String(value ?? "").replace(/!important$/, "").trim();
+  const call = /^(calc|min|max|clamp)\((.*)\)$/s.exec(v);
+  if (call) {
+    const parts = cut(call[2], call[1] === "calc" ? " " : ",");
+    const each = (p) => length(p, { win, em, of });
+    if (call[1] === "calc") {
+      let total = each(parts[0]);
+      for (let i = 1; i < parts.length && total != null; i += 2) {
+        const term = each(parts[i + 1]);
+        total = term == null ? null : total + (parts[i] === "-" ? -term : term);
+      }
+      return total;
+    }
+    const args = parts.map(each);
+    if (args.some((a) => a == null)) return null;
+    if (call[1] === "clamp") return Math.min(Math.max(args[0], args[1]), args[2]);
+    return call[1] === "min" ? Math.min(...args) : Math.max(...args);
+  }
+  const m = /^(-?[\d.]+)(px|em|%|vh|vw)?$/.exec(v);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (m[2] === "em") return n * em;
+  if (m[2] === "%") return of == null ? null : (n * of) / 100;
+  if (m[2] === "vh" || m[2] === "vw") return win ? (n * win[m[2]]) / 100 : null;
+  return n;
+}
+
+/// What `get(n)` gives for the nearest of `el` and the elements it is in that it gives
+/// something for (an inherited property's value).
+function inherited(el, get) {
+  for (let n = el; n instanceof Element; n = n.parentNode) {
+    const v = get(n);
+    if (v != null) return v;
+  }
+  return null;
+}
+
+/// `el`'s font size in CSS pixels: its own, else that of what it is in (from a font-size, or a
+/// font that says one).
+const fontSize = (el) => inherited(el, (n) => length(cssOf(n, "font-size")) ?? length(/[\d.]+px/.exec(cssOf(n, "font") ?? "")?.[0]))
+  ?? PAGE_FONT.size;
+/// The height of a line of `el`'s text: its line height, a number of times its font size or a
+/// length, its own or that of what it is in (the page's 1.5 times its font size).
+function lineHeight(el) {
+  const v = inherited(el, (n) => cssOf(n, "line-height") ?? /px\/([\d.]+)/.exec(cssOf(n, "font") ?? "")?.[1] ?? null);
+  return /^[\d.]+$/.test(v ?? "") ? Number(v) * fontSize(el) : length(v) ?? PAGE_FONT.line * fontSize(el);
+}
+const mono = (el) => (inherited(el, (n) => cssOf(n, "font-family")) ?? "").includes("--mono");
+const nowrap = (el) => inherited(el, (n) => cssOf(n, "white-space")) === "nowrap";
+/// How wide text node `t` is on one line, in its font, as the plan graph measures it here.
+const textWidth = (t) => G.measure(t.data.replace(/\s+/g, " "), { size: fontSize(t.parentNode), weight: 400, mono: mono(t.parentNode) });
+
+const BLOCK_TAGS = new Set(["div", "p", "ul", "ol", "section", "h1", "h2", "h3", "h4", "dialog", "form", "table", "aside"]);
+/// How `el` is displayed: as its rules say, else as its tag is (a block, a list item, inline).
+const displayOf = (el) => (cssOf(el, "display") ?? (BLOCK_TAGS.has(el.localName) ? "block" : el.localName === "li" ? "list-item" : "inline"))
+  .replace(/\s*!important$/, "");
+/// What `el` lays out in its flow: its elements that show (neither hidden, nor not displayed,
+/// nor placed out of the flow), and its text with words in it.
+const itemsOf = (el) => el.childNodes.filter((n) => (n instanceof Text ? /\S/.test(n.data)
+  : !n.hidden && displayOf(n) !== "none" && !/^(absolute|fixed)/.test(cssOf(n, "position") ?? "")));
+
+/// A shorthand's values for the four sides (top, right, bottom, left), as CSS spreads one, two,
+/// three or four of them.
+function spread(value) {
+  const [a, b = a, c = a, d = b] = value.trim().split(/\s+/);
+  return [a, b, c, d];
+}
+
+/// `el`'s padding or margin (`prop`) on its four sides (top, right, bottom, left) in CSS
+/// pixels: its shorthand's, each side's own over it where a rule as specific or later says
+/// one; else the browser's own (a paragraph's and a list's margin of 1em above and under, a
+/// list's padding of 40px on its left). auto is 0.
+function sides(el, prop) {
+  const em = fontSize(el);
+  const list = ["ul", "ol"].includes(el.localName);
+  const browser = prop === "margin" ? (list || el.localName === "p" ? [em, 0, em, 0] : [0, 0, 0, 0]) : [0, 0, 0, list ? 40 : 0];
+  const all = ruleOf(el, prop);
+  const out = all ? spread(all.value).map((v) => length(v, { em }) ?? 0) : browser;
+  ["top", "right", "bottom", "left"].forEach((side, i) => {
+    const one = ruleOf(el, `${prop}-${side}`);
+    if (one && (!all || wins(one.rank, all.rank))) out[i] = length(one.value, { em }) ?? 0;
+  });
+  return out;
+}
+
+/// The width of `el`'s border on its four sides (top, right, bottom, left), from its border or
+/// each side's own.
+function borders(el) {
+  const width = (v) => (/^(none|0)\b/.test(v.trim()) ? 0 : length(/-?[\d.]+px/.exec(v)?.[0]) ?? 0);
+  const all = ruleOf(el, "border");
+  const out = [0, 0, 0, 0].map(() => (all ? width(all.value) : 0));
+  ["top", "right", "bottom", "left"].forEach((side, i) => {
+    const one = ruleOf(el, `border-${side}`);
+    if (one && (!all || wins(one.rank, all.rank))) out[i] = width(one.value);
+  });
+  return out;
+}
+
+const marginsX = (el) => sides(el, "margin")[1] + sides(el, "margin")[3];
+const marginsY = (el) => sides(el, "margin")[0] + sides(el, "margin")[2];
+
+/// The gaps of flex or grid box `el`: [between its lines, between its items].
+function gapsOf(el) {
+  if (!/flex|grid/.test(displayOf(el))) return [0, 0];
+  const [row, column = row] = (cssOf(el, "gap") ?? "0").split(/\s+/).map((v) => length(v) ?? 0);
+  return [row, column];
+}
+
+/// How `el` lays out what it holds: an svg is as large as its rules make it ("fixed"); a flex
+/// box is a "column" or a "row"; a grid, a "grid"; a box of blocks only, a "column" of them;
+/// any other, text and the boxes in its lines ("inline").
+function layoutOf(el) {
+  if (el.localName === "svg") return "fixed";
+  const display = displayOf(el);
+  if (/flex/.test(display)) return /^column/.test(cssOf(el, "flex-direction") ?? "") ? "column" : "row";
+  if (/grid/.test(display)) return "grid";
+  const items = itemsOf(el);
+  const blocks = items.every((n) => n instanceof Element && /^(block|flex|grid|list-item|table)$/.test(displayOf(n)));
+  return items.length && blocks ? "column" : "inline";
+}
+
+/// The width `n` takes on one line (its max-content width), border to border: its own width,
+/// else what it holds side by side (the widest of a column's), its padding and border, at
+/// least its min-width.
+function widthOf(n) {
+  if (n instanceof Text) return textWidth(n);
+  const own = length(cssOf(n, "width"));
+  if (own != null) return own;
+  const [, pr, , pl] = sides(n, "padding");
+  const [, br, , bl] = borders(n);
+  const items = itemsOf(n);
+  const widths = items.map(outerWidth);
+  const content = layoutOf(n) === "column" ? Math.max(0, ...widths) : sum(widths) + gapsOf(n)[1] * Math.max(0, items.length - 1);
+  return Math.max(length(cssOf(n, "min-width")) ?? 0, content + pl + pr + bl + br);
+}
+const outerWidth = (n) => (n instanceof Text ? textWidth(n) : widthOf(n) + marginsX(n));
+
+/// `el` laid out `w` px wide, border to border: its height (its own, else what it holds, as
+/// layoutOf lays it out, with its padding and border, at least its min-height) and how many
+/// lines (or rows) its items take.
+function layOut(el, w) {
+  const own = length(cssOf(el, "height"));
+  if (own != null) return { height: own, lines: 1 };
+  const [pt, pr, pb, pl] = sides(el, "padding");
+  const [bt, br, bb, bl] = borders(el);
+  const inner = Math.max(0, w - pl - pr - bl - br);
+  const items = itemsOf(el);
+  const [rowGap, columnGap] = gapsOf(el);
+  let content = { height: 0, lines: 0 };
+  const layout = layoutOf(el);
+  if (layout === "column") {
+    content = { height: sum(items.map((n) => outerHeight(n, inner))) + rowGap * Math.max(0, items.length - 1), lines: items.length };
+  } else if (layout === "row") content = rowOf(el, items, inner, columnGap, rowGap);
+  else if (layout === "grid") content = gridOf(el, items, inner, columnGap, rowGap);
+  else if (layout === "inline") content = textOf(el, items, inner);
+  return { height: Math.max(length(cssOf(el, "min-height")) ?? 0, content.height + pt + pb + bt + bb), lines: content.lines };
+}
+/// The height `n` takes `w` px wide, its margins with it (text: its lines).
+const outerHeight = (n, w) => (n instanceof Text ? textLines(n, w) * lineHeight(n.parentNode) : layOut(n, w - marginsX(n)).height + marginsY(n));
+const textLines = (t, w) => (nowrap(t.parentNode) ? 1 : Math.max(1, Math.ceil(textWidth(t) / Math.max(1, w))));
+
+/// A flex row's items side by side at their own widths: onto lines `w` px wide where it wraps
+/// (an item wider than a line takes one line, wrapping its own text), else on one line, where
+/// its text gives up the width the other items need.
+function rowOf(el, items, w, columnGap, rowGap) {
+  let widths = items.map(outerWidth);
+  if (cssOf(el, "flex-wrap") !== "wrap") {
+    const gaps = columnGap * Math.max(0, items.length - 1);
+    const boxes = sum(widths.filter((_, i) => !(items[i] instanceof Text))) + gaps;
+    const texts = items.filter((n) => n instanceof Text).length;
+    if (texts && sum(widths) + gaps > w) widths = items.map((n, i) => (n instanceof Text ? Math.max(0, w - boxes) / texts : widths[i]));
+    return { height: Math.max(0, ...items.map((n, i) => outerHeight(n, widths[i]))), lines: items.length ? 1 : 0 };
+  }
+  const lines = [];
+  items.forEach((n, i) => {
+    const width = Math.min(widths[i], w);
+    const line = lines.at(-1);
+    if (line && line.width + columnGap + width <= w) {
+      line.width += columnGap + width;
+      line.height = Math.max(line.height, outerHeight(n, width));
+    } else lines.push({ width, height: outerHeight(n, width) });
+  });
+  return { height: sum(lines.map((l) => l.height)) + rowGap * Math.max(0, lines.length - 1), lines: lines.length };
+}
+
+/// A grid's items, a row at a time: all in one row where they flow into columns
+/// (grid-auto-flow: column), else as many to a row as its columns' least width (the minmax(Npx,
+/// …) of an auto-fit or auto-fill repeat) lets fit in `w` px.
+function gridOf(el, items, w, columnGap, rowGap) {
+  if (!items.length) return { height: 0, lines: 0 };
+  let perRow = items.length;
+  if (cssOf(el, "grid-auto-flow") !== "column") {
+    const least = /repeat\(auto-(?:fit|fill),\s*minmax\(([\d.]+)px/.exec(cssOf(el, "grid-template-columns") ?? "");
+    perRow = least ? Math.max(1, Math.floor((w + columnGap) / (Number(least[1]) + columnGap))) : 1;
+  }
+  const rows = Math.ceil(items.length / perRow);
+  const tallest = Math.max(...items.map((n) => outerHeight(n, Math.min(outerWidth(n), w))));
+  return { height: rows * tallest + rowGap * (rows - 1), lines: rows };
+}
+
+/// Text and the boxes in its lines: as many lines as their width over `w` (one where it doesn't
+/// wrap), each as tall as its line height or its tallest box.
+function textOf(el, items, w) {
+  if (!items.length) return { height: 0, lines: 0 };
+  const lines = nowrap(el) ? 1 : Math.max(1, Math.ceil(sum(items.map(outerWidth)) / Math.max(1, w)));
+  const boxes = items.filter((n) => n instanceof Element).map((n) => outerHeight(n, Math.min(outerWidth(n), w)));
+  return { height: lines * Math.max(lineHeight(el), ...boxes), lines };
+}
+
+/// Whether flex item `el` grows, taking the room its column's other items leave (flex: 1).
+const grows = (el) => Number((cssOf(el, "flex") ?? cssOf(el, "flex-grow") ?? "0").split(/\s+/)[0]) > 0;
+
+/// The width and height of modal dialog `dialog` open in window `win` ({ vw, vh, bar }, `bar`
+/// the width the page's scroll bar takes where the page scrolls), border to border: its own, no
+/// more than its max-width and max-height, which are the browser's own for a modal dialog where
+/// ui/app.css sets none (dialog:modal: 6px and 2em less than the window, the page's scroll bar
+/// left out, while vw counts it).
+function dialogSize(dialog, win) {
+  const em = fontSize(dialog);
+  const [width, height] = [["width", win.vw - (win.bar ?? 0)], ["height", win.vh]].map(([prop, room]) => {
+    const max = cssOf(dialog, `max-${prop}`);
+    const most = max == null ? room - 6 - 2 * em : length(max, { win, em, of: room }) ?? Infinity;
+    return Math.min(length(cssOf(dialog, prop), { win, em, of: room }), most);
+  });
+  return { width, height };
+}
+
+/// The boxes from `dialog` down to `el` (`el` last, the dialog not), each with its width border
+/// to border in the dialog open in window `win`: the dialog's own, then each box's in the one
+/// it is in, less that one's padding and border and its own margins.
+function pathIn(dialog, el, win) {
+  const path = [];
+  for (let n = el; n !== dialog; n = n.parentNode) path.unshift(n);
+  let w = dialogSize(dialog, win).width;
+  let box = dialog;
+  return path.map((n) => {
+    const [, pr, , pl] = sides(box, "padding");
+    const [, br, , bl] = borders(box);
+    w = w - pl - pr - bl - br - marginsX(n);
+    box = n;
+    return { el: n, width: w };
+  });
+}
+/// `el`'s width border to border in `dialog`, open in window `win`.
+const widthIn = (dialog, el, win) => pathIn(dialog, el, win).at(-1).width;
+
+/// The height ui/app.css gives `el` in `dialog`, open in window `win`, border to border: the
+/// dialog's own, then at each box down to `el` its own height (a % of the box it is in), or, in
+/// a flex column, for the item that grows, the room its other items and its gaps leave; at least
+/// its min-height.
+function heightIn(dialog, el, win) {
+  let box = dialog;
+  let h = dialogSize(dialog, win).height;
+  for (const { el: n, width } of pathIn(dialog, el, win)) {
+    const [pt, , pb] = sides(box, "padding");
+    const [bt, , bb] = borders(box);
+    const inner = h - pt - pb - bt - bb;
+    let height = length(cssOf(n, "height"), { win, of: inner });
+    if (height == null) {
+      assert.ok(layoutOf(box) === "column" && grows(n), `${n.className || n.id} grows in the column it is in`);
+      const others = itemsOf(box).filter((m) => m !== n);
+      const across = width + marginsX(n);
+      height = inner - sum(others.map((m) => outerHeight(m, across))) - gapsOf(box)[0] * others.length - marginsY(n);
+    }
+    h = Math.max(length(cssOf(n, "min-height"), { win }) ?? 0, height);
+    box = n;
+  }
+  return h;
+}
+
+/// Whether `el` shows in the open dialog it is in: neither it nor a box it is in is hidden or
+/// not displayed.
+function shows(el) {
+  for (let n = el; n instanceof Element; n = n.parentNode) {
+    if (n.hidden || displayOf(n) === "none") return false;
+    if (n.localName === "dialog") return n.open;
+  }
+  return false;
+}
+/// The words of `n` that show.
+const shownText = (n) => (n instanceof Text ? n.data : shows(n) ? n.childNodes.map(shownText).join("") : "");
+
+// ---------- a table's width, as the browser lays it out ----------
+
+// A table as wide as its box (width: 100%) is wider, and its box scrolls sideways, only where its
+// columns need more room: each column is as wide as the least width (min-content) of its widest
+// cell, and the table, with border-spacing 0, as wide as its columns side by side. A cell's least
+// width is its padding and border around the widest run of its content that no line can break,
+// at least its min-width. Text runs whole where it doesn't wrap (white-space: nowrap); elsewhere
+// a line may break at a space, and anywhere in a word where overflow-wrap is anywhere. A box in a
+// line (a button, an icon) joins the run it is in; a flex row that doesn't wrap holds its items
+// side by side, each at its least width, with its gaps. Text is at the fixed width per character
+// the heights above use, wider than a browser's fonts, so the model errs toward a wider table.
+
+/// How wide a classic scroll bar is, as Windows draws one: a box that scrolls down gives it that
+/// much of its width (an overlay scroll bar takes none).
+const SCROLL_BAR = 17;
+
+/// Whether `n` is in the flow of the box it is in: text, or an element that shows and isn't
+/// placed out of the flow.
+const inFlow = (n) => n instanceof Text
+  || (!n.hidden && displayOf(n) !== "none" && !/^(absolute|fixed)/.test(cssOf(n, "position") ?? ""));
+
+/// The least width of element `el` (its min-content width), border to border: its own width,
+/// else its padding and border around what it holds as narrow as its layout lets it be, at least
+/// its min-width.
+function leastWidth(el) {
+  const em = fontSize(el);
+  const own = length(cssOf(el, "width"), { em });
+  if (own != null) return own;
+  const [, pr, , pl] = sides(el, "padding");
+  const [, br, , bl] = borders(el);
+  const items = itemsOf(el);
+  const outer = (n) => (n instanceof Text ? widestRun(el, [n]) : leastWidth(n) + marginsX(n));
+  const layout = layoutOf(el);
+  let content;
+  if (layout === "row" && cssOf(el, "flex-wrap") !== "wrap") {
+    content = sum(items.map(outer)) + gapsOf(el)[1] * Math.max(0, items.length - 1);
+  } else if (layout === "inline") content = widestRun(el);
+  else content = Math.max(0, ...items.map(outer));
+  return Math.max(length(cssOf(el, "min-width"), { em }) ?? 0, content + pl + pr + bl + br);
+}
+
+/// The widest run of `nodes` (by default all of `box`'s own), in `box`'s lines, that no line can
+/// break: a line breaks at a space where the text wraps (the space hangs at its end), and
+/// anywhere where overflow-wrap is anywhere; a box in a line (a button, an svg) joins the run
+/// it is in, and a block stands on its own.
+function widestRun(box, nodes = box.childNodes) {
+  let widest = 0;
+  let run = 0;
+  const end = () => {
+    widest = Math.max(widest, run);
+    run = 0;
+  };
+  const walk = (parent, list) => {
+    for (const n of list.filter(inFlow)) {
+      if (n instanceof Text) {
+        const wraps = !nowrap(parent);
+        const anywhere = wraps && inherited(parent, (m) => cssOf(m, "overflow-wrap")) === "anywhere";
+        const font = { size: fontSize(parent), weight: 400, mono: mono(parent) };
+        for (const ch of n.data.replace(/\s+/g, " ")) {
+          if (wraps && ch === " ") {
+            end();
+            continue;
+          }
+          run += G.measure(ch, font);
+          if (anywhere) end();
+        }
+      } else if (n.localName === "svg" || /^inline-/.test(displayOf(n))) run += leastWidth(n) + marginsX(n);
+      else if (displayOf(n) === "inline") walk(n, n.childNodes);
+      else {
+        end();
+        widest = Math.max(widest, leastWidth(n) + marginsX(n));
+      }
+    }
+  };
+  walk(box, nodes);
+  end();
+  return widest;
+}
+
+/// Table `table`'s least width, border to border, and each of its columns': as wide as the least
+/// width of its widest cell, side by side (border-spacing 0).
+function tableLeast(table) {
+  const columns = [];
+  for (const row of table.querySelectorAll("tr")) {
+    row.children.forEach((cell, i) => {
+      columns[i] = Math.max(columns[i] ?? 0, leastWidth(cell));
+    });
+  }
+  const [, pr, , pl] = sides(table, "padding");
+  const [, br, , bl] = borders(table);
+  return { columns, width: sum(columns) + pl + pr + bl + br };
 }
 
 // ---------- plans ----------
@@ -226,6 +694,96 @@ function running(plan = 7, first = 10) {
     step(plan, first + 3, "docs", "waiting", { after: ["ship-1"] }),
     step(plan, first + 4, "ship-2", "waiting", { after: ["docs"], pull_request: true }),
   ];
+}
+
+/// Plan 698's shape (as tests/plan_layout.test.cjs and tests/plan_graph.test.cjs have it): 19
+/// steps in three parts, each ending in a pull request step.
+const PLAN_698 = [
+  "layout Lay out the plan view",
+  "layout-check after layout apply=layout Check the layout",
+  "layout-review after layout-check,layout Review the layout",
+  "layout-fix after layout-review apply=layout Fix what the review found",
+  "layout-docs after layout-fix Document the layout",
+  "layout-signoff after layout-docs approve Sign off the layout",
+  "layout-pr after layout-signoff pr Open the layout's pull request",
+  "draw after layout-pr Draw the plan view",
+  "draw-check after draw apply=draw Check the drawing",
+  "draw-review after draw-check Review the drawing",
+  "draw-fix after draw-review apply=draw Fix what the review found",
+  "draw-signoff after draw-fix approve Sign off the drawing",
+  "draw-pr after draw-signoff pr Open the drawing's pull request",
+  "wire after draw-pr Wire the view into the page",
+  "wire-docs after draw-pr Write the user guide",
+  "wire-check after wire,wire-docs apply=wire Check the page",
+  "wire-review after wire-check Review the page",
+  "wire-signoff after wire-review approve Sign off the page",
+  "wire-pr after wire-signoff pr Open the page's pull request",
+];
+
+/// Plan 698 under way, its steps as GET /api/tasks gives them (tasks 100 on): part 1's first
+/// two steps done on w1 and its review running there, the others waiting; `waits`, its plan's
+/// wait: lines, and `lines`, its steps (PLAN_698's by default).
+function plan698(waits = [], lines = PLAN_698) {
+  return lines.map((line, i) => {
+    const [name, ...words] = line.split(" ");
+    const more = { after: [], plan_run: { started_ms: ago(50), waits } };
+    const title = [];
+    for (let k = 0; k < words.length; k += 1) {
+      if (words[k] === "after") more.after = words[++k].split(",");
+      else if (words[k].startsWith("apply=")) more.shape = { apply: words[k].slice("apply=".length) };
+      else if (words[k] === "approve") Object.assign(more, { approval: true, target: "@me" });
+      else if (words[k] === "pr") more.pull_request = true;
+      else title.push(words[k]);
+    }
+    const status = i < 2 ? "done" : i === 2 ? "running" : "waiting";
+    if (status === "done") Object.assign(more, { finished_ms: ago(40 - 5 * i), card: { peer: "w1", started_ms: ago(50 - 5 * i) } });
+    if (status === "running") Object.assign(more, { progress: { phase: "running", text: "reading the layout" }, card: { peer: "w1", started_ms: ago(30) } });
+    return step(698, 100 + i, name, status, { ...more, prompt: `${title.join(" ")}.` });
+  });
+}
+
+/// Plan 698's steps as its table showed them (#1539): 19 in three parts, each ending in a pull
+/// request step; 13 of them run after the step whose work they apply, and none sets a model.
+const PLAN_698_TABLE = [
+  "account Add the account settings page",
+  "account-tests after account apply=account Test the account page",
+  "account-review after account-tests apply=account-tests Review the account page",
+  "account-fixes after account-review apply=account-review Fix what the review found",
+  "account-docs after account-fixes apply=account-fixes Document the account page",
+  "account-polish after account-docs apply=account-docs Polish the account page",
+  "account-pr after account-polish pr Open the account page's pull request",
+  "billing after account-pr Add billing to the account page",
+  "billing-tests after billing apply=billing Test billing",
+  "billing-review after billing-tests apply=billing-tests Review billing",
+  "billing-fixes after billing-review apply=billing-review Fix what the review found",
+  "billing-docs after billing-fixes apply=billing-fixes Document billing",
+  "billing-pr after billing-docs pr Open billing's pull request",
+  "invoices after billing-pr Add invoices to the account page",
+  "invoices-tests after invoices apply=invoices Test the invoices",
+  "invoices-review after invoices-tests apply=invoices-tests Review the invoices",
+  "invoices-fixes after invoices-review apply=invoices-review Fix what the review found",
+  "invoices-docs after invoices-fixes apply=invoices-fixes Document the invoices",
+  "invoices-pr after invoices-docs pr Open the invoices' pull request",
+];
+
+/// The peer plan 698's steps run on in its table: a machine's name, as long as many are.
+const PEER = "dev-desktop-07";
+
+/// Plan 698 under way as its table showed it (tasks 100 on), each step on PEER: part 1's first
+/// two steps done and its review running, the others waiting; each step but the pull request
+/// steps with its checks, and each part's first step with its issue.
+function table698() {
+  let issue = 1540;
+  return plan698([], PLAN_698_TABLE).map((t) => {
+    const first = !t.shape?.apply && !t.pull_request;
+    return {
+      ...t,
+      target: PEER,
+      card: t.card && { ...t.card, peer: PEER },
+      shape: t.pull_request ? t.shape : { ...t.shape, checks: ["fmt", "clippy", "changed"] },
+      ...(first ? { issue: { number: ++issue, url: `https://github.com/o/r/issues/${issue}` } } : {}),
+    };
+  });
 }
 
 /// Tasks shows `tasks`, as the page draws it on each change.
@@ -590,7 +1148,226 @@ async function runCases() {
   $("#run-dialog").close();
 }
 
-const sections = { editor: editorCases, dialog: dialogCases, live: liveCases, playbook: playbookCases, run: runCases };
+/// The button of the view in `box` that opens and closes How to read this.
+const helpIn = (box) => box.querySelectorAll(".pg-tools button").find((b) => b.textContent === "How to read this");
+/// How each of the view's explanations begins: what it shows, what each card says, its keys.
+const EXPLAINED = ["Each step is a card", "Each step: its name", "Tab moves through the steps"];
+/// `px` of `of` px, and how much of it that is.
+const share = (px, of) => `${Math.round(px)} px of ${of} (${Math.round((100 * px) / of)}%)`;
+
+async function roomCases() {
+  // Plan 698 runs, its graph open in a window of 1024 × 768 px. The page scrolls in a window
+  // this narrow (ui/app.css's @media (max-width: 1180px)), its scroll bar taking 17 px, and a
+  // browser keeps a modal dialog 6px and 2em narrower than what is left: the dialog is 973 px
+  // wide (its rule says 992) and 704 px tall (as tall as a dialog may be), and the graph is laid
+  // out for its box's width.
+  const dialog = $("#graph-dialog");
+  const box = $("#graph-dialog-graph");
+  const small = { vw: 1024, vh: 768, bar: SCROLL_BAR };
+  assert.deepEqual(dialogSize(dialog, small), { width: 973, height: 704 });
+  box.clientWidth = widthIn(dialog, box, small);
+  tasksAre(plan698());
+  await viewGraph(698);
+  assert.equal(viewOf(box).label, "Plan 698: 19 steps in 3 parts");
+
+  // It opens with the focus on the first step, layout, which a browser's focus event traces (the
+  // fake page's focus() fires none): its two implied arrows are listed under the drawing, in the
+  // canvas it scrolls in, so they take none of the graph's room.
+  const canvas = box.querySelector(".pg-canvas");
+  const viewport = (win) => heightIn(dialog, canvas, win) - borders(canvas)[0] - borders(canvas)[2];
+  const untraced = viewport(small);
+  assert.equal(focusedStep(), "layout");
+  await fire(document.activeElement, "focus");
+  const notes = box.querySelector(".pg-notes");
+  assert.deepEqual(notes.querySelectorAll("li").map((li) => li.textContent), [
+    "layout-review runs after layout: implied by layout → layout-check → layout-review",
+    "layout-fix builds on layout's work: implied by layout → layout-check → layout-review → layout-fix",
+  ]);
+  assert.ok(shows(notes) && canvas.contains(notes), "listed in the canvas, under the drawing");
+  // Under the dialog's heading, the summary strip and the toolbar, the graph's own viewport
+  // (its canvas, less its border) takes at least 55% of the dialog's height, whatever it lists.
+  const room = viewport(small);
+  assert.equal(room, untraced, "what the canvas lists takes none of its room");
+  assert.ok(room >= 0.55 * 704, `the graph's viewport is ${share(room, 704)}`);
+  // The strip is compact: its 19 segments on one row, and under them its counts, its running
+  // step and when the plan started on one line. Segments that don't fit stay on one row,
+  // which scrolls sideways.
+  const segs = box.querySelector(".psum-segs");
+  const line = box.querySelector(".psum-line");
+  assert.equal(segs.children.length, 19);
+  assert.deepEqual([layOut(segs, widthIn(dialog, segs, small)).lines, layOut(line, widthIn(dialog, line, small)).lines], [1, 1]);
+  assert.deepEqual([layOut(segs, 19 * 24 - 1).lines, cssOf(segs, "overflow-x")], [1, "auto"]);
+
+  // No paragraph that explains the view shows: only the strip's own lines, its running step
+  // and when the plan started. How to read this, a button of the toolbar, shows them.
+  const paragraphs = () => dialog.querySelectorAll("p").filter(shows).map((p) => p.textContent);
+  assert.deepEqual(paragraphs(), ["Running: layout-review on w1", `Started T${ago(50)}`]);
+  for (const words of EXPLAINED) assert.ok(!shownText(dialog).includes(words), `"${words}…" doesn't show`);
+  const help = helpIn(box);
+  await fire(help, "click");
+  for (const words of EXPLAINED) assert.ok(paragraphs().some((p) => p.startsWith(words)), `"${words}…" shows once opened`);
+  await fire(help, "click");
+  assert.deepEqual(paragraphs(), ["Running: layout-review on w1", `Started T${ago(50)}`]);
+
+  // The legend in short shows on one line under the toolbar while it fits, as it does here;
+  // where the page finds it wider than its box, it hides, and the graph gets its line too.
+  const key = box.querySelector(".pg-key");
+  const keyRoom = widthIn(dialog, key, small);
+  assert.ok(shows(key) && widthOf(key) <= keyRoom, `the legend in short is ${widthOf(key)} px wide, in ${keyRoom}`);
+  assert.equal(layOut(key, keyRoom).lines, 1);
+  Object.assign(key, { scrollWidth: keyRoom + 1, clientWidth: keyRoom });
+  tasksAre(plan698());
+  assert.ok(!shows(key) && viewport(small) > room, "a legend in short that doesn't fit gives its line to the graph");
+  Object.assign(key, { scrollWidth: widthOf(key), clientWidth: keyRoom });
+  tasksAre(plan698());
+  assert.ok(shows(key));
+
+  // The Timeline and the table take the graph's room, and its legend's line too.
+  for (const [name, cls] of [["Timeline", "pg-timeline-box"], ["Table", "pg-table-box"]]) {
+    await fire(viewChoice(box, name), "click");
+    const el = box.querySelector(`.${cls}`);
+    const height = heightIn(dialog, el, small) - borders(el)[0] - borders(el)[2];
+    assert.ok(height > room, `the ${name}'s box is ${share(height, 704)}`);
+  }
+  await fire(viewChoice(box, "Graph"), "click");
+
+  // In a window of 1440 × 900 px, where the page doesn't scroll (its panes do), the dialog 1400
+  // px wide and 836 px tall, the same; and with a wait: line, its chip joins the counts, the
+  // running step and the time on their line where there is room.
+  const large = { vw: 1440, vh: 900 };
+  assert.deepEqual(dialogSize(dialog, large), { width: 1400, height: 836 });
+  box.clientWidth = widthIn(dialog, box, large);
+  tasksAre(plan698([{ wait: "#1393", state: "waiting", open: true, text: "Waiting for #1393 to merge" }]));
+  assert.ok(viewport(large) >= 0.55 * 836, `the graph's viewport is ${share(viewport(large), 836)}`);
+  assert.ok(shows(box.querySelector(".psum-waits")));
+  assert.equal(layOut(line, widthIn(dialog, line, large)).lines, 1);
+  await press("Escape");
+  assert.ok(!dialog.open);
+}
+
+async function helpCases() {
+  // Plan 7 runs, its graph open.
+  tasksAre(running());
+  const box = await viewGraph(7);
+  const dialog = $("#graph-dialog");
+  // How to read this is a button of the view's toolbar that controls what explains the view:
+  // what it shows, the legend in full, what each card says and the keys. Closed at first, none
+  // of it shows.
+  const help = helpIn(box);
+  assert.ok(help, "How to read this is a button of the toolbar");
+  const about = document.getElementById(help.getAttribute("aria-controls"));
+  assert.ok(about && box.contains(about), "it controls a part of the view");
+  const explanations = EXPLAINED.map((words) => about.querySelectorAll("p").find((p) => p.textContent.startsWith(words)));
+  assert.ok(explanations.every(Boolean), "what the view shows, what each card says and the keys are in it");
+  const legend = about.querySelector(".pg-legend");
+  assert.ok(legend.textContent.includes("Solid arrow: builds on the work of the step it comes from (apply)"));
+  const closed = () => {
+    assert.equal(help.getAttribute("aria-expanded"), "false");
+    assert.ok(![about, ...explanations, legend].some(shows));
+    for (const words of EXPLAINED) assert.ok(!shownText(dialog).includes(words), `"${words}…" doesn't show`);
+  };
+  closed();
+
+  // Its drawing, a group the focus comes into first, is described by them all the same
+  // (aria-describedby), shown or not: what the view shows, what each card says, then the keys.
+  // The dialog doesn't say them again.
+  const svg = box.querySelector(".pg-svg");
+  const description = () => {
+    const ids = svg.getAttribute("aria-describedby").split(" ");
+    assert.deepEqual(ids.map((id) => document.getElementById(id)), explanations);
+    return ids.map((id) => document.getElementById(id).textContent).join(" ");
+  };
+  const said = description();
+  assert.match(said, /^Each step is a card with its status, its kind and who runs it\. A solid arrow /);
+  assert.match(said, /Over the graph, a strip has a segment per step.* Each step: its name, .* Tab moves through the steps in plan order/);
+  assert.equal(dialog.getAttribute("aria-describedby"), null);
+
+  // Pressed, it opens them under the toolbar, the focus staying on it.
+  help.focus();
+  await fire(help, "click");
+  assert.equal(help.getAttribute("aria-expanded"), "true");
+  assert.ok([about, ...explanations, legend].every(shows));
+  assert.equal(box.querySelector(".pg-tools").nextElementSibling, about);
+  assert.equal(document.activeElement, help);
+  assert.equal(description(), said);
+  // Drawn again as the plan moves on, they stay open.
+  const moved = running();
+  moved[1] = { ...moved[1], status: "done", finished_ms: ago(1), progress: undefined };
+  tasksAre(moved);
+  assert.ok(help.getAttribute("aria-expanded") === "true" && shows(about));
+  assert.equal(description(), said);
+  // Pressed again, it closes them; they still describe the drawing.
+  await fire(help, "click");
+  closed();
+  assert.equal(description(), said);
+  await press("Escape");
+  assert.ok(!dialog.open);
+}
+
+async function tableCases() {
+  // Plan 698 runs, as its table showed it, its graph open in a window of 1024 × 768 px (the
+  // dialog 973 px wide, as the page's scroll bar and a browser's margin for a modal dialog leave
+  // it: see roomCases), on its table.
+  const dialog = $("#graph-dialog");
+  const box = $("#graph-dialog-graph");
+  const small = { vw: 1024, vh: 768, bar: SCROLL_BAR };
+  assert.equal(dialogSize(dialog, small).width, 973);
+  box.clientWidth = widthIn(dialog, box, small);
+  const tasks = table698();
+  tasksAre(tasks);
+  await viewGraph(698);
+  assert.equal(viewOf(box).label, "Plan 698: 19 steps in 3 parts");
+  await fire(viewChoice(box, "Table"), "click");
+  const tableBox = box.querySelector(".pg-table-box");
+  assert.ok(shows(tableBox));
+  const heads = () => tableBox.querySelectorAll("thead th").map((th) => th.textContent);
+  const cell = (id, head) => {
+    assert.ok(heads().includes(head), `the table has ${head}`);
+    return tableBox.querySelectorAll("tbody tr").find((r) => r.getAttribute("data-step") === id).children[heads().indexOf(head)];
+  };
+
+  // What a step runs after and the step whose work it applies share one column, Depends on,
+  // the step it applies marked so: 13 steps run after the step they apply, which their cells
+  // say once. No step sets a model, so there is no Model column.
+  assert.deepEqual(heads(), ["Step", "Kind", "Runs on", "Depends on", "Checks", "Status", "Links"]);
+  const deps = tasks.map((t) => cell(t.step, "Depends on").textContent);
+  assert.deepEqual(deps.slice(0, 8), [
+    "—", "account (applies)", "account-tests (applies)", "account-review (applies)", "account-fixes (applies)",
+    "account-docs (applies)", "account-polish", "account-pr",
+  ]);
+  assert.equal(deps.filter((d, i) => d === `${tasks[i].after[0]} (applies)`).length, 13);
+
+  // The table is no wider than its box, so the box doesn't scroll sideways. Its rows are taller
+  // than the box, which scrolls down, so a scroll bar takes some of the box's width.
+  const table = tableBox.querySelector("table");
+  assert.deepEqual(["width", "border-spacing"].map((p) => cssOf(table, p)), ["100%", "0"]);
+  const body = tableBox.querySelector("tbody td");
+  const [pt, , pb] = sides(body, "padding");
+  const rowHeight = lineHeight(body) + pt + pb + borders(body)[2];
+  assert.ok(table.querySelectorAll("tr").length * rowHeight > heightIn(dialog, tableBox, small), "its box scrolls down");
+  const [, boxRight, , boxLeft] = sides(tableBox, "padding");
+  const room = widthIn(dialog, tableBox, small) - boxLeft - boxRight - borders(tableBox)[1] - borders(tableBox)[3] - SCROLL_BAR;
+  const least = tableLeast(table);
+  const columns = heads().map((h, i) => `${h} ${Math.round(least.columns[i])}`).join(", ");
+  assert.ok(least.width <= room, `the table is at least ${Math.round(least.width)} px wide, in ${room} px: ${columns}`);
+
+  // Once a step sets a model, the Model column shows, after Depends on: that step's model, and
+  // "—" for the others.
+  tasks[4] = {
+    ...tasks[4], shape: { ...tasks[4].shape, model: "claude-opus-5.5" },
+    card: { model: { name: "claude-opus-5.5", from: "step", default: false } },
+  };
+  tasksAre(tasks);
+  assert.deepEqual(heads(), ["Step", "Kind", "Runs on", "Depends on", "Model", "Checks", "Status", "Links"]);
+  assert.deepEqual(["account-docs", "account-fixes", "account-pr"].map((id) => cell(id, "Model").textContent), ["claude-opus-5.5", "—", "—"]);
+  await fire($("#graph-close"), "click");
+  assert.ok(!dialog.open);
+}
+
+const sections = {
+  editor: editorCases, dialog: dialogCases, live: liveCases, playbook: playbookCases, run: runCases, room: roomCases, help: helpCases,
+  table: tableCases,
+};
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {

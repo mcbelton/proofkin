@@ -14841,12 +14841,14 @@ fn plan_table_cases(section: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// The plan graph's Table tab keeps step names whole on one line in its Step, After and Applies
+/// The plan graph's Table tab keeps step names whole on one line in its Step and Depends on
 /// columns (#1399): each name (own-status) is a text of its own that ui/app.css doesn't let
-/// wrap, at its hyphen or anywhere, with commas between names where a cell may wrap; in a
-/// running plan's table, the plan editor's and a saved run's.
+/// wrap, at its hyphen or anywhere, with commas between names where a cell may wrap; Depends on,
+/// what a step runs after and the step it applies (#1539), marks the one it applies with an
+/// "(applies)" of its own, last where it doesn't run after it too; in a running plan's table,
+/// the plan editor's and a saved run's.
 #[test]
-fn the_plan_table_keeps_step_names_whole_on_one_line_in_step_after_and_applies() {
+fn the_plan_table_keeps_step_names_whole_on_one_line_in_step_and_depends_on() {
     plan_table_cases("names");
 }
 
@@ -14942,6 +14944,49 @@ fn a_playbooks_view_graph_draws_the_plan_view_of_its_plan_with_no_status() {
 #[test]
 fn an_evidence_runs_report_draws_the_plan_view_of_its_steps() {
     plan_view_places_cases("run");
+}
+
+/// View graph gives plan 698's graph most of its dialog (#1539). In a 1024 × 768 window, as it
+/// opens (its first step focused, that step's implied arrows listed under the drawing in the
+/// canvas, where they take none of its room), under the dialog's heading, the summary strip and
+/// the toolbar, the graph's own viewport takes at least 55% of the dialog's 704 px, and the
+/// Timeline's and the table's boxes take as much and the legend's line too (at 1440 × 900 as
+/// well). The fake page lays nothing out, so the case measures heights as ui/app.css lays the
+/// dialog out, the dialog as wide as a browser makes it (973 px, the page's scroll bar and a
+/// modal dialog's margin left out): each box from its rules, flex columns giving the item that
+/// grows the room left, and text at a fixed width per character. The strip keeps its 19
+/// segments on one row (one that doesn't fit scrolls sideways) and its counts, running step,
+/// wait and time on one line where they fit; the legend in short shows on one line while it
+/// fits and hides where it doesn't; and no paragraph that explains the view shows until How to
+/// read this is opened.
+#[test]
+fn view_graph_gives_plan_698s_graph_most_of_a_1024_by_768_dialog_with_explanations_closed() {
+    plan_view_places_cases("room");
+}
+
+/// View graph's How to read this (#1539), a button of the view's toolbar, opens and closes what
+/// explains the view (what it shows, the legend in full, what each card says and the keys) under
+/// the toolbar: closed at first, it keeps the focus and stays open as the plan moves on. Open or
+/// closed, they describe the drawing to screen readers (its aria-describedby names them), and
+/// the dialog doesn't say them again.
+#[test]
+fn view_graphs_how_to_read_this_opens_and_closes_the_explanations_describing_the_view() {
+    plan_view_places_cases("help");
+}
+
+/// View graph's table fits plan 698 in a 1024 × 768 window without scrolling sideways (#1539).
+/// For its shape (19 steps in three parts, 13 running after the step whose work they apply, none
+/// setting a model), one Depends on column says what each step runs after and the step it
+/// applies ("account (applies)"), there is no Model column until a step sets a model, and a
+/// status wraps in a narrower column. The fake page lays nothing out, so the case measures the
+/// table's least width as a browser lays a table out: each column as wide as its widest cell's
+/// longest run of text that can't wrap, with its padding, at a fixed width per character that is
+/// wider than a browser's fonts; the table is no wider than its box less a scroll bar, in a
+/// dialog as wide as a browser makes it (973 px, the page's scroll bar and a modal dialog's
+/// margin left out).
+#[test]
+fn view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideways() {
+    plan_view_places_cases("table");
 }
 
 /// Runs one section of the plan view layout's cases (tests/plan_layout.test.cjs, #1399) in

@@ -367,7 +367,8 @@ async function keyCases() {
   assert.deepEqual([said("c", "error"), said("e", "warning")], ["Error: line 3: no peer w", "Warning: line 5: no reviewers"]);
   assert.ok(box.querySelector(".pg-legend").textContent.includes("A problem the plan check found"));
 
-  // The table lists the same steps, in plan order, with what each does.
+  // The table lists the same steps, in plan order, with what each does: what each depends on in
+  // one column, and no Model column, as no step sets a model (#1539).
   const radios = box.querySelectorAll('[role="radio"]');
   assert.deepEqual(radios.map((r) => [r.textContent, r.getAttribute("aria-checked")]), [["Graph", "true"], ["Table", "false"]]);
   radios[0].focus();
@@ -376,15 +377,15 @@ async function keyCases() {
   assert.equal(radios[1].getAttribute("aria-checked"), "true");
   assert.ok(box.querySelector(".pg-canvas").hidden && !box.querySelector(".pg-table-box").hidden);
   const rows = box.querySelectorAll(".pg-table tbody tr");
-  assert.deepEqual(rows.map((r) => r.children.map((c) => c.textContent).slice(0, 8)), [
-    ["a", "Model step", "@w:app", "—", "—", "—", "—", "—"],
-    ["b", "Model step", "@w:app", "a", "—", "—", "—", "—"],
-    ["c", "Model step", "@w:app", "a", "—", "—", "—", "Error: line 3: no peer w"],
-    ["d", "Approval", "@me", "b, c", "—", "—", "—", "—"],
-    ["e", "Pull request step", "@w:app", "d", "—", "—", "—", "Warning: line 5: no reviewers"],
+  assert.deepEqual(rows.map((r) => r.children.map((c) => c.textContent).slice(0, 6)), [
+    ["a", "Model step", "@w:app", "—", "—", "—"],
+    ["b", "Model step", "@w:app", "a", "—", "—"],
+    ["c", "Model step", "@w:app", "a", "—", "Error: line 3: no peer w"],
+    ["d", "Approval", "@me", "b, c", "—", "—"],
+    ["e", "Pull request step", "@w:app", "d", "—", "Warning: line 5: no reviewers"],
   ]);
   assert.deepEqual(box.querySelectorAll(".pg-table thead th").map((h) => h.textContent),
-    ["Step", "Kind", "Runs on", "After", "Applies", "Model", "Checks", "Problems", "Links"]);
+    ["Step", "Kind", "Runs on", "Depends on", "Checks", "Problems", "Links"]);
   await fire(rows[3].querySelector("button"), "click");
   assert.deepEqual(went, ["a", "d"]);
   assert.equal(rows[3].querySelector("button").getAttribute("aria-label"), "Go to its line: step d");

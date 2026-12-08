@@ -19,13 +19,16 @@ editor's graph, a playbook's and an evidence run's have none.
   status never shows by color alone. Its name, which is also its tooltip, says the step and its
   status in words, as its card's status line does: "Step impl: Running on w2 for 14 min,
   attempt 2 of 3", or "Step review: Waiting for docs to finish". Segments are at least 24 px
-  square, and wrap onto more rows when a plan has more steps than fit.
+  square, and stay on one row, which scrolls sideways when a long plan has more steps than fit.
 - **Going to a step.** A click on a segment, or Enter, goes to its step: the graph shows (if
   the table or the [Timeline](plan-timeline.md) did), the step's part opens if it was folded, as
   its header would open it, and its card takes the focus, scrolled into view. The part stays
   open as the plan moves on.
 - **The counts by status**, in words and in the order the part headers count them: "19 steps",
-  "5 done", "2 running", "11 waiting", "1 failed". Each has a swatch like its segments'.
+  "5 done", "2 running", "11 waiting", "1 failed". Each has a swatch like its segments'. The
+  counts, the running steps, the `wait:` chips and the plan's time share one line under the
+  segments where they fit ([#1539](https://github.com/mcbelton/proofkin/issues/1539)), so the
+  strip leaves the graph its room.
 - **When the plan started** ("Started 9:41 AM"), or, once it ended, **how long it took**
   ("Took 1 h 5 min", with both times as its tooltip). A plan from an agent that keeps no
   `plan_run` yet says when its first step's task started, as its card's title does.

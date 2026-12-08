@@ -16,9 +16,13 @@
 // or focused, and all of them with Show every dependency. Hovering or focusing a card lights
 // up the steps it waits for and those that wait for it. Tab goes through the steps in plan
 // order, the arrow keys follow the arrows (onto wrapped rows too), Enter opens a step, and +,
-// − and 0 zoom (never below 100%). A legend says what it shows, and a table lists the same
-// steps and links (docs/plan-table.md), each step's model and effort as they resolve, in a box
-// of its own that scrolls with its Step column kept in view, no step name broken inside.
+// − and 0 zoom (never below 100%). A legend in short says what its arrows and statuses are,
+// on one line under the toolbar while it fits; How to read this, a button of the toolbar, opens
+// what the view shows, the legend in full, what each card says and the keys, which are the
+// drawing's description too, so the drawing takes the room (#1539). A table lists the same
+// steps and links (docs/plan-table.md), what each depends on in one column (the step whose work
+// it applies marked so), each step's model and effort as they resolve where a step has one, in a
+// box of its own that scrolls with its Step column kept in view, no step name broken inside.
 // Over a running plan's graph, its summary strip (ui/plan-summary.js) has a
 // segment per step, colored by its status, that goes to its step and opens its part, the
 // steps counted by status, the running ones, the plan's wait: lines, and when it started or
@@ -670,10 +674,13 @@ const planGraph = (() => {
     return inSvg ? svg("a", { ...attrs, class: "pg-link" }) : html("a", { ...attrs, text });
   }
 
-  /// Builds the graph's frame in `box` once: the summary strip over a running plan's graph,
-  /// the toolbar (Graph, a running plan's Timeline, or Table; Expand all and the zoom), the
-  /// canvas the drawing scrolls in, the implied arrows' count with Show every dependency, the
-  /// keys' help, the table, the Timeline and the legend.
+  /// Builds the graph's frame in `box` once: the summary strip over a running plan's graph;
+  /// the toolbar (Graph, a running plan's Timeline, or Table; Expand all, the implied arrows'
+  /// count with Show every dependency, the zoom, and How to read this); what How to read this
+  /// opens, closed at first: what the view shows, the legend in full, what each card says and
+  /// the keys; the legend in short, on one line; then the canvas the drawing scrolls in, with the
+  /// implied arrows listed under the drawing, the table or the Timeline, last, so the one shown
+  /// takes all the room left (#1539).
   function frame(box) {
     const id = `pg-${++seq}`;
     const st = {
@@ -692,29 +699,40 @@ const planGraph = (() => {
     st.zoomReset = html("button", { type: "button", class: "btn small", title: "Back to 100% (0)", text: "Reset zoom" });
     st.level = html("span", { class: "muted small pg-zoom-level", text: "100%" });
     st.zoomBar = html("span", { class: "pg-zoom" }, st.zoomIn, st.zoomOut, st.zoomReset, st.level);
-    st.help = html("p", { class: "muted small pg-help", id: `${id}-help`, text: "Tab moves through the steps in plan order, and to each part's header, where Enter folds or opens the part; the arrow keys follow the arrows, onto the next row too (Up and Down move in a stack of steps); + and − zoom, and 0 goes back to 100%." });
+    // How to read this: what the view shows, the legend in full, what each card says and the
+    // keys, behind a button of the toolbar so the drawing has the room. Hidden, they are the
+    // drawing's description all the same: screen readers say them as the focus comes to it.
+    st.intro = html("p", { class: "small pg-intro", id: `${id}-intro` });
+    st.legend = html("ul", { class: "pg-legend", "aria-label": "Legend" });
+    st.cards = html("p", { class: "small pg-cards", id: `${id}-cards`, text: "Each step: its name, what it does (hover or focus it for its whole task), its kind and who runs it, its status (what it is doing, what it waits for, or why it failed), its checks, its model and reasoning effort, and its issue and pull request" });
+    st.help = html("p", { class: "small pg-help", id: `${id}-help`, text: "Tab moves through the steps in plan order, and to each part's header, where Enter folds or opens the part; the arrow keys follow the arrows, onto the next row too (Up and Down move in a stack of steps); + and − zoom, and 0 goes back to 100%." });
+    st.about = html("div", { class: "pg-about", id: `${id}-about`, hidden: true }, st.intro, st.legend, st.cards, st.help);
+    st.aboutBtn = html("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${id}-about`, text: "How to read this" });
+    // The arrows and the statuses in short, under the toolbar while they fit on one line (fitKey).
+    st.key = html("ul", { class: "pg-key", "aria-label": "Legend in short" });
     st.caption = html("p", { class: "small pg-caption", hidden: true });
-    st.svg = svg("svg", { class: "pg-svg", role: "group", "aria-describedby": `${id}-help` });
+    st.svg = svg("svg", { class: "pg-svg", role: "group", "aria-describedby": `${id}-intro ${id}-cards ${id}-help` });
     // A card's whole task, under it while it is hovered or focused: its card's description
     // (its desc) says the same to screen readers.
     st.tip = html("div", { class: "pg-tip", "aria-hidden": "true", hidden: true });
-    st.canvas = html("div", { class: "pg-canvas" }, html("div", { class: "pg-stage" }, st.svg, st.tip));
     st.count = html("span", { class: "pg-implied-count" });
     st.everyBtn = html("button", { type: "button", class: "btn small", "aria-pressed": "false", "aria-controls": `${id}-implied`, text: "Show every dependency" });
+    st.deps = html("span", { class: "pg-deps", hidden: true }, st.count, st.everyBtn);
     st.impliedList = html("ul", { class: "pg-implied-list", id: `${id}-implied`, hidden: true });
     st.backLine = html("p", { class: "muted small pg-back", hidden: true });
-    st.depsLine = html("p", { class: "small pg-deps-line" }, st.count, st.everyBtn);
-    st.deps = html("div", { class: "pg-deps", hidden: true }, st.depsLine, st.impliedList, st.backLine);
+    // Under the drawing, in the canvas it scrolls in, so the canvas keeps its height as they show
+    // and hide with the step hovered or focused (#1539).
+    st.notes = html("div", { class: "pg-notes", hidden: true }, st.impliedList, st.backLine);
+    st.canvas = html("div", { class: "pg-canvas" }, html("div", { class: "pg-stage" }, st.svg, st.tip), st.notes);
     // The table scrolls in its box, a region named by the table's caption that Tab stops on, so
     // the keys scroll it too.
     st.tableBox = html("div", { class: "pg-table-box", role: "region", tabindex: "0", "aria-labelledby": `${id}-table`, hidden: true });
     // The Timeline scrolls in its box too, a named region Tab stops on (it holds no control).
     st.timelineBox = html("div", { class: "pg-timeline-box", role: "region", tabindex: "0", "aria-label": "Timeline", hidden: true });
-    st.legend = html("ul", { class: "pg-legend", "aria-label": "Legend" });
     st.summary = html("div", { class: "pg-summary", hidden: true });
     st.root = html("div", { class: "pg" }, st.summary,
-      html("div", { class: "pg-tools" }, st.switch, st.expand, st.zoomBar), st.caption, st.canvas, st.deps, st.help, st.tableBox,
-      st.timelineBox, st.legend);
+      html("div", { class: "pg-tools" }, st.switch, st.expand, st.deps, html("span", { class: "pg-tools-end" }, st.zoomBar, st.aboutBtn)),
+      st.about, st.key, st.caption, st.canvas, st.tableBox, st.timelineBox);
     box.replaceChildren(st.root);
 
     st.setView = (view, focus) => {
@@ -732,8 +750,11 @@ const planGraph = (() => {
       st.zoomBar.hidden = !graph;
       st.tableBox.hidden = view !== "table";
       st.timelineBox.hidden = view !== "timeline";
-      // The legend says what the graph's lines and icons mean: the Timeline says what its own do.
+      // The legend and what each card says are the graph's: the Timeline says what its own
+      // bars do.
       st.legend.hidden = view === "timeline";
+      st.cards.hidden = view === "timeline";
+      fitKey(st);
       showTools(st);
       if (graph) relayout(st);
       else if (view === "timeline" && changed) refreshTimeline(st);
@@ -759,6 +780,11 @@ const planGraph = (() => {
     st.everyBtn.addEventListener("click", () => {
       st.showEvery = !st.showEvery;
       trace(st);
+    });
+    st.aboutBtn.addEventListener("click", () => {
+      const open = st.about.hidden;
+      st.about.hidden = !open;
+      st.aboutBtn.setAttribute("aria-expanded", String(open));
     });
     st.zoomIn.addEventListener("click", () => zoomBy(st, 1));
     st.zoomOut.addEventListener("click", () => zoomBy(st, -1));
@@ -847,10 +873,20 @@ const planGraph = (() => {
   /// 0 while it isn't shown.
   const viewWidth = (st) => Math.floor(st.canvas.clientWidth || st.box.clientWidth || 0);
 
-  /// Lays the graph out again if its view's width changed (it was shown, or resized).
+  /// Lays the graph out again if its view's width changed (it was shown, or resized), and shows
+  /// its legend in short if that fits on one line at that width.
   function relayout(st) {
     const width = viewWidth(st);
-    if (st.view === "graph" && st.laid && width && width !== st.width) draw(st);
+    if (st.view !== "graph" || !st.laid || !width || width === st.width) return;
+    draw(st);
+    fitKey(st);
+  }
+
+  /// Shows the legend in short under the toolbar, with the graph, only while it fits on one
+  /// line: it never wraps, so it would be cut, and How to read this has the legend in full.
+  function fitKey(st) {
+    st.key.hidden = st.view !== "graph";
+    if (!st.key.hidden && st.key.scrollWidth > st.key.clientWidth) st.key.hidden = true;
   }
 
   /// The drawing's size: its layout's at 100%, larger zoomed in.
@@ -1211,6 +1247,7 @@ const planGraph = (() => {
     const listed = st.showEvery ? laid.implied : card?.implied ?? [];
     st.impliedList.replaceChildren(...listed.map((l) => html("li", { text: l.text })));
     st.impliedList.hidden = !listed.length;
+    showNotes(st);
   }
 
   /// The card the pointer is over (`index`), or none as it leaves card `from`: traced.
@@ -1283,15 +1320,22 @@ const planGraph = (() => {
     st.tip.style.right = right ? `${Math.round((st.size.w - card.x - card.w) * z)}px` : "auto";
   }
 
-  /// Expand all, for a plan of several parts (offered while one is folded), and the implied
-  /// arrows' line, while the graph shows.
+  /// Expand all, for a plan of several parts (offered while one is folded), the implied
+  /// arrows' count with Show every dependency, and the notes under the drawing (in its canvas),
+  /// while the graph shows.
   function showTools(st) {
     const graph = st.view === "graph";
     const laid = st.laid;
     st.expand.hidden = !graph || !laid || laid.parts.length < 2;
     st.expand.setAttribute("aria-disabled", String(!laid || laid.parts.every((p) => p.open)));
-    st.deps.hidden = !graph || !laid || !(laid.implied.length || laid.back.length);
-    st.depsLine.hidden = !laid?.implied.length;
+    st.deps.hidden = !graph || !laid?.implied.length;
+    showNotes(st);
+  }
+
+  /// The notes under the drawing, while the graph shows and they say something: the implied
+  /// arrows listed (a step's, or every one) and the links not drawn.
+  function showNotes(st) {
+    st.notes.hidden = st.view !== "graph" || (st.impliedList.hidden && st.backLine.hidden);
   }
 
   /// Folds part `key` if it is open, else opens it: the user's own choice, kept as the graph
@@ -1354,6 +1398,20 @@ const planGraph = (() => {
     ? items.flatMap((text, i) => [...(i ? [between] : []), html("span", { class: "pg-whole", text })])
     : ["—"]);
 
+  /// What node `n` depends on, for its cell of the table (#1539): the steps it runs after, and
+  /// the step whose work it builds on marked "(applies)" ("account (applies)"), last where it
+  /// doesn't run after it too. Each name and the mark are whole on one line, the cell wrapping
+  /// between them; "—" for none.
+  function dependsOn(n) {
+    const ids = n.apply && !n.after.includes(n.apply) ? [...n.after, n.apply] : n.after;
+    if (!ids.length) return ["—"];
+    return ids.flatMap((id, i) => [
+      ...(i ? [", "] : []),
+      html("span", { class: "pg-whole", text: id }),
+      ...(id === n.apply ? [" ", html("span", { class: "pg-whole pg-applies", text: "(applies)" })] : []),
+    ]);
+  }
+
   /// The icon of the table's button that activates a step, an arrow to it: its button is named.
   const goIcon = () => svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" },
     svg("path", { d: "M5 12h14" }), svg("path", { d: "M13 6l6 6-6 6" }));
@@ -1367,23 +1425,28 @@ const planGraph = (() => {
   }
 
   /// The table of the same steps, in plan order, with the same links, in its box, which scrolls
-  /// with its header row and Step column kept in view (ui/app.css). Step names (in Step, After
-  /// and Applies), kinds, peers, models and efforts and checks never break inside: a cell of
-  /// several wraps between them only, and a status or a problem between its words. Each step's
-  /// model and effort are as they resolve ("claude-opus-5.5 · high (default)"). Its links are
-  /// an icon button, named for what activating the step does, and its issue and pull request
-  /// by number. Drawn again, the control that had the focus has it again, without scrolling.
+  /// with its header row and Step column kept in view (ui/app.css). It is as narrow as its words
+  /// let it be, so a long plan fits a 1024 px window (#1539): what a step runs after and the step
+  /// it applies share one column, Depends on, and the Model column shows only where a step has a
+  /// model or an effort to show. Step names (in Step and Depends on), kinds, peers, models and
+  /// efforts and checks never break inside: a cell of several wraps between them only, and a
+  /// status or a problem between its words. Each step's model and effort are as they resolve
+  /// ("claude-opus-5.5 · high (default)"). Its links are an icon button, named for what
+  /// activating the step does, and its issue and pull request by number. Drawn again, the
+  /// control that had the focus has it again, without scrolling.
   function drawTable(st) {
     const nodes = st.graph.nodes;
     const live = nodes.some((n) => n.status);
     const checked = st.problems.size > 0;
     const marked = nodes.some((n) => markOf(st.opts.marks, n.id));
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
-    const heads = ["Step", "Kind", "Runs on", "After", "Applies", "Model", "Checks",
+    const models = nodes.map((n) => modelParts(n));
+    const modeled = models.some((m) => m.length > 0);
+    const heads = ["Step", "Kind", "Runs on", "Depends on", ...(modeled ? ["Model"] : []), "Checks",
       ...(marked ? ["Suggested"] : []),
       ...(live ? ["Status"] : []), ...(checked ? ["Problems"] : []), ...(action || live ? ["Links"] : [])];
     const kept = tableFocus(st);
-    const rows = nodes.map((n) => {
+    const rows = nodes.map((n, i) => {
       const named = action && `${action}: step ${n.id}`;
       const go = named ? html("button", { type: "button", class: "btn small pg-go", "aria-label": named, title: named }, goIcon()) : null;
       go?.addEventListener("click", () => st.opts.onActivate(n));
@@ -1394,9 +1457,8 @@ const planGraph = (() => {
         html("th", { scope: "row", class: "pg-step-cell mono", text: n.id }),
         html("td", { class: "pg-whole", text: KINDS[n.kind] ?? KINDS.model }),
         html("td", { class: "pg-whole mono", text: n.target || "—" }),
-        html("td", {}, ...wholes(n.after)),
-        html("td", {}, ...wholes(n.apply ? [n.apply] : [])),
-        html("td", {}, ...wholes(modelParts(n), " · ")),
+        html("td", {}, ...dependsOn(n)),
+        modeled ? html("td", {}, ...wholes(models[i], " · ")) : null,
         html("td", {}, ...wholes(n.checks)),
         marked ? html("td", { text: mark ? MARKS[mark].short : "—" }) : null,
         live ? html("td", { class: "pg-said", text: statusText(n, st.now) || "—" }) : null,
@@ -1416,27 +1478,44 @@ const planGraph = (() => {
     (again ?? st.tableBox).focus({ preventScroll: true });
   }
 
-  /// What the lines, statuses and marks mean, and what each card says.
+  /// What the lines, statuses and marks mean: in full in How to read this, and the arrows and
+  /// the statuses in short under the toolbar.
   function drawLegend(st) {
     const line = (kind) => svg("svg", { viewBox: "0 0 28 10", "aria-hidden": "true" },
       svg("line", { x1: 1, y1: 5, x2: 27, y2: 5, class: `pg-edge pg-edge-${kind}` }));
+    const icon = (s) => svg("svg", { class: "pg-icon", "data-status": s, viewBox: "0 0 12 12", "aria-hidden": "true" }, svg("path", { d: ICONS[s] }));
     const nodes = st.graph.nodes;
     const statuses = Object.keys(STATUSES).filter((s) => nodes.some((n) => n.status === s));
     const marks = Object.keys(MARKS).filter((m) => nodes.some((n) => markOf(st.opts.marks, n.id) === m));
+    const implied = st.laid.implied.length > 0;
     st.legend.replaceChildren(...[
       html("li", {}, line("apply"), "Solid arrow: builds on the work of the step it comes from (apply)"),
       html("li", {}, line("after"), "Dotted arrow: runs after the step it comes from"),
-      st.laid.implied.length
-        ? html("li", {}, line("implied"), "Dashed arrow: an implied dependency, which a path of other arrows already makes it wait for")
-        : null,
-      ...statuses.map((s) => html("li", {},
-        svg("svg", { class: "pg-icon", "data-status": s, viewBox: "0 0 12 12", "aria-hidden": "true" }, svg("path", { d: ICONS[s] })),
-        STATUSES[s])),
+      implied ? html("li", {}, line("implied"), "Dashed arrow: an implied dependency, which a path of other arrows already makes it wait for") : null,
+      ...statuses.map((s) => html("li", {}, icon(s), STATUSES[s])),
       ...marks.map((m) => html("li", {}, html("span", { class: "pg-swatch", "data-mark": m, "aria-hidden": "true" }), MARKS[m].legend)),
       st.problems.size ? html("li", {}, html("span", { class: "pg-dot pg-dot-problem", "aria-hidden": "true", text: "!" }), "A problem the plan check found") : null,
       st.opts.onConnect ? html("li", {}, html("span", { class: "pg-dot pg-dot-port", "aria-hidden": "true" }), "Drag from a step's handle to another step to make that one run after it") : null,
-      html("li", { text: "Each step: its name, what it does (hover or focus it for its whole task), its kind and who runs it, its status (what it is doing, what it waits for, or why it failed), its checks, its model and reasoning effort, and its issue and pull request" }),
     ].filter(Boolean));
+    st.key.replaceChildren(...[
+      html("li", {}, line("apply"), "Builds on its work (apply)"),
+      html("li", {}, line("after"), "Runs after it"),
+      implied ? html("li", {}, line("implied"), "Implied") : null,
+      ...statuses.map((s) => html("li", {}, icon(s), STATUSES[s])),
+    ].filter(Boolean));
+  }
+
+  /// What the view shows, in a few sentences, first in How to read this: its cards (with their
+  /// status, once its steps have one), its arrows and its parts, and over a running plan's
+  /// graph its strip and its Timeline.
+  function introOf(st) {
+    const live = st.graph.nodes.some((n) => n.status);
+    return [
+      `Each step is a card with ${live ? "its status, " : ""}its kind and who runs it.`,
+      "A solid arrow goes to a step that builds on another's work, a dotted one to a step that only runs after it; arrows another path already implies are hidden.",
+      "A plan with several pull requests is shown in parts, one per pull request, each folding to its header.",
+      st.graph.run ? "Over the graph, a strip has a segment per step, in its status's color, that goes to the step. The Timeline shows when each step ran, its waits apart from its work, and what the steps not started wait for." : "",
+    ].filter(Boolean).join(" ");
   }
 
   /// Draws `graph` in `box`, or draws it again there: while it shows the same plan (`label`),
@@ -1471,6 +1550,7 @@ const planGraph = (() => {
     for (const p of opts.problems ?? []) if (p.step) (st.problems.get(p.step) ?? st.problems.set(p.step, []).get(p.step)).push(p);
     st.caption.textContent = opts.caption ?? "";
     st.caption.hidden = !opts.caption;
+    st.intro.textContent = introOf(st);
     offerViews(st);
     draw(st);
     drawTable(st);
@@ -1484,12 +1564,14 @@ const planGraph = (() => {
     return st.laid;
   }
 
-  /// Lays the graph in `box` out again for its view, at 100% (after the dialog it is in opens).
+  /// Lays the graph in `box` out again for its view, at 100%, and fits its legend in short
+  /// (after the dialog it is in opens).
   const fitShown = (box) => {
     const st = shown.get(box);
     if (!st?.laid) return;
     st.zoom = ZOOMS[0];
     draw(st);
+    fitKey(st);
   };
 
   /// Focuses the first step of the graph in `box` (its first part's header when every part is

@@ -1,12 +1,14 @@
 // The plan view's summary strip (issue #1399), over a running plan's graph: one segment per
 // step, in plan order, colored by its status, with its status's icon, and named with its step
-// and status in words; each goes to its step in the graph, opening its part. Under them, the
-// steps counted by status, when the plan started or how long it took, the running steps with
-// where they run, and the plan's wait: lines as chips: what each waits for, whether that is
-// open, and the plan that works on it with its progress. The plan graph (ui/plan-graph.js)
-// draws it above its steps, from what their tasks say (docs/plan-view-data.md);
-// docs/plan-summary.md says what it shows. Plain JavaScript, built with the page's el(), text
-// with textContent only. Drawn again, it changes in place: focus stays where it is.
+// and status in words; each goes to its step in the graph, opening its part. The segments stay
+// on one row, which scrolls sideways when a long plan has more than fit (#1539). Under them, on
+// one line where they fit, the steps counted by status, the running steps with where they run,
+// the plan's wait: lines as chips (what each waits for, whether that is open, and the plan
+// that works on it with its progress), and when the plan started or how long it took. The plan
+// graph (ui/plan-graph.js) draws it above its steps, from what their tasks say
+// (docs/plan-view-data.md); docs/plan-summary.md says what it shows. Plain JavaScript, built
+// with the page's el(), text with textContent only. Drawn again, it changes in place: focus
+// stays where it is.
 "use strict";
 
 const planSummary = (() => {
@@ -105,9 +107,10 @@ const planSummary = (() => {
 
   // ---------- drawing ----------
 
-  /// The strip's frame in `box`, made once: its segments (a toolbar: Tab goes to one of them,
-  /// the arrow keys, Home and End move along them, and a click or Enter goes to its step), its
-  /// counts and time, its running steps and its wait chips.
+  /// The strip's frame in `box`, made once: its segments, on one row (a toolbar: Tab goes to one
+  /// of them, the arrow keys, Home and End move along them, and a click or Enter goes to its
+  /// step); then on one line where they fit, its counts, its running steps, its wait chips and
+  /// its time.
   function frame(box) {
     const id = `psum-${++seq}`;
     const st = { ids: [], current: null, goTo: null, icon: null };
@@ -118,7 +121,7 @@ const planSummary = (() => {
     st.chips = el("ul", { class: "psum-chips", "aria-labelledby": `${id}-waits` });
     st.waits = el("div", { class: "psum-waits" }, el("span", { class: "psum-label", id: `${id}-waits`, text: "Waits for" }), st.chips);
     st.root = el("div", { class: "psum", role: "group", "aria-label": "Plan summary" },
-      st.segs, el("div", { class: "psum-line" }, st.counts, st.time), st.running, st.waits);
+      st.segs, el("div", { class: "psum-line" }, st.counts, st.running, st.waits, st.time));
     box.replaceChildren(st.root);
     st.segs.addEventListener("click", (e) => {
       const seg = e.target.closest?.(".psum-seg");

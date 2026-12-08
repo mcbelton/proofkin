@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-TABLE-FIT-1539",
+      "area": "ui",
+      "claim": "View graph's table fits plan 698 in a 1024 × 768 window without scrolling sideways (issue #1539). For its shape (19 steps in three parts, 13 of them running after the step whose work they apply, none setting a model), one Depends on column names what each step runs after and marks the step whose work it applies (\"account (applies)\"), where After and Applies named the same step twice; there is no Model column, which shows once a step sets a model, with \"—\" for the steps that don't; and a status wraps in a column 12em wide at least, not 16em. Measured the same way, the table before (After, Applies and Model columns, a status at 16em) needed 1142 px in a box that has 912 px, and 954 px with these columns but a status at 16em. The fake page lays nothing out, so the test measures the table's least width as a browser lays a table out from ui/app.css's rules: each column as wide as its widest cell's longest run that can't wrap (whole where white-space is nowrap, else broken at spaces, or anywhere where overflow-wrap is anywhere; a flex row of links side by side with its gaps), with its padding and border and at least its min-width, and text at the fixed width per character the plan graph measures with in node, which is wider than a browser's fonts. The dialog is as wide as a browser makes it at 1024 px, 973 px (the page scrolls in a window that narrow, its scroll bar taking 17 px, and a modal dialog stays 6px and 2em narrower than what is left), and the box as wide as the dialog lays it out, less its border and its own 17 px scroll bar, as its rows are taller than it.",
+      "tests": [
+        "ui::view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideways"
+      ]
+    }
+  ]
+}
