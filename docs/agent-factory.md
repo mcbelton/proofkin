@@ -307,8 +307,8 @@ An eval case names the requirement it proves:
 | `regex` | The output matches | Yes |
 | `json-schema` | The output (or its first fenced JSON block) validates | Yes |
 | `max-words` | The output is at most that long | Yes |
-| `files-changed` | The run changed exactly files matching the globs (edit access) | Yes |
-| `check` | The folder's check passes on the run's worktree (full access) | Yes |
+| `files-changed` | The run changed exactly files matching the globs (edit access); for a team run, the files its team's steps changed | Yes |
+| `check` | The folder's check passes on the run's worktree (full access); for a team run, every time its team's steps ran it, one of them on the team's final work | Yes |
 | `judge` | Another model's median score (1 to 5) reaches `min` | No: scored, never a gate |
 
 - Every requirement needs at least one case with a deterministic expectation.
@@ -333,6 +333,45 @@ An eval case names the requirement it proves:
   the agent's team plan in the evaluation's folder, and the run is scored on the lead's final
   result, what a requester gets. Each team step's result stays in the report as evidence,
   inside the lead's signed evidence; the steps aren't scored as cases of their own.
+- **A team run's checks and changed files are its team's**, as each of its steps signed them
+  inside the lead's evidence, on every level below too (a step that hands the work further
+  down holds its own team's run). The lead runs no checks of its own: like any team step, its
+  team plan proves the work. An agent that answers alone is graded on the checks it ran and
+  the files it changed itself.
+- **`check` on a team run** passes when the team's steps ran it (`verify=` in the team plan),
+  one of them on the team's final work, and it passed every time. The team's final work is
+  the lead's own commit, its last committing step's: a step ran the check on it when the
+  step's signed commit is that one, or has the same changes from the same base (a step whose
+  work the last one applied with `apply=` and added nothing to), or when neither committed
+  any change. It fails when any step failed it, even if another step passed it, naming the
+  step and its exit code (`check test failed in team step fix (exit code 1)`); when no step of
+  the team ran it; and when none ran it on the team's final work (a later step changed the
+  work, say), naming the step that made it
+  (`check test didn't run on the team's final work, which team step docs committed: team step dev ran it on other work`).
+  A check is matched by its name, each step running it as its own folder defines it, and
+  isn't run again once the team is done. So the step of the team plan that finishes the work
+  should run the checks its cases expect, as in `dev @carol:app verify=test {task}`, and so
+  should a later step that changes the work.
+- **`files-changed` on a team run** is graded on every file the team's steps changed, a failed
+  step's commit too, as one list across their folders, not only on the lead's own commit
+  (that of its last step that committed any).
+- **A case its team runs can't grade is refused**, saying why and what to change, since every
+  run of it would fail: the suite's check reports it at its expectation, so a draft with one
+  isn't evaluated, and setup refuses it for every evaluation, an imported agent's, a canary
+  and a drift watch included, as it refuses a check no deploy folder defines (for a team
+  agent too, though its team's steps run each check as their own folders define it). Such a
+  case expects:
+  - a `check` that no step of the team plan runs: add `verify=NAME` to the step that does
+    the work;
+  - a `check` that every step running it may leave to a pull request's CI, which the
+    evaluation doesn't see: the team plan says `checks: ci` or `auto`, and each of those
+    steps' work goes to a `pr` step. Write `checks: local`, so they run it themselves;
+  - `files-changed`, when no step of the team plan is one a model does in a folder (only
+    those change files; without one, a step works in its peer's read-only `data` folder):
+    add one, or expect something else.
+- **A team plan that hands the work further down** (one with a team step) is accepted
+  whatever its cases expect: the team plan it hands the work to is known only when it runs,
+  so its runs say.
 - The report is signed by the evaluating agent, keeps each run's signed evidence, and keeps
   outputs for 30 days (hashes after).
 
@@ -564,9 +603,10 @@ list of options. Proofkin's equivalents:
 - Unit and integration tests with fake executors (scripted model answers), agents on
   localhost over iroh, and fixture suites; contract tests against
   [spec/openapi.json](agent-factory/spec/openapi.json).
-- A `FAC-*` claim in `evidence/claims.json` for each behavior, proven by
-  `.\scripts\p2p.ps1 evidence`. The [test plan](agent-factory/design/test-plan.md) lists a
-  test for every acceptance criterion and high-risk threat.
+- A `FAC-*` claim for each behavior, in `evidence/claims.json` or in a claims file of its
+  change's own in `evidence/claims/`, proven by `.\scripts\p2p.ps1 evidence`. The
+  [test plan](agent-factory/design/test-plan.md) lists a test for every acceptance criterion
+  and high-risk threat.
 - A live check in `scripts/live_test.py`: draft, evaluate, release, deploy, watch for drift,
   improve, publish and import, delegate from a peer, roll back and retire an agent with real
   Copilot.
@@ -653,4 +693,9 @@ The owner decided the design's open questions
 
 Decided while building: an imported agent keeps its publisher's name and versions (a local
 version made from it would collide with their next one), so it is improved and published
-only by its publisher.
+only by its publisher. A team run's `check` is graded on the runs of it that its team's steps
+signed, inside the lead's evidence, rather than by running the case's checks once the team is
+done: the lead's team step runs no checks, and its steps work in the folders its team plan
+names. Only a run on the team's final work, the lead's own commit, vouches for it: a later
+step may change the work after a step ran a check. A case that can't be graded that way is
+refused before it runs ([#1482](https://github.com/mcbelton/proofkin/issues/1482)).

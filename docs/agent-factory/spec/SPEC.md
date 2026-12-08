@@ -129,6 +129,10 @@ audit, operations). It lacks the factory around it.
 - An agent with its own team plan (a multi-agent workflow) is evaluated as one case per team
   run, scored on the lead's final result, what a requester gets. Each team step's result is
   kept in the evaluation report as evidence; the steps aren't scored as cases of their own.
+  A case's checks and changed files are graded on the team's work: the checks its steps ran
+  and every file they changed, as each step signed them. A case its team runs can't grade (a
+  check no step of the team plan runs, or may leave to a pull request's CI; changed files from
+  a team plan with no step a model does in a folder) is refused before the evaluation runs.
 
 ## Open questions
 

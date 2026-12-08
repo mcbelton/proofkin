@@ -138,7 +138,7 @@ pub(super) fn previous_prs<'a>(
 
 /// The model work this pull request waits for in its folder, minus work already covered
 /// by an earlier pull request it waits for in that folder.
-pub(super) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
+pub(crate) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
     let before = ancestors(plan, &pr.id);
     let covered: Vec<_> = previous_prs(plan, pr, &before)
         .map(|earlier| (earlier, ancestors(plan, &earlier.id)))
