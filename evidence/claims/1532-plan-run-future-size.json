@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-RUN-FUTURE-SIZE-1532",
+      "area": "plans",
+      "claim": "A plan run's future (run_plan_with's) stays under a stated size, 2,048 bytes, in a debug build too: the run keeps its state, and the futures it awaits, on the heap, so polling it doesn't overflow a test thread's 2 MiB stack. It was 7,208 bytes before that, and 1,688 after, in a debug build on Windows (issue #1532).",
+      "tests": [
+        "lib::plan::running::the_plan_runs_future_stays_under_its_size_limit"
+      ]
+    }
+  ]
+}
