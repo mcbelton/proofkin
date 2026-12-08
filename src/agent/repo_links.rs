@@ -86,11 +86,15 @@ impl Inner {
             ));
         }
         let failed = |e: anyhow::Error| format!("{e:#}");
+        // Another person's peer only as far as its GitHub account may read the repository.
+        let repo_access = self.repo_access.as_deref();
         if ask.check {
-            crate::repo_new::check_link(&profile, &peer, ask).map_err(failed)?;
+            crate::repo_new::check_link(&profile, repo_access, &peer, ask)
+                .await
+                .map_err(failed)?;
             return Ok(None);
         }
-        let (linked, shares) = crate::repo_new::link_for_peer(&profile, &peer, ask)
+        let (linked, shares) = crate::repo_new::link_for_peer(&profile, repo_access, &peer, ask)
             .await
             .map_err(failed)?;
         // The requester's entry as saved, then the folders, which tell it of its new one.

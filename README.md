@@ -6438,10 +6438,15 @@ names the flow), then pick the peer that does the work and where the work goes:
     another machine. The worker must let you control it (`proofkin peers control <you> on`
     on its agent) and run a release that links new repositories. Before you confirm, the
     worker is asked whether it could link the repository: it must be signed in to GitHub on
-    the repository's host, and have no folder of that name. Once the repository is made,
-    the worker's own agent clones it with its own GitHub account, which must be able to read
-    it. It shares the folder with you at once, at the access its allowlist gives you (no
-    more), and the spec starts. If the worker can't clone it, the repository stays on GitHub
+    the repository's host, and have no folder of that name. If it counts you as another
+    person's peer, not its owner's own, you must also have proven your GitHub account on
+    that host to it, and it checks that your account can read the repository before it
+    clones it (see
+    [Linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions)).
+    Once the repository is made, the worker's own agent clones it with its own GitHub
+    account, which must be able to read it. It shares the folder with you at once, at the
+    access its allowlist gives you (no more, and read-only if your account can only read
+    it), and the spec starts. If the worker can't clone it, the repository stays on GitHub
     and you're told how to link it on the worker's agent.
 
   If the starter has no `test` or `lint` check the flow needs (the empty starter has none),
@@ -9585,7 +9590,10 @@ team or the organization's base permission too):
   `bob's GitHub account bob-gh can't read acme/app, so it can't have folder app`. The
   allowlist stays as it was. A repository made for peers (`grant` in `POST /api/new-repo`) is
   still made and linked, but its folder goes only to the peers whose account can read it, and
-  the answer names the others with why. Your own peers aren't checked: your digital workers,
+  the answer names the others with why. A connected worker asked to link a repository for a
+  peer that controls it ([From an idea](#from-an-idea)'s new repository) refuses the same
+  way before it clones anything, and refuses a peer that proved no account before the
+  repository is made. Your own peers aren't checked: your digital workers,
   the agent a digital worker works for, peers you mark as your own (the boss a machine invite,
   `proofkin join`, set this profile up for is marked so), and peers that proved your own
   GitHub account. A peer you mark as [another person's](#another-persons-peers)
@@ -9645,7 +9653,11 @@ the check before work in
 `agents::a_peer_whose_github_account_can_only_read_works_read_only_without_pull_request_steps`
 (LINKED-REPO-READ-ONLY-1207); and the check after the upgrade in
 `agents::an_old_share_failing_the_github_check_is_suspended_after_the_upgrade_with_a_feed_item`
-(LINKED-REPO-UPGRADE-CHECK-1207). A fleet set up before v0.55.1 keeps working (claims in
+(LINKED-REPO-UPGRADE-CHECK-1207). A connected worker's link for another person's peer is
+proven in
+`new_repo::a_connected_worker_links_a_repository_for_another_persons_peer_only_if_its_account_can_read_it`
+(NEW-REPO-LINK-GITHUB-ACCESS-1207, in `evidence/claims/1398-new-repo-link-github-access.json`).
+A fleet set up before v0.55.1 keeps working (claims in
 `evidence/claims/1308-own-peers-after-upgrade.json`):
 `agents::a_boss_that_had_a_linked_repositorys_folder_before_the_checks_keeps_it_after_the_upgrade`,
 `pull_reviews::a_boss_suspended_by_v0_55_1_has_its_pull_request_step_run_after_the_upgrade` and

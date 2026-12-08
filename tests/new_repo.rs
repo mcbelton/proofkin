@@ -12,7 +12,9 @@ use proofkin::github::RepoStore;
 use proofkin::idea::{Idea, Ideas, NewFlow};
 use proofkin::profile::GithubAuth;
 use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
-use proofkin::repo_new::{self, CI_WORKFLOW, NewRepo, STARTERS, Starter};
+use proofkin::repo_new::{
+    self, CI_WORKFLOW, LinkAsk, LinkOnPeer, Linked, NewRepo, STARTERS, Starter,
+};
 use proofkin::trust::GithubAccount;
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{self, WorkerSpec};
@@ -807,6 +809,227 @@ fn an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_wor
                 (flows[0].peer.as_str(), flows[0].folder.as_str()),
                 ("office", "wishlist")
             );
+            agent.shutdown().await;
+            worker.shutdown().await;
+        },
+    );
+}
+
+/// A fake GitHub's collaborator permissions on the repositories made on it: what each listed
+/// account may do in each (an account not listed, nothing). A repository not made yet has
+/// none, as GitHub answers 404 for it.
+struct OnMade {
+    dir: PathBuf,
+    permissions: Vec<(&'static str, &'static str, RepoPermission)>,
+}
+
+#[async_trait::async_trait]
+impl Permissions for OnMade {
+    async fn permission(&self, _: &str, slug: &str, who: &str) -> anyhow::Result<RepoPermission> {
+        if !remote(&self.dir, slug).exists() {
+            return Ok(RepoPermission::None);
+        }
+        Ok(self
+            .permissions
+            .iter()
+            .find(|(repo, login, _)| *repo == slug && *login == who)
+            .map_or(RepoPermission::None, |(_, _, permission)| *permission))
+    }
+}
+
+/// Makes `slug` on the fake GitHub with a first commit on main, as another account would.
+fn made_elsewhere(dir: &Path, slug: &str) {
+    let bare = remote(dir, slug);
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    let seed = dir.join("seeds").join(slug);
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("README.md"), format!("# {slug}\n")).unwrap();
+    let git_dir = format!("--git-dir={}", bare.display());
+    let git_dir = git_dir.as_str();
+    git(&seed, &[git_dir, "--work-tree=.", "add", "-A"]);
+    let commit = [
+        git_dir,
+        "--work-tree=.",
+        "-c",
+        "user.name=acme",
+        "-c",
+        "user.email=acme@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "Start",
+    ];
+    git(&seed, &commit);
+}
+
+/// Asks connected worker `.1` through agent `.0` to link a repository.
+struct AskPeer<'a>(&'a Agent, proofkin::EndpointId);
+
+#[async_trait::async_trait]
+impl LinkOnPeer for AskPeer<'_> {
+    async fn link(&self, ask: LinkAsk) -> anyhow::Result<Option<Linked>> {
+        self.0.request_repo_link(self.1, ask).await
+    }
+}
+
+/// A connected worker links a repository for a peer that may control it but is another
+/// person's only as far as the GitHub account the peer proved may read it, as GitHub says
+/// (#1207; a fake GitHub here). Asked whether it could, before the repository is made, it
+/// refuses a peer that proved no account, so nothing is made. Once the peer proved one, an
+/// existing repository its account can't read is refused before anything is cloned, and the
+/// check is recorded; the new repository it makes is checked once made, and linked; and one
+/// it can only read is linked read-only for it, without pull request steps.
+#[test]
+fn a_connected_worker_links_a_repository_for_another_persons_peer_only_if_its_account_can_read_it()
+{
+    with_fake_github(
+        "a_connected_worker_links_a_repository_for_another_persons_peer_only_if_its_account_can_read_it",
+        async |dir| {
+            let owner = owner(dir);
+            let owner_key = owner.identity().unwrap();
+            let owner_id = owner_key.public();
+            // Another person's machine, signed in to GitHub with its own account.
+            let mut office = Profile::open_in(&dir.join("profiles"), "office").unwrap();
+            office.config.github = Some(GithubAuth::Gh {
+                user: "desk".into(),
+                host: "github.com".into(),
+            });
+            office.save().unwrap();
+            let office_key = office.identity().unwrap();
+            office
+                .update_trust(|trust| {
+                    trust.allow(allowed("owner", owner_id, Access::WorkspaceWrite, true));
+                    trust.set_other_person(owner_id, true);
+                    Ok(())
+                })
+                .unwrap();
+            made_elsewhere(dir, "acme/secret");
+            made_elsewhere(dir, "acme/notes");
+            let github = Arc::new(OnMade {
+                dir: dir.to_owned(),
+                permissions: vec![
+                    ("octo/wishlist", "octo", RepoPermission::Write),
+                    ("acme/notes", "octo", RepoPermission::Read),
+                ],
+            });
+            let path = office.repo_access_path();
+            let access = Arc::new(RepoAccess::new(path, github, Own::default()));
+            let mut config = AgentConfig::new("office", office_key.clone());
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.trust = office.trust().unwrap();
+            config.shares = office.shares().unwrap();
+            config.repos_path = Some(office.repos_path());
+            config.repo_link_profile = Some(office.clone());
+            config.repo_access = Some(access.clone());
+            let (worker, _worker_events) = Agent::bind(config).await.unwrap();
+
+            let mut config = AgentConfig::new("owner", owner_key);
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            let office_id = office_key.public();
+            config
+                .trust
+                .allow(allowed("office", office_id, Access::Full, false));
+            let (agent, _events) = Agent::bind(config).await.unwrap();
+            agent.connect(worker.addr()).await.unwrap();
+            wait_for("office says it links new repositories", || {
+                agent.repo_link_peers().contains(&office_id)
+            })
+            .await;
+            let link = AskPeer(&agent, office_id);
+            let wishlist = new_repo("wishlist", Starter::Python);
+
+            // No proven account: refused when asked whether it could, so nothing is made.
+            let error = repo_new::create_on_peer(&owner, "office", &[], &wishlist, &link)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                "office refused: owner has proven no GitHub account to read octo/wishlist \
+                 with, so it can't have folder wishlist"
+            );
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+
+            // Once it proved one: an existing repository its account can't read is refused
+            // before anything is cloned, and the check is recorded.
+            office
+                .update_trust(|trust| {
+                    let account = GithubAccount::parse("octo").unwrap();
+                    assert!(trust.prove(&owner_id, &account, 1));
+                    Ok(())
+                })
+                .unwrap();
+            let ask = |slug: &str, folder: &str| LinkAsk {
+                host: "github.com".into(),
+                slug: slug.into(),
+                folder: folder.into(),
+                starter: Starter::Empty,
+                check: false,
+            };
+            let error = agent
+                .request_repo_link(office_id, ask("acme/secret", "secret"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "office refused: owner's GitHub account octo can't read acme/secret, so it \
+                 can't have folder secret"
+            );
+            assert!(!office.repos_dir().join("secret").exists());
+            let repos = RepoStore::load(&office.repos_path()).unwrap();
+            assert!(repos.repos.iter().all(|r| r.name != "secret"));
+            assert!(office.shares().unwrap().get("secret").is_none());
+            assert_eq!(
+                office.trust().unwrap().get(&owner_id).unwrap().shares,
+                ["data"]
+            );
+            let checked = |slug: &str| {
+                let checks = access.checks().checks;
+                let check = checks.into_iter().find(|c| c.repo == slug)?;
+                Some((check.login?, check.permission))
+            };
+            let octo = |permission| Some(("octo".to_owned(), permission));
+            assert_eq!(checked("acme/secret"), octo(RepoPermission::None));
+
+            // The repository it makes passes when asked whether it could, before it is made,
+            // and is checked once made, and linked.
+            let made = repo_new::create_on_peer(&owner, "office", &[], &wishlist, &link)
+                .await
+                .unwrap();
+            assert_eq!(
+                (made.slug.as_str(), made.folder.as_str()),
+                ("octo/wishlist", "wishlist")
+            );
+            assert_eq!(checked("octo/wishlist"), octo(RepoPermission::Write));
+
+            // One it can only read: linked, read-only for it, without pull request steps.
+            let linked = agent
+                .request_repo_link(office_id, ask("acme/notes", "notes"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(linked.access, Access::ReadOnly);
+            assert_eq!(checked("acme/notes"), octo(RepoPermission::Read));
+            let trust = office.trust().unwrap();
+            let me = trust.get(&owner_id).unwrap();
+            assert_eq!(me.shares, ["data", "wishlist", "notes"]);
+            assert_eq!(me.access, Access::WorkspaceWrite);
+            wait_for(
+                "the owner sees notes read-only, without pull request steps",
+                || {
+                    agent.peers().iter().any(|p| {
+                        p.id == office_id
+                            && p.shares.iter().any(|s| {
+                                s.name == "notes"
+                                    && s.access == Access::ReadOnly
+                                    && !s.pull_requests
+                            })
+                    })
+                },
+            )
+            .await;
             agent.shutdown().await;
             worker.shutdown().await;
         },

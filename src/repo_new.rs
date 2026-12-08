@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::github::GithubCredentials;
+use crate::repo_access::RepoAccess;
 use crate::tracker::GhApi;
 use crate::{Access, EndpointId, Profile};
 
@@ -903,12 +904,19 @@ impl LinkAnswer {
 
 /// Whether `worker`, a connected worker's own profile, can link `ask` for its allowlisted
 /// peer `requester`: it is signed in to GitHub on the repository's host, `requester` may
-/// delegate tasks to it, and the folder name is free. Changes nothing.
-pub fn check_link(
+/// delegate tasks to it, and the folder name is free. When `repo_access` checks other
+/// people's peers' GitHub access (#1207) and `requester` isn't the owner's own, `requester`
+/// must also have proven a GitHub account on the repository's host, and, to link (not for
+/// `ask.check`, which [`create_on_peer`] asks before the repository is made), that account
+/// must read the repository as GitHub says: that check is recorded, and Ok says whether the
+/// account can only read it (then `requester` gets the folder read-only, without pull
+/// request steps). Changes nothing else.
+pub async fn check_link(
     worker: &Profile,
+    repo_access: Option<&RepoAccess>,
     requester: &EndpointId,
     ask: &LinkAsk,
-) -> Result<GithubCredentials> {
+) -> Result<(GithubCredentials, bool)> {
     if !crate::github::valid_repo_slug(&ask.slug) {
         bail!("'{}' isn't a GitHub repository", ask.slug);
     }
@@ -949,21 +957,48 @@ pub fn check_link(
             worker.name
         );
     }
-    Ok(creds)
+    let Some(repo_access) = repo_access.filter(|a| !a.owns(&trust, requester)) else {
+        return Ok((creds, false));
+    };
+    let repo = crate::github::Repo {
+        name: folder.clone(),
+        slug: ask.slug.clone(),
+        host: ask.host.clone(),
+        path: PathBuf::new(),
+        branch: String::new(),
+    };
+    if ask.check {
+        repo_access
+            .check_account(&trust, &peer.id, &peer.name, folder, &repo)
+            .map_err(anyhow::Error::msg)?;
+        return Ok((creds, false));
+    }
+    let read_only = repo_access
+        .check_folder(&trust, &peer.id, &peer.name, folder, &repo)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok((creds, read_only.is_some()))
 }
 
 /// Links `ask` on `worker`, a connected worker's own profile, for its allowlisted peer
-/// `requester` (whom its agent lets control it): clones the repository with the worker's
-/// GitHub account as folder `ask.folder` with full access, the starter's checks and pull
-/// request steps, and grants the folder to `requester` at the access its allowlist gives it
-/// (unlike [`hand_to_owner`], which gives a digital worker's owner full access). Returns what
-/// it linked, and the worker's shared folders now.
+/// `requester` (whom its agent lets control it), once [`check_link`] passes for it as a
+/// link: clones the repository with the worker's GitHub account as folder `ask.folder` with
+/// full access, the starter's checks and pull request steps, and grants the folder to
+/// `requester` at the access its allowlist gives it, at most read-only when its GitHub
+/// account can only read the repository (unlike [`hand_to_owner`], which gives a digital
+/// worker's owner full access). Returns what it linked, and the worker's shared folders now.
 pub async fn link_for_peer(
     worker: &Profile,
+    repo_access: Option<&RepoAccess>,
     requester: &EndpointId,
     ask: &LinkAsk,
 ) -> Result<(Linked, crate::shares::ShareStore)> {
-    let creds = check_link(worker, requester, ask)?;
+    // Checked as a link whatever `ask.check` says, so nothing is cloned unchecked.
+    let ask = &LinkAsk {
+        check: false,
+        ..ask.clone()
+    };
+    let (creds, read_only) = check_link(worker, repo_access, requester, ask).await?;
     let checks = ask.starter.checks();
     let (repo, _) = crate::github::link_url(
         worker,
@@ -990,6 +1025,12 @@ pub async fn link_for_peer(
         }
         Ok(entry.access)
     })?;
+    // An account that can only read gets the folder read-only: the recorded check keeps it so.
+    let access = if read_only {
+        access.min(Access::ReadOnly)
+    } else {
+        access
+    };
     let linked = Linked {
         folder: repo.name,
         branch: repo.branch,
