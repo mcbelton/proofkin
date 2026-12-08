@@ -59,6 +59,35 @@ fn paused_note(dropped: Option<&str>) -> String {
     }
 }
 
+/// Whether `named`, the commit an already_fixed answer for `thread` names, shows the thread
+/// fixed (#1388): its full id when it is on the branch whose head is `head` and came after
+/// the thread's latest comment from a person, not the commit they commented on or one of
+/// its ancestors. Otherwise why not, for the reply: the answer counts as declined.
+async fn shown_fixed(
+    wt: &Worktree,
+    thread: &ReviewThread,
+    named: &str,
+    head: &str,
+) -> Result<Result<String, &'static str>> {
+    let Some(commit) = wt.commit_on(named, head).await? else {
+        return Ok(Err("isn't on this branch"));
+    };
+    // A thread of Copilot code review's that no person answered.
+    let Some(comment) = thread.person_comment() else {
+        return Ok(Ok(commit));
+    };
+    let after = match comment.original_commit() {
+        Some(commented_on) => wt.came_after(&commit, commented_on).await?,
+        None => None,
+    };
+    Ok(match after {
+        Some(true) => Ok(commit),
+        Some(false) => Err("predates the comment"),
+        // GitHub didn't say which commit the comment was made on, or it isn't in this clone.
+        None => Err("isn't shown to come after the comment"),
+    })
+}
+
 impl Inner {
     /// Runs pull request step `task` from `from` (see [`crate::pulls`]): opens the pull
     /// request from the branch an earlier task of `from`'s committed to in this folder (or
@@ -566,6 +595,7 @@ impl Inner {
             report: &progress,
             leftovers,
             warned: false,
+            last: None,
         };
         let report_retry = |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration| {
             report(last_wait, &wait.message(), Waiting::Retry);
@@ -573,6 +603,10 @@ impl Inner {
         };
         let mut poll_after = pulls.poll();
         let mut retry_requested = false;
+        // Its owner asked it to address its review comments (#1388), until a review poll
+        // takes the ask; and whether its card last offered that.
+        let mut address_requested = false;
+        let mut address_sent = false;
         // In a repository without CI (#1153): whether it has a CI workflow, as GitHub last
         // said for a head, and what the folder's checks found on a head merged with its base
         // (their signed record, or why they didn't pass), when its owner lets the boss merge
@@ -596,8 +630,10 @@ impl Inner {
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
+                () = asks.wake.notified() => false,
                 Ok(()) = paused.changed() => false,
             };
+            address_requested |= asks.address_reviews.swap(false, Ordering::SeqCst);
             poll_after = pulls.poll();
             if let Some(text) = pulls.rate_notice() {
                 let _ = self.events.send(Event::GithubRateLow { text });
@@ -930,6 +966,7 @@ impl Inner {
                     &mut waiting,
                     &mut retry_requested,
                     &mut retrying_reviews,
+                    &mut address_requested,
                     merger,
                 );
                 let polled = match unless_paused(&mut paused, polled).await {
@@ -965,6 +1002,14 @@ impl Inner {
                 if before != review_note {
                     last_wait.clear();
                 }
+            }
+            if address_requested && ask.comments_off {
+                address_requested = false;
+                progress(
+                    "Address review comments did nothing: this step leaves review comments to \
+                     people (`comments=off`)",
+                );
+                last_wait.clear();
             }
             let ci_stalled = rounds.ci_needs_person(&head);
             let mut ci_needs_person = false;
@@ -1303,6 +1348,37 @@ impl Inner {
                     None => {}
                 }
             }
+            // The step's own `proofkin` status, worked out again from its state each time the
+            // poll reads the review threads (#1388): a failure a round left, such as for
+            // declined threads a person has since resolved, doesn't outlast what it was for.
+            if snapshot.is_some() {
+                let mut needs: Vec<String> = ci_wait
+                    .iter()
+                    .filter(|(_, kind)| *kind == Waiting::Person)
+                    .map(|(note, _)| note.clone())
+                    .collect();
+                let mut reasons: Vec<String> = Vec::new();
+                if let Some(why) = merge_wait {
+                    let (said, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
+                    let stalled =
+                        why == crate::pulls::CHECKS_TO_START && stalling && ci_wait.is_none();
+                    if stalled || kind == Waiting::Person {
+                        reasons.push(said);
+                    }
+                }
+                reasons.extend(
+                    waiting
+                        .iter()
+                        .filter(|(_, kind)| *kind == Waiting::Person)
+                        .map(|(why, _)| why.clone()),
+                );
+                if !reasons.is_empty() {
+                    needs.push(format!("waiting for {}", reasons.join("; ")));
+                }
+                statuses
+                    .work_out(&tip.commit, now.own_status.as_deref(), &needs, retry_asked)
+                    .await;
+            }
             let announce = merge_wait.is_none()
                 && waiting.is_empty()
                 && ci_wait.is_none()
@@ -1318,9 +1394,11 @@ impl Inner {
                                 current.can_mark_ready()
                             } else {
                                 let wait = current.merge_wait();
-                                wait.is_none()
+                                // Never ready while GitHub shows its own status failing.
+                                (wait.is_none()
                                     || without_ci.is_some()
-                                        && wait == Some(crate::pulls::CHECKS_TO_START)
+                                        && wait == Some(crate::pulls::CHECKS_TO_START))
+                                    && current.own_status_passed()
                             }
                     })
             {
@@ -1403,10 +1481,27 @@ impl Inner {
                     }
                     _ => Vec::new(),
                 };
-                if last_wait != note || approvals != approvals_sent || held != held_sent {
+                // Its handling of the review threads doesn't go on by itself: its owner may ask
+                // it to address every open thread its rounds act on, declined ones included.
+                let address = kind == Waiting::Person
+                    && !ask.comments_off
+                    && self
+                        .executor
+                        .as_deref()
+                        .is_some_and(|e| !e.providers().is_empty())
+                    && snapshot.as_ref().is_some_and(|reviews| {
+                        !reviews.candidates.is_empty() || !reviews.replied.is_empty()
+                    });
+                if last_wait != note
+                    || approvals != approvals_sent
+                    || held != held_sent
+                    || address != address_sent
+                {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry;
                     progress.run_ci = run_ci;
+                    progress.address_reviews = address;
+                    address_sent = address;
                     progress.approvals = approvals.clone().map(Box::new);
                     approvals_sent.clone_from(&approvals);
                     progress.held_reviews.clone_from(&held);
@@ -1596,6 +1691,7 @@ impl Inner {
         waiting: &mut Vec<(String, Waiting)>,
         retry_requested: &mut bool,
         retrying: &mut bool,
+        address: &mut bool,
         merger: Option<&str>,
     ) -> Result<ReviewPoll, RetryWait> {
         let ignored = match reviews.ignored {
@@ -1643,13 +1739,21 @@ impl Inner {
         let can_retry =
             !no_model && (!reviews.candidates.is_empty() || !reviews.replied.is_empty());
         let stalled = pending.is_empty() || exhausted || rounds.review_retry(&pending).done;
-        let manual = *retrying || (*retry_requested && can_retry && stalled);
+        // Address review comments (#1388): a round on every open thread its rounds act on,
+        // the declined ones included, even after the automatic rounds stopped.
+        let addressing = std::mem::take(address);
+        let manual = *retrying || addressing || (*retry_requested && can_retry && stalled);
         if manual {
             pending = reviews.candidates.iter().chain(&reviews.replied).collect();
         }
         if pending.is_empty() {
             *retrying = false;
-            if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
+            if addressing {
+                report(
+                    "Address review comments found no open review thread its rounds act on",
+                    None,
+                );
+            } else if reviews.unresolved > 0 || reviews.ignored > 0 || previously_reported {
                 report(&needs_you, Some(needs_you_kind));
             }
             return Ok(if can_retry {
@@ -1862,10 +1966,31 @@ impl Inner {
             .iter()
             .filter(|a| a.answer == Decision::Fixed)
             .count();
-        let addressed = format!(
-            "Addressed review comments: {fixed_count} fixed, {} declined",
-            result.answers.len() - fixed_count,
-        );
+        // A thread counts as already fixed only if the commit its answer names is on the pull
+        // request's branch and came after the thread's latest comment from a person;
+        // otherwise it is declined, saying why, and stays open for a person.
+        let mut shown = Vec::with_capacity(result.answers.len());
+        for (thread, answer) in threads.iter().zip(&result.answers) {
+            shown.push(match answer.answer {
+                Decision::AlreadyFixed => {
+                    Some(shown_fixed(&wt, thread, answer.named_commit(), &tip.commit).await?)
+                }
+                Decision::Fixed | Decision::Declined => None,
+            });
+        }
+        let already_count = shown
+            .iter()
+            .filter(|shown| matches!(shown, Some(Ok(_))))
+            .count();
+        let declined_count = result.answers.len() - fixed_count - already_count;
+        let addressed = if already_count == 0 {
+            format!("Addressed review comments: {fixed_count} fixed, {declined_count} declined")
+        } else {
+            format!(
+                "Addressed review comments: {fixed_count} fixed, {already_count} already fixed, \
+                 {declined_count} declined"
+            )
+        };
         let mut problems = Vec::new();
         let commit = if fixed_count > 0 {
             let message = authorship::with_trailers("Address review comments", &result.ai);
@@ -1886,13 +2011,16 @@ impl Inner {
             None
         };
         let mut fixed = Vec::new();
+        let mut already = Vec::new();
         let mut declined = Vec::new();
         let mut declined_human = false;
-        for (thread, answer) in threads.iter().zip(result.answers) {
+        for ((thread, answer), shown) in threads.iter().zip(result.answers).zip(shown) {
             let location = thread.location();
             let reply = answer.reply.trim();
-            let (body, resolve) = match answer.answer {
-                Decision::Fixed => {
+            // A person's thread is resolved only for a pushed fix or a commit on the branch
+            // that came after their comment.
+            let (body, resolve) = match (answer.answer, shown) {
+                (Decision::Fixed, _) => {
                     fixed.push(location);
                     let short: String = commit
                         .as_deref()
@@ -1902,10 +2030,31 @@ impl Inner {
                         .collect();
                     (format!("Fixed in `{short}`: {reply}"), true)
                 }
-                Decision::Declined => {
+                (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
+                    already.push(location);
+                    let check = answer
+                        .check
+                        .as_deref()
+                        .unwrap_or_default()
+                        .replace('`', "'");
+                    (
+                        format!(
+                            "Already fixed in `{}`, as `{}` shows: {reply}",
+                            &on_branch[..7],
+                            check.trim(),
+                        ),
+                        true,
+                    )
+                }
+                (_, not_shown) => {
                     declined.push(location);
                     declined_human |= !thread.copilot;
-                    (format!("Not changed: {reply}"), thread.copilot)
+                    // An already_fixed answer whose commit doesn't show the thread fixed.
+                    let why = match not_shown {
+                        Some(Err(why)) => format!(" (commit `{}` {why})", answer.named_commit()),
+                        _ => String::new(),
+                    };
+                    (format!("Not changed: {reply}{why}"), thread.copilot)
                 }
             };
             let body = crate::redact::redact(&body).0;
@@ -1929,6 +2078,12 @@ impl Inner {
         }
         if !fixed.is_empty() {
             summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
+        }
+        if !already.is_empty() {
+            summary += &format!(
+                "\n\nAlready fixed on the branch: {}.",
+                conflicts_named(&already)
+            );
         }
         if !declined.is_empty() {
             summary += &format!("\n\nDeclined: {}.", conflicts_named(&declined));

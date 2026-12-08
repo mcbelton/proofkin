@@ -59,6 +59,26 @@ pub(super) async fn run_pull_request_ci(
     ) })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AddressPullRequestReviews {
+    pr: String,
+}
+
+/// Address review comments on a pull request step's card (#1388): asks the live step
+/// following pull request `pr` to run a review round now on every open review thread its
+/// rounds act on, the ones it declined included.
+pub(super) async fn address_pull_request_reviews(
+    State(s): State<AppState>,
+    Json(ask): Json<AddressPullRequestReviews>,
+) -> Result<Json<Value>, ApiError> {
+    let pull = crate::pulls::retry::request_address_reviews(&s.profile_now(), &ask.pr)
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "message": format!(
+        "Asked the pull request step for #{} to address its review comments.", pull.number
+    ) })))
+}
+
 /// Resumes evidence run `id`, which stopped (see [`crate::resume`]): a new run of its plan
 /// that reuses the steps that finished there and runs the others, each failed step as the
 /// body asks. Its steps show up as tasks; it answers as `POST /api/plans` does.

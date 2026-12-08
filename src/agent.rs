@@ -855,6 +855,11 @@ struct PullAsks {
     update: AtomicBool,
     /// Start CI again now with an empty commit, as its CI didn't start (#1367).
     run_ci: AtomicBool,
+    /// Run a review round now on every open thread, the declined ones included (#1388).
+    address_reviews: AtomicBool,
+    /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
+    /// the retry signal is.
+    wake: Notify,
 }
 
 struct TaskRun {

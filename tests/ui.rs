@@ -15803,6 +15803,27 @@ fn step_cards_offer_the_right_retry_or_link_to_the_resumed_run() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A pull request step's card offers **Address review comments** while its handling of the
+/// review threads doesn't go on by itself (#1388), beside its other action, and the button
+/// asks the step through `POST /api/pr/address-reviews`, saying "Asking…" meanwhile, the
+/// server's answer as a toast and its refusal inline. The cases
+/// (tests/address_reviews.test.cjs) run in node on ui/app.js's own functions.
+#[test]
+fn the_pull_request_card_offers_address_review_comments_while_its_review_handling_stopped() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/address_reviews.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Address review comments tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A pull request step's card offers **Try the merge again** only while the boss left its
 /// merge to its owner, and the button asks the boss through `POST /api/pr/merge`, saying
 /// "Merging…" meanwhile and the server's refusal inline (#1132). The cases

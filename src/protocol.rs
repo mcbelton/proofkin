@@ -227,6 +227,11 @@ pub enum Message {
     PullRunCi {
         task_id: u64,
     },
+    /// Ask this pull request step to run a review round now on every open review thread its
+    /// rounds act on, the ones it declined included (#1388). Older peers ignore it.
+    PullAddressReviews {
+        task_id: u64,
+    },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
         shares: Vec<ShareInfo>,
@@ -1439,6 +1444,10 @@ pub struct Progress {
     /// it again now (#1367).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub run_ci: bool,
+    /// The pull request step waits for a person with open review threads its rounds act on:
+    /// its owner may ask it to address them all now, the declined ones included (#1388).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub address_reviews: bool,
     /// For a pull request step: what its requester's owner should hear in the feed, as well
     /// as on its card (#1367). Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]

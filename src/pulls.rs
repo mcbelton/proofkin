@@ -113,7 +113,7 @@ pub(crate) fn duration_words(wait: Duration) -> String {
 }
 
 /// The state of Proofkin's informational commit status during pull request maintenance.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommitStatus {
     Pending,
@@ -542,10 +542,16 @@ pub struct Status {
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
-    /// The rollup may contain failures, even if some checks are still running.
+    /// The rollup may contain failures, even if some checks are still running. The step's
+    /// own `proofkin` status never counts (#1388): only CI's checks do.
     pub checks_pending_or_failed: bool,
-    /// GitHub reports a failed or errored check in the head's rollup.
+    /// GitHub reports a failed or errored check in the head's rollup, other than the step's
+    /// own `proofkin` status.
     pub checks_failed: bool,
+    /// The step's own `proofkin` status on the head as GitHub reports it (`SUCCESS`,
+    /// `PENDING`, `FAILURE` or `ERROR`), when the rollup lists it with every other check and
+    /// its state; none otherwise, and the two flags above then follow the rollup's state.
+    pub own_status: Option<String>,
     /// GitHub reports a check on the head other than Proofkin's own `proofkin` status: its
     /// CI started. Without one, a head isn't ready to merge even when GitHub reports `CLEAN`
     /// (as it does for a head without checks in a repository without branch protection).
@@ -565,6 +571,11 @@ impl Status {
             Some("BLOCKED") => Some("GitHub's required reviews or checks"),
             Some("DIRTY") => Some("merge conflicts to be resolved"),
             Some("UNSTABLE") if self.checks_failed => Some("failed GitHub checks to be fixed"),
+            // Only the step's own status keeps it from CLEAN: the step works that out itself.
+            Some("UNSTABLE") if self.only_own_status_fails() && !self.ci_started => {
+                Some(CHECKS_TO_START)
+            }
+            Some("UNSTABLE") if self.only_own_status_fails() => None,
             Some("UNSTABLE") => Some("GitHub checks to pass"),
             Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
             _ if self.conflict.is_some() => Some("merge conflicts to be resolved"),
@@ -575,6 +586,54 @@ impl Status {
     pub(crate) fn can_mark_ready(&self) -> bool {
         self.is_draft && (self.merge_state.as_deref() == Some("CLEAN") || self.draft_mergeable)
     }
+
+    /// Whether the step's own `proofkin` status is the only check on the head that isn't
+    /// passing: CI's checks passed.
+    fn only_own_status_fails(&self) -> bool {
+        !self.checks_pending_or_failed && !self.own_status_passed()
+    }
+
+    /// Whether GitHub reports the step's own status on the head as passing, or doesn't list
+    /// it apart from the other checks.
+    pub(crate) fn own_status_passed(&self) -> bool {
+        self.own_status
+            .as_deref()
+            .is_none_or(|state| state == "SUCCESS")
+    }
+}
+
+/// What the head's rollup (`statusCheckRollup`) says of the checks other than the step's own
+/// `proofkin` status (#1388): whether one is pending or failed, whether one failed, and that
+/// status's state. None when the rollup doesn't list that status, or doesn't list every check
+/// with its state: its own state then stands for CI's.
+fn ci_rollup(rollup: &serde_json::Value) -> Option<(bool, bool, String)> {
+    let contexts = &rollup["contexts"];
+    if contexts["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+        return None;
+    }
+    let (mut pending, mut failed, mut own) = (false, false, None);
+    for check in contexts["nodes"].as_array()? {
+        if let Some(context) = check["context"].as_str() {
+            let state = check["state"].as_str()?;
+            if own_status(context) {
+                own = Some(state.to_owned());
+                continue;
+            }
+            match state {
+                "SUCCESS" => {}
+                "PENDING" | "EXPECTED" => pending = true,
+                _ => failed = true,
+            }
+        } else if check["status"].as_str()? != "COMPLETED" {
+            pending = true;
+        } else if !matches!(
+            check["conclusion"].as_str()?,
+            "SUCCESS" | "NEUTRAL" | "SKIPPED"
+        ) {
+            failed = true;
+        }
+    }
+    Some((pending || failed, failed, own?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1208,9 +1267,17 @@ impl PullRequests for ProfilePulls {
         // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
         // It can report the actual merge state only after the draft is promoted.
         let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let (checks_pending_or_failed, checks_failed, own_status) = match ci_rollup(checks) {
+            Some((pending_or_failed, failed, own)) => (pending_or_failed, failed, Some(own)),
+            None => (
+                !checks.is_null() && checks["state"].as_str() != Some("SUCCESS"),
+                matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
+                None,
+            ),
+        };
         let draft_mergeable = merge_state == Some("DRAFT")
             && pr["mergeable"].as_str() == Some("MERGEABLE")
-            && (checks.is_null() || checks["state"].as_str() == Some("SUCCESS"))
+            && !checks_pending_or_failed
             && reply.errors.is_empty();
         Ok(Status {
             state: state.to_owned(),
@@ -1220,9 +1287,9 @@ impl PullRequests for ProfilePulls {
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             draft_mergeable,
-            checks_pending_or_failed: !checks.is_null()
-                && checks["state"].as_str() != Some("SUCCESS"),
-            checks_failed: matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
+            checks_pending_or_failed,
+            checks_failed,
+            own_status,
             ci_started: ci_started(pr),
         })
     }

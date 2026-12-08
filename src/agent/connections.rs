@@ -1322,6 +1322,14 @@ async fn run_connection(
                         signal.notify_one();
                     }
                 }
+                Message::PullAddressReviews { task_id } => {
+                    if let Some((_, _, asks)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        asks.address_reviews.store(true, Ordering::SeqCst);
+                        asks.wake.notify_one();
+                    }
+                }
                 Message::TaskResult {
                     task_id,
                     ok,

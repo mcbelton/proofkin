@@ -90,6 +90,13 @@ impl CancelOnDrop {
         })
     }
 
+    /// Asks the peer to address this pull request step's review comments now (#1388).
+    fn send_pull_address_reviews(&self) -> bool {
+        self.send_to_peer(Message::PullAddressReviews {
+            task_id: self.task_id,
+        })
+    }
+
     /// Tells this agent's owner in the feed what the peer's pull request step says for it
     /// (#1367): its CI didn't start, or it pushed an empty commit to start it again.
     fn pull_notice(&self, progress: &Progress) {
@@ -227,6 +234,12 @@ impl Delegation {
                         && self.guard.send_pull_run_ci()
                     {
                         watch.clear_ci();
+                    }
+                    if let Some(watch) = &watch
+                        && watch.reviews_asked()
+                        && self.guard.send_pull_address_reviews()
+                    {
+                        watch.clear_reviews();
                     }
                 }
                 changed = async { pause.as_mut().unwrap().changed().await },

@@ -114,8 +114,9 @@ impl GithubCredentials {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
-                            contexts(first: 10) { nodes {
-                                ... on CheckRun { name } ... on StatusContext { context }
+                            contexts(first: 100) { pageInfo { hasNextPage } nodes {
+                                ... on CheckRun { name status conclusion }
+                                ... on StatusContext { context state }
                             } }
                         } } } }
                     } }
