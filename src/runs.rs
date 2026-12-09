@@ -1988,6 +1988,7 @@ mod tests {
             stopped: None,
             model: Some("claude-sonnet-5.5".into()),
             usage: None,
+            round: None,
         };
         assert!(RunRecord::worth_keeping(&task, &delivered));
         let mut run = RunRecord::for_task(
@@ -2042,6 +2043,7 @@ mod tests {
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         };
         assert!(!RunRecord::worth_keeping(&question, &answer));
         // Without checks, a run's title is its task.

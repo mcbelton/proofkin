@@ -15,8 +15,10 @@ folder the worker shares. Use your own names.
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [When GitHub fails during a round](#when-github-fails-during-a-round)
+- [A peer's GitHub warning](#a-peers-github-warning)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
+- [Moving a step to another peer](#moving-a-step-to-another-peer)
 - [Plan check messages](#plan-check-messages)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
 - [Reaching the web UI remotely](#reaching-the-web-ui-remotely)
@@ -57,7 +59,7 @@ On the terminal prompt and the command line:
 | `proofkin runs verify <id> --profile boss` | Checks every signature in a run |
 | `proofkin audit --profile boss` | The audit log |
 | `proofkin squad list --profile boss` | Squads and their members |
-| `proofkin doctor` | Sign-ins and tools on this machine |
+| `proofkin doctor` | Sign-ins and tools on this machine; with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)) |
 
 ## What the messages mean
 
@@ -97,11 +99,14 @@ name or number that changes.
 | `ready for you to merge` | Green, and automatic merges are off. | Merge it, or `proofkin plans merge auto --profile boss`. |
 | ``ready to merge once sign-off `ok` is approved`` | Green, and the boss merges it once that sign-off is approved, whether the folder's agent follows the pull request or the boss watches it without its peer (#1517). A sign-off that runs after the pull request step, directly or through other steps, doesn't hold its merge (#1510). | Answer the sign-off (`/approvals`). |
 | ``no check run from `windows.yml` (label `windows`) appeared on `abc1234` in 5 minutes: the boss merges without it`` | The step labeled its pull request (`labels=`, or its repository's `pr_labels:`), and the label starts a workflow, but no check run from it appeared on the ready head in the 5 minutes the boss waits for one. A check run GitHub skipped, as for another label, doesn't count. The boss merges once the head's other checks passed (#1646, [the checks a label starts](../README.md#labeled-checks)). | If the workflow should have run, look for its run in Actions, and check that the default branch's copy runs on `pull_request` events of type `labeled` for that label. Then run it on the merged commit, by hand if it doesn't run on main by itself. |
-| `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or move the step to a less busy peer. See [Slow work](#slow-work-and-overload). |
+| `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or [move the step](#moving-a-step-to-another-peer) to a less busy peer. See [Slow work](#slow-work-and-overload). |
 | `waiting for folder app: another task works there (next in line)` | The folder allows fewer editing tasks at once (`share tasks app 1`) and one is running. | Wait, or raise the folder's limit. |
 | `waits for your approval to share topic <name> (<scope>, <n> characters, SHA-256 <hash>…) with <peer>, outside its sharing scope` | The step would take a topic or skill of yours to a peer its [sharing scope](knowledge-sharing.md) doesn't take, so nothing of it is sent until you answer. | Answer it under **Waiting for your approval** (or `/approvals`): share it once, widen its scope for good, or refuse ([more](knowledge-sharing.md#4-approval-beyond-the-scope)). |
 | `not sent to <peer>, outside their sharing scope: topic <name> (<scope>, <n> characters, SHA-256 <hash>…)` | The step ran without a topic or skill of yours: a private one, which never goes, one you refused (the line ends with `(refused: <name> by you)`), or one a sign-off's peer approver may not see. | Nothing, if that's what you meant. Otherwise give it a scope that takes the peer, and run the plan again. |
 | `you refused to share topic <name> (…) with <peer>, and stopped the step` | You answered **Refuse and stop step**. The steps that need it don't run. | Resume the run once you've decided what the step may have. |
+| `attempt 1 of 2: the model is working; moves to @w2 once attempt 1 of 2 ends (moved by you)` | Someone moved the running step with **Move when this attempt ends** (**Move when this round ends** for a pull request step, whose card names its round: `once review round 1 of 3 ends`). It keeps running on its peer until then and moves as its next attempt begins, or once the pull request step waits again. It doesn't move if that attempt or round finishes the step. | Wait, or **Move to…** again and **Move now** to move it at once ([more](#moving-a-step-to-another-peer)). |
+| `review round 1 of 3: applied what w1's round changed and hadn't committed before the step moved here; its checks run on them again`, or `…; its model goes on from them` | The pull request step moved here from w1 during a review round or CI fix (`CI fix 1 of 2: applied …`). w1 handed on what the round changed and hadn't committed, and this peer applied it in the same round, on the same head. The round's checks run on it again, without the model when w1's model had finished (`review round 1 of 3 · attempt 1 of 2: checking the work w1 handed on, without running the model again`); else the model goes on from it. | Wait. |
+| `review round 1 of 3: couldn't apply what w1's round changed and hadn't committed (<why>), so the round starts over` | What w1 handed on doesn't apply here. | Wait: the round runs from the start, its model too. |
 | `timed out after 1800s` (a check's output) | The check ran for 30 minutes. A squad avoids a member whose last run of that check timed out. | See [A worker that can't build](#a-worker-that-cant-build). |
 
 ## Did it resume?
@@ -568,6 +573,26 @@ moment, the round tries again by itself instead of asking a person (#1588).
   round's comment marks its threads as tried, so no later round takes them up by itself: fix
   what it names, then **Try another round**.
 
+## A peer's GitHub warning
+
+A serving agent asks GitHub about each of its shared folders' linked repositories with its
+own account: whether the account can push there, and whether single sign-on, an IP allow
+list, conditional access or the enterprise boundary refuses it. It asks at start, within a
+minute of a folder being linked or shared, and every hour, and tells its peers. The boss's
+**Peers** list shows a warning chip on the peer for each folder whose check failed, saying what
+GitHub answered ([GitHub policies](../README.md#enterprise-networks-and-github-policies)). A
+chip that gives a time failed for a moment, and its agent checks again by itself; one without a
+time waits for a person (#1600):
+
+| The chip says | Why | What to do |
+| --- | --- | --- |
+| `app: GitHub answered: … TLS handshake timeout; checking again at 9:30 PM` (`checking again now` once that time has passed) | GitHub, or the network to it, failed for a moment, as a round's calls can ([above](#when-github-fails-during-a-round)): a TLS handshake or other timeout, no answer, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. The peer's agent asks GitHub again three minutes later, or as soon as it connects with a peer if that is sooner (the network may be back), until the check passes; a try that fails again gives the next time. The note under the chips says so (*GitHub, or the network to it, failed for a moment: its agent checks again by itself.*). | Nothing: `proofkin doctor` isn't needed, and the chip goes once the check passes. If it keeps failing, check that machine's network and [GitHub's status](https://www.githubstatus.com). |
+| A refusal, with no time: `app: GitHub refused mona's token: sign in again (…)`, `app: mona can only read acme/app: …`, `app: mona can't see acme/app on github.com: …`, or a policy's (`app: GitHub refused: the acme organization requires SAML single sign-on, …`) | GitHub refused a sign-in or a permission, or one of its policies refused the account. Waiting doesn't mend these, so the agent asks again only at its hourly check. The peer's pushes and pull requests in that folder fail until it is fixed, and the note under the chips says to run doctor, naming only these folders when both kinds show (*Its pushes and pull requests in app fail until this is fixed. On its machine, proofkin doctor --profile <its profile> checks again.*). | On the peer's machine, run `proofkin doctor --profile <its profile>`: its `github app` line says what GitHub refused and what to do. Once that is fixed, the chip goes at the agent's next hourly check; restart the agent to check at once. |
+
+The time comes from the peer's clock, so a peer whose clock is off shows it shifted. A peer on
+an older release gives no time: it asks GitHub again only every hour, and its chips ask for
+`proofkin doctor` whatever failed. Upgrade it.
+
 ## Why is my pull request waiting in the merge queue?
 
 With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
@@ -642,6 +667,58 @@ What usually makes a pull request slow:
 - Waits for people: review threads, sign-offs, or a merge with automatic merges off.
 - A round stopped for the machine or by GitHub's connection, tried again after 10 and then
   30 minutes.
+
+## Moving a step to another peer
+
+When a step's peer is busy or slow, or must go away, move the step: **Move to…** on its card
+(or **Move…** on its chip) opens **Move step**, where you pick a connected peer or squad that
+can run it in its folder ([more](../README.md#plan-move)). A step that hasn't started, or is
+queued, just goes there. A running step stops on its peer, so for one the dialog first asks
+the boss how far it got, and says what each button does (#1600):
+
+- **How far it got:** the attempt its model is on, or a pull request step's round, the model's
+  tool calls and edits in it, and the check it runs (*attempt 2 of 3: 14 tool calls, 3 edits
+  to 2 files; running check test*).
+- **Move now** stops it at once, its model and checks. It runs again from the start where you
+  move it, in the same folder, and what its attempt hasn't committed is dropped (*w1 stops it
+  and its check test now, dropping what attempt 2 of 3 hasn't committed: 3 edits to 2
+  files*); a pull request step goes on as below. `proofkin plan move` moves it now too.
+- **Move when this attempt ends** (**Move when this round ends** for a pull request step's
+  round), the main button while a round runs or an attempt another may follow, lets that
+  attempt or round finish first. The step keeps running on its peer, its card saying where it
+  goes (*moves to @w2 once attempt 2 of 3 ends (moved by you)*), and moves as its next attempt
+  begins, or, for a pull request step, before its next round, with nothing dropped. It stays
+  if that attempt or round finishes the step. Opened again, the dialog says it is **Moving
+  already**, and a new move, such as **Move now**, takes its place. The boss doesn't keep such
+  a move across a restart: the step then stays where it runs.
+- **A step on its last attempt only moves now**: that attempt ends the step, done or failed.
+  Most steps make one attempt (`attempts=` in the plan gives more), so for them the dialog
+  offers only **Move now** and says why (*It can only move now: this attempt, its last, ends
+  the step.*). Let it finish where it runs to keep its work.
+
+A pull request step moves once its pull request is open, and the peer it goes to takes the
+pull request over ([more](../README.md#plan-move-running)). A round in progress:
+
+- **A review round or CI fix goes with the step.** Its peer stops the round and hands on what
+  it changed and hadn't committed, as a patch from the commit it worked on (build and tool
+  caches left out), with its model's answer if the model had finished. The new peer applies
+  the patch in its round of the same kind, on the same head, before the round's model or
+  checks run. When the answer came with it, the round's checks run on it again without
+  running a model; else the model goes on from the changes, told so, and the checks run on
+  its work. Its card says which ([messages](#what-the-messages-mean)), and the round's report
+  says *It went on with the work w1 handed on when the step moved here.*
+- **A conflict round's changes are dropped**, and the new peer goes on with the next round.
+- **Between rounds** nothing is dropped, and the dialog only offers **Move now**.
+
+The review round or CI fix starts over, its model too, when the patch doesn't apply on the new
+peer (its card says why), the pull request's head moved, or the new peer's round is of another
+kind, such as a CI fix of another check. It also starts over when nothing is handed on: the
+stopped peer didn't answer within a minute or isn't connected (the boss moves the step
+anyway), the changes are over 4 MB, or either peer runs an older release.
+
+To move many steps at once, **Move to…** on a plan's card, or **Move its steps to…** on a
+peer's card (under **Details**), moves them all, the running ones now
+([more](../README.md#plan-move-all)).
 
 ## Plan check messages
 

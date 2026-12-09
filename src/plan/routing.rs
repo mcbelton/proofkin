@@ -226,7 +226,8 @@ pub(super) async fn unless_moved(
 
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
-/// agent stops again.
+/// agent stops again. A pull request step's (`pull`: the run's pauses, and the stop that
+/// hands on a round in progress) goes as [`pausing_rounds`] says.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
@@ -236,7 +237,7 @@ pub(super) fn rejoin(
     step: &str,
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
-    pull_pauses: Option<&RunPauses>,
+    pull: Option<(&RunPauses, tokio::sync::oneshot::Receiver<()>)>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -247,8 +248,10 @@ pub(super) fn rejoin(
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
-            match pull_pauses {
-                Some(pauses) => pausing_rounds(delegation, pauses, step, report),
+            match pull {
+                Some((pauses, hand_over)) => {
+                    pausing_rounds(delegation, pauses, step, report, hand_over)
+                }
                 None => Box::pin(delegation.finish(report)),
             }
         }
@@ -355,17 +358,21 @@ pub(super) async fn within_pauses<T>(
 }
 
 /// A pull request step's delegated work, whose peer makes no round and doesn't merge while
-/// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]).
+/// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]), and is told
+/// to stop it, handing on a round in progress, once `hand_over` fires (see
+/// [`crate::agent::Delegation::handing_over`]).
 pub(super) fn pausing_rounds(
     delegation: crate::agent::Delegation,
     pauses: &RunPauses,
     step: &str,
     progress: impl FnMut(Progress) + Send + 'static,
+    hand_over: tokio::sync::oneshot::Receiver<()>,
 ) -> Work {
     let (held, forward) = pauses.hold_flag(step);
+    let delegation = delegation.pause_with(held).handing_over(hand_over);
     Box::pin(async move {
         tokio::select! {
-            result = delegation.pause_with(held).finish(progress) => result,
+            result = delegation.finish(progress) => result,
             () = forward => Err(anyhow!("the plan's pauses ended")),
         }
     })

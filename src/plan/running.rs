@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 
 use super::checking::{copilot_version_note, labels_warning, preflight, same_peer_note};
 use super::controls::{
-    MoveAsk, Moves, StepMoved, StepStopped, keep_handover, moved_takeover, stops_to_move,
-    unless_stopped,
+    MoveAsk, Moves, StepMoved, StepStopped, hand_over_channel, keep_handover, move_after_attempts,
+    moved_takeover, stops_to_move, unless_stopped,
 };
 use super::conventions::Linked;
 use super::finished_runs::base_patch;
@@ -962,6 +962,11 @@ pub(crate) async fn run_plan_reporting(
             on_update(&id, &state, None);
             states.insert(id, state);
         }
+        // Its owner moved running steps once their attempt, or a pull request step's round,
+        // ends (#1600): one whose attempt or round ended moves below, as one moved now.
+        move_after_attempts(&ctx.moves, plan, &mut states, |id, state| {
+            on_update(id, state, None);
+        });
         // Its owner moved steps (#1050): one waiting goes there now, one queued on its peer is
         // taken back first, and one running there is stopped first (#1309).
         for (id, to) in ctx.moves.now() {
@@ -1251,6 +1256,8 @@ pub(crate) async fn run_plan_reporting(
                         SentWork::Task { task, .. } => task.pull_request.as_deref().cloned(),
                         _ => None,
                     };
+                    // Moved, a pull request step's peer hands on a round in progress (#1600).
+                    let (hand_over, handing_over) = hand_over_channel(step);
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -1259,7 +1266,7 @@ pub(crate) async fn run_plan_reporting(
                         &step.id,
                         approval_steps,
                         review,
-                        step.pr.then_some(&ctx.pauses),
+                        handing_over.map(|stop| (&ctx.pauses, stop)),
                     );
                     if let Some(ask) = pull_ask {
                         let handover = moved_takeover(
@@ -1299,7 +1306,7 @@ pub(crate) async fn run_plan_reporting(
                     let work: Work = if stops_to_move(step) {
                         let (stop, stopped) = tokio::sync::oneshot::channel();
                         stops.insert(id.clone(), stop);
-                        Box::pin(unless_stopped(work, stopped))
+                        Box::pin(unless_stopped(work, stopped, hand_over))
                     } else {
                         work
                     };
@@ -2123,10 +2130,13 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
-                    let work: Work = if step.pr {
-                        pausing_rounds(delegation, &ctx.pauses, &step.id, progress)
-                    } else {
-                        Box::pin(delegation.finish(progress))
+                    // Moved, a pull request step's peer hands on a round in progress (#1600).
+                    let (hand_over, handing_over) = hand_over_channel(step);
+                    let work: Work = match handing_over {
+                        Some(stop) => {
+                            pausing_rounds(delegation, &ctx.pauses, &step.id, progress, stop)
+                        }
+                        None => Box::pin(delegation.finish(progress)),
                     };
                     // Any step but a pull request or team step can be taken back while it
                     // waits on its peer: to move (a squad step held back, #977; a step
@@ -2144,7 +2154,7 @@ pub(crate) async fn run_plan_reporting(
                     let work: Work = if stops_to_move(step) {
                         let (stop, stopped) = tokio::sync::oneshot::channel();
                         stops.insert(step.id.clone(), stop);
-                        Box::pin(unless_stopped(work, stopped))
+                        Box::pin(unless_stopped(work, stopped, hand_over))
                     } else {
                         work
                     };
@@ -2397,9 +2407,15 @@ pub(crate) async fn run_plan_reporting(
                             routes.entry(id.clone()).or_default().moved = Some(why);
                         }
                         // A pull request step takes the open pull request it followed over
-                        // where it goes, with the work its task carried (#1519).
-                        if handed.is_some() {
-                            routes.entry(id.clone()).or_default().pull = handed;
+                        // where it goes, with the work its task carried (#1519), and a review or
+                        // CI-fix round in progress goes on there with what it changed (#1600).
+                        if let Some(mut handed) = handed {
+                            handed.request.round = result
+                                .as_ref()
+                                .err()
+                                .and_then(|e| e.downcast_ref::<StepMoved>())
+                                .and_then(|moved| moved.round.clone());
+                            routes.entry(id.clone()).or_default().pull = Some(handed);
                         }
                         on_update(&id, &StepState::Waiting, None);
                         states.insert(id, StepState::Waiting);
@@ -2781,6 +2797,10 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         peer_reviewing.observe(agent, ctx, plan, &states, step, &mut progress);
                         peer_approving.observe(agent, ctx, plan, &states, step, &mut progress);
+                    }
+                    // Where its owner moves it once this attempt or round ends (#1600).
+                    if let Some(after) = ctx.moves.after_of(&id) {
+                        progress.text = format!("{}; {}", progress.text, after.note());
                     }
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         let before = match states.get(&id) {

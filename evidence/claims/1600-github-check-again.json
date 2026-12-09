@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "GH-CHECK-AGAIN-1600",
+      "area": "github",
+      "claim": "A serving agent's check of a shared folder's linked repository on GitHub, which its peers see, is made again by itself when it failed for a moment, by the classifier of issue #1588 read in the check's words: a TLS handshake timeout, a connection reset or refused, a timeout or no answer, a host name that doesn't resolve, HTTP 502, 503 or 504. The agent asks GitHub again three minutes later, and as soon as a connection to a peer is made (the network may be back), until the check passes, with no proofkin doctor; the check its peers get says when it asks again (again_at_ms, Unix milliseconds by its clock), and so do the boss's Peers list's GitHub warnings. Once it passes, it is checked every hour again, as before. A check GitHub refused for signing in or a permission, for an enterprise policy, or of a repository the account can't see or only reads, isn't made again by itself, says no such time and waits for a person, as before (issue #1600).",
+      "tests": [
+        "lib::github_policy::checks_github_failed_for_a_moment_pass_but_sign_in_and_permission_refusals_do_not",
+        "agents::a_github_check_that_failed_with_a_tls_handshake_timeout_checks_again_by_itself_and_passes",
+        "agents::a_github_check_that_failed_for_a_moment_checks_again_when_its_agent_reconnects"
+      ]
+    }
+  ]
+}

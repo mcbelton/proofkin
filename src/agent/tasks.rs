@@ -315,7 +315,9 @@ impl Inner {
     }
 
     /// Runs a peer's task until it finishes or `cancel` fires, then audits it and
-    /// reports the outcome. Also says whether it was refused before running.
+    /// reports the outcome. Also says whether it was refused before running, why the machine
+    /// stopped it if it did, and, for a pull request step its requester stopped to move it, the
+    /// review or CI-fix round in progress it hands on (#1600).
     pub(super) async fn serve_task(
         self: &Arc<Self>,
         id: &EndpointId,
@@ -324,7 +326,12 @@ impl Inner {
         task: LlmTask,
         origin: Option<Origin>,
         cancel: oneshot::Receiver<TaskStop>,
-    ) -> (Result<Served>, bool, Option<String>) {
+    ) -> (
+        Result<Served>,
+        bool,
+        Option<String>,
+        Option<crate::pulls::MovedRound>,
+    ) {
         let clock = std::time::SystemTime::now();
         let mut run = TaskRun {
             granted: None,
@@ -388,6 +395,12 @@ impl Inner {
                 result
             }
         };
+        // Its work went with the stop: a round in progress its requester asked for hands on
+        // what it changed and hadn't committed (#1600).
+        let moved = stop
+            .as_ref()
+            .and_then(|_| self.pull_asks(id, task_id))
+            .and_then(|asks| asks.moved_round());
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = stopping || (run.granted.is_none() && stop.is_none());
         let unsuccessful = match &result {
@@ -476,7 +489,7 @@ impl Inner {
             },
         };
         let _ = self.events.send(event);
-        (result, refused, machine_stop)
+        (result, refused, machine_stop, moved)
     }
 
     pub(super) fn peer_task_in_progress(&self) -> crate::keep_awake::WorkGuard {

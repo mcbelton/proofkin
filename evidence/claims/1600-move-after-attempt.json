@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-STEP-MOVE-AFTER-ATTEMPT-1600",
+      "area": "plans",
+      "claim": "Moving a running plan step says how far it got and can wait for its attempt to end (issue #1600). GET /api/plans/ID/steps/STEP/move gives the Move dialog the peer it runs on, the attempt its model is on (or a pull request step's review, CI or conflict round in progress), the model's tool calls and edits in that attempt (kept once its checks run), the check it runs, all of it in words, and when it may move: now, or with \"when\": \"attempt_end\" while a round runs or an attempt another may follow. A step on its last attempt (as its plan says until its peer says; most steps make one) only moves now, as that attempt ends it, and a move asked for once it ends is refused (409), keeping nothing; a pull request step between rounds, or a step that hasn't started, moves now. POST with \"when\": \"attempt_end\" leaves the step on its peer while that attempt or round runs, its card saying where it goes then; it moves as a step moved now does once a later attempt begins, the pull request step waits again, or the step no longer runs there, and doesn't move if that attempt or round finished the step. A move now takes the place of one asked for once its attempt ends.",
+      "tests": [
+        "lib::ui::plan_controls::what_move_to_gets_for_a_running_step_names_how_far_its_attempt_or_round_got",
+        "lib::plan::controls::a_move_once_its_attempt_ends_waits_for_that_attempt_or_round_and_skips_a_finished_step",
+        "ui::a_step_moved_once_its_attempt_ends_runs_on_until_then_and_moves_after"
+      ]
+    }
+  ]
+}

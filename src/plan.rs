@@ -96,8 +96,8 @@ pub mod waits;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_repo};
 pub use controls::{
-    HoldTold, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses, StepMoved,
-    StepStopped, freeze_merges, move_refusal, parse_move_target,
+    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses,
+    StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
 };
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
@@ -2507,6 +2507,7 @@ mod tests {
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

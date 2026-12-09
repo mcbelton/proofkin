@@ -593,6 +593,7 @@ impl Agent {
                     stopped: None,
                     model,
                     usage: None,
+                    round: None,
                 }),
             );
         } else {
@@ -606,6 +607,7 @@ impl Agent {
                 stopped: None,
                 model: None,
                 usage: None,
+                round: None,
             };
             self.inner.deliver(request.requester, msg).await;
         }
