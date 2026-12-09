@@ -540,24 +540,225 @@ fn step_started(t: &TaskView) -> bool {
 /// The longest reason the owner may give for moving a step (#1309), in characters.
 const MAX_MOVE_WHY: usize = 300;
 
+/// When Move to… moves a running step (#1600): now, stopping it on its peer, or once the
+/// attempt its model is on, or a pull request step's round in progress, has ended. A step's
+/// last attempt ends the step, so such a step only moves now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MoveWhen {
+    #[default]
+    Now,
+    AttemptEnd,
+}
+
+/// What running plan step task `t` is in the middle of (#1600): the attempt its model is on,
+/// or a pull request step's round in progress, as its peer said; none for a pull request step
+/// that waits between rounds.
+struct InProgress {
+    round: Option<String>,
+    attempt: Option<u32>,
+    attempts: Option<u32>,
+}
+
+impl InProgress {
+    fn of(t: &TaskView) -> Option<Self> {
+        if t.pull_request && pull_round_running(t).is_none() {
+            return None;
+        }
+        let progress = t.progress.as_ref();
+        let so_far = &t.card.so_far;
+        Some(Self {
+            round: so_far.round.clone(),
+            attempt: so_far.attempt.or_else(|| progress?.attempt),
+            // Its plan's, until its peer says.
+            attempts: so_far
+                .attempts
+                .or_else(|| progress?.attempts)
+                .or(t.card.attempts),
+        })
+    }
+
+    /// Whether it is the last attempt of a step that isn't a pull request step (`pull`): that
+    /// attempt ends the step, done or failed, so the step can't move once it ends, only now.
+    /// Most steps make one attempt. A pull request step's round ends with the step waiting
+    /// again.
+    fn last_attempt(&self, pull: bool) -> bool {
+        !pull && self.attempt.unwrap_or(1) >= self.attempts.unwrap_or(1)
+    }
+
+    /// "attempt 2 of 3", once its peer said which.
+    fn attempt_words(&self) -> Option<String> {
+        let n = self.attempt?;
+        Some(match self.attempts {
+            Some(of) => format!("attempt {n} of {of}"),
+            None => format!("attempt {n}"),
+        })
+    }
+
+    /// What ends first (`pull`: a pull request step): its round ("review round 1 of 3"), or
+    /// the attempt its model is on ("attempt 2 of 3").
+    fn what(&self, pull: bool) -> String {
+        match (&self.round, pull) {
+            (Some(round), _) => round.clone(),
+            (None, true) => "its round in progress".to_owned(),
+            (None, false) => self
+                .attempt_words()
+                .unwrap_or_else(|| "its attempt in progress".to_owned()),
+        }
+    }
+
+    /// How far it got, in words: "attempt 2 of 3: 14 tool calls, 3 edits to 2 files; running
+    /// check test", its round first for a pull request step; `activity`: what the model did
+    /// in it, `check`: the check it runs.
+    fn words(
+        &self,
+        pull: bool,
+        activity: Option<&crate::protocol::Activity>,
+        check: Option<&str>,
+    ) -> String {
+        let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let named: Vec<String> = self
+            .round
+            .iter()
+            .cloned()
+            .chain(self.attempt_words())
+            .collect();
+        let mut parts = Vec::new();
+        if let Some(activity) = activity {
+            let edits = match activity.edits {
+                0 => "no edits".to_owned(),
+                edits => format!(
+                    "{} to {}",
+                    count(edits, "edit"),
+                    count(activity.files.len() as u64, "file")
+                ),
+            };
+            parts.push(format!(
+                "{}, {edits}",
+                count(activity.tool_calls, "tool call")
+            ));
+        }
+        if let Some(check) = check {
+            parts.push(format!("running check {check}"));
+        }
+        let head = if named.is_empty() {
+            self.what(pull)
+        } else {
+            named.join(", ")
+        };
+        if parts.is_empty() {
+            head
+        } else {
+            format!("{head}: {}", parts.join("; "))
+        }
+    }
+}
+
+/// The check a running plan step's `progress` says runs now (#1600): one of its attempt's
+/// checks, or one its model runs as it works.
+fn check_running(progress: &crate::protocol::Progress) -> Option<String> {
+    use crate::protocol::{ActivityCheckStatus, Phase};
+    if progress.phase == Phase::Checking {
+        return crate::check_history::running_check(&progress.text)
+            .map(|(name, _)| name.to_owned());
+    }
+    progress
+        .activity
+        .as_ref()?
+        .checks
+        .iter()
+        .find(|check| check.status == ActivityCheckStatus::Running)
+        .map(|check| check.name.clone())
+}
+
+/// How far running step `step` of plan `plan` got (#1600), for Move to… to say what moving it
+/// now drops: the peer it runs on, the attempt its model is on or a pull request step's round
+/// in progress, the model's tool calls and edits in it and the check it runs, in words too;
+/// when it may move (`now`, and `attempt_end` while a round runs, or an attempt another may
+/// follow: a step's last attempt ends it); and where a move asked for once that ends takes
+/// it. A step that hasn't started moves now, as always. A 404 for a plan that isn't running
+/// here or an unknown step, and a 409 for one that ended.
+fn step_so_far(shared: &Shared, plan: u64, step: &str) -> Result<Value, ApiError> {
+    let control = running_plan(shared, plan)?;
+    let unknown = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("plan {plan} has no step {step}") })),
+        )
+    };
+    let task = *control.steps.get(step).ok_or_else(unknown)?;
+    let t = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task)
+        .cloned()
+        .ok_or_else(unknown)?;
+    if t.finished_ms.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("step {step} has already ended") })),
+        ));
+    }
+    let moving_to = control
+        .moves
+        .after_of(step)
+        .map(|after| after.to.to_string());
+    if !step_started(&t) {
+        return Ok(json!({ "running": false, "when": ["now"], "moving_to": moving_to }));
+    }
+    let peer = t.target.split(':').next().unwrap_or_default();
+    let now = InProgress::of(&t);
+    let activity = now.as_ref().and(t.card.so_far.activity.as_ref());
+    let check = now
+        .as_ref()
+        .and(t.progress.as_ref())
+        .and_then(check_running);
+    let when = match &now {
+        Some(now) if !now.last_attempt(t.pull_request) => vec!["now", "attempt_end"],
+        _ => vec!["now"],
+    };
+    Ok(json!({
+        "running": true,
+        "peer": peer,
+        "round": now.as_ref().and_then(|now| now.round.clone()),
+        "attempt": now.as_ref().and_then(|now| now.attempt),
+        "attempts": now.as_ref().and_then(|now| now.attempts),
+        "tool_calls": activity.map(|activity| activity.tool_calls),
+        "edits": activity.map(|activity| activity.edits),
+        "files": activity.map(|activity| activity.files.len()),
+        "check": check,
+        "progress": now
+            .as_ref()
+            .map(|now| now.words(t.pull_request, activity, check.as_deref())),
+        "when": when,
+        "moving_to": moving_to,
+    }))
+}
+
 /// Moves step `step` of running plan `plan` to `to` (`@peer` or `#squad`, #1050), for `why`
-/// if its owner said: what to tell its owner, or a 404 for a plan that isn't running here or
-/// an unknown step, a 409 for a step that ended, can't move or already goes there, and a 400
-/// for a place that can't run it or a reason too long. A step that started stops on its
-/// peer first (#1309): its model and checks, and a pull request round's uncommitted work;
-/// a pull request step then takes its pull request over where it goes. One whose run says
-/// that pull request can't be taken over elsewhere doesn't move (a 409, #1519).
+/// if its owner said, `when` they say (#1600): what to tell its owner, or a 404 for a plan
+/// that isn't running here or an unknown step, a 409 for a step that ended, can't move or
+/// already goes there, and a 400 for a place that can't run it or a reason too long. A step
+/// that started stops on its peer first (#1309): its model and checks; a pull request step
+/// then takes its pull request over where it goes, a review or CI-fix round in progress going
+/// on there with what it changed and hadn't committed (#1600), and a conflict round's work
+/// dropped. One whose run says that pull request can't be taken over elsewhere doesn't move (a
+/// 409, #1519). Moved once its attempt or round ends, it goes on on its peer until then; a step
+/// on its last attempt, which ends it, only moves now (a 409).
 fn move_plan_step(
     shared: &Shared,
     plan: u64,
     step: &str,
     to: &str,
     why: Option<&str>,
+    when: MoveWhen,
 ) -> Result<String, ApiError> {
     let control = running_plan(shared, plan)?;
     let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
     let why = move_why(why)?;
-    move_step_of(shared, plan, &control, step, &to, why).map(|done| done.message)
+    move_step_of(shared, plan, &control, step, &to, why, when).map(|done| done.message)
 }
 
 /// Running plan `plan`'s control, or a 404 for a plan that isn't running here.
@@ -592,8 +793,8 @@ fn move_why(why: Option<&str>) -> Result<Option<String>, ApiError> {
     Ok(why)
 }
 
-/// Moves step `step` of running plan `plan` (its `control`) to `to` for `why` (see
-/// [`move_plan_step`]): what to tell its owner, or why it doesn't move.
+/// Moves step `step` of running plan `plan` (its `control`) to `to` for `why`, `when` its
+/// owner says (see [`move_plan_step`]): what to tell its owner, or why it doesn't move.
 fn move_step_of(
     shared: &Shared,
     plan: u64,
@@ -601,6 +802,7 @@ fn move_step_of(
     step: &str,
     to: &crate::plan::Target,
     why: Option<String>,
+    when: MoveWhen,
 ) -> Result<StepMoveDone, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
@@ -614,18 +816,19 @@ fn move_step_of(
         .iter()
         .find(|s| s.id == step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    let (ended, started, pull) = shared
+    let (ended, started, pull, now) = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task)
-        .map_or((false, None, None), |t| {
+        .map_or((false, None, None, None), |t| {
             let peer = t.target.split(':').next().unwrap_or_default().to_owned();
             (
                 t.finished_ms.is_some(),
                 step_started(t).then_some(peer),
                 t.pull.clone(),
+                InProgress::of(t),
             )
         });
     if ended {
@@ -641,6 +844,17 @@ fn move_step_of(
         && peer == name
     {
         return Err(conflict(format!("step {step} already runs on {peer}")));
+    }
+    // Its last attempt ends it, so it can't wait for that attempt to end (#1600).
+    if let (Some(_), MoveWhen::AttemptEnd, Some(now)) = (&started, when, &now)
+        && now.last_attempt(defined.pr)
+    {
+        let which = now
+            .attempt_words()
+            .map_or_else(String::new, |words| format!(" ({words})"));
+        return Err(conflict(format!(
+            "step {step} is on its last attempt{which}, which ends the step: it can only move now"
+        )));
     }
     // Its run says the open pull request it follows can't be taken over elsewhere (#1519):
     // it keeps running where it is, and nothing stops it.
@@ -663,19 +877,46 @@ fn move_step_of(
         });
     }
     let goes = control.moves.now().get(step).cloned();
-    let same = goes.as_ref().unwrap_or(&defined.target) == to;
+    if goes.as_ref().unwrap_or(&defined.target) == to {
+        return Err(conflict(format!("step {step} already goes to {to}")));
+    }
     let ask = crate::plan::MoveAsk {
         by: "you".to_owned(),
         why,
     };
-    if same || !control.moves.move_step_for(step, to.clone(), ask) {
+    // Moved once its attempt, or a pull request step's round in progress, ends, a running
+    // step goes on where it runs until then (#1600). With none in progress, it moves now.
+    if let (Some(peer), MoveWhen::AttemptEnd, Some(now)) = (&started, when, now) {
+        let what = now.what(defined.pr);
+        let after = crate::plan::MoveAfter {
+            to: to.clone(),
+            ask,
+            from: peer.clone(),
+            attempt: now.attempt,
+            what: what.clone(),
+        };
+        if !control.moves.move_after(step, after) {
+            return Err(conflict(format!(
+                "step {step} already moves to {to} once {what} ends"
+            )));
+        }
+        return Ok(StepMoveDone {
+            message: format!(
+                "Moving step {step} of plan {plan} from {peer} to {to} once {what} ends: {peer} \
+                 goes on with it until then, and it doesn't move if that finishes the step."
+            ),
+            stops_on: None,
+        });
+    }
+    if !control.moves.move_step_for(step, to.clone(), ask) {
         return Err(conflict(format!("step {step} already goes to {to}")));
     }
     let message = match (&started, pull.filter(|_| defined.pr)) {
         (Some(peer), Some(pull)) => format!(
-            "Moving step {step} of plan {plan} from {peer} to {to}: {peer} stops it now, \
-             dropping what a round in progress hasn't committed, and pull request #{} is taken \
-             over there, where its next round runs.",
+            "Moving step {step} of plan {plan} from {peer} to {to}: {peer} stops it now, and \
+             pull request #{} is taken over there: a review or CI-fix round in progress goes \
+             on there with what it changed and hadn't committed, its checks running again, \
+             and a conflict round's work is dropped.",
             pull.number
         ),
         (Some(peer), None) => format!(
@@ -732,7 +973,7 @@ fn move_steps(
     let (mut moved, mut kept) = (Vec::new(), Vec::new());
     let (mut said, mut refused, mut all_places) = (Vec::new(), Vec::new(), true);
     for (plan, control, step) in &steps {
-        match move_step_of(shared, *plan, control, step, to, why.clone()) {
+        match move_step_of(shared, *plan, control, step, to, why.clone(), MoveWhen::Now) {
             Ok(done) => {
                 said.push(match &done.stops_on {
                     Some(peer) => format!("{} (stops on {peer} first)", label(*plan, step)),
@@ -883,6 +1124,18 @@ pub(super) struct MoveStep {
     /// Why its owner moves it (#1309): its card and its run record say so.
     #[serde(default)]
     why: Option<String>,
+    /// For a running step: now, or once its attempt or round ends (#1600).
+    #[serde(default)]
+    when: MoveWhen,
+}
+
+/// Where Move to… sends a plan's or a peer's steps, and why (#1309): running ones move now.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MoveSteps {
+    to: String,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 pub(super) async fn move_step_route(
@@ -891,15 +1144,23 @@ pub(super) async fn move_step_route(
     body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
-    let message = move_plan_step(&s, id, &step, &ask.to, ask.why.as_deref())?;
+    let message = move_plan_step(&s, id, &step, &ask.to, ask.why.as_deref(), ask.when)?;
     Ok(Json(json!({ "message": message })))
+}
+
+/// How far a running step got, for Move to… (#1600): see [`step_so_far`].
+pub(super) async fn step_so_far_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+) -> Result<Json<Value>, ApiError> {
+    step_so_far(&s, id, &step).map(Json)
 }
 
 /// Move to… on a plan's card (#1309): every step of it that hasn't ended.
 pub(super) async fn move_plan_steps_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
-    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<MoveSteps>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     move_all_plan_steps(&s, id, &ask.to, ask.why.as_deref()).map(Json)
@@ -910,7 +1171,7 @@ pub(super) async fn move_plan_steps_route(
 pub(super) async fn move_peer_steps_route(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    body: Result<Json<MoveStep>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<MoveSteps>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
@@ -1117,6 +1378,7 @@ mod tests {
             let ask = MoveStep {
                 to: to.to_owned(),
                 why: why.map(str::to_owned),
+                when: MoveWhen::Now,
             };
             async move {
                 match move_step_route(State(s), Path((5, step)), Ok(Json(ask))).await {
@@ -1198,6 +1460,252 @@ mod tests {
             )
         );
         assert!(pauses.step_paused("ship"));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #1600: Move to… gets how far a running step got (`GET` on its move route), to say
+    /// what moving it now drops: the attempt its model is on, its tool calls and edits in it
+    /// (still once its checks run, when its progress no longer says them), and the check it
+    /// runs; for a pull request step, its review round in progress, and no round while it
+    /// waits between rounds. A step in an attempt another may follow, or in a round, may move
+    /// now or once that ends; one on its last attempt (as its plan says, until its peer says),
+    /// which ends it, one between rounds, or one that hasn't started, moves now.
+    #[tokio::test]
+    async fn what_move_to_gets_for_a_running_step_names_how_far_its_attempt_or_round_got() {
+        use crate::agent::AgentConfig;
+        use crate::protocol::{Activity, ActivityCheck, ActivityCheckStatus, Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse(
+            "build @worker:app verify=test,lint attempts=3 Build it\n\
+             ship after build pr @worker:app\nlater after ship @worker:app Later\n\
+             docs @worker:app Write docs",
+        )
+        .unwrap();
+        let ids = [("build", 91), ("ship", 92), ("later", 93), ("docs", 94)];
+        let moves = crate::plan::RunMoves::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: crate::plan::RunPauses::new(Default::default()),
+                moves: moves.clone(),
+                plan: Arc::new(plan.clone()),
+                steps: ids.iter().map(|(s, id)| ((*s).to_owned(), *id)).collect(),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Build it".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(plan.clone()),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let views = ids.map(|(step, id)| {
+            let defined = plan.steps.iter().find(|s| s.id == step).unwrap();
+            step_view(id, 5, defined, None)
+        });
+        s.tasks.lock().unwrap().extend(views);
+        let runs = |id: u64, progress: Progress| {
+            let state = StepState::Running {
+                peer: "worker".to_owned(),
+                progress: Some(progress),
+            };
+            s.update_task(id, |t| apply_state(&s, t, &state));
+        };
+        let attempt = |n: u32, of: u32, phase: Phase, text: &str| Progress {
+            attempt: Some(n),
+            attempts: Some(of),
+            ..Progress::new(phase, text)
+        };
+        let activity = |tool_calls: u64, edits: u64, files: &[&str], checks| Activity {
+            tool_calls,
+            edits,
+            files: files.iter().map(|f| (*f).to_owned()).collect(),
+            checks,
+            ..Activity::default()
+        };
+        let so_far = |step: &str| step_so_far(&s, 5, step).unwrap();
+
+        // Its model works on its second attempt and runs check lint as it does.
+        let lint = ActivityCheck {
+            name: "lint".to_owned(),
+            status: ActivityCheckStatus::Running,
+        };
+        let working = "attempt 2 of 3: the model is working, told what failed (test)";
+        runs(
+            91,
+            Progress {
+                activity: Some(activity(14, 3, &["src/a.rs", "src/b.rs"], vec![lint])),
+                ..attempt(2, 3, Phase::Running, working)
+            },
+        );
+        assert_eq!(
+            so_far("build"),
+            json!({
+                "running": true, "peer": "worker", "round": null, "attempt": 2, "attempts": 3,
+                "tool_calls": 14, "edits": 3, "files": 2, "check": "lint",
+                "progress": "attempt 2 of 3: 14 tool calls, 3 edits to 2 files; running check \
+                             lint",
+                "when": ["now", "attempt_end"], "moving_to": null,
+            })
+        );
+        // Its attempt's checks run: what the model did in it still shows.
+        runs(
+            91,
+            attempt(
+                2,
+                3,
+                Phase::Checking,
+                "attempt 2 of 3: running check test (1 of 2)",
+            ),
+        );
+        let build = so_far("build");
+        assert_eq!(
+            build["progress"],
+            "attempt 2 of 3: 14 tool calls, 3 edits to 2 files; running check test"
+        );
+        assert_eq!(
+            (build["tool_calls"].clone(), build["check"].clone()),
+            (json!(14), json!("test"))
+        );
+        // Its next attempt starts over.
+        runs(
+            91,
+            attempt(3, 3, Phase::Running, "attempt 3 of 3: the model is working"),
+        );
+        assert_eq!(so_far("build")["progress"], "attempt 3 of 3");
+        // Its last attempt ends the step, so it only moves now: asked to wait for that attempt,
+        // it refuses and keeps nothing.
+        assert_eq!(so_far("build")["when"], json!(["now"]));
+        let wait = MoveStep {
+            to: "@other".to_owned(),
+            why: None,
+            when: MoveWhen::AttemptEnd,
+        };
+        let refused = move_step_route(
+            State(s.clone()),
+            Path((5, "build".to_owned())),
+            Ok(Json(wait)),
+        );
+        let Err((status, Json(error))) = refused.await else {
+            panic!("it waits for its last attempt");
+        };
+        assert_eq!(
+            (status.as_u16(), error["error"].clone()),
+            (
+                409,
+                json!(
+                    "step build is on its last attempt (attempt 3 of 3), which ends the step: it \
+                     can only move now"
+                )
+            )
+        );
+        assert!(moves.after_of("build").is_none() && moves.now().is_empty());
+        // So does a step of one attempt, as its plan says, before its peer says which.
+        runs(94, Progress::new(Phase::Running, "the model is working"));
+        let docs = so_far("docs");
+        assert_eq!(
+            (docs["attempts"].clone(), docs["when"].clone()),
+            (json!(1), json!(["now"]))
+        );
+
+        // A pull request step's review round in progress, then its wait for CI after it.
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 92) {
+            t.pull = Some(crate::pulls::retry::PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".to_owned(),
+            });
+        }
+        runs(
+            92,
+            Progress::new(
+                Phase::PullRequest,
+                "pull request #7: review round 1 of 3: addressing 2 review comments \
+                 (https://github.com/acme/app/pull/7)",
+            ),
+        );
+        let round = "review round 1 of 3 · attempt 1 of 2: the model is addressing pull request \
+                     review comments";
+        runs(
+            92,
+            Progress {
+                activity: Some(activity(5, 0, &[], Vec::new())),
+                ..attempt(1, 2, Phase::Running, round)
+            },
+        );
+        let ship = so_far("ship");
+        assert_eq!(
+            (
+                ship["round"].clone(),
+                ship["progress"].clone(),
+                ship["when"].clone()
+            ),
+            (
+                json!("review round 1 of 3"),
+                json!("review round 1 of 3, attempt 1 of 2: 5 tool calls, no edits"),
+                json!(["now", "attempt_end"]),
+            )
+        );
+        runs(
+            92,
+            Progress {
+                waiting: Some(crate::protocol::Waiting::Github),
+                ..Progress::new(
+                    Phase::PullRequest,
+                    "pull request #7: waiting for GitHub checks on `abc1234` (review round 1 of \
+                     3) (https://github.com/acme/app/pull/7)",
+                )
+            },
+        );
+        let ship = so_far("ship");
+        assert_eq!(
+            (
+                ship["running"].clone(),
+                ship["round"].clone(),
+                ship["progress"].clone()
+            ),
+            (json!(true), Value::Null, Value::Null)
+        );
+        assert_eq!(ship["when"], json!(["now"]), "no round to wait for");
+
+        // A step that hasn't started moves now; one that ended, or isn't the plan's, doesn't.
+        assert_eq!(
+            so_far("later"),
+            json!({ "running": false, "when": ["now"], "moving_to": null })
+        );
+        s.update_task(93, |t| t.finished_ms = Some(1));
+        let error = |step: &str| match step_so_far(&s, 5, step) {
+            Ok(answer) => panic!("{answer}"),
+            Err((status, Json(error))) => (status.as_u16(), error["error"].clone()),
+        };
+        assert_eq!(error("later"), (409, json!("step later has already ended")));
+        assert_eq!(error("nope"), (404, json!("plan 5 has no step nope")));
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

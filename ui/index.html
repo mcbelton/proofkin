@@ -2218,6 +2218,7 @@
     <form method="dialog" id="move-form" novalidate>
       <h2 id="move-h">Move step</h2>
       <p class="muted small" id="move-intro">Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.</p>
+      <dl class="move-so-far" id="move-so-far" aria-live="polite" hidden></dl>
       <label class="field">
         <span>Move to</span>
         <select id="move-to" aria-describedby="move-hint"></select>
@@ -2232,7 +2233,8 @@
         <p class="form-error" id="move-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="move-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="move-submit">Move step</button>
+          <button type="button" class="btn" id="move-now" aria-describedby="move-now-does" hidden>Move now</button>
+          <button type="submit" class="btn primary" id="move-submit" aria-describedby="move-submit-does">Move step</button>
         </div>
       </div>
     </form>

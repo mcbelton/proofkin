@@ -219,6 +219,40 @@ pub struct PullTakeover {
     pub signed: Evidence,
     pub from: String,
     pub why: String,
+    /// The review or CI-fix round `from` was in when the step moved (#1600): the peer that
+    /// takes the pull request over goes on with it rather than starting that round over.
+    /// Older peers ignore it, and start the round over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<Box<MovedRound>>,
+}
+
+/// A review or CI-fix round a pull request step's peer stopped because its owner moved the
+/// step (#1600): which round it was, what it changed and hadn't committed, and its model's
+/// answer once its model had finished. The peer hands it on with the stopped task's result,
+/// and the boss with the takeover ([`PullTakeover::round`]): the peer the step moves to
+/// applies the changes in that round on the same head, and runs the round's checks on them,
+/// without its model when the answer came with them, rather than starting the round over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedRound {
+    /// The pull request's head the round worked on.
+    pub head: String,
+    /// The failed check a CI fix fixed; none for a review round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// The review threads a review round addressed, by their latest comments' ids, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<String>,
+    /// What it changed and hadn't committed, as a binary patch from the commit it worked on:
+    /// the head, with the base merged in when the round merged it first.
+    pub patch: String,
+    /// What its model answered, once it had finished: the round's checks ran on its work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The model that answered and its provider, for the trailers of the round's commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::llm::Provider>,
 }
 
 impl PullTakeover {

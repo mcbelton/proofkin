@@ -798,7 +798,8 @@ pub(crate) fn who_merges(merger: Option<&str>) -> String {
     )
 }
 
-fn review_key(threads: &[&ReviewThread]) -> Vec<String> {
+/// What identifies a review round: the latest comments of its threads, by id, sorted.
+pub(crate) fn review_key(threads: &[&ReviewThread]) -> Vec<String> {
     let mut ids: Vec<_> = threads
         .iter()
         .map(|thread| thread.latest().to_owned())

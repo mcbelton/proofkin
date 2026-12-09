@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::github::{GithubCredentials, Repo};
+use crate::github::{GithubCredentials, Repo, Transient};
 
 /// A refusal of one of GitHub's enterprise policies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +190,11 @@ pub struct RepoCheck {
     /// The policy that refused, if one did (`SAML single sign-on`, `IP allow list`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// After a failure that passes in a moment ([`RepoCheck::passing`]): when its agent asks
+    /// GitHub again by itself, in Unix milliseconds by its clock (#1600). None when it passed,
+    /// or failed for what a person has to mend (signing in, a permission, a policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_at_ms: Option<u64>,
 }
 
 impl RepoCheck {
@@ -197,7 +202,7 @@ impl RepoCheck {
         Self {
             ok: true,
             said,
-            policy: None,
+            ..Self::default()
         }
     }
 
@@ -205,7 +210,7 @@ impl RepoCheck {
         Self {
             ok: false,
             said,
-            policy: None,
+            ..Self::default()
         }
     }
 
@@ -214,12 +219,25 @@ impl RepoCheck {
             ok: false,
             said: refusal.to_string(),
             policy: Some(refusal.label().to_owned()),
+            ..Self::default()
         }
     }
 
     /// What its peers see in their Peers list when it isn't ok.
     pub fn warning(&self) -> Option<String> {
         (!self.ok).then(|| self.said.clone())
+    }
+
+    /// The failure that passes in a moment it failed with, in the words of the GitHub CLI and
+    /// of Proofkin's calls (see [`Transient`]): GitHub, or the network to it, failed for a
+    /// moment, so asking again passes once they are back (#1600). None when it passed, or
+    /// failed for what waiting doesn't mend: signing in, a permission, a policy, a repository
+    /// the account can't see or only reads.
+    pub(crate) fn passing(&self) -> Option<Transient> {
+        if self.ok || self.policy.is_some() {
+            return None;
+        }
+        Transient::of(&self.said)
     }
 }
 
@@ -549,6 +567,100 @@ pub(crate) mod tests {
             gone.said.contains("mona can't see acme/gone on github.com"),
             "{gone:?}"
         );
+    }
+
+    /// A GitHub that doesn't answer: the GitHub CLI's call to it timed out.
+    struct Silent;
+
+    #[async_trait]
+    impl RepoProbe for Silent {
+        async fn get_repo(&self, _host: &str, _slug: &str) -> anyhow::Result<GhAnswer> {
+            anyhow::bail!("GitHub didn't answer within 30 s")
+        }
+    }
+
+    /// #1600: a check that failed because GitHub, or the network to it, failed for a moment
+    /// (a TLS handshake that timed out, a connection reset, a name that didn't resolve, a
+    /// server error, no answer) passes in a moment, by #1588's classifier; one GitHub refused
+    /// for signing in, a permission or a policy doesn't, nor one of a repository the account
+    /// can't see or only reads.
+    #[tokio::test]
+    async fn checks_github_failed_for_a_moment_pass_but_sign_in_and_permission_refusals_do_not() {
+        use crate::github::Transient::*;
+        let unsent = |said: &str| GhAnswer {
+            success: false,
+            stdout: String::new(),
+            stderr: format!("{said}\n"),
+        };
+        let github = FakeGithub(BTreeMap::from([
+            (
+                "acme/tls".into(),
+                unsent(
+                    r#"Get "https://api.github.com/repos/acme/tls": net/http: TLS handshake timeout"#,
+                ),
+            ),
+            (
+                "acme/reset".into(),
+                unsent(
+                    r#"Get "https://api.github.com/repos/acme/reset": read tcp 10.0.0.2:52914->140.82.112.6:443: read: connection reset by peer"#,
+                ),
+            ),
+            (
+                "acme/dns".into(),
+                unsent(
+                    "error connecting to api.github.com\ncheck your internet connection or \
+                     https://githubstatus.com",
+                ),
+            ),
+            (
+                "acme/busy".into(),
+                refused("502 Bad Gateway", "", "Bad Gateway"),
+            ),
+            (
+                "acme/token".into(),
+                refused("401 Unauthorized", "", "Bad credentials"),
+            ),
+            (
+                "acme/denied".into(),
+                refused(
+                    "403 Forbidden",
+                    "",
+                    "Resource not accessible by integration",
+                ),
+            ),
+            (
+                "acme/sso".into(),
+                refused("403 Forbidden", SSO_HEADER, SSO_MESSAGE),
+            ),
+            (
+                "acme/gone".into(),
+                refused("404 Not Found", "", "Not Found"),
+            ),
+            ("acme/docs".into(), allowed("private", false)),
+            ("acme/app".into(), allowed("private", true)),
+        ]));
+        let mut passing = Vec::new();
+        for slug in github.0.keys() {
+            let check = check_repo(&github, "mona", &repo(slug)).await;
+            passing.push((slug.as_str(), check.passing()));
+        }
+        assert_eq!(
+            passing,
+            [
+                ("acme/app", None),
+                ("acme/busy", Some(Server(502))),
+                ("acme/denied", None),
+                ("acme/dns", Some(NameNotResolved)),
+                ("acme/docs", None),
+                ("acme/gone", None),
+                ("acme/reset", Some(Reset)),
+                ("acme/sso", None),
+                ("acme/tls", Some(TlsHandshake)),
+                ("acme/token", None),
+            ]
+        );
+        let silent = check_repo(&Silent, "mona", &repo("acme/app")).await;
+        assert_eq!(silent.passing(), Some(Timeout), "{silent:?}");
     }
 
     /// The words also come from git's and the GraphQL API's own phrasing of the refusals,

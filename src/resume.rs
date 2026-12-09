@@ -401,6 +401,7 @@ impl ContinuedPull {
                 signed,
                 from,
                 why,
+                round: None,
             },
             repo,
             on_boss: false,
@@ -468,6 +469,7 @@ impl ContinuedPull {
                 signed,
                 from: from.to_owned(),
                 why,
+                round: None,
             },
             repo: Some(repo),
             on_boss: false,
@@ -1749,6 +1751,7 @@ mod tests {
                 signed: crate::evidence::Evidence::new(EvidenceKind::Task, "worker", key, key, 1),
                 from: "worker".into(),
                 why: "worker stopped".into(),
+                round: None,
             },
             repo: Some(PullRepo {
                 host: "github.com".into(),

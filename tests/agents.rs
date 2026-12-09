@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
+use proofkin::github_policy::{GhAnswer, GithubPolicy, RepoCheck, RepoProbe, check_repo};
 use proofkin::keys::{self, KeySuccessor, Revocation};
 use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
@@ -3629,6 +3630,211 @@ async fn peers_learn_a_cargo_folders_toolchain_without_its_paths() {
         .checks = checks;
     worker.set_shares(shares);
     wait_until(|| share("app").toolchain.is_none()).await;
+}
+
+/// A GitHub the network to a worker dropped on (#1600): until it is back, the GitHub CLI's
+/// call for `acme/app` fails with a TLS handshake timeout, as it did then; once back, the
+/// worker's account can push there. It refuses the account's token for `acme/lib`, which
+/// only a person signing in again mends. It counts the checks of each.
+#[derive(Default)]
+struct FlakyGithub {
+    back: AtomicBool,
+    asked: Mutex<std::collections::BTreeMap<String, usize>>,
+}
+
+impl FlakyGithub {
+    fn asked(&self, slug: &str) -> usize {
+        self.asked.lock().unwrap().get(slug).copied().unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl RepoProbe for FlakyGithub {
+    async fn get_repo(&self, _host: &str, slug: &str) -> anyhow::Result<GhAnswer> {
+        let answered = |status: &str, body: serde_json::Value, said: &str| GhAnswer {
+            success: said.is_empty(),
+            stdout: format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{body}"),
+            stderr: said.to_owned(),
+        };
+        let answer = if slug == "acme/lib" {
+            answered(
+                "401 Unauthorized",
+                serde_json::json!({ "message": "Bad credentials" }),
+                "gh: Bad credentials (HTTP 401)\n",
+            )
+        } else if self.back.load(Ordering::SeqCst) {
+            answered(
+                "200 OK",
+                serde_json::json!({ "private": true, "permissions": { "push": true } }),
+                "",
+            )
+        } else {
+            GhAnswer {
+                success: false,
+                stdout: String::new(),
+                stderr: format!(
+                    "Get \"https://api.github.com/repos/{slug}\": net/http: TLS handshake timeout\n"
+                ),
+            }
+        };
+        // Counted once its answer is settled: what a test changes after it sees the count
+        // changes only later answers.
+        *self
+            .asked
+            .lock()
+            .unwrap()
+            .entry(slug.to_owned())
+            .or_default() += 1;
+        Ok(answer)
+    }
+}
+
+#[async_trait]
+impl GithubPolicy for FlakyGithub {
+    async fn check(&self, repo: &proofkin::github::Repo) -> RepoCheck {
+        check_repo(self, "mona", repo).await
+    }
+}
+
+/// A worker sharing folders `app` and `lib` in `dir`, its clones of `acme/app` and
+/// `acme/lib`, with a boss, both started and not connected. It asks `github` about them, and
+/// again `recheck` after a check that failed for a moment.
+async fn github_checked(
+    dir: &Path,
+    github: Arc<FlakyGithub>,
+    recheck: Duration,
+) -> [(Agent, UnboundedReceiver<Event>); 2] {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let mut repos = Vec::new();
+    for name in ["app", "lib"] {
+        std::fs::create_dir(dir.join(name)).unwrap();
+        let share = worker
+            .shares
+            .add(name, &dir.join(name), Access::Full)
+            .unwrap();
+        repos.push(proofkin::github::Repo {
+            name: name.into(),
+            slug: format!("acme/{name}"),
+            host: "github.com".into(),
+            path: share.path.clone(),
+            branch: "main".into(),
+        });
+    }
+    let repos_path = dir.join("repos.json");
+    proofkin::github::RepoStore { repos }
+        .save(&repos_path)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app", "lib"]);
+    let worker = worker
+        .start_with(|config| {
+            config.repos_path = Some(repos_path);
+            config.github_policy = Some(github);
+            config.github_recheck = recheck;
+        })
+        .await;
+    [worker, boss.start().await]
+}
+
+/// What `boss` last heard from its peer of folder `name`'s GitHub check.
+fn github_check(boss: &Agent, name: &str) -> Option<RepoCheck> {
+    let peer = boss.peers().into_iter().next()?;
+    peer.shares
+        .into_iter()
+        .find(|s| s.name == name)?
+        .github_check
+}
+
+/// #1600: a folder's GitHub check that failed with a TLS handshake timeout, as the network to
+/// GitHub dropped, says when its agent checks again, and the agent checks again by itself
+/// until GitHub answers, with no `proofkin doctor`: its peers then see the check pass, and it
+/// stops checking every few minutes. A check GitHub refused for signing in isn't made again
+/// by itself: it waits for a person.
+#[tokio::test]
+async fn a_github_check_that_failed_with_a_tls_handshake_timeout_checks_again_by_itself_and_passes()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let github = Arc::new(FlakyGithub::default());
+    let recheck = Duration::from_millis(200);
+    let started_ms = proofkin::check_history::now_ms();
+    let [(worker, _we), (boss, _be)] = github_checked(dir.path(), github.clone(), recheck).await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    wait_until(|| {
+        github_check(&boss, "app").is_some_and(|check| !check.ok)
+            && github_check(&boss, "lib").is_some()
+    })
+    .await;
+
+    let app = github_check(&boss, "app").unwrap();
+    assert_eq!(
+        app.said,
+        "GitHub answered: Get \"https://api.github.com/repos/acme/app\": net/http: TLS \
+         handshake timeout"
+    );
+    let again = app.again_at_ms.expect("it says when it checks again");
+    let soon = proofkin::check_history::now_ms() + recheck.as_millis() as u64;
+    assert!(started_ms < again && again <= soon, "{app:?}");
+    let lib = github_check(&boss, "lib").unwrap();
+    assert!(!lib.ok && lib.said.contains("sign in again"), "{lib:?}");
+    assert_eq!(lib.again_at_ms, None, "{lib:?}");
+
+    // While GitHub doesn't answer, it checks app again by itself: twice more, so the check
+    // the boss's connection brought forward is done too.
+    let failed = github.asked("acme/app");
+    wait_until(|| github.asked("acme/app") >= failed + 2).await;
+    // Then GitHub answers again: its next check passes, and the boss sees it pass.
+    github.back.store(true, Ordering::SeqCst);
+    wait_until(|| github_check(&boss, "app").is_some_and(|check| check.ok)).await;
+    assert_eq!(github_check(&boss, "app").unwrap().again_at_ms, None);
+
+    // Passed, app isn't checked every few minutes any more; lib was never checked again.
+    let passed = github.asked("acme/app");
+    tokio::time::sleep(recheck * 5).await;
+    assert_eq!(github.asked("acme/app"), passed);
+    assert_eq!(github.asked("acme/lib"), 1);
+    assert_eq!(github_check(&boss, "lib"), Some(lib));
+}
+
+/// #1600: a folder's GitHub check that failed for a moment is made again as soon as its agent
+/// connects to a peer again, as the network may be back, long before its few minutes are up.
+/// A check GitHub refused for signing in isn't.
+#[tokio::test]
+async fn a_github_check_that_failed_for_a_moment_checks_again_when_its_agent_reconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let github = Arc::new(FlakyGithub::default());
+    let hour = Duration::from_secs(3600);
+    let [(worker, _we), (boss, _be)] = github_checked(dir.path(), github.clone(), hour).await;
+    wait_until(|| github.asked("acme/app") >= 1 && github.asked("acme/lib") >= 1).await;
+
+    // A peer connects while GitHub is still out of reach: the worker checks app again, in
+    // vain, and says it checks again in an hour.
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| github.asked("acme/app") >= 2).await;
+    wait_until(|| github_check(&boss, "app").is_some()).await;
+    let app = github_check(&boss, "app").unwrap();
+    let half_an_hour = proofkin::check_history::now_ms() + 30 * 60 * 1000;
+    assert!(
+        !app.ok && app.again_at_ms.is_some_and(|again| again > half_an_hour),
+        "{app:?}"
+    );
+
+    // GitHub is back, and the peers leave and rejoin: the worker checks app again at once.
+    github.back.store(true, Ordering::SeqCst);
+    assert!(boss.disconnect(worker.id()));
+    wait_for_peers(&boss, 0).await;
+    wait_for_peers(&worker, 0).await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| github_check(&boss, "app").is_some_and(|check| check.ok)).await;
+    assert_eq!(github.asked("acme/app"), 3);
+    assert_eq!(
+        github.asked("acme/lib"),
+        1,
+        "a sign-in failure waits for a person"
+    );
+    let lib = github_check(&boss, "lib").unwrap();
+    assert!(!lib.ok && lib.again_at_ms.is_none(), "{lib:?}");
 }
 
 #[tokio::test]

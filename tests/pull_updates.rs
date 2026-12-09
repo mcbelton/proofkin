@@ -1823,6 +1823,7 @@ impl StoppedPull<'_> {
                 signed: record,
                 from: "worker".into(),
                 why: "moved by you".into(),
+                round: None,
             })),
             boss_merges: true,
             people: Default::default(),

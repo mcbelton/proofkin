@@ -475,6 +475,91 @@ impl MoveAsk {
     }
 }
 
+/// A move its owner asked for once a running step's attempt, or a pull request step's round
+/// in progress, has ended (#1600): the step goes on on `from` until then, then moves to `to`
+/// as a step moved now does, for `ask`; it doesn't move if that attempt or round finished it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveAfter {
+    pub to: Target,
+    pub ask: MoveAsk,
+    /// The peer it runs on.
+    pub from: String,
+    /// The attempt its model was on when asked, for a step that isn't a pull request step;
+    /// none before its peer said (its first).
+    pub attempt: Option<u32>,
+    /// What ends first, in words: "attempt 1 of 2", "review round 1 of 3".
+    pub what: String,
+}
+
+impl MoveAfter {
+    /// Whether it moves now that its step `step` is in `state`: `Some(true)` once the attempt
+    /// or round it waits for has ended (a later attempt began, a pull request step waits for
+    /// something again, or the step no longer runs on `from`), `Some(false)` while that runs,
+    /// and none once the step ended: that attempt or round finished it, and it stays.
+    pub(super) fn due(&self, step: &Step, state: Option<&StepState>) -> Option<bool> {
+        match state? {
+            state if state.finished() => None,
+            StepState::Running { peer, progress } if *peer == self.from => {
+                Some(progress.as_ref().is_some_and(|progress| {
+                    if step.pr {
+                        progress.waiting.is_some()
+                    } else {
+                        progress
+                            .attempt
+                            .is_some_and(|attempt| attempt > self.attempt.unwrap_or(1))
+                    }
+                }))
+            }
+            _ => Some(true),
+        }
+    }
+
+    /// What its step's card says until it moves: "moves to @w2 once attempt 1 of 2 ends
+    /// (moved by you)".
+    pub(super) fn note(&self) -> String {
+        format!(
+            "moves to {} once {} ends (moved by {})",
+            self.to, self.what, self.ask.by
+        )
+    }
+}
+
+/// Moves the running steps of `plan` its owner moved once their attempt or round ends
+/// (#1600), as `states` has them: one whose attempt or round has ended moves now, as one moved
+/// now does (see [`RunMoves::move_step_for`]); one that attempt or round finished stays where
+/// it ran; one still on it says on its card where it goes then, `show` showing its state.
+pub(super) fn move_after_attempts(
+    moves: &RunMoves,
+    plan: &Plan,
+    states: &mut BTreeMap<String, StepState>,
+    mut show: impl FnMut(&str, &StepState),
+) {
+    for (id, after) in moves.afters() {
+        let step = plan.steps.iter().find(|step| step.id == id);
+        match step.and_then(|step| after.due(step, states.get(&id))) {
+            Some(true) => {
+                moves.take_after(&id);
+                moves.move_step_for(&id, after.to, after.ask);
+            }
+            Some(false) => {
+                let note = after.note();
+                if let Some(StepState::Running {
+                    progress: Some(progress),
+                    ..
+                }) = states.get_mut(&id)
+                    && !progress.text.contains(&note)
+                {
+                    progress.text = format!("{}; {note}", progress.text);
+                    show(&id, &states[&id]);
+                }
+            }
+            None => {
+                moves.take_after(&id);
+            }
+        }
+    }
+}
+
 /// A plan run's moves (see [`Moves`]): its owner or its runner changes them, its runner
 /// follows them. Each change is handed to the function [`RunMoves::set_keep`] gave.
 #[derive(Clone)]
@@ -487,6 +572,9 @@ pub struct RunMoves {
     /// Why each running pull request step can't move with the open pull request it follows,
     /// by step, as its runner says (#1519): Move to… refuses it up front.
     pull_refusals: Arc<Mutex<HashMap<String, String>>>,
+    /// The moves asked for once a running step's attempt or round ends, by step (#1600).
+    /// Not kept with the run: after a restart, the step stays where it runs.
+    after: Arc<Mutex<HashMap<String, MoveAfter>>>,
 }
 
 impl std::fmt::Debug for RunMoves {
@@ -509,16 +597,19 @@ impl RunMoves {
             keep: Arc::default(),
             asks: Arc::default(),
             pull_refusals: Arc::default(),
+            after: Arc::default(),
         }
     }
 
     /// Moves step `id` to `to` for `ask` (#1309): a running step stops on its peer and runs
     /// there, and its card and run record say who moved it, from where and why. False if it
-    /// already goes there.
+    /// already goes there. It takes the place of a move asked for once its attempt ends.
     pub fn move_step_for(&self, id: &str, to: Target, ask: MoveAsk) -> bool {
         let before = self.asks.lock().unwrap().insert(id.to_owned(), ask);
         let moved = self.move_step(id, to);
-        if !moved {
+        if moved {
+            self.after.lock().unwrap().remove(id);
+        } else {
             let mut asks = self.asks.lock().unwrap();
             match before {
                 Some(before) => asks.insert(id.to_owned(), before),
@@ -526,6 +617,37 @@ impl RunMoves {
             };
         }
         moved
+    }
+
+    /// Moves running step `id` once the attempt or round `after` names ends (#1600): it goes
+    /// on where it runs until then, then moves as [`Self::move_step_for`] moves it, unless
+    /// that attempt or round finished it. False if that move is already asked for.
+    pub fn move_after(&self, id: &str, after: MoveAfter) -> bool {
+        {
+            let mut asked = self.after.lock().unwrap();
+            if asked.get(id).is_some_and(|before| before.to == after.to) {
+                return false;
+            }
+            asked.insert(id.to_owned(), after);
+        }
+        // Its runner looks at it now: its card says so, and the attempt may have ended.
+        self.tx.send_modify(|_| {});
+        true
+    }
+
+    /// The move asked for once running step `id`'s attempt or round ends, if any (#1600).
+    pub fn after_of(&self, id: &str) -> Option<MoveAfter> {
+        self.after.lock().unwrap().get(id).cloned()
+    }
+
+    /// Every move asked for once a running step's attempt or round ends, by step.
+    fn afters(&self) -> HashMap<String, MoveAfter> {
+        self.after.lock().unwrap().clone()
+    }
+
+    /// Drops the move asked for once step `id`'s attempt or round ends.
+    fn take_after(&self, id: &str) -> Option<MoveAfter> {
+        self.after.lock().unwrap().remove(id)
     }
 
     /// Who asked for step `id`'s latest move, once: the runner takes it as it applies it.
@@ -744,14 +866,19 @@ impl std::fmt::Display for StepStopped {
 impl std::error::Error for StepStopped {}
 
 /// A running step its owner moved (#1309): its peer was told to stop it (its model and
-/// checks; a pull request round's uncommitted work is dropped), and it runs where it moved,
-/// with who moved it, from where and why.
+/// checks; a pull request step's conflict round drops what it changed), and it runs where it
+/// moved, with who moved it, from where and why (`why`). A pull request step's review or
+/// CI-fix round in progress hands on what it changed and hadn't committed (`round`, #1600),
+/// for the peer the step moves to to go on with.
 #[derive(Debug)]
-pub struct StepMoved(pub String);
+pub struct StepMoved {
+    pub why: String,
+    pub round: Option<Box<crate::pulls::MovedRound>>,
+}
 
 impl std::fmt::Display for StepMoved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "moved {}", self.0)
+        write!(f, "moved {}", self.why)
     }
 }
 
@@ -765,15 +892,44 @@ pub(super) fn stops_to_move(step: &Step) -> bool {
 }
 
 /// `work`, unless its owner moves the step first (#1309): then [`StepMoved`], and dropping
-/// `work` tells its peer to stop.
+/// `work` tells its peer to stop. A pull request step's `work` is told to stop it with
+/// `hand_over` instead (see [`crate::agent::Delegation::handing_over`]), and waited for: its
+/// peer's answer hands on a review or CI-fix round in progress (#1600). One that finished
+/// meanwhile is done.
 pub(super) async fn unless_stopped(
-    work: Work,
+    mut work: Work,
     stop: tokio::sync::oneshot::Receiver<String>,
+    hand_over: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Delivered> {
-    tokio::select! {
-        result = work => result,
-        Ok(why) = stop => Err(StepMoved(why).into()),
+    let why = tokio::select! {
+        result = &mut work => return result,
+        Ok(why) = stop => why,
+    };
+    let round = match hand_over.map(|hand_over| hand_over.send(())) {
+        Some(Ok(())) => match work.await {
+            Ok(done) if done.ok => return Ok(done),
+            Ok(stopped) => stopped.round,
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    Err(StepMoved { why, round }.into())
+}
+
+/// For pull request step `step` (#1600): the stop [`unless_stopped`] sends its delegation when
+/// its owner moves it, and where its delegation hears it (see
+/// [`crate::agent::Delegation::handing_over`]); none for another step.
+pub(super) fn hand_over_channel(
+    step: &Step,
+) -> (
+    Option<tokio::sync::oneshot::Sender<()>>,
+    Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+    if !step.pr {
+        return (None, None);
     }
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    (Some(stop), Some(stopped))
 }
 
 /// What moving running pull request step `step` from `from` hands on (#1309): the open pull
@@ -1022,5 +1178,168 @@ mod tests {
         peers[1].shares.retain(|s| s.name != "app");
         let refused = refusal(&peers, "@w2", Some(&pull)).unwrap();
         assert!(refused.contains("w2 shares no folder 'app'"), "{refused}");
+    }
+
+    /// Issue #1600: a running step moved once its attempt ends goes on where it runs while
+    /// that attempt runs, its card saying where it goes then (once), and moves once a later
+    /// attempt began; a pull request step once its round in progress ended and it waits
+    /// again; and any step that no longer runs on that peer. One whose attempt finished it
+    /// doesn't move, and a move now takes the place of one asked for once its attempt ends.
+    #[test]
+    fn a_move_once_its_attempt_ends_waits_for_that_attempt_or_round_and_skips_a_finished_step() {
+        use crate::protocol::{Phase, Progress, Waiting};
+
+        let plan = Plan::parse(
+            "build @w1:app verify=test attempts=3 Build it\nship after build pr @w1:app\n\
+             lint @w1:app verify=test Lint it\ndocs @w1:app Write docs",
+        )
+        .unwrap();
+        let moves = RunMoves::default();
+        let w2 = Target::Peer("w2".into());
+        let ask = MoveAsk {
+            by: "you".into(),
+            why: Some("w1 is overloaded".into()),
+        };
+        let after = |what: &str, attempt| MoveAfter {
+            to: w2.clone(),
+            ask: ask.clone(),
+            from: "w1".into(),
+            attempt,
+            what: what.into(),
+        };
+        let on = |peer: &str, progress: Progress| StepState::Running {
+            peer: peer.into(),
+            progress: Some(progress),
+        };
+        let attempt = |n| Progress {
+            attempt: Some(n),
+            attempts: Some(3),
+            ..Progress::new(Phase::Running, "the model is working")
+        };
+        let round = Progress::new(Phase::Running, "review round 1 of 3: addressing 1 comment");
+        let mut states = BTreeMap::from([
+            ("build".to_owned(), on("w1", attempt(2))),
+            ("ship".to_owned(), on("w1", round)),
+            ("lint".to_owned(), on("w1", attempt(1))),
+            ("docs".to_owned(), on("w1", attempt(1))),
+        ]);
+        assert!(moves.move_after("build", after("attempt 2 of 3", Some(2))));
+        assert!(
+            !moves.move_after("build", after("attempt 2 of 3", Some(2))),
+            "already asked"
+        );
+        assert!(moves.move_after("ship", after("review round 1 of 3", None)));
+        assert!(moves.move_after("lint", after("attempt 1 of 1", Some(1))));
+        assert!(moves.move_after("docs", after("attempt 1 of 1", Some(1))));
+        // The steps whose card it says where they go, as it looks at their states.
+        let look = |states: &mut BTreeMap<String, StepState>| {
+            let mut shown = Vec::new();
+            move_after_attempts(&moves, &plan, states, |id, _| shown.push(id.to_owned()));
+            shown.sort();
+            shown
+        };
+
+        assert_eq!(look(&mut states), ["build", "docs", "lint", "ship"]);
+        assert!(look(&mut states).is_empty(), "each card says it once");
+        assert!(
+            moves.now().is_empty(),
+            "none moves while its attempt or round runs"
+        );
+        let Some(StepState::Running {
+            progress: Some(build),
+            ..
+        }) = states.get("build")
+        else {
+            panic!("{states:?}");
+        };
+        assert_eq!(
+            build.text,
+            "the model is working; moves to @w2 once attempt 2 of 3 ends (moved by you)"
+        );
+
+        // build's next attempt began, ship waits for CI after its round, lint's only attempt
+        // finished it, and docs was handed on to another peer.
+        states.insert("build".into(), on("w1", attempt(3)));
+        let waits = Progress {
+            waiting: Some(Waiting::Github),
+            ..Progress::new(Phase::PullRequest, "waiting for GitHub checks")
+        };
+        states.insert("ship".into(), on("w1", waits));
+        let done = StepState::Done {
+            peer: "w1".into(),
+            output: "linted".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        states.insert("lint".into(), done);
+        states.insert("docs".into(), on("w3", attempt(1)));
+        assert!(look(&mut states).is_empty());
+        let moved = |id: &str| (id.to_owned(), w2.clone());
+        assert_eq!(
+            moves.now(),
+            Moves::from([moved("build"), moved("docs"), moved("ship")])
+        );
+        assert_eq!(moves.take_ask("build"), Some(ask.clone()));
+        assert!(
+            ["build", "ship", "lint", "docs"]
+                .iter()
+                .all(|id| moves.after_of(id).is_none())
+        );
+
+        // A move now takes the place of one asked for once its attempt ends.
+        assert!(moves.move_after("lint", after("attempt 1 of 1", Some(1))));
+        assert!(moves.move_step_for("lint", Target::Peer("w3".into()), ask.clone()));
+        assert_eq!(moves.after_of("lint"), None);
+    }
+
+    /// Issue #1600: moved while it runs, a pull request step's work is told to stop it handing
+    /// on its round in progress, and its peer's answer is waited for: the review or CI-fix
+    /// round that answer hands on goes with the move, for the peer it moves to. One that
+    /// finished meanwhile is done.
+    #[tokio::test]
+    async fn a_moved_pull_request_step_waits_for_its_peer_to_hand_on_its_round() {
+        let round = crate::pulls::MovedRound {
+            head: "abc1234".into(),
+            check: Some("CI / build".into()),
+            threads: Vec::new(),
+            patch: "diff --git a/a.txt b/a.txt\n".into(),
+            answer: None,
+            model: None,
+            provider: None,
+        };
+        // Its peer answers only once told to stop.
+        let peer = |answer: Delivered| {
+            let (hand_over, told) = tokio::sync::oneshot::channel::<()>();
+            let work: Work = Box::pin(async move {
+                told.await.map_err(|_| anyhow!("never told to stop"))?;
+                Ok(answer)
+            });
+            (hand_over, work)
+        };
+        let why = "by you: w1 is overloaded";
+        let moved = |(hand_over, work)| async move {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            stop.send(why.to_owned()).unwrap();
+            unless_stopped(work, stopped, Some(hand_over)).await
+        };
+
+        let stopped = Delivered {
+            round: Some(Box::new(round.clone())),
+            ..Delivered::default()
+        };
+        let error = moved(peer(stopped)).await.unwrap_err();
+        let step_moved = error.downcast_ref::<StepMoved>().expect("moved");
+        assert_eq!(step_moved.why, why);
+        assert_eq!(step_moved.round.as_deref(), Some(&round));
+
+        let done = Delivered {
+            ok: true,
+            output: "Pull request #7 was merged".into(),
+            ..Delivered::default()
+        };
+        assert_eq!(moved(peer(done.clone())).await.unwrap(), done);
     }
 }
