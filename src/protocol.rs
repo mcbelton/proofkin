@@ -1508,6 +1508,12 @@ pub struct Progress {
     /// retrospective. Sent with the round's progress only, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_round: Option<crate::retro::PullRound>,
+    /// A development fact for the boss's development lessons (#1550): a pull request step's
+    /// CI-fix or review round that pushed a fix, or a check a later attempt of a step fixed.
+    /// Sent with that progress only, never kept for a reconnect; the boss takes it off before
+    /// the step's card shows the progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lesson_fact: Option<Box<crate::repo_lessons::Observed>>,
     /// For a ready pull request step: its place in the boss's merge queue for its
     /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1540,6 +1546,21 @@ pub struct Progress {
     /// what each approves and how it stands (#1128). Set by the boss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_approvals: Vec<crate::pulls::peer_approve::PeerApprovalLine>,
+    /// For a step with a `timeout=`, once its task runs: how much of its timeout it has used
+    /// (#1629). Only the time its task runs counts, not the time it waited at its member before
+    /// it started. Set by the boss. Boxed, as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Box<TimeoutUse>>,
+}
+
+/// How much of its `timeout=` a step has used (see [`Progress::timeout`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeoutUse {
+    /// The awake time its task ran, and its timeout, in seconds.
+    pub ran_secs: u64,
+    pub timeout_secs: u64,
+    /// What its card says: "ran 16 min of its 1 h".
+    pub text: String,
 }
 
 /// How long a check usually takes a member: the median of its last passing runs there (see

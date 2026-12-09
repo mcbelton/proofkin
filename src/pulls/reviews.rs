@@ -113,6 +113,18 @@ impl ReviewThread {
         }
     }
 
+    /// The thread as a development fact (#1550): where it is, and its comments' text without
+    /// who wrote them and without Proofkin's own replies.
+    pub(crate) fn lesson_thread(&self) -> crate::repo_lessons::Thread {
+        crate::repo_lessons::Thread::new(
+            &self.location(),
+            self.comments
+                .iter()
+                .filter(|comment| !comment.body.trim_end().ends_with(REPLY_MARKER))
+                .map(|comment| comment.body.as_str()),
+        )
+    }
+
     pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
         let last = self.decline()?;
         self.latest_from_worker.then(|| DeclinedReview {
@@ -1191,6 +1203,7 @@ mod tests {
                     answered: false,
                 })
                 .collect(),
+            fact: None,
         };
         let mut rounds = MaintenanceRounds::default();
         rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), false));
@@ -1262,6 +1275,7 @@ mod tests {
                         answered: false,
                     })
                     .collect(),
+                fact: None,
             };
             let (replied, candidates): (Vec<_>, Vec<_>) = now
                 .into_iter()

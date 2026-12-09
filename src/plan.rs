@@ -89,6 +89,7 @@ mod rework;
 mod routing;
 mod running;
 mod sharing;
+mod step_clock;
 #[cfg(test)]
 mod testing;
 pub mod waits;
@@ -115,6 +116,7 @@ pub(crate) use routing::check_resume_members;
 pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
 pub(crate) use running::run_plan_reporting;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
+pub use step_clock::TimedOut;
 pub use waits::{Overlap, Wait, WaitOn};
 
 #[cfg(doc)]
@@ -337,8 +339,9 @@ pub struct Step {
     /// default 1: the lead's team does it). See [`crate::team`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<u32>,
-    /// The longest the step may take, in seconds (`timeout=30m`); then it is
-    /// cancelled, on every level below too.
+    /// The longest the step's task may run, in seconds (`timeout=30m`); then it is
+    /// cancelled, on every level below too. Only the time its task runs counts, not the time
+    /// it waits at its member before it starts (#1629).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     /// The existing issue the step works on (`issue=#15` or `issue=owner/repo#15`).
@@ -1508,6 +1511,9 @@ pub struct RunContext {
     pub notices: Option<Arc<Notifier>>,
     /// Output-free facts for a retrospective once the run ends.
     pub retro: crate::retro::Trace,
+    /// The development facts its steps' peers told, for development lessons from its merged
+    /// pull requests once the run ends (see [`crate::repo_lessons`]).
+    pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).

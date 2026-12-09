@@ -1051,6 +1051,7 @@ async fn run_plan_here(
             },
         ),
         retro: crate::retro::Trace::new(&plan),
+        lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
@@ -1284,6 +1285,15 @@ async fn run_plan_here(
     if run.lessons.is_some() {
         shared.runs_changed();
     }
+    crate::repo_lessons::finish(
+        shared.executor.as_deref().or(agent.local_executor()),
+        &shared.info.profile,
+        &ready,
+        &ctx.lessons,
+        &run,
+        |line| shared.system("info", line),
+    )
+    .await;
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
         run_id: saved_run.ok(),
@@ -1363,11 +1373,12 @@ pub(super) fn resume_plans(shared: &AppState) -> usize {
 fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, String> {
     let profile = &shared.info.profile;
     let mut plan = Plan::parse(&progress.text).map_err(|e| format!("{e:#}"))?;
-    // A run that resumes a stopped one: its steps run where it moved them, and only those
-    // that run need Work IQ.
+    // A run that resumes a stopped one: its steps run where it moved them, with the timeouts
+    // it gave them, and only those that run need Work IQ.
     let running = match &progress.resumes {
         Some(r) => {
             crate::resume::move_steps(&mut plan, &r.moved).map_err(|e| format!("{e:#}"))?;
+            crate::resume::set_timeouts(&mut plan, &r.timeouts);
             crate::resume::running_plan(&plan, &r.reused)
         }
         None => plan.clone(),

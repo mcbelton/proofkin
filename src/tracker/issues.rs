@@ -432,6 +432,7 @@ impl Tracker {
                             None => Ok(Answer {
                                 data: reply.data.get(&alias).cloned().unwrap_or(Value::Null),
                                 error: reply.error_for(&alias),
+                                own: reply.own_error(&alias),
                             }),
                         });
                     }
@@ -500,20 +501,28 @@ impl Tracker {
     }
 
     /// Creates `new` issues, assigned to the account, with their labels and issue types,
-    /// waiting for the account's [`Pacer`] as `wait` says. If GitHub refuses those, the
-    /// issues are made without them, and `.1` says why. An issue GitHub refuses (it answers
-    /// none) fails with [`Refused`], saying why; one it refuses because its parent is full
-    /// isn't tried again (see [`Tracker::place`]). Nor is one GitHub refuses for a
-    /// secondary rate limit ([`api::RateLimited`]), or one the pacer holds back
-    /// ([`HeldBack`]): GitHub made none of them, so they can be made later as they are.
+    /// waiting for the account's [`Pacer`] as `wait` says. The issues GitHub refuses (it
+    /// answers none, with an error of the issue's own that doesn't say GitHub failed) are made
+    /// again without the assignee, then without the labels and types, then without either,
+    /// unless GitHub made or held back some of the others; `.1` says why GitHub refused the
+    /// labels and types when it did. One GitHub refuses each way fails with [`Refused`],
+    /// saying why; one it refuses because its parent is full isn't tried again (see
+    /// [`Tracker::place`]). Nor is one GitHub refuses for a secondary rate limit
+    /// ([`api::RateLimited`]), or one the pacer holds back ([`HeldBack`]): GitHub made none of
+    /// them, so they can be made later as they are. Nor is one GitHub didn't answer for
+    /// ([`Unanswered`]: a transport error, a timeout, an error for the whole request, or only
+    /// that it failed): GitHub may have carried out some of the request, so making it again,
+    /// with or without what GitHub never refused, could make it twice.
     pub(super) async fn create_by(
         &self,
         new: &[NewIssue],
         wait: Wait,
     ) -> (Vec<Result<Issue>>, Option<String>) {
-        let ops = |assign: bool, marked: bool| {
-            new.iter()
-                .map(|issue| {
+        let ops = |trying: &[usize], assign: bool, marked: bool| {
+            trying
+                .iter()
+                .map(|i| {
+                    let issue = &new[*i];
                     let (title, body) = (&issue.title, &issue.body);
                     let mut input =
                         json!({ "repositoryId": self.repo_id, "title": title, "body": body });
@@ -539,7 +548,12 @@ impl Tracker {
                 .collect::<Vec<_>>()
         };
         let made = |answer: Result<Answer>, new: &NewIssue| -> Result<Issue> {
-            let answer = answer?;
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(e) if held_back(&e) => return Err(e),
+                // The request failed as a whole: GitHub may have carried some of it out.
+                Err(e) => return Err(Unanswered(format!("{e:#}")).into()),
+            };
             let text = |key: &str| {
                 answer
                     .data
@@ -550,7 +564,15 @@ impl Tracker {
             };
             let id = text("id");
             if id.is_empty() {
-                return Err(Refused(answer.error).into());
+                // Without an error of its own, GitHub said nothing of it, or only that the
+                // whole request failed; and its own error may say only that GitHub failed:
+                // it may have made it.
+                let refused = answer.own && !github_failed(&answer.error);
+                return Err(if refused {
+                    Refused(answer.error).into()
+                } else {
+                    Unanswered(answer.error).into()
+                });
             }
             Ok(Issue {
                 id,
@@ -575,31 +597,43 @@ impl Tracker {
             tries.extend([(true, true), (false, true)]);
         }
         tries.extend([(true, false), (false, false)]);
-        let (mut results, mut refused) = (Vec::new(), None);
+        let mut results: Vec<Result<Issue>> =
+            new.iter().map(|_| Err(anyhow!("it wasn't made"))).collect();
+        let mut trying: Vec<usize> = (0..new.len()).collect();
+        let mut refused = None;
         for (assign, marked) in tries {
-            let answers = self
-                .answer_ops("CreateIssues", ops(assign, marked), wait)
-                .await;
-            results = answers
-                .into_iter()
-                .zip(new)
-                .map(|(answer, new)| made(answer, new))
-                .collect::<Vec<_>>();
-            // Without them, a full parent refuses its sub-issues all the same, and GitHub's
-            // limit for creating content holds them back all the same.
-            let settled = |r: &Result<Issue>| match r {
-                Ok(_) => true,
-                Err(e) => refused_as_full(e) || held_back(e),
-            };
-            if results.is_empty() || results.iter().any(settled) {
+            if trying.is_empty() {
                 break;
             }
-            if marked
-                && !assign
-                && let Some(Err(e)) = results.first()
-            {
-                refused = Some(refusal(e));
+            let answers = self
+                .answer_ops("CreateIssues", ops(&trying, assign, marked), wait)
+                .await;
+            let tried: Vec<Result<Issue>> = answers
+                .into_iter()
+                .zip(&trying)
+                .map(|(answer, i)| made(answer, &new[*i]))
+                .collect();
+            // GitHub didn't refuse the others for the assignee, labels or type if it made some
+            // issues with them; and without them, a full parent refuses its sub-issues all the
+            // same, and GitHub's limit for creating content holds them back all the same.
+            let again = !tried.iter().any(|r| match r {
+                Ok(_) => true,
+                Err(e) => refused_as_full(e) || held_back(e),
+            });
+            let mut next = Vec::new();
+            for (i, result) in trying.iter().zip(tried) {
+                if again
+                    && let Err(e) = &result
+                    && e.is::<Refused>()
+                {
+                    if marked && !assign && refused.is_none() {
+                        refused = Some(refusal(e));
+                    }
+                    next.push(*i);
+                }
+                results[*i] = result;
             }
+            trying = next;
         }
         if !results.iter().any(Result::is_ok) {
             refused = None;
@@ -765,8 +799,9 @@ pub struct IssueSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Fake, FakeIssue, PLAN, config, done, problems};
+    use crate::tracker::testing::{Fake, FakeIssue, PLAN, TLS_TIMEOUT, config, done, problems};
     use crate::tracker::tracking::start_with;
+    use std::sync::Mutex;
 
     #[tokio::test]
     async fn without_the_project_scope_tracking_keeps_to_issues_and_says_how_to_fix_it() {
@@ -974,6 +1009,412 @@ mod tests {
                     "{field}: {input}"
                 );
             }
+        }
+    }
+
+    /// Issue #10, open: the one a run tracks with `track: #10`.
+    fn epic() -> Mutex<BTreeMap<u64, FakeIssue>> {
+        let issue = FakeIssue {
+            number: 10,
+            title: "The parser".into(),
+            open: true,
+            body: "Its bugs.".into(),
+            ..FakeIssue::default()
+        };
+        Mutex::new(BTreeMap::from([(10, issue)]))
+    }
+
+    /// Each step's issue, by number.
+    fn numbers(tracked: &TrackedRun) -> Vec<(&str, u64)> {
+        tracked
+            .steps
+            .iter()
+            .map(|(step, issue)| (step.as_str(), issue.number))
+            .collect()
+    }
+
+    /// Ends the tracking of `plan`'s run `run` (`text`), every step of which is done.
+    async fn end_done(tracking: Tracking, plan: &Plan, text: &str, run: &str) -> TrackedRun {
+        let states: BTreeMap<String, StepState> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.clone(), done("worker", None)))
+            .collect();
+        let mut record = RunRecord::new("boss", "id", text, plan, &states, 0);
+        record.id = run.into();
+        tracking.finish(&record).await
+    }
+
+    /// GitHub may answer a request that made some of a run's step issues with an error for
+    /// the whole request (#1658). Those aren't made again, and the others aren't made again
+    /// without their assignee: the run looks among its issue's sub-issues for those it made
+    /// for its steps (their marker and its name), tracks them from the start, and makes only
+    /// the missing ones at once, assigned. When GitHub doesn't answer that look either, they
+    /// all wait, and a minute later the run looks again before it makes the missing ones: no
+    /// step gets two issues.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_made_some_step_issues_then_failed_doesnt_make_them_twice() {
+        let text = "track: #10\n\
+                    api @worker:app Add the API\n\
+                    ui after api @worker:app Show it in the web UI\n\
+                    notes @worker:app Write the notes\n\
+                    docs after ui @worker:app Document it";
+        let plan = Plan::parse(text).unwrap();
+        let titles: Vec<String> = plan.steps.iter().map(|s| step_title(s, false)).collect();
+        let failed = "the GitHub CLI failed: gh: HTTP 502";
+        let said = format!("GitHub didn't answer while making the steps' issues ({failed})");
+        let all = [("api", 11), ("docs", 14), ("notes", 13), ("ui", 12)];
+        let minute = Duration::from_secs(60);
+        for (repo, unread) in [("acme/partly", false), ("acme/partly-unread", true)] {
+            // GitHub makes the api and ui steps' issues, then fails the request; it answers the
+            // run's look for them, or not.
+            let fake = Arc::new(Fake {
+                issues: epic(),
+                create_failures: Mutex::new([Some((2, failed, false))].into()),
+                read_failures: Mutex::new([false, unread].into()),
+                ..Fake::default()
+            });
+            // A repository of its own, without a board: claims are per process, and tests run
+            // at once.
+            let tracker = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let start = tokio::time::Instant::now();
+            let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            let (at_start, waiting) = if unread {
+                let waiting = format!("{said}; 4 step issues will be created later");
+                (Vec::new(), vec![waiting])
+            } else {
+                (all.to_vec(), Vec::new())
+            };
+            assert_eq!(numbers(&tracking.tracked), at_start, "{repo}");
+            assert_eq!(problems(&tracking), waiting, "{repo}");
+            tokio::time::sleep(2 * minute).await;
+            // Each step's issue was asked for once, assigned to the account.
+            let created = fake.calls("createIssue");
+            let asked: Vec<&str> = created
+                .iter()
+                .map(|c| c["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(asked, titles, "{repo}");
+            let assigned = created.iter().all(|c| c["assigneeIds"] == json!(["U1"]));
+            assert!(assigned, "{repo}: {created:?}");
+            // All of it went at once, unless the run couldn't look: then the rest went a minute
+            // later.
+            let content = fake.content.lock().unwrap().clone();
+            let at_once = content.iter().take_while(|(at, _)| *at == start).count();
+            let rest = content[at_once..]
+                .iter()
+                .all(|(at, _)| *at - start >= minute);
+            assert!(rest, "{repo}: {content:?}");
+            assert_eq!(at_once < content.len(), unread, "{repo}: {content:?}");
+            for step in ["api", "ui", "notes", "docs"] {
+                let issues = fake.issues.lock().unwrap();
+                let marked = issues
+                    .values()
+                    .filter(|i| i.body.contains(&step_marker(step)));
+                assert_eq!(marked.count(), 1, "{repo}: {step}");
+            }
+            let blocked: Vec<(Value, Value)> = fake
+                .calls("addBlockedBy")
+                .iter()
+                .map(|c| (c["issueId"].clone(), c["blockingIssueId"].clone()))
+                .collect();
+            let want = [(json!("I12"), json!("I11")), (json!("I14"), json!("I12"))];
+            assert_eq!(blocked, want, "{repo}");
+            let tracked = end_done(tracking, &plan, text, "r1").await;
+            assert_eq!(numbers(&tracked), all, "{repo}");
+            let made = format!("{said}; 4 step issues were created later");
+            let made: Vec<String> = if unread { vec![made] } else { Vec::new() };
+            assert_eq!(tracked.problems, made, "{repo}");
+        }
+    }
+
+    /// A request for a run's step issues that GitHub doesn't answer makes none: the GitHub CLI
+    /// can't reach GitHub (a TLS handshake timeout), GitHub doesn't answer in time, or it
+    /// answers an error for the whole request (#1658). That is no refusal: the issues aren't
+    /// made again without their assignee, labels or type, and the run's problems say GitHub
+    /// didn't answer, not that it refused their label. The run looks among its issue's
+    /// sub-issues, finds none, and asks again for them as they were; when GitHub doesn't
+    /// answer that either, they wait, and a minute later the run looks again and makes them:
+    /// once each, as they would have been.
+    #[tokio::test(start_paused = true)]
+    async fn step_issues_github_didnt_answer_for_are_made_once_later_as_they_would_have_been() {
+        let text = "kind: task\ntrack: #10\na @worker Write the memo\nb after a @worker Send it";
+        let plan = Plan::parse(text).unwrap();
+        let whole = "Something went wrong while executing your query. This may be the result of \
+                     a timeout, or it could be a GitHub bug.";
+        let failures = [
+            ("acme/unreached", TLS_TIMEOUT, false),
+            ("acme/timed-out", "GitHub didn't answer within 60s", false),
+            ("acme/failed-whole", whole, true),
+        ];
+        let minute = Duration::from_secs(60);
+        for (repo, failed, answered) in failures {
+            // GitHub doesn't answer the request for them, twice.
+            let fake = Arc::new(Fake {
+                issues: epic(),
+                create_failures: Mutex::new([Some((0, failed, answered)); 2].into()),
+                ..Fake::marked(&[("LA-task", "task")], Some(vec!["Task"]))
+            });
+            // A repository of its own, without a board: claims are per process, and tests run
+            // at once.
+            let tracker = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let start = tokio::time::Instant::now();
+            let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            assert!(tracking.tracked.steps.is_empty(), "{repo}");
+            let said = format!("GitHub didn't answer while making the steps' issues ({failed})");
+            let waiting = format!("{said}; 2 step issues will be created later");
+            assert_eq!(problems(&tracking), [waiting], "{repo}");
+            tokio::time::sleep(2 * minute).await;
+            // Asked for twice when the run started, and a minute later, when GitHub made them:
+            // once each, with the assignee, label and type.
+            let asked: Vec<Duration> = fake
+                .content
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, pieces)| *pieces == 2)
+                .map(|(at, _)| *at - start)
+                .collect();
+            assert_eq!(asked, [Duration::ZERO, Duration::ZERO, minute], "{repo}");
+            let created = fake.calls("createIssue");
+            assert_eq!(created.len(), 2, "{repo}");
+            for c in &created {
+                assert_eq!(c["assigneeIds"], json!(["U1"]), "{repo}: {c}");
+                assert_eq!(c["labelIds"], json!(["LA-task"]), "{repo}: {c}");
+                assert_eq!(c["issueTypeId"], "IT-Task", "{repo}: {c}");
+            }
+            let tracked = end_done(tracking, &plan, text, "r1").await;
+            assert_eq!(numbers(&tracked), [("a", 11), ("b", 12)], "{repo}");
+            let made = format!("{said}; 2 step issues were created later");
+            assert_eq!(tracked.problems, [made], "{repo}");
+        }
+    }
+
+    /// The account's pacer may hold back the step issues a run asks for again once it found
+    /// GitHub didn't make them (#1658), its turn not having come yet. They are made once it
+    /// has, after the run looks for them again, and the run's problems still say GitHub didn't
+    /// answer, not that its limit for creating issues was reached.
+    #[tokio::test(start_paused = true)]
+    async fn step_issues_the_pacer_holds_back_after_github_didnt_answer_say_it_didnt_answer() {
+        let text = "track: #10\na @worker Write the memo\nb after a @worker Send it";
+        let plan = Plan::parse(text).unwrap();
+        // GitHub answers the request for them with an error for the whole request.
+        let failed = "Something went wrong while executing your query.";
+        let fake = Arc::new(Fake {
+            issues: epic(),
+            pacer: Some(Arc::default()),
+            create_failures: Mutex::new([Some((0, failed, true))].into()),
+            ..Fake::default()
+        });
+        // A repository of its own, without a board: claims are per process, and tests run at
+        // once.
+        let tracker = TrackerConfig {
+            repo: "acme/unanswered-paced".into(),
+            project: None,
+            ..config()
+        };
+        let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(tracking.tracked.steps.is_empty());
+        let said = format!("GitHub didn't answer while making the steps' issues ({failed})");
+        let waiting = format!("{said}; 2 step issues will be created later");
+        assert_eq!(problems(&tracking), [waiting]);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(fake.calls("createIssue").len(), 2);
+        let tracked = end_done(tracking, &plan, text, "r1").await;
+        assert_eq!(numbers(&tracked), [("a", 11), ("b", 12)]);
+        let made = format!("{said}; 2 step issues were created later");
+        assert_eq!(tracked.problems, [made]);
+    }
+
+    /// GitHub refusing the account as the issues' assignee is a refusal it answers, not one
+    /// that leaves them waiting: the run's issue and its step issues are made at once without
+    /// the assignee, keeping their label and type, once each. When GitHub then doesn't answer
+    /// the request for them unassigned (#1658), that is no refusal of their label and type:
+    /// the run looks for them, asks for them again as they were, and they are made unassigned
+    /// with their label and type; its problems don't say they have none.
+    #[tokio::test]
+    async fn issues_github_refuses_the_assignee_of_are_made_unassigned_at_once() {
+        let fake = Arc::new(Fake {
+            refuse_assignee: true,
+            ..Fake::marked(&[("LA-task", "task")], Some(vec!["Task"]))
+        });
+        // A repository of its own, without a board: claims are per process, and tests run at
+        // once.
+        let repo = TrackerConfig {
+            repo: "acme/unassigned".into(),
+            project: None,
+            ..config()
+        };
+        let text = "kind: task\na @worker Write the memo\nb after a @worker Send it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        assert_eq!(numbers(&tracking.tracked), [("a", 2), ("b", 3)]);
+        let created = fake.calls("createIssue");
+        let (refused, made): (Vec<&Value>, Vec<&Value>) =
+            created.iter().partition(|c| c.get("assigneeIds").is_some());
+        assert_eq!((refused.len(), made.len()), (3, 3), "{created:?}");
+        for c in made {
+            assert_eq!(c["labelIds"], json!(["LA-task"]), "{c}");
+            assert_eq!(c["issueTypeId"], "IT-Task", "{c}");
+        }
+        assert_eq!(fake.issues.lock().unwrap().len(), 3);
+
+        // GitHub refuses the step issues' assignee, then doesn't answer the request for them
+        // unassigned.
+        let fake = Arc::new(Fake {
+            issues: epic(),
+            refuse_assignee: true,
+            create_failures: Mutex::new([None, Some((0, TLS_TIMEOUT, false))].into()),
+            ..Fake::marked(&[("LA-task", "task")], Some(vec!["Task"]))
+        });
+        let repo = TrackerConfig {
+            repo: "acme/unassigned-unanswered".into(),
+            project: None,
+            ..config()
+        };
+        let text = "kind: task\ntrack: #10\na @worker Write the memo\nb after a @worker Send it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        assert_eq!(numbers(&tracking.tracked), [("a", 11), ("b", 12)]);
+        let issues = fake.issues.lock().unwrap();
+        assert_eq!(issues.len(), 3);
+        for n in [11, 12] {
+            assert_eq!(issues[&n].labels, ["LA-task"], "#{n}");
+            assert_eq!(issues[&n].issue_type.as_deref(), Some("IT-Task"), "#{n}");
+        }
+    }
+
+    /// GitHub may make a run's step issues and answer each with an error of its own saying
+    /// only that it failed (*Something went wrong*, #1658). That is no refusal: they aren't
+    /// made again without their assignee, label or type. The run looks among its issue's
+    /// sub-issues, finds those it made and tracks them, once each, and its problems say
+    /// nothing of it.
+    #[tokio::test]
+    async fn step_issues_github_made_but_said_it_failed_for_are_found_not_made_again() {
+        let failed = "Something went wrong while executing your query. Please include \
+                      `0400:3D2E:1A` when reporting this issue.";
+        let fake = Arc::new(Fake {
+            issues: epic(),
+            failed_titles: vec![("Write the memo", failed), ("Send it", failed)],
+            ..Fake::marked(&[("LA-task", "task")], Some(vec!["Task"]))
+        });
+        // A repository of its own, without a board: claims are per process, and tests run at
+        // once.
+        let repo = TrackerConfig {
+            repo: "acme/failed-each".into(),
+            project: None,
+            ..config()
+        };
+        let text = "kind: task\ntrack: #10\na @worker Write the memo\nb after a @worker Send it";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(problems(&tracking).is_empty(), "{:?}", problems(&tracking));
+        assert_eq!(numbers(&tracking.tracked), [("a", 11), ("b", 12)]);
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 2, "{created:?}");
+        for c in &created {
+            assert_eq!(c["assigneeIds"], json!(["U1"]), "{c}");
+            assert_eq!(c["labelIds"], json!(["LA-task"]), "{c}");
+            assert_eq!(c["issueTypeId"], "IT-Task", "{c}");
+        }
+        let blocked = fake.calls("addBlockedBy");
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert_eq!(
+            (&blocked[0]["issueId"], &blocked[0]["blockingIssueId"]),
+            (&json!("I12"), &json!("I11"))
+        );
+    }
+
+    /// GitHub may make some of a run's step issues under the run's issue, filling it with
+    /// GitHub's maximum of 100 sub-issues, then fail the request (#1658), while the rest,
+    /// refused as the issue is full, go under the issue that continues it. The run looks for
+    /// them under both: it tracks those GitHub made where they are and makes only the missing
+    /// ones, at once, or a minute later when GitHub didn't answer the look either. No step
+    /// gets two issues.
+    #[tokio::test(start_paused = true)]
+    async fn step_issues_github_didnt_answer_for_are_looked_for_under_every_parent() {
+        // More steps than a request makes issues (20).
+        let steps: Vec<String> = (1..=25)
+            .map(|i| format!("s{i} @worker Write part {i}"))
+            .collect();
+        let text = format!("track: #10\n{}", steps.join("\n"));
+        let plan = Plan::parse(&text).unwrap();
+        let failed = "the GitHub CLI failed: gh: HTTP 502";
+        for (repo, unread) in [("acme/filled", false), ("acme/filled-unread", true)] {
+            // Issue #10 has 90 sub-issues. GitHub makes the first 10 step issues under it, then
+            // fails that request; it answers the run's look for them, or not.
+            let mut issues = epic().into_inner().unwrap();
+            for number in 11..=100 {
+                let finding = FakeIssue {
+                    number,
+                    title: format!("Finding {number}"),
+                    body: format!("Finding {number}."),
+                    parent: Some(10),
+                    ..FakeIssue::default()
+                };
+                issues.insert(number, finding);
+            }
+            let fake = Arc::new(Fake {
+                issues: Mutex::new(issues),
+                create_failures: Mutex::new([Some((10, failed, false))].into()),
+                read_failures: Mutex::new([false, unread].into()),
+                ..Fake::default()
+            });
+            // A repository of its own, without a board: claims are per process, and tests run
+            // at once.
+            let tracker = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            // The run is tracked on #111, which continues #10.
+            assert_eq!(tracking.tracked.issue.as_ref().unwrap().number, 111);
+            assert_eq!(tracking.tracked.continues, Some(10));
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let tracked = end_done(tracking, &plan, &text, "r1").await;
+            let issues = fake.issues.lock().unwrap();
+            for step in &plan.steps {
+                let marked: Vec<&FakeIssue> = issues
+                    .values()
+                    .filter(|i| i.body.contains(&step_marker(&step.id)))
+                    .collect();
+                assert_eq!(marked.len(), 1, "{repo}: step {}", step.id);
+                assert_eq!(tracked.steps[&step.id].number, marked[0].number, "{repo}");
+                // The first 10 stay under #10, where GitHub made them.
+                let under = if marked[0].number <= 110 { 10 } else { 111 };
+                assert_eq!(marked[0].parent, Some(under), "{repo}: step {}", step.id);
+            }
+            let made = format!(
+                "GitHub didn't answer while making the steps' issues ({failed}); 20 step issues \
+                 were created later"
+            );
+            let made: Vec<String> = if unread { vec![made] } else { Vec::new() };
+            assert_eq!(tracked.problems, made, "{repo}");
         }
     }
 }

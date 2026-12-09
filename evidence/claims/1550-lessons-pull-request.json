@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-1550-6",
+      "area": "pull-requests",
+      "claim": "Development lessons are proposed, never applied. Once 5 lessons wait for a linked repository (or the oldest has waited a week), the boss opens one pull request on a new proofkin/lessons-… branch from the repository's branch as GitHub has it now, whose commit changes only the repository's development skill (.proofkin/skills/<its dev skill>.md): a line for each lesson with its evidence (pull request, round, commit) in its ## Lessons section, added when the skill has none. That path is among DEFAULT_NEVER_APPROVE's, so no peer approves it: a person merges it. The owner sees each lesson in it with its link, and while it is open no other lessons pull request opens (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::proposals::five_lessons_waiting_open_one_pull_request_that_changes_only_the_development_skill",
+        "lib::repo_lessons::proposals::lessons_go_at_the_end_of_the_lessons_section_or_a_new_one_keeping_line_endings"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-7",
+      "area": "pull-requests",
+      "claim": "When a lessons pull request merges, a lesson whose line the owner edited in review stays in the skill and the boss keeps no copy of it, while one whose line was removed is remembered as rejected, with its evidence and why, and its rejection is audited by id without its text; every lesson of a lessons pull request closed without merging is remembered as rejected too. A rejected lesson is never proposed again: a gathering refuses it, and a waiting lesson that says the same is left out of the next lessons pull request, which is deduplicated against the development skill, the rejected lessons and the other lessons waiting (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lesson_whose_line_the_owner_removed_in_review_is_rejected_and_never_proposed_again"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-8",
+      "area": "pull-requests",
+      "claim": "Development lessons are on by default for a linked repository, and its owner can turn them off (proofkin repo lessons on|off --repo R, or the web API PUT /api/repos/{name}/lessons). While they are off, a merged pull request leads to nothing: the run's end asks neither GitHub nor the boss's model, no lesson is kept, and the lessons waiting aren't proposed however long they wait. Turned on again, the same merged pull request is gathered (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::proposals::with_lessons_off_a_merged_pull_request_leads_to_no_model_call_and_no_lessons"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-9",
+      "area": "audit",
+      "claim": "Each lessons pull request and each switch change of development lessons is audited: the pull request's link, branch, commit, file and lessons by id with the SHA-256 of the skill file it proposes, and who turned lessons on or off from where. Neither entry holds a secret, a review thread's text or a lesson's text, and the lessons pull request itself holds the lessons with their secrets redacted (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::proposals::the_audit_of_a_lessons_pull_request_and_of_a_switch_change_holds_no_secret_or_thread"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-10",
+      "area": "ui",
+      "claim": "The boss's web API reads and sets a linked repository's development lessons switch (GET and PUT /api/repos/{name}/lessons, on by default) and lists its lessons with their evidence and state: waiting, in the open lessons pull request with its link, or rejected. It takes the token the other repository settings take; a request without it, a folder that isn't a linked repository and a body that isn't a switch are refused with a JSON error, and each switch change is audited with who made it and from where (issue #1550).",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_are_listed_and_switched_through_the_api"
+      ]
+    }
+  ]
+}

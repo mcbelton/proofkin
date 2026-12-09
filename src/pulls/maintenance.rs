@@ -139,6 +139,9 @@ pub(crate) struct KeptRound {
     pub(crate) report: String,
     /// A review round's replies, one for each of its threads.
     pub(crate) replies: Vec<KeptReply>,
+    /// The development fact of `commit`, for the boss once the round pushed it (#1550): the
+    /// failed check a CI fix fixed, or the threads a review round fixed. None without a commit.
+    pub(crate) fact: Option<crate::repo_lessons::Observed>,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).
@@ -562,6 +565,7 @@ mod tests {
             status: "Addressed review comments: 1 fixed, 0 declined".to_owned(),
             report: String::new(),
             replies: Vec::new(),
+            fact: None,
         };
         assert_eq!(kept.on_head(&head), KeptOn::GoesOn);
         assert_eq!(kept.on_head(&moved), KeptOn::Redo);
@@ -599,6 +603,7 @@ mod tests {
             status: "Fixed CI: test".to_owned(),
             report: String::new(),
             replies: Vec::new(),
+            fact: None,
         };
         assert!(kept().fixes("test", &head));
         assert!(!kept().fixes("lint", &head));

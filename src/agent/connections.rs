@@ -693,10 +693,11 @@ impl Inner {
             }
         }
         if progress.retro.is_none() {
-            // A round (or a chunk of a check's output, or a notice for the feed) is reported
-            // once: a reconnect mustn't count it again.
+            // A round (or a chunk of a check's output, a notice for the feed or a development
+            // fact) is reported once: a reconnect mustn't count it again.
             let kept = Progress {
                 pull_round: None,
+                lesson_fact: None,
                 output: None,
                 notice: None,
                 ..progress.clone()

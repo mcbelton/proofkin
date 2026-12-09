@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STEP-TIMEOUT-1629-UI",
+      "area": "ui",
+      "claim": "The web UI shows a step's timeout as only the time its task runs counts (issue #1629). A running step's card in Tasks says how much of its timeout it has used, in the boss's words (\"Timeout: ran 16 min of its 1 h\"), and still does while it waits again; before its task runs, it says nothing of it. A step its timeout cancelled shows its error, which says how long it ran and had waited. The Resume… dialog says of each failed step its timeout cancelled how long it ran and had waited, in the boss's words (\"Its timeout=1h cancelled it: it ran 1 h and had waited 44 min.\"; only its timeout for a run of an older release that didn't say), and offers it an optional new timeout under Run it again: labelled above, written as the plan's timeout= (s, m, h or d; at most 7d), with the timeout it ran with beside it and a hint below. Resuming with one sends {\"how\":\"again\",\"timeout\":\"2h\"} for that step (with its new place, when it runs elsewhere, and trimmed); without one, the request is as before. Sending its work back takes no timeout: the field is off while that is chosen.       The agent's refusal of a timeout shows in its words and keeps what was typed. Any other failure, even of a step with a timeout, is offered none. A lead session's resume_run that waits for the owner's approval lists the new timeout it gives a step (\"docs: run again where the plan put it, with timeout=2h\").",
+      "tests": [
+              "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used",
+              "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

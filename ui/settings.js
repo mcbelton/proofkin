@@ -150,8 +150,8 @@ const SETTINGS = [
   },
   {
     id: "github", section: "github", name: "GitHub",
-    what: "The GitHub account agents clone, push and open pull requests with, your linked repositories, and Copilot reviews.",
-    words: "sign in account repository repo link copilot review token scopes",
+    what: "The GitHub account agents clone, push and open pull requests with, your linked repositories and their development lessons, and Copilot reviews.",
+    words: "sign in account repository repo link copilot review token scopes development lessons",
     value: ({ github }) => {
       if (!github) return null;
       const a = github.account ?? {};

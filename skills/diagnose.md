@@ -36,6 +36,7 @@ looking at and what caused it.
 | `<peer> stopped before it finished the task` | The peer's agent shut down or restarted mid-task. Every step running there fails together. A machine stop: the boss resumes it by itself. |
 | `<peer> went offline before it finished the task` | The peer was taken offline. A machine stop. |
 | `the model ran out of time`, `the model stopped before it finished` | The model's run stopped; the next attempt goes on from its work. |
+| `cancelled: it took longer than its timeout=<timeout>: it ran <time> and had waited <time>` | The step's task ran longer than its `timeout=`. Only the time its task ran counts, not the time it waited at its peer before it started. Not a machine stop: the boss doesn't resume it. |
 | `attempt 2 of 3: the model is working, told what failed (<checks>)` | An earlier attempt's checks failed. |
 | `CI fix 1 of 2 · ... fixing failed check `<check>`` | The boss is fixing a failed GitHub check on the pull request. |
 | `conflict update with main at `<commit>`` | The boss is merging main into the pull request's branch. |
@@ -67,6 +68,8 @@ worker builds with another toolchain, not that the code is wrong.
   same folder or repository: **Resume…** with another place, or
   `--on STEP=@peer:folder`. A pull request step goes only to a folder linked to the same
   repository.
+- When a step its `timeout=` cancelled needs more time, resume it with a new timeout:
+  **New timeout** in **Resume…**, or `{"how": "again", "timeout": "2h"}` for the step.
 - If the pull request merged before its peer stopped, the resume only closes the step.
 
 ## 4. Review what the boss adds to a pull request

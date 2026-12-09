@@ -1,0 +1,1485 @@
+//! Proposing a repository's development lessons (#1550). The lessons the boss keeps for a
+//! linked repository wait until [`PROPOSE_AT`] do, or the oldest has waited a [`WEEK`]; then
+//! one pull request on a new `proofkin/lessons-…` branch adds them to the repository's
+//! development skill, a line each with its evidence in the skill's `## Lessons` section, for
+//! its owner to review (see [`tend`]). It changes nothing else, and nothing applies it:
+//! `.proofkin/**` is among the paths no peer approves
+//! ([`crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE`]), so a person merges it. Merged
+//! lessons reach every peer through git, as the repository's skills do: the boss keeps no other
+//! copy to send.
+//!
+//! The owner edits or removes lines in review. Once the pull request merges, a lesson whose
+//! line is there, as it was or edited, is in the skill and the boss forgets it; one whose line
+//! was removed is remembered as rejected, and so is every lesson of a lessons pull request
+//! closed without merging. A rejected lesson is never proposed again. While the owner has
+//! lessons off for the repository ([`set_on`]), nothing is proposed or followed.
+//!
+//! Each lessons pull request, each lesson remembered as rejected and each switch change is
+//! audited, naming lessons by id, with the SHA-256 of the text it is about: never a secret, a
+//! thread's text or a lesson's.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
+    words,
+};
+use crate::audit::{AuditEntry, AuditLog, Outcome};
+use crate::evidence::sha256_hex;
+use crate::github::{Repo, RepoStore};
+use crate::pulls::PullOutcome;
+use crate::worktree::Worktree;
+use crate::{Profile, Provider};
+
+/// How many lessons waiting for a repository open a lessons pull request.
+pub const PROPOSE_AT: usize = 5;
+/// How long a lesson waits at most, in seconds, while fewer than [`PROPOSE_AT`] do.
+pub const WEEK: u64 = 7 * 24 * 60 * 60;
+/// The most lessons one lessons pull request proposes: the others wait for the next.
+const MAX_PER_PULL: usize = 20;
+/// The most rejected lessons remembered for a repository: the oldest go past it.
+const REJECTED: usize = 1000;
+/// The development skill's section lessons go in.
+const SECTION: &str = "## Lessons";
+/// What a lessons pull request's branch starts with.
+const BRANCH: &str = "proofkin/lessons-";
+/// How much of a lesson's words a line that doesn't cite its evidence must say to be its line
+/// as the owner edited it, in percent.
+const SAYS_MOST: usize = 60;
+
+/// Why a lesson is remembered as rejected.
+const REMOVED: &str = "its line was removed in review";
+const CLOSED: &str = "its pull request closed without merging";
+/// Why a waiting lesson is left out of a lessons pull request, and forgotten.
+const SAID: &str = "the development skill says it already";
+const TWICE: &str = "an earlier lesson waiting says it";
+
+/// One tending at a time in this process: two would open two lessons pull requests.
+static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A lessons pull request the boss opened for a repository, until it merges or closes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonsPull {
+    pub number: u64,
+    pub url: String,
+    pub branch: String,
+    /// The development skill's file it changes, from the repository's top.
+    pub file: String,
+    /// The commit of the repository's branch it starts from.
+    pub base: String,
+    /// When it was opened.
+    pub at_unix: u64,
+    /// Its lessons, in the order of their lines.
+    pub lessons: Vec<Lesson>,
+}
+
+/// A lesson its owner rejected: it is never proposed again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    #[serde(flatten)]
+    pub lesson: Lesson,
+    /// Why: its line was removed in review, or its pull request closed without merging.
+    pub why: String,
+    /// The lessons pull request it was rejected in.
+    pub pull_request: String,
+    pub rejected_unix: u64,
+}
+
+/// Who did what a repository's lessons' audit entry records: the boss itself, or its owner.
+#[derive(Debug, Clone)]
+pub struct By {
+    pub name: String,
+    /// Its endpoint id.
+    pub id: String,
+}
+
+/// Where a lesson the boss keeps for a repository is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonState {
+    /// Waiting for a lessons pull request.
+    Waiting,
+    /// In the open lessons pull request.
+    InPullRequest,
+    /// Its owner rejected it: it is never proposed again.
+    Rejected,
+}
+
+/// A lesson the boss keeps for a repository, as its owner sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    pub lesson: Lesson,
+    pub state: LessonState,
+    /// The line it adds to the development skill.
+    pub line: String,
+    /// The lessons pull request it is in, or was rejected in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+    /// Why it was rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The open lessons pull request, as its owner sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenPull {
+    pub number: u64,
+    pub url: String,
+    pub branch: String,
+    pub file: String,
+    pub at_unix: u64,
+}
+
+/// What the boss keeps of a linked repository's development lessons, for its owner.
+#[derive(Debug, Clone, Serialize)]
+pub struct Listing {
+    /// The repository, `owner/name`.
+    pub repository: String,
+    /// Development lessons are on for it (the default).
+    pub on: bool,
+    /// Its clone keeps skills in `.proofkin/skills/`: lessons need its development skill.
+    pub skills: bool,
+    /// Its open lessons pull request, if it has one.
+    pub pull_request: Option<OpenPull>,
+    /// Its lessons with their evidence: those waiting, oldest first; those in the open
+    /// lessons pull request; then those rejected, newest first.
+    pub lessons: Vec<Listed>,
+}
+
+impl Store {
+    /// Remembers `rejected` as rejected: the oldest go past [`REJECTED`].
+    fn reject(&mut self, rejected: impl IntoIterator<Item = Rejected>) {
+        self.rejected.extend(rejected);
+        let over = self.rejected.len().saturating_sub(REJECTED);
+        self.rejected.drain(..over);
+    }
+}
+
+/// Whether development lessons are on for linked repository `repo` of `profile`: they are,
+/// unless its owner turned them off.
+pub fn is_on(profile: &Profile, repo: &Repo) -> Result<bool> {
+    Ok(!Store::read(&profile.dir, repo)?.off)
+}
+
+/// Turns development lessons for linked repository `repo` on or off, as `by` asked from
+/// `from` (the command line, the web UI), and audits it: whether it changed.
+pub fn set_on(profile: &Profile, repo: &Repo, on: bool, by: &By, from: &str) -> Result<bool> {
+    let changed = Store::update(&profile.dir, repo, |store| {
+        let changed = store.off == on;
+        store.off = !on;
+        changed
+    })?;
+    if changed {
+        let what = if on { "on" } else { "off" };
+        audit(
+            profile,
+            repo,
+            by,
+            "",
+            format!(
+                "development lessons of {} turned {what} by {} from {from}",
+                repo.slug, by.name
+            ),
+        );
+    }
+    Ok(changed)
+}
+
+/// What the boss keeps of linked repository `repo`'s development lessons (see [`Listing`]).
+pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
+    let store = Store::read(&profile.dir, repo)?;
+    let listed = |lesson: &Lesson, state, pull_request: Option<&str>, why: Option<&str>| Listed {
+        lesson: lesson.clone(),
+        state,
+        line: line_of(lesson),
+        pull_request: pull_request.map(str::to_owned),
+        why: why.map(str::to_owned),
+    };
+    let mut lessons: Vec<Listed> = store
+        .lessons
+        .iter()
+        .map(|lesson| listed(lesson, LessonState::Waiting, None, None))
+        .collect();
+    if let Some(pull) = &store.pull {
+        lessons.extend(
+            pull.lessons
+                .iter()
+                .map(|lesson| listed(lesson, LessonState::InPullRequest, Some(&pull.url), None)),
+        );
+    }
+    lessons.extend(store.rejected.iter().rev().map(|gone| {
+        listed(
+            &gone.lesson,
+            LessonState::Rejected,
+            Some(&gone.pull_request),
+            Some(&gone.why),
+        )
+    }));
+    Ok(Listing {
+        repository: repo.slug.clone(),
+        on: !store.off,
+        skills: keeps_skills(&repo.path),
+        pull_request: store.pull.as_ref().map(|pull| OpenPull {
+            number: pull.number,
+            url: pull.url.clone(),
+            branch: pull.branch.clone(),
+            file: pull.file.clone(),
+            at_unix: pull.at_unix,
+        }),
+        lessons,
+    })
+}
+
+/// Whether the clone at `root` keeps skills in `.proofkin/skills/`: folders, not links.
+fn keeps_skills(root: &Path) -> bool {
+    let mut dir = root.to_path_buf();
+    crate::repository_skills::DIR.split('/').all(|part| {
+        dir.push(part);
+        std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+    })
+}
+
+/// The line `lesson` adds to the development skill's Lessons section: its text, then its
+/// evidence, each piece its pull request, round and commit.
+pub fn line_of(lesson: &Lesson) -> String {
+    let evidence: Vec<String> = lesson.evidence.iter().map(piece).collect();
+    format!("- {} (evidence: {})", lesson.text, evidence.join(", "))
+}
+
+/// A piece of evidence as a lesson's line cites it: `#12 ci-1 c1c1c1c1c1c1`.
+fn piece(cited: &Cited) -> String {
+    let mut piece = format!("#{} {}", cited.pull_request, cited.round);
+    if !cited.commit.is_empty() {
+        piece.push(' ');
+        piece.push_str(cited.commit.get(..12).unwrap_or(&cited.commit));
+    }
+    piece
+}
+
+/// What a skill's `line` says as a lesson: without its bullet, and without the evidence a
+/// lesson's line ends with.
+pub(super) fn lesson_said(line: &str) -> &str {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line);
+    match line.rfind(" (evidence: ") {
+        Some(at) if line.ends_with(')') => line[..at].trim_end(),
+        _ => line,
+    }
+}
+
+/// Whether linked repository `repo` has its lessons on and, at `now`, a lessons pull request
+/// open or lessons due to be proposed: tending it may ask GitHub something.
+fn pending(profile: &Profile, repo: &Repo, now: u64) -> bool {
+    Store::read(&profile.dir, repo)
+        .is_ok_and(|store| !store.off && (store.pull.is_some() || due(&store.lessons, now)))
+}
+
+/// Whether one of the repositories linked to `profile` (`repos`) is [`pending`] at `now`.
+pub(super) fn pending_in(profile: &Profile, repos: &RepoStore, now: u64) -> bool {
+    repos.repos.iter().any(|repo| pending(profile, repo, now))
+}
+
+/// Whether the lessons `waiting` are due to be proposed at `now`: [`PROPOSE_AT`] of them, or
+/// one that has waited a [`WEEK`].
+fn due(waiting: &[Lesson], now: u64) -> bool {
+    waiting.len() >= PROPOSE_AT
+        || waiting
+            .iter()
+            .any(|lesson| now.saturating_sub(lesson.at_unix) >= WEEK)
+}
+
+/// Tends the development lessons of each repository linked to `profile` (see [`tend`]) with
+/// its GitHub account, as `by`: the web UI does every hour. Nothing is asked of GitHub unless
+/// a repository with lessons on has a lessons pull request open or lessons due. What happened
+/// goes to `notice`, and what went wrong to `failed`.
+pub async fn tend_all(
+    profile: &Profile,
+    by: &By,
+    notice: impl Fn(String) + Sync,
+    failed: impl Fn(String) + Sync,
+) {
+    let now = crate::runs::unix_now();
+    let Ok(repos) = RepoStore::load(&profile.repos_path()) else {
+        return;
+    };
+    if !pending_in(profile, &repos, now) {
+        return;
+    }
+    match profile.github() {
+        Ok(creds) => tend_each(&Account::new(creds), profile, by, now, &notice, &failed).await,
+        Err(error) => failed(format!(
+            "Couldn't tend development lessons: {}",
+            line(&format!("{error:#}"))
+        )),
+    }
+}
+
+/// Tends the development lessons of each repository linked to `profile` that is [`pending`]
+/// at `now` (see [`tend`]), asking GitHub with `github`, as `by`: what happened goes to
+/// `notice`, and what went wrong to `failed`.
+pub(super) async fn tend_each(
+    github: &dyn Github,
+    profile: &Profile,
+    by: &By,
+    now: u64,
+    notice: &(dyn Fn(String) + Sync),
+    failed: &(dyn Fn(String) + Sync),
+) {
+    let repos = match RepoStore::load(&profile.repos_path()) {
+        Ok(repos) => repos,
+        Err(error) => {
+            failed(format!(
+                "Couldn't tend development lessons: {}",
+                line(&format!("{error:#}"))
+            ));
+            return;
+        }
+    };
+    for repo in repos
+        .repos
+        .iter()
+        .filter(|repo| pending(profile, repo, now))
+    {
+        match tend(github, profile, repo, by, now).await {
+            Ok(said) => said.into_iter().for_each(notice),
+            Err(error) => failed(format!(
+                "{}: couldn't tend its development lessons: {}",
+                repo.slug,
+                line(&format!("{error:#}"))
+            )),
+        }
+    }
+}
+
+/// Tends linked repository `repo`'s development lessons at `now` (Unix seconds), as `by`:
+/// follows its open lessons pull request until GitHub says it merged or closed (see
+/// [`followed`]), then opens one with the lessons waiting once they are due (see
+/// [`propose`]). One lessons pull request is open at a time, and nothing happens while lessons
+/// are off for the repository. What it did, in words.
+pub(crate) async fn tend(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    now: u64,
+) -> Result<Vec<String>> {
+    let _one = TENDING.lock().await;
+    let store = Store::read(&profile.dir, repo)?;
+    if store.off {
+        return Ok(Vec::new());
+    }
+    let mut said = Vec::new();
+    if let Some(pull) = &store.pull {
+        let merged = match crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?
+        {
+            PullOutcome::Open => return Ok(said),
+            PullOutcome::Merged(commit) => Some(commit),
+            PullOutcome::Closed => None,
+        };
+        said.extend(followed(github, profile, repo, by, pull, merged.as_deref(), now).await?);
+    }
+    said.extend(propose(github, profile, repo, by, now).await?);
+    Ok(said)
+}
+
+/// Follows up lessons pull request `pull` of `repo` once it merged as commit `merged`, or
+/// closed without merging (None): each of its lessons whose line isn't in the development
+/// skill as it merged, or all of them, is remembered as rejected, which is audited, and the
+/// others are forgotten: they are in the skill. What happened, in words; None when another
+/// tending followed it first.
+async fn followed(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    pull: &LessonsPull,
+    merged: Option<&str>,
+    now: u64,
+) -> Result<Option<String>> {
+    let kept = match merged {
+        Some(commit) => {
+            ensure_commit(github, repo, commit).await?;
+            let after = file_at(&repo.path, commit, &pull.file).await?;
+            let before = file_at(&repo.path, &pull.base, &pull.file)
+                .await
+                .unwrap_or_default();
+            kept_in(&pull.lessons, &before, &after)
+        }
+        None => vec![false; pull.lessons.len()],
+    };
+    let why = if merged.is_some() { REMOVED } else { CLOSED };
+    let rejected: Vec<Rejected> = pull
+        .lessons
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| !**kept)
+        .map(|(lesson, _)| Rejected {
+            lesson: lesson.clone(),
+            why: why.to_owned(),
+            pull_request: pull.url.clone(),
+            rejected_unix: now,
+        })
+        .collect();
+    let first = Store::update(&profile.dir, repo, |store| {
+        if store
+            .pull
+            .as_ref()
+            .is_none_or(|open| open.number != pull.number)
+        {
+            return false;
+        }
+        store.pull = None;
+        store.reject(rejected.iter().cloned());
+        true
+    })?;
+    if !first {
+        return Ok(None);
+    }
+    for gone in &rejected {
+        audit(
+            profile,
+            repo,
+            by,
+            &line_of(&gone.lesson),
+            format!(
+                "development lesson {} of {} rejected: {why} ({})",
+                gone.lesson.id, repo.slug, pull.url
+            ),
+        );
+    }
+    let (n, url, slug) = (rejected.len(), &pull.url, &repo.slug);
+    Ok(Some(match merged {
+        None => format!(
+            "Lessons pull request {url} of {slug} closed without merging: its {} remembered as \
+             rejected",
+            plural(n, "lesson is", "lessons are")
+        ),
+        Some(_) => {
+            let mut text = format!(
+                "Lessons pull request {url} of {slug} merged: {} in its development skill now",
+                plural(pull.lessons.len() - n, "lesson is", "lessons are")
+            );
+            if n > 0 {
+                text += &format!(
+                    "; {} remembered as rejected: {}",
+                    plural(n, "is", "are"),
+                    if n == 1 {
+                        REMOVED
+                    } else {
+                        "their lines were removed in review"
+                    }
+                );
+            }
+            text
+        }
+    }))
+}
+
+/// `file` as `commit` of the clone at `clone` has it: empty when it hasn't the file.
+async fn file_at(clone: &Path, commit: &str, file: &str) -> Result<String> {
+    let at = format!("{commit}:{file}");
+    if git(clone, &["cat-file", "-e", &at]).await.is_err() {
+        return Ok(String::new());
+    }
+    git(clone, &["show", &at]).await
+}
+
+/// Which of `lessons`, whose lines a lessons pull request added to a development skill whose
+/// file said `before`, are in it as it merged (`after`): each whose line is a line `after` has
+/// and `before` hadn't, as it was or as the owner edited it. An edited line still cites the
+/// lesson's evidence (its pull request and round), or says most of what the lesson says
+/// ([`SAYS_MOST`]); each line is one lesson's, the likeliest's.
+fn kept_in(lessons: &[Lesson], before: &str, after: &str) -> Vec<bool> {
+    let old: HashSet<&str> = before.lines().map(str::trim).collect();
+    let added: Vec<&str> = after
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !old.contains(line))
+        .collect();
+    let mut pairs = Vec::new();
+    for (at, lesson) in lessons.iter().enumerate() {
+        let own = line_of(lesson);
+        for (on, line) in added.iter().enumerate() {
+            let said = says_of(line, &lesson.text);
+            let score = if *line == own {
+                300
+            } else if cites(line, lesson) {
+                200 + said
+            } else if said >= SAYS_MOST {
+                said
+            } else {
+                continue;
+            };
+            pairs.push((score, at, on));
+        }
+    }
+    pairs.sort_by_key(|&(score, at, on)| (std::cmp::Reverse(score), at, on));
+    let mut kept = vec![false; lessons.len()];
+    let mut taken = vec![false; added.len()];
+    for (_, at, on) in pairs {
+        if !kept[at] && !taken[on] {
+            kept[at] = true;
+            taken[on] = true;
+        }
+    }
+    kept
+}
+
+/// How much of `lesson`'s words `line` says, in percent.
+fn says_of(line: &str, lesson: &str) -> usize {
+    let own = words(lesson);
+    if own.is_empty() {
+        return 0;
+    }
+    let theirs = words(lesson_said(line));
+    own.iter().filter(|word| theirs.contains(*word)).count() * 100 / own.len()
+}
+
+/// Whether `line` cites one of `lesson`'s pieces of evidence: its pull request and round.
+fn cites(line: &str, lesson: &Lesson) -> bool {
+    lesson.evidence.iter().any(|cited| {
+        let piece = format!("#{} {}", cited.pull_request, cited.round);
+        line.match_indices(&piece).any(|(at, _)| {
+            line[at + piece.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| !next.is_alphanumeric() && next != '-')
+        })
+    })
+}
+
+/// Opens a lessons pull request for `repo` as `by` at `now`, when its lessons waiting are
+/// due: from its branch as GitHub has it now, a commit on a new `proofkin/lessons-…` branch
+/// that adds a line for each to the development skill's Lessons section (see
+/// [`with_lessons`]), and nothing else. A waiting lesson the skill says already, one its
+/// owner rejected before or one an earlier one says is forgotten first. The pull request is
+/// audited. What happened, in words; None when nothing is due.
+async fn propose(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    now: u64,
+) -> Result<Option<String>> {
+    let store = Store::read(&profile.dir, repo)?;
+    if store.off || store.pull.is_some() || !due(&store.lessons, now) {
+        return Ok(None);
+    }
+    let base = github.fetch(repo).await?;
+    let Some(skill) = development_skill(&repo.path, &base).await? else {
+        bail!(
+            "its {} keeps no development skill in {} to add lessons to",
+            repo.branch,
+            crate::repository_skills::DIR
+        );
+    };
+    let text = git(&repo.path, &["show", &format!("{base}:{}", skill.file)]).await?;
+    let (fresh, left_out) = deduplicated(&store.lessons, &text, &store.rejected);
+    if !left_out.is_empty() {
+        let gone: HashSet<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
+        Store::update(&profile.dir, repo, |store| {
+            store
+                .lessons
+                .retain(|lesson| !gone.contains(lesson.id.as_str()));
+        })?;
+    }
+    if !due(&fresh, now) {
+        return Ok(None);
+    }
+    let (content, chosen) = fitted(&text, &fresh);
+    if chosen.is_empty() {
+        bail!(
+            "{} is too long to add a lesson to: a skill may have at most {} KB",
+            skill.file,
+            crate::skills::MAX_SKILL_BYTES / 1024
+        );
+    }
+    let title = format!(
+        "Add {} to the skill {}",
+        plural(chosen.len(), "development lesson", "development lessons"),
+        skill.name
+    );
+    let commit = commit_file(profile, repo, &base, &skill.file, &content, &title).await?;
+    let branch = format!("{BRANCH}{now}");
+    github
+        .push(repo, &commit, &branch)
+        .await
+        .with_context(|| format!("pushing {branch}"))?;
+    let url = github
+        .open(repo, &branch, &title, &description(&skill.file, &chosen))
+        .await?;
+    let number = number_of(&url)
+        .with_context(|| format!("GitHub didn't say which pull request it opened: {url}"))?;
+    let ids: Vec<String> = chosen.iter().map(|lesson| lesson.id.clone()).collect();
+    let pull = LessonsPull {
+        number,
+        url: url.clone(),
+        branch: branch.clone(),
+        file: skill.file.clone(),
+        base,
+        at_unix: now,
+        lessons: chosen,
+    };
+    let n = pull.lessons.len();
+    Store::update(&profile.dir, repo, |store| {
+        store.lessons.retain(|lesson| !ids.contains(&lesson.id));
+        store.pull = Some(pull);
+    })?;
+    let mut origin = format!(
+        "development lessons pull request {url} of {} (branch {branch}, commit {}, file {}): \
+         lessons {}",
+        repo.slug,
+        commit.get(..12).unwrap_or(&commit),
+        skill.file,
+        ids.join(", ")
+    );
+    for (id, why) in &left_out {
+        origin += &format!("; lesson {id} left out: {why}");
+    }
+    audit(profile, repo, by, &content, origin);
+    Ok(Some(format!(
+        "Opened pull request {url}: it adds {} to {}'s development skill ({}), for its owner to \
+         review",
+        plural(n, "development lesson", "development lessons"),
+        repo.slug,
+        skill.file
+    )))
+}
+
+/// Of the lessons `waiting`, those a lessons pull request proposes to the development skill
+/// whose file says `text`: each that the skill doesn't say already, that its owner didn't
+/// reject before (`rejected`) and that no earlier one says; and the ids of those left out,
+/// with why.
+fn deduplicated(
+    waiting: &[Lesson],
+    text: &str,
+    rejected: &[Rejected],
+) -> (Vec<Lesson>, Vec<(String, &'static str)>) {
+    let mut fresh: Vec<Lesson> = Vec::new();
+    let mut left_out = Vec::new();
+    for lesson in waiting {
+        let why = if says(text, &lesson.text) {
+            Some(SAID)
+        } else if rejected
+            .iter()
+            .any(|gone| same(&gone.lesson.text, &lesson.text))
+        {
+            Some(super::REJECTED_BEFORE)
+        } else if fresh
+            .iter()
+            .any(|earlier| same(&earlier.text, &lesson.text))
+        {
+            Some(TWICE)
+        } else {
+            None
+        };
+        match why {
+            Some(why) => left_out.push((lesson.id.clone(), why)),
+            None => fresh.push(lesson.clone()),
+        }
+    }
+    (fresh, left_out)
+}
+
+/// The development skill whose file says `text` with as many of `fresh` (at most
+/// [`MAX_PER_PULL`]) as keep it within a skill's size, and those.
+fn fitted(text: &str, fresh: &[Lesson]) -> (String, Vec<Lesson>) {
+    let mut content = text.to_owned();
+    let mut chosen: Vec<Lesson> = Vec::new();
+    for lesson in fresh.iter().take(MAX_PER_PULL) {
+        let lines: Vec<String> = chosen.iter().chain([lesson]).map(line_of).collect();
+        let next = with_lessons(text, &lines);
+        if next.len() as u64 > crate::skills::MAX_SKILL_BYTES {
+            break;
+        }
+        chosen.push(lesson.clone());
+        content = next;
+    }
+    (content, chosen)
+}
+
+/// `text`, a development skill's file, with `lines` at the end of its Lessons section, which
+/// is added at its end when it has none. Its line endings stay as they are.
+fn with_lessons(text: &str, lines: &[String]) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut all: Vec<&str> = text.lines().collect();
+    let found = headings(&all);
+    let title = SECTION.trim_start_matches('#').trim();
+    let lessons = found.iter().position(|&(at, level)| {
+        level == 2
+            && all[at]
+                .trim()
+                .trim_matches('#')
+                .trim()
+                .eq_ignore_ascii_case(title)
+    });
+    let new = lines.iter().map(String::as_str);
+    match lessons {
+        Some(n) => {
+            let at = found[n].0;
+            let end = found[n + 1..]
+                .iter()
+                .find(|&&(_, level)| level <= 2)
+                .map_or(all.len(), |&(next, _)| next);
+            let mut insert = end;
+            while insert > at + 1 && all[insert - 1].trim().is_empty() {
+                insert -= 1;
+            }
+            let mut added = Vec::new();
+            if insert == at + 1 {
+                added.push("");
+            }
+            added.extend(new);
+            if all.get(insert).is_some_and(|next| !next.trim().is_empty()) {
+                added.push("");
+            }
+            all.splice(insert..insert, added);
+        }
+        None => {
+            while all.last().is_some_and(|last| last.trim().is_empty()) {
+                all.pop();
+            }
+            if !all.is_empty() {
+                all.push("");
+            }
+            all.extend([SECTION, ""]);
+            all.extend(new);
+        }
+    }
+    let mut out = all.join(newline);
+    out.push_str(newline);
+    out
+}
+
+/// The headings of a skill file's `lines`, after its front matter and outside its code
+/// blocks: each line's index and level.
+fn headings(lines: &[&str]) -> Vec<(usize, usize)> {
+    let opens = |line: &str| line.trim_start_matches('\u{feff}').trim_end() == "---";
+    let body = match lines.first() {
+        Some(first) if opens(first) => lines
+            .iter()
+            .skip(1)
+            .position(|line| line.trim_end() == "---")
+            .map_or(0, |close| close + 2),
+        _ => 0,
+    };
+    let mut fence: Option<&str> = None;
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate().skip(body) {
+        let trimmed = line.trim_start();
+        let mark = ["```", "~~~"]
+            .into_iter()
+            .find(|mark| trimmed.starts_with(mark));
+        match (fence, mark) {
+            (Some(open), Some(mark)) if open == mark => fence = None,
+            (Some(_), _) => {}
+            (None, Some(mark)) => fence = Some(mark),
+            (None, None) => {
+                let level = trimmed.chars().take_while(|&c| c == '#').count();
+                let heading = (1..=6).contains(&level)
+                    && line.len() - trimmed.len() <= 3
+                    && trimmed[level..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace);
+                if heading {
+                    found.push((at, level));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Commits `content` as `file` on commit `base` of `repo`'s clone, in a checkout of its own
+/// under the folder's worktrees, as a repository skill's pull request is (see
+/// [`crate::repo_skill::open_pull_request`]): the commit. The file is written with the line
+/// endings git checked it out with, so that only its lines change.
+async fn commit_file(
+    profile: &Profile,
+    repo: &Repo,
+    base: &str,
+    file: &str,
+    content: &str,
+    title: &str,
+) -> Result<String> {
+    let root = profile.worktrees_dir().join(&repo.name);
+    let checkout = Worktree::for_check(&repo.path, &root, base)
+        .await
+        .with_context(|| format!("checking out {}", repo.branch))?;
+    let path = checkout.path.join(file);
+    // Only the skill's own file: a link could point anywhere.
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        bail!("{file} isn't a file in the repository");
+    }
+    let checked_out = std::fs::read(&path).with_context(|| format!("reading {file}"))?;
+    let crlf = checked_out.windows(2).any(|pair| pair == b"\r\n");
+    let lf = content.replace("\r\n", "\n");
+    let written = if crlf { lf.replace('\n', "\r\n") } else { lf };
+    std::fs::write(&path, written).with_context(|| format!("writing {file}"))?;
+    let (commit, _) = checkout.commit(title).await?;
+    commit
+        .commit
+        .with_context(|| format!("{file} on {} says that already", repo.branch))
+}
+
+/// The number of the pull request at `url`.
+fn number_of(url: &str) -> Option<u64> {
+    let (_, number) = url.trim().trim_end_matches('/').rsplit_once("/pull/")?;
+    number.parse().ok().filter(|number| *number > 0)
+}
+
+/// The description of the lessons pull request that adds `lessons` to `file`, the
+/// repository's development skill.
+fn description(file: &str, lessons: &[Lesson]) -> String {
+    let pulls: BTreeSet<u64> = lessons
+        .iter()
+        .flat_map(|lesson| &lesson.evidence)
+        .map(|cited| cited.pull_request)
+        .collect();
+    let from: Vec<String> = pulls.iter().map(|number| format!("#{number}")).collect();
+    let them = if lessons.len() == 1 { "it" } else { "them" };
+    format!(
+        "This adds {} to `{file}`, this repository's development skill for Proofkin, in its \
+         `{SECTION}` section. The boss's model drew {them} from what merged pull requests ({}) \
+         had to learn by failing: their CI-fix rounds, their review rounds and the checks their \
+         plan's steps fixed between attempts. Each line cites its evidence: the pull request, \
+         the round and that round's commit.\n\n\
+         Review {them} as you review code: once merged, every model task in a folder of this \
+         repository follows this skill, whichever peer runs it. Edit a line to keep its lesson \
+         in your words, or remove it to reject the lesson. A lesson whose line you remove, and \
+         every lesson here if you close this pull request without merging it, is never \
+         proposed again.\n",
+        plural(lessons.len(), "development lesson", "development lessons"),
+        from.join(", ")
+    )
+}
+
+/// `n` and `one` or `many`, as `n` is 1 or not: "1 lesson is", "2 lessons are".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Records `origin`, what happened to `repo`'s development lessons, which `by` did, in
+/// `profile`'s audit, with the SHA-256 and length of the text it is about (a lessons pull
+/// request's skill file, a rejected lesson's line; none for a switch change), not the text.
+fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
+    let provider = crate::plan_draft::provider_for(profile, None).unwrap_or(Provider::Copilot);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    AuditLog::new(profile.audit_path()).record(&AuditEntry {
+        ts_ms,
+        peer: by.name.clone(),
+        peer_id: by.id.clone(),
+        task_id: 0,
+        provider,
+        share: repo.name.clone(),
+        access: None,
+        outcome: Outcome::Done,
+        duration_ms: 0,
+        prompt_sha256: sha256_hex(about.as_bytes()),
+        prompt_chars: about.chars().count(),
+        error: None,
+        origin: Some(origin),
+        team: false,
+        model: None,
+        fallback: None,
+        usage: None,
+        agent: None,
+        attempts: None,
+        checks: None,
+        workspace_processes: None,
+        refused_by: None,
+        approval_note: None,
+        automatic_merge: false,
+        account: None,
+        mcp: Vec::new(),
+        images: Vec::new(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+
+    use super::super::tests::{
+        FakeGithub, Gathering, LOG, answer, gathering, github, merged_run, run_git, told,
+    };
+    use super::super::{Observed, Thread, Trace, after_run, finish, lessons, merged_pulls};
+    use super::*;
+    use crate::factory::draft::tests::Scripted;
+    use crate::pulls::approvals::path_matches;
+    use crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE;
+
+    const SKILL: &str = ".proofkin/skills/app-dev.md";
+    const CENTS: &str =
+        "Sum totals in integer cents: floats round, and the totals tests compare exact amounts.";
+    const FIXTURES: &str = "Regenerate the report fixtures whenever the report's format \
+                            changes: the snapshot tests compare them byte for byte.";
+    const LOCK: &str =
+        "Commit Cargo.lock with every dependency change: CI builds with --locked and fails.";
+    const CLIPPY: &str =
+        "Run clippy with -D warnings before pushing: CI treats every warning as an error.";
+    const WINDOWS: &str =
+        "Build paths with Path::join, never with slashes: the Windows job fails on them.";
+    const TIMEOUT: &str =
+        "Give each network test a timeout of its own: one that hangs stalls the CI job.";
+
+    fn boss() -> By {
+        By {
+            name: "boss".into(),
+            id: "boss-id".into(),
+        }
+    }
+
+    fn owner() -> By {
+        By {
+            name: "alice".into(),
+            id: "alice-id".into(),
+        }
+    }
+
+    /// The boss gathers pull request `number` of acme/app, which merged as the clone's last
+    /// commit after a CI-fix round, and its model proposes `texts`, each citing that round;
+    /// then it tends the repository's lessons at `now`. What it noticed.
+    async fn learn(
+        g: &Gathering,
+        github: &FakeGithub,
+        number: u64,
+        texts: &[&str],
+        now: u64,
+    ) -> Vec<String> {
+        let trace = Trace::default();
+        let fixed = ["src/lib.rs".to_owned()];
+        let fact = Observed::ci_fix("test", LOG, &g.fix, &fixed);
+        told(&trace, "ship", Some(number), fact);
+        github.set(number, "MERGED", &g.merged);
+        let cites = json!([{ "pull_request": number, "round": "ci-1", "commit": &g.fix[..7] }]);
+        let proposed: Vec<Value> = texts
+            .iter()
+            .map(|text| json!({ "text": text, "evidence": cites }))
+            .collect();
+        let model = Scripted::new(&[answer(json!(proposed))]);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let pulls = merged_pulls(&g.plan, &run, &trace);
+        let notices = Mutex::new(Vec::new());
+        after_run(
+            Some(&model),
+            github,
+            &g.profile,
+            &pulls,
+            &run,
+            now,
+            &|line: String| notices.lock().unwrap().push(line),
+        )
+        .await
+        .unwrap();
+        notices.into_inner().unwrap()
+    }
+
+    /// The development skill as commit `commit` of the clone has it.
+    async fn skill_at(g: &Gathering, commit: &str) -> String {
+        run_git(&g.repo.path, &["show", &format!("{commit}:{SKILL}")]).await
+    }
+
+    /// Commits `text` as the development skill on the clone's branch, as a pull request that
+    /// merges there does: the commit.
+    async fn merge_skill(g: &Gathering, text: &str) -> String {
+        std::fs::write(g.repo.path.join(SKILL), format!("{text}\n")).unwrap();
+        run_git(&g.repo.path, &["add", "-A"]).await;
+        run_git(
+            &g.repo.path,
+            &["commit", "-q", "-m", "Merge pull request #31"],
+        )
+        .await;
+        run_git(&g.repo.path, &["rev-parse", "HEAD"]).await
+    }
+
+    /// Lesson `n`, waiting since `at_unix`, from pull request #20 + `n`.
+    fn waiting(n: u64, text: &str, at_unix: u64) -> Lesson {
+        Lesson {
+            id: format!("{n:016x}"),
+            text: text.to_owned(),
+            evidence: vec![Cited {
+                pull_request: 20 + n,
+                round: "ci-1".into(),
+                commit: "d4".repeat(20),
+            }],
+            run: "run-0".into(),
+            at_unix,
+        }
+    }
+
+    /// A week and an hour after `now`: lessons kept since `now` have waited a week.
+    fn week_after(now: u64) -> u64 {
+        now + WEEK + 3600
+    }
+
+    #[tokio::test]
+    async fn five_lessons_waiting_open_one_pull_request_that_changes_only_the_development_skill() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        // Three lessons wait: nothing is proposed yet.
+        let said = learn(&g, &github, 12, &[CENTS, FIXTURES, LOCK], now).await;
+        assert_eq!(
+            said,
+            ["Pull request #12 of acme/app: kept 3 development lessons for its development skill"]
+        );
+        assert!(github.opened().is_empty());
+        assert!(!github.calls().contains(&"fetched".to_owned()));
+
+        // Two more make five: one pull request proposes them all, from the repository's
+        // branch as GitHub has it now, on a new proofkin/lessons-… branch.
+        let said = learn(&g, &github, 13, &[CLIPPY, WINDOWS], now).await;
+        let opened = github.opened();
+        let [pull] = opened.as_slice() else {
+            panic!("one pull request: {opened:?}")
+        };
+        assert_eq!(
+            said,
+            [
+                "Pull request #13 of acme/app: kept 2 development lessons for its development \
+                 skill"
+                    .to_owned(),
+                format!(
+                    "Opened pull request {}: it adds 5 development lessons to acme/app's \
+                     development skill ({SKILL}), for its owner to review",
+                    pull.url
+                ),
+            ]
+        );
+        assert!(
+            pull.branch.starts_with("proofkin/lessons-"),
+            "{}",
+            pull.branch
+        );
+        assert_eq!(pull.title, "Add 5 development lessons to the skill app-dev");
+        let parent = run_git(&g.repo.path, &["rev-parse", &format!("{}^", pull.commit)]).await;
+        assert_eq!(parent, g.merged);
+
+        // It changes only the development skill: a path no peer approves, kept for people.
+        let range = format!("{}..{}", g.merged, pull.commit);
+        let changed = run_git(&g.repo.path, &["diff", "--name-only", &range]).await;
+        assert_eq!(changed, SKILL);
+        assert!(
+            DEFAULT_NEVER_APPROVE
+                .iter()
+                .any(|glob| path_matches(glob, &changed))
+        );
+        // A line for each lesson, with its evidence, in the Lessons section it adds.
+        let fix = &g.fix[..12];
+        let lines = [
+            (12, CENTS),
+            (12, FIXTURES),
+            (12, LOCK),
+            (13, CLIPPY),
+            (13, WINDOWS),
+        ]
+        .map(|(number, text)| format!("- {text} (evidence: #{number} ci-1 {fix})"));
+        assert_eq!(
+            skill_at(&g, &pull.commit).await,
+            format!(
+                "---\nname: app-dev\ndescription: How to change app\n---\n\
+                 Run `make test` before you finish.\n\n## Lessons\n\n{}",
+                lines.join("\n")
+            )
+        );
+        assert!(
+            pull.body
+                .starts_with(&format!("This adds 5 development lessons to `{SKILL}`")),
+            "{}",
+            pull.body
+        );
+        assert!(
+            pull.body.contains("pull requests (#12, #13)"),
+            "{}",
+            pull.body
+        );
+
+        // Its owner sees them in it, with its link, and none waits.
+        let listed = listing(&g.profile, &g.repo).unwrap();
+        let open = listed.pull_request.as_ref().map(|open| open.url.as_str());
+        assert_eq!(open, Some(pull.url.as_str()));
+        let states: Vec<_> = listed
+            .lessons
+            .iter()
+            .map(|lesson| (lesson.state, lesson.pull_request.as_deref()))
+            .collect();
+        assert_eq!(
+            states,
+            [(LessonState::InPullRequest, Some(pull.url.as_str())); 5]
+        );
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+
+        // While it is open, no other opens, even once a lesson has waited a week.
+        learn(&g, &github, 14, &[TIMEOUT], now).await;
+        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+            .await
+            .unwrap();
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(github.opened().len(), 1);
+        let left = lessons(&g.profile, &g.repo).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_lesson_whose_line_the_owner_removed_in_review_is_rejected_and_never_proposed_again()
+    {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        learn(&g, &github, 12, &[CENTS, FIXTURES, LOCK], now).await;
+        learn(&g, &github, 13, &[CLIPPY, WINDOWS], now).await;
+        let pull = github.opened()[0].clone();
+
+        // In review, the owner rewrites the first lesson's line, keeping its evidence, and
+        // removes the second's; then the pull request merges.
+        let edited = "Keep money in integer cents, never in floats.";
+        let proposed = skill_at(&g, &pull.commit).await;
+        let reviewed: Vec<String> = proposed
+            .lines()
+            .filter(|line| !line.contains(FIXTURES))
+            .map(|line| line.replace(CENTS, edited))
+            .collect();
+        let merged = merge_skill(&g, &reviewed.join("\n")).await;
+        github.set(31, "MERGED", &merged);
+        github.moved(&merged);
+        let said = tend(&github, &g.profile, &g.repo, &boss(), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {} of acme/app merged: 4 lessons are in its development \
+                 skill now; 1 is remembered as rejected: its line was removed in review",
+                pull.url
+            )]
+        );
+        // Only the removed one is left, rejected, with its evidence and why; the boss keeps
+        // no copy of those in the skill.
+        let listed = listing(&g.profile, &g.repo).unwrap();
+        assert!(listed.pull_request.is_none());
+        let [gone] = listed.lessons.as_slice() else {
+            panic!("one lesson: {:?}", listed.lessons)
+        };
+        assert_eq!(gone.state, LessonState::Rejected);
+        assert_eq!(gone.lesson.text, FIXTURES);
+        assert_eq!(gone.why.as_deref(), Some(REMOVED));
+        assert_eq!(gone.pull_request.as_deref(), Some(pull.url.as_str()));
+        assert_eq!(gone.lesson.evidence[0].pull_request, 12);
+        // Its rejection is audited by its id, without its text.
+        let rejection = format!(
+            "development lesson {} of acme/app rejected: {REMOVED} ({})",
+            gone.lesson.id, pull.url
+        );
+        let entries = g.audit();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.origin.as_deref() == Some(rejection.as_str()))
+            .expect("the rejection is audited");
+        assert!(!serde_json::to_string(entry).unwrap().contains("fixtures"));
+        assert_eq!(entry.prompt_sha256, sha256_hex(gone.line.as_bytes()));
+
+        // The model proposes it again from another pull request: it is refused.
+        let said = learn(&g, &github, 14, &[FIXTURES, TIMEOUT], now).await;
+        assert_eq!(
+            said,
+            ["Pull request #14 of acme/app: kept 1 development lesson for its development skill"]
+        );
+        let gathered = g.audit().last().unwrap().origin.clone().unwrap();
+        assert!(
+            gathered.contains("refused: its owner rejected it before"),
+            "{gathered}"
+        );
+        // A lesson waiting that says what it said all the same is left out once lessons are
+        // due: only the other is proposed, to the skill as it merged.
+        let alike = waiting(1, &FIXTURES.replace("whenever", "when"), now);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons.insert(0, alike)
+        })
+        .unwrap();
+        tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+            .await
+            .unwrap();
+        let opened = github.opened();
+        let [_, second] = opened.as_slice() else {
+            panic!("a second pull request: {opened:?}")
+        };
+        let skill = skill_at(&g, &second.commit).await;
+        assert!(skill.contains(TIMEOUT), "{skill}");
+        assert!(skill.contains(edited), "{skill}");
+        assert!(!skill.contains("Regenerate the report fixtures"), "{skill}");
+        let origin = g.audit().last().unwrap().origin.clone().unwrap();
+        assert!(
+            origin.ends_with("; lesson 0000000000000001 left out: its owner rejected it before"),
+            "{origin}"
+        );
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+
+        // Closed without merging, its lessons are all rejected.
+        github.set(32, "CLOSED", "");
+        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {} of acme/app closed without merging: its 1 lesson is \
+                 remembered as rejected",
+                second.url
+            )]
+        );
+        let listed = listing(&g.profile, &g.repo).unwrap();
+        let rejected: Vec<_> = listed
+            .lessons
+            .iter()
+            .map(|lesson| {
+                (
+                    lesson.state,
+                    lesson.lesson.text.as_str(),
+                    lesson.why.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rejected,
+            [
+                (LessonState::Rejected, TIMEOUT, Some(CLOSED)),
+                (LessonState::Rejected, FIXTURES, Some(REMOVED)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_lessons_off_a_merged_pull_request_leads_to_no_model_call_and_no_lessons() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        assert!(is_on(&g.profile, &g.repo).unwrap(), "on by default");
+        assert!(set_on(&g.profile, &g.repo, false, &owner(), "the command line").unwrap());
+        assert!(!set_on(&g.profile, &g.repo, false, &owner(), "the command line").unwrap());
+        assert!(!is_on(&g.profile, &g.repo).unwrap());
+        let fact = Observed::ci_fix("test", LOG, &g.fix, &[]);
+        told(&g.trace, "ship", Some(12), fact);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let model = Scripted::new(&[]);
+        let notices = Mutex::new(Vec::new());
+        let notice = |line: String| notices.lock().unwrap().push(line);
+
+        // As the run ends, nothing goes to GitHub or the model.
+        finish(Some(&model), &g.profile, &g.plan, &g.trace, &run, notice).await;
+        // Nor with GitHub at hand: the gathering stops before it asks either.
+        let github = github("MERGED", &g.merged);
+        let pulls = merged_pulls(&g.plan, &run, &g.trace);
+        after_run(
+            Some(&model),
+            &github,
+            &g.profile,
+            &pulls,
+            &run,
+            now,
+            &notice,
+        )
+        .await
+        .unwrap();
+        assert!(model.asked().is_empty());
+        assert!(github.calls().is_empty(), "{:?}", github.calls());
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+        assert!(notices.lock().unwrap().is_empty());
+        // Lessons waiting aren't proposed either, however long they wait.
+        let five: Vec<Lesson> = (0..5).map(|n| waiting(n, CLIPPY, now)).collect();
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons = five).unwrap();
+        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+            .await
+            .unwrap();
+        assert!(said.is_empty(), "{said:?}");
+        assert!(github.calls().is_empty(), "{:?}", github.calls());
+        // Turning them off is the audit's only entry.
+        let entries = g.audit();
+        let origins: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.origin.as_deref())
+            .collect();
+        assert_eq!(
+            origins,
+            [Some(
+                "development lessons of acme/app turned off by alice from the command line"
+            )]
+        );
+
+        // On again, the same pull request is gathered.
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons.clear()).unwrap();
+        assert!(set_on(&g.profile, &g.repo, true, &owner(), "the command line").unwrap());
+        let model = Scripted::new(&[answer(json!([]))]);
+        after_run(
+            Some(&model),
+            &github,
+            &g.profile,
+            &pulls,
+            &run,
+            now,
+            &notice,
+        )
+        .await
+        .unwrap();
+        assert_eq!(model.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_audit_of_a_lessons_pull_request_and_of_a_switch_change_holds_no_secret_or_thread()
+    {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let token = format!("ghp_{}", "Zx9".repeat(12));
+        // Pull request #12's CI-fix round failed on a log that holds a token, and its review
+        // round fixed a thread that holds one too.
+        let log = format!("error[E0425]: cannot find value `{token}` in this scope");
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            Observed::ci_fix("build", &log, &g.fix, &[]),
+        );
+        let review = "c2".repeat(20);
+        let said = format!("THREAD-TEXT: keep the deploy key {token} out of the code");
+        let thread = Thread::new("src/lib.rs:3", [said.as_str()]);
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            Observed::review(vec![thread], &review, &[]),
+        );
+        github.set(12, "MERGED", &g.merged);
+        let cites = |round: &str, commit: &str| json!([{ "pull_request": 12, "round": round, "commit": &commit[..7] }]);
+        let model = Scripted::new(&[answer(json!([
+            { "text": format!("Never paste a token such as {token} in the code: CI scans pushes."),
+              "evidence": cites("ci-1", &g.fix) },
+            { "text": "Declare a value before a test uses it: the CI build fails on a missing name.",
+              "evidence": cites("ci-1", &g.fix) },
+            { "text": "Name helpers after what they compute, as review asks of every change.",
+              "evidence": cites("review-1", &review) },
+        ]))]);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let pulls = merged_pulls(&g.plan, &run, &g.trace);
+        after_run(
+            Some(&model),
+            &github,
+            &g.profile,
+            &pulls,
+            &run,
+            now,
+            &|_: String| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 3);
+        // Two more make five: the lessons pull request opens. Then its owner turns lessons off.
+        learn(&g, &github, 13, &[CLIPPY, WINDOWS], now).await;
+        let opened = github.opened();
+        let [pull] = opened.as_slice() else {
+            panic!("one pull request: {opened:?}")
+        };
+        assert!(set_on(&g.profile, &g.repo, false, &owner(), "the web UI").unwrap());
+
+        let entries = g.audit();
+        let proposed = entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .origin
+                    .as_deref()
+                    .is_some_and(|origin| origin.starts_with("development lessons pull request"))
+            })
+            .expect("the lessons pull request is audited");
+        let ids: Vec<String> = listing(&g.profile, &g.repo)
+            .unwrap()
+            .lessons
+            .into_iter()
+            .map(|listed| listed.lesson.id)
+            .collect();
+        assert_eq!(
+            proposed.origin,
+            Some(format!(
+                "development lessons pull request {} of acme/app (branch {}, commit {}, file \
+                 {SKILL}): lessons {}",
+                pull.url,
+                pull.branch,
+                &pull.commit[..12],
+                ids.join(", ")
+            ))
+        );
+        let file = super::super::git(&g.repo.path, &["show", &format!("{}:{SKILL}", pull.commit)])
+            .await
+            .unwrap();
+        assert_eq!(proposed.prompt_sha256, sha256_hex(file.as_bytes()));
+        assert_eq!(
+            (proposed.peer.as_str(), proposed.peer_id.as_str()),
+            ("boss", "boss-id")
+        );
+        let switched = entries.last().unwrap();
+        assert_eq!(
+            switched.origin.as_deref(),
+            Some("development lessons of acme/app turned off by alice from the web UI")
+        );
+        assert_eq!(
+            (switched.peer.as_str(), switched.peer_id.as_str()),
+            ("alice", "alice-id")
+        );
+        for entry in [proposed, switched] {
+            let written = serde_json::to_string(entry).unwrap();
+            for hidden in [
+                token.as_str(),
+                "REDACTED",
+                "THREAD-TEXT",
+                "deploy key",
+                "Never paste",
+                "Declare a value",
+                "Name helpers",
+                CLIPPY,
+            ] {
+                assert!(!written.contains(hidden), "{hidden} in {written}");
+            }
+        }
+        // The pull request holds no secret either: the lesson's token is redacted.
+        assert!(!file.contains(&token) && file.contains("[REDACTED:github-token]"));
+        assert!(!pull.body.contains(&token));
+    }
+
+    #[test]
+    fn lessons_go_at_the_end_of_the_lessons_section_or_a_new_one_keeping_line_endings() {
+        let lines = ["- One. (evidence: #1 ci-1)".to_owned()];
+        // A section of its own, after the skill's last line.
+        assert_eq!(
+            with_lessons("---\nname: x\n---\nRun it.\n\n\n", &lines),
+            "---\nname: x\n---\nRun it.\n\n## Lessons\n\n- One. (evidence: #1 ci-1)\n"
+        );
+        // At the end of the section the skill has, before the next one; a heading in a code
+        // block isn't one.
+        let skill = "## Lessons\r\n\r\n- Old.\r\n```sh\r\n## not a heading\r\n```\r\n\r\n\
+                     ## Layout\r\nsrc/\r\n";
+        assert_eq!(
+            with_lessons(skill, &lines),
+            "## Lessons\r\n\r\n- Old.\r\n```sh\r\n## not a heading\r\n```\r\n\
+             - One. (evidence: #1 ci-1)\r\n\r\n## Layout\r\nsrc/\r\n"
+        );
+        // An empty one gets a blank line on each side.
+        assert_eq!(
+            with_lessons("## lessons\n## Layout\n", &lines),
+            "## lessons\n\n- One. (evidence: #1 ci-1)\n\n## Layout\n"
+        );
+    }
+}

@@ -19,7 +19,7 @@ use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
 use proofkin::peer_usage::{Caps, UsageBook};
-use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan, run_plan_with};
+use proofkin::plan::{Plan, RunContext, SquadStore, StepState, TimedOut, run_plan, run_plan_with};
 use proofkin::protocol::{
     ActivityCheck, ActivityCheckStatus, FolderTasks, Origin, Phase, Progress,
 };
@@ -6683,6 +6683,11 @@ async fn an_idea_on_a_squad_runs_stage_one_to_its_pull_request_and_stage_two_on_
     let mut owner = Node::new("owner");
     mutual(&mut office, &mut owner);
     mutual(&mut laptop, &mut owner);
+    // The squad's members are the owner's own: the spec a stage saves starts as the owner's own
+    // topic (#1551), and a later stage's steps take it to them without a sharing approval.
+    for peer in owner.trust.peers.iter_mut() {
+        peer.own = true;
+    }
     let check = exists_check("README.md");
     let checks = [("test", check.clone()), ("lint", check)]
         .map(|(name, command)| (name.to_owned(), command))
@@ -8215,6 +8220,7 @@ async fn a_failed_step_runs_again_on_another_peer_than_the_plan_named() {
     let on = |place: &str| {
         let again = GoOn::Again {
             on: Some(place.to_owned()),
+            timeout: None,
         };
         Ask {
             steps: [("review".to_owned(), again)].into(),
@@ -15216,7 +15222,8 @@ fn the_cli_sets_a_peers_caps_and_shows_what_its_tasks_used() {
     );
 }
 
-/// `timeout=` cancels a step that takes too long (on its peer too).
+/// `timeout=` cancels a step that takes too long (on its peer too). Only the time its task runs
+/// counts (#1629): it says how long it ran, and how long it had waited.
 #[tokio::test]
 async fn steps_that_take_longer_than_their_timeout_are_cancelled() {
     let worker = Node::new("worker").serving(vec![Provider::Copilot]);
@@ -15233,13 +15240,66 @@ async fn steps_that_take_longer_than_their_timeout_are_cancelled() {
     )
     .await
     .unwrap();
+    let StepState::Failed { error, .. } = &states["slowpoke"] else {
+        panic!("{:?}", states["slowpoke"]);
+    };
     assert!(
-        matches!(&states["slowpoke"], StepState::Failed { error, .. } if error == "cancelled: it took longer than its timeout=1s"),
-        "{:?}",
-        states["slowpoke"]
+        error.starts_with(
+            "cancelled: it took longer than its timeout=1s: it ran 1 s and had waited "
+        ),
+        "{error}"
     );
     assert!(matches!(&states["next"], StepState::Skipped { .. }));
     wait_stopped(&stopped, 1).await;
+}
+
+/// Issue #1629, through a run: a step's `timeout=` leaves out the time it waits in its
+/// worker's queue for a free slot. Two tasks that never end take both of the worker's slots,
+/// so two steps with `timeout=5s` wait there 6 s. Then the one its model answers at once is
+/// done, not cancelled, and the one that hangs is cancelled once it has run its 5 s, saying
+/// it had waited. Were the wait counted, both would be cancelled in the queue.
+#[tokio::test]
+async fn a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slot() {
+    let worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let stopped = worker.stopped.clone();
+    let (boss, workers) = boss_with(vec![worker]).await;
+    let hang = || LlmTask::new(Provider::Copilot, "hang");
+    let busy: Vec<_> = (0..2)
+        .map(|_| boss.send_task(workers[0].id(), hang(), None).unwrap())
+        .collect();
+    wait_until(|| boss.peers()[0].load.is_some_and(|l| l.running == 2)).await;
+    let plan = Plan::parse(
+        "quick @worker timeout=5s answer at once\n\
+         stuck @worker timeout=5s hang",
+    )
+    .unwrap();
+    let squads = SquadStore::default();
+    let freed = async {
+        wait_until(|| boss.peers()[0].load.is_some_and(|l| l.queued == 2)).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        drop(busy);
+    };
+    let (states, ()) = timeout(wait(), async {
+        tokio::join!(run_plan(&boss, &squads, &plan, |_, _| {}), freed)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["quick"], StepState::Done { .. }),
+        "{:?}",
+        states["quick"]
+    );
+    let StepState::Failed { error, .. } = &states["stuck"] else {
+        panic!("{:?}", states["stuck"]);
+    };
+    let cancelled = TimedOut::of_error(error).expect(error);
+    assert_eq!(cancelled.timeout, 5, "{error}");
+    assert!(
+        cancelled.ran >= Some(5) && cancelled.waited >= Some(5),
+        "{error}"
+    );
+    // The two tasks that held the slots, and the one its timeout cancelled.
+    wait_stopped(&stopped, 3).await;
 }
 
 /// A team step hands work down a level: the lead's agent runs its team plan on its

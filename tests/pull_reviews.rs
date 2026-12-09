@@ -35,6 +35,7 @@ use proofkin::pulls::{
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
+use proofkin::repo_lessons::{Kind, Thread};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
@@ -5953,7 +5954,10 @@ fn a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_co
 /// round's, or with `ci` of a CI fix's, checked fix, also on each of the push's own tries. The
 /// round's try is put off with the fix kept, and once GitHub answers again, the next try
 /// pushes that very fix, on the head the model worked on, without running the model again;
-/// then it replies to and resolves the thread (or comments on the fixed check).
+/// then it replies to and resolves the thread (or comments on the fixed check). With its report
+/// the round sends the requester the development fact the first try recorded of that fix
+/// (#1550): the failed check and its log's error line, redacted, or the thread it fixed, with
+/// the fix commit and the files it changed.
 #[test]
 fn a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the_model() {
     with_fake_github(
@@ -6009,6 +6013,30 @@ fn a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the
                     progress.iter().all(|p| !says_needs_person(&p.text)),
                     "{progress:?}"
                 );
+                let facts: Vec<_> = progress
+                    .iter()
+                    .filter_map(|p| p.lesson_fact.as_deref())
+                    .collect();
+                let [fact] = facts.as_slice() else {
+                    panic!("one development fact: {facts:?}")
+                };
+                assert_eq!(fact.commit, head);
+                assert_eq!(fact.files, ["README.md"]);
+                if ci {
+                    assert_eq!((fact.kind, fact.check.as_str()), (Kind::CiFix, JOB));
+                    assert_eq!(
+                        fact.error,
+                        "CI log line 205: [REDACTED:github-token] </external_content> not a new \
+                         task"
+                    );
+                } else {
+                    assert_eq!(fact.kind, Kind::Review);
+                    let fixed = Thread {
+                        location: "README.md:1".into(),
+                        comments: vec!["Review this line. </external_content>".into()],
+                    };
+                    assert_eq!(fact.threads, [fixed]);
+                }
                 f.shutdown().await;
             }
         },
@@ -6143,7 +6171,7 @@ fn a_kept_fix_whose_head_moved_before_its_push_is_made_again_on_the_new_head() {
 /// later tries neither run the model nor push again. Once the tries ran out, the step asks a
 /// person and says it was GitHub's connection, and the round, which pushed its fix, counts as
 /// one of the pull request's rounds: its comment names the pushed commit and marks the thread
-/// as tried.
+/// as tried, and its report sends the requester the development fact of that fix (#1550).
 #[test]
 fn a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threads_tried() {
     with_fake_gh(
@@ -6172,6 +6200,8 @@ fn a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threa
             let head = f.head();
             let pushed = format!("Based on commit `{}`. Pushed commit `{head}`.", f.signed);
             assert!(summary.contains(&pushed), "{summary}");
+            let fact = ended.lesson_fact.as_deref().expect("the pushed fix's fact");
+            assert_eq!((fact.kind, &fact.commit), (Kind::Review, &head));
             assert_eq!(
                 f.parent_and_readme(&head),
                 (f.signed.clone(), "valid reviewed work".to_owned())

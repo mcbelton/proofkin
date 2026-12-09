@@ -475,6 +475,53 @@ impl MergedPullRequest {
     }
 }
 
+/// Where a pull request stands, as GitHub says (see [`pull_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PullOutcome {
+    Open,
+    /// It merged, as this commit.
+    Merged(String),
+    /// It closed without being merged.
+    Closed,
+}
+
+/// Whether pull request `number` of `slug` is open, merged (and as which commit), or closed
+/// without being merged, as GitHub says.
+pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Result<PullOutcome> {
+    let (owner, name) = slug
+        .split_once('/')
+        .with_context(|| format!("{slug} isn't owner/name"))?;
+    let data = reviews::confirmed(
+        api.graphql(
+            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state mergeCommit { oid } } } }",
+            json!({ "owner": owner, "name": name, "number": number }),
+        )
+        .await?,
+    )?;
+    let pr = &data["repository"]["pullRequest"];
+    match pr["state"].as_str() {
+        Some("MERGED") => {}
+        Some("CLOSED") => return Ok(PullOutcome::Closed),
+        Some(_) => return Ok(PullOutcome::Open),
+        None => bail!("GitHub didn't say whether pull request #{number} of {slug} merged"),
+    }
+    let oid = pr["mergeCommit"]["oid"]
+        .as_str()
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit()))
+        .context("GitHub didn't say which commit the pull request merged as")?;
+    Ok(PullOutcome::Merged(oid.to_owned()))
+}
+
+/// The commit pull request `number` of `slug` merged as, once GitHub says it merged; none
+/// while it is open, or once it closed without being merged. Development lessons are gathered
+/// only from a merged pull request (#1550).
+pub(crate) async fn merge_commit(api: &dyn Api, slug: &str, number: u64) -> Result<Option<String>> {
+    Ok(match pull_outcome(api, slug, number).await? {
+        PullOutcome::Merged(commit) => Some(commit),
+        PullOutcome::Open | PullOutcome::Closed => None,
+    })
+}
+
 /// What a head's checks say about merging it (see [`checks_verdict`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChecksVerdict {

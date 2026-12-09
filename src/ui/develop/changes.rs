@@ -239,8 +239,14 @@ impl Change {
                     )
                 })?;
                 for (step, go_on) in &ask.steps {
-                    if let crate::resume::GoOn::Again { on: Some(on) } = go_on {
-                        crate::resume::parse_on(on).with_context(|| format!("step {step}"))?;
+                    if let crate::resume::GoOn::Again { on, timeout } = go_on {
+                        if let Some(on) = on {
+                            crate::resume::parse_on(on).with_context(|| format!("step {step}"))?;
+                        }
+                        if let Some(timeout) = timeout {
+                            crate::plan::parse_timeout(timeout)
+                                .with_context(|| format!("step {step}"))?;
+                        }
                     }
                 }
                 if note.is_some_and(|n| n.chars().count() > crate::resume::MAX_NOTE) {
@@ -290,10 +296,15 @@ impl Change {
                     .steps
                     .iter()
                     .map(|(step, go_on)| match go_on {
-                        crate::resume::GoOn::Again { on: Some(on) } => {
-                            format!("step {step} again on {on}")
+                        crate::resume::GoOn::Again { on, timeout } => {
+                            let on = on.as_ref().map(|on| format!(" on {on}"));
+                            let timeout = timeout.as_ref().map(|t| format!(" with timeout={t}"));
+                            format!(
+                                "step {step} again{}{}",
+                                on.unwrap_or_default(),
+                                timeout.unwrap_or_default()
+                            )
                         }
-                        crate::resume::GoOn::Again { on: None } => format!("step {step} again"),
                         crate::resume::GoOn::SendBack => {
                             format!("step {step} sending its work back")
                         }

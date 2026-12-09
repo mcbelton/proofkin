@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "STEP-TIMEOUT-1629-1",
+      "area": "plans",
+      "claim": "A step's timeout= counts only the time its task runs (issue #1629): the time it waits at its member before its task starts (queued there for a free slot, its machine or a free folder, or waiting for its peer to come back) doesn't count, as the time the plan or the step is paused doesn't. Its clock starts when the member says it started the task, and stops while the member says the step waits again; a dropped connection changes nothing. A step with timeout=1h that waits 50 minutes for a free slot and then runs 20 isn't cancelled; one that runs more than an hour after it starts is cancelled then, as before, its task cancelled on its peer. Each member a step goes to has a clock of its own: a step moved while it runs counts only the time it ran on the member it moved to.",
+      "tests": [
+        "lib::plan::step_clock::a_1h_timeout_counts_only_the_time_its_step_runs_not_its_50_minutes_in_a_queue",
+        "lib::plan::step_clock::a_step_moved_while_running_starts_its_clock_again_on_the_new_member",
+        "lib::plan::step_clock::a_pause_still_stops_the_clock_of_a_step_whose_task_runs",
+        "agents::steps_that_take_longer_than_their_timeout_are_cancelled",
+        "agents::a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slot"
+      ]
+    },
+    {
+      "id": "STEP-TIMEOUT-1629-2",
+      "area": "plans",
+      "claim": "Once a step's task runs, its card says how much of its timeout it has used (its progress's timeout: the seconds it ran, its timeout, and the words, such as \"ran 16 min of its 1 h\"), and still does while it waits again; the boss says it anew as the clock goes. Work the boss does itself (a sign-off, an availability step, a pull request it follows) counts from its start. A step its timeout cancelled says how long it ran and had waited, such as \"cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 50 min\" (issue #1629).",
+      "tests": [
+        "lib::plan::step_clock::a_steps_card_says_what_it_used_of_its_timeout_and_its_cancellation_how_long_it_ran"
+      ]
+    },
+    {
+      "id": "STEP-TIMEOUT-1629-3",
+      "area": "plans",
+      "claim": "Resuming a run may give a failed step another timeout (issue #1629): a step that runs again takes timeout, written as the plan's timeout= (s, m, h or d; at most 7 days; an availability step takes none), as POST /api/runs/{id}/resume's {\"how\":\"again\",\"timeout\":\"2h\"} or a lead session's resume_run; the resumed step runs with it, after a restart too, and a later resume of its run keeps it. A timeout the plan's timeout= refuses is refused, naming the step. What the Resume… dialog reads of a stopped run gives each failed step its timeout as it ran and, when its timeout cancelled it, how long it ran and had waited.",
+      "tests": [
+        "lib::resume::a_step_its_timeout_cancelled_runs_again_with_the_timeout_its_resume_gives"
+      ]
+    }
+  ]
+}

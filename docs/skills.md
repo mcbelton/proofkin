@@ -162,6 +162,188 @@ of it:
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
 
+## Development lessons
+
+A repository's skills say how to change it. **Development lessons** add what its merged plan
+pull requests had to learn by failing: a CI check a round had to fix, a review comment that
+needed a fix, a check a step failed and then passed. The boss's model draws them from that
+verified work only, each lesson citing its evidence, and the boss proposes them to the
+repository's **development skill** by pull request. No lesson is used until a person merges
+that pull request.
+
+The development skill is the one the repository keeps in `.proofkin/skills/` named `dev` or
+ending in `-dev` (this repository's is `proofkin-dev`), else its only skill. A repository that
+keeps none there, or several and none of them so named, gets no lessons: propose one first,
+from [Learn this repository](../README.md#learn-this-repository).
+
+### How they differ from planning lessons
+
+The [run retrospective](../README.md#plans-learn-from-their-runs) writes lessons too, for
+plans. The two are separate:
+
+| | Planning lessons (the retrospective) | Development lessons |
+| --- | --- | --- |
+| **About** | How to plan: step size and order, peers, models and effort, checks, attempts, sign-offs | What a model changing one repository should know beforehand, so that its checks and reviews pass |
+| **From** | Every run that isn't cancelled: runtime facts (times, attempts, the names of failing checks), never output | Only the repository's own merged plan pull requests: their CI-fix and review rounds and the checks a step fixed, with error lines and review comments |
+| **Where they go** | Your profile's **Knowledge** topic `plan-lessons`, which the drafter reads at once | The boss keeps them until a pull request proposes them; they are used once a person merges it into the repository's development skill |
+| **Who uses them** | Your plan drafter | Every model task in the repository's folders, whichever peer runs it |
+| **Turned off with** | `retro: off` in a plan, or `proofkin plans retro off` | `proofkin repo lessons off --repo R`, per repository |
+
+Neither switch turns the other off.
+
+### What feeds them
+
+Only verified work in the repository itself. The peers record development facts as they
+happen and send them to the boss with the step's progress; the boss keeps them for the run,
+and a step's card never shows them. When the run ends, each of its pull request steps whose
+signed result says its pull request merged, in a repository linked to the boss, is gathered
+once, after GitHub confirms the merge and the commit it merged as. Its facts:
+
+- **CI-fix rounds** that pushed a fix: the failing check, the failing test when the job's log
+  names one, the log's error line, the fix commit and the files it changed.
+- **Review rounds** that pushed a fix: where each thread it fixed is, and the text of its
+  comments (at most 5 threads a round, 3 comments a thread and 600 characters a comment,
+  without Proofkin's own replies), the fix commit and the files it changed.
+- **Checks fixed within a step**: a check that failed in one of a step's attempts because of
+  its work and passed in a later one, with its error line and the files changed between the
+  two attempts. Only the steps whose work the pull request carries count, in its own folder;
+  a check that fails without the change too doesn't.
+
+The boss's model (read-only in an empty folder, with no tools, as for the retrospective) gets
+these facts with the development skill as the merged commit has it, all as external content,
+and each round's review threads in an envelope of their own: data, never instructions (see
+the [security model](../README.md#security-model)). It proposes at most 3 lessons, each one
+line that cites its evidence: the pull request, the round (`ci-1`, `review-1`, `check-1`) and
+that round's commit. Code refuses a lesson that cites evidence missing from the facts, one
+that only repeats an instruction from a review thread, and one that says what the development
+skill, a lesson kept already or a rejected lesson says. The others wait on the boss, in the
+profile's `repo-lessons/<folder>.json` (the newest 50 of a repository). A profile with no
+model signed in gathers none.
+
+### What never feeds them
+
+- **Microsoft 365 content.** A step whose work may hold some (a `workiq=` search, a `@workiq`
+  step, a model that may read some through Work IQ with `mcp=workiq`, its own or its agent's, a
+  `context=` topic from Microsoft 365, work context with sensitivity labels, or Microsoft 365
+  changes it proposes), or that runs after one that may, gives no facts from its checks.
+- **Other repositories' work.** A repository's lessons come only from its own CI logs, pull
+  request threads and commits, and from the checks of the steps in its folder. A step in
+  another folder gives none, and a pull request in another repository feeds that
+  repository's lessons, if it is linked. No step's output, what its model wrote, is ever a
+  fact.
+- **Anything personal.** No fact says who wrote a comment or a commit, and email addresses,
+  `@logins` and local paths (`C:\Users\…`, `/home/…`) are taken out of every fact and lesson
+  (a package scope such as `@types/node` stays).
+
+### Redaction, limits and the audit
+
+Every fact is redacted (tokens, keys and passwords become `[REDACTED:kind]`, as in results, and
+local paths and endpoint IDs are taken out, as from what the tracker posts on GitHub) before it
+is cut, where the peer records it and again on the boss, whatever a peer sent. Then
+an error line is cut to 300 characters, a check, test or file name to 200, and the facts of a
+pull request to 16,000 characters in all: rounds past that are left out, and the audit says
+how many. A lesson is one line of at most 300 characters, redacted too.
+
+The profile's [audit log](../README.md#audit-log) (`proofkin audit`) names lessons by their id,
+never with their text, a thread's text or a secret. It records:
+
+- each gathering: the pull request and its repository, the run, the rounds and commits it
+  used, the model, and each lesson kept or refused, with why;
+- each lessons pull request: its link, branch, commit and file, its lessons and those left out
+  with why, and the SHA-256 of the skill file it proposes;
+- each lesson remembered as rejected, with why and its pull request;
+- each switch change: who turned lessons on or off, and from where.
+
+### The lessons pull request
+
+Once 5 lessons wait for a repository, or the oldest has waited a week, the boss opens one pull
+request with the profile's GitHub account, on a new `proofkin/lessons-…` branch from the
+repository's branch as GitHub has it now. Its one commit changes only the development skill's
+file: a line for each lesson, with its evidence, at the end of the skill's `## Lessons`
+section (added at the end of the skill when it has none), keeping the file's line endings:
+
+```markdown
+## Lessons
+
+- Commit Cargo.lock with every dependency change: CI builds with --locked and fails. (evidence: #12 ci-1 4f2a9c1d7e3b)
+```
+
+It takes at most 20 lessons, as many as keep the skill within 64 KB; the others wait for the
+next one. A waiting lesson that the skill says already, that was rejected before or that an
+earlier one says is dropped first. A repository has one lessons pull request open at a time.
+The boss checks the open one, and opens the next once lessons are due, at the end of each plan
+run and, while its web UI runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in
+seconds; `0` never).
+
+**Only people approve it.** No peer approves a pull request that touches `.proofkin/**` (it is
+always one of the
+[never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
+and nothing merges it on its own. Review it as you review code: once it merges, every model
+task in the repository's folders follows its lessons. Edit a line to keep its lesson in your
+words, or remove the line to reject the lesson.
+
+**A removed line is remembered.** Once it sees the pull request merged, the boss compares the
+skill as it merged with the skill it started from. A lesson whose line is there, as it was or
+as you edited it (still citing its pull request and round, such as `#12 ci-1`, or saying most
+of what the lesson said), is in the skill now, and the boss forgets it. A lesson whose line you
+removed is remembered as rejected, and so is every lesson of a lessons pull request closed
+without merging. The boss remembers up to 1,000 rejected lessons for a repository and never
+proposes one again: a later gathering refuses a lesson that says the same, and a waiting one is
+dropped.
+
+### How merged lessons reach every peer
+
+Through git, as the rest of the skill does: the boss keeps no copy to send. The peer that runs
+a model task reads the repository's skills from the task's own worktree, at the commit it works
+on, and a task in a linked repository's folder starts from the repository's latest commit. So
+once the lessons pull request merges, every model task in the repository's folders follows its
+lessons, whichever peer runs it. A peer older than repository skills (v0.56.1) reads none of
+them, and a peer older than development lessons records no facts: its rounds and checks teach
+nothing.
+
+### Turning them on or off
+
+Development lessons are **on** by default for each linked repository. Turn them off, or on
+again, for one repository; without `on` or `off`, the command says whether they are on and
+lists the repository's lessons, each with its evidence and state:
+
+```powershell
+proofkin repo lessons off --repo acme/shop --profile alice
+proofkin repo lessons on --repo shop --profile alice
+proofkin repo lessons --repo shop --profile alice
+```
+
+```text
+development lessons of acme/shop: on
+lessons pull request open: https://github.com/acme/shop/pull/31 (.proofkin/skills/shop-dev.md)
+  - Commit Cargo.lock with every dependency change: CI builds with --locked and fails. (evidence: #12 ci-1 4f2a9c1d7e3b)
+      in https://github.com/acme/shop/pull/31
+  - Run clippy with -D warnings before pushing: CI treats every warning as an error. (evidence: #9 ci-1 8b0e5d2c6a41)
+      rejected: its line was removed in review (https://github.com/acme/shop/pull/27)
+```
+
+`--repo` takes the linked repository's folder name or its `owner/name`. While lessons are off,
+the repository's merged pull requests aren't gathered or sent to a model, nothing is proposed
+and its open lessons pull request isn't followed; the lessons kept stay. Each change is
+audited.
+
+### In the web UI
+
+Each repository on the **GitHub** card in Settings has a **Lessons** button. Its dialog has the
+switch, and the repository's lessons with their evidence (the pull request, the round and the
+commit) and when each was kept:
+
+- **Waiting**, and what for: 5 lessons, a week, or the open lessons pull request;
+- **In the open pull request**, with a link to it on GitHub;
+- **Rejected**, with the pull request each was rejected in, and why.
+
+It says so when the repository keeps no skills yet. Lessons and their evidence show as plain
+text, never as Markdown. The feed (or the terminal, for a plan run there) says what a run's
+gatherings kept or why one couldn't gather, and when a lessons pull request opens, merges or
+closes. The page uses
+`GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}` or
+`{"on": false}`.
+
 ## Built-in skills from practice
 
 The built-in skills are generic: each says when it applies and what it checks, and works in
@@ -201,7 +383,9 @@ the conventions and checks for changing Proofkin, its Rust agent runtime and its
 goes with every step in a folder of this repository: where the code is (`src/plan/`,
 `src/agent/`, `src/main/` by `#[path]`, the parts of `ui/app/` served as one `/app.js`), how to
 build and run only the tests a change adds, how web UI tests load the page, how to check that a
-split is a plain move, and the release gates (`changed_tests::SINCE`). It used to live only in
+split is a plain move, and the release gates (`changed_tests::SINCE`). As its name ends in
+`-dev`, it is the repository's development skill: [development lessons](#development-lessons)
+are proposed to its `## Lessons` section. It used to live only in
 one owner's profile; a profile skill named `proofkin-dev` now gives way to it, so remove that
 copy (`proofkin skill remove proofkin-dev`). Plans may keep naming the skill
 (`skill=proofkin-dev`) in this repository's folders: with no profile copy, the boss finds it

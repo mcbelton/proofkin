@@ -17213,6 +17213,31 @@ fn the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on()
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step's timeout in the web UI, now that only the time its task runs counts (#1629): a
+/// running step's card says how much of its timeout it has used ("ran 16 min of its 1 h"), and
+/// still does queued again; a step its timeout cancelled says how long it ran and had waited.
+/// The Resume… dialog says that of such a step, and offers it a new timeout written as the
+/// plan's timeout=, beside the one it ran with: resuming with one asks
+/// {"how":"again","timeout":…} (with its new place too), without one as before. Sending its
+/// work back takes none, a refusal shows in the agent's words keeping what was typed, and
+/// other failures are offered none. The cases (tests/step_timeout.test.cjs) run in node on
+/// the small fake page of tests/fake-page.cjs.
+#[test]
+fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_timeout.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step timeout tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A stopped run offers Resume… on its plan's card in Tasks and in its evidence run, whose
 /// line also links the run it resumes and the runs that resume it. The dialog lists what
 /// resuming reuses and runs, then each failed step's choice and a note, labelled above and
@@ -27359,6 +27384,30 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #1550: the GitHub card's Lessons on a linked repository shows its development lessons
+/// as GET /api/repos/{name}/lessons answers: those waiting (and what they wait for), those in
+/// the open lessons pull request, linked to it in a new tab, and those rejected (where and
+/// why, linked only when its address is a web address), each with its evidence (pull request,
+/// round and commit). Lesson text and evidence show as plain text, never markup or Markdown.
+/// The switch, named by its setting, reads out its state, why and what each choice does; it
+/// sends PUT with the other state, says "Saving…" while disabled, shows a refusal inline in
+/// the server's words keeping its state, and a toast once the dialog is closed. Loading says
+/// so, a failed load shows the server's words, an empty list says what fills it, and Escape
+/// or Close goes back to the button (tests/repo_lessons.test.cjs, run in node).
+#[test]
+fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_lessons.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the development lessons tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1396: Connect a repository in the web UI. A URL's accounts are the ones the agent
 /// offers for its host (a host it doesn't take is refused inline, in the server's words), with the
 /// account the repository keeps offered first; a submit before they show connects nothing. The
@@ -27923,5 +27972,104 @@ async fn a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_ag
         "{}",
         unknown.body
     );
+    page.agent.shutdown().await;
+}
+
+/// Issue #1550: the web API lists a linked repository's development lessons with their
+/// state, and reads and sets their switch: on by default, with no lessons yet. Its owner turns
+/// them off and on again with the token the other repository settings take, and each change
+/// is audited with who made it and where; a request without the token, a folder that isn't a
+/// linked repository and a body that isn't a switch are refused in the server's words.
+#[tokio::test]
+async fn a_linked_repositorys_development_lessons_are_listed_and_switched_through_the_api() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let home = tempfile::tempdir().unwrap();
+    let clone = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+    let listed = |on: bool| {
+        json!({
+            "name": "app",
+            "repository": "acme/app",
+            "on": on,
+            "skills": false,
+            "pull_request": null,
+            "lessons": [],
+        })
+    };
+
+    let shown = page.call("GET", "/api/repos/app/lessons", None).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.json(), listed(true));
+    let anonymous = request(
+        port,
+        "GET",
+        "/api/repos/app/lessons",
+        &page.host,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let unknown = page.call("GET", "/api/repos/nope/lessons", None).await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    assert!(unknown.json()["error"].is_string(), "{}", unknown.body);
+    let bad = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons",
+            Some(json!({ "on": "yes" })),
+        )
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert!(bad.json()["error"].is_string(), "{}", bad.body);
+
+    let off = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons",
+            Some(json!({ "on": false })),
+        )
+        .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json(), listed(false));
+    let shown = page.call("GET", "/api/repos/app/lessons", None).await;
+    assert_eq!(shown.json(), listed(false));
+    let on = page
+        .call("PUT", "/api/repos/app/lessons", Some(json!({ "on": true })))
+        .await;
+    assert_eq!(on.json(), listed(true));
+    let audited: Vec<_> = AuditLog::read(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.peer, entry.origin))
+        .collect();
+    let by = |what: &str| {
+        (
+            "owner".to_owned(),
+            Some(format!(
+                "development lessons of acme/app turned {what} by owner from the web UI"
+            )),
+        )
+    };
+    assert_eq!(audited, [by("off"), by("on")]);
     page.agent.shutdown().await;
 }
