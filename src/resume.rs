@@ -1930,6 +1930,7 @@ mod tests {
                 signed,
                 from: "worker".into(),
                 why: "worker stopped".into(),
+                round: None,
             },
             repo: Some(PullRepo {
                 host: "github.com".into(),
