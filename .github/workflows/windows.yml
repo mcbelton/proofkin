@@ -143,3 +143,38 @@ jobs:
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
           fi
+
+  # Closes report-failure's issue once the Windows tests pass on main again: a push, the
+  # nightly run or a run by hand on main. Never for a pull request (ci.yml's call of this
+  # workflow or the `windows` label, both on refs/pull/<n>/merge) or another branch.
+  close-failure-issue:
+    needs: test-windows
+    if: >-
+      success() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    # report-failure's group: the two never change the issue at once.
+    concurrency: windows-failure-issue
+    steps:
+      - name: Close the Windows CI issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='Windows CI is failing on main'
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -z "$issue" ]]; then
+            echo "No open issue titled '$title': nothing to close."
+            exit 0
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body="Windows CI passes on main again: [Windows CI run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed

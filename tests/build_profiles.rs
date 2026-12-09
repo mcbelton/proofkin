@@ -137,6 +137,18 @@ fn job<'a>(workflow: &'a str, name: &str) -> &'a str {
     rest
 }
 
+/// The trimmed lines under a job's `key:`, as its folded `if: >-` or its `permissions:`.
+fn job_block<'a>(job: &'a str, key: &str) -> Vec<&'a str> {
+    let (_, rest) = job
+        .split_once(&format!("\n    {key}:"))
+        .unwrap_or_else(|| panic!("{key}: in {job}"));
+    rest.lines()
+        .skip(1)
+        .take_while(|line| line.starts_with("      "))
+        .map(str::trim)
+        .collect()
+}
+
 #[test]
 fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
     for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows")] {
@@ -201,7 +213,7 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
         "{call}"
     );
     // The caller grants every permission the called jobs ask for.
-    for name in ["test-windows", "report-failure"] {
+    for name in ["test-windows", "report-failure", "close-failure-issue"] {
         let Some((_, permissions)) = job(&windows, name).split_once("    permissions:\n") else {
             continue;
         };
@@ -253,6 +265,108 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     assert!(
         tests.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
         "{tests}"
+    );
+}
+
+/// Issue #1696: once the Windows tests pass on main again (a push, the nightly run or one by
+/// hand), close-failure-issue comments on the issue report-failure opened, linking the passing
+/// run and its commit, and closes it as completed. Runs for a pull request, which ci.yml calls
+/// or the `windows` label starts, and runs on other branches never close it.
+#[test]
+fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
+    let windows = workflow("windows.yml");
+    let report = job(&windows, "report-failure");
+    let close = job(&windows, "close-failure-issue");
+
+    // Only after the Windows tests passed on main: a pull request's runs, called from ci.yml
+    // or not, have its event and its merge ref (refs/pull/<n>/merge).
+    assert!(close.contains("\n    needs: test-windows\n"), "{close}");
+    assert_eq!(
+        job_block(close, "if").join(" "),
+        "success() && github.ref == 'refs/heads/main' && (github.event_name == 'push' \
+         || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+    );
+
+    // Only issues: write, which ci.yml's windows job grants (the test above checks it grants
+    // what each job asks for), and no checkout. report-failure's concurrency group: the two
+    // jobs never change the issue at once.
+    assert_eq!(
+        job_block(close, "permissions"),
+        ["issues: write"],
+        "{close}"
+    );
+    assert!(!close.contains("actions/checkout"), "{close}");
+    for job in [report, close] {
+        assert!(
+            job.contains("\n    concurrency: windows-failure-issue\n"),
+            "{job}"
+        );
+    }
+
+    // It finds the issue as report-failure does: open, and titled exactly so.
+    fn lookup(job: &str) -> &str {
+        let start = job
+            .find("issue=$(gh issue list")
+            .unwrap_or_else(|| panic!("an issue lookup in {job}"));
+        let end = job[start..]
+            .find(" | .number')\n")
+            .unwrap_or_else(|| panic!("the lookup's end in {job}"));
+        &job[start..start + end + " | .number')".len()]
+    }
+    assert_eq!(lookup(close), lookup(report));
+    for part in ["--state open", "select(.title == $title)"] {
+        assert!(lookup(close).contains(part), "{part:?} in {close}");
+    }
+    for job in [report, close] {
+        assert!(
+            job.contains("\n          title='Windows CI is failing on main'\n"),
+            "{job}"
+        );
+    }
+
+    // With none open it says so and stops, right after the lookup: it changes nothing.
+    let after = &close[close.find(lookup(close)).unwrap() + lookup(close).len()..];
+    let (none_open, rest) = after
+        .strip_prefix("\n          if [[ -z \"$issue\" ]]; then\n")
+        .and_then(|block| block.split_once("\n          fi\n"))
+        .unwrap_or_else(|| panic!("a stop right after the lookup in {close}"));
+    let none_open: Vec<&str> = none_open.lines().map(str::trim).collect();
+    let said = none_open
+        .strip_suffix(&["exit 0"])
+        .unwrap_or_else(|| panic!("exit 0 last in {none_open:?}"));
+    assert!(
+        said.iter().all(|line| line.starts_with("echo ")),
+        "{said:?}"
+    );
+
+    // Otherwise it makes two changes: a comment linking this run and its commit, then closing
+    // the issue as completed.
+    let rest: Vec<&str> = rest.lines().map(str::trim).collect();
+    for url in [
+        "run_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\"",
+        "commit_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA\"",
+    ] {
+        assert!(rest.contains(&url), "{url:?} in {close}");
+    }
+    let body: String = rest
+        .iter()
+        .filter_map(|line| line.strip_prefix("body"))
+        .collect();
+    for link in ["]($run_url)", "]($commit_url)"] {
+        assert!(body.contains(link), "the comment links {link:?}: {body}");
+    }
+    let changes: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("gh "))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "gh issue comment \"$issue\" --repo \"$GITHUB_REPOSITORY\" --body \"$body\"",
+            "gh issue close \"$issue\" --repo \"$GITHUB_REPOSITORY\" --reason completed",
+        ],
+        "{close}"
     );
 }
 

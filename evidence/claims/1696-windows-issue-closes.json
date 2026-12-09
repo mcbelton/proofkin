@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "WINDOWS-ISSUE-CLOSES-1696",
+      "area": "evidence",
+      "claim": "When windows.yml's Windows tests pass on main (a push, the nightly run or a run by hand on main), its close-failure-issue job finds the open issue titled exactly \"Windows CI is failing on main\" as report-failure does, comments on it with links to the passing run (github.run_id) and its commit (github.sha), and closes it as completed; with none open it stops without a change. It runs only after test-windows passed, for a push, schedule or workflow_dispatch event on refs/heads/main, so never for a pull request (ci.yml's call of windows.yml or the `windows` label) or on another branch. It asks only for issues: write, which ci.yml's windows job grants, checks nothing out, and shares report-failure's windows-failure-issue concurrency group, so the two never change the issue at once (issue #1696).",
+      "tests": [
+        "build_profiles::a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do",
+        "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
+      ]
+    }
+  ]
+}
