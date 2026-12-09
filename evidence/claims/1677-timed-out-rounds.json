@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PR-ROUND-TIMEOUT-KEEPS-WORK",
+      "area": "pull-requests",
+      "claim": "A pull request round whose model run times out keeps its work instead of starting over. With attempts left, its next run goes on in the same worktree from the edits so far, told what changed, and commits them with its own once its checks pass. On its last attempt, a review round or CI fix hands what it changed and hadn't committed to the round's next try, as a moved round does: that try applies the edits before its model runs. A timed-out round that changed nothing (the CI log saved for it doesn't count) retries from the start as before. The step's card says how long the run took, in the whole minutes it reached, and how many changed files the next run or try goes on from.",
+      "tests": [
+        "lib::agent::pull_rounds::a_round_whose_model_times_out_goes_on_in_its_next_run_from_its_edits",
+        "lib::agent::pull_rounds::a_round_that_times_out_on_its_last_attempt_hands_its_edits_to_its_next_try",
+        "lib::agent::pull_rounds::a_timed_out_round_with_no_edits_retries_from_the_start",
+        "lib::agent::pull_rounds::a_timed_out_run_is_said_to_take_the_whole_minutes_it_reached"
+      ]
+    }
+  ]
+}

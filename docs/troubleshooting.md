@@ -94,6 +94,8 @@ name or number that changes.
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
+| ``review round 1 of 3 · attempt 2 of 2: the model is addressing pull request review comments, going on from its last run's 14 changed files (it timed out after 60 minutes)`` | The round's model run reached its 60-minute limit with an attempt left. Its next run goes on in the same folder from what the last one changed, told what changed, which checks it ran and its last notes, rather than starting over (#1677, [more](#when-a-rounds-model-times-out)). | Wait. |
+| `trying again at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes; the next try goes on from its 14 changed files` | The round's model run timed out on its last attempt. A review round or CI fix keeps what it changed and hadn't committed for its next try, as a moved round does: that try applies it (`review round 1 of 3: applied what its last try changed and hadn't committed when the model timed out after 60 minutes; its model goes on from them`) and its model goes on from there. A run that changed nothing (`…, having changed nothing; the next try starts over`), and a conflict update, start over ([more](#when-a-rounds-model-times-out)). | Wait, or **Try again** now. If a round keeps timing out, split what its review threads ask into a follow-up issue. |
 | `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
 | `waiting for GitHub: trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...` | The call above, or a push, still failed after its own tries. The review round or CI fix waits as after a machine stop: it is tried again after 10 minutes, then after 30. It keeps its model's work once that passed its checks, and comments only when it ends, so its review threads aren't marked as tried meanwhile. | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
 | `review round 1 of 3: going on with its last try's checked work, without running the model again`, ``CI fix 1 of 2: going on with its last try's checked fix of failed check `test`, without running the model again`` | An earlier try's call to GitHub kept failing after the model's work passed its checks. This try pushes that work unless GitHub has it, then replies to and resolves the review threads it hasn't. A head that moved before the round pushed or replied drops that work: the model works again on the new head. Once a review round pushed or replied, it goes on only while the head still has what it pushed or replied about ([more](#when-github-fails-during-a-round)). | Wait. |
@@ -634,6 +636,46 @@ moment, the round tries again by itself instead of asking a person (#1588).
   round's comment marks its threads as tried, so no later round takes them up by itself: fix
   what it names, then **Try another round**.
 
+## When a round's model times out
+
+A Copilot model run in a review round, CI fix or conflict update stops at its 60-minute limit
+of awake time. The round keeps what that run changed rather than starting over (#1677):
+
+- **With attempts left, it goes on in the same folder.** The round's next attempt runs in the
+  same worktree, on the files as the last run left them. Its model is told why the last run
+  stopped, which files it changed (`git diff --stat`), the checks it ran with `run_check` and
+  its last notes, and goes on from that work. The step's card says how far the last run got:
+  ``review round 1 of 3 · attempt 2 of 2: the model is addressing pull request review
+  comments, going on from its last run's 14 changed files (it timed out after 60 minutes)``. A
+  conflict update says `going on from where its last run stopped (it timed out after 60
+  minutes)`, and a review round or CI fix whose run changed nothing `after its last run timed
+  out after 60 minutes, having changed nothing`. The round spends that attempt, but not one of
+  the pull request's rounds.
+- **On its last attempt, a review round or CI fix hands its work to its next try.** The try
+  stops as after a machine stop, and the round is tried again after 10 minutes, then after 30
+  more, within the three tries machine stops share. It hands what it changed and hadn't
+  committed to that try, as a
+  [moved round](#moving-a-step-to-another-peer) hands it to another peer (#1600): build and
+  tool caches stay out, and the changes may be at most 4 MB. The card says so: `trying again
+  at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes;
+  the next try goes on from its 14 changed files`. The next try applies the changes in its
+  worktree before its model runs, its card saying `review round 1 of 3: applied what its last
+  try changed and hadn't committed when the model timed out after 60 minutes; its model goes
+  on from them`, and its model goes on from them, told so. The round's report on the pull
+  request says *It went on with the work its last try kept when the model timed out after 60
+  minutes.* The same holds when the model's task reaches the agent's own time limit.
+- **It starts over** when the run changed nothing (`…, having changed nothing; the next try
+  starts over`), for a conflict update on its last attempt (`…; the next try starts over`),
+  when the changes don't apply (`couldn't apply what its last try changed and hadn't committed
+  (<why>), so the round starts over`), when the pull request's head moved meanwhile or the CI
+  fix is for another check, and when the agent restarted while the round waited: it keeps the
+  work in memory.
+- **A move meanwhile** hands the kept work to the peer the step moves to instead, which goes
+  on from it the same way.
+
+If a round keeps timing out, split what its review threads or its failed check ask for into a
+follow-up issue, or move the step to a faster peer.
+
 ## A peer's GitHub warning
 
 A serving agent asks GitHub about each of its shared folders' linked repositories with its
@@ -815,7 +857,9 @@ pull request over ([more](../README.md#plan-move-running)). A round in progress:
   checks run. When the answer came with it, the round's checks run on it again without
   running a model; else the model goes on from the changes, told so, and the checks run on
   its work. Its card says which ([messages](#what-the-messages-mean)), and the round's report
-  says *It went on with the work w1 handed on when the step moved here.*
+  says *It went on with the work w1 handed on when the step moved here.* A round waiting to try
+  again after its model timed out hands on the work it kept for that try the same way
+  ([#1677](#when-a-rounds-model-times-out)).
 - **A conflict round's changes are dropped**, and the new peer goes on with the next round.
 - **Between rounds** nothing is dropped, and the dialog only offers **Move now**.
 

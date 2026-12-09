@@ -1602,6 +1602,32 @@ impl Worktree {
             .await
     }
 
+    /// The files what is left in the worktree changes since its base, as
+    /// [`Worktree::hand_on`] would hand it on: build and tool caches stay out. Its own index
+    /// stays as it is.
+    pub async fn left_files(&self) -> Result<Vec<String>> {
+        let index = self.copy_index().await?;
+        index.git(&["add", "-A"]).await?;
+        unstage_caches(&self.path, &self.hooks, Some(&index.path))?;
+        let listed = index
+            .git(&[
+                "-c",
+                "core.quotepath=off",
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                &self.base,
+                "--",
+            ])
+            .await?;
+        Ok(listed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     async fn copy_index(&self) -> Result<IndexCopy<'_>> {
         let own = git(
             &self.path,
