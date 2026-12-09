@@ -8,7 +8,8 @@
 //   node e2e/agent/start.mjs --check   start it, check the content is there, and stop
 //   node e2e/agent/start.mjs --empty   start it without the content its API adds
 //
-// PROOFKIN_BIN names the binary (default: target/debug/proofkin, from `cargo build`).
+// PROOFKIN_BIN names the binary (default: target/debug/proofkin, from
+// `cargo build --features test-peers`: only a build with that feature has the stand-in peers).
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +25,7 @@ const NOWHERE = "http://127.0.0.1:9";
 
 function binary() {
   const bin = process.env.PROOFKIN_BIN || path.join(repoRoot, "target", "debug", windows ? "proofkin.exe" : "proofkin");
-  if (!fs.existsSync(bin)) throw new Error(`no proofkin binary at ${bin}: build it first with cargo build --locked (or set PROOFKIN_BIN)`);
+  if (!fs.existsSync(bin)) throw new Error(`no proofkin binary at ${bin}: build it first with cargo build --locked --features test-peers, for its stand-in peers (or set PROOFKIN_BIN)`);
   return bin;
 }
 

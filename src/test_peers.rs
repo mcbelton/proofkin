@@ -6,6 +6,11 @@
 //! file says for it (by default, that it is working on it, so the step stays running).
 //! Nothing reaches the network, and an agent without the variable runs none.
 //!
+//! Anyone can derive a stand-in's secret key from its name (`TestPeer::key`), so only tests
+//! and a build with the `test-peers` cargo feature (off by default) have this module, and the
+//! stand-ins go only on a throwaway test profile: [`TestPeers::allow`] refuses a profile whose
+//! allowlist has any other peer.
+//!
 //! ```json
 //! { "peers": [
 //!   { "name": "builder-one",
@@ -110,10 +115,26 @@ impl TestPeers {
         self.peers.iter().map(TestPeer::trusted).collect()
     }
 
-    /// Puts those not on `profile`'s allowlist yet on it, as the file says.
+    /// Puts those not on `profile`'s allowlist yet on it, as the file says. Refuses, changing
+    /// nothing, when the allowlist has a peer that isn't one of them: their keys are public,
+    /// so they must never sit beside real peers.
     pub fn allow(&self, profile: &Profile) -> Result<()> {
         let trusted = self.trusted()?;
         profile.update_trust(|trust| {
+            let others: Vec<&str> = trust
+                .peers
+                .iter()
+                .filter(|p| !trusted.iter().any(|t| t.id == p.id))
+                .map(|p| p.name.as_str())
+                .collect();
+            if !others.is_empty() {
+                bail!(
+                    "{ENV} is for a throwaway test profile, but profile {}'s allowlist has peers \
+                     other than the stand-ins ({}): unset {ENV}, or use a new profile",
+                    profile.name,
+                    others.join(", ")
+                );
+            }
             for peer in trusted {
                 if !trust.peers.iter().any(|p| p.name == peer.name) {
                     trust.allow(peer);
@@ -372,6 +393,35 @@ mod tests {
         assert_eq!(resources.memory_total, Some(32 << 30));
         assert_eq!(resources.cpu_percent, Some(37));
         assert!(!agent.peers().iter().any(|p| p.name == "old-laptop"));
+    }
+
+    /// Anyone can derive the stand-ins' keys, so a profile whose allowlist has a real peer
+    /// refuses them, even when the real peer has a stand-in's name, and keeps its allowlist
+    /// as it was.
+    #[test]
+    fn test_peers_refuse_a_profile_that_has_a_real_peer_even_under_a_stand_ins_name() {
+        let peers = TestPeers::parse(PEERS).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let real = SecretKey::generate().public();
+        profile
+            .update_trust(|trust| {
+                trust.allow(serde_json::from_value(
+                    json!({ "name": "builder-one", "id": real }),
+                )?);
+                Ok(())
+            })
+            .unwrap();
+
+        let error = format!("{:#}", peers.allow(&profile).unwrap_err());
+        assert!(
+            error.contains(&format!("{ENV} is for a throwaway test profile"))
+                && error.contains("(builder-one)"),
+            "{error}"
+        );
+        let trust = profile.trust().unwrap();
+        let ids: Vec<EndpointId> = trust.peers.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [real]);
     }
 
     /// The UX check's own file of stand-ins (e2e/agent/peers.json) gives each a valid

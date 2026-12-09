@@ -8135,7 +8135,11 @@ looks. The UX check (issue #1395, in [e2e/](e2e)) opens the real page in a real 
 `proofkin` binary built from this tree, with a made-up Proofkin home in a temporary folder.
 Its peers are stand-ins (`PROOFKIN_TEST_PEERS`, a test-only hook in `src/test_peers.rs`):
 they connect over loopback and speak the real protocol, with the folders, checks and
-machine readings that [e2e/agent/peers.json](e2e/agent/peers.json) gives them. GitHub is a
+machine readings that [e2e/agent/peers.json](e2e/agent/peers.json) gives them. Anyone can
+derive a stand-in's key from its name, so only a build with the `test-peers` cargo feature
+has the hook (it is off by default and never in a release; a build without it says it
+ignores the variable), and an agent refuses to start with the stand-ins on a profile whose
+allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository and its
 board. Nothing reaches a real service, and no account is needed. Once the agent runs, the
 check adds content through its API: a running plan whose hyphenated steps each have an issue
@@ -8197,7 +8201,7 @@ as the `ux-report` artifact. The node tests and the evidence job don't run it.
 To run it locally (Node 20 or later):
 
 ```sh
-cargo build --locked                # the test agent is target/debug/proofkin (or PROOFKIN_BIN)
+cargo build --locked --features test-peers  # the test agent, with its stand-in peers, is target/debug/proofkin (or PROOFKIN_BIN)
 cd e2e
 npm install
 npx playwright install chromium     # once; on Linux add --with-deps
@@ -8209,9 +8213,10 @@ node agent/start.mjs                # the test agent alone, with its link, until
 ```
 
 Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_ones_stay_away`,
-`a_test_peer_answers_each_step_as_its_file_says` and
-`the_ux_checks_stand_ins_say_valid_hellos_messages_and_answers` (src/test_peers.rs) for the
-stand-in peers. The screens' tests are the Playwright tests in
+`a_test_peer_answers_each_step_as_its_file_says`,
+`the_ux_checks_stand_ins_say_valid_hellos_messages_and_answers` and
+`test_peers_refuse_a_profile_that_has_a_real_peer_even_under_a_stand_ins_name`
+(src/test_peers.rs) for the stand-in peers. The screens' tests are the Playwright tests in
 [e2e/tests/screens.spec.mjs](e2e/tests/screens.spec.mjs), and the checks' own tests are in
 [e2e/tests/self-test.spec.mjs](e2e/tests/self-test.spec.mjs).
 
@@ -10869,7 +10874,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
 - [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
-- [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`) for its stand-in peers
+- [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
 - [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines
 - [docs/plan-summary.md](docs/plan-summary.md): the plan view's summary strip ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a segment per step that goes to it, the counts by status, the running steps, the plan's `wait:` lines as chips, and when it started or how long it took

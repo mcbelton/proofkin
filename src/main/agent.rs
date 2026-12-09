@@ -128,10 +128,18 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     let local = TaskContext::new(args.access, std::path::absolute(&args.workspace)?);
     let shares = profile.shares()?;
     // Test only: the UX check's stand-in peers (e2e/), allowlisted before the agent loads its
-    // allowlist.
+    // allowlist. Only a build with the test-peers feature has them.
+    #[cfg(feature = "test-peers")]
     let test_peers = proofkin::test_peers::TestPeers::from_env()?;
+    #[cfg(feature = "test-peers")]
     if let Some(peers) = &test_peers {
         peers.allow(&profile)?;
+    }
+    #[cfg(not(feature = "test-peers"))]
+    if std::env::var_os("PROOFKIN_TEST_PEERS").is_some_and(|path| !path.is_empty()) {
+        eprintln!(
+            "PROOFKIN_TEST_PEERS is ignored: only a build with the test-peers feature has it"
+        );
     }
 
     let (agent, mut events, invite_activity) = {
@@ -409,6 +417,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         }
     }
     agent.keep_connected(Duration::from_secs(30));
+    #[cfg(feature = "test-peers")]
     if let Some(peers) = &test_peers {
         peers.connect(&agent).await?;
     }
