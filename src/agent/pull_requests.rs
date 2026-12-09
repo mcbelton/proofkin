@@ -1491,10 +1491,33 @@ impl Inner {
                 waiting.extend(missing.into_iter().map(|why| (why, Waiting::Person)));
             }
             let mut merge_wait = now.merge_wait();
+            // A cancelled check run that no other run of its job replaced: the step re-runs its
+            // job once, and again on a person's Retry, and what it says of the check is what
+            // the merge waits for (#1717).
+            let mut cancelled = None;
+            if let Some(check) = now.cancelled_wait() {
+                let found = self
+                    .rerun_cancelled(
+                        pulls,
+                        id,
+                        task_id,
+                        share,
+                        opened,
+                        tip,
+                        check,
+                        &mut rounds,
+                        retry_asked,
+                    )
+                    .await;
+                if found.reran {
+                    pushed_round = Some((tip.commit.clone(), format!("re-ran `{}`", check.name)));
+                }
+                cancelled = Some(found);
+            }
             // No CI started on the head: in a repository without a CI workflow, as GitHub says
             // (#1153), the folder's owner may let the boss merge on the folder's checks, which
             // this agent runs on the head merged with its base.
-            let no_checks = merge_wait == Some(crate::pulls::CHECKS_TO_START);
+            let no_checks = merge_wait.as_deref() == Some(crate::pulls::CHECKS_TO_START);
             let start_wait = pulls.checks_start_wait();
             let stalling = no_checks
                 && head_seen
@@ -1592,8 +1615,17 @@ impl Inner {
                     .filter(|(_, kind)| *kind == Waiting::Person)
                     .map(|(note, _)| note.clone())
                     .collect();
+                // What it says of a cancelled check says what it waits for (#1717).
+                needs.extend(
+                    cancelled
+                        .iter()
+                        .filter(|found| found.waiting == Waiting::Person)
+                        .map(|found| found.note.clone()),
+                );
                 let mut reasons: Vec<String> = Vec::new();
-                if let Some(why) = merge_wait {
+                if let Some(why) = merge_wait.as_deref()
+                    && cancelled.is_none()
+                {
                     let (said, kind) = merge_wait_on(why, &tip.commit, pushed_round.as_ref());
                     let stalled =
                         why == crate::pulls::CHECKS_TO_START && stalling && ci_wait.is_none();
@@ -1632,7 +1664,7 @@ impl Inner {
                                 // Never ready while GitHub shows its own status failing.
                                 (wait.is_none()
                                     || without_ci.is_some()
-                                        && wait == Some(crate::pulls::CHECKS_TO_START))
+                                        && wait.as_deref() == Some(crate::pulls::CHECKS_TO_START))
                                     && current.own_status_passed()
                             }
                     })
@@ -1655,8 +1687,10 @@ impl Inner {
             // Without checks for a while, the head needs a person: one who knows whether the
             // repository has CI. It is never reported ready meanwhile.
             let mut stalled = None;
-            if let Some(why) = merge_wait {
-                if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
+            if let Some(why) = merge_wait.as_deref() {
+                if cancelled.is_some() {
+                    // What it says of the cancelled check says what it waits for (#1717).
+                } else if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
                     // What it says of CI that didn't start says what it waits for.
                 } else if ci_used_up
                     && [
@@ -1692,12 +1726,16 @@ impl Inner {
                     waiting.insert(0, (why, kind));
                 }
             }
-            if stalled.is_some() || ci_wait.is_some() || !waiting.is_empty() {
+            if stalled.is_some() || ci_wait.is_some() || cancelled.is_some() || !waiting.is_empty()
+            {
                 // A person, if anything it waits for needs one.
                 let kind = if stalled.is_some()
                     || ci_wait
                         .as_ref()
                         .is_some_and(|(_, kind)| *kind == Waiting::Person)
+                    || cancelled
+                        .as_ref()
+                        .is_some_and(|found| found.waiting == Waiting::Person)
                     || waiting.iter().any(|(_, kind)| *kind == Waiting::Person)
                 {
                     Waiting::Person
@@ -1705,18 +1743,21 @@ impl Inner {
                     Waiting::Github
                 };
                 let run_ci = ci_wait.is_some();
+                // What it says of a cancelled check names its Retry (#1717).
+                let cancelled_retry = cancelled.as_ref().is_some_and(|found| found.retry);
                 let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
                 let mut notes: Vec<String> = ci_wait
                     .map(|(note, _)| note)
                     .into_iter()
                     .chain(stalled)
+                    .chain(cancelled.map(|found| found.note))
                     .collect();
                 if !reasons.is_empty() {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
                 let mut note = notes.join("; ");
                 // Once the rounds are used up, what it says of the failed check names Retry.
-                if can_retry && !ci_names_retry {
+                if can_retry && !ci_names_retry && !cancelled_retry {
                     note.push_str("; you can ask for another round");
                 }
                 // The threads no round acts on, for a person to (#1213).
@@ -1743,7 +1784,7 @@ impl Inner {
                     || address != address_sent
                 {
                     let mut progress = pull_request_wait(opened, &note, kind);
-                    progress.retry = can_retry;
+                    progress.retry = can_retry || cancelled_retry;
                     progress.run_ci = run_ci;
                     progress.address_reviews = address;
                     address_sent = address;

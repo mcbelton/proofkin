@@ -3,7 +3,9 @@
 //! label, such as a repository's Windows tests on `windows`. The boss merges it only once a
 //! check run from each of them is on its ready head and completed (see
 //! [`GithubCredentials::check_plan_merge`]), and a failed one starts a CI-fix round, as a
-//! failed required check does (see [`crate::pulls::PullRequests::failed_check`]).
+//! failed required check does (see [`crate::pulls::PullRequests::failed_check`]). A cancelled
+//! one counts for nothing once another run of its job replaced it, and holds the merge while
+//! none did (#1717, see [`super::jobs`]).
 //!
 //! A workflow a label starts runs on `pull_request` events of type `labeled`, as the
 //! repository's default branch has it; one whose text reads the label's name
@@ -20,7 +22,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::GithubCredentials;
-use super::batches::{yaml_children, yaml_key, yaml_lines, yaml_list, yaml_on, yaml_unquote};
+use super::batches::{yaml_children, yaml_key, yaml_lines, yaml_list, yaml_on};
+use super::jobs::{self, Job};
 use crate::pulls::ChecksVerdict;
 use crate::pulls::ci::{RunningJob, actions_job, check_run_conclusion};
 use crate::pulls::reviews;
@@ -138,35 +141,11 @@ fn runs_for(text: &str, label: &str) -> bool {
 /// The jobs of workflow `text` that call workflow `path` (`uses: ./<path>`), by the name GitHub
 /// gives their check runs before ` / `: the job's `name:`, else its ID.
 fn callers_of(text: &str, path: &str) -> Vec<String> {
-    let lines = yaml_lines(text);
-    let Some(start) = lines.iter().position(|(indent, line)| {
-        *indent == 0 && yaml_key(line).is_some_and(|(key, _)| key == "jobs")
-    }) else {
-        return Vec::new();
-    };
-    let jobs = yaml_children(&lines, start);
-    let Some(level) = jobs.first().map(|(indent, _)| *indent) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for (at, (indent, line)) in jobs.iter().enumerate() {
-        let Some((id, _)) = yaml_key(line).filter(|_| *indent == level) else {
-            continue;
-        };
-        let body = yaml_children(jobs, at);
-        let field = |name: &str| {
-            let level = body.first()?.0;
-            body.iter()
-                .filter(|(indent, _)| *indent == level)
-                .find_map(|(_, line)| yaml_key(line).filter(|(key, _)| *key == name))
-                .map(|(_, value)| yaml_unquote(value))
-        };
-        if field("uses").and_then(|uses| uses.strip_prefix("./")) == Some(path) {
-            let name = field("name").filter(|name| !name.is_empty());
-            found.push(name.unwrap_or(id).to_owned());
-        }
-    }
-    found
+    jobs::calls_in(text)
+        .into_iter()
+        .filter(|(_, called)| called == path)
+        .map(|(job, _)| job)
+        .collect()
 }
 
 /// The check runs on a head of the workflows a pull request's labels start.
@@ -183,6 +162,9 @@ pub(crate) struct LabeledRuns<'a> {
 pub(crate) struct LabeledState<'a> {
     /// A failed one: its name, as plain text.
     pub(crate) failed: Option<String>,
+    /// A cancelled one that no other run of its job on the head replaced (#1717): its name, as
+    /// plain text. It neither passed nor failed: it gets no CI-fix round, and holds the merge.
+    pub(crate) cancelled: Option<String>,
     /// One hasn't finished.
     pub(crate) pending: bool,
     /// The GitHub Actions jobs of those that haven't finished, where GitHub says when they
@@ -202,33 +184,27 @@ impl<'a> LabeledRuns<'a> {
         host: &'a str,
         slug: &'a str,
     ) -> Self {
-        let runs = runs["workflow_runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|run| {
-                let path = run["path"].as_str()?;
-                // GitHub may give the ref it ran from after the path: `ci.yml@main`.
-                let path = path.split_once('@').map_or(path, |(path, _)| path);
-                Some((run["id"].as_u64()?, path.to_owned()))
-            })
-            .collect();
         Self {
             workflows,
-            runs,
+            runs: jobs::run_files(runs),
             host,
             slug,
         }
     }
 
-    /// The workflow that check run `check` (a node of the head's rollup) is a job of, if it is
-    /// one of them.
-    pub(crate) fn workflow_of(&self, check: &Value) -> Option<&'a LabeledWorkflow> {
+    /// The workflow file of the workflow run on the head that check run `check` is a job of.
+    fn run_file(&self, check: &Value) -> Option<&String> {
         if check["checkSuite"]["app"]["slug"] != "github-actions" {
             return None;
         }
         let (run, _) = actions_job(self.host, self.slug, check["detailsUrl"].as_str()?)?;
-        let path = self.runs.get(&run.get())?;
+        self.runs.get(&run.get())
+    }
+
+    /// The workflow that check run `check` (a node of the head's rollup) is a job of, if it is
+    /// one of them.
+    pub(crate) fn workflow_of(&self, check: &Value) -> Option<&'a LabeledWorkflow> {
+        let path = self.run_file(check)?;
         let name = check["name"].as_str()?;
         let called = |(caller, job): &(String, String)| {
             caller == path
@@ -241,11 +217,35 @@ impl<'a> LabeledRuns<'a> {
             .find(|workflow| workflow.path == *path || workflow.callers.iter().any(called))
     }
 
-    /// What `checks`, the head's rollup nodes, say of them.
+    /// The job of one of them that check run `check` runs (#1717): a job of the workflow by its
+    /// own name, or, run by a job that calls the workflow, the one its name gives after that
+    /// job's (` / `).
+    fn job_of(&self, check: &Value) -> Option<Job> {
+        let workflow = self.workflow_of(check)?;
+        let path = self.run_file(check)?;
+        let name = check["name"].as_str()?;
+        let name = if *path == workflow.path {
+            name
+        } else {
+            workflow
+                .callers
+                .iter()
+                .filter(|(caller, _)| caller == path)
+                .find_map(|(_, job)| name.strip_prefix(job.as_str())?.strip_prefix(" / "))?
+        };
+        Some(Job {
+            workflow: workflow.path.clone(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// What `checks`, the head's rollup nodes, say of them. A cancelled check run that another
+    /// run of its job on the head replaced counts for nothing: that run counts instead (#1717).
     pub(crate) fn state(&self, checks: &[Value]) -> LabeledState<'a> {
-        let (mut failed, mut pending, mut running) = (None, false, Vec::new());
+        let (mut failed, mut cancelled, mut pending, mut running) = (None, None, false, Vec::new());
         let mut ran = BTreeSet::new();
-        for check in checks {
+        let replaced = jobs::replaced(checks, |check| self.job_of(check));
+        for (check, replaced) in checks.iter().zip(replaced) {
             let Some(workflow) = self.workflow_of(check) else {
                 continue;
             };
@@ -253,6 +253,11 @@ impl<'a> LabeledRuns<'a> {
                 // Its job didn't run for this event, as for another label.
                 Some("SKIPPED") => continue,
                 Some("SUCCESS" | "NEUTRAL") => {}
+                Some("CANCELLED") if replaced => {}
+                // No other run replaced it: it neither passed nor failed.
+                Some("CANCELLED") => {
+                    cancelled.get_or_insert_with(|| plain_name(check));
+                }
                 Some(_) => {
                     failed.get_or_insert_with(|| plain_name(check));
                 }
@@ -270,6 +275,7 @@ impl<'a> LabeledRuns<'a> {
             .collect();
         LabeledState {
             failed,
+            cancelled,
             pending,
             running,
             missing,
@@ -278,14 +284,17 @@ impl<'a> LabeledRuns<'a> {
 }
 
 impl LabeledState<'_> {
-    /// `verdict`, on the head's checks that count, with theirs: a failed one fails it, and one
-    /// that hasn't finished keeps a passed verdict pending.
+    /// `verdict`, on the head's checks that count, with theirs: a failed one fails it, a
+    /// cancelled one that no other run of its job replaced keeps it from passing (#1717), and
+    /// one that hasn't finished keeps a passed verdict pending.
     pub(crate) fn verdict(&self, verdict: ChecksVerdict) -> ChecksVerdict {
-        match (verdict, &self.failed) {
-            (failed @ ChecksVerdict::Failed(_), _) => failed,
-            (_, Some(name)) => ChecksVerdict::Failed(name.clone()),
-            (ChecksVerdict::Passed, None) if self.pending => ChecksVerdict::Pending,
-            (verdict, None) => verdict,
+        match (verdict, &self.failed, &self.cancelled) {
+            (failed @ ChecksVerdict::Failed(_), _, _) => failed,
+            (_, Some(name), _) => ChecksVerdict::Failed(name.clone()),
+            (cancelled @ ChecksVerdict::Cancelled(_), None, _) => cancelled,
+            (_, None, Some(name)) => ChecksVerdict::Cancelled(name.clone()),
+            (ChecksVerdict::Passed, None, None) if self.pending => ChecksVerdict::Pending,
+            (verdict, None, None) => verdict,
         }
     }
 }
@@ -557,6 +566,60 @@ mod tests {
             missing_words(&missing.missing, "abc1234", LABELED_CHECKS_WAIT),
             "no check run from `windows.yml` (label `windows`) appeared on `abc1234` in 5 \
              minutes: the boss merges without it"
+        );
+    }
+
+    /// Issue #1717: a cancelled check run of a workflow the labels start counts for nothing
+    /// once another run of its job replaced it. On #1715, ci.yml's `windows / test-windows`
+    /// was cancelled and windows.yml's own `test-windows` passed: they passed. While that run
+    /// runs, they are pending. One that no other run of its job replaced (a passing
+    /// `test-windows` of another workflow isn't one) neither passed nor failed: its workflow
+    /// ran, so the boss doesn't merge without it, and the verdict never passes. A failed check
+    /// comes first.
+    #[test]
+    fn a_cancelled_labeled_check_run_counts_for_nothing_once_another_run_of_its_job_replaced_it() {
+        let workflows = labeled_workflows(&labels(&["windows"]), &windows_workflows());
+        // Run 1 of ci.yml, run 3 of windows.yml, run 4 of another workflow.
+        let runs = json!({ "workflow_runs": [
+            { "id": 1, "path": CI },
+            { "id": 3, "path": WINDOWS },
+            { "id": 4, "path": ".github/workflows/docs.yml" },
+        ] });
+        let runs = LabeledRuns::new(&workflows, &runs, "github.com", "acme/app");
+        let test = check("test", 1, Some("SUCCESS"));
+        let cancelled = check("windows / test-windows", 1, Some("CANCELLED"));
+        let windows = |conclusion| check("test-windows", 3, conclusion);
+        let passed = runs.state(&[test.clone(), cancelled.clone(), windows(Some("SUCCESS"))]);
+        assert!(passed.cancelled.is_none() && passed.failed.is_none() && !passed.pending);
+        assert!(passed.missing.is_empty());
+        assert_eq!(passed.verdict(ChecksVerdict::Passed), ChecksVerdict::Passed);
+        let running = runs.state(&[test.clone(), cancelled.clone(), windows(None)]);
+        assert!(running.cancelled.is_none() && running.pending);
+        assert_eq!(running.running.len(), 1);
+        assert_eq!(
+            running.verdict(ChecksVerdict::Passed),
+            ChecksVerdict::Pending
+        );
+        let docs = check("test-windows", 4, Some("SUCCESS"));
+        for alone in [
+            vec![test.clone(), cancelled.clone()],
+            vec![test.clone(), cancelled.clone(), docs],
+        ] {
+            let found = runs.state(&alone);
+            assert_eq!(found.cancelled.as_deref(), Some("windows / test-windows"));
+            assert!(found.failed.is_none() && found.missing.is_empty());
+            let held = ChecksVerdict::Cancelled("windows / test-windows".into());
+            for verdict in [ChecksVerdict::Passed, ChecksVerdict::Pending] {
+                assert_eq!(found.verdict(verdict), held);
+            }
+            let failed = ChecksVerdict::Failed("test".into());
+            assert_eq!(found.verdict(failed.clone()), failed);
+        }
+        let failed = runs.state(&[test, cancelled, windows(Some("FAILURE"))]);
+        assert!(failed.cancelled.is_none());
+        assert_eq!(
+            failed.verdict(ChecksVerdict::Passed),
+            ChecksVerdict::Failed("test-windows".into())
         );
     }
 }

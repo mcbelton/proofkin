@@ -38,6 +38,9 @@ pub struct ReviewThreads {
     rounds: Vec<ReviewRound>,
     ci_heads: Vec<String>,
     ready: Vec<String>,
+    /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
+    /// (#1717).
+    reruns: Vec<super::reruns::Saved>,
     /// The GitHub account the threads were read with: the step's own.
     viewer: String,
 }
@@ -471,6 +474,9 @@ pub(crate) async fn read(
                 if let Some(head) = commit_marker(&comment.body, READY_MARKER) {
                     reviews.ready.push(head.to_owned());
                 }
+                if let Some(saved) = super::reruns::Saved::from_comment(&comment.body) {
+                    reviews.reruns.push(saved);
+                }
             }
             cursor = comments.page_info.next(cursor.as_deref())?;
             if cursor.is_none() {
@@ -654,6 +660,9 @@ pub(crate) struct MaintenanceRounds {
     /// The failed jobs re-run because they failed for GitHub's reasons, by head and job name:
     /// each at most once.
     ci_reruns: HashMap<(String, String), super::ci::CiRerun>,
+    /// The jobs of cancelled checks that no other run replaced, re-run once by the step and
+    /// again by a person's Retry (#1717): restored from the step's comments after a restart.
+    pub(crate) cancelled: super::reruns::CancelledReruns,
     review_retries: HashMap<Vec<String>, RetryRound>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
@@ -683,6 +692,7 @@ impl MaintenanceRounds {
         }
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ready.extend(snapshot.ready.iter().cloned());
+        self.cancelled.restore(&snapshot.reruns);
         self.loaded = true;
     }
 

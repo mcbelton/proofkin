@@ -1318,6 +1318,8 @@ fn status_of(pr: &Value, number: u64) -> Status {
         draft_mergeable: draft && merge_status == Some("succeeded"),
         checks_pending_or_failed: false,
         checks_failed: false,
+        checks_cancelled: None,
+        checks_replaced: false,
         own_status: None,
         ci_started: false,
     }
@@ -1528,7 +1530,7 @@ mod tests {
         // Without a build validation on its head, the step waits for checks to start, as in a
         // repository without CI.
         assert_eq!(
-            status_of(&pr, 7).merge_wait(),
+            status_of(&pr, 7).merge_wait().as_deref(),
             Some(crate::pulls::CHECKS_TO_START)
         );
 
@@ -1773,7 +1775,7 @@ mod tests {
         // While the build runs, the step waits for it, and the boss doesn't merge.
         let status = azure.status(7).await.unwrap();
         assert_eq!(
-            status.merge_wait(),
+            status.merge_wait().as_deref(),
             Some(crate::pulls::POLICIES_PENDING_WAIT)
         );
         let error = check(&azure, &ready, Duration::from_millis(300))
@@ -1791,7 +1793,7 @@ mod tests {
         fake.change(|state| state["policies"][1]["status"] = json!("rejected"));
         let status = azure.status(7).await.unwrap();
         assert_eq!(
-            status.merge_wait(),
+            status.merge_wait().as_deref(),
             Some(crate::pulls::POLICY_REJECTED_WAIT)
         );
         let started = std::time::Instant::now();
@@ -1992,7 +1994,7 @@ mod tests {
         assert!(status.ci_started);
         assert_eq!(status.ci(), Ci::Pending);
         assert_eq!(
-            status.merge_wait(),
+            status.merge_wait().as_deref(),
             Some(crate::pulls::POLICIES_PENDING_WAIT)
         );
         assert!(azure.failed_build(7).await.unwrap().is_none());
@@ -2035,7 +2037,10 @@ mod tests {
         });
         let status = azure.status(7).await.unwrap();
         assert!(!status.ci_started);
-        assert_eq!(status.merge_wait(), Some(crate::pulls::CHECKS_TO_START));
+        assert_eq!(
+            status.merge_wait().as_deref(),
+            Some(crate::pulls::CHECKS_TO_START)
+        );
         let error = check(&azure, &ready, Duration::from_millis(300))
             .await
             .err()
@@ -2081,7 +2086,7 @@ mod tests {
         assert!(!status.ci_started);
         assert_eq!(status.ci(), Ci::NotStarted);
         assert_eq!(
-            status.merge_wait(),
+            status.merge_wait().as_deref(),
             Some(crate::pulls::POLICIES_PENDING_WAIT)
         );
         let found = azure

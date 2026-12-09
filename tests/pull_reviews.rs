@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +15,7 @@ use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
 use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
-use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, Repo, RepoStore};
+use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
     Journal, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState, merge_queue,
@@ -491,6 +492,14 @@ impl PullRequests for FastPulls {
 
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
         self.0.cancel_ci(share, number, head).await
+    }
+
+    async fn rerun_job(&self, share: &str, run: NonZeroU64, job: NonZeroU64) -> Result<JobRerun> {
+        self.0.rerun_job(share, run, job).await
+    }
+
+    async fn workflow_run_finished(&self, share: &str, run: NonZeroU64) -> Result<bool> {
+        self.0.workflow_run_finished(share, run).await
     }
 
     async fn has_workflows(&self, share: &str) -> Result<bool> {
@@ -4820,8 +4829,9 @@ fn a_failure_on_a_conflicting_head_starts_no_ci_fix_until_the_conflict_is_resolv
 }
 
 /// Issue #1145: a run someone else (a person or GitHub) cancelled on a head that doesn't
-/// conflict is handled as before: no CI-fix round and nothing cancelled; the step waits for the
-/// failed checks to be fixed.
+/// conflict starts no CI-fix round and cancels nothing. No other run of its job replaced it, and
+/// it isn't a GitHub Actions job, which the step would re-run (#1717): the step's card names the
+/// check and the head and waits for a person, without Retry, not for failed checks to be fixed.
 #[test]
 fn a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing() {
     with_fake_gh(
@@ -4847,10 +4857,22 @@ fn a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing() {
             assert!(f.calls("FailedJobLog").is_empty());
             assert!(f.calls("ListRuns").is_empty());
             assert!(f.calls("CancelRun").is_empty());
+            assert!(f.calls("RerunJob").is_empty() && f.calls("RerunJobRefused").is_empty());
             assert_eq!(f.head(), signed);
             let progress = f.finish(run, false).await;
+            let wait = format!(
+                "`{JOB}` was cancelled on `{}` and no other run replaced it: re-run it; the step \
+                 re-runs only GitHub Actions jobs",
+                &signed[..7]
+            );
             assert!(
-                progress
+                progress.iter().any(|p| p.text.contains(&wait)
+                    && p.waiting == Some(Waiting::Person)
+                    && !p.retry),
+                "{progress:?}"
+            );
+            assert!(
+                !progress
                     .iter()
                     .any(|p| p.text.contains("failed GitHub checks to be fixed")),
                 "{progress:?}"
@@ -5264,6 +5286,351 @@ fn a_failed_check_run_from_a_workflow_the_steps_labels_start_gets_a_ci_fix_round
             assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
             assert_eq!(f.calls("ListRuns"), [json!({"head": f.signed})]);
             f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Sets the checks GitHub reports on the step's head, to its agent and to the boss alike.
+fn checks_on_head(f: &mut Fixture, checks: &[Value]) {
+    f.state["checkHead"] = json!(f.signed);
+    f.state["checks"] = json!(checks);
+    f.state["bossChecks"] = json!(checks);
+    f.save();
+}
+
+/// Issue #1717: as on #1715, ci.yml's call of windows.yml (`windows / test-windows`), which
+/// the step's `windows` label starts, was cancelled, and GitHub calls the head UNSTABLE for it.
+/// While no other run of its job is on the head, the step re-runs its job, and the boss doesn't
+/// merge. Once windows.yml's own run is on the head, though GitHub still reports the cancelled
+/// run the step re-ran, its `test-windows` replaces it: the step waits for it, and once it
+/// passed, the boss merges the pull request.
+#[test]
+fn a_cancelled_check_run_holds_the_merge_until_another_run_of_its_job_replaced_it_and_passed() {
+    with_fake_gh(
+        "a_cancelled_check_run_holds_the_merge_until_another_run_of_its_job_replaced_it_and_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["workflows"] = label_workflows();
+            f.state["runs"] = label_runs(&f.signed, None);
+            f.state["ciRollup"] = json!("FAILURE");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let cancelled =
+                actions_check("windows / test-windows", 41, 902, false, Some("CANCELLED"));
+            let mut checks = vec![required_test_passed(), cancelled];
+            checks_on_head(&mut f, &checks);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "labels=windows", false);
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.save();
+            let short = f.signed[..7].to_owned();
+            let wait =
+                format!("re-ran `windows / test-windows`, cancelled on `{short}`: waiting for it");
+            run.says(&wait).await;
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| { p.text.contains(&wait) && p.waiting == Some(Waiting::Github) })
+            );
+            f.wait_polls(2).await;
+            assert_eq!(f.calls("RerunJob").len(), 1);
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "no other run replaced it"
+            );
+
+            // windows.yml's own run for the label runs its `test-windows`.
+            f.state["runs"] = label_runs(&f.signed, Some(51));
+            checks.push(actions_check("test-windows", 51, 901, false, None));
+            checks_on_head(&mut f, &checks);
+            run.says(&format!("waiting for GitHub checks to pass on `{short}`"))
+                .await;
+            f.wait_polls(2).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the run that replaced it is in progress"
+            );
+            checks[2] = actions_check("test-windows", 51, 901, false, Some("SUCCESS"));
+            checks_on_head(&mut f, &checks);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("RerunJob").len(), 1, "re-run once");
+            assert!(!f.calls("ListAllRuns").is_empty());
+            assert!(!f.calls("BossListAllRuns").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// ci.yml's call of windows.yml, `windows / test-windows`, in job `job` of ci.yml's run 41:
+/// completed with `conclusion`, else in progress.
+fn windows_check(job: u64, conclusion: Option<&str>) -> Value {
+    actions_check("windows / test-windows", 41, job, false, conclusion)
+}
+
+/// What a step's card says of [`windows_check`] when it was cancelled on `head` and no other
+/// run of its job replaced it.
+fn cancelled_windows(head: &str) -> String {
+    format!(
+        "`windows / test-windows` was cancelled on `{}` and no other run replaced it",
+        &head[..7]
+    )
+}
+
+/// Sets what GitHub reports of the step's head: `checks`, the `rollup` state GitHub gives them
+/// and the pull request's `merge_state`.
+fn ci_on_head(f: &mut Fixture, checks: &[Value], rollup: &str, merge_state: &str) {
+    f.state["ciRollup"] = json!(rollup);
+    f.state["mergeStateStatus"] = json!(merge_state);
+    checks_on_head(f, checks);
+}
+
+/// The last update of `run`'s card that says `text`.
+fn card_saying(run: &MergePlan, text: &str) -> Progress {
+    let updates = run.updates.lock().unwrap();
+    let card = updates.iter().rfind(|p| p.text.contains(text));
+    card.cloned()
+        .unwrap_or_else(|| panic!("no update says {text}"))
+}
+
+/// Issue #1717: as on #1715, ci.yml's call of windows.yml (`windows / test-windows`) was
+/// cancelled, and no other run of its job is on the head. GitHub re-runs no job of a run that
+/// hasn't finished: while ci.yml's run still runs, the step's card says it re-runs the job once
+/// the run finishes. Then it re-runs it, once: its card says so, and its comment saves the
+/// re-run on the pull request. While the re-run runs, it waits for checks. Once the re-run was
+/// cancelled too, its card names the check and the head, waits for a person and offers Retry,
+/// and the step re-runs nothing more. The boss never merges meanwhile; once a person's run of
+/// the job passed, it merges.
+#[test]
+fn a_cancelled_run_alone_is_re_run_once_then_waits_for_a_person_and_merges_once_one_passed() {
+    with_fake_gh(
+        "a_cancelled_run_alone_is_re_run_once_then_waits_for_a_person_and_merges_once_one_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["workflows"] = label_workflows();
+            // ci.yml's run 41 still runs another job.
+            f.state["runs"] = label_runs(&f.signed, None);
+            f.state["runs"][0]["status"] = json!("in_progress");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let mut checks = vec![
+                required_test_passed(),
+                windows_check(902, Some("CANCELLED")),
+            ];
+            ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "labels=windows", false);
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.save();
+            let cancelled = cancelled_windows(&f.signed);
+            let after_run = format!("{cancelled}: re-running it once its workflow run finishes");
+            run.says(&after_run).await;
+            f.wait_polls(2).await;
+            assert_eq!(f.calls("RerunJobRefused").len(), 1, "asked once");
+            assert!(!f.calls("ReadRun").is_empty());
+            assert!(f.calls("RerunJob").is_empty());
+
+            // ci.yml's run finished: the step re-runs the job, and says so on the pull request.
+            f.state["runs"][0]["status"] = json!("completed");
+            f.save();
+            let short = f.signed[..7].to_owned();
+            let reran =
+                format!("re-ran `windows / test-windows`, cancelled on `{short}`: waiting for it");
+            run.says(&reran).await;
+            f.wait_polls(2).await;
+            let rerun = json!({"job": 902, "run": 41, "head": f.signed});
+            assert_eq!(f.calls("RerunJob"), std::slice::from_ref(&rerun));
+            let saved: Vec<String> = f
+                .calls("PullRequestUpdateComment")
+                .into_iter()
+                .map(|call| call["body"].as_str().unwrap().to_owned())
+                .filter(|body| body.contains("<!-- proofkin-cancelled-rerun: "))
+                .collect();
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert!(
+                saved[0].starts_with(&format!(
+                    "Re-ran `windows / test-windows`: it was cancelled on `{short}` and no other \
+                     run replaced it."
+                )),
+                "{saved:?}"
+            );
+
+            // GitHub reports the re-run, in progress.
+            checks[1] = windows_check(903, None);
+            ci_on_head(&mut f, &checks, "PENDING", "UNSTABLE");
+            let running = format!(
+                "waiting for GitHub checks to pass on `{short}` (re-ran `windows / test-windows`)"
+            );
+            run.says(&running).await;
+
+            // The re-run was cancelled too.
+            checks[1] = windows_check(903, Some("CANCELLED"));
+            ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
+            let person = format!("{cancelled}: re-run it, or press Retry");
+            run.says(&person).await;
+            f.wait_polls(3).await;
+            assert_eq!(f.calls("RerunJob"), [rerun], "re-run once");
+            assert!(f.calls("MergeAttempt").is_empty());
+            for (said, waiting, retry) in [
+                (&after_run, Waiting::Github, false),
+                (&reran, Waiting::Github, false),
+                (&running, Waiting::Github, false),
+                (&person, Waiting::Person, true),
+            ] {
+                let card = card_saying(&run, said);
+                assert_eq!((card.waiting, card.retry), (Some(waiting), retry), "{said}");
+            }
+
+            // A person's run of the job passed.
+            checks[1] = windows_check(904, Some("SUCCESS"));
+            ci_on_head(&mut f, &checks, "SUCCESS", "CLEAN");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("RerunJob").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1717: when GitHub refuses to re-run the job of a cancelled check run that no other
+/// run of its job replaced, though its workflow run finished, the step's card names the check
+/// and the head, says what GitHub said and that a person is needed, and offers Retry; the step
+/// asks GitHub no more, and the boss doesn't merge. Retry (`POST /api/pr/retry`) re-runs the
+/// job through the same API, and once the re-run passed, the boss merges.
+#[test]
+fn github_refusing_a_cancelled_jobs_re_run_waits_for_a_person_whose_retry_re_runs_it() {
+    with_fake_gh(
+        "github_refusing_a_cancelled_jobs_re_run_waits_for_a_person_whose_retry_re_runs_it",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["openNew"] = json!(true);
+            f.state["workflows"] = label_workflows();
+            f.state["runs"] = label_runs(&f.signed, None);
+            f.state["jobRerunRefusal"] = json!("Resource not accessible by integration");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let mut checks = vec![
+                required_test_passed(),
+                windows_check(902, Some("CANCELLED")),
+            ];
+            ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "labels=windows", false);
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.save();
+            let refused = format!(
+                "{}: GitHub refused to re-run it (Resource not accessible by integration (HTTP \
+                 403)); re-run it, or press Retry",
+                cancelled_windows(&f.signed)
+            );
+            run.says(&refused).await;
+            f.wait_polls(3).await;
+            assert_eq!(
+                f.calls("RerunJobRefused").len(),
+                1,
+                "it asks GitHub no more"
+            );
+            assert!(f.calls("RerunJob").is_empty());
+            assert!(f.calls("MergeAttempt").is_empty());
+            let card = card_saying(&run, &refused);
+            assert_eq!((card.waiting, card.retry), (Some(Waiting::Person), true));
+
+            // GitHub would take it now: a person's Retry re-runs the job.
+            f.state["jobRerunRefusal"] = Value::Null;
+            f.save();
+            let api = UiApi::start(&mut f, &profile).await;
+            let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
+            assert_eq!(status, 200, "{body}");
+            let short = f.signed[..7].to_owned();
+            run.says(&format!(
+                "re-ran `windows / test-windows`, cancelled on `{short}`: waiting for it"
+            ))
+            .await;
+            assert_eq!(
+                f.calls("RerunJob"),
+                [json!({"job": 902, "run": 41, "head": f.signed})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // The re-run passed.
+            checks[1] = windows_check(903, Some("SUCCESS"));
+            ci_on_head(&mut f, &checks, "SUCCESS", "CLEAN");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("RerunJob").len(), 1);
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1717: before a restart, the step saved its re-run of a cancelled check's job on the
+/// pull request, in its comment. Following the pull request again, it reads the re-run back:
+/// while GitHub still reports the cancelled run it re-ran, its card says it waits for the
+/// re-run, and it re-runs nothing; once the re-run was cancelled too, it waits for a person.
+#[test]
+fn a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart() {
+    with_fake_gh(
+        "a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["workflows"] = label_workflows();
+            f.state["runs"] = label_runs(&f.signed, None);
+            let short = f.signed[..7].to_owned();
+            // As the step saves it, with the job its check run runs: windows.yml's.
+            let saved = json!({
+                "head": f.signed, "check": "windows / test-windows", "job": 902,
+                "workflow_job": {
+                    "workflow": ".github/workflows/windows.yml", "name": "test-windows",
+                },
+            });
+            let saved = BASE64URL_NOPAD.encode(saved.to_string().as_bytes());
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "Re-ran `windows / test-windows`: it was cancelled on `{short}` and no other \
+                     run replaced it.\n\n<!-- proofkin-cancelled-rerun: {saved} -->"
+                ),
+            }]);
+            let mut checks = vec![
+                required_test_passed(),
+                windows_check(902, Some("CANCELLED")),
+            ];
+            ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
+            let run = f.start();
+            let reran =
+                format!("re-ran `windows / test-windows`, cancelled on `{short}`: waiting for it");
+            let (seen, card) = f.says_after(0, &reran).await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.wait_polls(3).await;
+            assert!(f.calls("RerunJob").is_empty() && f.calls("RerunJobRefused").is_empty());
+
+            checks[1] = windows_check(903, Some("CANCELLED"));
+            ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
+            let person = format!(
+                "{}: re-run it, or press Retry",
+                cancelled_windows(&f.signed)
+            );
+            let (_, card) = f.says_after(seen, &person).await;
+            assert_eq!((card.waiting, card.retry), (Some(Waiting::Person), true));
+            f.wait_polls(2).await;
+            assert!(f.calls("RerunJob").is_empty() && f.calls("RerunJobRefused").is_empty());
+            f.finish(run, false).await;
             f.shutdown().await;
         },
     );

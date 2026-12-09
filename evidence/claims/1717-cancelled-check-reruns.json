@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PR-CANCELLED-RERUN-1717",
+      "area": "pull-requests",
+      "claim": "When a check run on a pull request's head was cancelled and no other run of its job replaced it, the pull request step re-runs its GitHub Actions job once, through GitHub Actions' \"re-run a job\" API (POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun, the check run's id being its job's). While GitHub refuses only because the job's workflow run hasn't finished, the card says the step re-runs it once the run finishes, and it does then. Once GitHub took the re-run, the card says so (\"re-ran `windows / test-windows`, cancelled on `d38eed2`: waiting for it\"), and the step's comment saves the re-run on the pull request with its job, so neither a later poll nor a restart re-runs it again. It re-runs each job once per head on its own, whichever of its check runs was cancelled: once it re-ran ci.yml's `windows / test-windows`, a cancelled run of windows.yml's own `test-windows`, the same job, waits for a person, while a `test-windows` job of another workflow is re-run on its own. While the re-run runs, the step waits for checks. Once the re-run was cancelled too, the card names the check and the head, says a person is needed and offers Retry (\"`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it: re-run it, or press Retry\"), and the step re-runs nothing more. The boss never merges meanwhile; once a person's run of the job passed, it merges.",
+      "tests": [
+        "lib::pulls::reruns::a_cancelled_checks_job_is_re_run_once_then_waits_for_a_person_whose_retry_re_runs_it",
+        "lib::pulls::reruns::a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart",
+        "lib::pulls::reruns::a_step_re_runs_each_job_once_per_head_whichever_of_its_check_runs_was_cancelled",
+        "lib::pulls::a_cancelled_check_run_names_its_job_and_one_that_isnt_a_job_waits_for_a_person",
+        "pull_reviews::a_cancelled_run_alone_is_re_run_once_then_waits_for_a_person_and_merges_once_one_passed",
+        "pull_reviews::a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart"
+      ]
+    },
+    {
+      "id": "PR-CANCELLED-RERUN-PERSON-1717",
+      "area": "pull-requests",
+      "claim": "When GitHub refuses to re-run a cancelled check's job though its workflow run finished, the pull request step's card names the check and the head, says what GitHub said, once and on one line, and that a person is needed, and offers Retry; the step asks GitHub no more and the boss doesn't merge. Retry on the step's card (POST /api/pr/retry) re-runs the cancelled job through the same API, as it does once the step's own re-run was cancelled too.       A cancelled check run of another app than GitHub Actions, or, once the step read the head's workflow runs, one of GitHub Actions that isn't a job of the repository's workflows, which the step can't re-run, waits for a person without Retry, not for GitHub.",
+      "tests": [
+        "lib::pulls::reruns::a_cancelled_check_github_refused_to_re_run_or_of_another_app_waits_for_a_person",
+              "lib::pulls::a_cancelled_check_run_names_its_job_and_one_that_isnt_a_job_waits_for_a_person",
+        "lib::pulls::reruns::a_cancelled_checks_job_is_re_run_once_then_waits_for_a_person_whose_retry_re_runs_it",
+        "lib::github::jobs::a_refused_reruns_words_say_githubs_message_once_on_one_line",
+        "pull_reviews::github_refusing_a_cancelled_jobs_re_run_waits_for_a_person_whose_retry_re_runs_it",
+        "pull_reviews::a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing"
+      ]
+    }
+  ]
+}
