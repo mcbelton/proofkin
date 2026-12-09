@@ -23,6 +23,7 @@ use crate::tracker::{Api, GhApi, Reply};
 mod batches;
 mod branches;
 mod ci_start;
+pub mod clones;
 mod git;
 mod proof;
 mod pull_requests;

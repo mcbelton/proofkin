@@ -115,7 +115,9 @@ impl GithubCredentials {
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
                             contexts(first: 100) { pageInfo { hasNextPage } nodes {
-                                ... on CheckRun { name status conclusion }
+                                ... on CheckRun {
+                                    name status conclusion completedAt checkSuite { status }
+                                }
                                 ... on StatusContext { context state }
                             } }
                         } } } }
@@ -172,13 +174,14 @@ impl GithubCredentials {
         if pr["mergeable"].as_str() == Some("CONFLICTING") {
             bail!("merge conflicts need to be resolved");
         }
-        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
-        if matches!(checks.as_str(), Some("FAILURE" | "ERROR")) {
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let checks = crate::pulls::rollup_state(rollup);
+        if matches!(checks.as_deref(), Some("FAILURE" | "ERROR")) {
             bail!("failed GitHub checks need to be fixed");
         }
         // An open thread needs a person or worker even when branch protection blocks the PR.
         let id = self.check_plan_review_threads(slug, pr, false).await?;
-        if matches!(checks.as_str(), Some("PENDING" | "EXPECTED")) {
+        if matches!(checks.as_deref(), Some("PENDING" | "EXPECTED")) {
             return Ok(UnattendedPull::Waiting(
                 "waiting for GitHub checks to finish".into(),
             ));
@@ -379,7 +382,12 @@ impl GithubCredentials {
     /// test what merging it would make. When `ready` carries the signed record of the checks
     /// its agent ran on the head without CI (which the caller verified), the head passes
     /// without CI too, as long as no CI started on it and the repository has no CI workflow
-    /// (#1153).
+    /// (#1153). With `stuck`, the limits of the folder's checks, a check run GitHub still
+    /// reports unfinished past its limit while its workflow run says the job is done is stuck
+    /// (#1623): the boss re-runs that job once and answers [`PlanMergeCheck::Reran`], and
+    /// fails once it is stuck again. It waits for such a check while it runs within its
+    /// limit, even past `wait.up_to`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_plan_merge(
         &self,
         host: &str,
@@ -388,6 +396,7 @@ impl GithubCredentials {
         ready: &ReadyPullRequest,
         wait: ChecksWait,
         strict: bool,
+        stuck: Option<&ci::CheckLimits>,
     ) -> Result<PlanMergeCheck> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
@@ -402,7 +411,9 @@ impl GithubCredentials {
         }
         let api = GhApi::new(self.clone());
         let short = &ready.head[..7];
-        let deadline = tokio::time::Instant::now() + wait.up_to;
+        let started = tokio::time::Instant::now();
+        let deadline = started + wait.up_to;
+        let mut extended = false;
         loop {
             let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
             let pr = &data["repository"]["pullRequest"];
@@ -419,14 +430,18 @@ impl GithubCredentials {
             {
                 bail!("GitHub didn't report the pull request as clean and mergeable");
             }
-            let verdict = ci::ready_checks(&api, slug, ready.number, &ready.head).await?;
+            let checked = ci::ready_head(&api, host, slug, ready.number, &ready.head).await?;
+            let verdict = checked.verdict;
             if let ChecksVerdict::Failed(name) = &verdict {
                 bail!("not all GitHub checks passed: `{name}` failed on `{short}`");
             }
             // The pull request's state may predate checks that finished since it was read.
-            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
             let pending = verdict == ChecksVerdict::Pending
-                || matches!(rollup.as_str(), Some("PENDING" | "EXPECTED"));
+                || matches!(
+                    crate::pulls::rollup_state(rollup).as_deref(),
+                    Some("PENDING" | "EXPECTED")
+                );
             // GitHub may still be working out whether the pull request can be merged.
             let unknown = pr["mergeable"].as_str() == Some("UNKNOWN")
                 || pr["mergeStateStatus"].as_str() == Some("UNKNOWN");
@@ -454,9 +469,38 @@ impl GithubCredentials {
                 }
                 return Ok(PlanMergeCheck::Ready(id));
             }
+            // A check run still unfinished past its limit, while its workflow run says its job
+            // is done, is stuck (#1623): its job is re-run once, then it is left to a person.
+            // One that runs within its limit is waited for.
+            let mut within = false;
+            if let Some(limits) = stuck.filter(|_| verdict == ChecksVerdict::Pending) {
+                let now = chrono::Utc::now();
+                for job in &checked.running {
+                    if !job.past(limits, now) {
+                        within = true;
+                        continue;
+                    }
+                    match ci::stuck_job(&api, slug, job).await? {
+                        ci::StuckJob::Running => {}
+                        ci::StuckJob::Stuck => {
+                            ci::rerun_job(&api, slug, job).await?;
+                            return Ok(PlanMergeCheck::Reran(job.name()));
+                        }
+                        ci::StuckJob::StuckAgain => {
+                            bail!("CI's `{}` check is stuck in progress", job.name())
+                        }
+                    }
+                }
+            }
             let now = tokio::time::Instant::now();
-            if now >= deadline {
-                let waited = crate::pulls::duration_words(wait.up_to);
+            extended |= within && now >= deadline;
+            if now >= deadline && !within {
+                let waited = if extended {
+                    now.duration_since(started)
+                } else {
+                    wait.up_to
+                };
+                let waited = crate::pulls::duration_words(waited);
                 if verdict == ChecksVerdict::NotStarted {
                     bail!("no GitHub checks started on `{short}` in {waited}");
                 }
@@ -467,7 +511,13 @@ impl GithubCredentials {
             }
             // Less often while the token's rate limit runs low (#1212).
             let every = rate_limit::pace(&self.host, &self.user, wait.every);
-            tokio::time::sleep(every.min(deadline.saturating_duration_since(now))).await;
+            let left = deadline.saturating_duration_since(now);
+            let pause = if left.is_zero() {
+                every
+            } else {
+                every.min(left)
+            };
+            tokio::time::sleep(pause).await;
         }
     }
 
@@ -721,8 +771,8 @@ pub(crate) struct UnattendedSeen {
 /// pending while one hasn't finished, else passing.
 fn unattended_ci(pr: &serde_json::Value) -> crate::protocol::Ci {
     use crate::protocol::Ci;
-    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
-    match rollup.as_str() {
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    match crate::pulls::rollup_state(rollup).as_deref() {
         Some("FAILURE" | "ERROR") => Ci::Failing,
         _ if !crate::pulls::ci_started(pr) => Ci::NotStarted,
         Some("PENDING" | "EXPECTED") => Ci::Pending,
@@ -739,6 +789,9 @@ pub(crate) enum PlanMergeCheck {
     WithoutCi(String),
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
+    /// A check of its head was stuck in progress (#1623): the boss re-ran its job once, and
+    /// checks the head again. The check's name, as plain text.
+    Reran(String),
 }
 
 /// What GitHub did when the boss asked it to merge a pull request's base branch into its
@@ -957,6 +1010,14 @@ mod tests {
         assert_eq!(ci("ERROR", &["build"]), Ci::Failing);
         assert_eq!(ci("SUCCESS", &["proofkin", "build"]), Ci::Passing);
         assert_eq!(unattended_ci(&serde_json::Value::Null), Ci::NotStarted);
+        // Issue #1623: a check run with its conclusion and when it completed has finished.
+        let mut finished = pr("PENDING", &[]);
+        let rollup = &mut finished["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        rollup["contexts"]["nodes"] = serde_json::json!([{
+            "name": "changes", "status": "IN_PROGRESS", "conclusion": "SUCCESS",
+            "completedAt": "2026-12-08T21:43:28Z",
+        }]);
+        assert_eq!(unattended_ci(&finished), Ci::Passing);
     }
 
     #[test]

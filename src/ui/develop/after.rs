@@ -389,6 +389,7 @@ pub(super) async fn keep(
             s.agent.settle_peers().await;
             let started =
                 crate::ui::start_plan_for(s, text.to_owned(), Some(VIA), Some(&origin.session))
+                    .await
                     .map_err(|e| anyhow!(e))?;
             Ok((
                 Some(started.plan),
@@ -555,7 +556,7 @@ async fn start_live_checks(s: &AppState, plan: &WaitingPlan, upgrade: &Upgrade) 
     s.agent.settle_peers().await;
     let (change, arguments) = plan.change();
     let session = Some(plan.origin.session.as_str());
-    match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), session) {
+    match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), session).await {
         Ok(started) => {
             let done = Done {
                 text: format!(
@@ -609,7 +610,8 @@ async fn start(s: &AppState, plan: &WaitingPlan, state: ItemState) {
     s.agent.settle_peers().await;
     let (change, arguments) = plan.change();
     let item = plan.after.what();
-    match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), Some(&plan.origin.session)) {
+    let session = Some(plan.origin.session.as_str());
+    match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), session).await {
         Ok(started) => {
             let done = Done {
                 text: format!(

@@ -1608,6 +1608,14 @@ impl Agent {
             .collect()
     }
 
+    /// Whether a task this agent runs works in folder `path` itself now, rather than in a
+    /// worktree of its own: what is in the folder mustn't change under it, so the boss
+    /// doesn't bring a linked repository's clone up to date then (see
+    /// [`crate::github::clones`]).
+    pub fn works_in(&self, path: &Path) -> bool {
+        self.inner.workspaces.in_folder(path)
+    }
+
     /// Closes the connection to `peer` without forgetting it: tasks in flight wait
     /// for it to reconnect according to their grace. For tools and tests.
     pub fn disconnect(&self, peer: EndpointId) -> bool {

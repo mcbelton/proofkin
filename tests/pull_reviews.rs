@@ -22,7 +22,7 @@ use proofkin::plan::{
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
-    ActivityCheck, ActivityCheckStatus, HeldReview, Phase, Progress, Waiting,
+    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Phase, Progress, Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -3384,6 +3384,101 @@ fn the_boss_leaves_a_ready_head_to_the_owner_if_its_check_does_not_finish_in_tim
             f.waits_for_owner(run, &format!("the boss left the merge to you: {reason}"))
                 .await;
             assert!(f.calls("BossPullRequestFailedChecks").len() >= 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1623: GitHub reported the `changes` check run of a green pull request
+/// `in_progress`, though it had its conclusion `success` and when it completed, and its rollup
+/// of the head's checks pending. That check counts as passed: the step's card says CI passes,
+/// and the boss merges the pull request.
+#[test]
+fn a_check_run_in_progress_with_a_conclusion_and_completed_at_counts_as_passed_and_merges() {
+    with_fake_gh(
+        "a_check_run_in_progress_with_a_conclusion_and_completed_at_counts_as_passed_and_merges",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.head());
+            f.state["checks"] = json!([{
+                "name": "changes", "status": "IN_PROGRESS", "conclusion": "SUCCESS",
+                "startedAt": "2026-12-08T21:43:20Z", "completedAt": "2026-12-08T21:43:28Z",
+                "isRequired": false, "checkSuite": { "app": { "slug": "github-actions" } },
+            }]);
+            // GitHub's rollup reads the check run by its status alone.
+            f.state["ciRollup"] = json!("PENDING");
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            {
+                let updates = updates.lock().unwrap();
+                let ready = updates
+                    .iter()
+                    .find(|p| p.text.contains("merges it once it's green"));
+                assert_eq!(ready.and_then(|p| p.ci), Some(Ci::Passing), "{updates:?}");
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A `changes` check run of job `job` of run 42 that GitHub still reports in progress without
+/// a conclusion, started two hours ago: past its limit, 30 minutes when the boss knows no
+/// earlier time of the check (#1623).
+fn stuck_check(job: u64) -> Value {
+    let started = chrono::Utc::now() - chrono::TimeDelta::hours(2);
+    json!([{
+        "name": "changes", "status": "IN_PROGRESS", "conclusion": null,
+        "startedAt": started.to_rfc3339(), "isRequired": false,
+        "checkSuite": { "app": { "slug": "github-actions" } },
+        "detailsUrl": format!("https://github.com/acme/app/actions/runs/42/job/{job}"),
+    }])
+}
+
+/// Issue #1623: a check run GitHub still reports in progress, without a conclusion, past its
+/// limit while its workflow run says the job is done, is stuck. The boss re-runs that job
+/// alone, once, and the step's card says so. When the re-run's check is stuck too, the boss
+/// doesn't re-run it again: the step asks a person.
+#[test]
+fn a_check_stuck_in_progress_past_its_limit_is_rerun_once_then_left_to_a_person() {
+    with_fake_gh(
+        "a_check_stuck_in_progress_past_its_limit_is_rerun_once_then_left_to_a_person",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.head());
+            f.state["checks"] = stuck_check(713);
+            f.state["ciRollup"] = json!("PENDING");
+            // Its re-run, job 714 of the run's second attempt, is stuck too.
+            f.state["jobRerun"] = json!({ "checks": stuck_check(714) });
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            let reran = "Re-ran CI's `changes` job: its check was stuck in progress";
+            run.says(reran).await;
+            let updates = run.updates.clone();
+            let left = "the boss left the merge to you: CI's `changes` check is stuck in progress";
+            f.waits_for_owner(run, left).await;
+            assert_eq!(
+                f.calls("BossRerunJob"),
+                [json!({"job": 713, "head": f.signed})]
+            );
+            assert_eq!(
+                f.calls("BossJobStatus"),
+                [
+                    json!({"job": 713, "attempt": 1}),
+                    json!({"job": 714, "attempt": 2})
+                ]
+            );
+            {
+                let updates = updates.lock().unwrap();
+                assert!(
+                    updates.iter().any(|p| p.text.contains(reran)
+                        && p.text.contains(left)
+                        && p.waiting == Some(Waiting::Person)),
+                    "{updates:?}"
+                );
+            }
             f.shutdown().await;
         },
     );
