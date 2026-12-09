@@ -225,10 +225,13 @@ export const SCREENS = [
     frame: "#docs-frame",
     frameMeasure: tableHeaders,
     open: async (page) => {
+      // The linked repository's README, at its branch, as the fake GitHub has it: the test agent
+      // has no providers, so it serves no folder and Documents offers no shared folder.
+      await page.waitForFunction(() => typeof github !== "undefined" && (github?.repos?.length ?? 0) > 0);
       await page.locator("#docs-open").click();
       await expect(page.locator("#docs-dialog")).toBeVisible();
-      await page.locator("#docs-source").selectOption("share");
-      await page.locator("#docs-share").selectOption("app");
+      await page.locator("#docs-source").selectOption("repo");
+      await expect(page.locator("#docs-repo")).toHaveValue("app");
       await page.locator("#docs-submit").click();
       await expect(page.locator("#docs-frame")).toBeVisible();
       await expect(page.frameLocator("#docs-frame").getByRole("columnheader", { name: "Provider" })).toBeVisible();
@@ -282,13 +285,14 @@ export const SCREENS = [
         await expect(page.locator(`#start-more-${cap.id}-status`)).toHaveText(/^(Set up|Not set up): ./);
         await expect(page.locator(`#start-more-${cap.id}-open`)).toHaveText(/^(Set up|Change)$/);
       }
-      // What the test agent has: no Work IQ sign-in, no schedule, no approving offer, and its
-      // linked repository acme/app keeps no plan conventions.
+      // What the test agent has: no Work IQ sign-in, no schedule, no approving offer, and no
+      // folder it serves (it has no providers), so Plan conventions, which reads the linked
+      // folders Settings › Shared folders lists, finds none, though acme/app is linked.
       await expect(page.locator("#start-more-workiq-status")).toHaveText(/^Not set up: /);
       await expect(page.locator("#start-more-schedules-status")).toHaveText("Not set up: None yet");
       await expect(page.locator("#start-more-approvals-status")).toHaveText(/^Not set up: /);
-      await expect(page.locator("#start-more-conventions-status")).toHaveText("Not set up: None in app");
-      await expect(page.locator("#start-more-conventions-needs")).toHaveText("Needs: .proofkin/plan-conventions.md in the repository, by pull request");
+      await expect(page.locator("#start-more-conventions-status")).toHaveText("Not set up: No linked repository");
+      await expect(page.locator("#start-more-conventions-needs")).toHaveText("Needs: a linked repository and .proofkin/plan-conventions.md in it");
       await expect(page.locator("#start-more-summary")).toHaveText(/^\d of 8 set up\.$/);
     },
   },

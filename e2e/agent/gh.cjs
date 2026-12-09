@@ -4,8 +4,10 @@
 // `gh api` for GraphQL and REST, from a made-up repository acme/app with issues on a board.
 // It reaches no service. Issues the tracker files are kept in the state file
 // (UX_GH_STATE), as GitHub would keep them, so a plan's steps get their issue links; the
-// GraphQL answers follow the tracker's own fake (src/tracker/testing.rs).
+// GraphQL answers follow the tracker's own fake (src/tracker/testing.rs). Documents reads the
+// repository's files at a branch from its commits, in the bare repository UX_GH_ORIGIN names.
 "use strict";
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -13,6 +15,8 @@ const LOGIN = "alice";
 const REPO = "acme/app";
 const URL = `https://github.com/${REPO}`;
 const STATE = process.env.UX_GH_STATE || path.join(__dirname, ".gh-state.json");
+/** The made-up repository as GitHub has it: the bare repository its clone fetches from. */
+const ORIGIN = process.env.UX_GH_ORIGIN;
 const STATUSES = [["o-todo", "Todo"], ["o-prog", "In progress"], ["o-rev", "In review"], ["o-done", "Done"]];
 
 const args = process.argv.slice(2);
@@ -150,6 +154,37 @@ function mutate(state, field, input) {
 const asked = (query, what) =>
   [...query.matchAll(new RegExp(`(\\w+): ${what}\\(number: (\\d+)\\)`, "g"))].map((m) => [m[1], Number(m[2])]);
 
+/** What `git` prints in the made-up repository, or null where it fails (no such object). */
+function git(...gitArgs) {
+  if (!ORIGIN) return null;
+  try {
+    return execFileSync("git", ["--git-dir", ORIGIN, ...gitArgs], { stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
+/** The object `expression` (`rev:path`) names, as the Docs query (src/docs.rs) reads it: a
+ * blob's text, or a tree's entries, each with its path from the repository's root, and theirs;
+ * null where the revision has none. */
+function gitObject(expression) {
+  const type = git("cat-file", "-t", expression)?.toString().trim();
+  if (type === "blob") {
+    const bytes = git("cat-file", "blob", expression) ?? Buffer.alloc(0);
+    const isBinary = bytes.includes(0);
+    return { text: isBinary ? null : bytes.toString("utf8"), isBinary, byteSize: bytes.length };
+  }
+  if (type !== "tree") return null;
+  const folder = expression.slice(expression.indexOf(":") + 1);
+  const listed = (git("ls-tree", "-z", expression) ?? Buffer.alloc(0)).toString().split("\0").filter(Boolean);
+  return {
+    entries: listed.map((line) => {
+      const [meta, name] = line.split("\t");
+      return { path: `${folder}/${name}`, type: meta.split(" ")[1], object: gitObject(`${expression}/${name}`) };
+    }),
+  };
+}
+
 function graphql({ query = "", variables = {} }) {
   const name = query.split(/[({]/)[0].trim().split(/\s+/)[1] ?? "";
   return withState((state) => {
@@ -225,6 +260,16 @@ function graphql({ query = "", variables = {} }) {
         return { data: { repository: { issue: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] } } } } };
       case "MergeCommit":
         return { data: { repository: { pullRequest: { mergeCommit: null } } } };
+      case "Docs": {
+        // The README and each documented folder, by its alias, at the revision its variable
+        // names (`main:README.md`, `main:docs`).
+        if (`${variables.owner}/${variables.name}` !== REPO) return { data: { repository: null } };
+        const repository = {};
+        for (const [, alias, variable] of query.matchAll(/(\w+): object\(expression: \$(\w+)\)/g)) {
+          repository[alias] = gitObject(String(variables[variable] ?? ""));
+        }
+        return { data: { repository } };
+      }
       default:
         return { data: null, errors: [{ message: `The fake GitHub has no answer to ${name || "this query"}` }] };
     }

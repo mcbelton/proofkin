@@ -8501,18 +8501,18 @@ derive a stand-in's key from its name, so only a build with the `test-peers` car
 has the hook (it is off by default and never in a release; a build without it says it
 ignores the variable), and an agent refuses to start with the stand-ins on a profile whose
 allowlist has any other peer: they are for a throwaway test profile. GitHub is a
-fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository and its
-board. Nothing reaches a real service, and no account is needed. Once the agent runs, the
-check adds content through its API: a running plan whose hyphenated steps each have an issue
-on the board, a one-row plan, and a Develop session.
+fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
+and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
+the check adds content through its API: a running plan whose hyphenated steps each have an
+issue on the board, a one-row plan, and a Develop session.
 
 It opens these screens and dialogs:
 
 - the conversation, the Peers pane and Develop;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
-- Documents (the form, and a README with a table), From an idea, Get started, and its Set up
-  more with each capability's guided steps.
+- Documents (the form, and the linked repository's README with a table), From an idea, Get
+  started, and its Set up more with each capability's guided steps.
 
 It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme. A test fails
 when:
