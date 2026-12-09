@@ -188,6 +188,10 @@ pub enum Message {
         /// agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folders: Option<std::collections::BTreeMap<String, FolderTasks>>,
+        /// What its work keeps on disk and its last cleanup (#1614), sent with `machine`: none
+        /// when its machine's readings are withheld. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        housekeeping: Option<crate::housekeeping::Report>,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -634,6 +638,10 @@ pub struct MachineResources {
     /// Bytes in the agent's worktrees, with their build caches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees_size: Option<u64>,
+    /// Bytes in the model's session logs of the agent's profile, which its housekeeping removes
+    /// after their retention (#1614). Older agents leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_logs_size: Option<u64>,
 }
 
 /// One reading of a machine for its short history (issue #1112): numbers only, never paths,
@@ -1027,7 +1035,7 @@ impl Bounds {
 
 impl MachineResources {
     /// In words: "8 processors, 35% busy over the last minute; memory: 6 GiB of 16 GiB
-    /// available; disk: 400 GiB of 500 GiB free; worktrees: 7 GiB".
+    /// available; disk: 400 GiB of 500 GiB free; worktrees: 7 GiB; model session logs: 1.5 GiB".
     pub fn summary(&self) -> String {
         use crate::resources::gib;
         let mut parts = Vec::new();
@@ -1061,6 +1069,9 @@ impl MachineResources {
         }
         if let Some(size) = self.worktrees_size {
             parts.push(format!("worktrees: {}", gib(size)));
+        }
+        if let Some(size) = self.session_logs_size {
+            parts.push(format!("model session logs: {}", gib(size)));
         }
         if parts.is_empty() {
             "resources not reported".to_owned()
@@ -2045,6 +2056,7 @@ mod tests {
                     total: 100 * gib,
                 }],
                 worktrees_size: Some(7 * gib),
+                session_logs_size: None,
             }),
             task_budget: Some(3),
             check_slots: Some(2),
@@ -2276,6 +2288,7 @@ mod tests {
                     total: 100 * gib,
                 }],
                 worktrees_size: None,
+                session_logs_size: None,
             }),
             task_budget: None,
             check_slots: None,
@@ -2464,6 +2477,7 @@ mod tests {
                 room: None,
                 machine_withheld: false,
                 folders: None,
+                housekeeping: None,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2485,6 +2499,7 @@ mod tests {
             room: None,
             machine_withheld: false,
             folders: None,
+            housekeeping: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(

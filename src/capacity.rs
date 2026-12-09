@@ -724,6 +724,7 @@ mod tests {
                         total: 200 * GIB,
                     }],
                     worktrees_size: Some(9 * GIB),
+                    session_logs_size: None,
                 }),
                 task_budget: Some(4),
                 check_slots: Some(2),

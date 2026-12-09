@@ -285,10 +285,15 @@ pub struct CopilotBackend {
     /// The models this account may use, as last listed: what reasoning efforts each
     /// supports, to fit a task's effort to its model.
     models: tokio::sync::Mutex<Option<Vec<crate::models::Offered>>>,
+    /// Its `COPILOT_HOME`, where the CLI keeps its sessions' logs: each run marks its session
+    /// there as running while it runs (see [`crate::housekeeping::LiveSession`]). None: it
+    /// marks none.
+    home: Option<PathBuf>,
 }
 
 impl CopilotBackend {
     pub async fn start(creds: CopilotCredentials) -> Result<Self> {
+        let home = creds.home.clone();
         let mut env = vec![("COPILOT_HOME".to_owned(), creds.home.into_os_string())];
         if creds.host != DEFAULT_GITHUB_HOST {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
@@ -322,6 +327,7 @@ impl CopilotBackend {
             login,
             sandbox,
             models: tokio::sync::Mutex::new(None),
+            home: Some(home),
         })
     }
 
@@ -408,7 +414,9 @@ impl CopilotBackend {
     /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
     /// it) and the MCP servers `mcp`, on its model (if it names one) out of `allowed`
     /// (empty: any). The result names the models that answered, as the CLI's usage
-    /// events say (else the one the task asked for).
+    /// events say (else the one the task asked for). Its session's log is kept while it runs;
+    /// `sessions` is told the session's id, so its task keeps it longer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         &self,
         task: &LlmTask,
@@ -417,6 +425,7 @@ impl CopilotBackend {
         mcp: &BTreeMap<String, McpServer>,
         allowed: &[String],
         activity: Option<&ActivityReporter>,
+        sessions: Option<&crate::housekeeping::SessionIds>,
     ) -> Result<Ran> {
         let access = match (&self.sandbox, access) {
             (SandboxSupport::Unsupported(reason), Access::Full) => {
@@ -509,6 +518,19 @@ impl CopilotBackend {
             Err(e) => return Err(e).context("creating Copilot session"),
         };
         let session = Arc::new(session);
+        // Its log stays while it runs, in this process's housekeeping or another's, and while
+        // its task runs or can be resumed (#1614).
+        let id = session.id().as_str().to_owned();
+        if let Some(sessions) = sessions {
+            sessions.add(&id);
+        }
+        let _live = self.home.as_deref().and_then(|home| {
+            crate::housekeeping::LiveSession::hold(home, &id)
+                .inspect_err(|error| {
+                    eprintln!("  copilot: could not mark session {id} as running: {error:#}");
+                })
+                .ok()
+        });
         // Which models answer, and at what effort: the CLI says in a usage event after
         // each model call. And which of the model's checks it waits for, which the run's
         // hour doesn't count. And the context window the session has, which it says as it
@@ -2173,6 +2195,7 @@ mod tests {
                 &BTreeMap::new(),
                 &[],
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2217,5 +2240,46 @@ mod tests {
 
         assert!(backend.takes_images(Some("blind")).await.is_err());
         assert!(backend.takes_images(None).await.is_err());
+    }
+
+    /// #1614: while a Copilot run's model works, its session is marked as running in the
+    /// backend's Copilot home, so no housekeeping pass removes its log, in this process or
+    /// another; and the run tells its task the session's id, so the agent keeps the log while
+    /// the task runs or its result waits for its requester. The mark goes with the run.
+    #[tokio::test]
+    async fn a_copilot_run_marks_its_session_as_running_and_tells_its_task_the_sessions_id() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let fake = fake_cli::FakeCli::start_in(
+            workspace.path().to_owned(),
+            false,
+            Vec::new(),
+            Some(home.path().to_owned()),
+        );
+        let sessions = crate::housekeeping::SessionIds::default();
+        let task = LlmTask::new(Provider::Copilot, "say done");
+        fake.backend
+            .run(
+                &task,
+                Access::ReadOnly,
+                workspace.path(),
+                &BTreeMap::new(),
+                &[],
+                None,
+                Some(&sessions),
+            )
+            .await
+            .unwrap();
+        let ids = sessions.ids();
+        assert_eq!(ids.len(), 1, "the task is told its run's session: {ids:?}");
+        assert_eq!(
+            fake.live(),
+            [(ids[0].clone(), true)],
+            "marked as running while its model works"
+        );
+        assert!(
+            !crate::housekeeping::is_live(home.path(), &ids[0]),
+            "the mark goes with the run"
+        );
     }
 }

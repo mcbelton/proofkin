@@ -436,11 +436,26 @@ examples:
         #[arg(long, value_name = "NAME=VALUE", requires = "export")]
         header: Option<String>,
     },
-    /// List a profile's numbered task worktrees: whether a task works in each, the space it
-    /// and its build caches take, and when a task last used it.
+    /// List a profile's numbered task worktrees (whether a task works in each, the space it
+    /// and its build caches take, and when a task last used it), its folders' task branches
+    /// and the model's session logs, with what they all take and the agent's last cleanup.
+    /// With --clean, run the agent's housekeeping now, by your limits (`proofkin agent
+    /// limits`), keeping what the running agent's tasks use; add --dry-run to list what it
+    /// would remove, and why it keeps each task branch, removing nothing.
+    #[command(after_help = "examples:
+  proofkin worktrees --profile worker
+  proofkin worktrees --clean --dry-run --profile worker
+  proofkin worktrees --clean --profile worker")]
     Worktrees {
         #[command(flatten)]
         profile: ProfileArg,
+        /// Run the housekeeping now: remove the model's session logs, task branches and build
+        /// caches past your limits.
+        #[arg(long)]
+        clean: bool,
+        /// With --clean: list what it would remove, and remove nothing.
+        #[arg(long, requires = "clean")]
+        dry_run: bool,
     },
 }
 
@@ -671,6 +686,37 @@ impl LimitRangeArgs {
     }
 }
 
+/// How long this agent keeps what its tasks leave, and how large it lets a worktree's build
+/// caches grow: yours alone to set, which no boss changes.
+#[derive(ClapArgs)]
+struct HousekeepingArgs {
+    /// Remove the model's session logs once older than DAYS (default: 7).
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=365))]
+    keep_session_logs: Option<u32>,
+    /// Delete a task branch whose work isn't needed DAYS after its task ended (default: 14);
+    /// unfinished work stays on its branch as long.
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=365))]
+    keep_task_branches: Option<u32>,
+    /// Remove an idle worktree's build caches once unused for HOURS (default: 48).
+    #[arg(long, value_name = "HOURS", value_parser = clap::value_parser!(u32).range(1..=8760))]
+    keep_idle_caches: Option<u32>,
+    /// Clear a worktree's largest build tree before its next task once its build caches pass
+    /// SIZE, such as 40GiB (default: 40 GiB; at least 1 GiB).
+    #[arg(long, value_name = "SIZE", value_parser = proofkin::resources::parse_size)]
+    cache_cap: Option<u64>,
+}
+
+impl HousekeepingArgs {
+    fn change(&self) -> proofkin::housekeeping::Limits {
+        proofkin::housekeeping::Limits {
+            session_days: self.keep_session_logs,
+            branch_days: self.keep_task_branches,
+            idle_cache_hours: self.keep_idle_caches,
+            cache_cap: self.cache_cap,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
@@ -839,7 +885,11 @@ async fn main() -> Result<ExitCode> {
             export.as_deref(),
             header.as_deref(),
         ),
-        Some(Command::Worktrees { profile }) => run_worktrees(&profile.name),
+        Some(Command::Worktrees {
+            profile,
+            clean,
+            dry_run,
+        }) => run_worktrees(&profile.name, clean, dry_run).await,
         Some(Command::TaskChecks { dir, checks, deps }) => {
             proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?, deps).await
         }

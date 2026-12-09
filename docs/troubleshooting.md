@@ -11,6 +11,7 @@ folder the worker shares. Use your own names.
 - [What the messages mean](#what-the-messages-mean)
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
+- [A worker short of disk space](#a-worker-short-of-disk-space)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
@@ -32,7 +33,7 @@ Read what the boss already knows before you change anything.
 | The step's card under **Tasks** | Its status (**Running**, **Waiting**, done or failed) and its progress line, such as `attempt 2 of 3: running check test (3 of 4); fmt failed, clippy passed`. A waiting step says what it waits for; hover **Waiting** to see it. Once its task runs, a step with a `timeout=` says how much of its timeout it has used (`Timeout: ran 16 min of its 1 h`). A pull request step folds its last round's report under **Last maintenance round**. |
 | The feed's **Activity** view | What the agent did, in order, each line with its time: steps sent and ended, peers that came and went, resumes, merges, upgrades. The terminal prints the same lines. |
 | The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
-| `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
+| `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load`, `machine` and `housekeeping`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
 | The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts. A record over GitHub's comment limit says what it left out; the run's folder has it all. |
@@ -60,6 +61,7 @@ On the terminal prompt and the command line:
 | `proofkin audit --profile boss` | The audit log |
 | `proofkin squad list --profile boss` | Squads and their members |
 | `proofkin doctor` | Sign-ins and tools on this machine; with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)) |
+| `proofkin worktrees --profile worker` | On the worker's machine: what its work keeps on disk (worktrees, build caches, task branches, model session logs), its footprint, its last cleanup with what that couldn't remove and why, and its housekeeping limits; `--clean --dry-run` lists what a cleanup would remove now, and `--clean` runs one ([Housekeeping](housekeeping.md#proofkin-worktrees)) |
 
 ## What the messages mean
 
@@ -276,6 +278,48 @@ Visual Studio developer prompt and the model's sandbox reads the folders they na
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
 
+## A worker short of disk space
+
+**Symptoms.** A worker's tasks and checks wait, saying
+`waiting for disk space: 8.2 GiB free, the floor is 10 GiB`; its machine line under
+**Connected peers** shows little disk free; or its **Details** show a large footprint
+(`Footprint: 120 GiB · …`), or a last cleanup that couldn't remove something, in amber.
+
+**Cause.** What the worker's tasks leave: its worktrees' build caches (a build tree such as
+Cargo's `target/` can take tens of GiB), its task branches and the model's session logs. Its
+housekeeping removes them by its owner's limits, hourly and when a task ends
+([Housekeeping](housekeeping.md)), but the limits may keep more than the disk holds, or a pass
+may have failed to remove something.
+
+**Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+proofkin worktrees --profile worker                     # what takes the space, and the last cleanup
+proofkin worktrees --clean --dry-run --profile worker   # what a cleanup would remove now, and why
+```
+
+The first lists, under its **Last cleanup** line, each thing the last pass couldn't remove or
+look at, with why. The second lists what a pass would remove now, and the task branches it
+keeps, each with why.
+
+**Fix.**
+
+- `proofkin worktrees --clean --profile worker` cleans up now, keeping what the running
+  agent's tasks use.
+- To keep less, lower the worker's limits, for example
+  `proofkin agent limits --keep-idle-caches 12 --cache-cap 20GiB --keep-session-logs 3 --profile worker`.
+  Only the worker's owner can: no boss changes them
+  ([the four limits](housekeeping.md#the-four-limits)).
+- For what a pass couldn't remove, fix what its reason says (a file another program holds
+  open, say): the next pass tries again.
+
+Under the disk floor, the worker doesn't wait for a pass: it removes its idle worktrees' build
+caches at once, the least recently used first, until it has the floor plus 5 GiB free.
+
+**Verify.** `proofkin worktrees --profile worker` shows the smaller footprint, and the boss's
+**Details** show it within 10 minutes. Tasks waiting for disk space start once free space is
+back over the floor.
+
 ## Faster builds on a Windows worker
 
 **Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same
@@ -288,6 +332,11 @@ runs fmt, clippy, the tests and the claims gate in about 10.
 - Microsoft Defender scans each file the compiler and the linker read and write.
 - Each task's worktree builds into a target folder of its own, so its first check compiles
   every dependency again.
+- Housekeeping removes the build caches a worktree keeps for its next task once no task used
+  it for 48 hours, and clears its largest build tree once its build caches pass 40 GiB, so the
+  next task there builds from scratch. If the disk has room, keep them longer or let them grow
+  (`proofkin agent limits --keep-idle-caches 168 --cache-cap 80GiB --profile worker`; see
+  [the four limits](housekeeping.md#the-four-limits)).
 - Linking: each file in `tests/` is a binary of its own, linked on every change.
 
 Proofkin's repository already makes links smaller: debug builds and tests keep only line
@@ -645,6 +694,7 @@ Each peer in `GET /api/state` has:
 | `machine` | The machine's random `id` (never a host name), `tasks_running`, `checks_running` and `checks_waiting`, for every agent sharing that Proofkin home |
 | `check_costs` | What each check typically costs it, by folder: `millis`, and `peak_memory` and `cpu_millis` where its platform measured them (the median of its last 5 passing runs) |
 | `telemetry_note` | For a peer on an older release, what it leaves out and the release to upgrade to |
+| `housekeeping` | What its work keeps on disk (`footprint`: its worktrees, their build caches, its task branches and the model's session logs) and its `last_cleanup`, with when it measured them (`at`); `null` from an older peer, or one that doesn't share its machine's readings. The **Peers** list shows them under each peer's **Details** ([more](housekeeping.md#on-the-peers-list)) |
 
 The peers message also has `machine_history`: the last hour of each machine's samples, by
 machine `id`, oldest first, each dated by the boss's clock (`at_ms`).

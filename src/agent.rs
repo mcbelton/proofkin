@@ -28,6 +28,7 @@ mod check_run;
 mod ci_start;
 mod connections;
 mod delegation;
+mod housekeeping;
 mod knowledge_shares;
 mod lead;
 mod moved_rounds;
@@ -265,6 +266,10 @@ pub struct AgentConfig {
     /// asks (see [`crate::repo_new::link_for_peer`]). None: it links none, and doesn't say
     /// it would.
     pub repo_link_profile: Option<crate::profile::Profile>,
+    /// The profile whose model session logs, and whose shared folders' task branches and
+    /// worktree build caches, this agent cleans by itself, hourly and when one of its tasks
+    /// ends, by its owner's limits (see [`crate::housekeeping`]). None: it cleans none.
+    pub housekeeping: Option<crate::profile::Profile>,
 }
 
 impl AgentConfig {
@@ -326,6 +331,7 @@ impl AgentConfig {
             repo_access: None,
             commit_author: None,
             repo_link_profile: None,
+            housekeeping: None,
         }
     }
 }
@@ -759,6 +765,9 @@ struct PeerHandle {
     agent: Option<String>,
     load: Option<PeerLoad>,
     machine: Option<MachineInfo>,
+    /// What its work keeps on disk and its last cleanup, as its load last said (#1614); none
+    /// from older agents, or while it withholds its machine's readings from this agent.
+    housekeeping: Option<crate::housekeeping::Report>,
     models: crate::models::Models,
     offers: crate::models::Offers,
     private_chat: bool,
@@ -820,6 +829,8 @@ struct RecentResult {
     message: Message,
     at: tokio::time::Instant,
     plan_step: bool,
+    /// The model sessions it ran: their logs stay while it waits for its requester.
+    sessions: crate::housekeeping::SessionIds,
 }
 
 impl RecentResult {
@@ -851,6 +862,10 @@ struct ServedTask {
     label: Option<String>,
     /// The reconnect that started the wait for the requester to ask again.
     awaiting_replay: Option<u64>,
+    /// The branch it follows a pull request from, for a pull request step.
+    branch: Option<String>,
+    /// The model sessions its runs start (see [`crate::housekeeping`]).
+    sessions: crate::housekeeping::SessionIds,
 }
 
 impl ServedTask {
@@ -902,6 +917,9 @@ struct TaskRun {
     /// The task's place in its requester's usage of this agent's accounts: recorded once it
     /// has run (see [`crate::peer_usage`]).
     counted: Option<crate::peer_usage::Admitted>,
+    /// Told the model sessions its runs start, so their logs stay while it runs and while its
+    /// result waits for its requester (see [`crate::housekeeping`]).
+    sessions: Option<crate::housekeeping::SessionIds>,
 }
 
 /// What serving a peer's task produced.
@@ -999,6 +1017,8 @@ struct Inner {
     pending: Mutex<HashMap<u64, PendingTask>>,
     served: Mutex<ServedTasks>,
     served_finished: Notify,
+    /// Wakes its housekeeping when one of its tasks ends (see [`AgentConfig::housekeeping`]).
+    housekeeping_due: Notify,
     /// Peers reported via `PeerConnected` and not yet via `PeerDisconnected`.
     announced: Mutex<HashSet<EndpointId>>,
     /// Alerts for allowlisted peers that weren't connected, with when they were
@@ -1160,7 +1180,16 @@ impl Agent {
             .machine_home
             .as_deref()
             .and_then(|home| match Machine::open(home) {
-                Ok(machine) => Some(machine.with_worktrees(config.worktrees_dir.clone())),
+                Ok(machine) => {
+                    let machine = machine.with_worktrees(config.worktrees_dir.clone());
+                    // Its reported disk use counts the session logs it cleans (#1614).
+                    Some(match &config.housekeeping {
+                        Some(profile) => {
+                            machine.with_session_logs(crate::housekeeping::session_logs(profile))
+                        }
+                        None => machine,
+                    })
+                }
                 Err(error) => {
                     eprintln!("could not set up machine load reports: {error:#}");
                     None
@@ -1239,6 +1268,7 @@ impl Agent {
             pending: Mutex::new(HashMap::new()),
             served: Mutex::default(),
             served_finished: Notify::new(),
+            housekeeping_due: Notify::new(),
             announced: Mutex::new(HashSet::new()),
             held: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(first_task_id(config.task_ids.as_deref())),
@@ -1310,6 +1340,9 @@ impl Agent {
         }
         if inner.peer_usage.is_some() {
             tokio::spawn(inner.clone().watch_usage_summary());
+        }
+        if let Some(profile) = config.housekeeping {
+            tokio::spawn(inner.clone().watch_housekeeping(profile));
         }
         let agent = Self {
             inner: inner.clone(),

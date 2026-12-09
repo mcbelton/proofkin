@@ -359,6 +359,7 @@ function machineResources(r) {
     full.push(`disk: ${disks.map((d) => `${machineGib(d.free)} of ${machineGib(d.total)} free`).join(", ")}`);
   }
   if (n(r?.worktrees_size)) full.push(`worktrees take ${machineGib(r.worktrees_size)}`);
+  if (n(r?.session_logs_size)) full.push(`model session logs take ${machineGib(r.session_logs_size)}`);
   if (!full.length) return { short: "resources not reported", full: "resources not reported" };
   return { short: short.join(" · "), full: full.join("; ") };
 }
@@ -594,7 +595,7 @@ function renderPeers() {
     ].filter(Boolean);
     const upgradeWait = peerUpgradeWaitText(p);
     // Compact: its name and what it's doing, then its version and status. What it is, its
-    // machine, hints and actions open with Details.
+    // machine, its footprint, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
     const detailsId = `peer-details-${p.id}`;
     into.append(el("li", { class: "peer" },
@@ -632,6 +633,7 @@ function renderPeers() {
           machineLine(p),
           peerToolchainWarnings(p),
           peerGithubWarnings(p),
+          peerHousekeeping(p),
           p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
             ? "Upgrading when idle" : "Installing upgrade" }) : null,
           p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
@@ -763,14 +765,15 @@ function peerControlHint(peer, boss) {
 /** The connected peers whose cards show their details. */
 const peerDetailsOpen = new Set();
 
-/** Details on a compact peer card: shows or hides what it is, its machine, its hints and its
- * actions; focus stays on it as the list redraws. */
+/** Details on a compact peer card: shows or hides what it is, its machine, its footprint, its
+ * hints and its actions; focus stays on it as the list redraws. */
 function peerDetailsToggle(p, detailsId, open) {
   const id = `peer-details-toggle-${p.id}`;
   return el("button", {
     type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
     "aria-controls": detailsId, "aria-label": `Details of ${p.name}`,
-    title: open ? "Hide its machine, checks, hints and actions" : "Show its machine, checks, hints and actions",
+    title: open ? "Hide its machine, footprint, checks, hints and actions"
+      : "Show its machine, footprint, checks, hints and actions",
     onclick: () => {
       if (open) peerDetailsOpen.delete(p.id);
       else peerDetailsOpen.add(p.id);
@@ -1053,6 +1056,79 @@ function githubWarningText(w) {
   const text = `${w.share}: ${w.text}`;
   if (w.again_at_ms == null) return text;
   return w.again_at_ms > Date.now() ? `${text}; checking again at ${stamp(w.again_at_ms)}` : `${text}; checking again now`;
+}
+
+/** What a peer's work keeps on disk and its last cleanup, as its agent last reported them
+ * (#1614): its footprint on one line, with when it was measured in its tooltip; on the next,
+ * when it last cleaned up and what that removed, then in amber how many it couldn't remove and
+ * where its owner reads why. Null for an older peer, or one that withholds its machine's
+ * readings from this agent. */
+function peerHousekeeping(p) {
+  const report = p.housekeeping;
+  if (!report?.footprint) return null;
+  const cleanup = report.last_cleanup;
+  const failed = cleanup?.failed ?? 0;
+  const measured = report.at ? ` Measured ${stamp(report.at * 1000)}.` : "";
+  return el("span", { class: "peer-housekeeping" },
+    el("span", {
+      class: "peer-footprint",
+      title: `What its work keeps on disk: its worktrees, their build caches, its folders' task branches and the model's session logs.${measured}`,
+      text: footprintText(report.footprint),
+    }),
+    el("span", { class: "peer-cleanup" },
+      cleanup ? `Last cleanup ${stamp(cleanup.at * 1000)}: ${cleanupText(cleanup)}`
+        : "No cleanup yet: it cleans up hourly and when a task ends",
+      failed ? el("span", {
+        class: "warn-text",
+        text: `; ${failed} couldn't be removed or looked at. On its machine, proofkin worktrees --profile <its profile> says why.`,
+      }) : null));
+}
+
+/** A footprint in words, its total first: "Footprint: 35 GiB · 3 worktrees (2 GiB) · build
+ * caches (30 GiB) · 14 task branches · 40 model session logs (3 GiB)". */
+function footprintText(f) {
+  const n = (value) => (typeof value === "number" ? value : 0);
+  const count = (number, one, many) => `${number} ${number === 1 ? one : many}`;
+  const total = n(f.worktree_bytes) + n(f.build_cache_bytes) + n(f.session_log_bytes);
+  return [
+    `Footprint: ${diskSize(total)}`,
+    `${count(n(f.worktrees), "worktree", "worktrees")} (${diskSize(n(f.worktree_bytes))})`,
+    `build caches (${diskSize(n(f.build_cache_bytes))})`,
+    count(n(f.task_branches), "task branch", "task branches"),
+    `${count(n(f.session_logs), "model session log", "model session logs")} (${diskSize(n(f.session_log_bytes))})`,
+  ].join(" · ");
+}
+
+/** What a cleanup removed, as its agent says it: "removed 2 model session logs and 1 task
+ * branch (1 GiB freed)", or "removed nothing", then the build trees past their cap it left to
+ * clear before their worktrees' next task. */
+function cleanupText(c) {
+  const kinds = [
+    [c.session_logs, "model session log", "model session logs"],
+    [c.task_branches, "task branch", "task branches"],
+    [c.idle_caches, "idle worktree's build caches", "idle worktrees' build caches"],
+    [c.build_trees, "build tree past its cap", "build trees past their cap"],
+  ];
+  const freed = kinds.reduce((sum, [removed]) => sum + (removed?.bytes ?? 0), 0);
+  const parts = kinds.filter(([removed]) => removed?.count > 0)
+    .map(([removed, one, many]) => `${removed.count} ${removed.count === 1 ? one : many}`);
+  const listed = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0];
+  let text = parts.length ? `removed ${listed} (${diskSize(freed)} freed)` : "removed nothing";
+  const deferred = c.deferred ?? 0;
+  if (deferred === 1) text += "; 1 build tree past its cap is cleared before its worktree's next task";
+  else if (deferred > 1) text += `; ${deferred} build trees past their cap are cleared before their worktrees' next task`;
+  return text;
+}
+
+/** `bytes` as `proofkin worktrees` says a size: in the largest unit it is at least one of, to
+ * a tenth, rounded down ("512 B", "1.5 KiB", "40 GiB"). */
+function diskSize(bytes) {
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  if (bytes < 1024) return `${bytes} B`;
+  let unit = 0;
+  while (unit + 1 < units.length && bytes >= 1024 ** (unit + 2)) unit += 1;
+  const tenths = Math.floor((bytes * 10) / 1024 ** (unit + 1));
+  return `${Math.floor(tenths / 10)}${tenths % 10 ? `.${tenths % 10}` : ""} ${units[unit]}`;
 }
 
 /** The peer whose machine limits the dialog edits, and the button that opened it. */

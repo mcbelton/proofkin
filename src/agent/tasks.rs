@@ -22,7 +22,7 @@ use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
-use crate::worktree::{Worktree, branch_part, conflicts_named};
+use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 impl Inner {
     /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
@@ -337,6 +337,7 @@ impl Inner {
             granted: None,
             leftovers: workspace::Leftovers::new(),
             counted: None,
+            sessions: self.task_sessions(id, task_id),
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -475,6 +476,8 @@ impl Inner {
         if let Some(audit) = &self.audit {
             audit.record(&entry);
         }
+        // What the task leaves may go now: its housekeeping runs soon (#1614).
+        self.housekeeping_due.notify_one();
         let event = match (&audited, entry.outcome) {
             (Err(e), Outcome::Refused) => Event::TaskRefused {
                 from: from.to_owned(),
@@ -580,6 +583,7 @@ impl Inner {
         if let Some(folder) = &question_folder {
             ctx = TaskContext::new(Access::ReadOnly, folder.path());
         }
+        ctx.sessions = run.sessions.clone();
         // Past a full queue it is refused, before it counts as admitted.
         let editing = ctx.access >= Access::WorkspaceWrite;
         let (place, ready) = self.queue_task(
@@ -863,7 +867,8 @@ impl Inner {
         let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
         ask.model = choice.pick(None)?;
         ask.effort = choice.pick_effort(None)?;
-        let ctx = TaskContext::new(Access::ReadOnly, &share.path);
+        let mut ctx = TaskContext::new(Access::ReadOnly, &share.path);
+        ctx.sessions = self.task_sessions(id, task_id);
         // What the model is asked: the prompt, with the changes its owner last asked for
         // (`asked`, in round `rounds` of changes).
         let (mut base, mut asked, mut rounds) = (prompt.clone(), None::<String>, 0);
@@ -1334,7 +1339,7 @@ impl Inner {
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);
             let unfinished = format!(
-                "{subject} (unfinished)\n\n{}Task {task_id} from {from}: it stopped before it \
+                "{subject}{UNFINISHED}\n\n{}Task {task_id} from {from}: it stopped before it \
                  finished. Kept by {} with Proofkin.",
                 own.map(|o| format!("{o}\n\n")).unwrap_or_default(),
                 self.name
@@ -2267,7 +2272,7 @@ async fn keep_unfinished_work(
 fn unfinished_message(task: &LlmTask, task_id: u64, from: &str, name: &str, why: &str) -> String {
     let (subject, own) = commit_subject(task);
     let message = format!(
-        "{subject} (unfinished)\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
+        "{subject}{UNFINISHED}\n\n{}Task {task_id} from {from}: {why}. Kept by {name} with \
          Proofkin.",
         own.map(|o| format!("{o}\n\n")).unwrap_or_default()
     );

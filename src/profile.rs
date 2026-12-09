@@ -703,6 +703,12 @@ pub struct ProfileConfig {
     /// the owner changes them or resets them (see [`ProfileConfig::effective_limits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boss_limits: Option<BossLimits>,
+    /// How long this agent keeps what its tasks leave (the model's session logs, ended tasks'
+    /// branches, idle worktrees' build caches) and how large it lets a worktree's build caches
+    /// grow (`proofkin agent limits --keep-session-logs 7`, see [`crate::housekeeping`]): its
+    /// owner's alone. No limits request from a peer reaches them, a controlling boss's included.
+    #[serde(default, skip_serializing_if = "crate::housekeeping::Limits::is_empty")]
+    pub housekeeping: crate::housekeeping::Limits,
 }
 
 impl ProfileConfig {
@@ -1174,6 +1180,28 @@ impl Profile {
         }
         profile.write_config()?;
         Ok(true)
+    }
+
+    /// Sets how long this agent keeps what its tasks leave and how large it lets a worktree's
+    /// build caches grow to those in `change`, after going back to the defaults with `reset`,
+    /// and returns them as they are now. Its owner sets them: no peer's request does. Invalid
+    /// ones change nothing.
+    pub fn update_housekeeping(
+        &self,
+        change: &crate::housekeeping::Limits,
+        reset: bool,
+    ) -> Result<crate::housekeeping::Limits> {
+        change.validate()?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let base = if reset {
+            crate::housekeeping::Limits::default()
+        } else {
+            profile.config.housekeeping
+        };
+        profile.config.housekeeping = base.with(change);
+        profile.write_config()?;
+        Ok(profile.config.housekeeping)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
@@ -2151,6 +2179,12 @@ impl Profile {
         self.dir.join("pull-requests")
     }
 
+    /// The record of this agent's last housekeeping pass: when it ran and what it removed (see
+    /// [`crate::housekeeping::Record`]).
+    pub fn housekeeping_path(&self) -> PathBuf {
+        self.dir.join("housekeeping.json")
+    }
+
     /// The web UI's latest tasks, kept across restarts.
     pub fn tasks_path(&self) -> PathBuf {
         self.dir.join("tasks.json")
@@ -2878,6 +2912,93 @@ mod tests {
         assert!(p.reset_boss_limits().unwrap());
         assert!(!p.reset_boss_limits().unwrap(), "nothing left to reset");
         assert_eq!(p.reload().unwrap().config.effective_limits(), owner);
+    }
+
+    /// Issue #1614: how long the agent keeps what its tasks leave, and the cap on a worktree's
+    /// build caches, are its owner's: kept in the profile, merged, validated and reset. A limits
+    /// request carries only the resource limits, whatever it names, and a boss's change to them,
+    /// a reset included, leaves these as the owner set them.
+    #[test]
+    fn housekeeping_limits_are_the_owners_and_a_bosss_limits_request_leaves_them() {
+        use crate::housekeeping::Limits;
+        use crate::protocol::{Bounds, LimitRanges, Message, ResourceLimits};
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "w").unwrap();
+        let days = Limits {
+            session_days: Some(3),
+            ..Limits::default()
+        };
+        assert_eq!(p.update_housekeeping(&days, false).unwrap(), days);
+        let cap = Limits {
+            cache_cap: Some(20 << 30),
+            ..Limits::default()
+        };
+        let owners = Limits {
+            cache_cap: Some(20 << 30),
+            ..days
+        };
+        assert_eq!(p.update_housekeeping(&cap, false).unwrap(), owners);
+        assert_eq!(
+            owners.summary(),
+            "session logs kept 3 days; ended tasks' branches 14 days; idle worktrees' build \
+             caches 48 hours; build caches capped at 20 GiB a worktree"
+        );
+        for (bad, error) in [
+            (
+                Limits {
+                    session_days: Some(0),
+                    ..Limits::default()
+                },
+                "session logs are kept 1 to 365 days, not 0",
+            ),
+            (
+                Limits {
+                    idle_cache_hours: Some(9000),
+                    ..Limits::default()
+                },
+                "idle worktrees keep their build caches 1 to 8760 hours, not 9000",
+            ),
+            (
+                Limits {
+                    cache_cap: Some(1 << 20),
+                    ..Limits::default()
+                },
+                "the cap on a worktree's build caches is at least 1 GiB, not 1 MiB",
+            ),
+        ] {
+            let refused = p.update_housekeeping(&bad, false).unwrap_err();
+            assert_eq!(refused.to_string(), error);
+        }
+        assert_eq!(p.reload().unwrap().config.housekeeping, owners);
+
+        let asked: Message = serde_json::from_value(serde_json::json!({
+            "type": "limits_request",
+            "request_id": 1,
+            "reset": true,
+            "limits": { "tasks": 1, "session_days": 365, "cache_cap": 1 },
+        }))
+        .unwrap();
+        let Message::LimitsRequest { limits, reset, .. } = asked else {
+            panic!("a limits request: {asked:?}");
+        };
+        let tasks = ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        };
+        assert_eq!((limits, reset), (tasks, true));
+        let bounds =
+            |owner: &ResourceLimits, ranges: &LimitRanges| Bounds::new(owner, ranges, None, None);
+        p.update_boss_limits("boss", "id", &limits, reset, bounds)
+            .unwrap();
+        p.update_limits(&ResourceLimits::default(), true).unwrap();
+        assert_eq!(p.reload().unwrap().config.housekeeping, owners);
+
+        assert_eq!(
+            p.update_housekeeping(&Limits::default(), true).unwrap(),
+            Limits::default()
+        );
+        let json = std::fs::read_to_string(root.path().join("w/profile.json")).unwrap();
+        assert!(!json.contains("housekeeping"), "{json}");
     }
 
     #[test]

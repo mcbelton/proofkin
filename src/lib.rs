@@ -36,6 +36,7 @@ pub mod factory;
 pub mod gh_auth;
 pub mod github;
 pub mod github_policy;
+pub mod housekeeping;
 pub mod idea;
 pub mod images;
 pub mod invite;

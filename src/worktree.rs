@@ -171,8 +171,8 @@ async fn git(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
     git_output(args, cmd.output().await)
 }
 
-/// [`git`], where nothing can be awaited (a worktree that is dropped).
-fn git_blocking(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
+/// [`git`], where nothing can be awaited (a worktree that is dropped, a housekeeping pass).
+pub(crate) fn git_blocking(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
     git_output(args, git_command(dir, hooks, args).output())
 }
 
@@ -240,6 +240,19 @@ fn uncommitted_root(name: &str) -> bool {
 /// Cache files, by name or by ending.
 const CACHE_FILES: &[&str] = &[".DS_Store", "Thumbs.db", ".coverage", ".eslintcache"];
 const CACHE_ENDINGS: &[&str] = &[".pyc", ".pyo"];
+
+/// Whether `name` names a cache folder a slot keeps for its next task: a build tree.
+pub(crate) fn is_build_tree(name: &str) -> bool {
+    ROOT_CACHE_DIRS.contains(&name) || CACHE_DIRS.contains(&name)
+}
+
+/// How the subject of a commit of a task's unfinished work ends (see
+/// [`Worktree::keep_unfinished`]).
+pub(crate) const UNFINISHED: &str = " (unfinished)";
+
+/// Where a peer's build trees cleared before a slot's next task wait for housekeeping to remove
+/// them, in its caches folder (`<folder>/<peer>/.cache/.trash`).
+pub(crate) const TRASH_DIR: &str = ".trash";
 
 fn entry_at(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
@@ -333,6 +346,7 @@ impl Slot {
             match clear_slot(&path) {
                 Ok(true) => {
                     let _ = lock.set_modified(std::time::SystemTime::now());
+                    clear_marked(&cache, &name);
                     return Ok((
                         path,
                         Self {
@@ -383,6 +397,47 @@ fn clear_slot(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Moves the build trees named to clear before slot `number`'s next task (`<number>.clear`
+/// beside its lock in the peer's caches folder `cache`, see
+/// [`NumberedWorktree::clear_before_next_task`]) out of its saved caches, into the peer's trash
+/// for housekeeping to remove: the task taking the slot starts without them, at once.
+fn clear_marked(cache: &Path, number: &str) {
+    let marker = cache.join(format!("{number}.clear"));
+    let names = match fs::read_to_string(&marker) {
+        Ok(names) => names,
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!("could not read {}: {error}", marker.display());
+            return;
+        }
+    };
+    let trash = cache.join(TRASH_DIR);
+    for name in names
+        .lines()
+        .map(str::trim)
+        .filter(|name| is_build_tree(name))
+    {
+        let tree = cache.join(number).join(name);
+        if !tree.is_dir() {
+            continue;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let aside = trash.join(format!("{number}-{name}-{stamp}"));
+        if fs::create_dir_all(&trash)
+            .and_then(|()| fs::rename(&tree, &aside))
+            .is_err()
+            && let Err(error) = fs::remove_dir_all(&tree)
+        {
+            eprintln!("could not clear build tree {}: {error}", tree.display());
+        }
+    }
+    if let Err(error) = fs::remove_file(&marker) {
+        eprintln!("could not remove {}: {error}", marker.display());
+    }
+}
+
 /// A numbered worktree in an agent's worktrees folder (`<folder>/<peer>/<n>`), with the
 /// build caches it keeps between tasks (`<folder>/<peer>/.cache/<n>`).
 #[derive(Debug, Clone)]
@@ -404,17 +459,83 @@ impl NumberedWorktree {
         self.try_lock().is_none()
     }
 
-    /// Its slot's lock, unless a task holds it.
-    fn try_lock(&self) -> Option<File> {
+    /// Its slot's lock, unless a task holds it: holding it keeps a task from taking the slot.
+    pub(crate) fn try_lock(&self) -> Option<File> {
         let lock = OpenOptions::new().write(true).open(&self.lock).ok()?;
         lock.try_lock().ok()?;
         Some(lock)
+    }
+
+    /// When a task last took it or left it, as its lock says now.
+    pub(crate) fn last_used(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(&self.lock)
+            .and_then(|meta| meta.modified())
+            .ok()
     }
 
     /// Bytes in its checkout and its build caches.
     pub fn size(&self) -> u64 {
         crate::resources::folder_size(&self.checkout)
             .saturating_add(crate::resources::folder_size(&self.caches))
+    }
+
+    /// Its build trees with the bytes each takes, largest first: those it keeps for its next
+    /// task and, while a task works in it (`in_use`), those in its checkout. An idle slot's
+    /// checkout is one a stopped agent left behind, whose files stay as they are.
+    pub(crate) fn build_trees(&self, in_use: bool) -> Vec<(String, u64)> {
+        let dirs = if in_use {
+            vec![&self.checkout, &self.caches]
+        } else {
+            vec![&self.caches]
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for dir in &dirs {
+            for name in root_caches_in(dir).unwrap_or_default() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        let mut trees: Vec<(String, u64)> = names
+            .into_iter()
+            .map(|name| {
+                let bytes = dirs.iter().fold(0u64, |bytes, dir| {
+                    bytes.saturating_add(crate::resources::folder_size(&dir.join(name)))
+                });
+                (name.to_owned(), bytes)
+            })
+            .collect();
+        trees.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        trees
+    }
+
+    /// Has its build tree `tree` (`target`, say) cleared before its next task, which starts
+    /// without it: its caches passed their cap while a task worked in it. The trees to clear
+    /// are named one a line beside its lock (`<n>.clear`).
+    pub(crate) fn clear_before_next_task(&self, tree: &str) -> Result<()> {
+        anyhow::ensure!(is_build_tree(tree), "{tree:?} isn't a build tree");
+        let path = self.lock.with_extension("clear");
+        let mut names: Vec<String> = match fs::read_to_string(&path) {
+            Ok(names) => names.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        if !names.iter().any(|name| name == tree) {
+            names.push(tree.to_owned());
+        }
+        crate::store::write_atomic(&path, (names.join("\n") + "\n").as_bytes())
+    }
+
+    /// Forgets the build trees to clear before its next task: its caches went whole.
+    pub(crate) fn forget_clearing(&self) {
+        let path = self.lock.with_extension("clear");
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("could not remove {}: {error}", path.display());
+        }
     }
 }
 

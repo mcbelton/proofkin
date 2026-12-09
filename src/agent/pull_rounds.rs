@@ -2220,7 +2220,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             _ => None,
         };
-        let ctx = TaskContext::new(access, &wt.path);
+        let mut ctx = TaskContext::new(access, &wt.path);
+        ctx.sessions = self.task_sessions(id, task_id);
         // Tests added late must be named in a claim too, or the pull request's claims gate fails.
         let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
             && checks.iter().any(|(name, command)| {
