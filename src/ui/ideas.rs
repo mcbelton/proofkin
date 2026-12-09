@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::idea_check::{Choice, Place};
 use super::plan_images::{PlanImages, StepImage};
 use super::{
     ApiError, AppState, PlanProgress, Shared, bad_request, internal, pause_plan,
@@ -20,6 +21,7 @@ use super::{
 use crate::agent::{ApprovalAsk, Delivered};
 use crate::idea::{Flow, Host, Idea, NewFlow, RunEnd};
 use crate::images::NewImage;
+use crate::plan::{ANY_SQUAD, SquadStore};
 use crate::repo_new::{NewRepo, Starter};
 use crate::runs::RunRecord;
 
@@ -29,12 +31,25 @@ pub(super) struct IdeaHost(pub(super) AppState);
 #[async_trait::async_trait]
 impl Host for IdeaHost {
     fn takes_pull_requests(&self, peer: &str, folder: &str) -> bool {
-        self.0
-            .agent
-            .peers()
-            .iter()
-            .find(|p| p.name == peer)
-            .is_some_and(|p| crate::plan::pull_request_refusal(p, folder).is_none())
+        let peers = self.0.agent.peers();
+        let Some(squad) = peer.strip_prefix('#') else {
+            return peers
+                .iter()
+                .find(|p| p.name == peer)
+                .is_some_and(|p| crate::plan::pull_request_refusal(p, folder).is_none());
+        };
+        // A squad's work lands when each connected member that shares the folder takes pull
+        // request steps there.
+        let members = self.0.squads.lock().unwrap().online(squad, &peers);
+        let sharing: Vec<_> = members
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.shares.iter().any(|s| s.name == folder))
+            .collect();
+        !sharing.is_empty()
+            && sharing
+                .iter()
+                .all(|p| crate::plan::pull_request_refusal(p, folder).is_none())
     }
 
     async fn start(
@@ -61,6 +76,11 @@ impl Host for IdeaHost {
             cancelled: record.cancelled(),
             verdict: record.verdict_line(),
         })
+    }
+
+    fn took(&self, run: &str) -> Option<u64> {
+        let record = RunRecord::load(&self.0.info.profile.runs_dir(), run).ok()?;
+        record.finished_unix.checked_sub(record.started_unix)
     }
 
     fn running(&self, plan: u64) -> bool {
@@ -138,6 +158,42 @@ fn refused(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
 }
 
+/// Why `#name` can't take a flow's steps (`what`): it isn't one of the owner's squads.
+pub(super) fn no_squad(squads: &SquadStore, name: &str, what: &str) -> Option<String> {
+    if squads.is_any(name) || squads.get(name).is_some() {
+        return None;
+    }
+    let mut yours: Vec<String> = squads
+        .squads
+        .iter()
+        .map(|q| format!("#{}", q.name))
+        .collect();
+    if squads.is_any(ANY_SQUAD) {
+        yours.insert(0, format!("#{ANY_SQUAD}"));
+    }
+    Some(format!(
+        "there is no squad #{name} for {what}: pick one of yours ({}), or make one with New squad \
+         under Settings › Peers and allowlist, or proofkin squad create {name} --member NAME",
+        yours.join(", ")
+    ))
+}
+
+/// The squad that reviews a new flow's implementation: the one the owner picked, which must
+/// be one of their squads; else `qa` when they have one, else the built-in `#any`.
+pub(super) fn reviewers_squad(squads: &SquadStore, given: Option<&str>) -> Result<String, String> {
+    let given = given
+        .map(|g| g.trim().trim_start_matches('#'))
+        .filter(|g| !g.is_empty());
+    match given {
+        Some(name) => match no_squad(squads, name, "the reviewers") {
+            Some(why) => Err(why),
+            None => Ok(name.to_owned()),
+        },
+        None if squads.get("qa").is_some() => Ok("qa".to_owned()),
+        None => Ok(ANY_SQUAD.to_owned()),
+    }
+}
+
 /// `GET /api/ideas`: every flow, newest first, and them in words for the CLI.
 pub(super) async fn list(State(s): State<AppState>) -> Json<Value> {
     let flows = s.ideas.list();
@@ -181,8 +237,9 @@ pub(super) struct NewBody {
     /// A folder the peer shares.
     #[serde(default)]
     folder: Option<String>,
-    /// Or a new GitHub repository by that name, as a folder of the peer: a digital worker of
-    /// the owner's, or a connected worker that links it for this agent.
+    /// Or a new GitHub repository by that name, as a folder of the peer (a digital worker of
+    /// the owner's, or a connected worker that links it for this agent), or of each member of
+    /// the squad that can have it.
     #[serde(default)]
     new_repo: Option<String>,
     /// The new repository's starter, owner, visibility (private unless `false`), license
@@ -207,6 +264,10 @@ pub(super) struct NewBody {
     test: Option<String>,
     #[serde(default)]
     lint: Option<String>,
+    /// The first stage's plan as the owner edited it in the preview (`POST
+    /// /api/ideas/preview`): checked like any other plan, and run on the stage's first attempt.
+    #[serde(default)]
+    plan: Option<String>,
     /// The images sent with the problem (#1401), each `{"name", "data"}` with the content in
     /// base64: kept with the flow, and given to the turns that start its stages' plans from
     /// the idea.
@@ -231,6 +292,38 @@ pub(super) async fn create(
         (Some(folder), None) => (folder, false),
         (None, Some(repo)) => (repo, true),
     };
+    // The dialog's check of its choices first (see [`super::idea_check`]), so Start fails
+    // for no reason the dialog could have shown: the new repository's name is checked as it
+    // is made.
+    let word = |v: &Option<String>, default: &'static str| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let (test, lint) = (word(&body.test, "test"), word(&body.lint, "lint"));
+    let choice = Choice {
+        peer: body.peer.trim(),
+        place: if new_repo {
+            Place::New(body.starter)
+        } else {
+            Place::Folder(&folder)
+        },
+        reviewers: body.reviewers.as_deref(),
+        test: &test,
+        lint: &lint,
+    };
+    let problems = super::idea_check::problems(&s, &choice, None)
+        .await
+        .map_err(|e| internal(format!("{e:#}")))?;
+    if let Some(why) = problems.blocking() {
+        return Err(bad_request(why));
+    }
+    let reviewers = {
+        let squads = s.squads.lock().unwrap();
+        reviewers_squad(&squads, body.reviewers.as_deref()).map_err(bad_request)?
+    };
     let new = NewFlow {
         idea: Idea {
             problem: body.problem,
@@ -239,12 +332,24 @@ pub(super) async fn create(
         },
         peer: body.peer,
         folder,
-        reviewers: body.reviewers,
+        reviewers: Some(reviewers),
         test: body.test,
         lint: body.lint,
+        first_plan: body.plan,
     };
     // Checked before anything is made.
     let checked = Flow::new("idea-0".to_owned(), new.clone()).map_err(refused)?;
+    // The first stage's plan as the owner edited it: checked as the preview checked it.
+    if let Some(text) = &checked.first_plan
+        && let Some(why) = super::idea_preview::first_plan_refusal(
+            &s,
+            text,
+            new_repo.then_some(checked.folder.as_str()),
+        )
+        .await
+    {
+        return Err(bad_request(why));
+    }
     // Its images too, and that the turns they go to take them (#1401).
     let told = super::images::checked(&body.images)?;
     let images = crate::images::as_told(&body.images, &told);
@@ -315,14 +420,21 @@ pub(super) async fn create(
 
 /// Makes the new GitHub repository `repo` with the owner's account and has the peer of
 /// `flow` link it, taking pull request steps: a digital worker of the owner's, with full
-/// access for the owner, or a connected worker that links it for this agent (see
+/// access for the owner, or a connected worker that links it for this agent; for a squad,
+/// each member that can have it, so its steps run there (see
 /// [`super::repo_links::make_new_repo`]). What to tell the owner.
 async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<String> {
     let me = s.info.profile.reload()?;
     let peer = flow.peer.as_str();
-    let (made, worker) = super::repo_links::make_new_repo(s, &me, peer, repo).await?;
+    let on = super::repo_links::make_new_repo(s, &me, peer, repo).await?;
+    let (made, names) = (&on.made, on.names());
     let (slug, name) = (&made.slug, &made.folder);
-    s.system("info", crate::repo_new::made_text(&made, peer));
+    let shown = if peer.starts_with('#') {
+        format!("{names} ({peer})")
+    } else {
+        names
+    };
+    s.system("info", crate::repo_new::made_text(made, &shown));
     let missing: Vec<&str> = [flow.test.as_str(), flow.lint.as_str()]
         .into_iter()
         .filter(|check| !made.checks.contains_key(*check))
@@ -335,20 +447,46 @@ async fn new_repository(s: &Shared, flow: &Flow, repo: &NewRepo) -> Result<Strin
             missing.join(" or ")
         )
     };
-    Ok(match worker {
-        Some(worker) if worker.is_running() => format!(
-            " Made {slug} as folder {name} on {peer}: restart {peer} so it lets you use the \
-             folder; the spec starts once it does.{checks}"
-        ),
-        Some(_) => format!(
-            " Made {slug} as folder {name} on {peer}: start {peer}; the spec starts once it \
-             runs.{checks}"
-        ),
-        None => format!(
-            " Made {slug} as folder {name} on {peer}, which shares it with you; the spec \
-             starts once it does.{checks}"
-        ),
-    })
+    let skipped = if on.skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" Not on: {}.", on.skipped.join("; "))
+    };
+    if let [linked] = on.linked.as_slice() {
+        let peer = &linked.name;
+        return Ok(match &linked.worker {
+            Some(worker) if worker.is_running() => format!(
+                " Made {slug} as folder {name} on {shown}: restart {peer} so it lets you use \
+                 the folder; the spec starts once it does.{skipped}{checks}"
+            ),
+            Some(_) => format!(
+                " Made {slug} as folder {name} on {shown}: start {peer}; the spec starts once \
+                 it runs.{skipped}{checks}"
+            ),
+            None => format!(
+                " Made {slug} as folder {name} on {shown}, which shares it with you; the spec \
+                 starts once it does.{skipped}{checks}"
+            ),
+        });
+    }
+    let todo: Vec<String> = on
+        .linked
+        .iter()
+        .filter_map(|l| match &l.worker {
+            Some(worker) if worker.is_running() => Some(format!("restart {}", l.name)),
+            Some(_) => Some(format!("start {}", l.name)),
+            None => None,
+        })
+        .collect();
+    let todo = if todo.is_empty() {
+        String::new()
+    } else {
+        format!(" {} so it lets you use the folder;", todo.join(" and "))
+    };
+    Ok(format!(
+        " Made {slug} as folder {name} on {shown}:{todo} the spec starts once one of them \
+         shares it with you.{skipped}{checks}"
+    ))
 }
 
 /// `POST /api/ideas/{id}/pause`: no stage or plan of it starts, and the owner isn't asked,
@@ -410,4 +548,45 @@ fn changed(s: &Shared, id: &str, message: String) -> Result<Json<Value>, ApiErro
         .map_err(internal)?
         .ok_or_else(|| bad_request(format!("there is no idea {id}")))?;
     Ok(Json(json!({ "idea": view(s, &flow), "message": message })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The squads a flow's reviewers and work go to are the owner's: one they picked (with or
+    /// without its #) must exist, saying how to make it when it doesn't; with none picked,
+    /// `qa` reviews only when there is a squad of that name, else the built-in `#any`.
+    #[test]
+    fn a_flows_reviewers_and_squad_are_one_of_the_owners_squads() {
+        let mut squads = SquadStore::default();
+        assert_eq!(reviewers_squad(&squads, None).as_deref(), Ok("any"));
+        assert_eq!(reviewers_squad(&squads, Some("  ")).as_deref(), Ok("any"));
+        let why = reviewers_squad(&squads, Some("qa")).unwrap_err();
+        assert_eq!(
+            why,
+            "there is no squad #qa for the reviewers: pick one of yours (#any), or make one \
+             with New squad under Settings › Peers and allowlist, or proofkin squad create qa \
+             --member NAME"
+        );
+        squads
+            .set("devboxes", vec!["office".into(), "laptop".into()])
+            .unwrap();
+        assert_eq!(
+            reviewers_squad(&squads, Some("#devboxes")).as_deref(),
+            Ok("devboxes")
+        );
+        assert_eq!(reviewers_squad(&squads, None).as_deref(), Ok("any"));
+        squads.set("qa", vec!["tester".into()]).unwrap();
+        assert_eq!(reviewers_squad(&squads, None).as_deref(), Ok("qa"));
+        assert_eq!(no_squad(&squads, "devboxes", "the work"), None);
+        assert_eq!(no_squad(&squads, "any", "the work"), None);
+        let why = no_squad(&squads, "m365", "the work").unwrap();
+        assert!(
+            why.starts_with(
+                "there is no squad #m365 for the work: pick one of yours (#any, #devboxes, #qa)"
+            ),
+            "{why}"
+        );
+    }
 }

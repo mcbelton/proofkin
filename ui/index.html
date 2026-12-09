@@ -2818,7 +2818,8 @@
   <dialog id="idea-new-dialog" aria-labelledby="idea-new-h">
     <form method="dialog" id="idea-new-form" novalidate>
       <h2 id="idea-new-h">New from an idea</h2>
-      <p class="muted small">Your idea goes through three stages, each run as plans in the folder you pick: the spec and a runnable prototype, the architecture and design, then readiness and the implementation. You approve each stage before the next starts.</p>
+      <div id="idea-new-fields">
+      <p class="muted small">Your idea goes through three stages, each run as plans in the folder you pick: the spec and a runnable prototype, the architecture and design, then readiness and the implementation. You approve each stage before the next starts. Next shows the stages and their plans before anything starts.</p>
       <label class="field">
         <span>The problem it solves</span>
         <textarea id="idea-problem" rows="4" maxlength="4000" aria-describedby="idea-problem-hint"></textarea>
@@ -2836,9 +2837,11 @@
         <span class="muted small" id="idea-constraints-hint">What it must respect: platforms, deadlines, policies.</span>
       </label>
       <label class="field">
-        <span>Peer</span>
-        <select id="idea-peer" aria-describedby="idea-peer-hint"></select>
-        <span class="muted small" id="idea-peer-hint">The connected agent that does the work.</span>
+        <span>Peer or squad</span>
+        <select id="idea-peer" aria-describedby="idea-peer-hint idea-peer-note idea-peer-error"></select>
+        <span class="muted small" id="idea-peer-hint">A connected peer that runs coding tasks, or a squad with one: a squad's members that share the folder do the work. Paused and offline ones say so.</span>
+        <span class="warn-text small" id="idea-peer-note"></span>
+        <span class="form-error field-error" id="idea-peer-error" role="alert"></span>
       </label>
       <fieldset class="field idea-where">
         <legend>Where the work goes</legend>
@@ -2847,19 +2850,20 @@
       </fieldset>
       <label class="field" id="idea-folder-field">
         <span>Folder</span>
-        <select id="idea-folder" aria-describedby="idea-folder-hint idea-folder-note"></select>
+        <select id="idea-folder" aria-describedby="idea-folder-hint idea-folder-note idea-folder-error idea-checks-note"></select>
         <span class="muted small" id="idea-folder-hint">Each stage's work lands here through a pull request when the folder takes pull request steps.</span>
         <span class="warn-text small" id="idea-folder-note"></span>
+        <span class="form-error field-error" id="idea-folder-error" role="alert"></span>
       </label>
       <label class="field" id="idea-repo-field" hidden>
         <span>Repository name</span>
-        <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint idea-repo-note">
-        <span class="muted small" id="idea-repo-hint">A GitHub repository made with your account and linked as a folder of the peer, taking pull requests: one of your digital workers, or a connected worker that lets you control it. Letters, digits, '-', '_' and '.' You confirm its name, visibility and owner before it is made.</span>
-        <span class="warn-text small" id="idea-repo-note"></span>
+        <input id="idea-repo" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-hint idea-repo-error">
+        <span class="muted small" id="idea-repo-hint">A GitHub repository made with your account and linked as a folder of the peer, taking pull requests: one of your digital workers, or a connected worker that lets you control it, or each member of a squad that can have it. Letters, digits, '-', '_' and '.' You confirm its name, visibility and owner before it is made.</span>
+        <span class="form-error field-error" id="idea-repo-error" role="alert"></span>
       </label>
       <label class="field" id="idea-repo-starter-field" hidden>
         <span>Starter</span>
-        <select id="idea-repo-starter" aria-describedby="idea-repo-starter-hint">
+        <select id="idea-repo-starter" aria-describedby="idea-repo-starter-hint idea-checks-note">
           <option value="empty">Empty: a README and a .gitignore</option>
           <option value="node">Node and TypeScript service</option>
           <option value="python">Python service</option>
@@ -2879,27 +2883,44 @@
         <input id="idea-repo-owner" type="text" maxlength="39" spellcheck="false" autocomplete="off" aria-describedby="idea-repo-owner-hint">
         <span class="muted small" id="idea-repo-owner-hint">An organization you may create repositories in. Empty: your account.</span>
       </label>
-      <details class="idea-more">
+      <p class="warn-text small field-error" id="idea-checks-note"></p>
+      <details class="idea-more" id="idea-more">
         <summary>Reviewers and checks</summary>
         <label class="field">
-          <span>Reviewers <span class="muted">(optional)</span></span>
-          <input id="idea-reviewers" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="qa" aria-describedby="idea-reviewers-hint">
-          <span class="muted small" id="idea-reviewers-hint">The squad that reviews the implementation. Empty: qa.</span>
+          <span>Reviewers</span>
+          <select id="idea-reviewers" aria-describedby="idea-reviewers-hint idea-reviewers-note idea-reviewers-error"></select>
+          <span class="muted small" id="idea-reviewers-hint">The squad whose member reviews the implementation: one of yours with a connected member that can do the work.</span>
+          <span class="warn-text small" id="idea-reviewers-note"></span>
+          <span class="form-error field-error" id="idea-reviewers-error" role="alert"></span>
         </label>
         <label class="field">
           <span>Test check <span class="muted">(optional)</span></span>
-          <input id="idea-test" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="test" aria-describedby="idea-checks-hint">
+          <input id="idea-test" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="test" aria-describedby="idea-checks-hint idea-checks-note">
         </label>
         <label class="field">
           <span>Lint check <span class="muted">(optional)</span></span>
-          <input id="idea-lint" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="lint" aria-describedby="idea-checks-hint">
+          <input id="idea-lint" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="lint" aria-describedby="idea-checks-hint idea-checks-note">
           <span class="muted small" id="idea-checks-hint">The folder's checks the implementation runs. Empty: test and lint.</span>
         </label>
       </details>
+      </div>
+      <section id="idea-preview" class="idea-preview" hidden aria-labelledby="idea-preview-h" aria-describedby="idea-preview-intro">
+        <h3 id="idea-preview-h" tabindex="-1">What Start runs</h3>
+        <p class="muted small" id="idea-preview-intro"></p>
+        <ol class="idea-stages" id="idea-preview-stages" aria-label="Stages"></ol>
+        <label class="field">
+          <span>The first stage's plan</span>
+          <textarea id="idea-preview-plan" class="mono" rows="10" spellcheck="false" autocomplete="off" aria-describedby="idea-preview-plan-hint idea-preview-plan-note"></textarea>
+          <span class="muted small" id="idea-preview-plan-hint">Edit it before Start if you like: it is checked like any other plan, and Start runs it as you leave it. If the stage is done again later, it is planned from the playbook with your note.</span>
+          <span class="warn-text small" id="idea-preview-plan-note"></span>
+        </label>
+        <div class="plan-problems" id="idea-preview-check" aria-live="polite"></div>
+      </section>
       <p class="form-error" id="idea-new-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="idea-new-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="idea-new-submit">Start</button>
+        <button type="button" class="btn" id="idea-new-back" hidden>Back</button>
+        <button type="submit" class="btn primary" id="idea-new-submit">Next: preview the stages</button>
       </div>
     </form>
   </dialog>

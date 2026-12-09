@@ -51,6 +51,8 @@ mod factory;
 mod github;
 mod github_sign_in;
 pub mod hosts;
+mod idea_check;
+mod idea_preview;
 mod ideas;
 mod images;
 mod invites;
@@ -1875,6 +1877,11 @@ async fn start_inner(
         .route(
             "/api/ideas",
             get(ideas::list).post(ideas::create).layer(message_limit()),
+        )
+        .route("/api/ideas/check", post(idea_check::route))
+        .route(
+            "/api/ideas/preview",
+            post(idea_preview::route).layer(message_limit()),
         )
         .route("/api/ideas/{id}", get(ideas::get))
         .route("/api/ideas/{id}/images/{at}", get(plan_images::idea_image))

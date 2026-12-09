@@ -6300,6 +6300,434 @@ impl FakePulls {
     }
 }
 
+/// The title of the spec package [`SpecModel`] writes.
+const SPEC_TITLE: &str = "Wishlist";
+
+/// The model steps of the spec and design playbooks, by the words their own task starts with.
+const IDEA_STEPS: [(&str, &str); 5] = [
+    ("spec", "Write the spec for this feature"),
+    ("api", "Design the REST API contract"),
+    ("ux", "Build the clickable UX prototype"),
+    ("trace", "Add a claim for every acceptance criterion"),
+    ("arch", "Design the architecture of this feature"),
+];
+
+/// A fake model for a flow from an idea (#1688): each step of the spec playbook writes its
+/// part of a starter spec package (see [`proofkin::spec::starter`]), so the step's built-in
+/// checks pass; the design playbook's first step is noted, then held. It notes each step it
+/// is asked to do.
+#[derive(Default)]
+struct SpecModel {
+    asked: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl Executor for SpecModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        // A step's own task comes last in its prompt, after its skills and earlier results.
+        let Some(step) = IDEA_STEPS
+            .iter()
+            .filter_map(|(id, words)| task.prompt.rfind(*words).map(|at| (at, *id)))
+            .max()
+            .map(|(_, id)| id)
+        else {
+            anyhow::bail!("the fake model has no answer for: {}", task.prompt);
+        };
+        self.asked.lock().unwrap().push(step);
+        let file = match step {
+            "spec" => "spec/SPEC.md",
+            "api" => "spec/openapi.json",
+            "ux" => "prototype/index.html",
+            "trace" => {
+                proofkin::spec::init(&ctx.workspace, SPEC_TITLE, true)?;
+                return Ok(Ran::new(
+                    "added a claim for each acceptance criterion",
+                    None,
+                ));
+            }
+            _ => return std::future::pending().await,
+        };
+        let (_, text) = proofkin::spec::starter(SPEC_TITLE)
+            .into_iter()
+            .find(|(path, _)| *path == file)
+            .expect("the starter has the file");
+        let path = ctx.workspace.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+        Ok(Ran::new(format!("wrote {file}"), None))
+    }
+}
+
+/// The owner's web UI, for a test to call its API as the page does.
+struct Page {
+    port: u16,
+    token: String,
+}
+
+impl Page {
+    /// The page at `url`, as `proofkin ui` gives it (`http://127.0.0.1:PORT/#t=TOKEN`).
+    fn at(url: &str) -> Self {
+        let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        Self {
+            port: port.parse().unwrap(),
+            token: token.to_owned(),
+        }
+    }
+
+    /// `method path` with `body`: its status and answer.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let port = self.port;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+             Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            self.token,
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("an HTTP response");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Flow `id` as its page shows it. A stage that failed or was rejected fails the test.
+    async fn idea(&self, id: &str) -> serde_json::Value {
+        let (status, answer) = self.call("GET", &format!("/api/ideas/{id}"), None).await;
+        assert_eq!(status, 200, "{answer}");
+        let idea = answer["idea"].clone();
+        if idea["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["status"] == "failed" || s["status"] == "rejected")
+        {
+            panic!("{}", self.stuck(id, "a stage failed").await);
+        }
+        idea
+    }
+
+    /// Why the test fails: `what`. Says where flow `id` and its plans' steps are.
+    async fn stuck(&self, id: &str, what: &str) -> String {
+        let (_, idea) = self.call("GET", &format!("/api/ideas/{id}"), None).await;
+        let (_, state) = self.call("GET", "/api/state", None).await;
+        let steps: Vec<String> = state["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| !t["plan"].is_null())
+            .map(|t| {
+                format!(
+                    "plan {} step {}: {} {} {}",
+                    t["plan"], t["step"], t["status"], t["progress"]["text"], t["output"]
+                )
+            })
+            .collect();
+        format!(
+            "{what}: {id} is {:#}\nits plans' steps:\n{}",
+            idea["idea"],
+            steps.join("\n")
+        )
+    }
+}
+
+/// #1688: New from an idea end to end, with fake peers and a fake GitHub. An idea whose work
+/// goes to squad #devboxes (office, which shares folder app and takes pull request steps
+/// there, and laptop, which runs coding tasks but doesn't share it) starts as the dialog's
+/// Start starts it: its choices checked and its stages previewed, which starts nothing, then
+/// `POST /api/ideas`. Stage 1 runs the spec playbook on office (the squad's member that can
+/// do it), its sign-offs answered as the page answers them, and opens its pull request on the
+/// fake GitHub from the branch holding the whole spec package. The flow waits for that pull
+/// request, then asks the owner to approve the stage; stage 2 starts only on Approve, its plan
+/// going to the squad too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idea_on_a_squad_runs_stage_one_to_its_pull_request_and_stage_two_on_approve() {
+    use proofkin::ui::{self, UiInfo};
+    use serde_json::json;
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let model = Arc::new(SpecModel::default());
+    let idle = Arc::new(SpecModel::default());
+    let mut office = Node::new("office");
+    office.executor = Some(model.clone());
+    let mut laptop = Node::new("laptop");
+    laptop.executor = Some(idle.clone());
+    let mut owner = Node::new("owner");
+    mutual(&mut office, &mut owner);
+    mutual(&mut laptop, &mut owner);
+    let check = exists_check("README.md");
+    let checks = [("test", check.clone()), ("lint", check)]
+        .map(|(name, command)| (name.to_owned(), command))
+        .into();
+    office
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    office.shares.set_pull_requests("app", true, false).unwrap();
+    office.grant("owner", Access::Full, &["app"]);
+    office.pulls = Some(pulls.clone());
+    let (office, _oe) = office.start().await;
+    let (laptop, _le) = laptop.start().await;
+    let (owner, owner_events) = owner.start().await;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let mut squads = SquadStore::default();
+    squads
+        .set("devboxes", vec!["office".into(), "laptop".into()])
+        .unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    let server = ui::start(
+        owner.clone(),
+        owner_events,
+        UiInfo {
+            workspace: profile.dir.clone(),
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let page = Page::at(&server.url);
+    owner.connect(office.addr()).await.unwrap();
+    owner.connect(laptop.addr()).await.unwrap();
+    wait_for_peers(&owner, 2).await;
+    timeout(wait(), async {
+        while !owner.peers().iter().any(|p| {
+            p.name == "office" && p.shares.iter().any(|s| s.name == "app" && s.pull_requests)
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the owner sees office's folder app, which takes pull request steps");
+
+    // The dialog's choices: the squad, its folder, the reviewers. Each one can work.
+    let flow = json!({
+        "problem": "Shoppers forget what they wanted to buy. Keep a list of it for them.",
+        "users": "Shoppers of the web shop",
+        "constraints": "",
+        "peer": "#devboxes",
+        "folder": "app",
+        "new_repo": null,
+        "reviewers": "devboxes",
+        "test": null,
+        "lint": null,
+    });
+    let (status, checked) = page
+        .call("POST", "/api/ideas/check", Some(flow.clone()))
+        .await;
+    assert_eq!(status, 200, "{checked}");
+    assert!(checked["blocking"].is_null(), "{checked}");
+    assert_eq!(checked["problems"], json!({}), "{checked}");
+
+    // Next: the stages Start runs, the first stage's plan checked; nothing starts.
+    let mut next = flow.clone();
+    next["plan"] = json!(null);
+    let (status, previewed) = page.call("POST", "/api/ideas/preview", Some(next)).await;
+    assert_eq!(status, 200, "{previewed}");
+    let preview = &previewed["preview"];
+    assert_eq!(
+        (&preview["target"], &preview["folder"], &preview["lands"]),
+        (&json!("#devboxes"), &json!("app"), &json!(true)),
+        "{preview:#}"
+    );
+    assert_eq!(preview["stages"].as_array().unwrap().len(), 3);
+    let first = &preview["stages"][0]["plans"][0];
+    assert_eq!(first["playbook"], "spec");
+    let steps = first["steps"].as_array().unwrap();
+    let land = steps.last().unwrap();
+    assert_eq!(
+        (&land["id"], &land["kind"], &land["runs"]),
+        (
+            &json!("land"),
+            &json!("pull request"),
+            &json!("#devboxes:app")
+        ),
+        "{first:#}"
+    );
+    assert!(
+        steps
+            .iter()
+            .filter(|s| s["kind"] == "model")
+            .all(|s| s["runs"] == "#devboxes:app"),
+        "{first:#}"
+    );
+    assert_eq!(previewed["check"]["ok"], true, "{:#}", previewed["check"]);
+    let (_, ideas) = page.call("GET", "/api/ideas", None).await;
+    assert_eq!(ideas["ideas"], json!([]), "the preview kept no flow");
+    assert!(model.asked.lock().unwrap().is_empty() && owner.approvals().is_empty());
+
+    // Start: the flow, its first stage's plan running.
+    let (status, started) = page.call("POST", "/api/ideas", Some(flow)).await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["id"], "idea-1");
+    let idea = &started["idea"];
+    assert_eq!(idea["peer"], "#devboxes");
+    assert_eq!(idea["stages"][0]["status"], "running", "{idea:#}");
+    assert_eq!(idea["stages"][0]["runs"][0]["playbook"], "spec");
+    assert_eq!(idea["stages"][0]["runs"][0]["lands"], true);
+    let title = idea["title"].as_str().unwrap().to_owned();
+    let stage_title = format!("Spec and prototype of idea-1: {title}");
+
+    // Its sign-offs are answered as the page answers them, until its pull request opens.
+    let mut signed = Vec::new();
+    let opened = timeout(wait(), async {
+        while pulls.opened.lock().unwrap().is_empty() {
+            for signoff in owner.approvals() {
+                if signoff.title == stage_title || signed.contains(&signoff.id) {
+                    continue;
+                }
+                let path = format!("/api/approvals/{}", signoff.id);
+                let yes = json!({ "approved": true, "changes": false, "note": "" });
+                let (status, answer) = page.call("POST", &path, Some(yes)).await;
+                assert_eq!(status, 200, "{answer}");
+                signed.push(signoff.id);
+            }
+            page.idea("idea-1").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if opened.is_err() {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "stage 1 opened no pull request").await
+        );
+    }
+    assert_eq!(*model.asked.lock().unwrap(), ["spec", "api", "ux", "trace"]);
+    let (share, ask, _, by) = pulls.calls.lock().unwrap()[0].clone();
+    assert_eq!(share, "app");
+    assert_eq!(by.step.as_deref(), Some("land"));
+    assert!(
+        ask.title.starts_with("Spec and prototype: Shoppers forget"),
+        "{}",
+        ask.title
+    );
+    let mut signoffs: Vec<&str> = ask.signoffs.iter().map(|s| s.step.as_str()).collect();
+    signoffs.sort_unstable();
+    assert_eq!(signoffs, ["product-ok", "tech-ok"]);
+    assert_eq!(signed.len(), 2);
+    // Its branch holds the whole spec package.
+    for file in ["spec/SPEC.md", "spec/openapi.json", "prototype/index.html"] {
+        assert!(!shown(repo.path(), &ask.branch, file).is_empty(), "{file}");
+    }
+    let claims = shown(repo.path(), &ask.branch, "evidence/claims.json");
+    assert!(claims.contains("\"AC-1\""), "{claims}");
+
+    // While the pull request is open, the stage waits: the owner isn't asked yet.
+    let idea = page.idea("idea-1").await;
+    assert_eq!(idea["stages"][0]["status"], "running", "{idea:#}");
+    assert!(owner.approvals().iter().all(|a| a.title != stage_title));
+
+    // Merged on GitHub: the stage's plan passes, and the owner is asked to approve it.
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let approving = timeout(wait(), async {
+        loop {
+            let idea = page.idea("idea-1").await;
+            if let Some(request) = idea["stages"][0]["approval_request"].as_u64() {
+                return (idea, request);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok((idea, request)) = approving else {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "the owner wasn't asked to approve stage 1")
+                .await
+        );
+    };
+    let stage = &idea["stages"][0];
+    assert_eq!(stage["status"], "approving", "{idea:#}");
+    assert_eq!(stage["runs"][0]["passed"], true, "{idea:#}");
+    assert_eq!(idea["stages"][1]["status"], "waiting", "{idea:#}");
+    assert_eq!(idea["stages"][1]["runs"], json!([]), "{idea:#}");
+    let open = owner
+        .approvals()
+        .into_iter()
+        .find(|a| a.id == request)
+        .expect("the stage's approval request is open");
+    assert_eq!(open.title, stage_title);
+    assert!(
+        open.text
+            .contains("Approve to start Architecture and design."),
+        "{}",
+        open.text
+    );
+    assert!(!model.asked.lock().unwrap().contains(&"arch"));
+
+    // Approve: stage 2's plan starts, its first step on the squad's member.
+    let path = format!("/api/approvals/{request}");
+    let yes = json!({ "approved": true, "changes": false, "note": "" });
+    let (status, answer) = page.call("POST", &path, Some(yes)).await;
+    assert_eq!(status, 200, "{answer}");
+    let second = timeout(wait(), async {
+        loop {
+            let idea = page.idea("idea-1").await;
+            if idea["stages"][1]["status"] == "running"
+                && model.asked.lock().unwrap().contains(&"arch")
+            {
+                return idea;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok(idea) = second else {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "stage 2 didn't start on Approve")
+                .await
+        );
+    };
+    assert_eq!(idea["stages"][0]["status"], "approved", "{idea:#}");
+    assert!(
+        idea["stages"][0]["answer"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("Approved by owner")),
+        "{idea:#}"
+    );
+    assert_eq!(idea["stages"][1]["runs"][0]["playbook"], "design");
+    assert_eq!(pulls.opened.lock().unwrap().len(), 1);
+    assert!(
+        idle.asked.lock().unwrap().is_empty(),
+        "laptop doesn't share app"
+    );
+    office.shutdown().await;
+    laptop.shutdown().await;
+    owner.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
     let seed = git_repo();

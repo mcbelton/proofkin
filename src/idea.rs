@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 use crate::agent::{ApprovalAsk, CHANGES_ASKED, Delivered};
 use crate::images::NewImage;
 
+pub mod preview;
+
 /// A stage of the flow: the playbooks it runs as plans, one after the other.
 pub struct StageDef {
     pub key: &'static str,
@@ -80,7 +82,8 @@ pub struct Idea {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewFlow {
     pub idea: Idea,
-    /// The peer whose folder holds the work.
+    /// The peer whose folder holds the work, or `#squad`: its members that share the folder
+    /// do it.
     pub peer: String,
     pub folder: String,
     /// The squad that reviews the implementation (default `qa`).
@@ -88,6 +91,9 @@ pub struct NewFlow {
     /// The folder's checks the implementation runs (default `test` and `lint`).
     pub test: Option<String>,
     pub lint: Option<String>,
+    /// The first stage's plan as the owner edited it in the preview (see [`preview`]): its
+    /// first attempt runs it in place of the playbook's.
+    pub first_plan: Option<String>,
 }
 
 /// Where a stage is.
@@ -178,6 +184,10 @@ pub struct Flow {
     pub test: String,
     #[serde(default = "default_lint")]
     pub lint: String,
+    /// The first stage's plan as the owner edited it before Start: the stage's first attempt
+    /// runs it; doing the stage again plans it from the playbook, with the owner's note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Paused>,
     pub stages: Vec<Stage>,
@@ -246,7 +256,10 @@ impl Flow {
         }
         let peer = new.peer.trim().to_owned();
         let folder = new.folder.trim().to_owned();
-        check_word("the peer", &peer)?;
+        match peer.strip_prefix('#') {
+            Some(squad) => check_word("the squad", squad)?,
+            None => check_word("the peer", &peer)?,
+        }
         check_word("the folder", &folder)?;
         let word = |value: Option<String>, default: &str| {
             value
@@ -260,6 +273,19 @@ impl Flow {
         check_word("the reviewers' squad", &reviewers)?;
         check_word("the test check", &test)?;
         check_word("the lint check", &lint)?;
+        let first_plan = match new.first_plan {
+            Some(text) if text.trim().is_empty() => {
+                bail!(
+                    "the first stage's plan is empty: write its steps, or build the preview again"
+                )
+            }
+            Some(text) => {
+                crate::plan::Plan::parse(&text)
+                    .map_err(|e| anyhow!("the first stage's plan: {e:#}"))?;
+                Some(text)
+            }
+            None => None,
+        };
         let stages = STAGES
             .iter()
             .map(|def| Stage {
@@ -285,6 +311,7 @@ impl Flow {
             reviewers,
             test,
             lint,
+            first_plan,
             paused: None,
             stages,
         })
@@ -324,18 +351,37 @@ impl Flow {
         change.replace("{{", "{ {").replace("}}", "} }")
     }
 
-    /// The plan stage `at` runs next (its current part): its playbook filled in with the
-    /// flow's idea, peer and folder, ending, if `lands`, with a pull request step that lands
-    /// the work in the folder.
+    /// Who does the flow's work in a plan: `@peer`, or `#squad`.
+    pub fn target(&self) -> String {
+        if self.peer.starts_with('#') {
+            self.peer.clone()
+        } else {
+            format!("@{}", self.peer)
+        }
+    }
+
+    /// The plan stage `at` runs next (its current part): the owner's edit of the first
+    /// stage's plan on its first attempt, else its playbook's (see [`Flow::playbook_plan`]).
     pub fn plan_text(&self, at: usize, lands: bool) -> Result<String> {
         let stage = self.stages.get(at).context("no such stage")?;
-        let def = &STAGES[at];
+        if let (0, 0, 0, Some(text)) = (at, stage.part, stage.attempt, &self.first_plan) {
+            return Ok(text.clone());
+        }
+        self.playbook_plan(at, stage.part, lands)
+    }
+
+    /// Part `part` of stage `at`'s plans: its playbook filled in with the flow's idea, peer
+    /// (or squad) and folder, ending, if `lands`, with a pull request step that lands the
+    /// work in the folder.
+    pub fn playbook_plan(&self, at: usize, part: usize, lands: bool) -> Result<String> {
+        let def = STAGES.get(at).context("no such stage")?;
         let playbook = def
             .playbooks
-            .get(stage.part)
+            .get(part)
             .context("the stage has no more plans")?;
+        let squad = self.peer.strip_prefix('#');
         let vars: BTreeMap<String, String> = [
-            ("peer", self.peer.clone()),
+            ("peer", squad.unwrap_or(&self.peer).to_owned()),
             ("folder", self.folder.clone()),
             ("change", self.change(at)),
             ("change_id", self.id.clone()),
@@ -346,7 +392,17 @@ impl Flow {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-        let mut text = crate::playbooks::render(playbook, &vars)?;
+        let mut text = if squad.is_some() {
+            // The steps the playbook gives its peer go to the squad's members.
+            let (_, _, template) = crate::playbooks::templates()
+                .into_iter()
+                .find(|(name, ..)| name == playbook)
+                .with_context(|| format!("there is no playbook '{playbook}'"))?;
+            let template = template.replace("@{{peer}}", "#{{peer}}");
+            crate::playbooks::render_text(playbook, &template, &vars)?
+        } else {
+            crate::playbooks::render(playbook, &vars)?
+        };
         if lands {
             let plan = crate::plan::Plan::parse(&text)?;
             let leaves: Vec<&str> = plan
@@ -359,9 +415,9 @@ impl Flow {
                 text.push('\n');
             }
             text.push_str(&format!(
-                "land after {} pr @{}:{} {}: {}\n",
+                "land after {} pr {}:{} {}: {}\n",
                 leaves.join(","),
-                self.peer,
+                self.target(),
                 self.folder,
                 def.title,
                 self.title
@@ -740,6 +796,11 @@ pub trait Host: Send + Sync {
     ) -> std::result::Result<(u64, String), String>;
     /// How run `run` ended, once it is saved.
     fn ended(&self, run: &str) -> Option<RunEnd>;
+    /// How long run `run` took, in seconds, once it is saved: what a flow's preview says a
+    /// stage takes (see [`preview`]).
+    fn took(&self, _run: &str) -> Option<u64> {
+        None
+    }
     /// Whether plan `plan` runs here.
     fn running(&self, plan: u64) -> bool;
     /// A new id for an approval request.
@@ -1091,6 +1152,7 @@ mod tests {
             reviewers: None,
             test: None,
             lint: None,
+            first_plan: None,
         }
     }
 
@@ -1461,6 +1523,41 @@ mod tests {
             title_of("Make v1.2 faster. Today it is slow"),
             "Make v1.2 faster"
         );
+    }
+
+    /// A flow for a squad (`#devboxes`) sends each step its playbooks give the peer to the
+    /// squad's members, in the folder, and lands each stage's work with a pull request step of
+    /// the squad's; a squad's name is a single word too.
+    #[test]
+    fn a_flow_for_a_squad_sends_its_steps_to_the_squads_members() {
+        let mut new = idea();
+        new.peer = "#devboxes".to_owned();
+        new.reviewers = Some("review".to_owned());
+        let mut flow = Flow::new("idea-1".to_owned(), new).unwrap();
+        assert_eq!(flow.peer, "#devboxes");
+        assert_eq!(flow.target(), "#devboxes");
+        for (at, part) in [(0, 0), (1, 0), (2, 0), (2, 1)] {
+            flow.stages[at].part = part;
+            let text = flow.plan_text(at, true).unwrap();
+            assert!(!text.contains("@devboxes"), "{text}");
+            assert!(text.contains(" #devboxes:app "), "{text}");
+            let plan = crate::plan::Plan::parse(&text).unwrap();
+            let land = plan.steps.iter().find(|s| s.id == "land").unwrap();
+            assert!(land.pr, "{text}");
+            assert_eq!(land.target, crate::plan::Target::Squad("devboxes".into()));
+        }
+        assert!(
+            flow.plan_text(2, false)
+                .unwrap()
+                .contains("verify after impl #review:app")
+        );
+        assert_eq!(
+            Flow::new("idea-1".to_owned(), idea()).unwrap().target(),
+            "@alice"
+        );
+        let mut new = idea();
+        new.peer = "#dev boxes".to_owned();
+        assert!(Flow::new("idea-1".to_owned(), new).is_err());
     }
 
     /// The images sent with an idea's problem are kept beside its flow, and go when it is

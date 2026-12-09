@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "NEW-REPO-ON-ANY-WORKER-OR-SQUAD",
+      "area": "from an idea",
+      "claim": "A new repository can be made and linked on any worker, not only a digital worker, through one piece New from an idea and Connect a repository can share. Its check says in words why a worker can't have one before anything is made: it isn't connected, its agent runs a release that doesn't link new repositories, it isn't signed in to GitHub, or the name is taken. On a connected peer that isn't a digital worker, the owner's account makes the repository and the peer's own agent links it as its folder with the starter's checks and pull request steps, giving it to the owner. On a squad, it is made once and linked on each member that can have it (digital workers and peers), the others left out saying why, so the squad's steps run where it is.",
+      "tests": [
+        "new_repo::a_new_repository_is_made_on_any_worker_or_squad_and_says_why_one_cant_have_it"
+      ]
+    }
+  ]
+}
