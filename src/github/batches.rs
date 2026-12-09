@@ -174,15 +174,11 @@ impl GithubCredentials {
         Ok(self.workflow_listing(slug).await?.unwrap_or_default())
     }
 
-    /// Why CI doesn't run on the repository's batch branches (`proofkin/queue/**`, #1174),
-    /// and what to add, as its GitHub Actions workflows on the default branch say; `None`
-    /// when a workflow runs on pushes to them.
-    pub(crate) async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>> {
+    /// The repository's GitHub Actions workflows on its default branch, each path with its
+    /// YAML; `None` when it has no workflows folder.
+    pub(super) async fn workflow_texts(&self, slug: &str) -> Result<Option<Vec<(String, String)>>> {
         let Some(paths) = self.workflow_listing(slug).await? else {
-            return Ok(Some(format!(
-                "the repository has no GitHub Actions workflows in {WORKFLOWS_DIR} to run CI on \
-                 batch branches"
-            )));
+            return Ok(None);
         };
         let api = GhApi::new(self.clone());
         let mut workflows = Vec::new();
@@ -201,6 +197,19 @@ impl GithubCredentials {
                 .with_context(|| format!("decoding {path}"))?;
             workflows.push((path, String::from_utf8_lossy(&text).into_owned()));
         }
+        Ok(Some(workflows))
+    }
+
+    /// Why CI doesn't run on the repository's batch branches (`proofkin/queue/**`, #1174),
+    /// and what to add, as its GitHub Actions workflows on the default branch say; `None`
+    /// when a workflow runs on pushes to them.
+    pub(crate) async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>> {
+        let Some(workflows) = self.workflow_texts(slug).await? else {
+            return Ok(Some(format!(
+                "the repository has no GitHub Actions workflows in {WORKFLOWS_DIR} to run CI on \
+                 batch branches"
+            )));
+        };
         Ok(batch_trigger_missing(&workflows))
     }
 }
@@ -254,16 +263,8 @@ pub(crate) fn batch_trigger_missing(workflows: &[(String, String)]) -> Option<St
 
 /// Whether a push to `branch` runs the workflow `text`: `None` when it has no push trigger.
 fn push_runs_on(text: &str, branch: &str) -> Option<bool> {
-    let lines: Vec<(usize, &str)> = text
-        .lines()
-        .map(yaml_without_comment)
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| (line.len() - line.trim_start().len(), line.trim()))
-        .collect();
-    // YAML 1.1 readers take a bare `on` for `true`.
-    let start = lines.iter().position(|(indent, line)| {
-        *indent == 0 && yaml_key(line).is_some_and(|(key, _)| matches!(key, "on" | "true"))
-    })?;
+    let lines = yaml_lines(text);
+    let start = yaml_on(&lines)?;
     let (_, value) = yaml_key(lines[start].1)?;
     if value.starts_with('{') {
         return value.contains("push").then_some(true);
@@ -326,6 +327,24 @@ fn branch_filter_matches(pattern: &str, branch: &str) -> bool {
     regex::Regex::new(&expression).is_ok_and(|re| re.is_match(branch))
 }
 
+/// The lines of workflow `text` that hold something, each without its comment, with its indent
+/// and trimmed.
+pub(super) fn yaml_lines(text: &str) -> Vec<(usize, &str)> {
+    text.lines()
+        .map(yaml_without_comment)
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| (line.len() - line.trim_start().len(), line.trim()))
+        .collect()
+}
+
+/// Where a workflow's `lines` (see [`yaml_lines`]) have its top-level `on:`, which YAML 1.1
+/// readers take a bare `on` of for `true`.
+pub(super) fn yaml_on(lines: &[(usize, &str)]) -> Option<usize> {
+    lines.iter().position(|(indent, line)| {
+        *indent == 0 && yaml_key(line).is_some_and(|(key, _)| matches!(key, "on" | "true"))
+    })
+}
+
 /// A YAML line without its comment.
 fn yaml_without_comment(line: &str) -> &str {
     let mut quote = None;
@@ -344,7 +363,7 @@ fn yaml_without_comment(line: &str) -> &str {
 }
 
 /// A YAML mapping line's key and inline value: `push:` gives `("push", "")`.
-fn yaml_key(line: &str) -> Option<(&str, &str)> {
+pub(super) fn yaml_key(line: &str) -> Option<(&str, &str)> {
     if line.starts_with('-') {
         return None;
     }
@@ -355,7 +374,7 @@ fn yaml_key(line: &str) -> Option<(&str, &str)> {
     Some((yaml_unquote(key.trim()), value.trim()))
 }
 
-fn yaml_unquote(text: &str) -> &str {
+pub(super) fn yaml_unquote(text: &str) -> &str {
     text.strip_prefix('\'')
         .and_then(|t| t.strip_suffix('\''))
         .or_else(|| text.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
@@ -375,7 +394,7 @@ fn yaml_items(value: &str) -> Vec<&str> {
 }
 
 /// The items of the list `name` among a mapping's `lines`, inline or one per line.
-fn yaml_list<'a>(lines: &[(usize, &'a str)], name: &str) -> Option<Vec<&'a str>> {
+pub(super) fn yaml_list<'a>(lines: &[(usize, &'a str)], name: &str) -> Option<Vec<&'a str>> {
     let level = lines.first()?.0;
     let at = lines.iter().position(|(indent, line)| {
         *indent == level && yaml_key(line).is_some_and(|(key, _)| key == name)
@@ -393,7 +412,10 @@ fn yaml_list<'a>(lines: &[(usize, &'a str)], name: &str) -> Option<Vec<&'a str>>
 }
 
 /// The lines under `lines[at]`: indented deeper, or list items at its indent.
-fn yaml_children<'a, 'b>(lines: &'b [(usize, &'a str)], at: usize) -> &'b [(usize, &'a str)] {
+pub(super) fn yaml_children<'a, 'b>(
+    lines: &'b [(usize, &'a str)],
+    at: usize,
+) -> &'b [(usize, &'a str)] {
     let indent = lines[at].0;
     let rest = &lines[at + 1..];
     let end = rest

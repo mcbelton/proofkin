@@ -392,6 +392,7 @@ pub(crate) fn pr_ask(
         ci_off: step.ci_off,
         ci_cancel_off: false,
         draft: step.draft,
+        labels: step.labels.clone(),
         retry_profile: None,
         takeover: None,
         boss_merges: false,

@@ -687,7 +687,7 @@ const planBuilder = (() => {
       changed(true);
       return;
     }
-    const prOptions = ["reviewers", "approvers", "update", "comments", "ci", "draft"];
+    const prOptions = ["reviewers", "approvers", "labels", "update", "comments", "ci", "draft"];
     if (kind !== "pr") {
       for (const option of prOptions) planText.setValues(s, option, null);
     }

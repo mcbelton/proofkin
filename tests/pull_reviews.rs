@@ -459,8 +459,9 @@ impl PullRequests for FastPulls {
         share: &str,
         number: u64,
         head: &str,
+        labels: &[String],
     ) -> Result<Option<FailedCheck>> {
-        self.0.failed_check(share, number, head).await
+        self.0.failed_check(share, number, head, labels).await
     }
 
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
@@ -544,6 +545,10 @@ impl PullRequests for FastPulls {
 
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review> {
         self.0.request_reviews(share, number, logins).await
+    }
+
+    async fn add_labels(&self, share: &str, number: u64, labels: &[String]) -> Result<()> {
+        self.0.add_labels(share, number, labels).await
     }
 
     async fn approval_policy(
@@ -767,6 +772,8 @@ struct Fixture {
     actions: Arc<FakeActions>,
     /// The GitHub accounts the step asks to review (its plan's `reviewers=`).
     reviewers: Vec<String>,
+    /// The labels the step adds to its pull request (its plan's `labels=`).
+    labels: Vec<String>,
     /// Each update of the step's progress so far, as its card gets them.
     seen: Arc<Mutex<Vec<Progress>>>,
 }
@@ -1036,6 +1043,7 @@ impl Fixture {
             approvals,
             actions,
             reviewers: Vec::new(),
+            labels: Vec::new(),
             seen: Arc::default(),
         };
         fixture.save();
@@ -1067,6 +1075,7 @@ impl Fixture {
             ci_off: self.ci_off,
             ci_cancel_off: self.ci_cancel_off,
             draft: self.draft,
+            labels: self.labels.clone(),
             retry_profile: None,
             takeover: None,
             boss_merges: false,
@@ -4981,6 +4990,255 @@ fn a_pull_request_step_fails_without_retrying_a_non_fast_forward_push() {
                 progress.iter().all(|p| !p.text.contains("trying again in")),
                 "{progress:?}"
             );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1646: a pull request step with `labels=windows` adds the label to the pull request it
+/// opens, through GitHub's API with its agent's account, so that the workflows that run on it
+/// run before the merge; its result says so.
+#[test]
+fn a_pull_request_step_with_labels_windows_adds_the_label_when_it_opens_its_pull_request() {
+    with_fake_gh(
+        "a_pull_request_step_with_labels_windows_adds_the_label_when_it_opens_its_pull_request",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "labels=windows", false);
+            labels_once_opened(f, run, &["windows"]).await;
+        },
+    );
+}
+
+/// Issue #1646: the plan conventions of a repository that say `pr_labels: windows`, as the
+/// boss's clone of it has them, make each pull request step of its folders add the label when
+/// it opens its pull request, after the step's own labels.
+#[test]
+fn a_conventions_pr_labels_windows_adds_the_label_when_a_pull_request_step_opens_its_pull_request()
+{
+    with_fake_gh(
+        "a_conventions_pr_labels_windows_adds_the_label_when_a_pull_request_step_opens_its_pull_request",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            let clone = f.dir.path().join("boss-clone");
+            fs::create_dir_all(clone.join(".proofkin")).unwrap();
+            fs::write(
+                clone.join(".proofkin").join("plan-conventions.md"),
+                "---\npr_labels: windows\n---\n",
+            )
+            .unwrap();
+            let boss = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            RepoStore {
+                repos: vec![Repo {
+                    name: "app".into(),
+                    slug: "acme/app".into(),
+                    host: "github.com".into(),
+                    path: clone,
+                    branch: "main".into(),
+                }],
+            }
+            .save(&boss.repos_path())
+            .unwrap();
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "labels=ci", false);
+            labels_once_opened(f, run, &["ci", "windows"]).await;
+        },
+    );
+}
+
+/// Waits for pull request step `ship` of `run` to be ready for its owner to merge, having added
+/// `labels` to the pull request it opened, then merges it: the step's result names them.
+async fn labels_once_opened(mut f: Fixture, run: MergePlan, labels: &[&str]) {
+    run.says("ready for you to merge").await;
+    assert_eq!(f.calls("OpenPullRequest"), [json!({"draft": false})]);
+    assert_eq!(
+        f.calls("AddLabels"),
+        [json!({"number": 7, "labels": labels})]
+    );
+    f.state["state"] = json!("MERGED");
+    f.save();
+    match run.finish().await {
+        StepState::Done { output, .. } => {
+            let said = format!(" Labeled: {}.", labels.join(", "));
+            assert!(output.contains(&said), "{output}");
+        }
+        other => panic!("{other:?}"),
+    }
+    f.shutdown().await;
+}
+
+/// The workflows of a repository whose windows.yml runs on the `windows` label, as this
+/// repository's do, and whose ci.yml runs it for a pull request labeled `windows` (#1646).
+fn label_workflows() -> Value {
+    json!({
+        "ci.yml": "name: ci\non:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n  \
+            windows:\n    if: contains(github.event.pull_request.labels.*.name, 'windows')\n    \
+            uses: ./.github/workflows/windows.yml\n",
+        "windows.yml": "name: windows\non:\n  pull_request:\n    types: [labeled]\n  \
+            workflow_call:\njobs:\n  test-windows:\n    \
+            if: github.event.label.name == 'windows'\n    runs-on: windows-latest\n",
+    })
+}
+
+/// A check run of job `job` of GitHub Actions run `run`, `required` or not, completed with
+/// `conclusion`, else in progress.
+fn actions_check(
+    name: &str,
+    run: u64,
+    job: u64,
+    required: bool,
+    conclusion: Option<&str>,
+) -> Value {
+    json!({
+        "name": name, "isRequired": required,
+        "status": if conclusion.is_some() { "COMPLETED" } else { "IN_PROGRESS" },
+        "conclusion": conclusion, "checkSuite": { "app": { "slug": "github-actions" } },
+        "detailsUrl": format!("https://github.com/acme/app/actions/runs/{run}/job/{job}"),
+    })
+}
+
+/// ci.yml's `test`, which GitHub requires, passed in its run 41.
+fn required_test_passed() -> Value {
+    actions_check("test", 41, 700, true, Some("SUCCESS"))
+}
+
+/// The runs on `head` of ci.yml (41) and, with `windows`, of windows.yml (that run), as GitHub
+/// Actions lists them.
+fn label_runs(head: &str, windows: Option<u64>) -> Value {
+    let run = |id: u64, file: &str| {
+        let mut run = workflow_run(id, head, "pull_request", "completed");
+        run["path"] = json!(format!(".github/workflows/{file}"));
+        run
+    };
+    let mut runs = vec![run(41, "ci.yml")];
+    runs.extend(windows.map(|id| run(id, "windows.yml")));
+    json!(runs)
+}
+
+/// Issue #1646: after a pull request step labels its pull request `windows`, the boss doesn't
+/// merge it while no check run from windows.yml, which the label starts, is on the ready head,
+/// nor while that check run is in progress, though GitHub requires only `test`, which passed.
+/// It merges once that check run passed.
+#[test]
+fn the_boss_merges_a_labeled_pull_request_only_once_a_check_run_from_each_workflow_its_labels_start_passed()
+ {
+    with_fake_gh(
+        "the_boss_merges_a_labeled_pull_request_only_once_a_check_run_from_each_workflow_its_labels_start_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["workflows"] = label_workflows();
+            boss_sees_no_checks_yet(&mut f, TEST_WAIT);
+            f.state["bossChecks"] = json!([required_test_passed()]);
+            f.state["runs"] = label_runs(&f.signed, None);
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "labels=windows", false);
+            run.says("merges it once it's green").await;
+            boss_checks_again(&f, 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "no check run from windows.yml on the head yet"
+            );
+            assert!(!f.calls("BossListRuns").is_empty());
+            f.state["runs"] = label_runs(&f.signed, Some(51));
+            let windows = |conclusion| actions_check("test-windows", 51, 901, false, conclusion);
+            f.state["bossChecks"] = json!([required_test_passed(), windows(None)]);
+            f.save();
+            boss_checks_again(&f, 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "windows.yml's check run is in progress"
+            );
+            f.state["bossChecks"] = json!([required_test_passed(), windows(Some("SUCCESS"))]);
+            f.save();
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(
+                updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| !p.text.contains("no check run from")),
+                "it didn't go on without it"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1646: when no check run from windows.yml, which the step's `windows` label starts,
+/// appears on the ready head within the boss's wait for it, the step's card says so, and the
+/// boss goes on: it merges the pull request, whose other checks passed.
+#[test]
+fn without_a_check_run_from_a_workflow_its_labels_start_the_boss_says_so_on_the_card_and_merges_after_the_wait()
+ {
+    with_fake_gh(
+        "without_a_check_run_from_a_workflow_its_labels_start_the_boss_says_so_on_the_card_and_merges_after_the_wait",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["workflows"] = label_workflows();
+            f.state["bossChecks"] = json!([required_test_passed()]);
+            f.state["runs"] = label_runs(&f.signed, None);
+            // Its wait for the check run is its whole wait for checks here: 10 seconds.
+            f.merge_checks = ENDING_CHECKS_WAIT;
+            let (_, run) = f.merge_plan(PlanMerge::Auto, true, "labels=windows", false);
+            run.says("merges it once it's green").await;
+            let note = format!(
+                "no check run from `windows.yml` (label `windows`) appeared on `{}` in 10 \
+                 seconds: the boss merges without it",
+                &f.signed[..7]
+            );
+            run.says(&note).await;
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1646: a failed check run from windows.yml, which the step's `windows` label starts,
+/// starts a CI-fix round with its job's log, as a failed `test` would, though GitHub requires
+/// only `test`, which passed.
+#[test]
+fn a_failed_check_run_from_a_workflow_the_steps_labels_start_gets_a_ci_fix_round_with_its_log() {
+    with_fake_gh(
+        "a_failed_check_run_from_a_workflow_the_steps_labels_start_gets_a_ci_fix_round_with_its_log",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.labels = vec!["windows".into()];
+            f.fail_ci_named("test-windows");
+            // Its failed job is job 713 of run 42, of windows.yml.
+            let mut windows = f.state["checks"][0].clone();
+            windows["isRequired"] = json!(false);
+            f.state["checks"] = json!([required_test_passed(), windows]);
+            f.state["mergeStateStatus"] = json!("UNSTABLE");
+            f.state["ciRollup"] = json!("FAILURE");
+            f.state["workflows"] = label_workflows();
+            f.state["runs"] = label_runs(&f.signed, Some(42));
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let head = f.head();
+            assert_ne!(head, f.signed);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%s", &head]),
+                "Fix CI: test-windows"
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with("Fixed CI: `test-windows`")
+                    && comments[0].contains("Read the failed job's log"),
+                "{comments:?}"
+            );
+            assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
+            assert_eq!(f.calls("ListRuns"), [json!({"head": f.signed})]);
+            f.finish(run, true).await;
             f.shutdown().await;
         },
     );
