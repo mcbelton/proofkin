@@ -27,7 +27,7 @@
     {
       "id": "AZURE-REPOS-STATUS",
       "area": "azure repos",
-      "claim": "An Azure DevOps pull request reads as the step reads a GitHub one: active, completed and abandoned as open, merged and closed, its merge status as clean, conflicting (with both tips) or draft, a fork's as no head, and, until Azure Pipelines are followed, as waiting for checks to start.",
+      "claim": "An Azure DevOps pull request reads as the step reads a GitHub one: active, completed and abandoned as open, merged and closed, its merge status as clean, conflicting (with both tips) or draft, a fork's as no head, and, without a build validation on its head, as waiting for checks to start.",
       "tests": [
         "lib::azure_repos::an_azure_pull_request_reads_as_github_states_and_merge_states"
       ]

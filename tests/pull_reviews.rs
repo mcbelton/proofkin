@@ -474,11 +474,14 @@ impl PullRequests for FastPulls {
     async fn ci_not_started(
         &self,
         share: &str,
+        number: u64,
         head: &str,
         waited: Duration,
         wait: Duration,
     ) -> Result<Option<CiNotStarted>> {
-        self.0.ci_not_started(share, head, waited, wait).await
+        self.0
+            .ci_not_started(share, number, head, waited, wait)
+            .await
     }
 
     async fn actions_status(&self, _share: &str) -> Result<Option<ActionsStatus>> {

@@ -113,8 +113,8 @@ stages:
   checks   a task that follows the build-run-discovery skill finds how to build, test and
            lint it, starting from the checks its build files propose: keep, edit or drop each
   skill    Learn this repository drafts its skill: save it for the folder, or not
-  ci       its GitHub Actions workflows; without one, Add CI's pull request (Azure
-           Pipelines come later)
+  ci       its GitHub Actions workflows; without one, Add CI's pull request. On Azure
+           Repos, its Azure Pipelines: its pipeline YAML and the pipelines az lists
   plan     a first plan (the discover playbook on the first worker), saved as your playbook
 
 The account it uses: on GitHub, --gh-user (an account the GitHub CLI signed in) or --token

@@ -4,7 +4,8 @@ Proofkin works on a repository in Azure DevOps (Azure Repos) as it does on one o
 (issue #1396): [Connect a repository](connect-repository.md) clones it on your digital workers
 and takes it through the same stages, pull request steps push their branch and open, follow and
 answer their pull request, and the boss merges it. This page says which account it uses, what
-that account may need to do, and how Proofkin waits for the repository's branch policies.
+that account may need to do, how Proofkin waits for the repository's branch policies, and how
+it follows the repository's Azure Pipelines as its pull requests' CI.
 [Azure Repos](azure-repos.md) has the details of each call.
 
 [Use Proofkin on your repository in 10 minutes](get-started.md) walks through connecting one.
@@ -79,6 +80,34 @@ Proofkin doesn't need, and never uses, **Force push**, **Bypass policies when pu
 and completes a pull request only once its blocking policies pass. It doesn't delete the
 source branch when it merges, and doesn't vote on pull requests.
 
+### For Azure Pipelines
+
+Following the pull requests' CI ([Azure Pipelines as CI](#azure-pipelines-as-ci)), and
+Connect a repository's CI stage, also use the repository's pipelines. Set these permissions on
+the pipelines the repository's build validations run, in **Pipelines** › the pipeline › **⋮** ›
+**Manage security** (or on all of them, in **Pipelines** › **⋮** › **Manage security**).
+Members of the project's **Contributors** group have them all by default; its **Readers** can't
+queue a run.
+
+| What Proofkin does | Permission | Token scope |
+| --- | --- | --- |
+| Read a pull request's build validation runs: which build ran on its head, and its result (its branch policies' evaluations) | Read, on the repository | Code (Read) |
+| Find the pipelines that build the repository (Connect a repository's CI stage: `az pipelines list`, `az pipelines show`) | View build pipeline | Build (Read) |
+| Read a failed run: its timeline and its failed tasks' logs, for the CI-fix round | View builds | Build (Read) |
+| Queue a build validation that didn't start on the head again (`az repos pr policy queue`) | Queue builds | Build (Read & execute), and Code (Read & write) |
+
+The builds themselves run as the pipeline's build service, not as this account. Proofkin never
+changes a pipeline's settings or the branch policies.
+
+Without one of them, Proofkin says what Azure DevOps answered, and goes on as far as it can:
+
+- Without **View build pipeline**, the CI stage says why it couldn't list the pipelines, and
+  still names the pipeline YAML in the clone.
+- Without **View builds**, a CI-fix round can't read the failed run's log: the round fails with
+  Azure DevOps' answer, and changes nothing.
+- Without **Queue builds**, the step says it couldn't queue CI again, and waits for the build
+  validation to run, or for you.
+
 ## Branch policies
 
 The repository's branch policies apply to Proofkin's pull requests as to anyone's. Once Azure
@@ -111,11 +140,8 @@ A step follows its pull request (see
 - When Azure DevOps reports conflicts, the step merges the base in, as on GitHub. A draft is
   marked ready once Azure DevOps says it can be merged.
 
-Azure Pipelines come in part 3. Until then a repository on Azure Repos counts as one without
-CI: once its policies pass, a step reports its pull request ready only when the folder lets the
-boss merge on its checks (`proofkin share pull-requests <folder> --merge-without-ci`). Its agent
-then runs the folder's checks on the head merged with its base, and attaches their signed
-record to the pull request ([Repositories without CI](../README.md#repositories-without-ci)).
+A pull request's blocking build validations are its CI: the step waits for them as for GitHub's
+checks (see [Azure Pipelines as CI](#azure-pipelines-as-ci)).
 
 ### The boss's merge
 
@@ -130,10 +156,65 @@ without an open review thread, and that every required policy passed:
   DevOps refuses when the head moved meanwhile, and the boss never bypasses a policy. Its
   merge record, and its comment on the pull request, name the Azure DevOps account.
 
+## Azure Pipelines as CI
+
+A pull request's **Build validation** policies queue Azure Pipelines runs on it. Its blocking
+ones are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull request's.
+[Azure Repos](azure-repos.md#azure-pipelines) has the details of each call, and
+[The permissions it needs](#for-azure-pipelines) what the account may need.
+
+### Build validation runs are the pull request's checks
+
+- Each blocking build validation is a check. CI started on the head once each has a build
+  for it. It is pending while one is queued or running, failing once one failed, and passing
+  once each passed.
+- The step's card says so, and the step reports the pull request ready only once they all
+  passed. The boss then merges it on them, without the folder's checks.
+- Optional and not applicable build validations aren't checks.
+- A pull request no build validation applies to has no CI: once its policies pass, a step
+  reports it ready only when the folder lets the boss merge on its checks
+  (`proofkin share pull-requests <folder> --merge-without-ci`). Its agent then runs the
+  folder's checks on the head merged with its base, and attaches their signed record to the
+  pull request ([Repositories without CI](../README.md#repositories-without-ci)).
+
+### A failed run's log in the CI-fix round
+
+A failed build is a failed check: a CI-fix round fixes it, as it fixes a failed GitHub Actions
+job, and pushes its fix with the repository's account.
+
+- The round names the build by its policy's name (such as `Build (CI)`), and reads the logs of
+  the run's failed tasks, in the order they ran, as its timeline lists them. A job that failed
+  without a failed task gives its own log. `az pipelines` has no command for a run's logs, so
+  it asks through `az devops invoke`.
+- The model sees each line after its task's name, redacted, and cut to the last 200 lines.
+  Tasks that passed add nothing.
+- It asks again on an error, or while the timeline names no failed task's log yet, up to 5
+  times over 10 minutes. The round's report says it read the failed build's log.
+- Unlike a GitHub Actions job, a run isn't re-run for the host's reasons: every failure goes to
+  the model.
+
+### Restarting a run that didn't start
+
+A build validation that didn't run on the head is CI that didn't start, as on GitHub
+([When a pull request's CI doesn't start](ci-start.md#on-azure-repos)):
+
+- at once, when Azure DevOps couldn't queue its build, its last build's result expired, or it
+  is queued only by hand;
+- once 10 minutes passed after the step first saw the head, when no build of it was queued.
+
+The step's card, and the boss's feed, name each such build and why. The step queues them again
+(`az repos pr policy queue`, by their policy evaluations), without a commit, and gives what it
+queued the same 10 minutes to start before it queues it again: at most twice in a row on a
+head; then it waits for you. **Run CI again** on the step's card queues them at once.
+None of this counts as a CI failure: no CI-fix round runs and no attempt is spent.
+
 ## Not yet
 
-- Azure Pipelines (part 3): the CI stage of Connect a repository names an
-  `azure-pipelines.yml`, and changes nothing.
+- The CI stage of Connect a repository finds its Azure Pipelines (the pipeline YAML in it, and
+  the pipelines `az pipelines list` lists for it), and changes nothing: it adds no pipeline and
+  no build validation policy. The repository's branch policies decide which pipelines validate
+  a pull request.
+- A merged pull request's evidence doesn't record its Azure Pipelines builds.
 - New repository and From an idea's **A new repository** make GitHub repositories only.
 - The boss builds merge-queue batches, and Copilot reviews pull requests, only on GitHub.
 - The boss's fallbacks work only on GitHub: asking the host to merge the base into a queued

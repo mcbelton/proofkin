@@ -3,8 +3,8 @@
 **Connect a repository** (issue #1396) brings an existing repository into Proofkin: it is
 cloned on the digital workers that work on it, and Proofkin learns how to build, test and lint
 it, drafts its skill, finds its CI and offers a first plan. It takes GitHub repositories
-(github.com or a GitHub Enterprise Server) and Azure DevOps repositories on Azure Repos. Azure
-Pipelines come in part 3.
+(github.com or a GitHub Enterprise Server) and Azure DevOps repositories on Azure Repos, whose
+pull requests' build validations are their CI.
 
 It takes the repository's URL, the account it uses (see
 [Repository accounts](repository-accounts.md)) and the digital workers or squad that work on
@@ -48,11 +48,17 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    review and never used. Your OK saves it as you edited it, for every model task in the folder.
 4. **Find its CI.** Proofkin lists its GitHub Actions workflows and whether each runs on pull
    requests. A repository without one is offered [Add CI](../README.md#repositories-without-ci)'s
-   pull request, opened with the repository's account. An `azure-pipelines.yml` is named, and
-   part 3 takes it up. On Azure Repos, GitHub Actions don't run and Add CI has nothing to offer:
-   the stage names its Azure Pipelines and changes nothing. Until part 3, the boss merges its
-   pull requests on the checks the folder's agent ran, once its branch policies pass (see
-   [Azure Repos](azure-repos.md)).
+   pull request, opened with the repository's account. An `azure-pipelines.yml` is named. On
+   Azure Repos, GitHub Actions don't run and Add CI has nothing to offer: the stage finds its
+   Azure Pipelines and changes nothing. It reads the pipeline YAML in the repository
+   (`azure-pipelines.yml` or `.yaml`, and the YAML files in `.azure-pipelines/`), and the
+   pipelines that build it (`az pipelines list`, then `az pipelines show` for the YAML file each
+   runs, for up to 20 pipelines), with the repository's account. It names each pipeline and the
+   file it runs, a pipeline whose file isn't on the default branch, a classic pipeline (without
+   YAML), and a YAML file no pipeline runs. When az can't list them, it says why and names the
+   YAML files. There a pull request's build validations are its CI; the boss merges one no
+   build validation applies to on the checks the folder's agent ran, once its branch policies
+   pass (see [Azure Repos](azure-repos.md#azure-pipelines)).
 5. **A first plan.** The `discover` playbook on the first worker's folder: it learns the
    repository into the knowledge base, proves its `test` check (or its first check) passes as
    documented, and asks you to confirm. Your OK saves it as your playbook `connect-<folder>`,
@@ -115,7 +121,6 @@ The web UI uses these endpoints:
 
 ## Left for later
 
-- Azure Pipelines (part 3).
 - After the clone, the workers sync, push and open pull requests on GitHub with the profile's
   GitHub account, as for any linked repository. Only the clone and Add CI's pull request use
   the repository's own account. On Azure Repos, its own account does all of it (see

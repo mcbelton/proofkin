@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DOCS-AZURE-PIPELINES-CI",
+      "area": "docs",
+      "claim": "docs/azure-devops.md documents Azure Pipelines as an Azure Repos pull request's CI: its blocking build validation runs are its checks, a failed run's log feeds the CI-fix round, a build validation that didn't start is queued again (az repos pr policy queue), and the permissions these need (View build pipeline, View builds, Queue builds, and their token scopes); the get-started guide's Connect a repository table says its CI stage finds Azure Pipelines and links that section, and the pages' links to other documents and their headings resolve.",
+      "tests": [
+        "new_repo::the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page"
+      ]
+    }
+  ]
+}

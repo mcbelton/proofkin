@@ -38,7 +38,7 @@ pub mod peer_approve;
 pub mod peer_review;
 pub mod retry;
 pub(crate) mod reviews;
-pub use ci::FailedCheck;
+pub use ci::{CiLog, FailedCheck};
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;
 
@@ -865,6 +865,14 @@ pub trait PullRequests: Send + Sync {
         Ok(None)
     }
 
+    /// The log a CI-fix round reads of failed check `check` of folder `share`'s repository:
+    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]); on Azure Repos, the
+    /// failed tasks of its Azure Pipelines build.
+    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+        let (repo, creds) = self.merge_repository(share).await?;
+        check.log(&repo, &creds).await
+    }
+
     /// Cancels the queued and running `pull_request` workflow runs on the pull request's
     /// `head`, answering how many it cancelled.
     async fn cancel_ci(&self, _share: &str, _number: u64, _head: &str) -> Result<usize> {
@@ -878,16 +886,31 @@ pub trait PullRequests: Send + Sync {
         Ok(true)
     }
 
-    /// Whether CI didn't start on `head` of folder `share`'s repository, a head without CI
-    /// checks the step first saw `waited` ago (see [`GithubCredentials::ci_not_started`],
-    /// which the boss's watch asks too, after `wait`, #1367).
+    /// Whether CI didn't start on `head` of pull request `number` of folder `share`'s
+    /// repository, a head without CI checks the step first saw `waited` ago (see
+    /// [`GithubCredentials::ci_not_started`], which the boss's watch asks too, after `wait`,
+    /// #1367; on Azure Repos, its build validations that didn't run).
     async fn ci_not_started(
         &self,
         _share: &str,
+        _number: u64,
         _head: &str,
         _waited: Duration,
         _wait: Duration,
     ) -> Result<Option<crate::github::CiNotStarted>> {
+        Ok(None)
+    }
+
+    /// Starts CI that didn't start on pull request `number` (`found`) again without a commit,
+    /// where its host can: on Azure Repos, queues each build validation that didn't run again.
+    /// What it did, in words; none where the host can't, and the step pushes an empty commit
+    /// instead (#1367).
+    async fn queue_ci(
+        &self,
+        _share: &str,
+        _number: u64,
+        _found: &crate::github::CiNotStarted,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
 
@@ -1449,7 +1472,7 @@ impl PullRequests for ProfilePulls {
         number: u64,
         branch: &str,
     ) -> Result<Option<MergedPullRequest>> {
-        // Azure Pipelines come in part 3: until then no CI checks are read there.
+        // Azure Pipelines' builds aren't recorded in a merged pull request's evidence.
         if self.on_azure(share) {
             return Ok(None);
         }
@@ -1474,17 +1497,27 @@ impl PullRequests for ProfilePulls {
         Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
     }
 
+    /// On Azure Repos, the blocking build validation that failed.
     async fn failed_check(
         &self,
         share: &str,
         number: u64,
         head: &str,
     ) -> Result<Option<FailedCheck>> {
-        if self.on_azure(share) {
-            return Ok(None);
+        if let Some(azure) = self.azure(share).await? {
+            return azure.failed_build(number).await;
         }
         let (repo, creds) = self.linked(share)?;
         ci::failed_check(&repo, creds, number, head).await
+    }
+
+    /// On Azure Repos, the logs of the failed build's failed tasks.
+    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.build_log(check).await;
+        }
+        let (repo, creds) = self.linked(share)?;
+        check.log(&repo, &creds).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
@@ -1495,8 +1528,9 @@ impl PullRequests for ProfilePulls {
         ci::cancel_runs(&repo, creds, head).await
     }
 
-    /// On Azure Repos, none until Proofkin follows Azure Pipelines (part 3): its folder's
-    /// checks decide, as in a GitHub repository without workflows (#1153).
+    /// On Azure Repos, none: a pull request a blocking build validation applies to waits for
+    /// its builds, which are its checks; one none applies to has no CI to wait for, and its
+    /// folder's checks decide, as in a GitHub repository without workflows (#1153).
     async fn has_workflows(&self, share: &str) -> Result<bool> {
         if self.on_azure(share) {
             return Ok(false);
@@ -1508,15 +1542,28 @@ impl PullRequests for ProfilePulls {
     async fn ci_not_started(
         &self,
         share: &str,
+        number: u64,
         head: &str,
         waited: Duration,
         wait: Duration,
     ) -> Result<Option<crate::github::CiNotStarted>> {
-        if self.on_azure(share) {
-            return Ok(None);
+        if let Some(azure) = self.azure(share).await? {
+            return azure.ci_not_started(number, head, waited, wait).await;
         }
         let (repo, creds) = self.linked(share)?;
         creds.ci_not_started(&repo.slug, head, waited, wait).await
+    }
+
+    async fn queue_ci(
+        &self,
+        share: &str,
+        number: u64,
+        found: &crate::github::CiNotStarted,
+    ) -> Result<Option<String>> {
+        match self.azure(share).await? {
+            Some(azure) => azure.queue_builds(number, found).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn actions_status(&self, share: &str) -> Result<Option<crate::github::ActionsStatus>> {
