@@ -1,0 +1,122 @@
+// What the UX check's test agent shows, put there through its own API once it runs: a running
+// plan with hyphenated step names and an issue link per step (from the fake GitHub's
+// tracker), a one-row plan, and a Develop session on a stand-in peer. The stand-in peers
+// (peers.json) bring the machine readings, the folders with checks, the offline peer and the
+// Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items.
+
+/** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
+ * and a sign-off. Its names have hyphens, and each step gets an issue on the board. */
+export const RUNNING_PLAN = `draft-login-form @builder-one:app Draft the login form with email and passkey fields
+add-session-store @builder-two:web verify=test,build Add a session store that survives a restart
+wire-passkey-sign-in after draft-login-form @builder-one:app verify=test,lint Wire passkey sign-in to the login form
+update-account-menu-provider-name after draft-login-form @review-bot-3:app Show the provider's name in the account menu
+write-release-notes after add-session-store,wire-passkey-sign-in @builder-two:web Write the release notes for 2.4
+owner-sign-off-before-release after write-release-notes,update-account-menu-provider-name approve @me Sign off the release`;
+
+/** A plan of one step, still waiting for a slot on its peer. */
+export const ONE_ROW_PLAN = "fix-readme-provider-table @review-bot-3:app Fix the README's provider table";
+
+const PEERS = ["builder-one", "builder-two", "review-bot-3", "m365-mail-triage", "m365-meeting-notes"];
+
+async function call(agent, method, route, body) {
+  const res = await fetch(`${agent.origin}${route}`, {
+    method,
+    headers: { Authorization: `Bearer ${agent.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Not JSON: the error says what came back.
+  }
+  if (!res.ok) throw new Error(`${method} ${route}: ${res.status} ${json?.error ?? text}`);
+  return json;
+}
+
+async function until(what, ms, test) {
+  const end = Date.now() + ms;
+  let last = null;
+  for (;;) {
+    try {
+      const found = await test();
+      if (found) return found;
+    } catch (err) {
+      last = err;
+    }
+    if (Date.now() > end) throw new Error(`the test agent never had ${what}${last ? `: ${last.message}` : ""}`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+const stepsOf = (state, plan) => state.tasks.filter((t) => t.plan === plan && t.step);
+
+/** Fills the running agent with the content its screens show. What a screen can do without
+ * (a step's issue link, the lead's first turn) is waited for a while and said in the agent's
+ * log when it doesn't come; `verify` (start.mjs --check) insists on all of it. */
+export async function seed(agent) {
+  await until(`its stand-in peers (${PEERS.join(", ")}) with their machine readings`, 90000, async () => {
+    const state = await call(agent, "GET", "/api/state");
+    const names = new Set(state.peers.map((p) => p.name));
+    return PEERS.every((n) => names.has(n)) && state.peers.find((p) => p.name === "builder-one")?.machine;
+  });
+  const running = await call(agent, "POST", "/api/plans", { text: RUNNING_PLAN });
+  const oneRow = await call(agent, "POST", "/api/plans", { text: ONE_ROW_PLAN });
+  const session = await call(agent, "POST", "/api/develop/sessions", {
+    folder: "app", provider: "copilot", peer: "builder-one", title: "Passkey sign-in for the login page",
+  });
+  Object.assign(agent, { plans: { running: running.plan, oneRow: oneRow.plan }, session: session.id });
+  const going = ["running", "waiting"];
+  await until("its plans' steps running", 90000, async () => {
+    const state = await call(agent, "GET", "/api/state");
+    return stepsOf(state, running.plan).some((t) => going.includes(t.status))
+      && stepsOf(state, oneRow.plan).some((t) => going.includes(t.status));
+  });
+  const notes = [];
+  try {
+    await call(agent, "POST", `/api/develop/sessions/${session.id}/messages`, {
+      text: "What's left before passkey sign-in can ship? Check the board and the open plan.",
+    });
+  } catch (err) {
+    notes.push(`the Develop session has no message: ${err.message}`);
+  }
+  try {
+    await until("its running plan's first step done and each step's issue on the board", 30000, async () => {
+      const steps = stepsOf(await call(agent, "GET", "/api/state"), running.plan);
+      return steps.some((t) => t.step === "draft-login-form" && t.status === "done") && steps.every((t) => t.issue?.url);
+    });
+  } catch (err) {
+    notes.push(err.message);
+  }
+  for (const note of notes) console.warn(`UX check's test agent: ${note}`);
+}
+
+/** What the agent has, in a line each, for `start.mjs --check`; throws if something is missing. */
+export async function verify(agent) {
+  const state = await call(agent, "GET", "/api/state");
+  const lines = [];
+  const need = (ok, line) => {
+    if (!ok) throw new Error(`missing: ${line}`);
+    lines.push(`ok: ${line}`);
+  };
+  const peer = (name) => state.peers.find((p) => p.name === name);
+  need(peer("builder-one")?.machine?.resources?.memory_total, "builder-one's CPU, memory and disk readings");
+  need(peer("builder-one")?.shares?.some((s) => s.checks?.length), "a worker's folder with checks");
+  need(state.trusted.some((p) => p.name === "old-laptop") && !peer("old-laptop"), "the offline coding peer old-laptop");
+  need(peer("m365-mail-triage") && peer("m365-meeting-notes"), "the Microsoft 365 digital workers");
+  const steps = stepsOf(state, agent.plans.running);
+  need(steps.length === 6 && steps.every((t) => t.issue?.url), `the running plan's ${steps.length} steps, each with its issue`);
+  need(steps.some((t) => t.step === "draft-login-form" && t.status === "done"), "the running plan's first step done");
+  need(steps.some((t) => t.status === "running"), "the running plan's steps running");
+  need(stepsOf(state, agent.plans.oneRow).length === 1, "the one-row plan");
+  const sessions = await call(agent, "GET", "/api/develop/sessions");
+  need(sessions.sessions.length === 1, "a Develop session");
+  const session = await call(agent, "GET", `/api/develop/sessions/${agent.session}`);
+  need((session.messages ?? []).length > 0, "the Develop session's message");
+  const items = await call(agent, "GET", "/api/tracker/items");
+  need((items.items ?? []).length >= 5, `the board's ${(items.items ?? []).length} items`);
+  const start = await call(agent, "GET", "/api/start");
+  need(start.steps.length >= 4, `Get started's ${start.steps.length} steps`);
+  return lines;
+}

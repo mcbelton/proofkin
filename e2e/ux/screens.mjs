@@ -1,0 +1,295 @@
+// The screens and dialogs the UX check opens on the test agent, each with the element its
+// checks run on (`root`), how a person gets there, and any assertions of its own (`measure`,
+// run in the page on its root). `plans` are the test agent's plan ids (seed.mjs): the running
+// plan and the one-row plan.
+import { expect } from "@playwright/test";
+import { machineReadings } from "./readings.mjs";
+import { sessionRow } from "./develop.mjs";
+import { branchRow, tableHeaders } from "./documents.mjs";
+import { graphFit } from "./plan-graph.mjs";
+import { tableFit } from "./plan-table.mjs";
+
+/** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
+async function showPane(page, tab, pane) {
+  const tabButton = page.locator(tab);
+  if (await tabButton.isVisible()) await tabButton.click();
+  const toggle = page.locator(`${pane} .pane-toggle`);
+  if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+  await expect(page.locator(pane)).toBeVisible();
+}
+
+const goTo = (page, hash) => page.evaluate((h) => { location.hash = h; }, hash);
+
+async function openSettings(page, id) {
+  await goTo(page, `#settings/${id}`);
+  await expect(page.locator(`#settings-${id}`)).toBeVisible();
+  await expect(page.locator(`#settings-${id}-h`)).toBeVisible();
+}
+
+async function openTasks(page, plans) {
+  await showPane(page, "#tasks-pane-tab", "#tasks-pane");
+  await expect(page.locator(`#plan-graph-btn-${plans.running}`)).toBeVisible();
+}
+
+async function openGraph(page, plan) {
+  await page.locator(`#plan-graph-btn-${plan}`).click();
+  await expect(page.locator("#graph-dialog")).toBeVisible();
+  await expect(page.locator("#graph-dialog-graph svg").first()).toBeVisible();
+}
+
+const SETTINGS = [
+  ["agent", "This agent"],
+  ["peers", "Peers and allowlist"],
+  ["folders", "Shared folders and checks"],
+  ["models", "Models and providers"],
+  ["github", "GitHub and the tracker"],
+  ["workiq", "Work IQ and notices"],
+  ["standin", "Stand-in"],
+  ["workers", "Digital workers and the factory"],
+  ["access", "Remote access"],
+  ["tools", "Tools and MCP servers"],
+  ["data", "Data and retention"],
+];
+
+/** Get started's Set up more: each capability, the page its guided steps lead through (a
+ * Settings section, or the main page), and a step of them to do there with what it does: focus
+ * moves to a control of that page, or the control's own dialog opens (and is closed again). */
+const SET_UP_MORE = [
+  { id: "workiq", name: "Work IQ and Microsoft 365", page: "#settings-workiq" },
+  {
+    id: "standin", name: "Stand-in", page: "#settings-standin",
+    step: { n: 2, opens: "#standin-dialog" },
+  },
+  { id: "workers", name: "Digital workers", page: "#settings-workers", step: { n: 2, focus: "#worker-list" } },
+  { id: "mcp", name: "MCP servers", page: "#settings-tools", step: { n: 2, focus: "#facts-shares" } },
+  { id: "access", name: "Remote access", page: "#settings-access" },
+  { id: "approvals", name: "Peer approvals", page: "#settings-agent", step: { n: 2, focus: "#peer-reviews-repo" } },
+  { id: "schedules", name: "Schedules", page: "#feed", step: { n: 1, checked: '#composer [data-mode="plan"]' } },
+  { id: "conventions", name: "Plan conventions", page: "#settings-folders", step: { n: 3, focus: "#facts-shares" } },
+];
+
+async function openSetUpMore(page) {
+  await goTo(page, "#start");
+  await expect(page.locator("#start")).toBeVisible();
+  await expect(page.locator("#start-more > li")).toHaveCount(SET_UP_MORE.length);
+  // Every capability's settings have loaded: none still says it's reading them.
+  await expect(page.locator('#start-more > li[data-done="unknown"]')).toHaveCount(0, { timeout: 15000 });
+}
+
+/** Opens capability `cap`'s guided steps from Set up more, and does its step, if it has one. */
+async function openGuide(page, cap) {
+  await openSetUpMore(page);
+  await page.locator(`#start-more-${cap.id}-open`).click();
+  const guide = page.locator("#setup-guide");
+  await expect(guide).toBeVisible();
+  await expect(page.locator("#setup-guide-h")).toHaveText(`Set up ${cap.name}`);
+  await expect(page.locator("#setup-guide-h")).toBeFocused();
+  await expect(page.locator("#start")).toBeHidden();
+  await expect(page.locator(cap.page)).toBeVisible();
+  await expect(page.locator("#setup-guide-steps > li").first()).toBeVisible();
+  await expect(guide.getByRole("link", { name: "Back to Get started" })).toBeVisible();
+  const step = cap.step;
+  if (!step) return;
+  await page.locator(`#setup-guide-${cap.id}-${step.n}-go`).click();
+  if (step.focus) await expect(page.locator(step.focus)).toBeFocused();
+  if (step.checked) await expect(page.locator(step.checked)).toHaveAttribute("aria-checked", "true");
+  if (step.opens) {
+    await expect(page.locator(step.opens)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(step.opens)).toBeHidden();
+  }
+  await expect(guide).toBeVisible();
+}
+
+export const SCREENS = [
+  {
+    name: "Conversation",
+    root: "body",
+    open: async (page) => {
+      await expect(page.locator("#feed")).toBeVisible();
+      await expect(page.locator("#composer")).toBeVisible();
+    },
+  },
+  {
+    name: "Peers pane",
+    root: "#peers-pane",
+    measure: machineReadings,
+    open: async (page) => {
+      await showPane(page, "#peers-pane-tab", "#peers-pane");
+      // Five peers online, in their machines' columns (the offline one isn't listed).
+      await expect(page.locator("#peer-list li.peer").nth(4)).toBeVisible();
+      // The machines' readings and their last hour, which the readings assertion measures.
+      await expect(page.locator("#peers-pane .chart-said").first()).toBeVisible();
+    },
+  },
+  {
+    name: "Develop",
+    root: "#main",
+    measure: sessionRow,
+    open: async (page) => {
+      await page.locator('#composer [data-mode="develop"]').click();
+      await expect(page.locator("#develop-view")).toBeVisible();
+      await page.locator("#develop-sessions .develop-item-open").first().click();
+      await expect(page.locator("#develop-feed")).toBeVisible();
+      // The open session's settings, folded into their summary line.
+      await expect(page.locator("#develop-summary-text")).toBeVisible();
+    },
+  },
+  {
+    name: "Tasks",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+    },
+  },
+  {
+    name: "Plan graph",
+    root: "#graph-dialog",
+    measure: graphFit,
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await openGraph(page, plans.running);
+    },
+  },
+  {
+    name: "Plan table",
+    root: "#graph-dialog",
+    // Its hyphenated step names whole on one line, and its Links column inside its rows.
+    measure: tableFit,
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await openGraph(page, plans.running);
+      await page.locator('#graph-dialog [data-pg-view="table"]').click();
+      await expect(page.locator("#graph-dialog table.pg-table")).toBeVisible();
+    },
+  },
+  {
+    name: "One-row plan graph",
+    root: "#graph-dialog",
+    // Its drawing no taller than its row, and its canvas no taller than the drawing.
+    measure: graphFit,
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await expect(page.locator(`#plan-graph-btn-${plans.oneRow}`)).toBeVisible();
+      await openGraph(page, plans.oneRow);
+    },
+  },
+  {
+    name: "Board items",
+    root: "#tracker-items-dialog",
+    open: async (page) => {
+      await openSettings(page, "github");
+      await page.locator("#settings-github").getByRole("button", { name: "Board items" }).click();
+      await expect(page.locator("#tracker-items-dialog")).toBeVisible();
+      await expect(page.locator("#tracker-items > li").first()).toBeVisible();
+    },
+  },
+  ...SETTINGS.map(([id, title]) => ({
+    name: `Settings: ${title}`,
+    root: "#settings",
+    open: (page) => openSettings(page, id),
+  })),
+  {
+    name: "Stand-in dialog",
+    root: "#standin-dialog",
+    open: async (page) => {
+      await openSettings(page, "standin");
+      await page.locator("#standin-open").click();
+      await expect(page.locator("#standin-dialog")).toBeVisible();
+    },
+  },
+  {
+    name: "Documents",
+    root: "#docs-dialog",
+    measure: branchRow,
+    open: async (page) => {
+      // The linked repository, whose row the Branch or pull request field shares: the form
+      // lists the repositories the page knows when it opens.
+      await page.waitForFunction(() => typeof github !== "undefined" && (github?.repos?.length ?? 0) > 0);
+      await page.locator("#docs-open").click();
+      await expect(page.locator("#docs-dialog")).toBeVisible();
+      await page.locator("#docs-source").selectOption("repo");
+      await expect(page.locator("#docs-at")).toBeVisible();
+      await expect(page.locator("#docs-repo")).toHaveValue("app");
+    },
+  },
+  {
+    name: "Documents: a README with a table",
+    root: "#docs-dialog",
+    frame: "#docs-frame",
+    frameMeasure: tableHeaders,
+    open: async (page) => {
+      await page.locator("#docs-open").click();
+      await expect(page.locator("#docs-dialog")).toBeVisible();
+      await page.locator("#docs-source").selectOption("share");
+      await page.locator("#docs-share").selectOption("app");
+      await page.locator("#docs-submit").click();
+      await expect(page.locator("#docs-frame")).toBeVisible();
+      await expect(page.frameLocator("#docs-frame").getByRole("columnheader", { name: "Provider" })).toBeVisible();
+    },
+  },
+  {
+    name: "From an idea",
+    root: "#idea-new-dialog",
+    open: async (page, { plans }) => {
+      await openTasks(page, plans);
+      await page.locator("#idea-new-btn").click();
+      await expect(page.locator("#idea-new-dialog")).toBeVisible();
+    },
+  },
+  {
+    name: "Get started",
+    root: "#start",
+    open: async (page) => {
+      await goTo(page, "#start");
+      await expect(page.locator("#start")).toBeVisible();
+      await expect(page.locator("#start-steps > li").nth(3)).toBeVisible();
+      // Step 3 counts the checks on the workers' folders (this agent's app has none of its own):
+      // ticked, it names them and never says "no checks yet".
+      const repository = page.locator('#start-steps > li[aria-labelledby="start-repository-h"]');
+      await expect(repository).toHaveAttribute("data-done", "true");
+      const checked = repository.locator(".start-status");
+      for (const place of ["builder-one (test, lint, e2e)", "builder-two (test, lint)", "review-bot-3 (test)"]) {
+        await expect(checked).toContainText(place);
+      }
+      await expect(checked).not.toContainText("no checks yet");
+      // Step 4 lists the connected coding peers as workers, the offline one apart, and no
+      // Microsoft 365 digital worker.
+      const machines = page.locator('#start-steps > li[aria-labelledby="start-machines-h"]');
+      await expect(machines).toHaveAttribute("data-done", "true");
+      const workers = page.locator("#start-workers");
+      for (const name of ["builder-one", "builder-two", "review-bot-3"]) await expect(workers).toContainText(name);
+      await expect(workers).not.toContainText("old-laptop");
+      await expect(page.locator("#start-offline")).toContainText("old-laptop");
+      await expect(machines).not.toContainText("m365-");
+    },
+  },
+  {
+    name: "Get started: Set up more",
+    root: "#start",
+    open: async (page) => {
+      await openSetUpMore(page);
+      await page.locator("#start-more-h").scrollIntoViewIfNeeded();
+      for (const cap of SET_UP_MORE) {
+        const item = page.locator(`#start-more > li[aria-labelledby="start-more-${cap.id}-h"]`);
+        await expect(item.locator("h3")).toHaveText(cap.name);
+        await expect(page.locator(`#start-more-${cap.id}-status`)).toHaveText(/^(Set up|Not set up): ./);
+        await expect(page.locator(`#start-more-${cap.id}-open`)).toHaveText(/^(Set up|Change)$/);
+      }
+      // What the test agent has: no Work IQ sign-in, no schedule, no approving offer, and its
+      // linked repository acme/app keeps no plan conventions.
+      await expect(page.locator("#start-more-workiq-status")).toHaveText(/^Not set up: /);
+      await expect(page.locator("#start-more-schedules-status")).toHaveText("Not set up: None yet");
+      await expect(page.locator("#start-more-approvals-status")).toHaveText(/^Not set up: /);
+      await expect(page.locator("#start-more-conventions-status")).toHaveText("Not set up: None in app");
+      await expect(page.locator("#start-more-conventions-needs")).toHaveText("Needs: .proofkin/plan-conventions.md in the repository, by pull request");
+      await expect(page.locator("#start-more-summary")).toHaveText(/^\d of 8 set up\.$/);
+    },
+  },
+  ...SET_UP_MORE.map((cap) => ({
+    name: `Set up more: ${cap.name}`,
+    root: "#setup-guide",
+    open: (page) => openGuide(page, cap),
+  })),
+];

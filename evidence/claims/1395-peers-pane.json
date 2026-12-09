@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-PEERS-PANE-1395",
+      "area": "web ui",
+      "claim": "The Peers pane passes the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme. A machine's chart puts its range in words on a line of its own under the bars, as the pane's full view does, so its CPU, memory and disk readings read whole, never a word or two a line in the narrow column beside the bars, and no word breaks inside. Its badges (how busy a peer is, a machine's warnings) are 12 px. The check opens the pane once its five online peers and a machine chart are on it, and asserts on top of its general checks that each machine's numbers and each chart's range in words sit in a column at least 160 px wide or on one line (e2e/ux/readings.mjs); its self-test proves that assertion catches a range squeezed beside the bars, passes one under them, and fails a pane with no chart.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Peers pane*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs machine readings (the Peers pane)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

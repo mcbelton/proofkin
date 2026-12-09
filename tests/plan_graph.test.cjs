@@ -24,7 +24,9 @@
 // - `pulls`: a pull request step's card says how its pull request stands;
 // - `details`: what each step does (the first sentence of its task on two lines, the whole
 //   task on hover or focus), its checks, its model and effort, and each card as tall as its
-//   lines, nothing cut, at any width.
+//   lines, nothing cut, at any width;
+// - `fit`: the drawing is no taller than its cards and arrows and its margin (#1395): a one-row
+//   plan's is as tall as its row; its canvas is told how tall the drawing is.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -1111,10 +1113,74 @@ async function detailsCases() {
   editor.remove();
 }
 
+/// The height of the drawing in `box`, at 100%: its height and its viewBox's, which match.
+function drawnIn(box) {
+  const svgEl = box.querySelector(".pg-svg");
+  const h = Number(svgEl.getAttribute("viewBox").split(" ")[3]);
+  assert.equal(svgEl.getAttribute("height"), String(h), "drawn at 100%");
+  return h;
+}
+
+async function fitCases() {
+  const { pad, gapRow } = L.SIZE;
+  const lowestCard = (laid) => Math.max(...laid.cards.map((c) => c.y + c.h));
+  const lowestArrow = (list) => Math.max(...list.flatMap((a) => (a.points ?? []).map((pt) => pt.y)));
+  const oneRow = (laid) => assert.deepEqual([...new Set(laid.cards.map((c) => c.row))], [0], "one row");
+
+  // A plan of one step, as the UX check's one-row plan (#1395), in the graph dialog's width:
+  // its drawing is as tall as its card and the margins over and under it, no taller.
+  const box = boxOf(1358);
+  const graph = G.fromText("fix-readme-provider-table @review-bot-3:app Fix the README's provider table");
+  const one = G.show(box, graph, { label: "Plan 2" });
+  oneRow(one);
+  assert.equal(one.cards[0].y, pad);
+  assert.equal(drawnIn(box), one.cards[0].y + one.cards[0].h + pad, "its card and the margins around it");
+  assert.equal(one.height, drawnIn(box));
+  // Its canvas is told how tall the drawing is (--pg-drawn: in the graph dialog, its least
+  // height, ui/app.css), at 100% and zoomed in.
+  const canvas = box.querySelector(".pg-canvas");
+  assert.equal(canvas.style["--pg-drawn"], `${drawnIn(box)}px`);
+  const zoomIn = box.querySelectorAll(".pg-zoom button").find((b) => b.getAttribute("aria-label") === "Zoom in");
+  const h = drawnIn(box);
+  await fire(zoomIn, "click");
+  const zoomed = `${Math.round(h * 1.25)}px`;
+  assert.deepEqual([canvas.style["--pg-drawn"], box.querySelector(".pg-svg").style.height], [zoomed, zoomed]);
+  box.remove();
+
+  // A row of steps in a chain: each arrow goes straight to the next card, none under the row, so
+  // the drawing ends at the row's lowest card and the margin under it.
+  const wide = boxOf(1358);
+  const chain = G.show(wide, G.fromText("a @w:app one\nb after a @w:app two\nc after b @w:app three"), { label: "Chain" });
+  oneRow(chain);
+  assert.equal(drawnIn(wide), lowestCard(chain) + pad);
+
+  // An arrow that goes under its row (a to c, past b's layer) keeps the room under the row it
+  // takes, and so does an implied one, which shows on hover or focus.
+  const under = G.show(wide, G.fromText("a @w:app one\nx @w:app two\nb after x @w:app three\nc after a,b @w:app four"), { label: "Under" });
+  oneRow(under);
+  assert.equal(lowestArrow(under.arrows), lowestCard(under) + gapRow / 2, "a to c goes under the row");
+  assert.equal(drawnIn(wide), lowestCard(under) + gapRow / 2 + pad);
+  const implied = G.show(wide, G.fromText("a @w:app one\nb after a @w:app two\nc after a,b @w:app three"), { label: "Implied" });
+  oneRow(implied);
+  assert.ok(lowestArrow(implied.arrows) <= lowestCard(implied), "the arrows drawn stay in the row");
+  assert.equal(lowestArrow(implied.impliedArrows), lowestCard(implied) + gapRow / 2, "a to c, implied, goes under the row");
+  assert.equal(drawnIn(wide), lowestCard(implied) + gapRow / 2 + pad);
+  wide.remove();
+
+  // Wrapped onto rows, the drawing ends at its last row; every card and arrow is inside it.
+  const narrow = boxOf(760);
+  const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+  const rows = G.show(narrow, G.fromText(names.map((n, i) => `${n}${i ? ` after ${names[i - 1]}` : ""} @w:app step ${n}`).join("\n")), { label: "Rows" });
+  assert.equal(new Set(rows.cards.map((c) => c.row)).size, 3);
+  assert.equal(drawnIn(narrow), lowestCard(rows) + pad);
+  assert.ok(lowestArrow(rows.arrows) <= lowestCard(rows), "every arrow is inside the drawing");
+  narrow.remove();
+}
+
 const sections = {
   text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
   wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
-  pulls: pullsCases, details: detailsCases,
+  pulls: pullsCases, details: detailsCases, fit: fitCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

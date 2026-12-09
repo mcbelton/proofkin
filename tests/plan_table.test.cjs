@@ -11,6 +11,9 @@
 // - `models`: the Model column shows each step's model and effort as they resolve, saying which
 //   are defaults ("claude-opus-5.5 · high (default)"), each whole, or the model its peer said
 //   did the work; "—" for a step that runs no model;
+// - `words`: a status and a problem wrap between their words only, each word whole on one line
+//   (a step's or a peer's name in them never wraps at its hyphen, #1395); a run of over 48
+//   characters without a space may still break;
 // - `fit`: the table scrolls in its own box (a region Tab stops on, named by its caption), its
 //   header row and Step column kept in view; every cell stays a table cell, so nothing spills
 //   past its row; a status shows in full, wrapping between its words; the links are an icon
@@ -281,6 +284,47 @@ async function modelsCases() {
   run.box.remove();
 }
 
+async function wordsCases() {
+  // A status and a problem wrap between their words only, each word whole on one line: a
+  // step's or a peer's name in them never wraps at its hyphen (#1395). A run of over 48
+  // characters without a space may still break, anywhere.
+  const hash = "0123456789abcdef".repeat(4);
+  const tasks = [
+    task(21, "draft-login-form", "done", { finished_ms: ago(9), card: { peer: "builder-one", started_ms: ago(12) } }),
+    task(22, "wire-passkey-sign-in", "running", {
+      after: ["draft-login-form"], target: "builder-two",
+      progress: { phase: "running", text: "editing ui/plan-graph.js" },
+      card: { peer: "builder-two", started_ms: ago(5), attempt: 1, attempts: 3 },
+    }),
+  ];
+  const problems = [{ step: "wire-passkey-sign-in", error: true, message: `its branch draft-login-form is at ${hash}` }];
+  const page = await tableOf(G.fromTasks(tasks), { label: "Plan 1395", problems, onActivate: () => {}, actionLabel: "Show its task" });
+  const status = page.cell("wire-passkey-sign-in", "Status");
+  const problem = page.cell("wire-passkey-sign-in", "Problems");
+  const done = page.cell("draft-login-form", "Status");
+  assert.equal(status.textContent, "Running on builder-two for 5 min, attempt 1 of 3: editing ui/plan-graph.js");
+  assert.equal(problem.textContent, `Error: its branch draft-login-form is at ${hash}`);
+  for (const [cell, at] of [[status, "the status"], [problem, "the problem"], [done, "a done step's status"]]) {
+    const pieces = texts(cell);
+    assert.equal(pieces.map((p) => p.text).join(""), cell.textContent, at);
+    assert.notEqual(cssOf(cell, "white-space"), "nowrap", `${at} wraps between its words`);
+    for (const p of pieces) {
+      if (/^\s+$/.test(p.text) || p.text === hash) {
+        assert.equal(p.in, cell, `${at}: "${p.text}" is where the cell may wrap`);
+      } else {
+        assert.ok(!/\s/.test(p.text), `${at}: "${p.text}" is one word`);
+        assert.equal(cssOf(p.in, "white-space"), "nowrap", `${at}: ${p.text} wraps, at its hyphen or anywhere`);
+      }
+    }
+  }
+  const words = (cell) => texts(cell).filter((p) => p.in !== cell).map((p) => p.text);
+  assert.ok(words(status).includes("builder-two") && words(status).includes("ui/plan-graph.js"), "names whole in the status");
+  assert.ok(words(done).includes("builder-one"), "the peer's name whole in a done step's status");
+  assert.ok(words(problem).includes("draft-login-form"), "a step's name whole in the problem");
+  assert.equal(cssOf(problem, "overflow-wrap"), "anywhere", "a run longer than a line breaks");
+  page.box.remove();
+}
+
 async function fitCases() {
   const activated = [];
   const opts = { label: "Plan 1399", now: NOW, onActivate: (n) => activated.push(n.task), actionLabel: "Show its task" };
@@ -355,7 +399,7 @@ async function fitCases() {
   box.remove();
 }
 
-const sections = { names: namesCases, models: modelsCases, fit: fitCases };
+const sections = { names: namesCases, models: modelsCases, words: wordsCases, fit: fitCases };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {

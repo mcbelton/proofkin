@@ -50,7 +50,20 @@ assert.equal(tracked.map(text).join(""), "Tracking the run on GitHub: issue #492
 assert.equal(tracked.find((part) => part.tag === "a").attrs.href, "https://github.com/acme/app/issues/492");
 // Nothing else links: not another site, nor another kind of GitHub page.
 const other = "See https://example.com/pull/1 and https://github.com/acme/app/blob/main/x.rs or https://github.com/acme/app/pull/7/files and https://github.com/acme/app/issues/8#issuecomment-1";
-assert.deepEqual([...page.feedParts(other)], [other]);
+const unlinked = page.feedParts(other);
+assert.equal(unlinked.map(text).join(""), other);
+assert.ok(unlinked.every((part) => typeof part === "string" || part.attrs.class === "whole-word"), "nothing links");
+
+// A step's and a peer's names stay whole on one line (#1395): each is a span the page keeps
+// from wrapping at its hyphens, the words around them one text; a run over 48 characters
+// without a space may still break.
+const named = page.feedParts("Plan 3: step wire-passkey-sign-in started on builder-one:app after draft-login-form.");
+assert.deepEqual([...named].map((part) => (typeof part === "string" ? part : [part.attrs.class, part.attrs.text])), [
+  "Plan 3: step ", ["whole-word", "wire-passkey-sign-in"], " started on ", ["whole-word", "builder-one:app"],
+  " after ", ["whole-word", "draft-login-form."],
+]);
+const longRun = `branch ${"x-".repeat(30)}end`;
+assert.deepEqual([...page.feedParts(longRun)], [longRun]);
 
 // A long notice shows its start, cut at a word, and Show more shows the rest.
 assert.equal(page.shortText("alpha beta gamma", 12), "alpha beta…");

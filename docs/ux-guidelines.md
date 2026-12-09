@@ -78,7 +78,15 @@ its definition of done.
 - A card's title never shrinks below its text. A card head wraps: when its
   `.head-actions` don't fit beside the title they move onto a line below it, aligned to
   the end, and wrap between items; head buttons keep one-line labels (`white-space:
-  nowrap`) and the count stays last.
+  nowrap`) and the count stays last. A plan card's head does the same.
+- Names in running text (a step's, a peer's, `acme/app`) never wrap at their hyphen or
+  slash: build such text with `wholeWords(text)` (ui/app/10-core.js), which puts each word
+  with a hyphen or a slash in a `.whole-word` span that doesn't wrap. Task titles, what a
+  step waits for, its progress and the conversation's notices do (#1395). Don't cut a name
+  with an ellipsis: a step chip shows its whole name and peer, the peer on a line of its own
+  under the name where the column is narrow.
+- The top bar wraps: in a window too narrow for all of it, what doesn't fit goes on a
+  second line, the theme switch at its end.
 
 ## Design tokens
 
@@ -94,7 +102,8 @@ Use the CSS custom properties in `ui/app.css`; never hard-code colors.
 | `--font`, `--mono` | text; identifiers, commands, plan text |
 
 Spacing follows a 4 px grid (4, 6, 8, 10, 12, 16, 20). Body text is 14 px,
-secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
+secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice times too
+(the UX check, #1395).
 
 ## Components
 
@@ -176,11 +185,15 @@ secondary 12.5 px, headings 13 to 16 px; never below 11.5 px.
   stripes for waits and the line for now `aria-hidden`; bars are placed in percent through the
   CSSOM, never a style attribute. Its box scrolls in itself, a named `role="region"` with
   `tabindex="0"` as the table's is. **View graph** shows the plan view in a `dialog.tall` up to
-  1400 px wide (`#graph-dialog`), where the box of the view shown (canvas, Timeline or table)
-  fills the height the heading, strip and tools leave, never under 200 px: a window too short
-  for it scrolls the dialog's body instead. Nothing that explains the view shows over or under
-  it until **How to read this** is opened, and the strip keeps its segments on one row and its
-  counts and waits on one line where they fit, so the graph gets most of the dialog.
+  1400 px wide (`#graph-dialog`), where the box of the Timeline or the table fills the height
+  the heading, strip and tools leave, never under 200 px: a window too short for it scrolls the
+  dialog's body instead. The drawing's canvas is as tall as the drawing (and the tip under a
+  card, while it shows), up to that height, where it scrolls: a one-row plan's canvas is no
+  taller than its row, and its drawing ends at its lowest card or arrow and its margin (#1395).
+  It is never under 200 px either, or under the drawing where that is less. Nothing that
+  explains the view shows over or under it until **How to read this** is opened, and the strip
+  keeps its segments on one row and its counts and waits on one line where they fit, so the
+  graph gets most of the dialog.
 - **Plans view** (`plansView.show()` in `ui/plans-view.js`, from `plansGraph.of()` in
   `ui/plans-graph.js`): every plan here as one graph, drawn as the plan graph is, from the
   plan view's layout (`sideBySide`: plans no wait joins sit side by side) at 100% and never

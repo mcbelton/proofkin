@@ -1,0 +1,123 @@
+{
+  "$comment": "The UX check's stand-in peers (src/test_peers.rs, PROOFKIN_TEST_PEERS): coding peers with their folders, checks and machine readings, an offline coding peer, and two Microsoft 365 digital workers. Made-up names and numbers.",
+  "peers": [
+    {
+      "name": "builder-one",
+      "trust": { "own": true, "can_delegate": false, "github": "alice" },
+      "hello": {
+        "capabilities": ["copilot", "claude"],
+        "owner": "boss",
+        "role": "Builds and tests the web app",
+        "lead_turns": true,
+        "check_runs": true,
+        "shares": [
+          { "name": "app", "access": "workspace-write", "repo": "acme/app", "checks": ["test", "lint", "e2e"],
+            "worktrees": true, "pull_requests": true }
+        ]
+      },
+      "messages": [
+        { "type": "load", "running": 1, "queued": 0, "slots": 4, "yours": 0, "queue_limit": 10,
+          "machine": {
+            "id": "0c6e7a52-6a0e-4d3c-9a51-5b1f3f0a1e01", "tasks_running": 3, "checks_running": 1,
+            "checks_waiting": 2, "task_budget": 4, "check_slots": 2,
+            "resources": { "processors": 16, "cpu_percent": 64, "memory_total": 34359738368,
+              "memory_available": 32104000000,
+              "home_disk": { "free": 442381631488, "total": 1023303680000 },
+              "worktree_disks": [{ "free": 18253611008, "total": 256060514304 }],
+              "worktrees_size": 19327352832 } } },
+        { "type": "telemetry", "machine": "0c6e7a52-6a0e-4d3c-9a51-5b1f3f0a1e01", "samples": [
+          { "ago": 60, "cpu_percent": 41, "memory_total": 34359738368, "memory_available": 30064771072,
+            "disks": [{ "free": 442381631488, "total": 1023303680000 }], "tasks": 2, "checks": 1 },
+          { "ago": 45, "cpu_percent": 77, "memory_total": 34359738368, "memory_available": 28991029248,
+            "disks": [{ "free": 442381631488, "total": 1023303680000 }], "tasks": 3, "checks": 2 },
+          { "ago": 30, "cpu_percent": 58, "memory_total": 34359738368, "memory_available": 31138512896,
+            "disks": [{ "free": 442381631488, "total": 1023303680000 }], "tasks": 3, "checks": 1 },
+          { "ago": 15, "cpu_percent": 64, "memory_total": 34359738368, "memory_available": 32104000000,
+            "disks": [{ "free": 442381631488, "total": 1023303680000 }], "tasks": 3, "checks": 1 }
+        ] }
+      ],
+      "steps": {
+        "draft-login-form": { "result": { "output": "Drafted the login form with email and passkey fields." } },
+        "wire-passkey-sign-in": { "progress": { "phase": "running", "text": "Writing the passkey ceremony for sign-in", "attempt": 1, "attempts": 3 } }
+      }
+    },
+    {
+      "name": "builder-two",
+      "trust": { "own": true, "github": "alice" },
+      "hello": {
+        "capabilities": ["copilot", "codex"],
+        "owner": "boss",
+        "role": "Builds the API and writes release notes",
+        "check_runs": true,
+        "shares": [
+          { "name": "web", "access": "workspace-write", "repo": "acme/web", "checks": ["test", "build"],
+            "worktrees": true, "pull_requests": true },
+          { "name": "app", "access": "workspace-write", "repo": "acme/app", "checks": ["test", "lint"],
+            "worktrees": true }
+        ]
+      },
+      "messages": [
+        { "type": "load", "running": 1, "queued": 0, "slots": 3, "yours": 0, "queue_limit": 10,
+          "machine": {
+            "id": "7d2b91c4-1f7e-4b0a-8c3e-0a9d6f2b5c02", "tasks_running": 2, "checks_running": 2,
+            "checks_waiting": 0, "check_slots": 2,
+            "resources": { "processors": 8, "cpu_percent": 92, "memory_total": 17179869184,
+              "memory_available": 1932735283,
+              "home_disk": { "free": 21474836480, "total": 511101108224 },
+              "worktrees_size": 41875931136 } } }
+      ],
+      "steps": {
+        "add-session-store": { "progress": { "phase": "checking", "text": "Running test (2 of 3 checks passed)", "attempt": 2, "attempts": 3 } }
+      }
+    },
+    {
+      "name": "review-bot-3",
+      "trust": { "github": "carol-reviews" },
+      "hello": {
+        "capabilities": ["copilot"],
+        "shares": [
+          { "name": "app", "access": "read-only", "repo": "acme/app", "checks": ["test"], "worktrees": true }
+        ]
+      },
+      "messages": [
+        { "type": "load", "running": 0, "queued": 0, "slots": 2, "yours": 0,
+          "machine": {
+            "id": "0c6e7a52-6a0e-4d3c-9a51-5b1f3f0a1e01", "tasks_running": 3, "checks_running": 1,
+            "checks_waiting": 2, "task_budget": 4, "check_slots": 2,
+            "resources": { "processors": 16, "cpu_percent": 64, "memory_total": 34359738368,
+              "memory_available": 32104000000,
+              "home_disk": { "free": 442381631488, "total": 1023303680000 } } } }
+      ],
+      "steps": {
+        "fix-readme-provider-table": { "progress": { "phase": "queued", "text": "Waiting for a free slot (1 task ahead)" } }
+      }
+    },
+    {
+      "name": "old-laptop",
+      "online": false,
+      "trust": { "own": true, "github": "alice" }
+    },
+    {
+      "name": "m365-mail-triage",
+      "trust": { "own": true, "m365": { "labels": ["General", "Public"], "tools": true } },
+      "hello": {
+        "capabilities": ["copilot"],
+        "owner": "boss",
+        "role": "Microsoft 365: sorts the team inbox and drafts replies",
+        "chat_workiq": true
+      },
+      "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 1 }]
+    },
+    {
+      "name": "m365-meeting-notes",
+      "trust": { "own": true, "m365": { "labels": ["General"], "tools": true } },
+      "hello": {
+        "capabilities": ["copilot"],
+        "owner": "boss",
+        "role": "Microsoft 365: writes up meeting notes and action items",
+        "chat_workiq": true
+      },
+      "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 1 }]
+    }
+  ]
+}

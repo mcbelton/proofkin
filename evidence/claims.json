@@ -4969,6 +4969,86 @@
         "lib::audit::the_audit_names_a_messages_images_never_their_content",
         "agents::a_tasks_images_reach_only_the_worker_that_runs_it"
       ]
+    },
+    {
+      "id": "UI-UX-CHECK-1395",
+      "area": "web ui",
+      "claim": "The UX check (issue #1395, e2e/, README \"The UX check\") opens every screen and dialog of the web UI in headless Chromium: the conversation, the Peers pane, Develop, Tasks with a running plan and its graph and table, a one-row plan's graph, Board items, every Settings section, the Stand-in dialog, Documents (its form, and a README with a table), From an idea and Get started. It runs each at 1024, 1440 and 1920 px wide, in the light and the dark theme, against a test agent: the proofkin binary built from the tree, serving the real page, with stand-in peers (PROOFKIN_TEST_PEERS, src/test_peers.rs) that connect over loopback with the real protocol, their folders, checks and machine readings, an offline coding peer and two Microsoft 365 digital workers, and a fake GitHub CLI with a made-up repository and board; it reaches no real service and needs no account. A test fails when an element spills past its container or the window or its text is cut off (not content a scrolling container scrolls to), controls side by side in one row share neither a top nor a baseline, text is drawn under 12 px (its font size times any scale, SVG text too), a line breaks inside a word, or axe finds a serious or critical issue; each failure names the screen, width, theme, check, element and measurement, and each test keeps a screenshot. Its self-test proves each check catches a small page with its fault (axe's serious issues as well as its critical ones). Its own workflow (.github/workflows/ux.yml) runs it on Linux for every pull request that changes ui/, src/ui* or the check, and uploads the screenshots and the report.",
+      "tests": [
+        "lib::test_peers::test_peers_connect_with_their_shares_and_machine_readings_and_offline_ones_stay_away",
+        "lib::test_peers::a_test_peer_answers_each_step_as_its_file_says",
+        "lib::test_peers::the_ux_checks_stand_ins_say_valid_hellos_messages_and_answers"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/self-test.spec.mjs *",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs *",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-GET-STARTED-WORKERS-1395",
+      "area": "web ui",
+      "claim": "Get started's steps 3 and 4 say what the peers the page knows have, so each step's tick and its words agree (issue #1395). Step 3 counts a linked or shared folder's checks where they run: its own on this machine, and those of the connected workers' folders of its name or repository, naming each place with its checks (acme/app as folder app, checked on builder-one (test, lint, e2e) and builder-two (test, lint)); it is ticked once a folder has checks somewhere, and a folder with none here or on a worker is missing them, with a link to add them in Settings instead of the form to link another repository. Step 4 lists as workers only the connected coding peers (those with a folder to work in), names the offline ones apart (offline, so running no work now), and doesn't list the Microsoft 365 digital workers; it is ticked once this machine is chosen or a coding peer is connected. Peer names keep their hyphens on one line. The UX check asserts both steps on Get started with its stand-in peers.",
+      "tests": [
+        "ui::get_starteds_step_3_counts_the_checks_on_the_workers_folders",
+        "ui::get_starteds_step_4_lists_connected_coding_peers_and_offline_ones_apart"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Get started*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-GET-STARTED-SET-UP-MORE",
+      "area": "web ui",
+      "claim": "Get started's second part, Set up more, is a checklist of what the agent can do besides building: Work IQ and Microsoft 365, the stand-in, digital workers, MCP servers, remote access, peer approvals, schedules and plan conventions. Each says whether it's set up and in what words (Signed in: …, Offered: workiq in app, Kept by app), or what it still needs (a Work IQ sign-in, a topic to answer from, the devtunnel CLI, a peer on the allowlist, a linked repository …), read from the agent's own settings as its settings page shows them; each linked folder's state says whether its repository keeps .proofkin/plan-conventions.md, or why the file is left out, and Settings › Shared folders says it on the folder's line. Each has a button (Set up, or Change once set up) to its guided steps, which open above its settings page (or the main page for schedules), with focus on them, and lead through it: a step clicks or focuses that page's own control (the Work IQ card's Sign in…, the Stand-in card's Set up…, New worker, Plugins & tools at MCP servers, the tunnel card's Set up and Start, the allowlist's Add peer and the Pull request reviews form's fields, Plan mode and Schedule…, GitHub's Link repo), never a copy of its form; a step whose control isn't on its page yet can't act, or says so. Done steps are ticked, and Back to Get started returns focus to the capability's button. The UX check opens Set up more and every capability's guided steps.",
+      "tests": [
+        "ui::set_up_more_says_whether_work_iq_is_signed_in_and_guides_through_its_card",
+        "ui::set_up_more_says_whether_the_stand_in_answers_and_guides_through_its_card",
+        "ui::set_up_more_says_whether_digital_workers_exist_and_guides_to_new_worker",
+        "ui::set_up_more_says_which_mcp_servers_are_offered_and_guides_to_plugins_and_tools",
+        "ui::set_up_more_says_whether_remote_access_runs_and_guides_through_the_tunnel_card",
+        "ui::set_up_more_says_whether_peer_approvals_are_on_and_guides_through_the_reviews_form",
+        "ui::set_up_more_says_whether_schedules_run_and_guides_to_schedule",
+        "ui::set_up_more_says_whether_plan_conventions_are_kept_and_guides_through_the_folders",
+        "ui::a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Get started: Set up more*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Set up more:*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-MESSAGE-BOX-1395",
+      "area": "web ui",
+      "claim": "The message box of the conversation and Develop passes the UX check's row check (issue #1395): with Write | Preview over the text box and its hint under it, Send goes under them on the right, as in Plan mode and on GitHub's comment boxes, never beside the box, where it lined up with neither the switch nor the text. Run task, whose box has no switch, keeps Run beside its box. The self-test lays the box out with the page's own stylesheet (ui/app.css), and proves the row check catches Send beside it and passes Send under it, on the box's right edge.",
+      "live": [
+        {
+          "check": "e2e/tests/self-test.spec.mjs the message box's Send (the conversation, Develop)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Conversation*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Develop*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
     }
   ]
 }

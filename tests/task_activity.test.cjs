@@ -2,12 +2,14 @@ const assert = require("node:assert/strict");
 const { loadApp } = require("./app-loader.cjs");
 
 class Node {
-  constructor(tag, textContent) {
+  constructor(tag, text) {
     this.tag = tag;
-    this.textContent = textContent;
+    this.text = text;
     this.children = [];
     this.style = {};
   }
+  set textContent(text) { this.text = text; }
+  get textContent() { return (this.text ?? "") + this.children.map((c) => c.textContent).join(""); }
   append(...children) { this.children.push(...children); }
   setAttribute() {}
   addEventListener() {}

@@ -1,0 +1,17 @@
+{
+  "name": "proofkin-ux-check",
+  "private": true,
+  "description": "The web UI's UX check: Playwright opens every screen of a test agent built from this tree (README.md, The UX check).",
+  "scripts": {
+    "test": "playwright test",
+    "self-test": "playwright test --project self-test",
+    "agent": "node agent/start.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
+    "@playwright/test": "^1.55.0"
+  }
+}

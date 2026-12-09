@@ -28,7 +28,10 @@
 //   step runs after and applies, no Model column until a step sets a model, and no wider than
 //   its box, so it doesn't scroll sideways. The fake page lays nothing out, so the case measures
 //   the table's least width as a browser lays a table out (see "a table's width" below): each
-//   column as wide as its widest cell's longest run of text that can't wrap.
+//   column as wide as its widest cell's longest run of text that can't wrap;
+// - `fit`: a one-row plan's graph in the dialog (#1395): its canvas as tall as its drawing, which
+//   is as tall as its row, though the dialog has more room, at 1024 × 768, in a window too short
+//   for it, and at 1440 × 900.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -251,8 +254,14 @@ function ruleOf(el, prop) {
 const wins = (a, b) => a[0] > b[0] || (a[0] === b[0] && a[1] >= b[1]);
 
 /// The value ui/app.css gives property `prop` (one that isn't inherited) on `el`, as ruleOf
-/// finds it; null where none sets it.
-const cssOf = (el, prop) => ruleOf(el, prop)?.value ?? null;
+/// finds it, or its own style's (set by the page's script, as the plan graph sizes its drawing)
+/// over it; null where none sets it.
+const cssOf = (el, prop) => el.style?.[prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] || (ruleOf(el, prop)?.value ?? null);
+
+/// `value` with each var(--name, fallback) in it as `el`'s custom property --name, its own style's
+/// or that of a box it is in (the page's script sets them), else the fallback.
+const withVars = (el, value) => (value == null ? value
+  : value.replace(/var\((--[\w-]+)(?:,\s*([^()]*))?\)/g, (_, name, fallback) => inherited(el, (n) => n.style?.[name] || null) ?? fallback ?? ""));
 
 // ---------- heights, as ui/app.css lays the dialog out ----------
 
@@ -448,7 +457,7 @@ function layOut(el, w) {
   } else if (layout === "row") content = rowOf(el, items, inner, columnGap, rowGap);
   else if (layout === "grid") content = gridOf(el, items, inner, columnGap, rowGap);
   else if (layout === "inline") content = textOf(el, items, inner);
-  return { height: Math.max(length(cssOf(el, "min-height")) ?? 0, content.height + pt + pb + bt + bb), lines: content.lines };
+  return { height: Math.max(length(withVars(el, cssOf(el, "min-height"))) ?? 0, content.height + pt + pb + bt + bb), lines: content.lines };
 }
 /// The height `n` takes `w` px wide, its margins with it (text: its lines).
 const outerHeight = (n, w) => (n instanceof Text ? textLines(n, w) * lineHeight(n.parentNode) : layOut(n, w - marginsX(n)).height + marginsY(n));
@@ -504,6 +513,12 @@ function textOf(el, items, w) {
 
 /// Whether flex item `el` grows, taking the room its column's other items leave (flex: 1).
 const grows = (el) => Number((cssOf(el, "flex") ?? cssOf(el, "flex-grow") ?? "0").split(/\s+/)[0]) > 0;
+/// Whether flex item `el` is as tall as what it holds, shrinking to the room its column's other
+/// items leave where it holds more (flex: 0 1 auto).
+const shrinks = (el) => {
+  const [grow, shrink = "1", basis = "0"] = (cssOf(el, "flex") ?? "").split(/\s+/);
+  return Number(grow) === 0 && Number(shrink) > 0 && basis === "auto";
+};
 
 /// The width and height of modal dialog `dialog` open in window `win` ({ vw, vh, bar }, `bar`
 /// the width the page's scroll bar takes where the page scrolls), border to border: its own, no
@@ -541,7 +556,8 @@ const widthIn = (dialog, el, win) => pathIn(dialog, el, win).at(-1).width;
 
 /// The height ui/app.css gives `el` in `dialog`, open in window `win`, border to border: the
 /// dialog's own, then at each box down to `el` its own height (a % of the box it is in), or, in
-/// a flex column, for the item that grows, the room its other items and its gaps leave; at least
+/// a flex column, for the item that grows, the room its other items and its gaps leave, and for
+/// one as tall as what it holds (flex: 0 1 auto), that height, no more than that room; at least
 /// its min-height.
 function heightIn(dialog, el, win) {
   let box = dialog;
@@ -552,12 +568,13 @@ function heightIn(dialog, el, win) {
     const inner = h - pt - pb - bt - bb;
     let height = length(cssOf(n, "height"), { win, of: inner });
     if (height == null) {
-      assert.ok(layoutOf(box) === "column" && grows(n), `${n.className || n.id} grows in the column it is in`);
+      assert.ok(layoutOf(box) === "column" && (grows(n) || shrinks(n)), `${n.className || n.id} grows or shrinks in the column it is in`);
       const others = itemsOf(box).filter((m) => m !== n);
       const across = width + marginsX(n);
-      height = inner - sum(others.map((m) => outerHeight(m, across))) - gapsOf(box)[0] * others.length - marginsY(n);
+      const room = inner - sum(others.map((m) => outerHeight(m, across))) - gapsOf(box)[0] * others.length - marginsY(n);
+      height = grows(n) ? room : Math.min(room, layOut(n, width).height);
     }
-    h = Math.max(length(cssOf(n, "min-height"), { win }) ?? 0, height);
+    h = Math.max(length(withVars(n, cssOf(n, "min-height")), { win }) ?? 0, height);
     box = n;
   }
   return h;
@@ -921,17 +938,23 @@ async function dialogCases() {
   assert.equal(view.cards.get("impl").role, "button", "a step shows its task");
 
   // In a dialog that uses the window: up to about 1400 px wide and as tall as a dialog may be.
-  // Its graph takes the height its heading and description leave, and the box of the view shown
-  // (the drawing's canvas, the Timeline or the table) fills it, scrolling in itself, never shrunk
-  // to a sliver; each is a region Tab stops on, so the keys scroll it too.
+  // Its graph takes the height its heading and description leave, and the box of the Timeline or
+  // the table fills it, scrolling in itself, never shrunk to a sliver; the drawing's canvas is as
+  // tall as the drawing, up to that room, where it scrolls (#1395), never shrunk under 200 px or
+  // the drawing's height (which the plan graph tells it); each is a region Tab stops on, so the
+  // keys scroll it too.
   assert.deepEqual(["width", "height"].map((p) => cssOf(dialog, p)), ["min(1400px, calc(100vw - 32px))", "calc(100vh - 64px)"]);
   assert.deepEqual(["height", "max-height"].map((p) => cssOf(dialog.querySelector(".dialog-body"), p)), ["100%", "none"]);
   assert.deepEqual([box, box.querySelector(".pg")].map((el) => [cssOf(el, "flex"), cssOf(el, "min-height")]),
     [["1 1 auto", "0"], ["1 1 auto", "0"]]);
-  for (const cls of ["pg-canvas", "pg-timeline-box", "pg-table-box"]) {
+  for (const cls of ["pg-timeline-box", "pg-table-box"]) {
     const el = box.querySelector(`.${cls}`);
     assert.deepEqual(["flex", "min-height", "max-height", "overflow"].map((p) => cssOf(el, p)), ["1 1 0", "200px", "none", "auto"], cls);
   }
+  const canvas = box.querySelector(".pg-canvas");
+  assert.deepEqual(["flex", "min-height", "max-height", "overflow"].map((p) => cssOf(canvas, p)),
+    ["0 1 auto", "min(200px, calc(var(--pg-drawn, 200px) + 2px))", "none", "auto"]);
+  assert.equal(canvas.style["--pg-drawn"], `${box.querySelector(".pg-svg").getAttribute("height")}px`);
   for (const cls of ["pg-timeline-box", "pg-table-box"]) {
     const el = box.querySelector(`.${cls}`);
     assert.deepEqual([el.getAttribute("role"), el.getAttribute("tabindex")], ["region", "0"], cls);
@@ -1185,10 +1208,12 @@ async function roomCases() {
   ]);
   assert.ok(shows(notes) && canvas.contains(notes), "listed in the canvas, under the drawing");
   // Under the dialog's heading, the summary strip and the toolbar, the graph's own viewport
-  // (its canvas, less its border) takes at least 55% of the dialog's height, whatever it lists.
+  // (its canvas, less its border) takes at least 55% of the dialog's height, whatever it lists:
+  // the drawing is taller, so its canvas takes all the room left and scrolls.
   const room = viewport(small);
   assert.equal(room, untraced, "what the canvas lists takes none of its room");
   assert.ok(room >= 0.55 * 704, `the graph's viewport is ${share(room, 704)}`);
+  assert.ok(Number(box.querySelector(".pg-svg").getAttribute("height")) > room, "the drawing is taller than its viewport");
   // The strip is compact: its 19 segments on one row, and under them its counts, its running
   // step and when the plan started on one line. Segments that don't fit stay on one row,
   // which scrolls sideways.
@@ -1364,9 +1389,47 @@ async function tableCases() {
   assert.ok(!dialog.open);
 }
 
+async function fitCases() {
+  // A plan of one step, waiting for a slot on its peer, as the UX check's one-row plan (#1395),
+  // its graph open in a window of 1024 × 768 px (the dialog 973 × 704 px: see roomCases).
+  const dialog = $("#graph-dialog");
+  const box = $("#graph-dialog-graph");
+  const small = { vw: 1024, vh: 768, bar: SCROLL_BAR };
+  box.clientWidth = widthIn(dialog, box, small);
+  tasksAre([step(9, 200, "fix-readme-provider-table", "waiting", { target: "review-bot-3", prompt: "Fix the README's provider table." })]);
+  await viewGraph(9);
+  assert.equal(viewOf(box).label, "Plan 9: 1 step");
+  // Its drawing is as tall as its card and the margins around it (tests/plan_graph.test.cjs
+  // `fit`), and its canvas as tall as the drawing and its border: no taller than its row needs,
+  // though the dialog has more room, which the table, chosen, fills.
+  const canvas = box.querySelector(".pg-canvas");
+  const svg = box.querySelector(".pg-svg");
+  const card = box.querySelector(".pg-node .pg-box");
+  const drawn = Number(svg.getAttribute("height"));
+  const { pad } = vm.runInContext("planLayout.SIZE", sandbox);
+  assert.equal(drawn, Number(card.getAttribute("height")) + 2 * pad, "the drawing: its card and the margins around it");
+  const [top, , bottom] = borders(canvas);
+  assert.equal(heightIn(dialog, canvas, small), drawn + top + bottom, "the canvas: the drawing and its border");
+  await fire(viewChoice(box, "Table"), "click");
+  const tableBox = box.querySelector(".pg-table-box");
+  assert.ok(heightIn(dialog, tableBox, small) > 2 * (drawn + top + bottom), `the table's box fills the room: ${heightIn(dialog, tableBox, small)} px`);
+  await fire(viewChoice(box, "Graph"), "click");
+  // In a window too short for the dialog's other parts and the drawing, the canvas still shows
+  // the whole drawing (its least height), and the dialog's body scrolls instead.
+  const short = { vw: 1024, vh: 360, bar: SCROLL_BAR };
+  assert.equal(heightIn(dialog, canvas, short), drawn + top + bottom);
+  // In a window of 1440 × 900 px, the same.
+  const large = { vw: 1440, vh: 900 };
+  box.clientWidth = widthIn(dialog, box, large);
+  tasksAre([step(9, 200, "fix-readme-provider-table", "waiting", { target: "review-bot-3", prompt: "Fix the README's provider table." })]);
+  assert.equal(heightIn(dialog, canvas, large), Number(svg.getAttribute("height")) + top + bottom);
+  await press("Escape");
+  assert.ok(!dialog.open);
+}
+
 const sections = {
   editor: editorCases, dialog: dialogCases, live: liveCases, playbook: playbookCases, run: runCases, room: roomCases, help: helpCases,
-  table: tableCases,
+  table: tableCases, fit: fitCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

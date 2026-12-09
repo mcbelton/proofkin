@@ -90,6 +90,8 @@ pub mod start;
 pub mod store;
 pub mod team;
 pub mod telemetry;
+#[doc(hidden)]
+pub mod test_peers;
 pub mod tracker;
 pub mod trust;
 pub mod ui;

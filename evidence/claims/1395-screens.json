@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-SCREENS-1395",
+      "area": "web ui",
+      "claim": "The conversation, Tasks, Board items, the Settings sections, the Stand-in dialog and From an idea are held to the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme. No rule of the page's stylesheet draws text under 12 px: badges, the times, commits and run ids of the conversation's notices, a shared folder's checks and the other 11.5 px texts are 12 px. Step and peer names stay whole on one line: a running plan's step chips show the whole name and peer (the peer on a line of its own under the name where the column is narrow, and the Move… button under the chip), never cut off with an ellipsis; a step's title, what it waits for and its progress line, and the conversation's notices, keep each word with a hyphen or a slash (draft-login-form, builder-one:app, sign-in) in an element that doesn't wrap, the words around them wrapping as before, while a run over 48 characters without a space may still break. A plan card's columns of steps line up at their first steps' tops, its head's buttons wrap between buttons in a narrow pane, and a step's title is never narrower than its longest name. The top bar puts what doesn't fit a 1024 px window on a second line, the theme switch at its end, instead of cutting the agent's name and pushing its id and network state past it.",
+      "tests": [
+        "ui::the_page_draws_no_text_under_12_px",
+        "ui::a_plan_cards_step_and_peer_names_stay_whole_and_are_never_cut_off",
+        "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Conversation*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Tasks*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Board items*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Settings*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Stand-in dialog*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs From an idea*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

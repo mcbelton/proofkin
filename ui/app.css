@@ -95,6 +95,8 @@ svg text { stroke: none; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
+/* A name in running text (wholeWords in ui/app/10-core.js): never broken at its hyphen (#1395). */
+.whole-word { white-space: nowrap; }
 .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-sm); }
@@ -110,9 +112,10 @@ svg text { stroke: none; }
 dialog[open]:has(> .update-banner:not([hidden])) { display: flex; flex-direction: column; }
 dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { min-height: 0; }
 
-/* Top bar */
+/* Top bar: on a window too narrow for all of it (1024 px), what doesn't fit goes on a second
+   line, the theme switch at its end, rather than cutting the agent's name or its id (#1395). */
 .topbar {
-  display: flex; align-items: center; gap: 16px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
   padding: 10px 20px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
@@ -120,7 +123,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
 .logo { width: 26px; height: 26px; stroke: var(--accent); stroke-width: 2.2; }
 .logo circle { fill: var(--accent-soft); }
-.me { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.me { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
+.topbar > .theme-switch { margin-left: auto; }
 .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip {
   border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
@@ -265,7 +269,7 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .who .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who .sub { color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 /* Half the line height: a pill on one line, a rounded box (not a blob) if it wraps. */
-.badge { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 9px; font-size: 11.5px; font-weight: 600; background: var(--accent-soft); color: var(--accent); line-height: 18px; }
+.badge { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 9px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); line-height: 18px; }
 .badge.neutral { background: var(--surface-3); color: var(--muted); }
 .trust-shares, .trust-github, .trust-m365, .trust-own { overflow-wrap: anywhere; }
 .badge.ok { background: var(--success-soft); color: var(--success); }
@@ -420,10 +424,10 @@ textarea { resize: vertical; }
 .sys[data-level="error"]::before { background: var(--danger); opacity: 1; }
 .sys-body { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .sys-text { margin: 0; overflow-wrap: anywhere; }
-.sys-text .mono { font-size: 11.5px; }
+.sys-text .mono { font-size: 12px; }
 .sys .btn.link { padding: 0; font-size: 12.5px; }
-.sys .btn.link.feed-run { font-family: var(--mono); font-size: 11.5px; font-weight: 400; }
-.sys time { white-space: nowrap; font-size: 11.5px; }
+.sys .btn.link.feed-run { font-family: var(--mono); font-size: 12px; font-weight: 400; }
+.sys time { white-space: nowrap; font-size: 12px; }
 .sys time, .msg time { font-variant-numeric: tabular-nums; }
 .sys .form-error:empty { display: none; }
 .feed-peer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -525,10 +529,12 @@ textarea { resize: vertical; }
 .input-row { display: flex; gap: 10px; align-items: flex-end; }
 .input-row textarea { flex: 1; min-height: 44px; max-height: 220px; }
 /* A plan needs the width: the text box spans the composer, its check results and
-   Run plan go underneath. */
-.composer[data-mode="plan"] .input-row { flex-direction: column; align-items: stretch; gap: 8px; }
+   Run plan go underneath. So does a message box with Write | Preview over it and its hint
+   under it (Chat, Develop): Send goes under them on the right, as on GitHub's comment boxes,
+   never beside the box where it lined up with neither the switch nor the text (#1395). */
+.composer[data-mode="plan"] .input-row, .input-row:has(> .md-box:not([hidden])) { flex-direction: column; align-items: stretch; gap: 8px; }
 .composer[data-mode="plan"] .input-row textarea { max-height: 340px; }
-.composer[data-mode="plan"] .input-row > .btn { align-self: flex-end; }
+.composer[data-mode="plan"] .input-row > .btn, .input-row:has(> .md-box:not([hidden])) > .btn { align-self: flex-end; }
 .input-row .plan-problems { margin: 0; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
 /* The Develop tab (ui/develop.js): the lead's settings above (once a session has started,
@@ -540,7 +546,8 @@ textarea { resize: vertical; }
 .develop-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
 .develop-summary { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .develop-summary[hidden], .develop-settings[hidden], #develop-lead-fixed[hidden] { display: none; }
-#develop-summary-text { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* The summary reads whole (#1395): on a narrow composer it wraps, never cut off. */
+#develop-summary-text { flex: 0 1 auto; min-width: 0; }
 .develop-summary .btn { flex: none; }
 .develop-about { margin-inline-start: auto; font-size: 13px; }
 .develop-about[open] { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; }
@@ -587,6 +594,8 @@ textarea { resize: vertical; }
 .develop-item-title { font-weight: 600; overflow-wrap: anywhere; }
 .develop-item-meta, .develop-item-found { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .develop-item-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+/* No text under 12 px on Develop (#1395): a session's badges, and those in its conversation. */
+#develop-view .badge, #develop-pane .badge { font-size: 12px; }
 .develop-item-badges:empty { display: none; }
 .develop-item-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; }
 .develop-item-actions .btn.link { padding: 0; font-size: 12.5px; }
@@ -671,8 +680,9 @@ textarea { resize: vertical; }
 .task-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .task { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface); }
 .task-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; justify-content: space-between; }
-/* The title keeps room; badges that don't fit beside it go to a second line, not off the card. */
-.task-top > .task-title { flex: 1 1 12rem; min-width: 0; }
+/* The title keeps room; badges that don't fit beside it go to a second line, not off the card.
+   It is never narrower than its longest name, which stays whole (#1395). */
+.task-top > .task-title { flex: 1 1 12rem; }
 .task-title { font-weight: 600; font-size: 13px; }
 .task-prompt { margin: 6px 0; overflow-wrap: anywhere; }
 .task-prompt .md, .team-step-text .md { font-size: inherit; }
@@ -700,12 +710,14 @@ textarea { resize: vertical; }
 .peer-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .peer-head .name { min-width: 0; max-width: 100%; }
 .peer-head .badge { flex: none; }
+/* No text under 12 px in the peers pane (#1395): its load and machine warning badges too. */
+#peers-pane .badge { font-size: 12px; }
 .peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own, .peer .trust-usage { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* A typed GitHub login that isn't the proven account, and a pause until a peer proves its account. */
 .peer .trust-github.trust-flagged, .peer .trust-hold { font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
 /* What a peer's tasks used of your accounts: today, this month and its caps, a line each. */
 .peer .trust-usage { display: grid; }
-.peer-meta .mono, .peer-id .mono { font-size: 11.5px; }
+.peer-meta .mono, .peer-id .mono { font-size: 12px; }
 /* A compact peer card: Details opens what it is, its machine, its hints and its actions. */
 .peer-head .peer-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
 .peer-toggle::after { content: ""; border: 4px solid transparent; border-top-color: currentColor; border-bottom: 0; transition: transform .15s; }
@@ -723,9 +735,11 @@ textarea { resize: vertical; }
 .machine-stats { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .machine-warnings { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .machine-warnings .badge { line-height: 1.4; padding: 1px 7px; overflow-wrap: anywhere; }
-/* A machine's last hour (#1112): a bar per two minutes, its height in eighths of 100%. */
+/* A machine's last hour (#1112): a bar per two minutes, its height in eighths of 100%. The
+   range in words takes a line of its own under the bars, so it reads whole in the sidebar,
+   never a word or two a line beside them (#1395). */
 .machine-charts { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
-.machine-chart { display: flex; align-items: flex-end; gap: 6px; font-size: 12px; color: var(--muted); }
+.machine-chart { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px; font-size: 12px; color: var(--muted); }
 .chart-label { width: 52px; flex: none; }
 .chart-bars { display: flex; align-items: flex-end; gap: 1px; height: 16px; flex: none; border-bottom: 1px solid var(--border); }
 .chart-bar { width: 4px; background: var(--accent); border-radius: 1px 1px 0 0; }
@@ -739,7 +753,8 @@ textarea { resize: vertical; }
 .chart-bar.h6 { height: 12px; }
 .chart-bar.h7 { height: 14px; }
 .chart-bar.h8 { height: 16px; }
-.chart-said { overflow-wrap: anywhere; }
+/* Under the bars: the label's 52 px and the gap beside it. */
+.chart-said { flex: 1 1 100%; padding-left: 58px; }
 .machine-costs { margin-top: 4px; font-size: 12px; }
 .list .machine-cost-list { margin: 2px 0 0; padding-left: 18px; color: var(--muted); }
 .list .machine-cost-list li { display: list-item; padding: 0; border-radius: 0; overflow-wrap: anywhere; }
@@ -831,7 +846,7 @@ textarea { resize: vertical; }
 .factory-failing summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .factory-output {
   margin: 6px 0 0; padding: 8px 10px; max-height: 220px; overflow: auto; overscroll-behavior: contain;
-  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px; font-family: var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; font-family: var(--mono);
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 .factory-json { width: 100%; min-height: 320px; flex: 1; font-family: var(--mono); font-size: 12.5px; resize: vertical; }
@@ -937,7 +952,7 @@ textarea { resize: vertical; }
 /* Checks run on demand: their output so far, on the task card. */
 .check-live {
   margin: 6px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto; overscroll-behavior: contain;
-  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;
   background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 /* A run's end-to-end tests: failures first, screenshots inline. */
@@ -960,7 +975,7 @@ textarea { resize: vertical; }
 .e2e-status.skipped { color: var(--muted); }
 .e2e-error {
   margin: 6px 0 0; padding: 6px 8px; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
-  font-size: 11.5px; background: var(--danger-soft); color: var(--text); border-radius: var(--radius-sm);
+  font-size: 12px; background: var(--danger-soft); color: var(--text); border-radius: var(--radius-sm);
 }
 .e2e-shots { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .e2e-shots figure { margin: 0; max-width: min(100%, 320px); }
@@ -1015,7 +1030,7 @@ textarea { resize: vertical; }
 .worker-log > summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .worker-log pre {
   margin: 6px 0 0; padding: 8px 10px; max-height: 200px; overflow: auto; overscroll-behavior: contain;
-  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 .worker-signin { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-2); }
@@ -1038,7 +1053,7 @@ details.audit-note > .md {
   border-left: 2px solid var(--border); color: var(--text);
 }
 .share-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.share-list .small:not(.btn), .share-checks .mono { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.share-list .small:not(.btn), .share-checks .mono { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 fieldset.field { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-size: 13px; }
 .share-checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
@@ -1196,7 +1211,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .pick-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-weight: 400; }
 .pick-name { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); }
 .pick-desc { font-size: 12.5px; color: var(--text); }
-.pick-meta { font-size: 11.5px; color: var(--muted); }
+.pick-meta { font-size: 12px; color: var(--muted); }
 .spec-picks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .playbook-detail { border-left: 1px solid var(--border); padding: 0 4px 0 16px; font-size: 13px; }
 .playbook-detail h3 { margin: 0; font-family: var(--mono); font-size: 15px; }
@@ -1246,6 +1261,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-group { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
 .plan-group .task-meta { margin: 0; }
 .plan-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+/* Its actions wrap between buttons in a narrow pane, each label on one line (#1395). */
+.plan-head > .head-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; max-width: 100%; }
+.plan-head > .head-actions > .btn { flex: none; white-space: nowrap; }
 /* A finished card's checkbox, to pick it for Clear selected (ui/task-clear.js): a 24 px target
    at the start of its title line. */
 .task-pick { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; margin: -2px 0 -2px -4px; cursor: pointer; }
@@ -1265,16 +1283,22 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-bar .seg.skipped { background: var(--muted); }
 .plan-bar .seg.running { background: var(--accent); }
 .plan-bar .seg.waiting { background: transparent; }
-.plan-graph { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; }
-.plan-col { position: relative; display: flex; flex-direction: column; gap: 6px; }
+/* Columns side by side line up at their first steps' tops (#1395), and the arrow into a column
+   points at its first step's middle (a chip is at least 28 px tall). */
+.plan-graph { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 18px; }
+.plan-col { position: relative; display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 /* Each column waits for the one before it. */
-.plan-col + .plan-col::before { content: "→"; position: absolute; left: -14px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+.plan-col + .plan-col::before { content: "→"; position: absolute; left: -14px; top: 14px; transform: translateY(-50%); color: var(--muted); }
 /* A step that hasn't started: its chip, and the button that moves it (#1050). */
-.step-chip-move { display: inline-flex; align-items: center; gap: 4px; }
+/* The button goes under its chip where the column has no room beside it (#1395). */
+.step-chip-move { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
 .step-chip-move .chip-move { min-height: 28px; padding: 2px 8px; font-size: 12.5px; }
-.step-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; min-height: 28px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; }
-.step-chip.has-review { display: inline-grid; grid-template-columns: auto auto minmax(0, 1fr); border-radius: var(--radius-sm); text-align: left; }
-.step-chip .chip-review { grid-column: 2 / -1; color: var(--muted); overflow-wrap: anywhere; }
+/* Its name and its peer whole, never cut off (#1395): the peer goes on a line of its own under
+   the name where the column has no room for both, so it is a rounded box, not a pill. */
+.step-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 6px; max-width: 100%; min-height: 28px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.step-chip.has-review { border-radius: var(--radius-sm); }
+/* What it waits for or its review, on a line of its own under the name. */
+.step-chip .chip-review { flex: 1 1 100%; padding-left: 14px; color: var(--muted); overflow-wrap: anywhere; }
 .step-chip:hover, .step-chip.waiting[data-wait]:hover { border-color: var(--accent); }
 .step-chip .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--muted); }
 .step-chip.running .dot { background: var(--accent); }
@@ -1287,7 +1311,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-chip.waiting[data-wait="person"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.waiting[data-wait="external"] .dot { background: var(--info-soft); border: 2px solid var(--info); }
 .step-chip.waiting[data-wait="person"] .dot { background: var(--warn-soft); border: 2px solid var(--warn); }
-.step-chip .chip-who { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-chip .chip-who { color: var(--muted); white-space: nowrap; }
 /* A step its owner paused (#1035): the plan's warn tone, and "Paused" on it. */
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
 .step-chip.paused .chip-review { color: var(--warn); }
@@ -1302,8 +1326,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-overlaps-details > .muted { margin: 4px 0; }
 .plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
 .plan-overlaps > li { margin: 2px 0; }
-/* The step's name stays on one line (open-pr, not open- / pr); its target gives way first. */
-.step-chip > .mono { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The step's name stays whole on one line (open-pr, not open- / pr), however long (#1395). */
+.step-chip > .mono { flex: none; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .plan-steps > .task-list { margin-top: 8px; }
 /* A project plan's pull requests by repository, in the order they merge (#1158). */
@@ -1697,7 +1721,7 @@ dialog form > .dialog-footer {
   .layout[data-maximized="left"] #peer-list li.machine-column { border: 1px solid var(--border); border-radius: var(--radius-sm); }
   .layout[data-maximized="left"] #peer-list li.empty { grid-column: 1 / -1; }
   .layout[data-maximized="left"] .machine-chart { display: grid; grid-template-columns: 52px minmax(0, 1fr); column-gap: 6px; align-items: end; }
-  .layout[data-maximized="left"] .chart-said { grid-column: 2; }
+  .layout[data-maximized="left"] .chart-said { grid-column: 2; padding-left: 0; }
   .layout[data-maximized="left"] .chart-bar { flex: 1 1 0; }
 }
 @media (max-width: 760px) {
@@ -1802,6 +1826,36 @@ a.btn { text-decoration: none; }
 .start-results { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; }
 .start-results li { padding: 2px 0; overflow-wrap: anywhere; }
 .start-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+/* Set up more (#start's second part), and a capability's guided steps above its settings page
+   (#setup-guide, ui/start.js). */
+.start-more { display: flex; flex-direction: column; gap: 8px; margin-top: 28px; }
+.start-more > h2 { font-size: 17px; font-weight: 700; }
+.start-more > p { margin: 0; }
+#start-more-summary:empty { display: none; }
+.start-step-body h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.setup-guide {
+  flex: none; max-height: 45vh; overflow-y: auto; padding: 12px 20px;
+  background: var(--surface); border-bottom: 1px solid var(--border); border-left: 4px solid var(--accent);
+}
+.setup-guide > * { max-width: 1100px; margin-inline: auto; }
+.setup-guide-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.setup-guide-top h2 { font-size: 15px; font-weight: 700; }
+.setup-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.setup-guide > p { margin-block: 6px 0; overflow-wrap: anywhere; }
+#setup-guide-error:empty { display: none; }
+.setup-guide-steps { list-style: none; padding: 0; margin-block: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.setup-guide-step { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.setup-guide-step p { margin: 0; overflow-wrap: anywhere; }
+.setup-guide-step .step-mark {
+  width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 700; background: var(--surface-3); color: var(--muted);
+}
+.setup-guide-step[data-done="true"] .step-mark { background: var(--success-soft); color: var(--success); }
+@media (max-width: 760px) {
+  .setup-guide { padding: 10px 12px; }
+  .setup-guide-step { grid-template-columns: 24px minmax(0, 1fr); }
+  .setup-guide-step > .btn { grid-column: 2; justify-self: start; }
+}
 .setting-about p, .setting > p { margin: 0; }
 .setting-now { color: var(--muted); }
 .setting-now-value { font-weight: 600; overflow-wrap: anywhere; }
@@ -2019,7 +2073,7 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .pg-dot-problem {
   display: inline-grid; place-items: center; width: 16px; height: 16px; background: var(--danger); color: var(--on-danger);
-  font-size: 11px; font-weight: 700;
+  font-size: 12px; font-weight: 700;
 }
 /* The table of the same steps (#1399): in a box of its own that scrolls both ways (a region Tab
    stops on), its header row and Step column kept in view, on the surface's color so what scrolls
@@ -2027,7 +2081,9 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
    it holds and nothing spills past it. Step names, kinds, peers, models and efforts, checks and
    links never break inside (a name such as own-status never wraps at its hyphen): a cell of
    several wraps between them, and a status or a problem, with room for a line of words, between
-   its words. It is as narrow as that lets it be, so a long plan's fits a 1024 px window without
+   its words, each word whole (a step's or a peer's name in it never wraps at its hyphen; only a
+   run of over 48 characters without a space may break anywhere, #1395). It is as narrow as that
+   lets it be, so a long plan's fits a 1024 px window without
    scrolling sideways (#1539): a status wraps in a column 12em wide at least, and the step a step
    applies is marked in its Depends on cell, in muted words. Separate borders, so the kept cells'
    lines stay with them. */
@@ -2052,17 +2108,19 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 /* View graph (#1399): the dialog uses the window, up to about 1400 px wide and as tall as a
    dialog may be (dialog.tall). Its graph takes the height the heading leaves, and under the
    summary strip and the tools (and the legend in short, with the graph), the box of the view
-   shown (the drawing's canvas, the Timeline or the table) fills it, scrolling in itself, its
-   last rows and its scroll bar in view: what explains the view is behind How to read this, and
-   nothing goes under the box (#1539). That box never shrinks to a sliver: in a window too short
-   for all of them, the dialog's body scrolls instead. */
+   shown (the Timeline or the table) fills it, scrolling in itself, its last rows and its scroll
+   bar in view: what explains the view is behind How to read this, and nothing goes under the
+   box (#1539). The drawing's canvas is as tall as the drawing (and what it lists under it), up
+   to the room left, where it scrolls: a one-row plan's isn't taller than its row (#1395). No
+   box shrinks to a sliver, under 200 px or the drawing's height (--pg-drawn, which planGraph
+   sets) where that is less: in a window too short for all of them, the dialog's body scrolls
+   instead. */
 #graph-dialog { width: min(1400px, calc(100vw - 32px)); }
 #graph-dialog .dialog-body { overflow-y: auto; overscroll-behavior: contain; }
 #graph-dialog-graph { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 #graph-dialog-graph .pg { flex: 1 1 auto; min-height: 0; }
-#graph-dialog-graph .pg-canvas, #graph-dialog-graph .pg-table-box, #graph-dialog-graph .pg-timeline-box {
-  flex: 1 1 0; min-height: 200px; max-height: none;
-}
+#graph-dialog-graph .pg-table-box, #graph-dialog-graph .pg-timeline-box { flex: 1 1 0; min-height: 200px; max-height: none; }
+#graph-dialog-graph .pg-canvas { flex: 0 1 auto; min-height: min(200px, calc(var(--pg-drawn, 200px) + 2px)); max-height: none; }
 /* The summary strip over a running plan's graph (ui/plan-summary.js, #1399): a segment per step
    in plan order, a button at least 24 px square in its status's color with its status's icon
    (a step that hasn't started is only outlined), named in words, all on one row, which scrolls
@@ -2347,7 +2405,7 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pb-head .icon-btn { margin-left: auto; }
 .pb-kind { flex-wrap: wrap; }
 .pb-kind button { padding: 4px 10px; font-size: 12.5px; }
-.pb-badge { align-self: center; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); }
+.pb-badge { align-self: center; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); }
 .pb-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .pb-field > label, .pb-field > legend { font-size: 12.5px; font-weight: 600; padding: 0; }
 .pb-field input[type="text"], .pb-field input[type="search"], .pb-field select, .pb-field textarea {
@@ -2432,6 +2490,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .docs-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; padding: 0; }
 .docs-form .field { flex: 1 1 240px; min-width: 0; }
 .docs-form .field > span:first-child { line-height: 20px; }
+/* "(optional)" reads as a note, in the hints' weight: the label keeps to one line (#1395). */
+.docs-form .field > span:first-child .muted { font-weight: 400; }
 .docs-form .field select, .docs-form .field input { min-width: 0; max-width: 100%; }
 .docs-form select, .docs-form input, .docs-form .btn { height: 36px; }
 .docs-form .btn { padding-block: 0; }

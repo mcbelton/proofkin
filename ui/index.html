@@ -124,6 +124,8 @@
     </div>
   </header>
 
+  <aside class="setup-guide" id="setup-guide" aria-labelledby="setup-guide-h" hidden></aside>
+
   <div class="layout">
     <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="Show">
       <button type="button" role="tab" id="main-tab" data-pane="main" aria-controls="main" aria-selected="true">Conversation</button>
@@ -1096,6 +1098,12 @@
     <p class="small" id="start-summary" role="status"></p>
     <p class="form-error" id="start-error" role="alert"></p>
     <ol class="start-steps" id="start-steps"></ol>
+    <section class="start-more" aria-labelledby="start-more-h">
+      <h2 id="start-more-h">Set up more</h2>
+      <p class="muted small">What this agent can do besides building. Each says whether it's set up in this agent's settings and what it still needs; its button leads you through its settings page, step by step.</p>
+      <p class="small" id="start-more-summary" role="status"></p>
+      <ul class="start-steps" id="start-more" aria-labelledby="start-more-h"></ul>
+    </section>
   </section>
 
   <dialog id="add-dialog" aria-labelledby="add-h">

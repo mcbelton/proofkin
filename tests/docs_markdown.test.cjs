@@ -5,8 +5,8 @@
 //   shows its link to the get-started guide as a link, not as raw Markdown;
 // - `autolink`: <https://…> is a link to that address, shown without its brackets;
 // - `table`: the README's provider table keeps its first column's words whole: its cells
-//   don't break inside a word, and the table scrolls in its own box when it is wider than the
-//   page;
+//   don't break inside a word, at a hyphen or a slash either, and the table scrolls in its
+//   own box when it is wider than the page;
 // - `links`: a relative link between documents opens the other document in the reader, drawn
 //   first, at the heading it names (its GitHub anchor).
 "use strict";
@@ -132,6 +132,30 @@ function table() {
   assert.equal(wrap.getAttribute("role"), "region");
   assert.equal(wrap.getAttribute("aria-label"), "Table: Provider, SDK, How it is used");
 
+  // A narrow column would break a word after its hyphen or slash ("Tenant-" over "wide"): each
+  // such word is in a .cell-word that never wraps, in code and bold too, with the cell's text as
+  // written. An address may still break, and so may a run longer than a line.
+  const cellWords = (node) => all(node).filter((n) => n.className === "cell-word").map((n) => n.textContent);
+  assert.deepEqual(cellWords(rows[0]), ["copilot-sdk", "JSON-RPC"]);
+  // Drawn without the reader's links, [bridge/](bridge/) stays text, whole too.
+  assert.deepEqual(cellWords(rows[1]), ["@anthropic-ai/claude-agent-sdk", "[bridge/](bridge/)"]);
+  const long = `${"a".repeat(30)}-${"b".repeat(30)}`;
+  const notes = docsReader.renderDocument([
+    "| Provider | Sign-in | Notes |",
+    "| --- | --- | --- |",
+    `| Microsoft Entra ID | OpenID Connect | Tenant-wide consent, **read/write** and \`read-only\`; see <https://example.com/a-b>; ${long} |`,
+  ].join("\n"));
+  const [head, cell] = [named(notes.root, "th")[1], named(notes.root, "td")[2]];
+  assert.deepEqual(cellWords(head), ["Sign-in"]);
+  assert.equal(head.textContent, "Sign-in");
+  assert.deepEqual(cellWords(cell), ["Tenant-wide", "read/write", "read-only"]);
+  assert.equal(cell.textContent, `Tenant-wide consent, read/write and read-only; see https://example.com/a-b; ${long}`);
+  assert.equal(named(cell, "strong")[0].children[0].className, "cell-word");
+  assert.equal(named(cell, "code")[0].children[0].className, "cell-word");
+  assert.deepEqual(cellWords(named(notes.root, "td")[0]), []);
+  // Prose outside a table wraps as before.
+  assert.deepEqual(cellWords(docsReader.renderDocument("Sign-in with a Tenant-wide account.").root), []);
+
   // The reader's stylesheet: the document may break a long word anywhere, but a table's cells
   // keep their words whole, so its first column is as wide as "Provider" and "copilot" (it
   // showed "Provi"); only an address in a cell may break. The table takes the width its
@@ -144,6 +168,7 @@ function table() {
   };
   assert.match(rule(".doc-body"), /overflow-wrap: anywhere;/);
   assert.match(rule(".doc-body th, .doc-body td"), /overflow-wrap: normal;/);
+  assert.match(rule(".doc-body .cell-word"), /white-space: nowrap;/);
   assert.match(rule(".doc-body :is(th, td) .ext-url"), /overflow-wrap: anywhere;/);
   assert.match(rule(".doc-body .table-wrap"), /overflow-x: auto;/);
   assert.doesNotMatch(rule(".doc-body table"), /width|table-layout/);

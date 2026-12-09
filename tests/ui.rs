@@ -14877,6 +14877,16 @@ fn a_plan_graph_card_shows_what_its_step_does_its_checks_and_its_model_and_effor
     plan_graph_cases("details");
 }
 
+/// A plan graph's drawing is no taller than what it draws (#1395): a one-step plan's is its
+/// card and the margins over and under it, and a row of steps in a chain ends at the row's
+/// lowest card and its margin, while an arrow that goes under the row (an implied one too)
+/// keeps the room it takes; wrapped onto rows, it ends at the last row. Its canvas is told how
+/// tall the drawing is (--pg-drawn), at 100% and zoomed in.
+#[test]
+fn a_one_row_plans_graph_is_no_taller_than_its_row() {
+    plan_graph_cases("fit");
+}
+
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
 /// #1399) in node, which loads ui/plan-text.js, ui/plan-layout.js, ui/plan-summary.js and
 /// ui/plan-graph.js after app.js's functions (tests/app-loader.cjs), as the page does, on the
@@ -15022,6 +15032,15 @@ fn the_plan_table_shows_each_steps_resolved_model_and_effort() {
     plan_table_cases("models");
 }
 
+/// The plan graph's Table tab wraps a status and a problem between their words only, each word
+/// whole on one line (#1395): a step's or a peer's name in them (running on builder-two, its
+/// branch draft-login-form) never wraps at its hyphen, while a run of over 48 characters without
+/// a space may still break.
+#[test]
+fn the_plan_tables_status_and_problems_keep_each_name_whole_on_one_line() {
+    plan_table_cases("words");
+}
+
 /// The plan graph's Table tab fits (#1399): it scrolls in its own box, a region named by its
 /// caption that Tab stops on, its header row and Step column kept in view; every cell stays a
 /// table cell, so nothing spills past its row; a status shows in full, wrapping between its
@@ -15068,8 +15087,9 @@ fn the_plan_editors_graph_tab_draws_the_plan_view_from_its_text_with_no_status()
 /// A plan card's View graph opens the running plan's view (#1399), titled as its card is: each
 /// step's status as an icon, a stripe and words, the running part open, the summary strip and
 /// the Graph, Timeline and Table tabs, in a dialog that uses the window, up to about 1400 px
-/// wide and as tall as a dialog may be, the box of the view shown filling it and scrolling in
-/// itself (a region Tab stops on) without shrinking to a sliver. Its keys work as before: it
+/// wide and as tall as a dialog may be, the Timeline's or the table's box filling it and the
+/// drawing's canvas as tall as the drawing up to that room (#1395), each scrolling in itself (a
+/// region Tab stops on) without shrinking to a sliver. Its keys work as before: it
 /// opens on the first step, Right follows an arrow, Enter shows the step's task and Escape
 /// closes it, back on View graph. Another plan in its place starts with its parts as the layout
 /// opens them.
@@ -15113,7 +15133,8 @@ fn an_evidence_runs_report_draws_the_plan_view_of_its_steps() {
 /// well). The fake page lays nothing out, so the case measures heights as ui/app.css lays the
 /// dialog out, the dialog as wide as a browser makes it (973 px, the page's scroll bar and a
 /// modal dialog's margin left out): each box from its rules, flex columns giving the item that
-/// grows the room left, and text at a fixed width per character. The strip keeps its 19
+/// grows the room left (and one as tall as what it holds no more than that room), and text at a
+/// fixed width per character. The strip keeps its 19
 /// segments on one row (one that doesn't fit scrolls sideways) and its counts, running step,
 /// wait and time on one line where they fit; the legend in short shows on one line while it
 /// fits and hides where it doesn't; and no paragraph that explains the view shows until How to
@@ -15146,6 +15167,18 @@ fn view_graphs_how_to_read_this_opens_and_closes_the_explanations_describing_the
 #[test]
 fn view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideways() {
     plan_view_places_cases("table");
+}
+
+/// View graph fits a one-row plan (#1395): a plan of one step, waiting, in a 1024 × 768 window,
+/// sits in a canvas as tall as its drawing and the canvas's border (it sat in one 468 px tall),
+/// the drawing its card and the margins around it, though the dialog has more room, which the
+/// table's box fills; in a window too short for it the canvas still shows the whole drawing,
+/// and at 1440 × 900 it is the same. The fake page lays nothing out, so the case measures
+/// heights as ui/app.css lays the dialog out (see the 698 case above), the drawing's height
+/// from its own style and the canvas's least height from the --pg-drawn the plan graph sets.
+#[test]
+fn view_graph_fits_a_one_row_plans_canvas_to_its_drawing() {
+    plan_view_places_cases("fit");
 }
 
 /// Runs one section of the plan view layout's cases (tests/plan_layout.test.cjs, #1399) in
@@ -16158,7 +16191,8 @@ fn the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons(
 }
 
 /// The feed's notices link the GitHub issues, pull requests and evidence runs they name, in
-/// short (and link nothing else), cut long text with Show more, and filter messages and
+/// short (and link nothing else), keep each step's and peer's name whole on one line (#1395),
+/// cut long text with Show more, and filter messages and
 /// activity; a public message's avatar is its sender's, and a name that isn't the one it was
 /// allowlisted as says so (tests/feed_notices.test.cjs, run in node).
 #[test]
@@ -16755,8 +16789,9 @@ fn an_autolink_shows_as_its_address_without_brackets() {
 }
 
 /// The README's provider table keeps its first column's words whole ("Provider", not
-/// "Provi"): the reader's table cells don't break inside a word, and a table wider than the
-/// page scrolls in its own box, which takes the focus.
+/// "Provi"): the reader's table cells don't break inside a word, at a hyphen or a slash either
+/// ("Tenant-wide" stays whole), and a table wider than the page scrolls in its own box, which
+/// takes the focus.
 #[test]
 fn the_documents_reader_sizes_table_columns_to_their_words_and_scrolls_wide_tables() {
     run_docs_markdown_case("table");
@@ -17825,6 +17860,139 @@ fn in_a_narrow_pane_the_tasks_heads_actions_wrap_below_its_title_with_one_line_l
 #[test]
 fn text_in_an_inline_svg_never_inherits_the_icon_outline() {
     action_rows_cases("svgtext");
+}
+
+/// Runs one section of tests/ux_screens.test.cjs in node on ui/app.css (#1395).
+fn ux_screens_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("ux_screens.test.cjs"))
+        .arg(root.join("ui").join("app.css"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the UX screens tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// No rule of the page's stylesheet draws text under 12 px (#1395): badges, the times and
+/// commits of the conversation's notices and a shared folder's checks among them.
+#[test]
+fn the_page_draws_no_text_under_12_px() {
+    ux_screens_cases("text");
+}
+
+/// A running plan's card in Tasks keeps each step's and peer's name whole on one line (#1395):
+/// in its step chips (never cut off with an ellipsis), its steps' titles, what they wait for
+/// and their progress, a name never wraps at its hyphen.
+#[test]
+fn a_plan_cards_step_and_peer_names_stay_whole_and_are_never_cut_off() {
+    ux_screens_cases("names");
+}
+
+/// Runs one section of tests/start_steps.test.cjs in node: Get started's steps 3 and 4 as the
+/// page draws them with the peers it knows (#1395).
+fn start_steps_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("start_steps.test.cjs"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run Get started's steps tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Get started's step 3 counts the checks where they run, on the workers' folders of the
+/// folder's name or repository too, and names them by place; a folder with no checks here or
+/// on a worker is missing them, and the step says where to add them (#1395).
+#[test]
+fn get_starteds_step_3_counts_the_checks_on_the_workers_folders() {
+    start_steps_cases("checks");
+}
+
+/// Get started's step 4 lists only the connected coding peers as workers, names the offline
+/// ones apart, and doesn't list the Microsoft 365 digital workers (#1395).
+#[test]
+fn get_starteds_step_4_lists_connected_coding_peers_and_offline_ones_apart() {
+    start_steps_cases("workers");
+}
+
+/// Runs one section of tests/start_more.test.cjs in node: a capability of Get started's Set up
+/// more, as the page reads it from the agent's own settings, and its guided steps on its
+/// settings page.
+fn start_more_cases(section: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("start_more.test.cjs"))
+        .arg(section)
+        .output()
+        .expect("node must be installed to run Set up more's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Set up more says whether Work IQ is signed in (the agent's own account or its owner's) and
+/// what it needs, and its guided steps click the Work IQ card's own Sign in….
+#[test]
+fn set_up_more_says_whether_work_iq_is_signed_in_and_guides_through_its_card() {
+    start_more_cases("workiq");
+}
+
+/// Set up more says whether the stand-in is on with topics, and needs a Work IQ sign-in, a
+/// topic and turning it on; its guided steps open the Stand-in card's own Set up….
+#[test]
+fn set_up_more_says_whether_the_stand_in_answers_and_guides_through_its_card() {
+    start_more_cases("standin");
+}
+
+/// Set up more names the owner's digital workers, or says one is needed (or that a digital
+/// worker can't own any); its guided steps open the card's own New worker dialog.
+#[test]
+fn set_up_more_says_whether_digital_workers_exist_and_guides_to_new_worker() {
+    start_more_cases("workers");
+}
+
+/// Set up more names the MCP servers the shared folders offer, or what offering one needs; its
+/// guided steps open Plugins & tools at its MCP servers.
+#[test]
+fn set_up_more_says_which_mcp_servers_are_offered_and_guides_to_plugins_and_tools() {
+    start_more_cases("mcp");
+}
+
+/// Set up more says whether the Dev Tunnel runs, or needs the devtunnel CLI, a tunnel or
+/// starting it; its guided steps click the Remote access card's own Set up and Start.
+#[test]
+fn set_up_more_says_whether_remote_access_runs_and_guides_through_the_tunnel_card() {
+    start_more_cases("access");
+}
+
+/// Set up more says whether this agent approves peers' pull requests, and what it needs (serving,
+/// a GitHub sign-in, a peer, Approve chosen); its guided steps go through the allowlist's Add peer
+/// and the Pull request reviews form's own fields.
+#[test]
+fn set_up_more_says_whether_peer_approvals_are_on_and_guides_through_the_reviews_form() {
+    start_more_cases("approvals");
+}
+
+/// Set up more names the active schedules, or says they're paused or none; its guided steps
+/// click Plan mode and the plan's own Schedule….
+#[test]
+fn set_up_more_says_whether_schedules_run_and_guides_to_schedule() {
+    start_more_cases("schedules");
+}
+
+/// Set up more says whether a linked repository keeps plan conventions, has none or a file left
+/// out; its guided steps click GitHub's own Link repo and link how to write them.
+#[test]
+fn set_up_more_says_whether_plan_conventions_are_kept_and_guides_through_the_folders() {
+    start_more_cases("conventions");
 }
 
 /// Runs one section of tests/peers_full_view.test.cjs in node on ui/app.css (#1240).
@@ -27336,6 +27504,91 @@ async fn a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_ag
             .contains("no linked repository 'nope'"),
         "{}",
         unknown.body
+    );
+    page.agent.shutdown().await;
+}
+
+/// Get started's Set up more reads whether a linked folder's repository keeps plan
+/// conventions from the agent's state: none, kept, or a file the drafter leaves out, with why.
+/// A shared folder that isn't a linked repository says nothing of them.
+#[tokio::test]
+async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions() {
+    use proofkin::github::{Repo, RepoStore};
+
+    async fn folder(page: &ChatPage, name: &str) -> Value {
+        let state = page.call("GET", "/api/state", None).await.json();
+        let found = state["me"]["shares"]
+            .as_array()
+            .and_then(|shares| shares.iter().find(|s| s["name"] == name))
+            .cloned();
+        found.unwrap_or_else(|| panic!("no folder {name} in {state}"))
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let other = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("app", repo.path(), Access::Full, Default::default(), true)?;
+            shares.add_with(
+                "notes",
+                other.path(),
+                Access::Full,
+                Default::default(),
+                false,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    agent.set_shares(shares);
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    assert_eq!(
+        folder(&page, "app").await["plan_conventions"],
+        json!({ "kept": false })
+    );
+    assert!(
+        folder(&page, "notes")
+            .await
+            .get("plan_conventions")
+            .is_none()
+    );
+
+    let file = repo.path().join(".proofkin").join("plan-conventions.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "---\nverify: test, lint\n---\n- One area a step.\n").unwrap();
+    assert_eq!(
+        folder(&page, "app").await["plan_conventions"],
+        json!({ "kept": true })
+    );
+
+    std::fs::write(&file, "---\ncolour: blue\n---\n").unwrap();
+    let left_out = folder(&page, "app").await["plan_conventions"].clone();
+    assert_eq!(left_out["kept"], false, "{left_out}");
+    assert!(
+        left_out["error"]
+            .as_str()
+            .unwrap()
+            .contains("colour: isn't a plan convention"),
+        "{left_out}"
     );
     page.agent.shutdown().await;
 }

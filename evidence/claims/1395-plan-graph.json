@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-PLAN-GRAPH-1395",
+      "area": "web ui",
+      "claim": "The plan graph passes the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme, a running plan's and a one-row plan's. Its text is drawn at 12 px or more: the drawing is laid out at 100% and never shrunk (zoom only goes up from 100%), so no SVG text is drawn under its 12 px font (it was 11 px drawn at about 0.6×), and the legend's problem mark is 12 px too. Its canvas fits the plan: the drawing ends at its lowest card, part header or arrow (an implied one too) and its margin, never the room under its last row that no arrow takes, so a one-step plan's drawing is its card and the margins around it; in View graph the canvas is as tall as the drawing (and the tip under a card while it shows), up to the room the dialog leaves, where it scrolls, never under 200 px or the drawing where that is less (a one-row plan sat in a canvas 468 px tall), while the Timeline's and the table's boxes still fill the room. The check asserts on both graphs that the drawing is drawn at 100% or more, no taller than its steps and arrows and its margin, and that its canvas is no taller than the drawing with its border, a scroll bar and what it lists under it (e2e/ux/plan-graph.mjs); its self-test proves the assertion catches a drawing shrunk to 0.6×, a one-row drawing 468 px tall and a canvas taller than its drawing, passes the room an arrow takes under the row, a canvas holding a card's tip and a fitted graph, and fails a dialog with no graph.",
+      "tests": [
+        "ui::a_one_row_plans_graph_is_no_taller_than_its_row",
+        "ui::view_graph_fits_a_one_row_plans_canvas_to_its_drawing"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Plan graph*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs One-row plan graph*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs the plan graph's drawing and canvas*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

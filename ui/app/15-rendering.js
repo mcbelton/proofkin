@@ -92,6 +92,7 @@ function renderMe() {
           el("strong", { text: s.name }), ` · at most ${ACCESS_SHORT[s.max_access] ?? s.max_access}`,
           el("div", { class: "mono small", text: s.path }),
           shareChecksLine(s),
+          s.plan_conventions ? el("div", { class: "small muted", text: planConventionsLine(s.plan_conventions) }) : null,
           (s.mcp ?? []).length ? el("div", { class: "small muted" }, "MCP servers: ",
             ...s.mcp.flatMap((m, i) => [i ? ", " : "", el("span", {
               class: "mono",
@@ -149,6 +150,12 @@ function renderMe() {
       }, "Models…")));
     shared("Serves peers", "No: without a provider of its own, this agent runs no peers' tasks.");
   }
+}
+
+/** Whether a linked folder's repository keeps plan conventions, or why its file is left out. */
+function planConventionsLine(conventions) {
+  if (conventions.error) return `Plan conventions: .proofkin/plan-conventions.md is left out: ${conventions.error}`;
+  return conventions.kept ? "Plan conventions: kept in .proofkin/plan-conventions.md" : "Plan conventions: none (.proofkin/plan-conventions.md)";
 }
 
 /** A shared folder's checks (each named, its command in its tooltip) and, if it takes pull
@@ -1542,7 +1549,7 @@ function feedParts(text) {
   let at = 0;
   for (const m of text.matchAll(FEED_LINKS)) {
     const { ref, refUrl, url, repo, kind, n, run, sha } = m.groups;
-    parts.push(text.slice(at, m.index));
+    parts.push(...wholeWords(text.slice(at, m.index)));
     if (ref) {
       parts.push(externalLink(refUrl, `#${ref}`, `#${ref} on GitHub`));
     } else if (url) {
@@ -1557,7 +1564,7 @@ function feedParts(text) {
     }
     at = m.index + m[0].length;
   }
-  parts.push(text.slice(at));
+  parts.push(...wholeWords(text.slice(at)));
   return parts.filter((p) => p !== "");
 }
 

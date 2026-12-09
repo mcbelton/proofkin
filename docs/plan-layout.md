@@ -112,7 +112,9 @@ It throws a `TypeError` without `measure` or a positive `width`.
 All sizes are CSS pixels at 100% (`scale` is always 1). Positions are from the canvas's top left.
 
 - `width`, `height`: the canvas. It is as wide as the view, or wider when the view is narrower
-  than one card.
+  than one card. Its height leaves room under each row for arrows that go under it (the Plans
+  view draws arrows of its own there); the plan graph ends its drawing at its lowest card,
+  header or arrow and the margin under it.
 - `columns`: how many layers a row holds. `cardWidth`: every card's width.
 - `parts`: in plan order, each with:
   - `key`, `number` (from 1), `pr` (its pull request step's name, or `null` for the last

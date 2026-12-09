@@ -44,10 +44,18 @@ more:
   `own-status` never breaks at its hyphen, and neither does "(applies)". Kinds, peers, the model
   and the effort, and each check stay whole too. A cell with several of them wraps only between
   them, after a comma, before "(applies)" or at a "·".
-- **A status or a problem wraps between its words.** Its column is at least 12 em wide, enough
-  for a line of words. A word longer than the column, such as a long path, breaks to fit.
+- **A status or a problem wraps between its words**, each word whole on one line: a step's or a
+  peer's name in it ("waiting for wire-passkey-sign-in", "running on builder-two") never breaks
+  at its hyphen (issue [#1395](https://github.com/mcbelton/proofkin/issues/1395)). Its column is
+  at least 12 em wide, enough for a line of words, and wider for a longer word. Only a run of
+  more than 48 characters without a space, such as a hash or a long address, breaks to fit.
 - **Every cell stays a table cell.** A row is as tall as its tallest cell, and nothing spills
   past the row's lines, whatever the width (900 to 1920 px, at 80 to 125% zoom).
+
+The [UX check](../README.md#the-ux-check) measures this in a browser, at 1024, 1440 and 1920 px
+wide in both themes ([e2e/ux/plan-table.mjs](../e2e/ux/plan-table.mjs)). Every step's name in the
+table must be on one line, wherever the table names it, and each row's Links cell and its button
+and links must stay inside the row, on one line.
 
 ## Its links
 

@@ -1261,6 +1261,13 @@ impl Shared {
                 // worker's checks (#1153).
                 if let Ok(repo) = linked.get(&share.name) {
                     v["no_ci"] = json!(!crate::add_ci::has_workflows(&repo.path));
+                    // Whether its repository keeps plan conventions, for Get started's Set up
+                    // more and the folder's line in Settings; a file left out says why.
+                    v["plan_conventions"] =
+                        match crate::plan::conventions::Conventions::read(&repo.path) {
+                            Ok(found) => json!({ "kept": found.is_some() }),
+                            Err(e) => json!({ "kept": false, "error": format!("{e:#}") }),
+                        };
                 }
                 // The owner's UI shows MCP servers without their secret values.
                 v["mcp"] = json!(

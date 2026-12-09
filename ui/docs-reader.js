@@ -320,6 +320,39 @@ const docsReader = (() => {
     return { path: parts.join("/"), anchor };
   }
 
+  // The longest word a table's column keeps whole: a longer run, such as an address, may break.
+  const LONGEST_CELL_WORD = 48;
+
+  /// Keeps the words of a table's cell `node` whole (#1395). A narrow column breaks a word
+  /// after its hyphen or slash ("Tenant-" over "wide"), which overflow-wrap can't stop: each
+  /// such word goes in a .cell-word span that never wraps, so its column is as wide as the
+  /// word. A web address (.ext-url) may still break.
+  function keepWords(node) {
+    const parts = [];
+    let changed = false;
+    for (const child of [...node.childNodes]) {
+      if (child.localName) {
+        if (!String(child.getAttribute("class") ?? "").split(/\s+/).includes("ext-url")) keepWords(child);
+        parts.push(child);
+        continue;
+      }
+      const text = child.textContent;
+      let last = 0;
+      for (const m of text.matchAll(/\S+/g)) {
+        if (m[0].length > LONGEST_CELL_WORD || !/\S[-/\u2010\u2013]\S/.test(m[0])) continue;
+        if (m.index > last) parts.push(text.slice(last, m.index));
+        parts.push(h("span", { class: "cell-word", text: m[0] }));
+        last = m.index + m[0].length;
+      }
+      if (!last) parts.push(child);
+      else {
+        if (last < text.length) parts.push(text.slice(last));
+        changed = true;
+      }
+    }
+    if (changed) node.replaceChildren(...parts);
+  }
+
   /// `text` (Markdown) as a document: its element, its outline (headings with ids and their
   /// GitHub anchors), its diagrams (a figure per ```mermaid block) and `drawn`, which resolves
   /// once they are drawn with `renderer` (Mermaid; null when this build has none). `link(href,
@@ -367,6 +400,7 @@ const docsReader = (() => {
       wrap.setAttribute("tabindex", "0");
       wrap.setAttribute("role", "region");
       wrap.setAttribute("aria-label", heads.length ? `Table: ${heads.join(", ")}` : "Table");
+      for (const cell of wrap.querySelectorAll("th, td")) keepWords(cell);
     }
     const drawn = drawAll(diagrams, renderer, theme, still);
     return { root, outline, diagrams, drawn };

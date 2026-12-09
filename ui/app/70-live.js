@@ -66,6 +66,7 @@ async function loadState() {
   renderPlanDraftModels();
   renderPeers();
   if (typeof renderProjects === "function") renderProjects();
+  if (typeof startRender === "function") startRender();
   renderFeed();
   renderTasks();
   syncWorkiqTurns();
@@ -304,6 +305,8 @@ function applyEvent(msg) {
     if (typeof developRenderProjects === "function") developRenderProjects();
     renderWorkers();
     redrawChats();
+    // Get started's steps 3 and 4 say what the connected peers have.
+    if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
   }

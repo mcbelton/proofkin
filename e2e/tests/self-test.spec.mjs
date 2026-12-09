@@ -1,0 +1,491 @@
+// The UX check's self-test: each check catches a small page with its fault, names the element
+// and what it measured, and leaves the same page without the fault alone. It needs no agent.
+import { test, expect } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+import { uxFailures } from "../ux/run.mjs";
+import { machineReadings } from "../ux/readings.mjs";
+import { sessionRow } from "../ux/develop.mjs";
+import { branchRow, tableHeaders } from "../ux/documents.mjs";
+import { graphFit } from "../ux/plan-graph.mjs";
+import { tableFit } from "../ux/plan-table.mjs";
+
+test.use({ viewport: { width: 1024, height: 768 } });
+
+/** The failures on a page made of `body`, by check. */
+async function found(page, body) {
+  await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+    <style>body { font: 16px/1.4 sans-serif; margin: 8px; }</style></head><body><main>${body}</main></body></html>`);
+  const { failures } = await uxFailures(page, { root: "body" });
+  return failures;
+}
+
+const only = (failures, check) => failures.filter((f) => f.check === check);
+
+test.describe("overflow", () => {
+  test("catches an element that spills past its container, and names both", async ({ page }) => {
+    const failures = only(await found(page, `<div id="box" style="width: 100px">
+      <span id="wide" style="display: inline-block; width: 180px">wide</span></div>`), "overflow");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain("span#wide");
+    expect(failures[0].measurement).toContain("spills 80 px past the 100 px width of its container div#box");
+  });
+
+  test("catches text that is cut off", async ({ page }) => {
+    const failures = only(await found(page, `<p id="cut" style="width: 60px; overflow: hidden; white-space: nowrap">
+      Provider and its accounts</p>`), "overflow");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain("p#cut");
+    expect(failures[0].measurement).toMatch(/^its text is cut off: \d+(\.\d)? px past its 60 px width$/);
+  });
+
+  test("catches an element past the window", async ({ page }) => {
+    const failures = only(await found(page, `<div id="past" style="width: 1400px">a wide row</div>`), "overflow");
+    expect(failures.some((f) => f.element.includes("div#past") && /goes past the \d+ px wide window: from 8 px to 1408 px/.test(f.measurement))).toBe(true);
+  });
+
+  test("leaves alone what a scrolling container lets you scroll to", async ({ page }) => {
+    const failures = await found(page, `<div role="region" style="width: 100px; overflow: auto" tabindex="0" aria-label="Wide table">
+      <div style="width: 300px">wide content</div></div>`);
+    expect(only(failures, "overflow")).toEqual([]);
+  });
+});
+
+test.describe("alignment", () => {
+  test("catches a button that lines up with a field's label, not the field", async ({ page }) => {
+    const failures = only(await found(page, `<div style="display: flex; gap: 8px; align-items: flex-start">
+      <div><label for="s" style="display: block">Session</label><select id="s"><option>Passkey sign-in</option></select></div>
+      <button id="new" type="button">New session</button></div>`), "alignment");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain('button#new "New session"');
+    expect(failures[0].measurement).toMatch(/shares neither a top nor a baseline: tops [\d.]+ px and [\d.]+ px/);
+  });
+
+  test("leaves a row whose controls share their bottom and baseline alone", async ({ page }) => {
+    const failures = await found(page, `<div style="display: flex; gap: 8px; align-items: flex-end">
+      <div><label for="s" style="display: block">Session</label><select id="s"><option>Passkey sign-in</option></select></div>
+      <button type="button">New session</button></div>`);
+    expect(only(failures, "alignment")).toEqual([]);
+  });
+});
+
+test.describe("text size", () => {
+  test("catches text under 12 px", async ({ page }) => {
+    const failures = only(await found(page, `<p id="tiny" style="font-size: 11px">Tiny words</p>`), "text-size");
+    expect(failures).toEqual([{ check: "text-size", element: 'p#tiny "Tiny words"', measurement: "11 px, under 12 px" }]);
+  });
+
+  test("catches 11 px SVG text drawn at 0.6×", async ({ page }) => {
+    const failures = only(await found(page, `<svg viewBox="0 0 1000 300" width="600" height="180" role="img" aria-label="Plan">
+      <text id="step" x="10" y="40" font-size="11">wire-passkey-sign-in</text></svg>`), "text-size");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain("text#step");
+    expect(failures[0].measurement).toBe("11 px drawn at 0.60× is 6.6 px, under 12 px");
+  });
+
+  test("leaves 12 px text alone", async ({ page }) => {
+    expect(only(await found(page, `<p style="font-size: 12px">Small but readable</p>`), "text-size")).toEqual([]);
+  });
+});
+
+test.describe("word breaks", () => {
+  test("catches a step name wrapping at its hyphen", async ({ page }) => {
+    const failures = only(await found(page, `<p id="name" style="width: 90px">wire-passkey-sign-in</p>`), "word-break");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain("p#name");
+    expect(failures[0].measurement).toMatch(/^"wire-passkey-sign-in" breaks inside the word, across \d lines: "wire-/);
+  });
+
+  test("catches a word broken anywhere", async ({ page }) => {
+    const failures = only(await found(page, `<p id="avail" style="width: 50px; overflow-wrap: anywhere">available</p>`), "word-break");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].measurement).toContain('"available" breaks inside the word');
+  });
+
+  test("leaves lines that break between words alone", async ({ page }) => {
+    expect(only(await found(page, `<p style="width: 120px">words that wrap between them</p>`), "word-break")).toEqual([]);
+  });
+});
+
+test.describe("accessibility", () => {
+  test("catches a serious issue axe finds", async ({ page }) => {
+    const failures = only(await found(page, `<button id="nameless" type="button"></button>`), "axe");
+    expect(failures.some((f) => f.element === "#nameless" && f.measurement.startsWith("button-name (critical)"))).toBe(true);
+  });
+
+  test("catches a serious one too, not only a critical one: text too faint to read", async ({ page }) => {
+    const failures = only(await found(page, `<p id="faint" style="color: #c8c8c8; background: #fff">Hard to read</p>`), "axe");
+    expect(failures.some((f) => f.element === "#faint" && f.measurement.startsWith("color-contrast (serious)"))).toBe(true);
+  });
+});
+
+/** The message box as ui/index.html and ui/md-preview.js build it, in Chat: Write | Preview
+ * over the text box, its hint under it, and Send, laid out by the page's own stylesheet. */
+const APP_CSS = fileURLToPath(new URL("../../ui/app.css", import.meta.url));
+const COMPOSER = `<form class="composer" id="composer" data-mode="chat"><div class="input-row">
+  <label for="chat-input" class="visually-hidden">Message</label>
+  <div class="md-box"><div class="md-switch-bar"><div class="md-switch" role="radiogroup" aria-label="Write or preview your message">
+    <button type="button" role="radio" class="md-switch-option" aria-checked="true">Write</button>
+    <button type="button" role="radio" class="md-switch-option" aria-checked="false" tabindex="-1">Preview</button></div></div>
+    <textarea id="chat-input" rows="2"></textarea>
+    <p class="muted small md-hint">Markdown: **bold**, *italic*, \`code\` · @ mentions a peer · Ctrl+Shift+P previews</p></div>
+  <button type="submit" class="btn primary" id="send-btn"><span>Send</span></button></div></form>`;
+
+/** The row check's failures on the message box, with `extra` CSS after the page's. */
+async function composerRows(page, extra = "") {
+  await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>${COMPOSER}</main></body></html>`);
+  await page.addStyleTag({ path: APP_CSS });
+  if (extra) await page.addStyleTag({ content: extra });
+  const { failures } = await uxFailures(page, { root: "#composer" });
+  return only(failures, "alignment");
+}
+
+test.describe("the message box's Send (the conversation, Develop)", () => {
+  test("catches Send beside a Write | Preview box, lined up with neither the switch nor the text", async ({ page }) => {
+    const failures = await composerRows(page, ".input-row:has(> .md-box) { flex-direction: row !important; align-items: flex-end !important; }");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toContain("button#send-btn");
+    expect(failures[0].measurement).toContain('in a row with button.md-switch-option "Write"');
+  });
+
+  test("leaves Send alone under the box on the right, as the page's stylesheet lays it out", async ({ page }) => {
+    expect(await composerRows(page)).toEqual([]);
+    const box = await page.locator("#composer .md-box").boundingBox();
+    const send = await page.locator("#send-btn").boundingBox();
+    expect(send.y).toBeGreaterThanOrEqual(box.y + box.height);
+    expect(send.x + send.width).toBeCloseTo(box.x + box.width, 0);
+  });
+});
+
+test.describe("machine readings (the Peers pane)", () => {
+  /** The readings failures on a pane of one machine: its numbers, then a chart laid out by `chart`. */
+  async function readings(page, chart) {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 12px/1.5 sans-serif; margin: 8px; }</style></head><body>
+      <aside id="peers-pane" style="width: 270px"><ul aria-label="Machine 0c6e7a52"><li>
+        <span class="machine-stats" style="display: block">CPU 64% · 29.9 GiB of 32 GiB memory available · 412 GiB disk free</span>
+        ${chart}</li></ul></aside></body></html>`);
+    const { failures } = await uxFailures(page, { root: "#peers-pane", measure: machineReadings });
+    return only(failures, "readings");
+  }
+  const label = `<span style="width: 52px; flex: none">Memory</span><span style="width: 149px; flex: none; height: 16px"></span>`;
+  const said = "27 GiB–29.9 GiB, now 29.9 GiB available";
+
+  test("catches a range in words squeezed beside the chart's bars", async ({ page }) => {
+    const failures = await readings(page, `<span style="display: flex; gap: 6px">${label}<span class="chart-said">${said}</span></span>`);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe(`span.chart-said "${said}" in Machine 0c6e7a52`);
+    expect(failures[0].measurement).toMatch(/^[\d.]+ px of words in a [\d.]+ px wide column, on \d+ lines: under 160 px$/);
+  });
+
+  test("leaves a range in words on its own line under the bars alone", async ({ page }) => {
+    const chart = `<span style="display: flex; flex-wrap: wrap; gap: 6px">${label}<span class="chart-said" style="flex: 1 1 100%; padding-left: 58px">${said}</span></span>`;
+    expect(await readings(page, chart)).toEqual([]);
+  });
+
+  test("fails when the pane shows no chart", async ({ page }) => {
+    const failures = await readings(page, "");
+    expect(failures).toEqual([{ check: "readings", element: "#peers-pane .chart-said", measurement: "shows no chart ranges in words" }]);
+  });
+});
+
+test.describe("New session's row (Develop)", () => {
+  /** The failures on a Develop made of `body`, with its own assertion. */
+  async function develop(page, body) {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }</style></head><body><main id="main">${body}</main></body></html>`);
+    const { failures } = await uxFailures(page, { root: "#main", measure: sessionRow });
+    return failures;
+  }
+  const select = (style = "") => `<select id="develop-session"${style ? ` style="${style}"` : ""}><option>Passkey sign-in</option></select>`;
+
+  test("catches New session lined up with the Session label, not its select", async ({ page }) => {
+    const failures = only(await develop(page, `<div style="display: flex; gap: 8px; align-items: flex-start">
+      <div><label for="develop-session" style="display: block">Session</label>${select()}</div>
+      <button id="develop-new" type="button">New session</button></div>`), "session-row");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe('button#develop-new "New session"');
+    expect(failures[0].measurement).toMatch(/^beside select#develop-session labelled "Session", it shares neither the field's top nor its baseline \(it lines up with the field's label\): tops [\d.]+ px and [\d.]+ px/);
+  });
+
+  test("catches New session sharing only its bottom with a taller select, which the row check passes", async ({ page }) => {
+    const failures = await develop(page, `<div style="display: flex; gap: 8px; align-items: flex-end">
+      ${select("height: 40px")}<button id="develop-new" type="button" style="height: 24px">New session</button></div>`);
+    expect(only(failures, "alignment")).toEqual([]);
+    const row = only(failures, "session-row");
+    expect(row).toHaveLength(1);
+    expect(row[0].measurement).toMatch(/^beside select#develop-session, it shares neither the field's top nor its baseline: tops [\d.]+ px and [\d.]+ px/);
+  });
+
+  test("leaves New session alone when it shares the select's top", async ({ page }) => {
+    const failures = await develop(page, `<div style="display: flex; gap: 8px; align-items: flex-end">
+      <div><label for="develop-session" style="display: block">Session</label>${select("height: 28px")}</div>
+      <button id="develop-new" type="button" style="height: 28px">New session</button></div>`);
+    expect(only(failures, "session-row")).toEqual([]);
+  });
+
+  test("leaves New session alone on a line of its own, the search under it", async ({ page }) => {
+    const failures = await develop(page, `<section style="display: flex; flex-direction: column; gap: 8px; width: 180px">
+      <h2>Lead sessions</h2><button id="develop-new" type="button">New session</button>
+      <form role="search" style="display: flex; flex-direction: column; gap: 4px">
+        <label for="develop-search">Search sessions</label><input id="develop-search" type="search"></form></section>`);
+    expect(only(failures, "session-row")).toEqual([]);
+  });
+
+  test("fails when Develop shows no New session", async ({ page }) => {
+    const failures = only(await develop(page, "<p>No sessions</p>"), "session-row");
+    expect(failures).toEqual([{ check: "session-row", element: "#main #develop-new", measurement: "shows no New session button" }]);
+  });
+});
+
+test.describe("Branch or pull request's row (Documents)", () => {
+  /**
+   * The failures on a Documents form whose row aligns its items `align`: Documents of, Repository,
+   * Branch or pull request with its three-line hint, and Show documents, which starts where the
+   * inputs do. `branch` styles the Branch field.
+   */
+  async function form(page, { align = "flex-start", branch = "" } = {}) {
+    const field = (id, label, hint = "") => `<label class="field" id="${id}-field"
+      style="display: flex; flex-direction: column; gap: 4px; flex: 1 1 200px; min-width: 0; font-size: 13px">
+      <span style="line-height: 20px">${label}</span>${id === "docs-at"
+        ? `<input id="docs-at" type="text" style="height: 36px">`
+        : `<select id="${id}" style="height: 36px"><option>app</option></select>`}${hint}</label>`;
+    const hint = `<span style="display: block; height: 56px; font-size: 12.5px">A branch's name, or # and a pull request's number.</span>`;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 8px; }</style></head><body>
+      <div id="docs-dialog" style="width: 960px"><form id="docs-form" style="display: flex; flex-wrap: wrap; align-items: ${align}; gap: 10px 12px">
+        ${field("docs-source", "Documents of")}${field("docs-repo", "Repository")}${field("docs-at", "Branch or pull request", hint)}
+        <div class="dialog-actions" style="margin-top: ${align === "flex-start" ? 24 : 0}px">
+          <button type="submit" id="docs-submit" style="height: 36px">Show documents</button></div>
+      </form></div></body></html>`);
+    if (branch) await page.locator("#docs-at-field").evaluate((el, css) => { el.style.cssText += css; }, branch);
+    const { failures } = await uxFailures(page, { root: "#docs-dialog", measure: branchRow });
+    return only(failures, "branch-row");
+  }
+
+  test("catches the field 60 px higher than its row, its hint under it pushing it up", async ({ page }) => {
+    const failures = await form(page, { align: "flex-end" });
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures[0].element).toBe('input#docs-at labelled "Branch or pull request"');
+    expect(failures.map((f) => f.measurement)).toContainEqual(
+      expect.stringMatching(/^it sits 60 px higher than select#docs-repo labelled "Repository" in its row, sharing neither its top nor its baseline: tops [\d.]+ px and [\d.]+ px/));
+  });
+
+  test("catches the field under a label that wraps, lower than its row", async ({ page }) => {
+    const failures = await form(page, { branch: "flex: 0 0 120px" });
+    expect(failures.map((f) => f.measurement)).toContainEqual(
+      expect.stringMatching(/^it sits [\d.]+ px lower than select#docs-source labelled "Documents of" in its row/));
+  });
+
+  test("catches the field wrapped to a line of its own", async ({ page }) => {
+    const failures = await form(page, { branch: "flex: 1 1 100%" });
+    expect(failures).toEqual([{
+      check: "branch-row", element: 'input#docs-at labelled "Branch or pull request"',
+      measurement: 'it isn\'t on the line of select#docs-repo labelled "Repository": it wraps to a line of its own',
+    }]);
+  });
+
+  test("leaves the field alone when its row aligns at the top, its hint hanging under it", async ({ page }) => {
+    expect(await form(page)).toEqual([]);
+  });
+
+  test("fails when Documents shows no Branch or pull request field", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <div id="docs-dialog"><p>Documents</p></div></body></html>`);
+    expect(await page.evaluate(branchRow, { root: "#docs-dialog" })).toEqual([
+      { check: "branch-row", element: "#docs-dialog #docs-at", measurement: "shows no Branch or pull request field" },
+    ]);
+  });
+});
+
+test.describe("a README table's header (Documents)", () => {
+  /** The table-header failures on a page whose table's header cells are `heads`. */
+  async function headers(page, heads) {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 8px; } th, td { padding: 4px 8px; border: 1px solid #888; }</style>
+      </head><body><table style="border-collapse: collapse"><thead><tr>${heads}</tr></thead>
+      <tbody><tr><td>A</td><td>B</td><td>C</td></tr></tbody></table></body></html>`);
+    return page.evaluate(tableHeaders, { root: "body" });
+  }
+
+  test("catches Provider crushed to Provi, broken inside the word", async ({ page }) => {
+    const failures = await headers(page, `<th style="width: 30px; overflow-wrap: anywhere">Provider</th><th>Sign-in</th><th>Accounts</th>`);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe('th "Provider"');
+    expect(failures[0].measurement).toMatch(/^"Provider" breaks across \d lines in its 30 px wide column$/);
+  });
+
+  test("catches Provider cut off in a narrow column", async ({ page }) => {
+    const failures = await headers(page, `<th><div style="width: 40px; overflow: hidden; white-space: nowrap">Provider</div></th><th>Sign-in</th><th>Accounts</th>`);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].measurement).toMatch(/^"Provider" is [\d.]+ px wide, past its 40 px wide column$/);
+  });
+
+  test("catches a header broken at its hyphen", async ({ page }) => {
+    const failures = await headers(page, `<th>Provider</th><th style="width: 30px">Sign-in</th><th>Accounts</th>`);
+    expect(failures.map((f) => f.measurement)).toEqual([expect.stringMatching(/^"Sign-in" breaks across 2 lines/)]);
+  });
+
+  test("leaves a header whose words are whole alone", async ({ page }) => {
+    expect(await headers(page, `<th>Provider</th><th>Sign-in</th><th>Accounts</th>`)).toEqual([]);
+  });
+
+  test("fails when there is no table with a Provider column", async ({ page }) => {
+    expect(await headers(page, `<th>Name</th><th>Sign-in</th><th>Accounts</th>`)).toEqual([
+      { check: "table-header", element: "body table th", measurement: "shows no table with a Provider column" },
+    ]);
+  });
+
+  test("runs in the screen's frame, its failures named in the frame", async ({ page }) => {
+    const table = `<table><tr><th style="width: 30px; overflow-wrap: anywhere">Provider</th></tr></table>`;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <iframe id="frame" title="Documents" srcdoc="${table.replace(/"/g, "&quot;")}"></iframe></body></html>`);
+    const { failures } = await uxFailures(page, { root: "body", frame: "#frame", frameMeasure: tableHeaders });
+    expect(only(failures, "table-header").map((f) => f.element)).toEqual(['th "Provider" in the frame #frame']);
+  });
+});
+
+test.describe("the plan graph's drawing and canvas", () => {
+  /**
+   * The graph-fit failures on a graph dialog of one card (300 × 94 at 16, 16 in the drawing's
+   * units): its drawing `units` tall in its viewBox, drawn `drawn` px wide and tall (its units
+   * at 100% by default), with `more` in it, on a stage at least `stage` tall, in a canvas
+   * `canvas` tall (as tall as it holds by default) holding `tip` too.
+   */
+  async function graph(page, { units = 126, drawn = null, more = "", canvas = "auto", stage = "0", tip = "" } = {}) {
+    const [w, h] = drawn ?? [800, units];
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 8px; } .pg-edge { fill: none; stroke: #888; stroke-width: 2; }</style>
+      </head><body><div id="graph-dialog" role="dialog" aria-label="Plan graph">
+      <div class="pg-canvas" style="border: 1px solid #888; overflow: auto; height: ${canvas}; width: 840px">
+        <div class="pg-stage" style="position: relative; width: max-content; min-height: ${stage}">
+          <svg class="pg-svg" role="group" aria-label="Plan 2: 1 step" viewBox="0 0 800 ${units}" width="${w}" height="${h}" style="display: block">
+            <g class="pg-node"><rect class="pg-box" x="16" y="16" width="300" height="94" fill="#eee"></rect></g>${more}</svg>
+          ${tip}</div></div></div></body></html>`);
+    const { failures } = await uxFailures(page, { root: "#graph-dialog", measure: graphFit });
+    return only(failures, "graph-fit");
+  }
+
+  test("catches a drawing shrunk to 0.6×", async ({ page }) => {
+    expect(await graph(page, { drawn: [480, 75.6] })).toEqual([
+      { check: "graph-fit", element: "svg.pg-svg", measurement: "drawn at 0.60×: its 800 × 126 units in 480 × 75.6 px" },
+    ]);
+  });
+
+  test("catches a one-row plan's drawing taller than its row", async ({ page }) => {
+    expect(await graph(page, { units: 468 })).toEqual([{
+      check: "graph-fit", element: "svg.pg-svg",
+      measurement: "the drawing is 468 px tall, past the 126 px its steps and arrows need with its 16 px margin",
+    }]);
+  });
+
+  test("catches a canvas taller than its drawing", async ({ page }) => {
+    expect(await graph(page, { canvas: "468px" })).toEqual([{
+      check: "graph-fit", element: "div.pg-canvas",
+      measurement: "the canvas is 470 px tall around a 126 px drawing: it needs 128 px",
+    }]);
+  });
+
+  test("leaves the room an arrow takes under the row alone", async ({ page }) => {
+    const arrow = `<path class="pg-edge" d="M316 60 L336 60 L336 130 L600 130 L600 60"></path>`;
+    expect(await graph(page, { units: 146, more: arrow })).toEqual([]);
+  });
+
+  test("leaves a canvas holding the tip under a card alone", async ({ page }) => {
+    // As the plan graph shows it: the stage reaches down to the tip's bottom.
+    const tip = `<div class="pg-tip" aria-hidden="true" style="position: absolute; top: 109px; left: 16px; width: 300px; height: 100px">Fix the README's provider table, and check its links.</div>`;
+    expect(await graph(page, { tip, stage: "209px" })).toEqual([]);
+  });
+
+  test("leaves a drawing and a canvas that fit their row alone", async ({ page }) => {
+    expect(await graph(page)).toEqual([]);
+  });
+
+  test("fails when the dialog shows no plan graph", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <div id="graph-dialog"><p>Its steps were cleared from Tasks.</p></div></body></html>`);
+    expect(await page.evaluate(graphFit, { root: "#graph-dialog" })).toEqual([
+      { check: "graph-fit", element: "#graph-dialog .pg-svg", measurement: "shows no plan graph" },
+    ]);
+  });
+});
+
+test.describe("the plan table's step names and links", () => {
+  const LINKS = `<button type="button" aria-label="Show its task: step wire-passkey-sign-in" style="width: 24px; height: 24px; padding: 0"></button>
+    <a href="https://github.com/acme/app/issues/201">Issue #201</a><a href="https://github.com/acme/app/pull/7">PR #7</a>`;
+  /**
+   * The plan-table failures on a plan table of two steps, its second's name styled `name`, its
+   * status `status` styled `said`, and its Links cell holding `links` in a line styled `line`.
+   */
+  async function table(page, { name = "", status = "Waiting for design", said = "", links = LINKS, line = "" } = {}) {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 8px; } th, td { padding: 4px 8px; text-align: left; vertical-align: top; }
+      .pg-links { display: flex; align-items: center; gap: 10px; white-space: nowrap; }</style></head><body>
+      <div id="graph-dialog" role="dialog" aria-label="Plan graph"><table class="pg-table" style="border-spacing: 0">
+      <caption>Plan 7</caption>
+      <thead><tr><th scope="col">Step</th><th scope="col">Depends on</th><th scope="col">Status</th><th scope="col">Links</th></tr></thead>
+      <tbody><tr data-step="design"><th scope="row" style="white-space: nowrap">design</th><td>—</td>
+        <td>Done on builder-one in 3.1 s</td><td><div class="pg-links"><button type="button" aria-label="Show its task: step design" style="width: 24px; height: 24px; padding: 0"></button></div></td></tr>
+      <tr data-step="wire-passkey-sign-in"><th scope="row" style="white-space: nowrap; ${name}">wire-passkey-sign-in</th>
+        <td>design</td><td style="${said}">${status}</td>
+        <td><div class="pg-links" style="${line}">${links}</div></td></tr></tbody></table></div></body></html>`);
+    return page.evaluate(tableFit, { root: "#graph-dialog" });
+  }
+
+  test("catches a step name wrapping at its hyphen in its Step cell", async ({ page }) => {
+    const failures = await table(page, { name: "white-space: normal; width: 60px" });
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe("Step cell of step wire-passkey-sign-in");
+    expect(failures[0].measurement).toMatch(/^"wire-passkey-sign-in" breaks across [2-9] lines in its [\d.]+ px wide column$/);
+  });
+
+  test("catches a step name in a status wrapping at its hyphen", async ({ page }) => {
+    const failures = await table(page, { status: "Waiting for wire-passkey-sign-in", said: "width: 90px" });
+    expect(failures.map((f) => f.element)).toEqual(["Status cell of step wire-passkey-sign-in"]);
+    expect(failures[0].measurement).toMatch(/^"wire-passkey-sign-in" breaks across [2-9] lines/);
+  });
+
+  test("catches the links spilling past their cell", async ({ page }) => {
+    const failures = await table(page, { line: "width: 60px" });
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures.map((f) => f.element)).toContain('a "PR #7" in the Links cell of step wire-passkey-sign-in');
+    expect(failures.find((f) => f.element.startsWith('a "PR #7"')).measurement).toMatch(/^it spills [\d.]+ px past the right of its [\d.]+ × [\d.]+ px cell$/);
+  });
+
+  test("catches the Links cell pushed out of its row", async ({ page }) => {
+    const failures = await table(page, { line: "position: relative; top: 60px" });
+    expect(failures.map((f) => f.element)).toContain('a "Issue #201" in the Links cell of step wire-passkey-sign-in');
+    expect(failures.find((f) => f.element.startsWith('a "Issue #201"')).measurement).toMatch(/past the bottom of its/);
+  });
+
+  test("catches the links wrapped to another line", async ({ page }) => {
+    const failures = await table(page, { line: "flex-wrap: wrap; width: 70px" });
+    expect(failures.some((f) => f.element.endsWith("in the Links cell of step wire-passkey-sign-in")
+      && /^it wraps to another line than button "Show its task: step wire-passkey-sign-in"/.test(f.measurement))).toBe(true);
+  });
+
+  test("leaves a table whose names are whole and whose links fit their rows alone", async ({ page }) => {
+    expect(await table(page, { status: 'Waiting for <span style="white-space: nowrap">wire-passkey-sign-in</span>', said: "width: 90px" })).toEqual([]);
+  });
+
+  test("fails when a row has no links to measure", async ({ page }) => {
+    const button = `<button type="button" aria-label="Show its task: step wire-passkey-sign-in" style="width: 24px; height: 24px"></button>`;
+    expect(await table(page, { links: button })).toEqual([{
+      check: "plan-table", element: "table.pg-table",
+      measurement: "has no row with 2 links or more (the step's button and its issue or pull request) to measure",
+    }]);
+  });
+
+  test("fails when the dialog shows no plan table", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <div id="graph-dialog"><p>Its steps were cleared from Tasks.</p></div></body></html>`);
+    expect(await page.evaluate(tableFit, { root: "#graph-dialog" })).toEqual([
+      { check: "plan-table", element: "#graph-dialog table.pg-table", measurement: "shows no plan table" },
+    ]);
+  });
+});
+
+test("a page without faults passes every check", async ({ page }) => {
+  expect(await found(page, `<h1>Settings</h1><div style="display: flex; gap: 8px; align-items: flex-end">
+    <div><label for="f" style="display: block">Folder</label><input id="f" type="text"></div>
+    <button type="button">Save</button></div><p>Short words that fit.</p>`)).toEqual([]);
+});

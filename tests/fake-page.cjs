@@ -30,6 +30,20 @@ class Text extends Node {
 
 const kebab = (s) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 
+/// An element's style: its properties as plain fields (style.height), custom properties too
+/// (setProperty("--x", v) sets style["--x"]).
+class Style {
+  setProperty(name, value) {
+    this[name] = String(value);
+  }
+  removeProperty(name) {
+    delete this[name];
+  }
+  getPropertyValue(name) {
+    return this[name] ?? "";
+  }
+}
+
 class Element extends Node {
   constructor(tag) {
     super();
@@ -37,7 +51,7 @@ class Element extends Node {
     this.attrs = new Map();
     this.childNodes = [];
     this.listeners = {};
-    this.style = {};
+    this.style = new Style();
     this.dataset = new Proxy({}, {
       get: (_, k) => (typeof k === "string" ? this.getAttribute(`data-${kebab(k)}`) ?? undefined : undefined),
       set: (_, k, v) => {
