@@ -338,6 +338,33 @@ if (stuckEndpoint) {
   }
   process.exit(0);
 }
+// The step's agent re-runs the job of a check run that was cancelled and that no other run of
+// its job replaced (#1717), as `gh run rerun <run> --job <job>` does. The job's run is the one
+// its check run's details URL names (`state.checks`): GitHub refuses while that run, as
+// `state.runs` lists it, hasn't completed, and with the words of `state.jobRerunRefusal`.
+const jobRerunEndpoint = !boss && args.find((arg) =>
+  /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+[/]rerun$/.test(arg));
+if (jobRerunEndpoint) {
+  assert.equal(process.env.GH_TOKEN, "fake-token", "the worker re-runs with its own credentials");
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const job = Number(jobRerunEndpoint.split("/")[5]);
+  const check = (state.checks ?? []).find((c) => c.detailsUrl?.endsWith(`/job/${job}`));
+  assert.ok(check, `no check run of job ${job}`);
+  const id = Number(check.detailsUrl.split("/").at(-3));
+  const run = (state.runs ?? []).find((r) => r.id === id);
+  const refuse = (message) => {
+    record({ op: "RerunJobRefused", variables: { job, message } });
+    console.log(JSON.stringify({ message }));
+    fs.writeSync(2, `gh: ${message} (HTTP 403)`);
+    process.exit(1);
+  };
+  if (run && run.status !== "completed") refuse("This workflow is already running");
+  if (state.jobRerunRefusal) refuse(state.jobRerunRefusal);
+  record({ op: "RerunJob", variables: { job, run: id, head: head() } });
+  console.log("{}");
+  process.exit(0);
+}
 // The artifacts of the failed job's run 42, which a CI fix reads with its log (#1657): those
 // `state.artifacts` lists, or none.
 const artifactsEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]runs[/]\d+[/]artifacts/.test(arg));
@@ -365,6 +392,16 @@ if (runsMatch) {
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const cancelled = (id) => prior.some((c) => c.op === "CancelRun" && c.variables.id === id);
+  // The run of a cancelled check run's job, which GitHub re-runs only once it completed (#1717).
+  if (runsMatch[2] && runsMatch[2] !== "42" && !runsMatch[3]) {
+    assert.equal(method, "GET");
+    const id = Number(runsMatch[2]);
+    const run = (state.runs ?? []).find((r) => r.id === id);
+    assert.ok(run, `no run ${id}`);
+    record({ op: "ReadRun", variables: { id, status: run.status } });
+    console.log(JSON.stringify(run));
+    process.exit(0);
+  }
   if (runsMatch[2] && runsMatch[3] !== "cancel") {
     assert.equal(runsMatch[2], "42");
     assert.equal(head(), state.checkHead);
@@ -390,10 +427,14 @@ if (runsMatch) {
   }
   assert.equal(method, "GET");
   const query = new URLSearchParams(runsMatch[1]);
-  assert.equal(query.get("event"), "pull_request");
+  // The runs of the `pull_request` event, or of every event, to tell which job each check run
+  // on the head runs (#1717).
+  const event = query.get("event");
+  assert.ok(event === null || event === "pull_request", event);
   const sha = query.get("head_sha");
-  record({ op: boss ? "BossListRuns" : "ListRuns", variables: { head: sha } });
-  const runs = (state.runs ?? []).filter((r) => r.head_sha === sha && r.event === query.get("event"))
+  const op = event ? "ListRuns" : "ListAllRuns";
+  record({ op: boss ? `Boss${op}` : op, variables: { head: sha } });
+  const runs = (state.runs ?? []).filter((r) => r.head_sha === sha && (!event || r.event === event))
     .map((r) => cancelled(r.id) ? { ...r, status: "completed", conclusion: "cancelled" } : r);
   console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
   process.exit(0);
@@ -566,6 +607,9 @@ switch (op) {
     assert.ok(query.includes("mergeStateStatus isDraft"));
     assert.ok(query.includes("contexts(first: 100) { pageInfo { hasNextPage }"));
     assert.ok(query.includes("... on StatusContext { context state }"));
+    // Which job each check run runs (#1717).
+    assert.ok(query.includes("conclusion completedAt detailsUrl"));
+    assert.ok(query.includes("checkSuite { status app { slug } }"));
     const current = head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
@@ -581,7 +625,7 @@ switch (op) {
     const contexts = { pageInfo: { hasNextPage: false }, nodes: checks.map((check) =>
       check.context === undefined
         ? { name: check.name, status: check.status, conclusion: check.conclusion,
-          completedAt: check.completedAt, checkSuite: check.checkSuite }
+          completedAt: check.completedAt, detailsUrl: check.detailsUrl, checkSuite: check.checkSuite }
         : { context: check.context, state: check.state }) };
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;

@@ -116,7 +116,8 @@ impl GithubCredentials {
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
                             contexts(first: 100) { pageInfo { hasNextPage } nodes {
                                 ... on CheckRun {
-                                    name status conclusion completedAt checkSuite { status }
+                                    name status conclusion completedAt detailsUrl
+                                    checkSuite { status app { slug } }
                                 }
                                 ... on StatusContext { context state }
                             } }
@@ -215,7 +216,7 @@ impl GithubCredentials {
                 }
             }
         }
-        check_plan_pull_clean(pr)?;
+        check_plan_pull_clean(pr, false)?;
         // Without branch protection GitHub reports a head clean before its CI starts.
         if !crate::pulls::ci_started(pr) {
             return Ok(UnattendedPull::Waiting(format!(
@@ -390,7 +391,9 @@ impl GithubCredentials {
     /// of its pull request step (`labeled`) that the pull request has count as required ones
     /// (#1646): until one from each is on the head, it waits up to [`LABELED_CHECKS_WAIT`] (at
     /// most `wait.up_to`) and then answers [`PlanMergeCheck::LabeledMissing`], unless it
-    /// waited for them on this head already.
+    /// waited for them on this head already. A cancelled check run that another run of its job
+    /// on the head replaced counts for nothing, so a head GitHub calls `UNSTABLE` only for it
+    /// is clean; one that none replaced fails the check, as a failed one does (#1717).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_plan_merge(
         &self,
@@ -427,6 +430,8 @@ impl GithubCredentials {
         let deadline = started + wait.up_to;
         let labeled_wait = LABELED_CHECKS_WAIT.min(wait.up_to);
         let mut extended = false;
+        // The jobs of the repository's workflows that call another, read once (#1717).
+        let mut calls = None;
         loop {
             let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
             let pr = &data["repository"]["pullRequest"];
@@ -443,11 +448,30 @@ impl GithubCredentials {
             {
                 bail!("GitHub didn't report the pull request as clean and mergeable");
             }
+            let mut head = ci::ready_head(&api, host, slug, ready.number, &ready.head).await?;
+            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+            // Which job each check run runs, once one was cancelled (#1717).
+            let listed = rollup["contexts"]["nodes"].as_array();
+            let jobs = if head
+                .check_runs
+                .iter()
+                .chain(listed.into_iter().flatten())
+                .any(jobs::cancelled_run)
+            {
+                let jobs = self
+                    .head_jobs(host, slug, &ready.head, &head.check_runs, &mut calls)
+                    .await?;
+                head.verdict = head.verdict_with(&jobs);
+                Some(jobs)
+            } else {
+                None
+            };
             let ci::ReadyHead {
                 mut verdict,
                 mut running,
                 check_runs,
-            } = ci::ready_head(&api, host, slug, ready.number, &ready.head).await?;
+                ..
+            } = head;
             // The check runs of the workflows its step's labels start count too (#1646).
             let mut missing = Vec::new();
             if !workflows.is_empty() {
@@ -468,8 +492,13 @@ impl GithubCredentials {
             if let ChecksVerdict::Failed(name) = &verdict {
                 bail!("not all GitHub checks passed: `{name}` failed on `{short}`");
             }
+            if let ChecksVerdict::Cancelled(name) = &verdict {
+                bail!(
+                    "`{name}` was cancelled on `{short}` {}",
+                    crate::pulls::NO_OTHER_RUN
+                );
+            }
             // The pull request's state may predate checks that finished since it was read.
-            let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
             let pending = verdict == ChecksVerdict::Pending
                 || matches!(
                     crate::pulls::rollup_state(rollup).as_deref(),
@@ -492,7 +521,12 @@ impl GithubCredentials {
                 return Ok(PlanMergeCheck::LabeledMissing(words));
             }
             if passed && missing.is_empty() {
-                check_plan_pull_clean(pr)?;
+                // GitHub says UNSTABLE for a cancelled check run, though another run of its
+                // job replaced it (#1717).
+                let replaced = jobs
+                    .as_ref()
+                    .is_some_and(|jobs| crate::pulls::passed_with_replaced(rollup, jobs));
+                check_plan_pull_clean(pr, replaced)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
                 if strict {
                     let base = pr["baseRefName"]
@@ -950,9 +984,17 @@ fn check_plan_pull_branch(pr: &serde_json::Value, branch: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_plan_pull_clean(pr: &serde_json::Value) -> Result<()> {
+/// Fails unless GitHub reports the pull request mergeable, not a draft, and clean: `CLEAN`, or
+/// `UNSTABLE` when `replaced` says only a cancelled check run that another run of its job
+/// replaced keeps it from `CLEAN` (#1717).
+fn check_plan_pull_clean(pr: &serde_json::Value, replaced: bool) -> Result<()> {
+    let clean = match pr["mergeStateStatus"].as_str() {
+        Some("CLEAN") => true,
+        Some("UNSTABLE") => replaced,
+        _ => false,
+    };
     if pr["mergeable"].as_str() != Some("MERGEABLE")
-        || pr["mergeStateStatus"].as_str() != Some("CLEAN")
+        || !clean
         || pr["isDraft"].as_bool() != Some(false)
     {
         bail!("GitHub didn't report the pull request as clean and mergeable");

@@ -22,6 +22,7 @@ use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
 
 mod approvals;
+mod cancelled_checks;
 mod catalogs;
 mod chat;
 mod check_run;

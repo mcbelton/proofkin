@@ -11,7 +11,9 @@
 //! the boss's [`MergeHost`] do the same on each, through gh or through az (see
 //! [`crate::azure_repos`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -24,8 +26,9 @@ use tokio::process::Command;
 
 use crate::azure_repos::AzureRepos;
 use crate::evidence::{Evidence, EvidenceKind};
+use crate::github::jobs::{Call, HeadJobs, Job};
 use crate::github::{
-    CloneUpdate, GithubCredentials, LabeledChecks, PlanMergeCheck, Repo, TaskBase,
+    CloneUpdate, GithubCredentials, JobRerun, LabeledChecks, PlanMergeCheck, Repo, TaskBase,
 };
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::RepoHost;
@@ -38,6 +41,7 @@ mod copilot;
 pub(crate) mod maintenance;
 pub mod peer_approve;
 pub mod peer_review;
+pub(crate) mod reruns;
 pub mod retry;
 pub(crate) mod reviews;
 pub use ci::{CiLog, FailedCheck};
@@ -531,31 +535,42 @@ pub(crate) enum ChecksVerdict {
     Pending,
     /// A check that counts failed: its name, as plain text.
     Failed(String),
+    /// A check that counts was cancelled, and no other run of its job on the head replaced it
+    /// (#1717): it neither passed nor failed, and holds the merge until it runs again. Its
+    /// name, as plain text.
+    Cancelled(String),
     /// CI ran, and every check that counts passed.
     Passed,
 }
 
 /// The verdict on a head's checks. The required ones count, or all of them when none are
 /// required. Green means CI ran: at least one check other than Proofkin's own `proofkin`
-/// status, so a head without checks isn't green.
+/// status, so a head without checks isn't green. A cancelled check neither passed nor failed
+/// (#1717): a failed one comes first.
 pub(crate) fn checks_verdict(checks: &[PullRequestCheck]) -> ChecksVerdict {
     let any_required = checks.iter().any(|check| check.required);
-    let mut pending = false;
+    let plain = |check: &PullRequestCheck| {
+        let name = check.name.replace(char::is_control, " ");
+        name.replace('`', "'").trim().to_owned()
+    };
+    let (mut pending, mut cancelled) = (false, None);
     for check in checks {
         if any_required && !check.required {
             continue;
         }
         match check.result.as_str() {
             "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
-            result if check_pending(result) => pending = true,
-            _ => {
-                let name = check.name.replace(char::is_control, " ");
-                return ChecksVerdict::Failed(name.replace('`', "'").trim().to_owned());
+            "CANCELLED" => {
+                cancelled.get_or_insert_with(|| plain(check));
             }
+            result if check_pending(result) => pending = true,
+            _ => return ChecksVerdict::Failed(plain(check)),
         }
     }
     if checks.iter().all(|check| own_status(&check.name)) {
         ChecksVerdict::NotStarted
+    } else if let Some(name) = cancelled {
+        ChecksVerdict::Cancelled(name)
     } else if pending {
         ChecksVerdict::Pending
     } else {
@@ -652,6 +667,7 @@ fn ci_verdict(pull: &MergedPullRequest) -> String {
     let verdict = match checks_verdict(&pull.checks) {
         ChecksVerdict::Passed => "passed",
         ChecksVerdict::Failed(_) => "failed",
+        ChecksVerdict::Cancelled(_) => "was cancelled",
         ChecksVerdict::Pending => "hadn't finished",
         ChecksVerdict::NotStarted => "didn't run",
     };
@@ -704,6 +720,105 @@ pub(crate) const CHECKS_FAILED_WAIT: &str = "failed GitHub checks to be fixed";
 /// run while others failed.
 pub(crate) const CHECKS_TO_PASS_WAIT: &str = "GitHub checks to pass";
 
+/// How the wait of a pull request with a cancelled check that no other run replaced ends (see
+/// [`CancelledCheck::wait`]).
+pub(crate) const NO_OTHER_RUN: &str = "and no other run replaced it";
+
+/// A check run that was cancelled on a pull request's head, and that no other run of its job
+/// on the head replaced (#1717): it neither passed nor failed, gets no CI-fix round, and holds
+/// the merge until it runs again. Its pull request step re-runs its GitHub Actions job (see
+/// [`reruns`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledCheck {
+    /// Its name, as plain text.
+    pub name: String,
+    /// The head it was cancelled on.
+    pub head: String,
+    /// It is a check run of GitHub Actions, as its app says, and, once GitHub said which
+    /// workflow runs are on the head, of a job of the repository's workflows: its step can
+    /// re-run it.
+    pub actions: bool,
+    /// The workflow run and job IDs of its GitHub Actions job, the job its step re-runs: none
+    /// until GitHub said which workflow runs are on the head.
+    pub job: Option<(NonZeroU64, NonZeroU64)>,
+    /// The job of a workflow file it runs, directly or through a calling job (see
+    /// [`crate::github::jobs::HeadJobs::job_of`]), when GitHub said which workflow run it is
+    /// of: its step re-runs each job once per head, whichever of its check runs was cancelled.
+    pub(crate) workflow_job: Option<Job>,
+}
+
+impl CancelledCheck {
+    /// Its head, short.
+    fn short(&self) -> String {
+        self.head.chars().take(7).collect()
+    }
+
+    /// What its pull request waits for: "`windows / test-windows` to run again: it was
+    /// cancelled on `d38eed2` and no other run replaced it".
+    pub(crate) fn wait(&self) -> String {
+        format!(
+            "`{}` to run again: it was cancelled on `{}` {NO_OTHER_RUN}",
+            self.name,
+            self.short()
+        )
+    }
+
+    /// What its step's card says once the step re-ran its job: "re-ran `windows /
+    /// test-windows`, cancelled on `d38eed2`: waiting for it".
+    pub(crate) fn reran(&self) -> String {
+        format!(
+            "re-ran `{}`, cancelled on `{}`: waiting for it",
+            self.name,
+            self.short()
+        )
+    }
+
+    /// What it is: "`windows / test-windows` was cancelled on `d38eed2` and no other run
+    /// replaced it".
+    fn cancelled(&self) -> String {
+        format!(
+            "`{}` was cancelled on `{}` {NO_OTHER_RUN}",
+            self.name,
+            self.short()
+        )
+    }
+
+    /// What its step's card says while GitHub re-runs its job only once its workflow run has
+    /// finished.
+    pub(crate) fn after_run(&self) -> String {
+        format!(
+            "{}: re-running it once its workflow run finishes",
+            self.cancelled()
+        )
+    }
+
+    /// What its step's card says when a call to GitHub to re-run its job failed (`error`): it
+    /// tries again.
+    pub(crate) fn not_rerun(&self, error: &str) -> String {
+        format!(
+            "{}: couldn't re-run it, trying again: {error}",
+            self.cancelled()
+        )
+    }
+
+    /// What its step's card says when it waits for a person (`why`): "`windows /
+    /// test-windows` was cancelled on `d38eed2` and no other run replaced it: re-run it, or
+    /// press Retry".
+    pub(crate) fn needs_person(&self, why: &reruns::NeedsPerson) -> String {
+        use reruns::NeedsPerson;
+        let cancelled = self.cancelled();
+        match why {
+            NeedsPerson::CancelledAgain => format!("{cancelled}: re-run it, or press Retry"),
+            NeedsPerson::Refused(said) => format!(
+                "{cancelled}: GitHub refused to re-run it ({said}); re-run it, or press Retry"
+            ),
+            NeedsPerson::NotActions => {
+                format!("{cancelled}: re-run it; the step re-runs only GitHub Actions jobs")
+            }
+        }
+    }
+}
+
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
 #[derive(Debug, Default)]
 pub struct Status {
@@ -716,15 +831,22 @@ pub struct Status {
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
-    /// The rollup may contain failures, even if some checks are still running. The step's
-    /// own `proofkin` status never counts (#1388): only CI's checks do.
+    /// The rollup may contain failures, even if some checks are still running, or a cancelled
+    /// check run (see `checks_cancelled`). The step's own `proofkin` status never counts
+    /// (#1388): only CI's checks do.
     pub checks_pending_or_failed: bool,
     /// GitHub reports a failed or errored check in the head's rollup, other than the step's
-    /// own `proofkin` status.
+    /// own `proofkin` status. A cancelled check run isn't one (#1717).
     pub checks_failed: bool,
+    /// A check run on the head was cancelled, and no other run of its job replaced it (#1717).
+    pub checks_cancelled: Option<CancelledCheck>,
+    /// A check run on the head was cancelled, and another run of its job replaced it (#1717):
+    /// it doesn't count, though GitHub counts it failed and says `UNSTABLE`.
+    pub checks_replaced: bool,
     /// The step's own `proofkin` status on the head as GitHub reports it (`SUCCESS`,
     /// `PENDING`, `FAILURE` or `ERROR`), when the rollup lists it with every other check and
-    /// its state; none otherwise, and the two flags above then follow the rollup's state.
+    /// its state; none otherwise, and the flags above then follow the rollup's state unless it
+    /// lists a cancelled check run.
     pub own_status: Option<String>,
     /// GitHub reports a check on the head other than Proofkin's own `proofkin` status: its
     /// CI started. Without one, a head isn't ready to merge even when GitHub reports `CLEAN`
@@ -733,7 +855,32 @@ pub struct Status {
 }
 
 impl Status {
-    pub(crate) fn merge_wait(&self) -> Option<&'static str> {
+    /// What the pull request waits for before it can merge; none once it can. A cancelled
+    /// check run that no other run of its job replaced holds it until it runs again (#1717),
+    /// whatever GitHub makes of the head, and the wait names it and the head; a failed check
+    /// comes first, for its CI-fix round.
+    pub(crate) fn merge_wait(&self) -> Option<Cow<'static, str>> {
+        if let Some(cancelled) = self.cancelled_wait() {
+            return Some(Cow::Owned(cancelled.wait()));
+        }
+        self.github_wait().map(Cow::Borrowed)
+    }
+
+    /// The cancelled check run that no other run of its job replaced, when it is what the pull
+    /// request waits for (see [`Status::merge_wait`]): its step re-runs its job (#1717).
+    pub(crate) fn cancelled_wait(&self) -> Option<&CancelledCheck> {
+        self.checks_cancelled.as_ref().filter(|_| {
+            !self.checks_failed
+                && !self.can_mark_ready()
+                && matches!(
+                    self.merge_state.as_deref(),
+                    Some("CLEAN" | "DRAFT" | "BLOCKED" | "UNSTABLE")
+                )
+        })
+    }
+
+    /// What the pull request waits for, as GitHub's merge state says.
+    fn github_wait(&self) -> Option<&'static str> {
         match self.merge_state.as_deref() {
             Some("CLEAN" | "DRAFT") if self.can_mark_ready() => {
                 Some("the draft to be marked ready for review")
@@ -750,6 +897,9 @@ impl Status {
                 Some(CHECKS_TO_START)
             }
             Some("UNSTABLE") if self.only_own_status_fails() => None,
+            // CI's checks passed: GitHub counts a cancelled run that another run of its job
+            // replaced as failed (#1717).
+            Some("UNSTABLE") if self.checks_replaced && !self.checks_pending_or_failed => None,
             Some("UNSTABLE") => Some(CHECKS_TO_PASS_WAIT),
             Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
             Some(crate::azure_repos::POLICIES_PENDING) => Some(POLICIES_PENDING_WAIT),
@@ -763,9 +913,41 @@ impl Status {
         self.is_draft && (self.merge_state.as_deref() == Some("CLEAN") || self.draft_mergeable)
     }
 
+    /// Sets what `rollup`, the rollup of `head`, says of the head's checks: CI's apart from
+    /// the step's own `proofkin` status (#1388), and a cancelled check run by whether another
+    /// run of its job replaced it, as `jobs` says (#1717). Without every check listed, or with
+    /// neither that status nor a cancelled check run among them, GitHub's state of the rollup
+    /// stands for CI's.
+    fn read_checks(&mut self, rollup: &serde_json::Value, jobs: Option<&HeadJobs>, head: &str) {
+        let read = ci_rollup(rollup, jobs);
+        (self.checks_pending_or_failed, self.checks_failed) = match &read {
+            Some(read) => (
+                read.pending || read.failed || read.cancelled.is_some(),
+                read.failed,
+            ),
+            None => {
+                let state = rollup_state(rollup);
+                (
+                    !rollup.is_null() && state.as_deref() != Some("SUCCESS"),
+                    matches!(state.as_deref(), Some("FAILURE" | "ERROR")),
+                )
+            }
+        };
+        let read = read.unwrap_or_default();
+        self.checks_cancelled = read.cancelled.map(|run| CancelledCheck {
+            name: run.name,
+            head: head.to_owned(),
+            actions: run.actions,
+            job: run.job,
+            workflow_job: run.workflow_job,
+        });
+        self.checks_replaced = read.replaced;
+        self.own_status = read.own;
+    }
+
     /// How CI stands on the head (#1399): failing once a check failed, else not started
-    /// until a check other than the step's own status appears, pending while one runs, else
-    /// passing.
+    /// until a check other than the step's own status appears, pending while one runs or one
+    /// was cancelled that no other run of its job replaced (#1717), else passing.
     pub(crate) fn ci(&self) -> crate::protocol::Ci {
         use crate::protocol::Ci;
         if self.checks_failed {
@@ -795,28 +977,76 @@ impl Status {
 }
 
 /// A head's checks as its rollup (`statusCheckRollup`) lists them, each check run read by the
-/// rule for check runs (see [`ci::check_run_conclusion`], #1623).
-#[derive(Default)]
+/// rule for check runs (see [`ci::check_run_conclusion`], #1623), and a cancelled one by
+/// whether another run of its job replaced it (#1717).
+#[derive(Debug, Default)]
 struct RollupChecks {
     /// A check other than the step's own `proofkin` status hasn't finished.
     pending: bool,
     /// One of them failed.
     failed: bool,
+    /// A check run was cancelled, and no other run of its job on the head replaced it. It
+    /// neither passed nor failed.
+    cancelled: Option<CancelledRun>,
+    /// A check run was cancelled, and another run of its job on the head replaced it: it
+    /// doesn't count, though GitHub counts it failed.
+    replaced: bool,
     /// A check run counts as finished by its conclusion, though its status says it isn't.
     concluded: bool,
     /// The step's own status's state, when the rollup lists it.
     own: Option<String>,
 }
 
-/// The head's rollup read check by check (see [`RollupChecks`]); none when it doesn't list
-/// every check with its state.
-fn rollup_checks(rollup: &serde_json::Value) -> Option<RollupChecks> {
+/// A check run of a head's rollup that was cancelled, and that no other run of its job on the
+/// head replaced (see [`CancelledCheck`]).
+#[derive(Debug)]
+struct CancelledRun {
+    /// Its name, as plain text.
+    name: String,
+    /// It is a check run of GitHub Actions whose job its step can re-run, as far as it can tell
+    /// (see [`CancelledCheck::actions`]).
+    actions: bool,
+    /// Its GitHub Actions job's workflow run and job IDs, when the jobs of the head's check
+    /// runs were read.
+    job: Option<(NonZeroU64, NonZeroU64)>,
+    /// The job of a workflow file it runs, when the jobs of the head's check runs were read.
+    workflow_job: Option<Job>,
+}
+
+impl CancelledRun {
+    /// Cancelled check run `check`, a node of the rollup, with its job as `jobs` tells it.
+    fn of(check: &serde_json::Value, jobs: Option<&HeadJobs>) -> Self {
+        let name = check["name"].as_str().unwrap_or("a check");
+        let name = crate::redact::redact(name).0;
+        let name = name.replace(char::is_control, " ").replace('`', "'");
+        let job = jobs.and_then(|jobs| jobs.job_ids(check));
+        Self {
+            name: name.trim().to_owned(),
+            // Once its jobs were read, a check run of GitHub Actions that isn't a job of the
+            // repository's workflows, as one an action made, is none its step can re-run.
+            actions: check["checkSuite"]["app"]["slug"] == "github-actions"
+                && (jobs.is_none() || job.is_some()),
+            job,
+            workflow_job: jobs.and_then(|jobs| jobs.job_of(check)),
+        }
+    }
+}
+
+/// The head's rollup read check by check (see [`RollupChecks`]), a cancelled check run by the
+/// jobs `jobs` says the check runs run (none: no run replaced another); none when the rollup
+/// doesn't list every check with its state.
+fn rollup_checks(rollup: &serde_json::Value, jobs: Option<&HeadJobs>) -> Option<RollupChecks> {
     let contexts = &rollup["contexts"];
     if contexts["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
         return None;
     }
+    let nodes = contexts["nodes"].as_array()?;
+    let replaced = match jobs {
+        Some(jobs) => crate::github::jobs::replaced(nodes, |check| jobs.job_of(check)),
+        None => vec![false; nodes.len()],
+    };
     let mut checks = RollupChecks::default();
-    for check in contexts["nodes"].as_array()? {
+    for (check, replaced) in nodes.iter().zip(replaced) {
         if let Some(context) = check["context"].as_str() {
             let state = check["state"].as_str()?;
             if own_status(context) {
@@ -831,10 +1061,25 @@ fn rollup_checks(rollup: &serde_json::Value) -> Option<RollupChecks> {
             continue;
         }
         let status = check["status"].as_str()?;
-        match ci::check_run_conclusion(check) {
+        match ci::check_run_conclusion(check).as_deref() {
             Some(conclusion) => {
                 checks.concluded |= status != "COMPLETED";
-                checks.failed |= !matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED");
+                match conclusion {
+                    "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+                    "CANCELLED" if replaced => checks.replaced = true,
+                    // The first whose job its step can re-run comes first (#1717).
+                    "CANCELLED" => {
+                        let run = CancelledRun::of(check, jobs);
+                        if checks
+                            .cancelled
+                            .as_ref()
+                            .is_none_or(|first| first.job.is_none() && run.job.is_some())
+                        {
+                            checks.cancelled = Some(run);
+                        }
+                    }
+                    _ => checks.failed = true,
+                }
             }
             // A completed check run without a conclusion isn't read.
             None if status == "COMPLETED" => return None,
@@ -845,29 +1090,47 @@ fn rollup_checks(rollup: &serde_json::Value) -> Option<RollupChecks> {
 }
 
 /// What the head's rollup (`statusCheckRollup`) says of the checks other than the step's own
-/// `proofkin` status (#1388): whether one is pending or failed, whether one failed, and that
-/// status's state. None when the rollup doesn't list that status, or doesn't list every check
-/// with its state: its own state then stands for CI's (see [`rollup_state`]).
-fn ci_rollup(rollup: &serde_json::Value) -> Option<(bool, bool, String)> {
-    let checks = rollup_checks(rollup)?;
-    Some((checks.pending || checks.failed, checks.failed, checks.own?))
+/// `proofkin` status (#1388), and that status's state, a cancelled check run read by `jobs`
+/// (see [`rollup_checks`]). None when the rollup doesn't list every check with its state, or
+/// lists neither that status nor a cancelled check run: GitHub's own state then stands for
+/// CI's (see [`rollup_state`]).
+fn ci_rollup(rollup: &serde_json::Value, jobs: Option<&HeadJobs>) -> Option<RollupChecks> {
+    rollup_checks(rollup, jobs)
+        .filter(|checks| checks.own.is_some() || checks.cancelled.is_some() || checks.replaced)
+}
+
+/// Whether CI's checks in a head's rollup passed, though GitHub counts a cancelled check run
+/// among them failed and says the pull request is `UNSTABLE`: another run of its job on the
+/// head replaced it (#1717), as `jobs` says. The step's own `proofkin` status, when the rollup
+/// lists it, passed too.
+pub(crate) fn passed_with_replaced(rollup: &serde_json::Value, jobs: &HeadJobs) -> bool {
+    rollup_checks(rollup, Some(jobs)).is_some_and(|checks| {
+        checks.replaced
+            && !checks.pending
+            && !checks.failed
+            && checks.cancelled.is_none()
+            && checks.own.as_deref().is_none_or(|own| own == "SUCCESS")
+    })
 }
 
 /// The state of a head's rollup (`statusCheckRollup`) by the rule for check runs (#1623).
 /// GitHub's own `state` reads a check run by its status alone: while it says a check hasn't
 /// finished, and the rollup lists every check, a check run that counts as finished by its
 /// conclusion has the state worked out again from them, as GitHub works it out: `FAILURE`
-/// once one failed, even while another runs, else `PENDING` while one hasn't finished, else
-/// `SUCCESS`. None without a state.
+/// once one failed or was cancelled, even while another runs, else `PENDING` while one hasn't
+/// finished, else `SUCCESS`. None without a state.
 pub(crate) fn rollup_state(rollup: &serde_json::Value) -> Option<String> {
     let state = rollup["state"].as_str()?;
-    let Some(checks) = rollup_checks(rollup)
+    let Some(checks) = rollup_checks(rollup, None)
         .filter(|checks| checks.concluded && matches!(state, "PENDING" | "EXPECTED"))
     else {
         return Some(state.to_owned());
     };
     let own = checks.own.as_deref();
-    let state = if checks.failed || matches!(own, Some("FAILURE" | "ERROR")) {
+    let state = if checks.failed
+        || checks.cancelled.is_some()
+        || matches!(own, Some("FAILURE" | "ERROR"))
+    {
         "FAILURE"
     } else if checks.pending || matches!(own, Some("PENDING" | "EXPECTED")) {
         state
@@ -1015,6 +1278,27 @@ pub trait PullRequests: Send + Sync {
     /// `head`, answering how many it cancelled.
     async fn cancel_ci(&self, _share: &str, _number: u64, _head: &str) -> Result<usize> {
         Ok(0)
+    }
+
+    /// Re-runs job `job` of GitHub Actions workflow run `run` of folder `share`'s repository:
+    /// the job of a check run cancelled on a pull request's head that no other run of its job
+    /// replaced (#1717; see [`GithubCredentials::rerun_job`]). A failure that passes fails:
+    /// GitHub may have taken the re-run.
+    async fn rerun_job(
+        &self,
+        _share: &str,
+        _run: NonZeroU64,
+        _job: NonZeroU64,
+    ) -> Result<JobRerun> {
+        Ok(JobRerun::Refused(
+            "this agent doesn't re-run GitHub Actions jobs".to_owned(),
+        ))
+    }
+
+    /// Whether GitHub Actions workflow run `run` of folder `share`'s repository has finished:
+    /// GitHub re-runs a job of it only then (#1717).
+    async fn workflow_run_finished(&self, _share: &str, _run: NonZeroU64) -> Result<bool> {
+        Ok(true)
     }
 
     /// Whether folder `share`'s repository has GitHub Actions workflows on its default
@@ -1421,11 +1705,17 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
 /// [`crate::azure_repos`]).
 pub struct ProfilePulls {
     profile: crate::Profile,
+    /// The jobs of a repository's workflows that call another, by repository and head, read
+    /// once for a head with a cancelled check run (#1717, see [`GithubCredentials::head_jobs`]).
+    calls: std::sync::Mutex<BTreeMap<(String, String), Vec<Call>>>,
 }
 
 impl ProfilePulls {
     pub fn new(profile: crate::Profile) -> Self {
-        Self { profile }
+        Self {
+            profile,
+            calls: Default::default(),
+        }
     }
 
     fn linked_repo(profile: &crate::Profile, share: &str) -> Result<Option<Repo>> {
@@ -1469,6 +1759,43 @@ impl ProfilePulls {
     /// The host and login of the GitHub account it asks with, if the profile has one.
     fn account(&self) -> Option<(String, String)> {
         self.profile.reload().ok()?.github_account()
+    }
+
+    /// The jobs of the check runs in `rollup`, the rollup of `head` of `repo`, once GitHub
+    /// Actions cancelled one (#1717): another run of its job may have replaced it. None
+    /// otherwise, and when GitHub doesn't say: no cancelled run counts as replaced then.
+    async fn head_jobs(
+        &self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        head: &str,
+        rollup: &serde_json::Value,
+    ) -> Option<HeadJobs> {
+        let checks = rollup["contexts"]["nodes"].as_array()?;
+        let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+        if !full || !checks.iter().any(crate::github::jobs::cancelled_run) {
+            return None;
+        }
+        let key = (repo.slug.clone(), head.to_owned());
+        let mut calls = self.calls.lock().unwrap().get(&key).cloned();
+        let jobs = creds
+            .head_jobs(&repo.host, &repo.slug, head, checks, &mut calls)
+            .await;
+        if let Some(calls) = calls {
+            let mut kept = self.calls.lock().unwrap();
+            // Those of the heads with a cancelled check run now: a few at most.
+            if kept.len() >= 16 && !kept.contains_key(&key) {
+                kept.clear();
+            }
+            kept.insert(key, calls);
+        }
+        jobs.map_err(|error| {
+            let short = &head[..7];
+            let said =
+                format!("couldn't read which jobs the check runs on `{short}` run: {error:#}");
+            eprintln!("{}", crate::redact::redact(&said).0);
+        })
+        .ok()
     }
 }
 
@@ -1580,34 +1907,25 @@ impl PullRequests for ProfilePulls {
         // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
         // It can report the actual merge state only after the draft is promoted.
         let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        let (checks_pending_or_failed, checks_failed, own_status) = match ci_rollup(checks) {
-            Some((pending_or_failed, failed, own)) => (pending_or_failed, failed, Some(own)),
-            None => {
-                let state = rollup_state(checks);
-                (
-                    !checks.is_null() && state.as_deref() != Some("SUCCESS"),
-                    matches!(state.as_deref(), Some("FAILURE" | "ERROR")),
-                    None,
-                )
-            }
-        };
-        let draft_mergeable = merge_state == Some("DRAFT")
-            && pr["mergeable"].as_str() == Some("MERGEABLE")
-            && !checks_pending_or_failed
-            && reply.errors.is_empty();
-        Ok(Status {
+        let head_commit = pr["headRefOid"].as_str().unwrap_or_default();
+        // A cancelled check run counts by whether another run of its job replaced it (#1717).
+        let jobs = self.head_jobs(&repo, &creds, head_commit, checks).await;
+        let mut status = Status {
             state: state.to_owned(),
             conflict,
             head,
             base: pr["baseRefName"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
-            draft_mergeable,
-            checks_pending_or_failed,
-            checks_failed,
-            own_status,
             ci_started: ci_started(pr),
-        })
+            ..Default::default()
+        };
+        status.read_checks(checks, jobs.as_ref(), head_commit);
+        status.draft_mergeable = merge_state == Some("DRAFT")
+            && pr["mergeable"].as_str() == Some("MERGEABLE")
+            && !status.checks_pending_or_failed
+            && reply.errors.is_empty();
+        Ok(status)
     }
 
     async fn merged_evidence(
@@ -1672,6 +1990,25 @@ impl PullRequests for ProfilePulls {
         }
         let (repo, creds) = self.linked(share)?;
         ci::cancel_runs(&repo, creds, head).await
+    }
+
+    /// On Azure Repos, refused: its build validations aren't GitHub Actions jobs.
+    async fn rerun_job(&self, share: &str, run: NonZeroU64, job: NonZeroU64) -> Result<JobRerun> {
+        if self.on_azure(share) {
+            return Ok(JobRerun::Refused(
+                "Azure Repos runs no GitHub Actions jobs".to_owned(),
+            ));
+        }
+        let (repo, creds) = self.linked(share)?;
+        creds.rerun_job(&repo.slug, run, job).await
+    }
+
+    async fn workflow_run_finished(&self, share: &str, run: NonZeroU64) -> Result<bool> {
+        if self.on_azure(share) {
+            return Ok(true);
+        }
+        let (repo, creds) = self.linked(share)?;
+        creds.workflow_run_finished(&repo.slug, run).await
     }
 
     /// On Azure Repos, none: a pull request a blocking build validation applies to waits for
@@ -2468,7 +2805,7 @@ mod tests {
             ..Default::default()
         };
         // GitHub calls a head without checks clean when nothing requires them.
-        assert_eq!(clean(false).merge_wait(), Some(CHECKS_TO_START));
+        assert_eq!(clean(false).merge_wait().as_deref(), Some(CHECKS_TO_START));
         assert_eq!(clean(true).merge_wait(), None);
         // A clean draft is still marked ready for review first.
         let draft = Status {
@@ -2476,7 +2813,7 @@ mod tests {
             ..clean(false)
         };
         assert_eq!(
-            draft.merge_wait(),
+            draft.merge_wait().as_deref(),
             Some("the draft to be marked ready for review")
         );
     }
@@ -2540,14 +2877,189 @@ mod tests {
         }
         // With the step's own status listed, the card reads CI's checks apart from it.
         let own = json!({"context": "proofkin", "state": "FAILURE"});
-        let read = ci_rollup(&rollup(json!([done("SUCCESS"), own])));
-        assert_eq!(read, Some((false, false, "FAILURE".to_owned())));
+        let read = ci_rollup(&rollup(json!([done("SUCCESS"), own])), None)
+            .map(|read| (read.pending || read.failed, read.failed, read.own));
+        assert_eq!(read, Some((false, false, Some("FAILURE".to_owned()))));
         // GitHub's state stands when no check run reads otherwise, or not every check is listed.
         let completed = json!({"name": "changes", "status": "COMPLETED", "conclusion": "SUCCESS"});
         assert_eq!(state(json!([completed])).as_deref(), Some("PENDING"));
         let mut partial = rollup(json!([done("SUCCESS")]));
         partial["contexts"]["pageInfo"]["hasNextPage"] = json!(true);
         assert_eq!(rollup_state(&partial).as_deref(), Some("PENDING"));
+    }
+
+    /// A head of acme/app whose check runs the tests of #1717 read.
+    const HEAD: &str = "d38eed2f0c1b2a3948576a6b5c4d3e2f1a0b9c8d";
+
+    /// The jobs of acme/app's check runs (see [`crate::github::jobs::tests`]).
+    fn acme_jobs() -> HeadJobs {
+        use crate::github::jobs::{tests, workflow_calls};
+        let calls = workflow_calls(&tests::workflows());
+        HeadJobs::new(&tests::runs(), calls, "github.com", "acme/app")
+    }
+
+    /// A rollup that lists `nodes` and the step's own passing `proofkin` status, each check,
+    /// as GitHub's state counts a cancelled check run failed.
+    fn listed(nodes: &[serde_json::Value]) -> serde_json::Value {
+        let mut nodes = nodes.to_vec();
+        nodes.push(json!({"context": "proofkin", "state": "SUCCESS"}));
+        json!({"state": "FAILURE", "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": nodes}})
+    }
+
+    /// What a pull request step reads of [`HEAD`], whose rollup lists `nodes`, while GitHub
+    /// calls it `merge_state`.
+    fn polled(merge_state: &str, nodes: &[serde_json::Value]) -> Status {
+        let mut status = Status {
+            state: "OPEN".into(),
+            merge_state: Some(merge_state.into()),
+            ci_started: true,
+            ..Default::default()
+        };
+        status.read_checks(&listed(nodes), Some(&acme_jobs()), HEAD);
+        status
+    }
+
+    /// Issue #1717: a cancelled check run that another run of its job on the head replaced
+    /// counts for nothing. On #1715, ci.yml's call of windows.yml (`windows / test-windows`)
+    /// was cancelled, and windows.yml's own run (`test-windows`) ran. While that run runs, CI
+    /// is pending. Once it passed, CI passed: the head GitHub calls UNSTABLE for the cancelled
+    /// run waits for nothing, and the boss takes it for clean. Once it failed, it is a failed
+    /// check, for a CI-fix round.
+    #[test]
+    fn a_cancelled_check_run_another_run_of_its_job_replaced_counts_for_nothing() {
+        use crate::github::jobs::tests::check;
+        use crate::protocol::Ci;
+        let test = check("test", 1, Some("SUCCESS"));
+        let cancelled = check("windows / test-windows", 1, Some("CANCELLED"));
+        let windows = |conclusion| check("test-windows", 3, conclusion);
+        let duplicate = [test.clone(), cancelled.clone(), windows(Some("SUCCESS"))];
+        let passed = polled("UNSTABLE", &duplicate);
+        assert!(passed.checks_replaced && !passed.checks_pending_or_failed);
+        assert!(!passed.checks_failed && passed.checks_cancelled.is_none());
+        assert_eq!(passed.merge_wait(), None);
+        assert_eq!(passed.ci(), Ci::Passing);
+        assert!(passed_with_replaced(&listed(&duplicate), &acme_jobs()));
+        // Without the jobs of its check runs, the cancelled one is no other run's.
+        let mut unread = Status::default();
+        unread.read_checks(&listed(&duplicate), None, HEAD);
+        assert!(unread.checks_cancelled.is_some() && !unread.checks_replaced);
+
+        let running = [test.clone(), cancelled.clone(), windows(None)];
+        let pending = polled("UNSTABLE", &running);
+        assert!(pending.checks_pending_or_failed && !pending.checks_failed);
+        assert!(pending.checks_cancelled.is_none());
+        assert_eq!(pending.merge_wait().as_deref(), Some(CHECKS_TO_PASS_WAIT));
+        assert_eq!(pending.ci(), Ci::Pending);
+        assert!(!passed_with_replaced(&listed(&running), &acme_jobs()));
+
+        let failed = polled("UNSTABLE", &[test, cancelled, windows(Some("FAILURE"))]);
+        assert!(failed.checks_failed && failed.checks_cancelled.is_none());
+        assert_eq!(failed.merge_wait().as_deref(), Some(CHECKS_FAILED_WAIT));
+        assert_eq!(failed.ci(), Ci::Failing);
+    }
+
+    /// Issue #1717: a cancelled check run that no other run of its job on the head replaced
+    /// neither passed nor failed. It gets no CI-fix round, and holds the merge, whether GitHub
+    /// calls the head UNSTABLE, BLOCKED or CLEAN: the step's card names the check and the
+    /// head, and says no other run replaced it. A passing job of another workflow with the
+    /// same name, or a skipped run of its own, doesn't replace it, and a failed check comes
+    /// first. The boss never takes the head for passed, for a required check as for any.
+    #[test]
+    fn a_cancelled_check_run_no_other_run_replaced_holds_the_merge_and_the_card_names_it() {
+        use crate::github::jobs::tests::check;
+        use crate::protocol::Ci;
+        let test = check("test", 1, Some("SUCCESS"));
+        let cancelled = check("windows / test-windows", 1, Some("CANCELLED"));
+        // docs.yml's own `test-windows`, and windows.yml's, skipped as for another label.
+        let docs = check("test-windows", 4, Some("SUCCESS"));
+        let skipped = check("test-windows", 3, Some("SKIPPED"));
+        let alone = [test.clone(), cancelled.clone(), docs, skipped];
+        let wait = "`windows / test-windows` to run again: it was cancelled on `d38eed2` and no \
+                    other run replaced it";
+        for state in ["UNSTABLE", "BLOCKED", "CLEAN"] {
+            let status = polled(state, &alone);
+            assert!(
+                !status.checks_failed && status.checks_pending_or_failed,
+                "{state}"
+            );
+            assert!(!status.checks_replaced, "{state}");
+            assert_eq!(status.merge_wait().as_deref(), Some(wait), "{state}");
+            assert_eq!(status.ci(), Ci::Pending, "{state}");
+        }
+        assert!(!passed_with_replaced(&listed(&alone), &acme_jobs()));
+        let failed = polled("UNSTABLE", &[check("lint", 1, Some("FAILURE")), cancelled]);
+        assert_eq!(failed.merge_wait().as_deref(), Some(CHECKS_FAILED_WAIT));
+
+        let verdict = |list: &[(&str, bool, &str)]| {
+            let checks: Vec<PullRequestCheck> = list
+                .iter()
+                .map(|&(name, required, result)| PullRequestCheck {
+                    name: name.into(),
+                    required,
+                    result: result.into(),
+                    millis: None,
+                })
+                .collect();
+            checks_verdict(&checks)
+        };
+        let required = [
+            ("test", true, "SUCCESS"),
+            ("test-windows", true, "CANCELLED"),
+        ];
+        let cancelled = ChecksVerdict::Cancelled("test-windows".into());
+        assert_eq!(verdict(&required), cancelled);
+        let any = [
+            ("test", false, "IN_PROGRESS"),
+            ("test-windows", false, "CANCELLED"),
+        ];
+        assert_eq!(verdict(&any), cancelled);
+        let failed = [
+            ("lint", true, "FAILURE"),
+            ("test-windows", true, "CANCELLED"),
+        ];
+        assert_eq!(verdict(&failed), ChecksVerdict::Failed("lint".into()));
+    }
+
+    /// Issue #1717: a cancelled check run names the job it runs, which its step re-runs once per
+    /// head (see [`reruns::CancelledReruns`]): ci.yml's `windows / test-windows` and
+    /// windows.yml's own `test-windows` run windows.yml's `test-windows` job, and docs.yml's
+    /// `test-windows` another. Once GitHub said which workflow runs are on the head, a cancelled
+    /// check run of GitHub Actions that isn't a job of the repository's workflows, as one an
+    /// action made, is none the step can re-run: it waits for a person, without Retry, not for
+    /// GitHub. Before then, it waits for GitHub to say.
+    #[test]
+    fn a_cancelled_check_run_names_its_job_and_one_that_isnt_a_job_waits_for_a_person() {
+        use crate::github::jobs::tests::check;
+        use reruns::{CancelledReruns, NeedsPerson, Next};
+        let job_of = |name: &str, run: u64| {
+            let cancelled = check(name, run, Some("CANCELLED"));
+            let status = polled("UNSTABLE", &[check("test", 1, Some("SUCCESS")), cancelled]);
+            status
+                .checks_cancelled
+                .and_then(|cancelled| cancelled.workflow_job)
+        };
+        let job = |workflow: &str| Job {
+            workflow: format!(".github/workflows/{workflow}"),
+            name: "test-windows".to_owned(),
+        };
+        let windows = Some(job("windows.yml"));
+        assert_eq!(job_of("windows / test-windows", 1), windows);
+        assert_eq!(job_of("test-windows", 3), windows);
+        assert_eq!(job_of("test-windows", 4), Some(job("docs.yml")));
+
+        let mut made = check("deploy preview", 1, Some("CANCELLED"));
+        made["detailsUrl"] = json!("https://github.com/acme/app/runs/77");
+        let status = polled("UNSTABLE", std::slice::from_ref(&made));
+        let cancelled = status.cancelled_wait().expect("it holds the merge");
+        assert!(!cancelled.actions && cancelled.job.is_none());
+        let reruns = CancelledReruns::default();
+        let person = Next::Person(NeedsPerson::NotActions);
+        assert_eq!(reruns.next(cancelled, true, true), person);
+        let mut unread = Status::default();
+        unread.read_checks(&listed(&[made]), None, HEAD);
+        let cancelled = unread.checks_cancelled.expect("a cancelled check run");
+        assert!(cancelled.actions);
+        assert_eq!(reruns.next(&cancelled, true, true), Next::Wait);
     }
 
     #[test]

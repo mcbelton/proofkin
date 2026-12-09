@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
+use crate::github::jobs::HeadJobs;
 use crate::github::{GithubCredentials, Repeat, Repo, gh_program, retry_transient};
 use crate::llm::policy::{TEMP_DIR, temp_folder};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -287,6 +288,24 @@ pub(crate) struct ReadyHead {
     /// Every check run GitHub reports for the head, as its rollup lists them: those of the
     /// workflows its step's labels start count too (#1646).
     pub(crate) check_runs: Vec<Value>,
+    /// Every check GitHub reports for the head, a check run's with its place in `check_runs`.
+    checks: Vec<(PullRequestCheck, Option<usize>)>,
+}
+
+impl ReadyHead {
+    /// The verdict on the head's checks once a cancelled check run that another run of its
+    /// job on the head replaced counts for nothing (#1717), `jobs` saying which job each check
+    /// run runs: that run counts instead.
+    pub(crate) fn verdict_with(&self, jobs: &HeadJobs) -> ChecksVerdict {
+        let replaced = crate::github::jobs::replaced(&self.check_runs, |run| jobs.job_of(run));
+        let checks: Vec<PullRequestCheck> = self
+            .checks
+            .iter()
+            .filter(|(_, run)| !run.is_some_and(|at| replaced[at]))
+            .map(|(check, _)| check.clone())
+            .collect();
+        checks_verdict(&checks)
+    }
 }
 
 /// The verdict on the checks GitHub reports for `head`, the ready head of pull request
@@ -310,6 +329,7 @@ pub(crate) async fn ready_head(
         verdict: checks_verdict(&found.checks),
         running,
         check_runs: found.check_runs,
+        checks: found.checks.into_iter().zip(found.runs_at).collect(),
     })
 }
 
@@ -453,7 +473,9 @@ pub(crate) async fn require_passed_checks(
     match ready_checks(api, slug, number, head).await? {
         ChecksVerdict::Passed => Ok(()),
         ChecksVerdict::NotStarted => bail!("no GitHub checks started on the pull request's head"),
-        ChecksVerdict::Pending | ChecksVerdict::Failed(_) => bail!("not all GitHub checks passed"),
+        ChecksVerdict::Pending | ChecksVerdict::Failed(_) | ChecksVerdict::Cancelled(_) => {
+            bail!("not all GitHub checks passed")
+        }
     }
 }
 
@@ -505,6 +527,8 @@ enum CheckedHead<'a> {
 struct HeadChecks {
     head: String,
     checks: Vec<PullRequestCheck>,
+    /// The place in `check_runs` of each of `checks` that is a check run.
+    runs_at: Vec<Option<usize>>,
     /// The check runs among them that haven't finished (see [`check_run_conclusion`]).
     running: Vec<Value>,
     /// Every check run among them.
@@ -525,6 +549,7 @@ async fn check_results(
     let mut found = HeadChecks {
         head,
         checks: Vec::new(),
+        runs_at: Vec::new(),
         running: Vec::new(),
         check_runs: Vec::new(),
     };
@@ -570,12 +595,14 @@ async fn check_results(
                 .as_bool()
                 .context("GitHub didn't say whether a check was required")?;
             let mut running = false;
+            let mut run_at = None;
             let (name, result) = if let Some(status) = check["status"].as_str() {
                 let conclusion = check_run_conclusion(&check);
                 // Unfinished, without a conclusion: a job that may be stuck (#1623).
                 running =
                     status != "COMPLETED" && check["conclusion"].as_str().is_none_or(str::is_empty);
                 let result = conclusion.unwrap_or_else(|| status.to_owned());
+                run_at = Some(found.check_runs.len());
                 found.check_runs.push(check.clone());
                 (check["name"].as_str(), Some(result))
             } else {
@@ -588,6 +615,7 @@ async fn check_results(
                 result: result.context("GitHub didn't report a check's result")?,
                 millis: run_millis(&check),
             });
+            found.runs_at.push(run_at);
             if running {
                 found.running.push(check);
             }
@@ -1225,6 +1253,56 @@ End your answer with one line: Reason: <what failed and what you changed, in one
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #1717: the boss's verdict on a ready head's checks counts for nothing a cancelled
+    /// check run that another run of its job on the head replaced, as a run of windows.yml
+    /// whose required `test-windows` another run of windows.yml replaced: that run counts
+    /// instead, pending while it runs and failed once it failed. One that no other run of its
+    /// job replaced is never passed, though a `test-windows` of another workflow passed.
+    #[test]
+    fn a_ready_heads_verdict_counts_a_cancelled_run_another_run_of_its_job_replaced_for_nothing() {
+        use crate::github::jobs::tests::{check, runs, workflows};
+        let calls = crate::github::jobs::workflow_calls(&workflows());
+        let jobs = HeadJobs::new(&runs(), calls, "github.com", "acme/app");
+        let verdict = |check_runs: Vec<Value>| {
+            let checks = check_runs
+                .iter()
+                .enumerate()
+                .map(|(at, run)| {
+                    let result = check_run_conclusion(run).unwrap_or_else(|| "IN_PROGRESS".into());
+                    let check = PullRequestCheck {
+                        name: run["name"].as_str().unwrap().into(),
+                        required: true,
+                        result,
+                        millis: None,
+                    };
+                    (check, Some(at))
+                })
+                .collect();
+            let head = ReadyHead {
+                verdict: ChecksVerdict::NotStarted,
+                running: Vec::new(),
+                check_runs,
+                checks,
+            };
+            head.verdict_with(&jobs)
+        };
+        let cancelled = check("test-windows", 2, Some("CANCELLED"));
+        let windows = |conclusion| check("test-windows", 3, conclusion);
+        let replaced = vec![cancelled.clone(), windows(Some("SUCCESS"))];
+        assert_eq!(verdict(replaced), ChecksVerdict::Passed);
+        let running = vec![cancelled.clone(), windows(None)];
+        assert_eq!(verdict(running), ChecksVerdict::Pending);
+        let failed = vec![cancelled.clone(), windows(Some("FAILURE"))];
+        assert_eq!(
+            verdict(failed),
+            ChecksVerdict::Failed("test-windows".into())
+        );
+        let alone = ChecksVerdict::Cancelled("test-windows".into());
+        assert_eq!(verdict(vec![cancelled.clone()]), alone);
+        let docs = check("test-windows", 4, Some("SUCCESS"));
+        assert_eq!(verdict(vec![cancelled, docs]), alone);
+    }
 
     /// Issue #1623: one rule reads a check run, as GraphQL's rollup or REST's check runs give
     /// it: with a conclusion, it counts as completed with it once GitHub says when it completed

@@ -4086,6 +4086,10 @@ ship after ok pr @alice:shop
     once the head's other checks passed.
   - **A failed one gets a CI-fix round.** It stops the merge of that head, and the folder's
     agent fixes it with its job's log, like any failed check (see the CI fixes below).
+  - **A cancelled one counts for nothing once another run of its job replaced it** (#1717),
+    as windows.yml's own `test-windows` replaces `ci`'s cancelled `windows / test-windows`;
+    until one does, it holds the merge, and the step re-runs its job once
+    ([cancelled checks](docs/cancelled-checks.md)).
   - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
     for a check run that hasn't appeared yet; one in progress or failed still holds it.
 - The step then waits until the pull request is merged (done) or closed without being
@@ -4376,8 +4380,10 @@ ship after ok pr @alice:shop
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
   step needs a person after failed conflict resolution, a failed CI fix, failed checks once
-  its rounds are used up (one CI fix per head, below) or review threads it couldn't
-  address, its card offers **Try another round** (and, for review threads,
+  its rounds are used up (one CI fix per head, below), review threads it couldn't
+  address or a cancelled check whose re-run was cancelled too or refused (it then re-runs the
+  job, [cancelled checks](docs/cancelled-checks.md)),
+  its card offers **Try another round** (and, for review threads,
   **Address review comments**, below). There is no button while
   the model works or while the step is only waiting for checks or a merge. You can also
   run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
@@ -4397,8 +4403,11 @@ ship after ok pr @alice:shop
   Runs it cancelled aren't failures: no CI-fix round starts for them, and the step waits
   for CI on the new head. While the pull request conflicts, no CI-fix round starts for a
   failure on that head either: the conflict is resolved first, and CI runs again on the
-  result. A run a person or GitHub cancelled is treated as before: a cancelled check
-  isn't fixed, and the step waits for the failed checks to be fixed. The switch is the
+  result. A run a person or GitHub cancelled gets no CI-fix round either. Once another run of
+  its job on the head replaced it, it counts for nothing; until one does, the step re-runs its
+  GitHub Actions job once, and waits for a person only if the re-run is cancelled too, GitHub
+  refuses it or the check isn't a GitHub Actions job; its card names the check and the head
+  ([cancelled checks](docs/cancelled-checks.md), #1717). The switch is the
   boss's, on by default: `proofkin plans cancel-ci-on-conflict off --profile boss` (or
   **Cancel CI on conflicts** in Settings, under GitHub) leaves the CI running, for a
   repository whose required checks come from elsewhere; `on` turns it back on. The
@@ -4492,7 +4501,8 @@ ship after ok pr @alice:shop
   every check must pass for it to be ready, so any failed check is fixed the same way. So
   is a failed check run from a workflow the step's labels start, such as `test-windows` on
   a pull request labeled `windows`, even when GitHub requires only other checks
-  ([the checks a label starts](#labeled-checks)).
+  ([the checks a label starts](#labeled-checks)). A cancelled check run isn't a failure: it
+  gets no CI-fix round ([cancelled checks](docs/cancelled-checks.md)).
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
@@ -4716,7 +4726,11 @@ ship after ok pr @alice:shop
   green** when the boss merges it on its own (`plan_merge auto` without `merge=owner`), else
   **ready for you to merge**. Green means at least one CI check ran and passed: GitHub
   reports a check on the head other than Proofkin's own `proofkin` status, and the required
-  checks (or all checks when none are required) passed. Without branch protection GitHub
+  checks (or all checks when none are required) passed. A cancelled check run counts for
+  nothing once another run of its job on the head replaced it, so GitHub's `UNSTABLE` for
+  such a run alone doesn't hold the head; until one does, the cancelled run holds it,
+  whatever GitHub calls the head, and the step re-runs its job
+  ([cancelled checks](docs/cancelled-checks.md)). Without branch protection GitHub
   reports `CLEAN` for a head without any checks, so until one starts the step says it is
   waiting for GitHub checks to start. If none has started 30 minutes after the step first
   saw that head, it says a person is needed, for example **no GitHub checks started on
@@ -4738,7 +4752,8 @@ ship after ok pr @alice:shop
   aren't blocking it, and those same review conditions are met, the step marks it ready
   for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
   The folder's agent never merges the pull request. By default a person merges it. When
-  automatic merges are on, the boss checks that the pull request is still open, clean and
+  automatic merges are on, the boss checks that the pull request is still open, clean (or
+  `UNSTABLE` only for a cancelled check run that another run of its job replaced) and
   mergeable at that head, the head is green (at least one check other than `proofkin` ran
   on it, and all required checks, or all checks when none are required, passed), and no
   unresolved review thread from someone with write access is open. It also waits for the
@@ -4746,9 +4761,10 @@ ship after ok pr @alice:shop
   versions of the folder's agent report a head ready as soon as GitHub reports `CLEAN`, so
   while the ready head's checks haven't started or finished, the boss checks it again every
   30 seconds for up to 30 minutes and merges once they pass. It stops waiting when the step
-  stops, the plan is cancelled or the head changes. If a check fails, it leaves the merge to
-  you and says why. It does the same if after 30 minutes no check has started, the checks
-  are still running or GitHub still doesn't call the pull request clean and mergeable, for
+  stops, the plan is cancelled or the head changes. If a check fails, or was cancelled and no
+  other run of its job replaced it, it leaves the merge to you and says why. It does the same
+  if after 30 minutes no check has started, the checks are still running or GitHub still
+  doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
@@ -4797,7 +4813,10 @@ ship after ok pr @alice:shop
   starts on a clean head, the step says it is waiting for GitHub checks to start, or that CI
   didn't start, which it reads as the step does but can't start again without a peer. If there
   are conflicts, failed checks or open threads, the step says what needs
-  attention and waits for a peer or a person. To move it to a peer that comes online later,
+  attention and waits for a peer or a person. A cancelled check run counts as failed there,
+  as GitHub counts it, whether or not another run of its job replaced it, and the boss
+  doesn't re-run it ([cancelled checks](docs/cancelled-checks.md)).
+  To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
@@ -11369,6 +11388,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
 - [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; and that the model has no `gh` or GitHub credentials
+- [docs/cancelled-checks.md](docs/cancelled-checks.md), [src/github/jobs.rs](src/github/jobs.rs) and [src/pulls/reruns.rs](src/pulls/reruns.rs): cancelled check runs ([#1717](https://github.com/mcbelton/proofkin/issues/1717)): the job a check run runs, directly or through a calling job; a cancelled run that another run of its job replaced counts for nothing, and one that none replaced holds the merge; the step re-runs its job once, saves the re-run on the pull request, and waits for a person, whose Retry re-runs it, if the re-run is cancelled too or GitHub refuses it
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page

@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PR-CANCELLED-REPLACED-1717",
+      "area": "pull-requests",
+      "claim": "A cancelled check run of a GitHub Actions workflow job counts for nothing when another run of the same job on the same head passed, failed or is still running: that run counts for the job, so its checks are pending while it runs, pass once it passed, and a failed one gets a CI-fix round. Two runs are of one job when they run the same job of the same workflow file, directly or through a job of another workflow that calls it, as ci.yml's `windows / test-windows` and windows.yml's own `test-windows` on #1715; a job of another workflow with the same name, or a skipped run, replaces none. The pull request step then waits for nothing more, and the boss's verdict on the required and labeled checks passes and it merges the head, though GitHub calls it UNSTABLE for the cancelled run.",
+      "tests": [
+        "lib::github::jobs::a_check_run_runs_its_workflows_job_or_through_a_calling_job_the_called_workflows",
+        "lib::pulls::a_cancelled_check_run_another_run_of_its_job_replaced_counts_for_nothing",
+        "lib::github::labeled::a_cancelled_labeled_check_run_counts_for_nothing_once_another_run_of_its_job_replaced_it",
+        "lib::pulls::ci::a_ready_heads_verdict_counts_a_cancelled_run_another_run_of_its_job_replaced_for_nothing",
+        "pull_reviews::a_cancelled_check_run_holds_the_merge_until_another_run_of_its_job_replaced_it_and_passed"
+      ]
+    },
+    {
+      "id": "PR-CANCELLED-UNREPLACED-1717",
+      "area": "pull-requests",
+      "claim": "A cancelled check run that no other run of its job on the head replaced neither passed nor failed: it gets no CI-fix round, and it holds the merge as a failed check did. The pull request step never calls the head ready, whether GitHub calls it UNSTABLE, BLOCKED or CLEAN: the merge waits for the check to run again, naming the check and the head and saying no other run replaced it (\"`windows / test-windows` to run again: it was cancelled on `d38eed2` and no other run replaced it\"), not for failed checks to be fixed, and the step re-runs its job (PR-CANCELLED-RERUN-1717); a failed check comes first. The boss's verdict on a head whose only run of a required check, or of a check its step's labels start, was cancelled is never passed, the workflow of such a labeled check isn't missing, and it doesn't merge the head.",
+      "tests": [
+        "lib::pulls::a_cancelled_check_run_no_other_run_replaced_holds_the_merge_and_the_card_names_it",
+        "lib::github::labeled::a_cancelled_labeled_check_run_counts_for_nothing_once_another_run_of_its_job_replaced_it",
+        "lib::pulls::ci::a_ready_heads_verdict_counts_a_cancelled_run_another_run_of_its_job_replaced_for_nothing",
+        "pull_reviews::a_cancelled_check_run_holds_the_merge_until_another_run_of_its_job_replaced_it_and_passed",
+        "pull_reviews::a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing"
+      ]
+    }
+  ]
+}

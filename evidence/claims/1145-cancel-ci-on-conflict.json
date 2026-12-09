@@ -11,7 +11,7 @@
     {
       "id": "PR-CONFLICT-BEFORE-CI-FIX-1145",
       "area": "pull-requests",
-      "claim": "While the pull request conflicts on its current head, the step starts no CI-fix round for a failed check on that head, even when it leaves the conflict to a person (update=off), and still cancels that head's running CI once; once the conflict is resolved, the failure gets its CI-fix round as before. A check run a person or GitHub cancelled on a head that doesn't conflict is handled as before: no CI-fix round, nothing cancelled, and the step waits for the failed checks to be fixed.",
+      "claim": "While the pull request conflicts on its current head, the step starts no CI-fix round for a failed check on that head, even when it leaves the conflict to a person (update=off), and still cancels that head's running CI once; once the conflict is resolved, the failure gets its CI-fix round as before. A check run a person or GitHub cancelled on a head that doesn't conflict gets no CI-fix round and cancels nothing; while no other run of its job replaced it, the step's card names the check and the head, and one that isn't a GitHub Actions job, which the step can't re-run, waits for a person without Retry, not for failed checks to be fixed (#1717).",
       "tests": [
         "pull_reviews::a_failure_on_a_conflicting_head_starts_no_ci_fix_until_the_conflict_is_resolved",
         "pull_reviews::a_ci_run_someone_else_cancelled_starts_no_ci_fix_and_cancels_nothing"
