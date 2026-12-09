@@ -780,7 +780,15 @@ fn an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_wor
             let repos = RepoStore::load(&office.repos_path()).unwrap();
             let repo = repos.get("wishlist").unwrap();
             assert_eq!(repo.slug, "octo/wishlist");
-            assert!(repo.path.starts_with(office.repos_dir()), "{:?}", repo.path);
+            // The linked path is canonical, but the profile can be opened through a path alias.
+            assert!(
+                repo.path
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(office.repos_dir().canonicalize().unwrap()),
+                "{:?}",
+                repo.path
+            );
             assert!(
                 repo.path.join("app").is_dir(),
                 "the starter's files are in the clone"
