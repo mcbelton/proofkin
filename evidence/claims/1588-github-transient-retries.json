@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PR-GITHUB-TRANSIENT-RETRY-1588",
+      "area": "pull-requests",
+      "claim": "One classifier recognizes GitHub's failures that pass in a moment, in the words of git, curl, the GitHub CLI and Proofkin's calls: a TLS handshake timeout, a connection reset or refused, a timeout, a host name that doesn't resolve, HTTP 502, 503 or 504, and a secondary rate limit. Sign-in and permission errors, enterprise policy refusals and GitHub's other refusals (HTTP 4xx) don't pass, even beside such words (issue #1588). Git's pushes use it: besides an unexplained (failed) refusal and any server error, a push is tried again after a TLS handshake timeout, a refused connection, a host name that didn't resolve or a secondary rate limit, and never after a denied permission or a failed sign-in. In review rounds and CI fixes, a call to GitHub that fails so is made again up to three more times, each wait longer than the one before (5, 15 and 40 seconds), within a minute in all, and the step's card says so (a call to GitHub failed (TLS handshake timeout); trying again in 5 s); a call that keeps failing fails with its last error. A reply or a comment is made again only when GitHub surely didn't take it (a TLS handshake timeout, a refused connection, a name that didn't resolve, a secondary rate limit), so it isn't posted twice; a read (the pull request, its threads, a failed job's run) and resolving a thread are made again after any such failure. Any other failure fails at once. When GitHub's connection fails once on each GraphQL call a review round makes after its model's checked work (reading the pull request and its threads, the reply, resolving the thread, the round's comment), or a CI fix makes (reading the pull request, its comment), the round finishes by itself: the model runs once, its fix is pushed, the thread is replied to and resolved, the round's comment is posted, and nothing says a person is needed.",
+      "tests": [
+        "lib::github::transient::failures_that_pass_are_recognized_in_the_words_of_git_and_the_github_cli",
+        "lib::github::transient::sign_in_permission_and_other_failures_do_not_pass",
+        "lib::github::transient::a_call_that_fails_for_a_moment_is_made_again_with_longer_waits_within_a_minute",
+        "lib::github::transient::other_failures_fail_at_once_and_a_change_is_made_again_only_if_github_didnt_take_it",
+        "lib::github::git::only_transient_git_push_refusals_are_retried",
+        "pull_reviews::review_and_ci_rounds_call_github_again_after_a_tls_handshake_timeout_and_finish_by_themselves"
+      ]
+    }
+  ]
+}

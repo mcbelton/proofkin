@@ -3818,9 +3818,11 @@ ship after ok pr @alice:shop
   `lib::pulls::approvals::signed_commits_are_required_by_rulesets_or_branch_protection` and
   `lib::setup::doctor_warns_when_rules_require_signed_commits_and_git_doesnt_sign`.
 - If GitHub refuses a push with no reason (`(failed)`), an Internal Server Error or
-  other HTTP 5xx, a connection reset or a timeout, the step says why and tries again
+  other HTTP 5xx, a connection reset or refused, a timeout (a TLS handshake's too), a host
+  name that doesn't resolve or a secondary rate limit, the step says why and tries again
   up to three times, waiting 5, 15 and 45 seconds. Non-fast-forward updates, stale
-  leases, protected branches, denied permissions and declined hooks aren't retried.
+  leases, protected branches, denied permissions, failed sign-ins and declined hooks
+  aren't retried.
   Pushes that update an open pull request keep the same lease on every try: they won't
   overwrite a branch that moved while the step waited.
 - With `--approve` (**Ask me to approve each one**), the folder's owner approves each pull
@@ -4375,6 +4377,30 @@ ship after ok pr @alice:shop
   again. After three machine stops on the same fetched base, head or review round, it
   leaves that work to a person. Checks that found a problem and conflict markers left
   in the files still count as failed attempts.
+- A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
+  handshake timeout, a connection reset or refused, a timeout, a host name that doesn't
+  resolve, HTTP 502, 503 or 504, or a secondary rate limit. It tries up to three more
+  times, waiting 5, 15 and 40 seconds, and the step's card says so (`a call to GitHub
+  failed (TLS handshake timeout); trying again in 5 s`). A reply or comment is sent again
+  only when GitHub surely didn't get it (the connection or the name lookup failed, or a
+  secondary rate limit refused it), so it isn't posted twice. Sign-in and permission
+  errors aren't tried again.
+- If such a call still fails after those tries, the review round or CI fix waits for
+  GitHub as it waits after a machine stop, sharing the same three tries: it is tried again
+  after 10 minutes, then after 30 more, and the step's card says so (`waiting for GitHub:
+  trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...`). It keeps
+  its model's work once that passed its checks: the next try pushes it unless GitHub has
+  it, then replies to and resolves the threads it hasn't, without running the model again.
+  If the pull request's head moved before the round pushed or replied, the next try runs
+  the model again on the new head instead. The round comments only when it ends, so until
+  then its review threads aren't marked as tried. If GitHub fails all three tries, the step
+  asks a person and says it was GitHub's connection (`review comments need a person:
+  GitHub's connection kept failing (TLS handshake timeout): ...`); that round doesn't count
+  as one of the pull request's rounds or mark its threads as tried, unless it pushed or
+  replied first. A sign-in or permission error, a declined thread or review threads
+  Proofkin can't read ask a person at once, as does a model that failed, even in words
+  like those of a failing connection
+  ([more](docs/troubleshooting.md#when-github-fails-during-a-round)).
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
   a pending `proofkin` status on the pull request's head. It says what the step is
   doing, naming the conflicting files and planned checks when resolving conflicts.

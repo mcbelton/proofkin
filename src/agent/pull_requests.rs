@@ -10,16 +10,19 @@ use tokio::sync::{Notify, watch};
 use super::approvals::ApprovalAsk;
 use super::ci_start::{CiRestarts, CiStart};
 use super::pull_rounds::{
-    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, ReviewPoll, merge_wait_on, merged_base_note,
-    pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
+    CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, ReviewPoll, VerifiedPullTask, merge_wait_on,
+    merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
 };
 use super::slots::WaitKind;
 use super::{Event, Inner, PullAsks, Served, TaskRun, workspace};
 use crate::authorship;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
+use crate::github::{Repeat, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::protocol::{Origin, Phase, Progress, Waiting};
-use crate::pulls::maintenance::{MachineStop, RetryRound, RetryWait};
+use crate::pulls::maintenance::{
+    KeptOn, KeptReply, KeptRound, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
+};
 use crate::pulls::reviews::{self, Decision, MaintenanceRounds, ReviewThread};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, Opened, PullHead, PullRequestAsk,
@@ -85,6 +88,138 @@ async fn shown_fixed(
         Some(false) => Err("predates the comment"),
         // GitHub didn't say which commit the comment was made on, or it isn't in this clone.
         None => Err("isn't shown to come after the comment"),
+    })
+}
+
+/// A review round's checked work `result` on the pull request's head `tip`, kept for the
+/// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
+/// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
+async fn kept_review(
+    wt: &Worktree,
+    tip: &PullHead,
+    base: Option<&str>,
+    threads: &[&ReviewThread],
+    merged: Option<String>,
+    result: VerifiedPullTask,
+    access: Access,
+) -> Result<KeptRound> {
+    let fixed_count = result
+        .answers
+        .iter()
+        .filter(|a| a.answer == Decision::Fixed)
+        .count();
+    // A thread counts as already fixed only if the commit its answer names is on the pull
+    // request's branch and came after the thread's latest comment from a person; otherwise
+    // it is declined, saying why, and stays open for a person.
+    let mut shown = Vec::with_capacity(result.answers.len());
+    for (thread, answer) in threads.iter().zip(&result.answers) {
+        shown.push(match answer.answer {
+            Decision::AlreadyFixed => {
+                Some(shown_fixed(wt, thread, answer.named_commit(), &tip.commit).await?)
+            }
+            Decision::Fixed | Decision::Declined => None,
+        });
+    }
+    let already_count = shown
+        .iter()
+        .filter(|shown| matches!(shown, Some(Ok(_))))
+        .count();
+    let declined_count = result.answers.len() - fixed_count - already_count;
+    let addressed = if already_count == 0 {
+        format!("Addressed review comments: {fixed_count} fixed, {declined_count} declined")
+    } else {
+        format!(
+            "Addressed review comments: {fixed_count} fixed, {already_count} already fixed, \
+             {declined_count} declined"
+        )
+    };
+    let commit = if fixed_count > 0 {
+        let message = authorship::with_trailers("Address review comments", &result.ai);
+        Some(wt.commit_pull_changes(&result.tree, &message).await?)
+    } else {
+        None
+    };
+    let mut fixed = Vec::new();
+    let mut already = Vec::new();
+    let mut declined = Vec::new();
+    let mut replies = Vec::with_capacity(threads.len());
+    for ((thread, answer), shown) in threads.iter().zip(result.answers).zip(shown) {
+        let location = thread.location();
+        let reply = answer.reply.trim();
+        // A person's thread is resolved only for a pushed fix or a commit on the branch that
+        // came after their comment.
+        let (body, resolve) = match (answer.answer, shown) {
+            (Decision::Fixed, _) => {
+                fixed.push(location);
+                let short: String = commit
+                    .as_deref()
+                    .expect("fixed answers have a commit")
+                    .chars()
+                    .take(7)
+                    .collect();
+                (format!("Fixed in `{short}`: {reply}"), true)
+            }
+            (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
+                already.push(location);
+                let check = answer
+                    .check
+                    .as_deref()
+                    .unwrap_or_default()
+                    .replace('`', "'");
+                (
+                    format!(
+                        "Already fixed in `{}`, as `{}` shows: {reply}",
+                        &on_branch[..7],
+                        check.trim(),
+                    ),
+                    true,
+                )
+            }
+            (_, not_shown) => {
+                declined.push(location);
+                // An already_fixed answer whose commit doesn't show the thread fixed.
+                let why = match not_shown {
+                    Some(Err(why)) => format!(" (commit `{}` {why})", answer.named_commit()),
+                    _ => String::new(),
+                };
+                (format!("Not changed: {reply}{why}"), thread.copilot)
+            }
+        };
+        replies.push(KeptReply {
+            thread: (*thread).clone(),
+            body: crate::redact::redact(&body).0,
+            resolve,
+            replied: false,
+            resolved: false,
+            answered: false,
+        });
+    }
+    let mut report = format!("{addressed}. {}", result.details);
+    if let (Some(merge), Some(_)) = (&merged, &commit) {
+        report += &merged_base_note(base, merge);
+    }
+    if !fixed.is_empty() {
+        report += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
+    }
+    if !already.is_empty() {
+        report += &format!(
+            "\n\nAlready fixed on the branch: {}.",
+            conflicts_named(&already)
+        );
+    }
+    if !declined.is_empty() {
+        report += &format!("\n\nDeclined: {}.", conflicts_named(&declined));
+    }
+    Ok(KeptRound {
+        head: tip.commit.clone(),
+        check: None,
+        merged,
+        commit,
+        pushed: false,
+        access,
+        status: addressed,
+        report,
+        replies,
     })
 }
 
@@ -688,7 +823,12 @@ impl Inner {
 
             // Only maintain the signed work or a verified descendant. GitHub and
             // origin can disagree briefly while a push is being reported.
-            if tip.commit != head {
+            if tip.commit != head && rounds.kept_push(&tip.commit) {
+                // A review round pushed it before its try stopped (#1588): it is this step's.
+                head.clone_from(&tip.commit);
+                approvals_watch.pushed(&head);
+                pushed_round = Some((head.clone(), "Address review comments".into()));
+            } else if tip.commit != head {
                 match self
                     .inspect_pull_head(pulls, id, share, tip, &ask.commit)
                     .await
@@ -1097,7 +1237,7 @@ impl Inner {
                             continue;
                         }
                         ci_needs_person = retry.needs_person;
-                        if !retry.machine_exhausted() {
+                        if !retry.stops_exhausted() {
                             rounds.record_ci(&head);
                         }
                         last_wait.clear();
@@ -1725,11 +1865,17 @@ impl Inner {
                 *last_note = note;
             }
         };
-        let mut pending: Vec<_> = reviews
-            .candidates
-            .iter()
-            .filter(|thread| !rounds.tried(thread))
-            .collect();
+        // A round that replied to some of its threads before its try stopped goes on with them
+        // first, as it read them (#1588): its replies took them out of those that wait for one.
+        let kept = rounds.kept_threads();
+        let mut pending: Vec<_> = match &kept {
+            Some(threads) => threads.iter().collect(),
+            None => reviews
+                .candidates
+                .iter()
+                .filter(|thread| !rounds.tried(thread))
+                .collect(),
+        };
         let needs_you = match reviews.unresolved {
             0 => "waiting for it to be merged".to_owned(),
             1 => "1 review thread needs you".to_owned(),
@@ -1752,7 +1898,7 @@ impl Inner {
         // the declined ones included, even after the automatic rounds stopped.
         let addressing = std::mem::take(address);
         let manual = *retrying || addressing || (*retry_requested && can_retry && stalled);
-        if manual {
+        if manual && kept.is_none() {
             pending = reviews.candidates.iter().chain(&reviews.replied).collect();
         }
         if pending.is_empty() {
@@ -1771,7 +1917,12 @@ impl Inner {
                 ReviewPoll::NoChange
             });
         }
-        let blocked = if exhausted && !manual {
+        // A round whose earlier try kept the model's checked work goes on without the model,
+        // whatever rounds are left (#1588).
+        let goes_on = rounds.review_retry(&pending).kept.is_some();
+        let blocked = if goes_on {
+            None
+        } else if exhausted && !manual {
             Some("the pull request's maintenance rounds are used up")
         } else if no_model {
             Some("this agent serves no model provider")
@@ -1797,7 +1948,8 @@ impl Inner {
         let round = rounds.review_round();
         let retry = rounds.review_retry(&pending);
         if manual && !*retrying {
-            *retry = RetryRound::default();
+            // A person's ask goes on at once with the work a stopped try kept (#1588).
+            retry.restart();
             *retrying = true;
             *retry_requested = false;
         }
@@ -1830,7 +1982,9 @@ impl Inner {
             &format!("{round}: addressing {} review comments", pending.len()),
             None,
         );
-        let (head, summary, count, needs_person) = match self
+        // The round's comment names the commit it pushed, also when it then ends needing a
+        // person (#1588).
+        let (based_on, pushed, head, summary, count, needs_person) = match self
             .address_pull_reviews(
                 pulls,
                 id,
@@ -1848,20 +2002,38 @@ impl Inner {
             )
             .await
         {
-            Ok((head, summary, needs_person)) => (head, summary, true, needs_person),
-            Err(error) if retry.defer(&error, pulls) => {
+            Ok((based_on, head, summary, needs_person)) => {
+                (based_on, head.clone(), head, summary, true, needs_person)
+            }
+            // A try the machine or GitHub's connection stopped waits for a later one, which
+            // goes on with the model's checked work if the try kept it (#1588).
+            Err(error) if retry.defer_transient(&error, pulls) => {
                 return Err(retry.scheduled().clone());
             }
             Err(error) => {
-                let summary = format!("review comments need a person: {error:#}");
+                let kept = retry.kept.take();
+                let summary = format!("review comments need a person: {}", why_failed(&error));
                 statuses
                     .set(&tip.commit, CommitStatus::Failure, &summary)
                     .await;
-                (None, summary, !error.is::<MachineStop>(), true)
+                // A round whose every try stopped so doesn't count, unless it pushed or replied
+                // before it stopped: its comment doesn't mark its threads as tried.
+                let posted = kept.as_ref().is_some_and(KeptRound::posted);
+                let count = posted || Stop::of(&error).is_none();
+                let (based_on, pushed) = match kept {
+                    Some(KeptRound {
+                        head,
+                        commit,
+                        pushed,
+                        ..
+                    }) => (head, commit.filter(|_| pushed)),
+                    None => (tip.commit.clone(), None),
+                };
+                (based_on, pushed, None, summary, count, true)
             }
         };
         *retrying = false;
-        let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
+        let basis = pull_work_basis(original, &based_on, pushed.as_deref(), merger);
         let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
         let body = if count {
@@ -1869,7 +2041,11 @@ impl Inner {
         } else {
             summary.clone()
         };
-        let posted = match pulls.comment(&share.name, &tip.id, &body).await {
+        let posted = match retry_transient(Repeat::IfUnsent, || {
+            pulls.comment(&share.name, &tip.id, &body)
+        })
+        .await
+        {
             Ok(()) => summary.clone(),
             Err(error) => format!("{summary}; couldn't comment on GitHub: {error:#}"),
         };
@@ -1886,7 +2062,7 @@ impl Inner {
             ),
         };
         let note = format!("{note}{ignored}");
-        let round = crate::retro::PullRound::review(head.is_some());
+        let round = crate::retro::PullRound::review(pushed.is_some());
         self.pull_round_ended(id, task_id, opened, &note, kind, &posted, round);
         *last_note = note;
         Ok(match head {
@@ -1896,6 +2072,8 @@ impl Inner {
         })
     }
 
+    /// A try of a review round on `threads`: the head its work was made on, the commit it
+    /// pushed, its report, and whether a person is needed.
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -1912,7 +2090,7 @@ impl Inner {
         round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Result<(Option<String>, String, bool)> {
+    ) -> Result<(String, Option<String>, String, bool)> {
         let plural = if threads.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -1936,171 +2114,129 @@ impl Inner {
         .await?;
         wt.commit_as_owner(self.commit_author.as_deref()).await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-        let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
-        let result = self
-            .run_pull_task(
-                id,
-                task_id,
-                access,
-                &active,
-                &wt,
-                PullTask::Reviews(threads),
-                round,
-                signed,
-                retry,
-                pulls.maintenance_check_timeout(),
-            )
-            .await?;
+        // A try that a failure stopped after the model's checked work goes on with that work,
+        // without running the model again (#1588).
+        match retry.kept.as_mut().map(|kept| kept.on_head(&tip.commit)) {
+            None | Some(KeptOn::GoesOn) => {}
+            // The head moved before the round pushed or replied: the model works on the new one.
+            Some(KeptOn::Redo) => retry.kept = None,
+            Some(KeptOn::Has(on)) => {
+                if wt.commit_on(&on, &tip.commit).await?.is_none() {
+                    let short: String = on.chars().take(7).collect();
+                    bail!(
+                        "the pull request's head no longer has `{short}`, which the round's \
+                         last try pushed or replied about"
+                    );
+                }
+            }
+        }
+        if retry.kept.is_some() {
+            let note = format!(
+                "{round}: going on with its last try's checked work, without running the model \
+                 again"
+            );
+            self.pull_progress(id, task_id, opened, &note);
+        } else {
+            let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
+            let result = self
+                .run_pull_task(
+                    id,
+                    task_id,
+                    access,
+                    &active,
+                    &wt,
+                    PullTask::Reviews(threads),
+                    round,
+                    signed,
+                    retry,
+                    pulls.maintenance_check_timeout(),
+                )
+                .await
+                .map_err(WorkFailed::hold)?;
+            retry.kept = Some(kept_review(&wt, tip, base, threads, merged, result, access).await?);
+        }
+        let kept = retry
+            .kept
+            .as_mut()
+            .expect("the round's checked work is kept");
 
-        let current = pulls.status(&share.name, opened.number).await?;
+        // The model's checked work is kept if a call to GitHub fails for a moment now: each is
+        // made again a few times first, and a later try goes on with the work (#1588).
+        let current =
+            retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
         if current.head.as_ref() != Some(tip) {
             bail!("the pull request closed or its head changed while addressing comments");
         }
-        let current = pulls
-            .review_threads(&share.name, &tip.id, false)
-            .await?
-            .context("the pull request's review threads are no longer available")?;
-        if !threads
-            .iter()
-            .all(|thread| current.candidates.contains(thread) || current.replied.contains(thread))
-        {
-            bail!("the threads changed while the model was addressing them");
-        }
+        let current = retry_transient(Repeat::Safe, || {
+            pulls.review_threads(&share.name, &tip.id, false)
+        })
+        .await?
+        .context("the pull request's review threads are no longer available")?;
+        kept.match_threads(&current)?;
         let (still_allowed, _) = self.pull_update_access(id, share)?;
-        if still_allowed < access {
+        if still_allowed < kept.access {
             bail!("the requester's access changed while addressing comments");
         }
-        let fixed_count = result
-            .answers
-            .iter()
-            .filter(|a| a.answer == Decision::Fixed)
-            .count();
-        // A thread counts as already fixed only if the commit its answer names is on the pull
-        // request's branch and came after the thread's latest comment from a person;
-        // otherwise it is declined, saying why, and stays open for a person.
-        let mut shown = Vec::with_capacity(result.answers.len());
-        for (thread, answer) in threads.iter().zip(&result.answers) {
-            shown.push(match answer.answer {
-                Decision::AlreadyFixed => {
-                    Some(shown_fixed(&wt, thread, answer.named_commit(), &tip.commit).await?)
-                }
-                Decision::Fixed | Decision::Declined => None,
-            });
-        }
-        let already_count = shown
-            .iter()
-            .filter(|shown| matches!(shown, Some(Ok(_))))
-            .count();
-        let declined_count = result.answers.len() - fixed_count - already_count;
-        let addressed = if already_count == 0 {
-            format!("Addressed review comments: {fixed_count} fixed, {declined_count} declined")
-        } else {
-            format!(
-                "Addressed review comments: {fixed_count} fixed, {already_count} already fixed, \
-                 {declined_count} declined"
-            )
-        };
         let mut problems = Vec::new();
-        let commit = if fixed_count > 0 {
-            let message = authorship::with_trailers("Address review comments", &result.ai);
-            let commit = wt.commit_pull_changes(&result.tree, &message).await?;
-            creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
-                .await?;
-            if let Err(error) =
-                Self::record_pull_update(&wt, opened.number, original, &commit).await
-            {
-                problems.push(format!("couldn't advance the local branch: {error:#}"));
+        if let Some(commit) = kept.commit.clone() {
+            if !kept.pushed {
+                let merged = kept.merged.as_deref();
+                creds
+                    .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit)
+                    .await?;
+                kept.pushed = true;
+                if let Err(error) =
+                    Self::record_pull_update(&wt, opened.number, original, &commit).await
+                {
+                    problems.push(format!("couldn't advance the local branch: {error:#}"));
+                }
             }
             statuses
-                .set(&commit, CommitStatus::Success, &addressed)
+                .set(&commit, CommitStatus::Success, &kept.status)
                 .await;
-            Some(commit)
-        } else {
-            None
-        };
-        let mut fixed = Vec::new();
-        let mut already = Vec::new();
-        let mut declined = Vec::new();
-        let mut declined_human = false;
-        for ((thread, answer), shown) in threads.iter().zip(result.answers).zip(shown) {
-            let location = thread.location();
-            let reply = answer.reply.trim();
-            // A person's thread is resolved only for a pushed fix or a commit on the branch
-            // that came after their comment.
-            let (body, resolve) = match (answer.answer, shown) {
-                (Decision::Fixed, _) => {
-                    fixed.push(location);
-                    let short: String = commit
-                        .as_deref()
-                        .expect("fixed answers have a commit")
-                        .chars()
-                        .take(7)
-                        .collect();
-                    (format!("Fixed in `{short}`: {reply}"), true)
+        }
+        for reply in &mut kept.replies {
+            let path = conflicts_named(std::slice::from_ref(&reply.thread.path));
+            if !reply.replied {
+                let replied = retry_transient(Repeat::IfUnsent, || {
+                    pulls.reply_to_review(&share.name, &reply.thread.id, &reply.body)
+                })
+                .await;
+                if let Err(error) = replied {
+                    let error = error.context(format!("couldn't reply to {path}"));
+                    // While GitHub's connection keeps failing, the try stops: its next try
+                    // replies to the threads left (#1588).
+                    if Stop::of(&error).is_some() {
+                        return Err(error);
+                    }
+                    problems.push(format!("{error:#}"));
+                    continue;
                 }
-                (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
-                    already.push(location);
-                    let check = answer
-                        .check
-                        .as_deref()
-                        .unwrap_or_default()
-                        .replace('`', "'");
-                    (
-                        format!(
-                            "Already fixed in `{}`, as `{}` shows: {reply}",
-                            &on_branch[..7],
-                            check.trim(),
-                        ),
-                        true,
-                    )
+                reply.replied = true;
+            }
+            if reply.resolves() {
+                let resolved = retry_transient(Repeat::Safe, || {
+                    pulls.resolve_review(&share.name, &reply.thread.id)
+                })
+                .await;
+                match resolved {
+                    Ok(()) => reply.resolved = true,
+                    Err(error) => {
+                        let error = error.context(format!("couldn't resolve {path}"));
+                        if Stop::of(&error).is_some() {
+                            return Err(error);
+                        }
+                        problems.push(format!("{error:#}"));
+                    }
                 }
-                (_, not_shown) => {
-                    declined.push(location);
-                    declined_human |= !thread.copilot;
-                    // An already_fixed answer whose commit doesn't show the thread fixed.
-                    let why = match not_shown {
-                        Some(Err(why)) => format!(" (commit `{}` {why})", answer.named_commit()),
-                        _ => String::new(),
-                    };
-                    (format!("Not changed: {reply}{why}"), thread.copilot)
-                }
-            };
-            let body = crate::redact::redact(&body).0;
-            if let Err(error) = pulls.reply_to_review(&share.name, &thread.id, &body).await {
-                problems.push(format!(
-                    "couldn't reply to {}: {error:#}",
-                    conflicts_named(std::slice::from_ref(&thread.path))
-                ));
-            } else if resolve
-                && let Err(error) = pulls.resolve_review(&share.name, &thread.id).await
-            {
-                problems.push(format!(
-                    "couldn't resolve {}: {error:#}",
-                    conflicts_named(std::slice::from_ref(&thread.path))
-                ));
             }
         }
-        let mut summary = format!("{addressed}. {}", result.details);
-        if let (Some(merge), Some(_)) = (&merged, &commit) {
-            summary += &merged_base_note(base, merge);
-        }
-        if !fixed.is_empty() {
-            summary += &format!("\n\nFix locations: {}.", conflicts_named(&fixed));
-        }
-        if !already.is_empty() {
-            summary += &format!(
-                "\n\nAlready fixed on the branch: {}.",
-                conflicts_named(&already)
-            );
-        }
-        if !declined.is_empty() {
-            summary += &format!("\n\nDeclined: {}.", conflicts_named(&declined));
-        }
-        if commit.is_none() && declined_human {
+        let mut summary = kept.report.clone();
+        // A thread the round declined stays open, unless it is Copilot's.
+        if kept.commit.is_none() && kept.replies.iter().any(|reply| !reply.resolve) {
             problems.push(reviews::DECLINED_THREADS.to_owned());
         }
-        if commit.is_none() {
+        if kept.commit.is_none() {
             let state = if problems.is_empty() {
                 CommitStatus::Success
             } else {
@@ -2116,6 +2252,8 @@ impl Inner {
         } else if !problems.is_empty() {
             summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
         }
-        Ok((commit, summary, !problems.is_empty()))
+        let KeptRound { head, commit, .. } =
+            retry.kept.take().expect("the round's checked work is kept");
+        Ok((head, commit, summary, !problems.is_empty()))
     }
 }

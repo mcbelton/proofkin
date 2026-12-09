@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-GITHUB-KEPT-WORK-1588",
+      "area": "pull-requests",
+      "claim": "When a call to GitHub that kept failing for a moment stops a review round's or CI fix's try after its model's work passed its checks (reading the pull request or its review threads, pushing, or replying to a thread), the round keeps that work: its commit, built on the head the model worked on, its replies and its report. Its next try goes on with the kept work without running the model again, and the step's card says so (<round>: going on with its last try's checked work, or checked fix of failed check `<job>`, without running the model again): it pushes the very commit the first try made, unless GitHub has it, then replies to and resolves the threads it hasn't; it tells this agent's own reply on a thread from anyone else's comment, and a review round's head that is its kept commit shows GitHub took a push whose answer was lost, so it isn't pushed again. A review round that pushed its fix and replied to one of its threads before GitHub failed its reply to another goes on with all its threads first: the step takes its pushed head as its own rather than adopting it as someone else's, and the next try replies to and resolves the other thread without pushing again, and marks both as tried. If the pull request's head moved before the round pushed or replied, the next try drops the kept work and runs the model again on the new head, and pushes that fix on top of it; once the round pushed or replied, it goes on only while the head still has its pushed commit (or, without one, the head it worked on).       A round that pushed or replied before GitHub failed every one of its tries counts as one of the pull request's rounds: it asks a person, saying it was GitHub's connection, and its comment names the commit it pushed and marks its threads as tried. A CI fix's next try goes on with its kept fix only for the failed check that fix fixed: if GitHub reports another failed check first by then, the model fixes that one. A thread the round replied to but couldn't resolve stays open on its next try once someone answered the reply or resolved the thread meanwhile; a thread it hasn't replied to that changed or closed ends the try. A person's ask for the round again goes on with the kept work at once (issue #1588).",
+      "tests": [
+        "lib::pulls::maintenance::kept_work_goes_on_unless_the_head_moved_before_the_round_pushed_it",
+              "lib::pulls::maintenance::a_kept_ci_fix_goes_on_only_for_the_check_it_fixed",
+        "lib::pulls::reviews::a_rounds_later_try_tells_its_own_reply_from_anything_else_on_a_thread",
+              "lib::pulls::reviews::a_rounds_later_try_leaves_open_a_thread_someone_answered_after_its_reply",
+        "lib::pulls::reviews::the_round_that_replied_before_its_try_stopped_goes_on_with_its_threads_first",
+        "pull_reviews::a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the_model",
+        "pull_reviews::a_round_whose_reply_github_failed_after_its_push_replies_to_the_rest_on_its_next_try",
+        "pull_reviews::a_kept_fix_whose_head_moved_before_its_push_is_made_again_on_the_new_head",
+        "pull_reviews::a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threads_tried"
+      ]
+    }
+  ]
+}

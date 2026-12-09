@@ -64,6 +64,10 @@ const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
 const STOP_REASON: &str = "the fake model stopped";
 const STOP_NOTE: &str = "Found the formatting problem";
+/// What the model's provider says on each run of [`Mode::ModelConnectionReset`]: words like
+/// those of GitHub's connection that fails for a moment (#1588).
+const MODEL_CONNECTION_RESET: &str =
+    "Copilot task failed: read tcp 10.0.0.2:52914: connection reset by peer";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -82,6 +86,8 @@ enum Mode {
     Off,
     /// The signed work ran `fmt`; the folder offers logged `fmt`, `test` and `claims` checks.
     RoundChecks,
+    /// The model does its work, then its provider fails the run ([`MODEL_CONNECTION_RESET`]).
+    ModelConnectionReset,
 }
 
 struct Reviewer {
@@ -294,7 +300,8 @@ impl Executor for Reviewer {
                 | Mode::MovedHead
                 | Mode::CheckTimeout
                 | Mode::ModelTimeout
-                | Mode::RoundChecks => "valid reviewed work",
+                | Mode::RoundChecks
+                | Mode::ModelConnectionReset => "valid reviewed work",
                 Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
                     panic!("the model shouldn't run")
                 }
@@ -343,6 +350,7 @@ impl Executor for Reviewer {
                 });
                 bail!(STOP_REASON);
             }
+            Mode::ModelConnectionReset => bail!(MODEL_CONNECTION_RESET),
             _ => {}
         }
         Ok(ran)
@@ -759,6 +767,8 @@ struct Fixture {
     actions: Arc<FakeActions>,
     /// The GitHub accounts the step asks to review (its plan's `reviewers=`).
     reviewers: Vec<String>,
+    /// Each update of the step's progress so far, as its card gets them.
+    seen: Arc<Mutex<Vec<Progress>>>,
 }
 
 impl Fixture {
@@ -1026,6 +1036,7 @@ impl Fixture {
             approvals,
             actions,
             reviewers: Vec::new(),
+            seen: Arc::default(),
         };
         fixture.save();
         fixture
@@ -1065,6 +1076,7 @@ impl Fixture {
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
+        let seen = self.seen.clone();
         tokio::spawn(async move {
             let mut progress = Vec::new();
             let done = wait
@@ -1073,6 +1085,7 @@ impl Fixture {
                     if p.activity.is_some() {
                         reviewer.release_run.notify_one();
                     }
+                    seen.lock().unwrap().push(p.clone());
                     progress.push(p);
                 })
                 .await
@@ -5313,6 +5326,701 @@ fn ci_and_review_fixes_report_pending_then_success_on_github() {
                 f.finish(run, true).await;
                 f.shutdown().await;
             }
+        },
+    );
+}
+
+/// Issue #1588: once a round's model has done its checked work, GitHub's connection fails for
+/// a moment ("TLS handshake timeout") on each GraphQL call the round makes: reading the pull
+/// request and its review threads, replying to the thread and resolving it, and the round's
+/// comment, or for a CI fix reading the pull request and its comment. Each call is made again,
+/// and the round finishes by itself: its fix is pushed, the thread replied to and resolved,
+/// and nothing says a person is needed.
+#[test]
+fn review_and_ci_rounds_call_github_again_after_a_tls_handshake_timeout_and_finish_by_themselves() {
+    with_fake_gh(
+        "review_and_ci_rounds_call_github_again_after_a_tls_handshake_timeout_and_finish_by_themselves",
+        async |gh| {
+            let needs_person = |text: &str| {
+                let text = text.to_lowercase();
+                text.contains("need a person") || text.contains("needs a person")
+            };
+            for ci in [false, true] {
+                let threads = if ci {
+                    Vec::new()
+                } else {
+                    vec![thread("fix", "writer", "User")]
+                };
+                let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+                if ci {
+                    f.fail_ci_here();
+                }
+                let run = f.start();
+                wait_for("the model to begin work", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) > 0
+                })
+                .await;
+                let calls: &[&str] = if ci {
+                    &["PullRequestState", "PullRequestUpdateComment"]
+                } else {
+                    &[
+                        "PullRequestState",
+                        "ReviewThreads",
+                        "ReplyToReviewThread",
+                        "ResolveReviewThread",
+                        "PullRequestUpdateComment",
+                    ]
+                };
+                f.state["tlsTimeouts"] = calls.iter().map(|op| (*op, 1)).collect();
+                f.save();
+                f.reviewer.release_run.notify_one();
+                wait_for("the round's comment", || {
+                    run.is_finished()
+                        || if ci {
+                            f.ci_comments().len() == 1
+                        } else {
+                            f.summaries().len() == 1
+                        }
+                })
+                .await;
+                let timed_out: Vec<Value> = f
+                    .calls("TlsHandshakeTimeout")
+                    .into_iter()
+                    .map(|call| call["op"].clone())
+                    .collect();
+                assert_eq!(timed_out, calls, "each call failed once, then went through");
+                let head = f.head();
+                assert_ne!(head, f.signed, "the round pushed its fix");
+                let comment = if ci {
+                    let comments = f.ci_comments();
+                    assert!(comments[0].starts_with(&format!("Fixed CI: `{JOB}`")));
+                    comments[0].clone()
+                } else {
+                    let replies = f.calls("ReplyToReviewThread");
+                    assert_eq!(replies.len(), 1, "{replies:?}");
+                    assert_eq!(replies[0]["id"], "fix");
+                    let reply = replies[0]["body"].as_str().unwrap();
+                    assert!(reply.starts_with(&format!("Fixed in `{}`: ", &head[..7])));
+                    assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+                    let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                    assert!(summary.starts_with("Addressed review comments: 1 fixed, 0 declined"));
+                    summary
+                };
+                assert!(!needs_person(&comment), "{comment}");
+                let statuses = f.calls("CommitStatus");
+                assert!(
+                    statuses.iter().all(|status| status["state"] != "failure"),
+                    "{statuses:?}"
+                );
+                let progress = f.finish(run, true).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                assert!(
+                    progress.iter().any(|p| p.text
+                        == "a call to GitHub failed (TLS handshake timeout); trying again in 5 s"),
+                    "{progress:?}"
+                );
+                assert!(
+                    progress.iter().all(|p| !needs_person(&p.text)),
+                    "{progress:?}"
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// What the GitHub CLI says when GitHub's connection fails for a moment (#1588).
+const TLS_HANDSHAKE_TIMEOUT: &str =
+    r#"Post "https://api.github.com/graphql": net/http: TLS handshake timeout"#;
+
+/// What the step's card says before a round's call to GitHub is made the last time (#1588).
+const LAST_RETRY: &str = "a call to GitHub failed (TLS handshake timeout); trying again in 40 s";
+
+/// What the step's card and the round's comment say once GitHub's connection failed on the
+/// last of a round's tries (#1588).
+const GITHUB_GAVE_UP: &str = "GitHub's connection kept failing (TLS handshake timeout)";
+
+/// What git says when GitHub's connection fails on a push (#1588).
+const PUSH_TLS_TIMEOUT: &str =
+    "fatal: unable to access 'https://github.com/acme/app.git/': SSL connection timeout";
+
+/// What the step's card says when a round's try goes on with the model's checked work that an
+/// earlier try kept (#1588).
+const GOES_ON: &str = "going on with its last try's checked";
+
+/// A pull request step whose review round on thread `fix`, or with `ci` whose CI fix of the
+/// failed check, is about to start: its model holds its work until the test lets it go
+/// ([`Mode::HoldForStatus`]).
+async fn round_about_to_start(gh: &Path, ci: bool) -> (Fixture, Run) {
+    let threads = if ci {
+        Vec::new()
+    } else {
+        vec![thread("fix", "writer", "User")]
+    };
+    let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+    if ci {
+        f.fail_ci_here();
+    }
+    let run = f.start();
+    (f, run)
+}
+
+/// The comments a review round's summary `body` marks as tried, in the marker on its last line.
+fn tried_in(body: &str) -> Vec<String> {
+    let encoded = body
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("<!-- proofkin-review-round: "))
+        .and_then(|line| line.strip_suffix(" -->"))
+        .unwrap_or_else(|| panic!("no review round marker: {body}"));
+    let round: Value =
+        serde_json::from_slice(&BASE64URL_NOPAD.decode(encoded.as_bytes()).unwrap()).unwrap();
+    serde_json::from_value(round["tried"].clone()).unwrap()
+}
+
+impl Fixture {
+    /// Makes each of the worker's calls of GraphQL operation `op` fail, the GitHub CLI saying
+    /// `said`, or with none, go through again (#1588).
+    fn github_fails(&mut self, op: &str, said: Option<&str>) {
+        self.state["githubFails"] = said.map_or_else(|| json!({}), |said| json!({ op: said }));
+        self.save();
+    }
+
+    /// Makes each of the worker's pushes of the branch fail, git saying `said`, or with none,
+    /// go through again (#1588). Only the fake git of [`with_fake_github`] fails them.
+    fn push_fails(&mut self, said: Option<&str>) {
+        self.state["pushFails"] = said.map_or(Value::Null, |said| json!(said));
+        self.save();
+    }
+
+    /// Lets the round's model, at work, finish its first try's work while the worker's pushes
+    /// of the branch fail, git saying `said` (#1588). Answers how many updates the step's card
+    /// had got before.
+    async fn push_without_github(&mut self, said: &str) -> usize {
+        wait_for("the round's model at work", || {
+            self.reviewer.calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let before = self.updates();
+        self.push_fails(Some(said));
+        self.reviewer.release_run.notify_one();
+        before
+    }
+
+    /// The parent of commit `commit` on the fake GitHub, and its README.
+    fn parent_and_readme(&self, commit: &str) -> (String, String) {
+        let origin = &self.reviewer.origin;
+        (
+            bare_git(origin, &["rev-parse", &format!("{commit}^")]),
+            bare_git(origin, &["show", &format!("{commit}:README.md")]),
+        )
+    }
+
+    /// How many updates of the step's progress its card has got so far.
+    fn updates(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// Waits for the step's card to say `text` in an update after its first `after`, and
+    /// answers how many updates it had got by then, that one included, and that update.
+    async fn says_after(&self, after: usize, text: &str) -> (usize, Progress) {
+        let said = || {
+            let seen = self.seen.lock().unwrap();
+            seen.iter()
+                .enumerate()
+                .skip(after)
+                .find(|(_, p)| p.text.contains(text))
+                .map(|(at, p)| (at + 1, p.clone()))
+        };
+        wait_for(text, || said().is_some()).await;
+        said().unwrap()
+    }
+
+    /// Lets try `n` of the round, whose model is at work, finish that work while GitHub's
+    /// connection fails on each of the worker's reads of the pull request (`PullRequestState`),
+    /// the first call the round makes after its model, until the test lets GitHub answer
+    /// again (#1588). Answers how many updates the step's card had got before.
+    async fn try_without_github(&mut self, n: usize) -> usize {
+        wait_for("the round's model at work", || {
+            self.reviewer.calls.load(Ordering::SeqCst) == n
+        })
+        .await;
+        let before = self.updates();
+        self.github_fails("PullRequestState", Some(TLS_HANDSHAKE_TIMEOUT));
+        self.reviewer.release_run.notify_one();
+        before
+    }
+
+    /// Waits for the round's try that began after the card's first `before` updates to be put
+    /// off once its read of the pull request failed, also the three times it was made again
+    /// (#1588), and answers the card's update that says it waits for GitHub. The card says it
+    /// waits after it says the last of those calls failed, so an update it sent again for an
+    /// earlier try doesn't count.
+    async fn put_off_after(&self, before: usize) -> Progress {
+        let (retried, _) = self.says_after(before, LAST_RETRY).await;
+        let (_, wait) = self
+            .says_after(retried, "waiting for GitHub: trying again at ")
+            .await;
+        wait
+    }
+}
+
+/// Whether a card's or comment's `text` says a person is needed.
+fn says_needs_person(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("need a person") || text.contains("needs a person")
+}
+
+/// Issue #1588: GitHub's connection keeps failing ("TLS handshake timeout") once the model of
+/// a review round, or with `ci` of a CI fix, did its work: the round's read of the pull
+/// request fails, also each of the three times it is made again. The round waits for GitHub:
+/// it is put off as a machine stop is, and the step's card says it waits for GitHub and when
+/// it tries again. It posts nothing, so its thread isn't marked as tried; once GitHub answers
+/// again, a later try takes the thread (the failed check) up and finishes by itself, with the
+/// model's checked work the first try kept: the model doesn't run again.
+#[test]
+fn a_round_whose_calls_to_github_keep_failing_waits_for_github_and_a_later_try_takes_it_up() {
+    with_fake_gh(
+        "a_round_whose_calls_to_github_keep_failing_waits_for_github_and_a_later_try_takes_it_up",
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                let before = f.try_without_github(1).await;
+                let wait = f.put_off_after(before).await;
+                f.github_fails("PullRequestState", None);
+                assert_eq!(wait.waiting, Some(Waiting::Retry), "{wait:?}");
+                let why = format!(
+                    " UTC: the last try's call to GitHub kept failing: the GitHub CLI failed: \
+                     {TLS_HANDSHAKE_TIMEOUT}"
+                );
+                assert!(wait.text.contains(&why), "{}", wait.text);
+                // It posted nothing: no reply, and no comment that marks the thread as tried
+                // (or the head as fixed).
+                assert!(f.calls("PullRequestUpdateComment").is_empty());
+                assert!(f.calls("ReplyToReviewThread").is_empty());
+                assert_eq!(f.head(), f.signed);
+
+                if ci {
+                    wait_for("the CI fix's comment", || f.ci_comments().len() == 1).await;
+                    let comments = f.ci_comments();
+                    assert!(
+                        comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                        "{comments:?}"
+                    );
+                } else {
+                    wait_for("the review round's comment", || f.summaries().len() == 1).await;
+                    let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                    assert!(
+                        summary.starts_with("Addressed review comments: 1 fixed, 0 declined"),
+                        "{summary}"
+                    );
+                    assert_eq!(tried_in(&summary), ["fix-initial"]);
+                    assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+                }
+                assert_ne!(f.head(), f.signed, "the later try pushed its fix");
+                assert_eq!(f.parent_and_readme(&f.head()).0, f.signed);
+                let progress = f.finish(run, true).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                assert!(
+                    progress.iter().any(|p| p.text.contains(GOES_ON)),
+                    "{progress:?}"
+                );
+                assert!(
+                    progress.iter().all(|p| !says_needs_person(&p.text)),
+                    "{progress:?}"
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #1588: GitHub's connection fails ("TLS handshake timeout") on the push of a review
+/// round's, or with `ci` of a CI fix's, checked work, also on each of the push's own tries, on
+/// each of the round's three tries: each later try pushes the work the first try kept, without
+/// running the model again. After the last, the step's card asks a person and says it was
+/// GitHub's connection, and so does the round's comment on the pull request. The round doesn't
+/// count as one of the pull request's rounds: its comment doesn't mark the thread as tried (or
+/// the head as fixed).
+#[test]
+fn a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_connection() {
+    with_fake_github(
+        "a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_connection",
+        true,
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                let before = f.push_without_github(PUSH_TLS_TIMEOUT).await;
+                let (ended_at, ended) = f.says_after(before, GITHUB_GAVE_UP).await;
+                f.push_fails(None);
+                assert_eq!(ended.waiting, Some(Waiting::Person), "{ended:?}");
+                let (needs, marker) = if ci {
+                    (
+                        format!("CI needs a person: `{JOB}`. {GITHUB_GAVE_UP}: "),
+                        "<!-- proofkin-ci-round:",
+                    )
+                } else {
+                    (
+                        format!("review comments need a person: {GITHUB_GAVE_UP}: "),
+                        "<!-- proofkin-review-round:",
+                    )
+                };
+                let report = ended.last_round.as_deref().unwrap_or_default();
+                assert!(report.starts_with(&needs), "{report}");
+                let comments = f.calls("PullRequestUpdateComment");
+                assert_eq!(comments.len(), 1, "{comments:?}");
+                let body = comments[0]["body"].as_str().unwrap();
+                let said = format!("{needs}git push failed: {PUSH_TLS_TIMEOUT}");
+                assert!(body.starts_with(&said), "{body}");
+                assert!(!body.contains(marker), "{body}");
+                let (_, asks) = f
+                    .says_after(ended_at, "you can ask for another round")
+                    .await;
+                assert_eq!(asks.waiting, Some(Waiting::Person), "{asks:?}");
+                assert!(asks.retry, "{asks:?}");
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                let seen = f.seen.lock().unwrap().clone();
+                let later = seen[before..].iter().filter(|p| p.text.contains(GOES_ON));
+                assert_eq!(later.count(), 2, "{seen:?}");
+                assert!(f.calls("ReplyToReviewThread").is_empty());
+                assert_eq!(f.head(), f.signed);
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #1588: GitHub's connection fails ("TLS handshake timeout") on the push of a review
+/// round's, or with `ci` of a CI fix's, checked fix, also on each of the push's own tries. The
+/// round's try is put off with the fix kept, and once GitHub answers again, the next try
+/// pushes that very fix, on the head the model worked on, without running the model again;
+/// then it replies to and resolves the thread (or comments on the fixed check).
+#[test]
+fn a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the_model() {
+    with_fake_github(
+        "a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the_model",
+        true,
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                let before = f.push_without_github(PUSH_TLS_TIMEOUT).await;
+                let (_, wait) = f
+                    .says_after(before, "waiting for GitHub: trying again at ")
+                    .await;
+                f.push_fails(None);
+                let why = format!("git push failed: {PUSH_TLS_TIMEOUT}");
+                assert!(wait.text.contains(&why), "{}", wait.text);
+                assert!(f.calls("PullRequestUpdateComment").is_empty());
+
+                let fixed = if ci {
+                    wait_for("the CI fix's comment", || f.ci_comments().len() == 1).await;
+                    let comments = f.ci_comments();
+                    assert!(
+                        comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                        "{comments:?}"
+                    );
+                    "valid CI fix 1"
+                } else {
+                    wait_for("the review round's comment", || f.summaries().len() == 1).await;
+                    let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                    assert!(
+                        summary.starts_with("Addressed review comments: 1 fixed, 0 declined"),
+                        "{summary}"
+                    );
+                    assert_eq!(tried_in(&summary), ["fix-initial"]);
+                    let replies = f.calls("ReplyToReviewThread");
+                    assert_eq!(replies.len(), 1, "{replies:?}");
+                    let reply = replies[0]["body"].as_str().unwrap();
+                    assert!(reply.starts_with(&format!("Fixed in `{}`: ", &f.head()[..7])));
+                    assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+                    "valid reviewed work"
+                };
+                let head = f.head();
+                assert_eq!(
+                    f.parent_and_readme(&head),
+                    (f.signed.clone(), fixed.to_owned())
+                );
+                let progress = f.finish(run, true).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                assert!(
+                    progress.iter().any(|p| p.text.contains(GOES_ON)),
+                    "{progress:?}"
+                );
+                assert!(
+                    progress.iter().all(|p| !says_needs_person(&p.text)),
+                    "{progress:?}"
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #1588: a review round pushes its model's fix of two threads and replies to the
+/// first, but GitHub's connection fails ("TLS handshake timeout") on its reply to the second,
+/// also on each of the reply's own tries. The round's try is put off with its work kept; the
+/// step takes the pushed head as its own, not as someone else's. Once GitHub answers again,
+/// the next try replies to and resolves the second thread, without running the model again
+/// or pushing again, and marks both threads as tried.
+#[test]
+fn a_round_whose_reply_github_failed_after_its_push_replies_to_the_rest_on_its_next_try() {
+    with_fake_gh(
+        "a_round_whose_reply_github_failed_after_its_push_replies_to_the_rest_on_its_next_try",
+        async |gh| {
+            let threads = vec![
+                thread("fix", "writer", "User"),
+                thread("second", "writer", "User"),
+            ];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            let run = f.start();
+            wait_for("the round's model at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let before = f.updates();
+            f.github_fails("ReplyToReviewThread:second", Some(TLS_HANDSHAKE_TIMEOUT));
+            f.reviewer.release_run.notify_one();
+            let (_, wait) = f
+                .says_after(before, "waiting for GitHub: trying again at ")
+                .await;
+            let pushed = f.head();
+            assert_ne!(pushed, f.signed, "the try pushed its fix before it stopped");
+            let why = format!(
+                "kept failing: couldn't reply to `README.md`: the GitHub CLI failed: \
+                 {TLS_HANDSHAKE_TIMEOUT}"
+            );
+            assert!(wait.text.contains(&why), "{}", wait.text);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            assert!(f.calls("PullRequestUpdateComment").is_empty());
+            f.github_fails("ReplyToReviewThread:second", None);
+
+            wait_for("the review round's comment", || f.summaries().len() == 1).await;
+            assert_eq!(f.head(), pushed, "no second push");
+            let replies = f.calls("ReplyToReviewThread");
+            let replied: Vec<&str> = replies
+                .iter()
+                .map(|reply| reply["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(replied, ["fix", "second"]);
+            for reply in &replies {
+                let body = reply["body"].as_str().unwrap();
+                assert!(body.starts_with(&format!("Fixed in `{}`: ", &pushed[..7])));
+            }
+            assert_eq!(
+                f.calls("ResolveReviewThread"),
+                [json!({"id": "fix"}), json!({"id": "second"})]
+            );
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(
+                summary.starts_with("Addressed review comments: 2 fixed, 0 declined"),
+                "{summary}"
+            );
+            assert_eq!(tried_in(&summary), ["fix-initial", "second-initial"]);
+            let progress = f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            assert!(
+                progress.iter().any(|p| p.text.contains(GOES_ON)),
+                "{progress:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("adopted head") && !says_needs_person(&p.text)),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1588: GitHub's connection keeps failing on a review round's read of the pull request
+/// after its model's checked fix, and the round waits for GitHub with the fix kept. Meanwhile
+/// someone else pushes to the branch. The kept fix, made on the old head, isn't pushed over
+/// theirs: the next try drops it and runs the model again on the new head, and pushes that fix
+/// on top of it.
+#[test]
+fn a_kept_fix_whose_head_moved_before_its_push_is_made_again_on_the_new_head() {
+    with_fake_gh(
+        "a_kept_fix_whose_head_moved_before_its_push_is_made_again_on_the_new_head",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            let before = f.try_without_github(1).await;
+            f.put_off_after(before).await;
+            let moved = f.merge_main_as_contributor();
+            f.github_fails("PullRequestState", None);
+
+            wait_for("the model's run on the new head", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            f.reviewer.release_run.notify_one();
+            wait_for("the review round's comment", || f.summaries().len() == 1).await;
+            let head = f.head();
+            assert_eq!(
+                f.parent_and_readme(&head),
+                (moved, "valid reviewed work".to_owned())
+            );
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(
+                summary.starts_with("Addressed review comments: 1 fixed, 0 declined"),
+                "{summary}"
+            );
+            assert_eq!(tried_in(&summary), ["fix-initial"]);
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            let progress = f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(
+                progress.iter().all(|p| !p.text.contains(GOES_ON)),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1588: a review round pushes its model's fix, but GitHub's connection fails ("TLS
+/// handshake timeout") on its reply to the thread on each of the round's three tries; the
+/// later tries neither run the model nor push again. Once the tries ran out, the step asks a
+/// person and says it was GitHub's connection, and the round, which pushed its fix, counts as
+/// one of the pull request's rounds: its comment names the pushed commit and marks the thread
+/// as tried.
+#[test]
+fn a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threads_tried() {
+    with_fake_gh(
+        "a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threads_tried",
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the round's model at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let before = f.updates();
+            f.github_fails("ReplyToReviewThread", Some(TLS_HANDSHAKE_TIMEOUT));
+            f.reviewer.release_run.notify_one();
+            let (_, ended) = f.says_after(before, GITHUB_GAVE_UP).await;
+            f.github_fails("ReplyToReviewThread", None);
+            assert_eq!(ended.waiting, Some(Waiting::Person), "{ended:?}");
+            let summaries = f.summaries();
+            assert_eq!(summaries.len(), 1, "{summaries:?}");
+            let summary = summaries[0]["body"].as_str().unwrap();
+            let said = format!(
+                "review comments need a person: {GITHUB_GAVE_UP}: couldn't reply to \
+                 `README.md`: the GitHub CLI failed: {TLS_HANDSHAKE_TIMEOUT}"
+            );
+            assert!(summary.starts_with(&said), "{summary}");
+            assert_eq!(tried_in(summary), ["fix-initial"]);
+            let head = f.head();
+            let pushed = format!("Based on commit `{}`. Pushed commit `{head}`.", f.signed);
+            assert!(summary.contains(&pushed), "{summary}");
+            assert_eq!(
+                f.parent_and_readme(&head),
+                (f.signed.clone(), "valid reviewed work".to_owned())
+            );
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            let seen = f.seen.lock().unwrap().clone();
+            let later = seen[before..].iter().filter(|p| p.text.contains(GOES_ON));
+            assert_eq!(later.count(), 2, "{seen:?}");
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1588: a refused sign-in or permission isn't GitHub's connection, and a person must
+/// fix it. When GitHub refuses the worker's token on a review round's read of the pull request
+/// after its model's work, or a permission on a CI fix's, the call isn't made again and the
+/// round isn't put off: it asks a person at once. Its comment marks its thread as tried (or
+/// its head as fixed), so no later round takes it up by itself.
+#[test]
+fn a_round_whose_sign_in_or_permission_github_refuses_asks_a_person_at_once() {
+    with_fake_gh(
+        "a_round_whose_sign_in_or_permission_github_refuses_asks_a_person_at_once",
+        async |gh| {
+            let signed_out = "HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry \
+                              authenticating with:  gh auth login";
+            let not_allowed =
+                "GraphQL: Resource not accessible by integration (repository.pullRequest)";
+            for (ci, refused) in [(false, signed_out), (true, not_allowed)] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                wait_for("the round's model at work", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == 1
+                })
+                .await;
+                let before = f.updates();
+                f.github_fails("PullRequestState", Some(refused));
+                f.reviewer.release_run.notify_one();
+                let (asks, needs) = if ci {
+                    let asks = format!("CI needs a person: `{JOB}`");
+                    let needs = format!("{asks}. ");
+                    (asks, needs)
+                } else {
+                    let needs = "review comments need a person: ".to_owned();
+                    (needs.clone(), needs)
+                };
+                let (_, ended) = f.says_after(before, &asks).await;
+                f.github_fails("PullRequestState", None);
+                assert_eq!(ended.waiting, Some(Waiting::Person), "{ended:?}");
+                let body = if ci {
+                    let comments = f.ci_comments();
+                    assert_eq!(comments.len(), 1, "{comments:?}");
+                    comments[0].clone()
+                } else {
+                    let summaries = f.summaries();
+                    assert_eq!(summaries.len(), 1, "{summaries:?}");
+                    let summary = summaries[0]["body"].as_str().unwrap().to_owned();
+                    assert_eq!(tried_in(&summary), ["fix-initial"]);
+                    summary
+                };
+                let first = refused.lines().next().unwrap();
+                let said = format!("{needs}the GitHub CLI failed: {first}");
+                assert!(body.starts_with(&said), "{body}");
+                f.wait_polls(3).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+                let seen = f.seen.lock().unwrap().clone();
+                assert!(
+                    seen[before..]
+                        .iter()
+                        .all(|p| !p.text.contains("trying again")),
+                    "{seen:?}"
+                );
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #1588: a review round's model does its work, then its provider fails the run in
+/// words like those of GitHub's connection that fails for a moment ("connection reset by
+/// peer"), on both of the round's attempts. That isn't GitHub's connection: the round doesn't
+/// wait for GitHub or run its model again, but asks a person at once, as before, and its
+/// comment marks its thread as tried.
+#[test]
+fn a_model_that_fails_in_words_like_githubs_asks_a_person_without_waiting_for_github() {
+    with_fake_gh(
+        "a_model_that_fails_in_words_like_githubs_asks_a_person_without_waiting_for_github",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ModelConnectionReset, threads).await;
+            let run = f.start();
+            wait_for("the review round's comment", || f.summaries().len() == 1).await;
+            let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            let said = format!("review comments need a person: {MODEL_CONNECTION_RESET}");
+            assert!(summary.starts_with(&said), "{summary}");
+            assert_eq!(tried_in(&summary), ["fix-initial"]);
+            f.wait_polls(3).await;
+            let runs = f.reviewer.calls.load(Ordering::SeqCst);
+            assert_eq!(runs, 2, "the round's two attempts, and no later try");
+            let progress = f.finish(run, true).await;
+            let waited = |p: &Progress| {
+                p.text.contains("waiting for GitHub: ")
+                    || p.text.contains("GitHub's connection kept failing")
+            };
+            assert!(!progress.iter().any(waited), "{progress:?}");
+            f.shutdown().await;
         },
     );
 }

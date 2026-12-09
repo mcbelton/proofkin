@@ -2,6 +2,7 @@
 //! calls made with the same account.
 
 use super::*;
+use crate::github::secondary_rate_limit;
 
 /// GitHub's GraphQL API (the GitHub CLI; a fake in tests).
 #[async_trait]
@@ -57,20 +58,6 @@ impl std::fmt::Display for RateLimited {
 }
 
 impl std::error::Error for RateLimited {}
-
-/// Whether GitHub's `said` is about one of its secondary rate limits: something "was
-/// submitted too quickly", "a secondary rate limit", or in its older words "an abuse
-/// detection mechanism".
-fn secondary_rate_limit(said: &str) -> bool {
-    let said = said.to_lowercase();
-    [
-        "submitted too quickly",
-        "secondary rate limit",
-        "abuse detection",
-    ]
-    .iter()
-    .any(|words| said.contains(words))
-}
 
 impl Reply {
     pub fn from_value(v: Value) -> Reply {
@@ -199,9 +186,10 @@ impl Api for GhApi {
 /// as GitHub may have carried it out. A secondary rate limit is no server error: it fails
 /// at once with [`RateLimited`], saying how long GitHub asked to wait.
 fn retry_pause(query: &str, error: &str, attempt: u32) -> Option<Duration> {
-    let transient = ["HTTP 502", "HTTP 503", "HTTP 504"]
-        .iter()
-        .any(|code| error.contains(code));
+    let transient = matches!(
+        crate::github::Transient::of(error),
+        Some(crate::github::Transient::Server(_))
+    );
     (transient && attempt < 2 && !query.trim_start().starts_with("mutation"))
         .then(|| Duration::from_secs(u64::from(attempt) + 1))
 }

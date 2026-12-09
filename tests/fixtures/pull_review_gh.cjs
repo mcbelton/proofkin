@@ -17,6 +17,12 @@ const pullState = (prior) => prior.some((call) => call.op === "Merged" && call.v
 // push and pass subsequent pushes (and all other commands) to real git.
 if (args[0] === "-C") {
   const ref = `refs/heads/${state.branch}`;
+  // While `state.pushFails` holds git's words, each push of the branch fails with them, as when
+  // GitHub's connection fails (#1588).
+  if (state.pushFails && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+    fs.writeSync(2, state.pushFails + String.fromCharCode(10));
+    process.exit(128);
+  }
   if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
     const attempts = path.join(__dirname, "pushes");
     const first = !fs.existsSync(attempts);
@@ -481,6 +487,25 @@ const comments = (thread) => {
     : [...thread.comments, ...replies];
 };
 const known = (id) => threads.find((thread) => thread.id === id);
+
+// The worker's calls of each operation `state.tlsTimeouts` names fail that many times first, as
+// when GitHub's connection fails for a moment (#1588).
+const timedOut = prior.filter((c) => c.op === "TlsHandshakeTimeout" && c.variables.op === op).length;
+if (!boss && timedOut < (state.tlsTimeouts?.[op] ?? 0)) {
+  record({ op: "TlsHandshakeTimeout", variables: { op } });
+  fs.writeSync(2, `Post "https://api.github.com/graphql": net/http: TLS handshake timeout${String.fromCharCode(10)}`);
+  process.exit(1);
+}
+// While `state.githubFails` names an operation, or an operation on one node as
+// "ReplyToReviewThread:<thread id>", each of the worker's calls of it fails, the GitHub CLI saying
+// what it gives: GitHub's connection that keeps failing, or a refused sign-in (#1588).
+const fails = boss ? undefined
+  : state.githubFails?.[op] ?? state.githubFails?.[`${op}:${variables.id}`];
+if (fails) {
+  record({ op: "GithubFailed", variables: { op, said: fails } });
+  fs.writeSync(2, fails + String.fromCharCode(10));
+  process.exit(1);
+}
 
 switch (op) {
   case "OpenedFrom":

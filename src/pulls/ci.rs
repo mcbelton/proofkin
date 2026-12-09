@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
-use crate::github::{GithubCredentials, Repo, gh_program};
+use crate::github::{GithubCredentials, Repeat, Repo, gh_program, retry_transient};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::tracker::{Api, GhApi};
 
@@ -869,8 +869,8 @@ impl FailedCheck {
         let (run, _) = self.job.context("this check has no GitHub Actions run")?;
         let api = GhApi::new(creds.clone());
         let slug = &repo.slug;
-        let attempt = api
-            .rest("GET", &format!("repos/{slug}/actions/runs/{run}"), None)
+        let run_path = format!("repos/{slug}/actions/runs/{run}");
+        let attempt = retry_transient(Repeat::Safe, || api.rest("GET", &run_path, None))
             .await
             .context("reading the failed job's run")?["run_attempt"]
             .as_u64()
@@ -878,13 +878,10 @@ impl FailedCheck {
         if attempt > 1 {
             return Ok(None);
         }
-        api.rest(
-            "POST",
-            &format!("repos/{slug}/actions/runs/{run}/rerun-failed-jobs"),
-            None,
-        )
-        .await
-        .context("re-running the failed jobs")?;
+        let rerun_path = format!("{run_path}/rerun-failed-jobs");
+        retry_transient(Repeat::IfUnsent, || api.rest("POST", &rerun_path, None))
+            .await
+            .context("re-running the failed jobs")?;
         Ok(Some(CiRerun { job: self.job, why }))
     }
 

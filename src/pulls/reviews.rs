@@ -88,7 +88,7 @@ impl ReviewThreads {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewThread {
     pub(crate) id: String,
@@ -145,9 +145,37 @@ impl ReviewThread {
             && last.body.trim_end().ends_with(REPLY_MARKER))
         .then_some(last)
     }
+
+    /// What became of this thread, as GitHub reports it now, since a round read it as
+    /// `before` (#1588). GitHub may also have marked it outdated, or moved its line, since.
+    pub(crate) fn since(&self, before: &ReviewThread) -> Since {
+        if self.id != before.id {
+            return Since::Changed;
+        }
+        match self.comments.strip_prefix(before.comments.as_slice()) {
+            Some([]) => Since::Unchanged,
+            Some([reply])
+                if self.latest_from_worker && reply.body.trim_end().ends_with(REPLY_MARKER) =>
+            {
+                Since::Replied
+            }
+            _ => Since::Changed,
+        }
+    }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// What became of a review thread since a round read it ([`ReviewThread::since`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Since {
+    /// Nothing: no comment came after.
+    Unchanged,
+    /// This agent replied to it, and nothing else came after.
+    Replied,
+    /// Someone commented on it, or its comments aren't those the round read.
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Author {
     login: String,
     #[serde(rename = "__typename")]
@@ -182,7 +210,7 @@ impl Author {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewComment {
     id: String,
@@ -203,7 +231,7 @@ impl ReviewComment {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct CommitId {
     oid: String,
 }
@@ -701,6 +729,32 @@ impl MaintenanceRounds {
         self.review_retries.entry(review_key(threads)).or_default()
     }
 
+    /// The threads of a review round that replied to some of them before its try stopped
+    /// (#1588), as it read them when it began: its next try goes on with them before any other
+    /// round, though its replies took them out of the threads that wait for one.
+    pub(crate) fn kept_threads(&self) -> Option<Vec<ReviewThread>> {
+        let kept = self
+            .review_retries
+            .values()
+            .filter_map(|retry| retry.kept.as_ref())
+            .find(|kept| kept.replied())?;
+        Some(
+            kept.replies
+                .iter()
+                .map(|reply| reply.thread.clone())
+                .collect(),
+        )
+    }
+
+    /// Whether `head` is the commit of a review round whose try stopped after its push, or
+    /// whose push GitHub took though its answer was lost (#1588): this step's own push.
+    pub(crate) fn kept_push(&self, head: &str) -> bool {
+        self.review_retries
+            .values()
+            .filter_map(|retry| retry.kept.as_ref())
+            .any(|kept| kept.commit.as_deref() == Some(head))
+    }
+
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
         // Before replies were marked, a reply followed the comment the round tried.
         self.tried.contains(thread.latest())
@@ -1066,6 +1120,179 @@ mod tests {
         );
         // Held threads stay unresolved: the pull request waits for a person.
         assert_eq!(reviews.unresolved, 8);
+    }
+
+    /// Issue #1588: a later try of a review round tells what became of each of its threads
+    /// since the round read it: nothing (GitHub may have marked it outdated after the round's
+    /// push), only this agent's reply (one GitHub took though its answer was lost), or a
+    /// change: someone's comment, an edit, or a comment of this agent's that isn't a reply.
+    #[test]
+    fn a_rounds_later_try_tells_its_own_reply_from_anything_else_on_a_thread() {
+        let before = thread_by("fix", &[Some("writer")]);
+        let mut outdated = before.clone();
+        outdated.is_outdated = true;
+        outdated.line = None;
+        assert_eq!(outdated.since(&before), Since::Unchanged);
+
+        let mut replied = before.clone();
+        let reply = format!("Fixed in `abc1234`: Done.\n\n{REPLY_MARKER}");
+        replied.comments.push(comment(Some("Worker"), &reply));
+        replied.latest_from_worker = true;
+        assert_eq!(replied.since(&before), Since::Replied);
+
+        let mut answered = replied.clone();
+        answered
+            .comments
+            .push(comment(Some("writer"), "Not quite."));
+        answered.latest_from_worker = false;
+        let mut unmarked = before.clone();
+        unmarked
+            .comments
+            .push(comment(Some("Worker"), "Looking at it."));
+        unmarked.latest_from_worker = true;
+        let mut edited = before.clone();
+        edited.comments[0].body = "Change that line instead.".to_owned();
+        let other = thread_by("other", &[Some("writer")]);
+        for changed in [answered, unmarked, edited, other] {
+            assert_eq!(changed.since(&before), Since::Changed, "{changed:?}");
+        }
+    }
+
+    /// Issue #1588: the round whose try stopped after it replied to some of its threads goes
+    /// on with all of them first, as it read them, and its pushed commit is this step's own.
+    /// Without a reply, its threads are found as they wait; once it ends, nothing is kept.
+    /// A round that fixed none but replied goes on only while the head has the one it read.
+    #[test]
+    fn the_round_that_replied_before_its_try_stopped_goes_on_with_its_threads_first() {
+        use crate::llm::Access;
+        use crate::pulls::maintenance::{KeptOn, KeptReply, KeptRound};
+
+        let (head, commit) = ("a".repeat(40), "b".repeat(40));
+        let fix = thread_by("fix", &[Some("writer")]);
+        let second = thread_by("second", &[Some("maintainer")]);
+        let kept = |commit: Option<&str>, replied: bool| KeptRound {
+            head: head.clone(),
+            check: None,
+            merged: None,
+            commit: commit.map(str::to_owned),
+            pushed: commit.is_some(),
+            access: Access::Full,
+            status: String::new(),
+            report: String::new(),
+            replies: [&fix, &second]
+                .into_iter()
+                .map(|thread| KeptReply {
+                    thread: thread.clone(),
+                    body: "Done.".to_owned(),
+                    resolve: true,
+                    replied: replied && thread.id == "fix",
+                    resolved: false,
+                    answered: false,
+                })
+                .collect(),
+        };
+        let mut rounds = MaintenanceRounds::default();
+        rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), false));
+        assert_eq!(rounds.kept_threads(), None);
+        assert!(rounds.kept_push(&commit) && !rounds.kept_push(&head));
+
+        rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), true));
+        assert_eq!(
+            rounds.kept_threads(),
+            Some(vec![fix.clone(), second.clone()])
+        );
+        rounds.start(&[&fix, &second]);
+        assert_eq!(rounds.kept_threads(), None);
+        assert!(!rounds.kept_push(&commit));
+
+        let mut declined = kept(None, true);
+        assert_eq!(declined.on_head(&head), KeptOn::GoesOn);
+        assert_eq!(declined.on_head(&commit), KeptOn::Has(head.clone()));
+    }
+
+    /// Issue #1588: a review round's later try matches its replies with its threads as GitHub
+    /// reports them now. Its reply that GitHub took, though the answer was lost, counts as made.
+    /// The thread it replied to but couldn't resolve stays open once someone answered the reply
+    /// or resolved the thread meanwhile. A thread it hasn't replied to that changed, or is no
+    /// longer open, ends the try.
+    #[test]
+    fn a_rounds_later_try_leaves_open_a_thread_someone_answered_after_its_reply() {
+        use crate::llm::Access;
+        use crate::pulls::maintenance::{KeptReply, KeptRound};
+
+        let fix = thread_by("fix", &[Some("writer")]);
+        let second = thread_by("second", &[Some("writer")]);
+        let body = "Fixed in `abc1234`: Done.";
+        let with_reply = |thread: &ReviewThread| {
+            let mut replied = thread.clone();
+            let reply = format!("{body}\n\n{REPLY_MARKER}");
+            replied.comments.push(comment(Some("Worker"), &reply));
+            replied.latest_from_worker = true;
+            replied
+        };
+        let mut answered = with_reply(&fix);
+        answered
+            .comments
+            .push(comment(Some("writer"), "Not quite."));
+        answered.latest_from_worker = false;
+        let mut changed = second.clone();
+        changed
+            .comments
+            .push(comment(Some("writer"), "Also this line."));
+        // The try replied to `fix`, then couldn't resolve it; `second` waits for its reply.
+        let match_with = |now: Vec<ReviewThread>| {
+            let mut kept = KeptRound {
+                head: "a".repeat(40),
+                check: None,
+                merged: None,
+                commit: Some("b".repeat(40)),
+                pushed: true,
+                access: Access::Full,
+                status: String::new(),
+                report: String::new(),
+                replies: [&fix, &second]
+                    .into_iter()
+                    .map(|thread| KeptReply {
+                        thread: thread.clone(),
+                        body: body.to_owned(),
+                        resolve: true,
+                        replied: thread.id == "fix",
+                        resolved: false,
+                        answered: false,
+                    })
+                    .collect(),
+            };
+            let (replied, candidates): (Vec<_>, Vec<_>) = now
+                .into_iter()
+                .partition(|thread| thread.latest_from_worker);
+            let now = ReviewThreads {
+                candidates,
+                replied,
+                ..ReviewThreads::default()
+            };
+            kept.match_threads(&now).map(|()| {
+                kept.replies
+                    .iter()
+                    .map(|reply| (reply.replied, reply.resolves()))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let to_do = match_with(vec![with_reply(&fix), second.clone()]).unwrap();
+        assert_eq!(to_do, [(true, true), (false, true)]);
+        let taken = match_with(vec![with_reply(&fix), with_reply(&second)]).unwrap();
+        assert_eq!(taken, [(true, true), (true, true)]);
+        for now in [vec![answered, second.clone()], vec![second.clone()]] {
+            let left_open = match_with(now).unwrap();
+            assert_eq!(left_open, [(true, false), (false, true)]);
+        }
+        for now in [vec![with_reply(&fix), changed], vec![with_reply(&fix)]] {
+            let error = match_with(now).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "the threads changed while the model was addressing them"
+            );
+        }
     }
 
     #[test]
