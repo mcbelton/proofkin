@@ -199,7 +199,7 @@ function workiqTurnNode(turn, announce = false) {
     const step = el("p", { class: "ask-step muted small", role: "status" });
     const partial = el("div", { class: "result ask-partial", tabindex: "0" });
     const stop = el("button", {
-      type: "button", class: "btn small", "aria-label": "Stop this question",
+      type: "button", class: "btn small",
       onclick: () => stopWorkiqAsk(turn),
     }, icon(ICONS.stop), el("span", { text: "Stop" }));
     node.append(
@@ -221,7 +221,7 @@ function workiqTurnNode(turn, announce = false) {
     node.append(
       el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }),
       el("div", { class: "task-actions" }, el("button", {
-        type: "button", class: "btn small", "aria-label": "Ask this question again",
+        type: "button", class: "btn small", title: "Ask this question again",
         onclick: () => retryWorkiqAsk(turn),
       }, "Try again")));
   }
@@ -244,6 +244,8 @@ function showWorkiqProgress(turn) {
   const label = turn.stopping ? "Stopping…" : "Stop";
   const span = view.stop.querySelector("span");
   if (span.textContent !== label) span.textContent = label;
+  // Named with what it says first.
+  view.stop.setAttribute("aria-label", turn.stopping ? "Stopping this question" : "Stop this question");
 }
 
 /** Shows a question at once, clears the box and asks Microsoft 365. The ask runs as a task;
@@ -420,7 +422,7 @@ function renderChatAsk() {
     ? `Send only your question to ${chosen.name}. See Tasks for the reply.${pick.valid ? "" : " Choose an available model and reasoning level."}`
     : key ? "This responder is unavailable. Reconnect it or choose another responder."
       : "Choose one responder. The question is not sent to your chat conversations.";
-  if (note.textContent !== audience) note.textContent = audience;
+  if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
 }
 
 function updateChatQuestion(typing = false) {
@@ -536,7 +538,8 @@ function updateChatAudience() {
       ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable.length ? ` Unavailable: ${unavailable.map(chatName).join(", ")}. All recipients must be available to send.` : ""}`
       : "Private: choose who can see this message. No recipients selected.";
   const note = $("#chat-audience");
-  if (note.textContent !== audience) note.textContent = audience;
+  // Each peer's name whole on one line (m365-meeting-notes, never m365- / meeting-notes; #1676).
+  if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
   $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && !canSend);
 }
 

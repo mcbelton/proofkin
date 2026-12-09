@@ -76,10 +76,11 @@ const values = () => part("#move-to").children.map((o) => o.attrs.value);
 const submit = () => page.submitMove({ preventDefault() {} });
 
 (async () => {
-  // A plan's card: its steps that haven't ended, the running one stopping first.
+  // A plan's card: its steps that haven't ended, the running one stopping first. Its name
+  // starts with what it says.
   const plan = page.movePlanButton(3, [running, waiting, ended]);
   assert.equal(plan.textContent, "Move to…");
-  assert.equal(plan.attrs["aria-label"], "Move plan 3's steps to another peer or squad");
+  assert.equal(plan.attrs["aria-label"], "Move to another peer or squad: plan 3's steps");
   plan.listeners.click({ currentTarget: plan });
   assert.equal(part("#move-dialog").open, true);
   assert.equal(part("#move-h").textContent, "Move plan 3's steps");
@@ -103,6 +104,7 @@ const submit = () => page.submitMove({ preventDefault() {} });
   const worker = page.state.peers[0];
   const peer = page.movePeerStepsButton(worker);
   assert.equal(peer.textContent, "Move its steps to…");
+  assert.equal(peer.attrs["aria-label"], "Move its steps to another peer or squad: worker's plan steps");
   assert.equal(peer.attrs.title,
     "Send the 2 plan steps on worker to another peer or squad; running ones stop there first");
   peer.listeners.click({ currentTarget: peer });

@@ -42,8 +42,13 @@ function render(tasks) {
   const signoff = tasks.find((t) => t.step === "review");
   const plan = planNode(fix.plan, tasks);
   const card = (task) => find(plan, (n) => n.attrs["data-task"] === task.id);
-  const chip = (task) => find(plan, (n) => n.attrs["aria-label"]?.startsWith(`Step ${task.step}: `));
+  const chip = (task) => find(plan, (n) => hasClass(n, "step-chip") && byClass(n, "mono")?.textContent === task.step);
   return { plan, fix: card(fix), signoff: card(signoff), fixChip: chip(fix), signoffChip: chip(signoff) };
+}
+/// Chip `c` is named with what it shows first: its step, its peer and its review's words.
+function namedAsShown(c) {
+  const shown = ["mono", "chip-who", "chip-review"].map((k) => byClass(c, k)?.textContent).filter(Boolean).join(", ");
+  assert.ok(c.attrs["aria-label"].startsWith(shown), `"${c.attrs["aria-label"]}" starts with "${shown}"`);
 }
 
 const { plan, fix, signoff, fixChip, signoffChip } = render(whileRedoing);
@@ -68,6 +73,7 @@ assert.equal(byClass(plan, "plan-bar").attrs["aria-valuetext"], "0 of 2 steps do
 assert.equal(byClass(fixChip, "chip-review").textContent, redo);
 assert.equal(byClass(signoffChip, "chip-review").textContent, `Waiting · ${waiting}`);
 assert.doesNotMatch(signoffChip.attrs["aria-label"], /Running/i);
+for (const c of [fixChip, signoffChip]) namedAsShown(c);
 
 const again = render(askedAgain);
 assert.equal(byClass(again.signoff, "status").textContent, "Waiting for you");
@@ -77,4 +83,5 @@ assert.equal(byClass(again.fix, "evidence").textContent, "Signed ✓");
 assert.equal(find(again.fix, (n) => n.tag === "summary").textContent, "Result");
 assert.match(byClass(again.fix, "result").textContent, /changed it/);
 assert.equal(byClass(again.fixChip, "chip-review"), undefined);
+for (const c of [again.fixChip, again.signoffChip]) namedAsShown(c);
 console.log("ok: the plan card separates a review redo from its waiting sign-off");

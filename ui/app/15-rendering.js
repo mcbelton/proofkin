@@ -28,6 +28,7 @@ function renderMe() {
   const idChip = $("#me-id");
   idChip.textContent = me.short;
   idChip.title = `Endpoint id ${me.id} (click to copy)`;
+  idChip.setAttribute("aria-label", `${me.short}: copy endpoint id`);
   $("#ticket").textContent = me.ticket;
 
   const pill = $("#net-status");
@@ -51,19 +52,21 @@ function renderMe() {
   fact("Network", me.network === "local" ? "Local (direct IPs)" : "Internet");
   list("#facts-access")("Web UI", webUiAccess(me));
   const serviceProfile = me.profile.startsWith("-") ? `--profile=${me.profile}` : `--profile ${me.profile}`;
+  // Each word of a command whole on one line, as the Settings page's other commands (#1676).
   fact("Start at sign-in", me.service
     ? "The sign-in service runs this agent and restarts it after a failure."
     : me.service_configured
       ? el("span", {}, "Set up, but this copy was started by hand. Check it with ",
-        el("code", { text: `proofkin service status ${serviceProfile}` }), ".")
+        el("code", {}, ...wholeWords(`proofkin service status ${serviceProfile}`)), ".")
       : el("span", {}, "Not set up. To start at sign-in and restart after a failure, run ",
-        el("code", { text: `proofkin service install ${serviceProfile} -- --ui` }),
+        el("code", {}, ...wholeWords(`proofkin service install ${serviceProfile} -- --ui`)),
         " here, with your usual start options after --."));
   fact("Work from peers", el("div", { class: "row-actions" },
     el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
     el("button", {
       id: "pause-agent", type: "button", class: "btn small", disabled: savingPause,
-      "aria-label": me.standby ? "Bring this agent online" : me.paused ? "Resume this agent" : "Pause this agent",
+      // While it saves, it is named as it says (Saving…).
+      "aria-label": savingPause ? null : me.standby ? "Bring this agent online" : me.paused ? "Resume this agent" : "Pause this agent",
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
     }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
@@ -199,7 +202,7 @@ function webUiAccess(me) {
       el("span", { class: "muted small", text: how(host) }),
       el("button", {
         type: "button", class: "btn small danger", disabled: removingUiHost !== null,
-        "aria-label": `Remove host ${host}`,
+        "aria-label": `${removingUiHost === host ? "Removing" : "Remove"} host ${host}`,
         title: "Stop the web UI answering at this host name",
         onclick: () => removeUiHost(host),
       }, removingUiHost === host ? "Removing…" : "Remove")))),
@@ -417,14 +420,16 @@ const peerPausePending = new Set();
 
 function peerPauseButton(peer, connected) {
   const action = peer.paused ? "Resume" : "Pause";
+  const pending = peerPausePending.has(peer.id);
   return el("button", {
     id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
-    type: "button", class: "btn small", disabled: peerPausePending.has(peer.id),
-    "aria-label": `${action} ${peer.name} for this agent`,
+    type: "button", class: "btn small", disabled: pending,
+    // While it saves, it is named as it says (Saving…).
+    "aria-label": pending ? null : `${action} ${peer.name} for this agent`,
     title: peer.paused ? "Send this peer new work again if its owner allows it"
       : "Only stops this boss from sending it new work. The peer isn't told, and its own availability doesn't change.",
     onclick: (event) => changePeerPause(peer, event.currentTarget.id),
-  }, peerPausePending.has(peer.id) ? "Saving…" : action);
+  }, pending ? "Saving…" : action);
 }
 
 async function changePeerPause(peer, buttonId) {
@@ -457,7 +462,8 @@ function availabilityMenu({ name, key, route, availability, paused, offline, dis
     : setAvailability({ name, key, route, availability, render, refresh }, choice);
   return el("div", { class: "availability-control" },
     menuButton({
-      id: key, label: pending ? "Saving…" : "Availability", ariaLabel: `Availability for ${name}`,
+      id: key, label: pending ? "Saving…" : "Availability",
+      ariaLabel: `${pending ? "Saving availability" : "Availability"} for ${name}`,
       title: "Keep it online, pause its new work, or take it offline", disabled: pending || disabled,
       items: [
         { text: "Online", hint: "Takes new work", checked: current === "online", onclick: choose("online") },
@@ -531,7 +537,7 @@ function peerDescription(p) {
     el("span", { class: long && !open ? "peer-desc-text clamped" : "peer-desc-text", text: p.role }),
     long ? el("button", {
       type: "button", id, class: "btn link small", "aria-expanded": String(open),
-      "aria-label": open ? `Show less of ${p.name}'s description` : `Show all of ${p.name}'s description`,
+      "aria-label": `Show ${open ? "less" : "more"} of ${p.name}'s description`,
       onclick: () => {
         if (open) peerDescriptionsOpen.delete(p.id);
         else peerDescriptionsOpen.add(p.id);

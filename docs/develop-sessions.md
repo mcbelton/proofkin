@@ -7,8 +7,10 @@ the list that shows them, and the API the list reads them through.
 
 The Develop tab lists its sessions beside the conversation, in at most a quarter of its room
 (180 to 280 px), so the conversation takes most of the pane; when the conversation has little
-room (a narrow window, or wide side panes), the list moves above it. **New session** heads
-the list. Pinned sessions come first, then the latest active. Each session shows:
+room (a narrow window, or wide side panes), the list moves above it. The list and the
+conversation share the tab's height, each scrolling in itself, so under a tall message box
+neither spills over it. **New session** heads the list. Pinned sessions come first, then the
+latest active. Each session shows:
 
 - its title, the lead's summary or yours: click it to open the session;
 - its folder (and the peer its lead runs on, if any) and when it was last active;

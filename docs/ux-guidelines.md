@@ -82,11 +82,18 @@ its definition of done.
 - Names in running text (a step's, a peer's, `acme/app`) never wrap at their hyphen or
   slash: build such text with `wholeWords(text)` (ui/app/10-core.js), which puts each word
   with a hyphen or a slash in a `.whole-word` span that doesn't wrap. Task titles, what a
-  step waits for, its progress and the conversation's notices do (#1395). Don't cut a name
-  with an ellipsis: a step chip shows its whole name and peer, the peer on a line of its own
-  under the name where the column is narrow.
+  step waits for, its progress, the conversation's notices and the line under the message
+  box that says who sees a message do (#1395, #1676). So does each word of a command in
+  running text (`pull-requests`, `--profile`, the profile's name), which still copies as
+  typed: a renderer builds its `code` with `wholeWords`, and the Settings page's own commands
+  in ui/index.html get theirs as the page loads (`settingsCommands` in ui/settings.js). In
+  ui/index.html's own text, put such a word in a `.whole-word` span (`never-approve`); never
+  write a non-breaking hyphen instead. Don't cut a name with an ellipsis: a step chip shows
+  its whole name and peer, the peer on a line of its own under the name where the column is
+  narrow.
 - The top bar wraps: in a window too narrow for all of it, what doesn't fit goes on a
-  second line, the theme switch at its end.
+  second line, the theme switch at its end. Its buttons sit in the middle of their line, as
+  the theme switch does, so they share its buttons' baseline (#1676).
 
 ## Design tokens
 
@@ -128,7 +135,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   every agent's web UI and a name can't copy it; a chat message's avatar is the key it came
   from. The shape says what it is: circles for agents, hexagons for digital workers and
   factory agents, rounded squares for squads. It is decorative (`aria-hidden`): the name is
-  always beside it, and presence is also said in words. Never an image from a peer.
+  always beside it, and presence is also said in words. Its presence dot sits in its corner;
+  a small avatar's (18 px) stays inside its box. Never an image from a peer.
 - **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
   a line saying what they do (a peer's or digital worker's **Availability**). The button
   names the setting, not its value; the menu checks the current choice, disables the ones
@@ -143,6 +151,11 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
+- **Switches of radios** (`role="radiogroup"`: the message box's Chat, Run task, Plan and
+  Develop, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
+  `aria-checked` and the one tab stop on the group's own radios only, never on whatever else
+  carries the same data attribute: the message box keeps its mode in `data-mode` for its
+  layout, and a form's role allows no `aria-checked` (#1676).
 - **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, drawn
   from the plan view's layout (`ui/plan-layout.js`) at 100% and never shrunk (no text under
   12 px, nothing cut; a long plan scrolls, and zoom never goes below 100%). A focusable card
@@ -153,11 +166,15 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   runs, its attempt, for how long and what it is doing now; how long it took; why it failed;
   or what it waits for. Hovering (after a moment) or focusing a card shows its whole task
   under it: the pointer can move onto it, and Escape hides it without closing the dialog; the
-  card's `desc` says it to screen readers, so the tip is `aria-hidden`. A plan of
+  card's `desc` says it to screen readers as its `aria-describedby` (the `desc` itself is
+  `aria-hidden`, so it isn't read as part of what the card shows), so the tip is
+  `aria-hidden`. A plan of
   several parts has a header per part, a `role="button"` with `aria-expanded` that folds it.
   Tab goes through each part's header and its steps in plan order, and the arrow keys follow
-  the arrows across wrapped rows. Each card's accessible name says its kind, who runs it and
-  its status in words. Arrows carry no labels: the legend says what each line means. It
+  the arrows across wrapped rows. Each card's accessible name says its lines as drawn (its
+  name, what it does, its kind and who runs it, its status in words), then what only its
+  arrows and links show; a part header's and a link's start with their lines too. Arrows
+  carry no labels: the legend says what each line means. It
   always has a legend and a **Table** view of the same steps and links: the legend in short
   (the arrows and the statuses) on one line under the toolbar while it fits, and in full behind
   **How to read this**, a disclosure button of the toolbar (`aria-expanded`, `aria-controls`),
@@ -190,7 +207,9 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   dialog's body instead. The drawing's canvas is as tall as the drawing (and the tip under a
   card, while it shows), up to that height, where it scrolls: a one-row plan's canvas is no
   taller than its row, and its drawing ends at its lowest card or arrow and its margin (#1395).
-  It is never under 200 px either, or under the drawing where that is less. Nothing that
+  It is never under 200 px either, or under the drawing where that is less. The dialog opens
+  before its graph is drawn, so the graph is laid out for the dialog's own width from its
+  first drawing, at 100% (#1676). Nothing that
   explains the view shows over or under it until **How to read this** is opened, and the strip
   keeps its segments on one row and its counts and waits on one line where they fit, so the
   graph gets most of the dialog.
@@ -359,6 +378,12 @@ status), not every update.
 - Live regions: the activity feed is `aria-live="polite"`; form errors use
   `role="alert"`; check results use `role="status"`.
 - Icons are `aria-hidden`, with visible text or an `aria-label` on their button.
+- A control's accessible name has its visible text in it, as shown, at its start with any
+  detail after it (WCAG 2.5.3, axe's `label-content-name-mismatch`): **Move to…** is
+  *Move to another peer or squad: step build*, not *Move step build to another peer or
+  squad*. A name changes with its button's words (*Saving…*, *Stopping…*); else the button
+  has no `aria-label`, and its detail goes in its `title`. Words of a control drawn apart (a
+  chip's spans) have a space between them in the page, so its name can say them as shown.
 - Text in an inline SVG never inherits the icons' outline: the bare `svg` rule's stroke is
   for icon lines only, and `svg text` (and the plan graph's `.pg-svg text`) has
   `stroke: none`. An SVG that isn't an icon sets the strokes it wants on its own shapes.

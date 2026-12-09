@@ -251,8 +251,14 @@ async function treeCases() {
   // the tab order but the menus' own items, which arrow keys move between.
   const focusable = epic.querySelectorAll("a, button");
   assert.deepEqual(focusable.slice(0, 4).map((n) => n.getAttribute("aria-label")), [
-    "Sub-issues of #830", "#830 Ship the tracker (opens a new tab)", "Plan #830", "Draft a plan for #830 with a model",
+    "Sub-issues of #830", "#830 Ship the tracker (opens a new tab)", "Plan it: #830", "Draft with a model: a plan for #830",
   ]);
+  // Each is named with what it shows first (WCAG 2.5.3): Plan it and Draft with a model…, then
+  // the item they are for.
+  for (const n of focusable.filter((x) => x.textContent)) {
+    const [name, words] = [n.getAttribute("aria-label") ?? n.textContent, n.textContent.replace(/…$/, "")];
+    assert.ok(name.startsWith(words), `"${name}" starts with "${words}"`);
+  }
   const links = tree.querySelectorAll("a");
   assert.deepEqual(links.map((a) => a.textContent),
     ["#835 Parser", "#836 Parse needs", "#838 Run", "#839 Docs", "#850 Deep", "#851 Deeper", "#841 Old work", "#842 Left over"]);
@@ -377,7 +383,7 @@ async function actionCases() {
   await open();
   // Plan it on an item whose issues need each other says why in its row, and the dialog stays.
   const loop = row("#900");
-  await fire(loop.querySelector('button[aria-label="Plan #900"]'), "click");
+  await fire(loop.querySelector('button[aria-label="Plan it: #900"]'), "click");
   const error = loop.querySelector(".form-error");
   assert.equal(error.getAttribute("role"), "alert");
   assert.match(error.textContent, /^Can't plan #900: its issues need each other in a cycle \(#901 needs #902 and #902 needs #901\)/);
@@ -385,7 +391,7 @@ async function actionCases() {
 
   // Plan it on the tree's item puts its plan in the composer: a step per open leaf, after
   // what it needs, on #any:<folder>; closed sub-issues left unread aren't said.
-  await fire(row("#830").querySelector('button[aria-label="Plan #830"]'), "click");
+  await fire(row("#830").querySelector('button[aria-label="Plan it: #830"]'), "click");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, composer);
   assert.deepEqual(composer.value.split("\n"), [
@@ -402,7 +408,7 @@ async function actionCases() {
 
   // Draft with a model… opens Describe on the issue, with the same tree as context.
   await open();
-  await fire(row("#830").querySelector('button[aria-label="Draft a plan for #830 with a model"]'), "click");
+  await fire(row("#830").querySelector('button[aria-label="Draft with a model: a plan for #830"]'), "click");
   assert.ok(!dialog.open);
   assert.equal(drafting, 1);
   assert.equal(draftIssue.value, "#830");
@@ -492,7 +498,7 @@ async function unitCases() {
     ["Plan it", "Draft with a model…"]);
   assert.equal(row("#830").querySelector(".tracker-plan-note"), null);
   await open(parents);
-  assert.ok(row("#1300").querySelector('button[aria-label="Plan #1300"]'), "a chain through a third issue is one unit");
+  assert.ok(row("#1300").querySelector('button[aria-label="Plan it: #1300"]'), "a chain through a third issue is one unit");
 
   // Unconnected ones are separate pieces of work: no Plan it on the parent, and its line
   // says so; each has its own Plan….
@@ -519,7 +525,7 @@ async function unitCases() {
   ]);
   const group = feature.querySelector("li.tracker-unit");
   assert.equal(group.querySelector("ul.tracker-tree").getAttribute("aria-label"), "#1153 and #1154, one piece of work");
-  await fire(group.querySelector('button[aria-label="Plan #1153 and #1154 together"]'), "click");
+  await fire(group.querySelector('button[aria-label="Plan it: #1153 and #1154 together"]'), "click");
   assert.ok(!dialog.open);
   assert.deepEqual(composer.value.split("\n"), [
     "// 2 waves: #1153 → #1154",
@@ -582,7 +588,7 @@ async function claimCases() {
     "Its 2 open sub-issues that no plan has are separate pieces of work: plan each one.");
 
   // A parent's Plan it leaves out what a plan has, and says so.
-  await fire(row("#1280").querySelector('button[aria-label="Plan #1280"]'), "click");
+  await fire(row("#1280").querySelector('button[aria-label="Plan it: #1280"]'), "click");
   assert.deepEqual(composer.value.split("\n"), [
     "// 2 waves: #1281 → #1282",
     "// Left out: #1264: plan 443 works on it",
@@ -908,7 +914,7 @@ async function treeReadCases() {
 
   // Plan it on an item read one level deep reads its tree first, and plans the whole of it.
   shallowBoard();
-  await fire(row("#1800").querySelector('button[aria-label="Plan #1800"]'), "click");
+  await fire(row("#1800").querySelector('button[aria-label="Plan it: #1800"]'), "click");
   assert.equal(treeAsks().at(-1), "/api/tracker/items/tree?id=I_1800&closed=false");
   assert.ok(!dialog.open);
   assert.deepEqual(composer.value.split("\n").filter((l) => !l.startsWith("//")), [

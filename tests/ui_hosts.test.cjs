@@ -41,8 +41,8 @@ const nodes = (node, found = []) => {
   }
   return found;
 };
-const removeButton = () => nodes($("#facts-access")).find((n) => n.tag === "button"
-  && n.attrs["aria-label"] === `Remove host ${tunnel}`);
+const removeButton = (verb = "Remove") => nodes($("#facts-access")).find((n) => n.tag === "button"
+  && n.attrs["aria-label"] === `${verb} host ${tunnel}`);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // Without other hosts: this computer only, nothing to remove.
@@ -94,12 +94,14 @@ assert.deepEqual(button.children, ["Remove"]);
   assert.deepEqual(state.me.ui_hosts, [tunnel]);
   assert.equal(removeButton().attrs.disabled, false);
 
-  // While the request runs, the button says so and is disabled; then the host is gone.
+  // While the request runs, the button says so, named so too, and is disabled; then the host
+  // is gone.
   let answer;
   apiReply = new Promise((resolve) => { answer = resolve; });
   const removing = removeButton().attrs.onclick();
   await tick();
-  button = removeButton();
+  assert.equal(removeButton(), undefined);
+  button = removeButton("Removing");
   assert.equal(button.attrs.disabled, true);
   assert.deepEqual(button.children, ["Removing…"]);
   answer({ ui_hosts: [], ui_hosts_link_only: [] });
@@ -107,6 +109,7 @@ assert.deepEqual(button.children, ["Remove"]);
   assert.deepEqual(state.me.ui_hosts, []);
   assert.equal(calls.toasts.at(-1).text, `The web UI no longer answers at ${tunnel}`);
   assert.equal(removeButton(), undefined);
+  assert.equal(removeButton("Removing"), undefined);
   assert.match(text($("#facts-access")), /Only on this computer \(127\.0\.0\.1\)/);
   console.log("ok: Remote access shows the host names the web UI answers, each with Remove");
 })().catch((error) => {

@@ -373,10 +373,11 @@ async function fitCases() {
   await fire(go.querySelector("path"), "click");
   assert.deepEqual(activated, [3]);
   const outs = (id) => cell(id, "Links").querySelectorAll("a");
+  // Each named with what it shows first, then whose it is and, for a pull request, how it stands.
   assert.deepEqual([...outs("own-status"), ...outs("ship-it")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("target"),
     a.getAttribute("rel"), a.getAttribute("aria-label")]), [
-    ["Issue #1399", "https://github.com/o/r/issues/1399", "_blank", "noopener", "Step own-status's issue, #1399 (opens a new tab)"],
-    ["PR #1528", "https://github.com/o/r/pull/1528", "_blank", "noopener", "Step ship-it's pull request, #1528, open, CI passing (opens a new tab)"],
+    ["Issue #1399", "https://github.com/o/r/issues/1399", "_blank", "noopener", "Issue #1399: step own-status's issue (opens a new tab)"],
+    ["PR #1528", "https://github.com/o/r/pull/1528", "_blank", "noopener", "PR #1528: step ship-it's pull request, open, CI passing (opens a new tab)"],
   ]);
   // On one line, in the cell, not in place of it.
   const line = links.firstElementChild;

@@ -8,7 +8,8 @@
 //   node tests/settings.test.cjs <sections|routes|main>
 //
 // sections: every section shows each of its settings with its name, what it does and its value
-//   now, and a control of each section saves through the API it used before the move.
+//   now, and a control of each section saves through the API it used before the move; the
+//   commands in its text keep each word whole on one line, the profile's name too (#1676).
 // routes:   #settings and #settings/<section> open the page at that section (an unknown one at
 //   the first), the search box finds settings by name and says how many, Escape clears it, and
 //   leaving the page brings focus back to the Settings link.
@@ -24,7 +25,8 @@
 //   Apply makes one the owner's limits (Applying…, a refusal inline), Dismiss drops it.
 // approve:  Pull request reviews (#1128) adds approving per repository and peer, off by default:
 //   ask or auto, with never-approve paths and limits shown only then, wrong limits named inline;
-//   the list says how it approves for whom, and Stop approving asks, then turns it off.
+//   the list says how it approves for whom, and Stop approving asks, then turns it off. Its hint
+//   keeps never-approve whole on one line (#1676).
 // approve-policy: the same form (#1209): while automatic approvals are forbidden, auto can't be
 //   chosen and the form says by what (a refusal shows inline); comment-only shows only with auto
 //   and is sent; auto for another person's agent asks first, naming that person, and sends the
@@ -335,7 +337,25 @@ async function loadAll() {
 
 // ---------- sections ----------
 async function sectionsCases() {
+  // The agent serves the page with its profile's name in the commands: here, one with a hyphen.
+  for (const code of document.querySelectorAll("#settings code")) {
+    code.textContent = code.textContent.replaceAll("{{profile}}", "work-laptop");
+  }
   S.initSettings(win);
+  // Each word of a command with a hyphen or a slash, the profile's name too, is a .whole-word
+  // span of its own (#1676): a line breaks only between words, never pull- / requests, and the
+  // command reads, and copies, as typed.
+  const commands = document.querySelectorAll("#settings code").filter((c) => c.textContent);
+  for (const code of commands) {
+    for (const node of code.childNodes) {
+      if (node instanceof Element) assert.equal(node.className, "whole-word", code.textContent);
+      else assert.doesNotMatch(node.textContent, /\S[-/]\S/, `"${code.textContent}" may break inside a word`);
+    }
+  }
+  const wholeIn = (text) => commands.find((c) => c.textContent === text)?.children.map((w) => w.textContent);
+  assert.deepEqual(wholeIn("proofkin share pull-requests NAME --checks fmt,clippy,claims --profile work-laptop"),
+    ["pull-requests", "--checks", "--profile", "work-laptop"]);
+  assert.deepEqual(wholeIn("proofkin ui github-users add LOGIN --profile work-laptop"), ["github-users", "--profile", "work-laptop"]);
   await loadAll();
   go("#settings");
 
@@ -411,8 +431,13 @@ async function sectionsCases() {
   assert.equal($("#plan-auto-limits").textContent, "Only propose limits");
   S.settingsRefresh();
   assert.equal(nowValue("auto-limits"), "On");
-  assert.deepEqual(await writes(() => fire($("#pause-agent"), "click")),
-    [{ method: "PUT", path: "/api/pause", body: { paused: true } }]);
+  // The header's endpoint id is named with what it shows first (WCAG 2.5.3).
+  assert.deepEqual([$("#me-id").textContent, $("#me-id").getAttribute("aria-label")], ["abc123", "abc123: copy endpoint id"]);
+  // Pause: while it saves, it says so, and is named as it says.
+  const pausing = writes(() => fire($("#pause-agent"), "click"));
+  assert.deepEqual([$("#pause-agent").textContent, $("#pause-agent").getAttribute("aria-label")], ["Saving…", null]);
+  assert.deepEqual(await pausing, [{ method: "PUT", path: "/api/pause", body: { paused: true } }]);
+  assert.deepEqual([$("#pause-agent").textContent, $("#pause-agent").getAttribute("aria-label")], ["Resume", "Resume this agent"]);
   S.settingsRefresh();
   assert.match(nowValue("identity"), / · paused$/);
 
@@ -1034,6 +1059,9 @@ async function approveCases() {
   assert.equal(label.localName, "label");
   assert.equal(label.childNodes.find((n) => n.localName).localName, "span", "its label is above it");
   assert.match(words($("#peer-reviews-approve-hint")), /Some organizations forbid automated approvals\.$/);
+  // Never at never- / approve: the hint breaks only between words (#1676).
+  assert.deepEqual($("#peer-reviews-approve-hint").children.map((w) => [w.className, w.textContent]),
+    [["whole-word", "never-approve"]]);
 
   // Choosing auto shows the never-approve paths and limits, with the agent's defaults below them.
   field("approve").value = "auto";

@@ -104,11 +104,13 @@ const cases = {
     assert.deepEqual(Array.from(links, (a) => a.textContent), ["Issue #1168", "Plan record #996"]);
     assert.equal(links[0].attrs.href, own.url);
     assert.equal(links[1].attrs.href, record.url);
-    assert.equal(links[0].attrs["aria-label"], "The issue this plan is for, #1168, on GitHub (opens a new tab)");
-    assert.equal(links[1].attrs["aria-label"], "The issue where the boss keeps the plan's record, #996, on GitHub (opens a new tab)");
+    // Each named with what it says first, then what it is.
+    assert.equal(links[0].attrs["aria-label"], "Issue #1168: the issue this plan is for, on GitHub (opens a new tab)");
+    assert.equal(links[1].attrs["aria-label"], "Plan record #996: the issue where the boss keeps the plan's record, on GitHub (opens a new tab)");
     // A plan without an issue of its own: its run's issue is its Issue, as before.
     const plain = card.issues([{ step: "a", issue: sub, plan_issue: record }]).filter(Boolean);
     assert.deepEqual(Array.from(plain, (a) => a.textContent), ["Issue #996"]);
+    assert.equal(plain[0].attrs["aria-label"], "Issue #996: the plan's issue, on GitHub (opens a new tab)");
     // Untracked: none.
     assert.equal(card.issues([{ step: "a" }]).length, 0);
     return "a plan card names its own issue and its plan record apart";

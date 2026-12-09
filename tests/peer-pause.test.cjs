@@ -17,7 +17,7 @@ const peers = list();
 const trust = list();
 const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": trust };
 const state = { peers: [], trusted: [], tasks: [] };
-const renderPeers = vm.runInContext(`${menu};${cards};renderPeers`, Object.assign(loadApp({}), {
+const { renderPeers, peerPausePending } = vm.runInContext(`${menu};${cards};({ renderPeers, peerPausePending })`, Object.assign(loadApp({}), {
   state,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
@@ -52,6 +52,14 @@ for (const [peer, buttons] of [
   renderPeers();
   assert.deepEqual(pauseButtons(peers.rows[0]), buttons);
 }
+// While its pause saves, the button says so and is named as it says, not with its action.
+state.peers = [{ ...base, capabilities: ["copilot"] }];
+peerPausePending.add("boss1");
+renderPeers();
+const buttonsOf = (node) => (node?.tag ? [...(node.tag === "button" ? [node] : []), ...node.children.flatMap(buttonsOf)] : []);
+const saving = buttonsOf(peers.rows[0]).find((b) => b.children.includes("Saving…"));
+assert.deepEqual([saving.attrs.disabled, saving.attrs["aria-label"]], [true, null]);
+peerPausePending.delete("boss1");
 
 // The allowlist: a peer that may run tasks here says so, with its access, limit and folders;
 // the others only chat, which the card says once (no "Chat only" on each row).

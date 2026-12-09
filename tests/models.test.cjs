@@ -236,7 +236,14 @@ for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
   fields[id] = { value: "", parentElement: {}, replaceChildren() { this.options = Array.from(arguments); } };
 }
 Object.assign(fields, {
-  "chat-ask": {}, "send-btn": { label: {}, querySelector() { return this.label; } }, "chat-audience": {}, "chat-error": {},
+  "chat-ask": {}, "send-btn": { label: {}, querySelector() { return this.label; } }, "chat-error": {},
+  // As in a browser: its text is that of the parts it holds.
+  "chat-audience": {
+    parts: [],
+    replaceChildren(...parts) { this.parts = parts; },
+    get textContent() { return this.parts.map((part) => (typeof part === "string" ? part : part.text)).join(""); },
+    set textContent(text) { this.parts = [text]; },
+  },
   "chat-input": { value: "", focus() {}, addEventListener(event, fn) { this[event] = fn; } },
   "chat-lookup": { checked: true }, "chat-lookup-error": {},
   "chat-lookup-preview": {
@@ -310,6 +317,9 @@ async function checkChatSubmit() {
   renderChatAsk();
   fields["chat-effort"].value = "high";
   renderChatAsk();
+  // The line under it names the responder, its name whole on one line (#1676).
+  const audience = fields["chat-audience"].parts.map((part) => (typeof part === "string" ? part : [part.class, part.text]));
+  assert.deepStrictEqual(audience, ["Send only your question to ", ["whole-word", "named-peer."], " See Tasks for the reply."]);
   const type = (text) => {
     fields["chat-input"].value = text;
     fields["chat-input"].input();

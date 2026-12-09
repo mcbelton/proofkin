@@ -1,7 +1,8 @@
 // Cases for the composer's Develop tab (ui/develop.js), run by tests/ui.rs: the pure helpers,
 // then the pane as the page draws it (ui/index.html's markup, app.js's own $, el, api,
 // externalLink, usageText and taskActivityNode, on the small fake page of
-// tests/fake-page.cjs), with the agent's answers played by a fake fetch.
+// tests/fake-page.cjs), with the agent's answers played by a fake fetch; last, the composer's
+// mode switch the tab is in, wired as app.js's init wires it.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -882,6 +883,34 @@ function wiringCases() {
   assert.match(index, /value="ask_first" checked/);
 }
 
+async function modeSwitchCases() {
+  // The message box's mode switch, which the Develop tab is in, wired as init wires it (#1676):
+  // the mode chosen is the one checked and the switch's one tab stop. The box itself carries its
+  // mode in data-mode, for its layout, and its form role allows no aria-checked: it gets
+  // neither, nor a tab stop; and the factory's Form and JSON, a switch of their own, keep theirs.
+  const form = new Element("form");
+  form.id = "composer";
+  form.dataset.mode = "chat";
+  document.body.append(form);
+  mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Edit with"');
+  const modes = $(".segmented").querySelectorAll('[role="radio"]');
+  const factory = $("#factory-edit-mode").querySelectorAll('[role="radio"]');
+  const marks = (radios) => radios.map((b) => [b.dataset.mode, b.getAttribute("aria-checked"), b.getAttribute("tabindex")]);
+  const theirs = marks(factory);
+  Object.assign(sandbox, { renderTaskOptions() {} });
+  sandbox.state.mode = "chat";
+  sandbox.wireModeSwitch();
+  assert.deepEqual(marks(modes).map(([mode, , tab]) => [mode, tab]),
+    [["chat", "0"], ["task", "-1"], ["plan", "-1"], ["develop", "-1"]], "Chat is the switch's tab stop");
+  await fire(modes[2], "click");
+  assert.equal(sandbox.state.mode, "plan");
+  assert.deepEqual(marks(modes),
+    [["chat", "false", "-1"], ["task", "false", "-1"], ["plan", "true", "0"], ["develop", "false", "-1"]]);
+  assert.deepEqual([form.getAttribute("aria-checked"), form.getAttribute("tabindex")], [null, null], "the box is no radio");
+  assert.deepEqual(marks(factory), theirs, "the factory's Form and JSON keep theirs");
+  assert.equal(document.activeElement, $("#composer-input"), "a click goes on to the text box");
+}
+
 async function peerCases() {
   // Runs on, after Provider as in Run task, lists the peers that run lead turns with the
   // provider chosen: for Copilot, This agent only; for Claude, worker too.
@@ -977,7 +1006,8 @@ async function peerCases() {
   await releaseCases();
   await waitingCases();
   wiringCases();
-  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards and the plans waiting to start");
+  await modeSwitchCases();
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans waiting to start and the mode switch it is in");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

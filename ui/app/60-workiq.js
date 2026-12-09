@@ -820,13 +820,13 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
       facts ? el("span", { class: "tracker-item-facts muted small", text: facts, title: facts }) : null,
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
-          type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
+          type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
           title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
           onclick: () => trackerWholeTree(ctx, tree.key, i, row,
             (item, every, at) => planFromItem(item, every, repo, at, { claimed })),
         }, "Plan it"),
         el("button", {
-          type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
+          type: "button", class: "btn small", "aria-label": `Draft with a model: a plan for #${i.number}`,
           title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
           onclick: () => trackerWholeTree(ctx, tree.key, i, row, (item, every) => draftFromItem(item, every, repo, claimed)),
         }, "Draft with a model…")) : null));
@@ -909,7 +909,7 @@ function trackerUnitNode(parent, members, ctx) {
     el("span", { class: "tracker-node-line tracker-unit-line" },
       el("span", { text: `One piece of work: ${names} need one another` }),
       el("button", {
-        type: "button", class: "btn small", "aria-label": `Plan ${names} together`,
+        type: "button", class: "btn small", "aria-label": `Plan it: ${names} together`,
         title: `A plan for these sub-issues of ${parent.ref}: a step per open issue at the bottom of their trees, after the steps for what each needs`,
         onclick: () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
           (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names })),
@@ -1108,7 +1108,7 @@ async function loadAudit() {
         el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.url ? " · " : null,
-          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approving review on GitHub") : null)));
+          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approval on GitHub, an approving review") : null)));
       continue;
     }
     // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).

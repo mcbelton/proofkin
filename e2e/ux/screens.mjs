@@ -162,6 +162,11 @@ export const SCREENS = [
       await openGraph(page, plans.running);
       await page.locator('#graph-dialog [data-pg-view="table"]').click();
       await expect(page.locator("#graph-dialog table.pg-table")).toBeVisible();
+      // A row's links, which its Links check measures: a step's issue comes from the board as
+      // the plan runs (seed.mjs), and its row shows it, beside the step's button, once the page
+      // has it.
+      const link = page.locator("#graph-dialog table.pg-table tbody .pg-links a").first();
+      await expect(link).toBeVisible({ timeout: 30000 });
     },
   },
   {

@@ -31,7 +31,8 @@
 //   column as wide as its widest cell's longest run of text that can't wrap;
 // - `fit`: a one-row plan's graph in the dialog (#1395): its canvas as tall as its drawing, which
 //   is as tall as its row, though the dialog has more room, at 1024 × 768, in a window too short
-//   for it, and at 1440 × 900.
+//   for it, and at 1440 × 900; and laid out for the dialog's own width from its first drawing,
+//   never for the width it takes while the dialog is closed (#1676).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -873,7 +874,7 @@ async function editorCases() {
     assert.equal(c.role, "button");
   }
   assert.equal(view.cards.get("impl").name,
-    "Step impl, Model step on @w2:app, checks test, after design, applies the work of design. Edit it");
+    "impl, Build it, Model step · @w2:app, Checks: test, after design, applies the work of design. Edit it");
   assert.deepEqual(box.querySelectorAll('.pg-part [data-role="progress"]').map((t) => t.textContent), ["3 steps", "1 step · after part 1"]);
   assert.equal(view.strip, null);
   assert.deepEqual(view.views, ["Graph", "Table"]);
@@ -1391,14 +1392,33 @@ async function tableCases() {
 
 async function fitCases() {
   // A plan of one step, waiting for a slot on its peer, as the UX check's one-row plan (#1395),
-  // its graph open in a window of 1024 × 768 px (the dialog 973 × 704 px: see roomCases).
+  // its graph open in a window of 1024 × 768 px (the dialog 973 × 704 px: see roomCases). As a
+  // browser has it, the graph's box is as wide as the dialog lays it out only while the dialog
+  // is open: closed, it has no width.
   const dialog = $("#graph-dialog");
   const box = $("#graph-dialog-graph");
+  let wide = 0;
+  Object.defineProperty(box, "clientWidth", {
+    configurable: true, get: () => (dialog.open ? wide : 0), set: (w) => { wide = w; },
+  });
   const small = { vw: 1024, vh: 768, bar: SCROLL_BAR };
   box.clientWidth = widthIn(dialog, box, small);
   tasksAre([step(9, 200, "fix-readme-provider-table", "waiting", { target: "review-bot-3", prompt: "Fix the README's provider table." })]);
+  // The widths View graph lays the plan out for.
+  const planLayout = vm.runInContext("planLayout", sandbox);
+  const layout = planLayout.layout;
+  const laidFor = [];
+  planLayout.layout = (list, options) => {
+    laidFor.push(options.width);
+    return layout(list, options);
+  };
   await viewGraph(9);
   assert.equal(viewOf(box).label, "Plan 9: 1 step");
+  // It is laid out for the dialog's own width from its first drawing, at 100% (#1676): the
+  // dialog opens first, so the graph is never laid out for the width it takes while hidden and
+  // then shown in the dialog's box.
+  assert.deepEqual([...new Set(laidFor)], [box.clientWidth], "laid out for the dialog's width only");
+  planLayout.layout = layout;
   // Its drawing is as tall as its card and the margins around it (tests/plan_graph.test.cjs
   // `fit`), and its canvas as tall as the drawing and its border: no taller than its row needs,
   // though the dialog has more room, which the table, chosen, fills.

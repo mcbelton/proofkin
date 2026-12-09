@@ -488,7 +488,7 @@ async function improveCase() {
   // The graph of the plan with all of them: each suggested step marked, in its name too.
   const marked = section.querySelectorAll(".pd-preview .pg-node[data-mark]");
   assert.deepEqual(Object.fromEntries(marked.map((g) => [g.getAttribute("data-step"), g.getAttribute("data-mark")])), plain(preview.marks));
-  assert.match(marked.find((g) => g.getAttribute("data-step") === add.step).getAttribute("aria-label"), /suggested: add it/);
+  assert.match(marked.find((g) => g.getAttribute("data-step") === add.step).getAttribute("aria-label"), /Suggested: add it/);
   assert.ok(section.querySelectorAll(".pd-preview .pg-swatch[data-mark]").length === 3, "the legend says what each mark is");
   const actions = (step) => items().find((li) => li.textContent.includes(` step ${step}`)).querySelectorAll("button");
 

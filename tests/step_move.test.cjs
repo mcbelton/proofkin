@@ -106,9 +106,11 @@ const moveNow = () => card.submitMove({ preventDefault() {} }, true);
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 (async () => {
-  // A running model step offers Move to…: its dialog says worker stops it.
+  // A running model step offers Move to…, named with what it says first: its dialog says
+  // worker stops it.
   const moving = button(card.taskNode(model(), true), "Move to…");
   assert.ok(moving, "a running step offers Move to…");
+  assert.equal(moving.attrs["aria-label"], "Move to another peer or squad: step build");
   assert.equal(moving.attrs.title, "Stop this step on worker and run it on another peer or squad");
   moving.listeners.click({ currentTarget: moving });
   await settled();

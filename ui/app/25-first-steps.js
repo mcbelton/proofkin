@@ -54,12 +54,13 @@ function copyTicket() {
 }
 
 /** Lets the boss merge pull requests in shared folder `s`, whose repository has no CI, on
- * the checks this agent runs on them (#1153). */
+ * the checks this agent runs on them (#1153). Named by what it says (Saving… while it saves);
+ * what it does is in its tooltip. */
 function mergeOnChecksButton(s) {
   const label = "Merge on checks";
   const button = el("button", {
-    type: "button", class: "btn small", "aria-label": `Let the boss merge ${s.name}'s pull requests on this agent's checks`,
-    title: "In a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request",
+    type: "button", class: "btn small",
+    title: `Let the boss merge ${s.name}'s pull requests on this agent's checks: in a repository with no CI workflow, the boss merges a pull request once this agent ran the folder's checks on it merged with its base and they passed; their signed record goes on the pull request`,
   }, label);
   button.addEventListener("click", async () => {
     button.textContent = "Saving…";
@@ -238,11 +239,13 @@ function peerReviewNode(r) {
     failed: `${r.peer} couldn't review${how}: ${r.error ?? "no reason given"}`,
   }[r.state] ?? `${r.peer}: ${r.state}`;
   const problem = r.state === "refused" || r.state === "failed";
+  // Its link: the review, or the pull request GitHub's Copilot reviews.
+  const link = r.state === "copilot_requested" ? ["pull request", "pull request on GitHub, where Copilot reviews it"]
+    : ["review", `${r.peer}'s review on GitHub`];
   return el("p", { class: `task-progress peer-review ${r.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(r.since_ms)}` },
     text,
     r.url ? " · " : null,
-    r.url ? externalLink(r.url, r.state === "copilot_requested" ? "pull request" : "review",
-      `${r.peer}'s review on GitHub`) : null);
+    r.url ? externalLink(r.url, ...link) : null);
 }
 
 /** A peer asked to approve a pull request step's pull request (#1128): "src/: belton-devbox
@@ -407,7 +410,7 @@ function progressParts(text) {
   const parts = [];
   let at = 0;
   for (const m of text.matchAll(/https:\/\/[^\s()]+\/pull\/(\d+)/g)) {
-    parts.push(...wholeWords(text.slice(at, m.index)), externalLink(m[0], m[0], `Pull request #${m[1]} on GitHub`));
+    parts.push(...wholeWords(text.slice(at, m.index)), externalLink(m[0], m[0], `${m[0]}, pull request #${m[1]} on GitHub`));
     at = m.index + m[0].length;
   }
   parts.push(...wholeWords(text.slice(at)));
@@ -693,7 +696,7 @@ function taskNode(t, planGoing = false) {
       mergeGoing ? el("button", {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
         title: "Asks first: the boss then merges it as soon as it's ready",
-        "aria-label": `${releasing ? "Releasing" : "Release"} the hold on step ${t.step}`,
+        "aria-label": releasing ? `Releasing the hold on step ${t.step}` : `Release hold on step ${t.step}`,
         disabled: releasing || undefined,
         onclick: () => releaseMergeHold(t),
       }, releasing ? "Releasing…" : "Release hold…") : null));
@@ -879,19 +882,23 @@ function planNode(planId, steps, plans = null) {
         const stepPause = s.paused?.step;
         const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
           .filter(Boolean).join(" · ");
-        const target = s.approval_wait ? "" : ` on ${s.target}`;
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
-        const detail = [stepPause ? `paused by ${stepPause.by}` : null, review, redo?.note, s.status === "running" ? s.progress?.text : null]
-          .filter(Boolean).join(" · ");
+        const pausedBy = stepPause ? `paused by ${stepPause.by}` : null;
+        const progress = s.status === "running" ? s.progress?.text : null;
+        const detail = [pausedBy, review, redo?.note, progress].filter(Boolean).join(" · ");
+        // Its name starts with what it shows, its step, peer and review in words, then says
+        // how it stands.
+        const said = [s.approval_wait ? null : status, pausedBy, redo?.note, progress].filter(Boolean).join(", ");
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
-          "aria-label": `Step ${s.step}: ${status}${target}${detail ? `, ${detail}` : ""}. Show it`,
+          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. Show it`,
           onclick: () => showStep(s.id),
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
-        el("span", { class: "chip-who", text: s.target }),
-        chipText ? el("span", { class: "chip-review", text: chipText }) : null);
+        // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
+        " ", el("span", { class: "chip-who", text: s.target }),
+        chipText ? [" ", el("span", { class: "chip-review", text: chipText })] : null);
         // A step moves from its chip too (#1050, #1309).
         return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
           ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
@@ -925,7 +932,7 @@ function planNode(planId, steps, plans = null) {
       active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
         ? movePlanButton(planId, steps) : null,
       active && !lead ? el("button", {
-        type: "button", class: "btn small", "aria-label": "Cancel the plan", onclick: (e) => cancelTask(active, e.currentTarget),
+        type: "button", class: "btn small", "aria-label": `Cancel plan ${planId}`, onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
   const details = el("details", { class: "plan-steps", open: open || undefined },
@@ -949,16 +956,17 @@ function planNode(planId, steps, plans = null) {
 
 /** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
  * with `issue=`) as Issue #N, and the issue the boss keeps the plan's record in (from
- * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue. */
+ * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue.
+ * Each is named with what it says, then what it is. */
 function planIssueLinks(steps) {
   const record = steps.find((s) => s.plan_issue)?.plan_issue;
   const own = steps.find((s) => s.shape?.named_issue && s.issue)?.issue;
-  const link = (issue, text, label) => externalLink(issue.url, text, label, { class: "btn small" });
-  if (!own) return record ? [link(record, `Issue #${record.number}`, `The plan's issue, #${record.number}, on GitHub`)] : [];
+  const link = (issue, text, what) => externalLink(issue.url, text, `${text}: ${what}`, { class: "btn small" });
+  if (!own) return record ? [link(record, `Issue #${record.number}`, "the plan's issue, on GitHub")] : [];
   return [
-    link(own, `Issue #${own.number}`, `The issue this plan is for, #${own.number}, on GitHub`),
+    link(own, `Issue #${own.number}`, "the issue this plan is for, on GitHub"),
     record && record.number !== own.number
-      ? link(record, `Plan record #${record.number}`, `The issue where the boss keeps the plan's record, #${record.number}, on GitHub`)
+      ? link(record, `Plan record #${record.number}`, "the issue where the boss keeps the plan's record, on GitHub")
       : null,
   ];
 }
@@ -1240,7 +1248,7 @@ function movePlanButton(planId, steps) {
   return el("button", {
     type: "button", class: "btn small", "data-move": `plan:${planId}`,
     title: "Send its steps that haven't ended to another peer or squad; running ones stop on their peer first",
-    "aria-label": `Move plan ${planId}'s steps to another peer or squad`,
+    "aria-label": `Move to another peer or squad: plan ${planId}'s steps`,
     onclick: (event) => openGroupMoveDialog({ plan: planId, steps: live }, event.currentTarget),
   }, "Move to…");
 }
@@ -1253,7 +1261,7 @@ function movePeerStepsButton(p) {
   return el("button", {
     type: "button", class: "btn small", "data-move": `peer:${p.id}`,
     title: `Send the ${steps.length} plan step${steps.length === 1 ? "" : "s"} on ${p.name} to another peer or squad; running ones stop there first`,
-    "aria-label": `Move ${p.name}'s plan steps to another peer or squad`,
+    "aria-label": `Move its steps to another peer or squad: ${p.name}'s plan steps`,
     onclick: (event) => openGroupMoveDialog({ peer: p, steps }, event.currentTarget),
   }, "Move its steps to…");
 }
@@ -1295,7 +1303,7 @@ function openGroupMoveDialog(group, opener) {
 }
 
 /** The button that opens the Move dialog for plan step `t` (`chip`: the one beside its chip
- * in the plan's graph). */
+ * in the plan's graph), named with what it says first ("Move…", "Move to…"). */
 function moveStepButton(t, chip = false) {
   const started = stepStarted(t);
   return el("button", {
@@ -1304,7 +1312,7 @@ function moveStepButton(t, chip = false) {
     title: started
       ? `Stop this step on ${stepPeer(t)} and run it on another peer or squad`
       : "Send this step, which hasn't started, to another peer or squad",
-    "aria-label": `Move step ${t.step} to another peer or squad`,
+    "aria-label": `Move to another peer or squad: step ${t.step}`,
     onclick: (event) => openMoveDialog(t, event.currentTarget),
   }, chip ? "Move…" : "Move to…");
 }
@@ -1594,10 +1602,14 @@ function openGraph(graph, title, opener) {
   openGraphDialog();
 }
 
+/// Opens the graph dialog on what graphShown names, its graph laid out for the dialog at 100%
+/// from its first drawing: the dialog opens first, so the graph is never laid out for the width
+/// it takes while hidden (760 px) and then shown in the dialog's box (#1676). Its first step has
+/// the focus, else Close.
 function openGraphDialog() {
-  drawGraphDialog();
   const dialog = $("#graph-dialog");
   if (!dialog.open) dialog.showModal();
+  drawGraphDialog();
   planGraph.fit($("#graph-dialog-graph"));
   if (!planGraph.focusFirst($("#graph-dialog-graph"))) $("#graph-close").focus();
 }

@@ -3372,10 +3372,12 @@ With the keyboard:
 - Escape hides a card's whole task, and then closes **View graph**, with the focus back on
   the button that opened it. Drawn again as the plan moves on, the view keeps the focus where
   it was.
-- Each step's name for screen readers says its kind, who runs it, its status in words, its
-  model and effort, checks and pull request, what it runs after and applies, and its problems,
-  and its description is its whole task. A part's header says its number, title, progress and
-  pull request, and whether it is open. The Timeline's rows say in words what its bars show.
+- Each step's name for screen readers starts with what its card shows, as drawn (its name,
+  what it does, its kind and who runs it, its status in words, its checks, model and effort,
+  and its problems), then says its pull request and what it runs after and applies, and its
+  description is its whole task. A part's header says its number, title, progress and pull
+  request, as shown, and whether it is open; each link's name starts with what it shows too.
+  The Timeline's rows say in words what its bars show.
   Colors never say anything alone, and the view follows the light and dark themes and Windows
   high contrast.
 
@@ -8524,13 +8526,20 @@ drawing (with its border, a scroll bar and what it lists under it): a one-row pl
 no taller than its row (`e2e/ux/plan-graph.mjs`). The plan table checks that each step's name
 is on one line wherever the table names it (Step, Depends on, a status), and that each row's
 Links cell, its button and its links stay inside the row, on one line
-(`e2e/ux/plan-table.mjs`).
+(`e2e/ux/plan-table.mjs`), once a row shows its links: a step's issue comes from the board as
+the plan runs, and the check waits for a row's link before it measures.
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
-in Tasks' plan cards (their chips never cut a name off) and in the conversation's notices,
-puts the message box's **Send** under the box rather than beside **Write | Preview**, and
-wraps its top bar onto a second line in a 1024 px window
-([docs/ux-guidelines.md](docs/ux-guidelines.md)).
+in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
+the line under the message box that says who sees a message, puts the message box's **Send**
+under the box rather than beside **Write | Preview**, and wraps its top bar onto a second
+line in a 1024 px window, its buttons in the middle of their line with the theme switch.
+Settings keeps each word of the commands in its text whole on one line (`pull-requests`,
+`--profile`, the profile's name), and `never-approve` in Pull request reviews' hint; a squad
+member's small avatar keeps its presence dot inside its box. View graph lays its plan out for
+the dialog's own width from its first drawing; Develop's conversation and session list share
+its height, each scrolling in itself; and the message box's mode switch checks only its own
+radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)).
 
 Each failure names the screen, width, theme, check, element and measurement. Each test
 keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by
@@ -8539,11 +8548,10 @@ screen.
 The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a small page
 with its fault, and passes the same page without it. The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
-that changes `ui/`, `src/ui*` or the check itself. It uploads the screenshots and the report
-as the `ux-report` artifact. For now it reports what it finds, in that artifact and the job's
-summary, without failing the pull request:
-[#1676](https://github.com/mcbelton/proofkin/issues/1676) fixes the screens, and makes it fail
-again. The node tests and the evidence job don't run it.
+that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
+screen (or a failing self-test). It lists every failure in the job's summary, and uploads the
+screenshots and the report as the `ux-report` artifact whether it passes or fails. The node
+tests and the evidence job don't run it.
 
 To run it locally (Node 20 or later):
 

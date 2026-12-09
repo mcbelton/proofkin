@@ -93,6 +93,16 @@ await_(async () => {
   assert.ok(details(card("builder")).hidden);
   assert.equal(toggle(card("builder")).getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, toggle(card("builder")));
+  // A long description shows its start with More, then Less, each named with what it says in
+  // it (WCAG 2.5.3).
+  state.peers[1].role = "Reviews the pull requests of the app and of its docs, then says what it found. ".repeat(2).trim();
+  vm.runInContext("renderPeers()", sandbox);
+  const more = card("reviewer").querySelector(".peer-desc button");
+  assert.deepEqual([more.textContent, more.getAttribute("aria-label")], ["More", "Show more of reviewer's description"]);
+  await fire(more, "click");
+  const less = card("reviewer").querySelector(".peer-desc button");
+  assert.deepEqual([less.textContent, less.getAttribute("aria-label"), less.getAttribute("aria-expanded")],
+    ["Less", "Show less of reviewer's description", "true"]);
   console.log("ok: a compact peer card shows its name, load and version, and its details when expanded");
 });
 
