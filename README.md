@@ -6472,8 +6472,9 @@ page of 100 arrives (*more items coming…*). The dialog and the page behind it 
 blank while it loads, and an error shows above the list, which stays. It reads closed
 sub-issues from GitHub only while **Show closed sub-issues** is on, and one level of
 sub-issues at first: an item's deeper tree is read when you open it, or click *Show N more
-sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is one line: its number and title (cut with an ellipsis; the full title is
-in its tooltip), *N of M done* with a small progress bar, and its actions. Its tree opens
+sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is a row: its
+number and title (whole: a long title wraps between its words, never inside a name with a
+hyphen), *N of M done* with a small progress bar, and its actions. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
 indented lists; a closed one shows only where an open one sits under it, dimmed, and the

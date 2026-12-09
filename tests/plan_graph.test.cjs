@@ -72,7 +72,7 @@ const axeWords = (text) => String(text ?? "").toLowerCase()
   .replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&£¢¥§€()*+,\-.\/:;<=>?@\[\]^_`{|}~±]/g, "")
   .replace(/\s+/g, " ").trim();
 /// What `node` shows a screen reader, as that check reads it: its text, each SVG text element's
-/// apart from the next, without what is aria-hidden (a card's desc, its icon).
+/// apart from the next, without what is aria-hidden (a card's icon).
 const shownText = (node) => {
   if (!(node instanceof Element)) return node.textContent;
   if (node.getAttribute("aria-hidden") === "true") return "";
@@ -80,11 +80,17 @@ const shownText = (node) => {
   return node.localName === "text" ? ` ${text} ` : text;
 };
 /// Each card, part header and link drawn in `box`, and each link of its table, has in its name
-/// the text it shows (WCAG 2.5.3); `at` names the case.
+/// the text it shows (WCAG 2.5.3); `at` names the case. Read as above, and as one string, the
+/// strictest way such a check may read it: all of its text, aria-hidden or not, its SVG text
+/// elements apart only where the page has a space between them. Every card passed the first
+/// reading, yet the UX check's axe flagged each one (#1676); read the second way, each began
+/// with its task's desc and ran its lines together.
 function namedAsShown(box, at) {
   for (const el of box.querySelectorAll(".pg-node, .pg-part-toggle, .pg-nodes a, .pg-table a")) {
-    const [name, shown] = [el.getAttribute("aria-label"), shownText(el)];
-    assert.ok(axeWords(name).includes(axeWords(shown)), `${at}: "${name}" has what it shows in it, "${shown.trim()}"`);
+    const name = el.getAttribute("aria-label");
+    for (const shown of [shownText(el), el.textContent]) {
+      assert.ok(axeWords(name).includes(axeWords(shown)), `${at}: "${name}" has what it shows in it, "${shown.trim()}"`);
+    }
   }
 }
 
@@ -1080,13 +1086,14 @@ async function detailsCases() {
   namedAsShown(box, "details");
 
   // The whole task shows under its card on focus, and on hover after a moment; its card's
-  // description says the same to screen readers: its desc, by reference, hidden so that it
-  // isn't read as part of what the card shows.
+  // description says the same to screen readers: a desc, by reference, hidden, and out of the
+  // card, in the drawing's defs, which are never drawn, so that it isn't part of what the card
+  // shows.
   const tip = box.querySelector(".pg-tip");
-  const desc = card("layout").querySelector("desc");
-  assert.equal(desc.textContent, long);
-  assert.deepEqual([card("layout").getAttribute("aria-describedby"), desc.getAttribute("aria-hidden")], [desc.getAttribute("id"), "true"]);
-  assert.equal(document.getElementById(desc.getAttribute("id")), desc);
+  const desc = document.getElementById(card("layout").getAttribute("aria-describedby"));
+  assert.deepEqual([desc.localName, desc.textContent, desc.getAttribute("aria-hidden"), desc.parentNode.localName],
+    ["desc", long, "true", "defs"]);
+  assert.ok(!card("layout").contains(desc));
   assert.deepEqual([tip.hidden, tip.getAttribute("aria-hidden")], [true, "true"]);
   const at = laid.cards.find((c) => c.id === "layout");
   card("layout").focus();

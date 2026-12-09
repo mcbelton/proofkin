@@ -166,14 +166,16 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   runs, its attempt, for how long and what it is doing now; how long it took; why it failed;
   or what it waits for. Hovering (after a moment) or focusing a card shows its whole task
   under it: the pointer can move onto it, and Escape hides it without closing the dialog; the
-  card's `desc` says it to screen readers as its `aria-describedby` (the `desc` itself is
-  `aria-hidden`, so it isn't read as part of what the card shows), so the tip is
-  `aria-hidden`. A plan of
+  card's `desc` says it to screen readers as its `aria-describedby` (the `desc` is
+  `aria-hidden` and out of the card, in the drawing's `defs`, so it isn't part of what the
+  card shows), so the tip is `aria-hidden`. A plan of
   several parts has a header per part, a `role="button"` with `aria-expanded` that folds it.
   Tab goes through each part's header and its steps in plan order, and the arrow keys follow
   the arrows across wrapped rows. Each card's accessible name says its lines as drawn (its
   name, what it does, its kind and who runs it, its status in words), then what only its
-  arrows and links show; a part header's and a link's start with their lines too. Arrows
+  arrows and links show; a part header's and a link's start with their lines too. A card's,
+  a part header's and a link's SVG text elements have a space between them in the page, which
+  SVG doesn't draw, so their lines read apart, as their names say them (#1676). Arrows
   carry no labels: the legend says what each line means. It
   always has a legend and a **Table** view of the same steps and links: the legend in short
   (the arrows and the statuses) on one line under the toolbar while it fits, and in full behind
@@ -383,7 +385,8 @@ status), not every update.
   *Move to another peer or squad: step build*, not *Move step build to another peer or
   squad*. A name changes with its button's words (*Saving…*, *Stopping…*); else the button
   has no `aria-label`, and its detail goes in its `title`. Words of a control drawn apart (a
-  chip's spans) have a space between them in the page, so its name can say them as shown.
+  chip's spans, a plan graph card's SVG lines) have a space between them in the page, so its
+  name can say them as shown.
 - Text in an inline SVG never inherits the icons' outline: the bare `svg` rule's stroke is
   for icon lines only, and `svg text` (and the plan graph's `.pg-svg text`) has
   `stroke: none`. An SVG that isn't an icon sets the strokes it wants on its own shapes.

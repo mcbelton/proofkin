@@ -945,6 +945,13 @@ const planGraph = (() => {
     class: l.mono ? `${cls} pg-mono` : cls, x: l.x, y: l.y, "font-size": l.size, "font-weight": l.weight, "data-role": l.role,
   }, l.text);
 
+  /// SVG text elements `texts`, a space between each two in the page's text, as markup keeps
+  /// whitespace between its elements: what a control shows then reads as its lines with their
+  /// words apart, as its accessible name says them, also where its text is read as one string
+  /// (axe's label-content-name-mismatch, #1676). The space is drawn nowhere: SVG draws only the
+  /// text in a text element.
+  const apart = (texts) => texts.flatMap((t, i) => (i ? [" ", t] : [t]));
+
   /// The icon of `status` at `x`, `y` (its 12 × 12 box's corner).
   const statusIcon = (status, x, y) => svg("g", {
     class: "pg-icon", "data-status": status, "aria-hidden": "true", transform: `translate(${x} ${y})`,
@@ -996,12 +1003,15 @@ const planGraph = (() => {
     const parts = laid.parts.length;
     st.svg.setAttribute("aria-label", `${st.opts.label ?? "Plan graph"}: ${count} step${count === 1 ? "" : "s"}${parts > 1 ? ` in ${parts} parts` : ""}`);
     st.nodesG = svg("g", { class: "pg-nodes" });
+    // Each card's whole task, its description by reference, goes with what the drawing refers
+    // to and never draws: out of the card, so it isn't part of what the card shows.
+    const descs = [];
     for (const p of laid.parts) {
       if (p.header) st.nodesG.append(drawHeader(st, p));
-      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c));
+      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c, descs));
     }
     st.svg.replaceChildren(
-      svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied")),
+      svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied"), ...descs),
       svg("g", { class: "pg-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.arrows, (a) => a.kind)),
       svg("g", { class: "pg-implied-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.impliedArrows, () => "implied")),
       st.nodesG,
@@ -1152,22 +1162,23 @@ const planGraph = (() => {
     },
     svg("rect", { class: "pg-part-box", width: h.w, height: h.h, rx: 6 }),
     svg("path", { class: "pg-chevron", d: p.open ? "M13 15.5 L18 20.5 L23 15.5" : "M15.5 13 L20.5 18 L15.5 23" }),
-    ...own.map((l) => textOf(l, l.role === "name" ? "pg-part-name" : "pg-part-line")));
+    ...apart(own.map((l) => textOf(l, l.role === "name" ? "pg-part-name" : "pg-part-line"))));
     const link = pulls.length ? svg("a", {
       class: "pg-link", href, target: "_blank", rel: "noopener",
       "aria-label": `${linesSaid(pulls)}: part ${p.number}'s pull request (opens a new tab)`,
       "data-link": "part", "data-link-of": p.key,
-    }, ...pulls.map((l) => textOf(l, "pg-line"))) : null;
+    }, ...apart(pulls.map((l) => textOf(l, "pg-line")))) : null;
     return svg("g", { class: "pg-part", "data-part": p.key, "data-state": p.state, transform: `translate(${h.x} ${h.y})` }, toggle, link);
   }
 
   /// The SVG of card `c` (the layout's): a focusable group with its box, its status stripe,
-  /// icon and words, its name, what it does, its kind and who runs it and its other lines, and
-  /// its whole task as its description; then its issue and pull request, links of their own.
-  /// Its accessible name says its lines as drawn, then what only its arrows and links show and
-  /// what activating it does; each link's starts with what the link shows. Hovering or
-  /// focusing it traces it, and shows its whole task under it.
-  function drawCard(st, c) {
+  /// icon and words, its name, what it does, its kind and who runs it and its other lines; then
+  /// its issue and pull request, links of their own. Its whole task is its description, by
+  /// reference: a desc it adds to `descs` (the drawing's defs), out of the card, so it isn't
+  /// part of what the card shows. Its accessible name says its lines as drawn, then what only
+  /// its arrows and links show and what activating it does; each link's starts with what the
+  /// link shows. Hovering or focusing it traces it, and shows its whole task under it.
+  function drawCard(st, c, descs) {
     const n = st.graph.nodes[c.index];
     const problems = st.problems.get(n.id) ?? [];
     const worst = problems.some((p) => p.error) ? "error" : problems.length ? "warning" : null;
@@ -1176,10 +1187,13 @@ const planGraph = (() => {
     const own = c.lines.filter((l) => !LINKED.has(l.role));
     const name = [linesSaid(own), ...unshown(n)].join(", ");
     const task = String(n.todo ?? "").trim();
-    // The card's description, by reference: hidden, so it isn't read as part of what it says.
+    // The card's description, by reference: hidden, so it is read only as its description.
     const descId = task ? `${st.id}-desc-${c.index}` : null;
-    const desc = task ? svg("desc", { id: descId, "aria-hidden": "true" }) : null;
-    if (desc) desc.textContent = task;
+    if (task) {
+      const desc = svg("desc", { id: descId, "aria-hidden": "true" });
+      desc.textContent = task;
+      descs.push(desc);
+    }
     const selected = st.opts.selected != null && st.opts.selected === n.id;
     const status = c.lines.find((l) => l.role === "status");
     const port = st.opts.onConnect ? svg("title") : null;
@@ -1191,11 +1205,11 @@ const planGraph = (() => {
       "data-mark": mark,
       "data-selected": selected ? "true" : null, "aria-current": selected ? "true" : null,
       transform: `translate(${c.x} ${c.y})`,
-    }, desc,
+    },
     svg("rect", { class: "pg-box", width: c.w, height: c.h, rx: 8 }),
     svg("rect", { class: "pg-bar", x: 4, y: 8, width: 6, height: Math.max(0, c.h - 16), rx: 3 }),
     status ? statusIcon(c.status, status.x - planLayout.SIZE.statusIcon, status.top + (status.lineHeight - 12) / 2) : null,
-    ...own.map((l) => textOf(l, hasOwn(CARD_TEXT, l.role) ? CARD_TEXT[l.role] : "pg-line")),
+    ...apart(own.map((l) => textOf(l, hasOwn(CARD_TEXT, l.role) ? CARD_TEXT[l.role] : "pg-line"))),
     // A handle to drag an arrow from (a shortcut: the designer's panel does the same).
     st.opts.onConnect ? svg("circle", { class: "pg-port", cx: c.w, cy: c.h / 2, r: 8, "aria-hidden": "true" }, port) : null);
     g.addEventListener("pointerenter", () => {
@@ -1214,7 +1228,7 @@ const planGraph = (() => {
         class: "pg-link", href: l.href, target: "_blank", rel: "noopener",
         "aria-label": `${linesSaid(lines)}: ${l.whose} (opens a new tab)`,
         "data-link": l.role, "data-link-of": c.id, transform: `translate(${c.x} ${c.y})`,
-      }, ...lines.map((x) => textOf(x, "pg-line"))) : null;
+      }, ...apart(lines.map((x) => textOf(x, "pg-line")))) : null;
     }).filter(Boolean);
     return [g, ...links];
   }

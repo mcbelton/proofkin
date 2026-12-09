@@ -1600,9 +1600,11 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 #tracker-items-error { margin: 0 0 4px; }
 .list li.tracker-item { display: block; padding: 4px 8px; border: 1px solid var(--border); background: var(--surface); }
 .tracker-item p { margin: 2px 0 0; }
-/* An item on one line: its toggle, its title cut with an ellipsis, its progress, facts and actions. */
+/* An item's row: its toggle, its title, its progress, facts and actions side by side. Its title
+   is whole: it wraps between its words (wholeWords keeps a name with a hyphen in one piece), and
+   is never cut with an ellipsis, which the UX check counts as overflow (#1676). */
 .tracker-item-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; }
 .tracker-item a.task-title { color: var(--text); text-decoration: none; }
 .tracker-item a.task-title:hover, .tracker-item a.task-title:focus-visible { text-decoration: underline; }
 .tracker-item-done { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }

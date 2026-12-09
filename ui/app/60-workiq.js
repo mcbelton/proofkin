@@ -763,13 +763,14 @@ function renderTrackerItems() {
 }
 
 /** Board items' row for item `i` (of `all`, on the tracker `repo`, with what plan has each
- * issue, `claimed`: planTree.claims), on one line: a toggle for its sub-issue tree, its
- * number and title (cut, the whole in its tooltip), how many of its sub-issues are done, its
- * facts and open needs, and Plan it and Draft with a model… for an issue of the tracker's
- * repository that can be planned as one piece of work; then what plan has it or why it
- * can't be planned, and its tree, as `shows` says (its `closed` switch and filter `query`).
- * A tree read only to its first level reads the rest as it opens (readTrackerTree).
- * Null when the filter keeps neither it nor a sub-issue. */
+ * issue, `claimed`: planTree.claims), side by side: a toggle for its sub-issue tree, its
+ * number and title (whole, wrapping between its words and never inside a name with a
+ * hyphen; the same in its tooltip), how many of its sub-issues are done, its facts and open
+ * needs, and Plan it and Draft with a model… for an issue of the tracker's repository that
+ * can be planned as one piece of work; then what plan has it or why it can't be planned, and
+ * its tree, as `shows` says (its `closed` switch and filter `query`). A tree read only to its
+ * first level reads the rest as it opens (readTrackerTree). Null when the filter keeps
+ * neither it nor a sub-issue. */
 function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo, claimed) : null;
@@ -812,8 +813,8 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   row.append(
     el("div", { class: "tracker-item-line" },
       toggle,
-      i.url ? externalLink(i.url, name, name, { class: "task-title tracker-item-title", title: name })
-        : el("span", { class: "task-title tracker-item-title", text: name, title: name }),
+      i.url ? externalLink(i.url, wholeWords(name), name, { class: "task-title tracker-item-title", title: name })
+        : el("span", { class: "task-title tracker-item-title", title: name }, ...wholeWords(name)),
       sub ? el("span", { class: "tracker-item-done muted small" },
         el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
         `${sub[0]} of ${sub[1]} done`) : null,

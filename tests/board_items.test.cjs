@@ -129,8 +129,8 @@ const board = () => ({
     item(900, "Loop", { sub_issues: [0, 2], children: [sub(901, "One"), sub(902, "Two")] }),
     item(901, "One", { parent: 900, needs: [need(902)] }),
     item(902, "Two", { parent: 900, needs: [need(901)] }),
-    item(12, "Fix it", { kind: "pull_request", status: "In review" }),
-    item(null, "An idea", { kind: "draft", status: null }),
+    item(12, "Fix the sign-in form", { kind: "pull_request", status: "In review" }),
+    item(null, "An idea for draft-login-form", { kind: "draft", status: null }),
     item(840, "Gone", { open: false, status: "Done" }),
     item(860, "Finished epic", { sub_issues: [3, 3],
       children: [done(861, "First"), done(862, "Second"), done(863, "Third")] }),
@@ -198,7 +198,7 @@ async function treeCases() {
   assert.equal($("#tracker-items-desc").textContent, "10 open items on Roadmap.");
   assert.deepEqual(groups(), ["In progress (2)", "Todo (5)", "In review (1)", "No status (1)", "All sub-issues done (1)"]);
 
-  // The item on one line: its toggle, its number and title (the whole in its tooltip), how
+  // The item's row: its toggle, its number and title (whole, the same in its tooltip), how
   // many sub-issues are done with a bar, its open needs only, then Plan it and Draft with a
   // model….
   const epic = row("#830");
@@ -286,7 +286,13 @@ async function treeCases() {
     assert.equal(treeOf(name), null);
     assert.equal(row(name).querySelectorAll("button").length, 0);
   }
+  assert.equal(row("#12").querySelector(".tracker-item-title").textContent, "#12 Fix the sign-in form");
   assert.equal(row("#12").querySelector(".tracker-item-facts").textContent, "pull request");
+  // A title is whole: it wraps between its words, never inside a name with a hyphen, as a link
+  // or as text (#1676: the UX check found titles cut with an ellipsis).
+  assert.deepEqual(["#12", "An idea"].map((n) => row(n).querySelector(".tracker-item-title"))
+    .map((t) => [t.localName, t.querySelectorAll(".whole-word").map((s) => s.textContent)]),
+  [["a", ["sign-in"]], ["span", ["draft-login-form"]]]);
   assert.equal(row("#840"), undefined);
 
   // Every sub-issue done: in the last group, closed at first, that its toggle opens; the
