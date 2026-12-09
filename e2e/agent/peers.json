@@ -11,7 +11,7 @@
         "lead_turns": true,
         "check_runs": true,
         "shares": [
-          { "name": "app", "access": "workspace-write", "repo": "acme/app", "checks": ["test", "lint", "e2e"],
+          { "name": "app", "access": "full", "repo": "acme/app", "checks": ["test", "lint", "e2e"],
             "worktrees": true, "pull_requests": true }
         ]
       },
@@ -50,7 +50,7 @@
         "role": "Builds the API and writes release notes",
         "check_runs": true,
         "shares": [
-          { "name": "web", "access": "workspace-write", "repo": "acme/web", "checks": ["test", "build"],
+          { "name": "web", "access": "full", "repo": "acme/web", "checks": ["test", "build"],
             "worktrees": true, "pull_requests": true },
           { "name": "app", "access": "workspace-write", "repo": "acme/app", "checks": ["test", "lint"],
             "worktrees": true }

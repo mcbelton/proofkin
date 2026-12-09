@@ -241,7 +241,8 @@ test.describe("Branch or pull request's row (Documents)", () => {
   /**
    * The failures on a Documents form whose row aligns its items `align`: Documents of, Repository,
    * Branch or pull request with its three-line hint, and Show documents, which starts where the
-   * inputs do. `branch` styles the Branch field.
+   * inputs do. Its boxes hold their borders and padding, as ui/app.css sizes them, so each field
+   * is 36 px tall. `branch` styles the Branch field.
    */
   async function form(page, { align = "flex-start", branch = "" } = {}) {
     const field = (id, label, hint = "") => `<label class="field" id="${id}-field"
@@ -251,7 +252,7 @@ test.describe("Branch or pull request's row (Documents)", () => {
         : `<select id="${id}" style="height: 36px"><option>app</option></select>`}${hint}</label>`;
     const hint = `<span style="display: block; height: 56px; font-size: 12.5px">A branch's name, or # and a pull request's number.</span>`;
     await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
-      <style>body { font: 14px/1.5 sans-serif; margin: 8px; }</style></head><body>
+      <style>*, *::before, *::after { box-sizing: border-box; } body { font: 14px/1.5 sans-serif; margin: 8px; }</style></head><body>
       <div id="docs-dialog" style="width: 960px"><form id="docs-form" style="display: flex; flex-wrap: wrap; align-items: ${align}; gap: 10px 12px">
         ${field("docs-source", "Documents of")}${field("docs-repo", "Repository")}${field("docs-at", "Branch or pull request", hint)}
         <div class="dialog-actions" style="margin-top: ${align === "flex-start" ? 24 : 0}px">

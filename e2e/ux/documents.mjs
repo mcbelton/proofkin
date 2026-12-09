@@ -87,8 +87,10 @@ export function tableHeaders({ root = "body", slack = 1, column = "Provider" } =
   for (const th of heads) {
     const s = getComputedStyle(th);
     const box = th.getBoundingClientRect();
-    const left = box.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
-    const right = box.right - parseFloat(s.borderRightWidth) - parseFloat(s.paddingRight);
+    // A table that collapses its borders (the reader's) has half of each border in the cell.
+    const border = getComputedStyle(th.closest("table")).borderCollapse === "collapse" ? 0.5 : 1;
+    const left = box.left + border * parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
+    const right = box.right - border * parseFloat(s.borderRightWidth) - parseFloat(s.paddingRight);
     const element = `th "${words(th.textContent)}"`;
     const texts = document.createTreeWalker(th, NodeFilter.SHOW_TEXT);
     for (let node = texts.nextNode(); node; node = texts.nextNode()) {

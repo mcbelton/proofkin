@@ -5,8 +5,12 @@
 // Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items.
 
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
- * and a sign-off. Its names have hyphens, and each step gets an issue on the board. */
-export const RUNNING_PLAN = `draft-login-form @builder-one:app Draft the login form with email and passkey fields
+ * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
+ * sub-issue of the board's passkey sign-in issue, #101, which the run works on. The run makes
+ * no issue of its own first, so GitHub's limit for creating content lets its steps' issues go
+ * as it starts, and the page shows them on its steps (those it holds back show at its end). */
+export const RUNNING_PLAN = `track: #101
+draft-login-form @builder-one:app Draft the login form with email and passkey fields
 add-session-store @builder-two:web verify=test,build Add a session store that survives a restart
 wire-passkey-sign-in after draft-login-form @builder-one:app verify=test,lint Wire passkey sign-in to the login form
 update-account-menu-provider-name after draft-login-form @review-bot-3:app Show the provider's name in the account menu

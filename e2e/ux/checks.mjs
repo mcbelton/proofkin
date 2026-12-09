@@ -195,8 +195,13 @@ export function runChecks({ root = "body", minText = 12, slack = 1 } = {}) {
       if (isSvg && el.getScreenCTM) {
         const m = el.getScreenCTM();
         if (m) scale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
-      } else if (el.offsetHeight > 0) {
-        scale = el.getBoundingClientRect().height / el.offsetHeight;
+      } else {
+        // Its box as drawn against its box as laid out, along its longer side. offsetWidth and
+        // offsetHeight are whole pixels: a difference within their rounding is no scale (12 px
+        // text in a 16.8 px line is laid out 17 px high, and drawn at 12 px).
+        const r = el.getBoundingClientRect();
+        const [drawnSide, laidSide] = el.offsetWidth >= el.offsetHeight ? [r.width, el.offsetWidth] : [r.height, el.offsetHeight];
+        if (laidSide > 0 && Math.abs(drawnSide - laidSide) > 1) scale = drawnSide / laidSide;
       }
       const drawn = font * scale;
       if (drawn < minText - 0.05) {
