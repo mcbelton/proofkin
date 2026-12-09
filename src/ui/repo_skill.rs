@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::repo_skill::{self, FolderSkill, RepositorySkill};
 
 /// The repository `name` linked to `profile`.
-fn linked(profile: &Profile, name: &str) -> Result<Repo, ApiError> {
+pub(super) fn linked(profile: &Profile, name: &str) -> Result<Repo, ApiError> {
     RepoStore::load(&profile.repos_path())
         .map_err(internal)?
         .get(name)

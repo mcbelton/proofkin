@@ -84,7 +84,7 @@ static ENDPOINT_ID: std::sync::LazyLock<regex::Regex> =
 
 /// `text` as it may go on GitHub: secrets redacted (see [`crate::redact`]), and local paths
 /// and endpoint IDs replaced, as `[REDACTED:local-path]` and `[REDACTED:endpoint-id]`.
-pub(super) fn scrub(text: &str) -> String {
+pub(crate) fn scrub(text: &str) -> String {
     let text = crate::redact::redact(text).0;
     let text = LOCAL.replace_all(&text, "${1}[REDACTED:local-path]");
     ENDPOINT_ID

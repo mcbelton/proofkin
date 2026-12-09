@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-1550-11",
+      "area": "ui",
+      "claim": "Where the web UI shows a linked repository (the GitHub card), Lessons shows its development lessons from the boss's web API: those waiting and what they wait for, those in the open lessons pull request with a link to it that opens a new tab, and those rejected with where and why, each with its evidence (pull request, round and commit). Lesson text and evidence show as plain text, never as markup or Markdown, and a pull request address that isn't a web address isn't linked. The switch that turns them on or off is named by its setting and reads out its state, why nothing is gathered while the repository keeps no skills, and what each choice does; it says Saving… while it saves, and a refusal shows inline in the server's words with the switch as it was (issue #1550).",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    }
+  ]
+}

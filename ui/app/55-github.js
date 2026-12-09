@@ -59,6 +59,11 @@ async function loadGithub() {
           title: "Your model drafts a skill for this folder's tasks from the repository's docs and build files; nothing uses it until you save it",
           onclick: (e) => openRepoSkill(r, e.currentTarget),
         }, repoSkillLabel(r)),
+        el("button", {
+          type: "button", class: "btn small", "data-repo-lessons": r.name, "aria-label": `Lessons of ${r.slug}`,
+          title: "The lessons your model drew from this repository's merged pull requests, which the boss proposes to its development skill by pull request, and the switch that turns them on or off",
+          onclick: (e) => openRepoLessons(r, e.currentTarget),
+        }, "Lessons"),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);

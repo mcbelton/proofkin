@@ -62,6 +62,17 @@ fn paused_note(dropped: Option<&str>) -> String {
     }
 }
 
+/// A review round's try that ended (see [`Inner::address_pull_reviews`]): the head its work was
+/// made on, the commit it pushed, its report, whether a person is needed, and the development
+/// fact of the fix it pushed, for the boss (#1550).
+type ReviewTry = (
+    String,
+    Option<String>,
+    String,
+    bool,
+    Option<crate::repo_lessons::Observed>,
+);
+
 /// Whether `named`, the commit an already_fixed answer for `thread` names, shows the thread
 /// fixed (#1388): its full id when it is on the branch whose head is `head` and came after
 /// the thread's latest comment from a person, not the commit they commented on or one of
@@ -138,6 +149,20 @@ async fn kept_review(
         Some(wt.commit_pull_changes(&result.tree, &message).await?)
     } else {
         None
+    };
+    // The threads its fix fixed, a development fact for the boss once it is pushed (#1550).
+    let fact = match &commit {
+        Some(commit) => {
+            let fixed = threads
+                .iter()
+                .zip(&result.answers)
+                .filter(|(_, answer)| answer.answer == Decision::Fixed)
+                .map(|(thread, _)| thread.lesson_thread())
+                .collect();
+            let files = wt.pull_changed_files(commit).await.unwrap_or_default();
+            Some(crate::repo_lessons::Observed::review(fixed, commit, &files))
+        }
+        None => None,
     };
     let mut fixed = Vec::new();
     let mut already = Vec::new();
@@ -220,6 +245,7 @@ async fn kept_review(
         status: addressed,
         report,
         replies,
+        fact,
     })
 }
 
@@ -1814,7 +1840,8 @@ impl Inner {
 
     /// A maintenance round ended with `report`, as posted on the pull request. The step
     /// waits again, for `waiting`, saying `note`; the report goes with it as its last round,
-    /// and `round` says what kind of round it was.
+    /// `round` says what kind of round it was, and `fact` is the development fact of a round
+    /// that pushed a fix (#1550).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pull_round_ended(
         &self,
@@ -1825,6 +1852,7 @@ impl Inner {
         waiting: Waiting,
         report: &str,
         round: crate::retro::PullRound,
+        fact: Option<crate::repo_lessons::Observed>,
     ) {
         self.send_progress(
             id,
@@ -1832,6 +1860,7 @@ impl Inner {
             Progress {
                 last_round: Some(report.to_owned()),
                 pull_round: Some(round),
+                lesson_fact: fact.map(Box::new),
                 ..pull_request_wait(opened, note, waiting)
             },
         );
@@ -2025,7 +2054,7 @@ impl Inner {
         );
         // The round's comment names the commit it pushed, also when it then ends needing a
         // person (#1588).
-        let (based_on, pushed, head, summary, count, needs_person) = match self
+        let (based_on, pushed, head, summary, count, needs_person, fact) = match self
             .address_pull_reviews(
                 pulls,
                 id,
@@ -2043,9 +2072,15 @@ impl Inner {
             )
             .await
         {
-            Ok((based_on, head, summary, needs_person)) => {
-                (based_on, head.clone(), head, summary, true, needs_person)
-            }
+            Ok((based_on, head, summary, needs_person, fact)) => (
+                based_on,
+                head.clone(),
+                head,
+                summary,
+                true,
+                needs_person,
+                fact,
+            ),
             // A try the machine or GitHub's connection stopped waits for a later one, which
             // goes on with the model's checked work if the try kept it (#1588).
             Err(error) if retry.defer_transient(&error, pulls) => {
@@ -2058,19 +2093,21 @@ impl Inner {
                     .set(&tip.commit, CommitStatus::Failure, &summary)
                     .await;
                 // A round whose every try stopped so doesn't count, unless it pushed or replied
-                // before it stopped: its comment doesn't mark its threads as tried.
+                // before it stopped: its comment doesn't mark its threads as tried. A fix it
+                // pushed is still a development fact (#1550).
                 let posted = kept.as_ref().is_some_and(KeptRound::posted);
                 let count = posted || Stop::of(&error).is_none();
-                let (based_on, pushed) = match kept {
+                let (based_on, pushed, fact) = match kept {
                     Some(KeptRound {
                         head,
                         commit,
                         pushed,
+                        fact,
                         ..
-                    }) => (head, commit.filter(|_| pushed)),
-                    None => (tip.commit.clone(), None),
+                    }) => (head, commit.filter(|_| pushed), fact.filter(|_| pushed)),
+                    None => (tip.commit.clone(), None, None),
                 };
-                (based_on, pushed, None, summary, count, true)
+                (based_on, pushed, None, summary, count, true, fact)
             }
         };
         *retrying = false;
@@ -2104,7 +2141,7 @@ impl Inner {
         };
         let note = format!("{note}{ignored}");
         let round = crate::retro::PullRound::review(pushed.is_some());
-        self.pull_round_ended(id, task_id, opened, &note, kind, &posted, round);
+        self.pull_round_ended(id, task_id, opened, &note, kind, &posted, round, fact);
         *last_note = note;
         Ok(match head {
             Some(commit) => ReviewPoll::Pushed(commit),
@@ -2113,8 +2150,7 @@ impl Inner {
         })
     }
 
-    /// A try of a review round on `threads`: the head its work was made on, the commit it
-    /// pushed, its report, and whether a person is needed.
+    /// A try of a review round on `threads` ([`ReviewTry`]).
     #[allow(clippy::too_many_arguments)]
     async fn address_pull_reviews(
         &self,
@@ -2131,7 +2167,7 @@ impl Inner {
         round: &str,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
-    ) -> Result<(String, Option<String>, String, bool)> {
+    ) -> Result<ReviewTry> {
         let plural = if threads.len() == 1 { "" } else { "s" };
         statuses
             .set(
@@ -2309,8 +2345,9 @@ impl Inner {
         } else if !problems.is_empty() {
             summary += &format!("\n\nreview comments need a person: {}", problems.join("; "));
         }
-        let KeptRound { head, commit, .. } =
-            retry.kept.take().expect("the round's checked work is kept");
-        Ok((head, commit, summary, !problems.is_empty()))
+        let KeptRound {
+            head, commit, fact, ..
+        } = retry.kept.take().expect("the round's checked work is kept");
+        Ok((head, commit, summary, !problems.is_empty(), fact))
     }
 }

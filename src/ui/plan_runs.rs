@@ -1051,6 +1051,7 @@ async fn run_plan_here(
             },
         ),
         retro: crate::retro::Trace::new(&plan),
+        lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
@@ -1284,6 +1285,15 @@ async fn run_plan_here(
     if run.lessons.is_some() {
         shared.runs_changed();
     }
+    crate::repo_lessons::finish(
+        shared.executor.as_deref().or(agent.local_executor()),
+        &shared.info.profile,
+        &ready,
+        &ctx.lessons,
+        &run,
+        |line| shared.system("info", line),
+    )
+    .await;
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
         run_id: saved_run.ok(),

@@ -658,7 +658,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
@@ -670,6 +670,7 @@ function init() {
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();
+  initRepoLessons();
   if (typeof initRepoConnect === "function") initRepoConnect();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   $("#image-view-close").addEventListener("click", () => $("#image-view-dialog").close());

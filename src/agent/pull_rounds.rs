@@ -57,8 +57,8 @@ pub(super) enum CiRound {
 
 /// What a CI-fix round's work ended with, before its report.
 enum CiWork {
-    /// The pushed fix and the round's summary.
-    Fixed(String, String),
+    /// The pushed fix, the round's summary and its development fact for the boss (#1550).
+    Fixed(String, String, Option<crate::repo_lessons::Observed>),
     Reran(CiRerun),
 }
 
@@ -1111,6 +1111,8 @@ impl Inner {
                     redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
                     redact(&details),
                 );
+                // What failed, as its job's log says, and what fixed it.
+                let fact = crate::repo_lessons::Observed::ci_fix(job, &log.text, &commit, &paths);
                 retry.kept = Some(KeptRound {
                     head: tip.commit.clone(),
                     check: Some(job.clone()),
@@ -1121,6 +1123,7 @@ impl Inner {
                     status: format!("Fixed CI: {job}"),
                     report: summary,
                     replies: Vec::new(),
+                    fact: Some(fact),
                 });
             }
             let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
@@ -1148,7 +1151,7 @@ impl Inner {
             {
                 summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
             }
-            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary))
+            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary, kept.fact.clone()))
         }
         .await;
         let result = match result {
@@ -1164,7 +1167,7 @@ impl Inner {
                 self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
                 return CiRound::Reran(rerun);
             }
-            Ok(CiWork::Fixed(commit, summary)) => Ok((commit, summary)),
+            Ok(CiWork::Fixed(commit, summary, fact)) => Ok((commit, summary, fact)),
             Err(error) => Err(error),
         };
         // A try the machine or GitHub's connection stopped waits for a later one, which goes on
@@ -1183,12 +1186,12 @@ impl Inner {
             .err()
             .and_then(Stop::of)
             .and_then(Stop::gave_up);
-        let (head, summary) = match result {
-            Ok((commit, summary)) => {
+        let (head, summary, fact) = match result {
+            Ok((commit, summary, fact)) => {
                 statuses
                     .set(&commit, CommitStatus::Success, &format!("Fixed CI: {job}"))
                     .await;
-                (Some(commit), summary)
+                (Some(commit), summary, fact)
             }
             Err(error) => {
                 let mut summary = redact(&format!(
@@ -1203,7 +1206,7 @@ impl Inner {
                 statuses
                     .set(&tip.commit, CommitStatus::Failure, description)
                     .await;
-                (None, summary)
+                (None, summary, None)
             }
         };
         retry.needs_person = head.is_none();
@@ -1242,7 +1245,7 @@ impl Inner {
             }
         };
         let round = crate::retro::PullRound::ci(job, head.is_some());
-        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);
+        self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round, fact);
         CiRound::Fixed(head)
     }
 
@@ -1887,7 +1890,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             ),
         };
         let round = crate::retro::PullRound::conflict(head.is_some());
-        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round);
+        self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round, None);
         head
     }
 
