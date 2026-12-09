@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::Profile;
 use crate::github::{CloneUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, Repo, TaskBase};
 use crate::protocol::ReadyPullRequest;
+use crate::pulls::ci::CheckLimits;
 use crate::pulls::reviews::{HostComment, HostThread};
 use crate::pulls::{
     Asked, ChecksWait, CommitStatus, Conflict, MergeHost, Opened, PullHead, PullRequestAsk,
@@ -650,8 +651,8 @@ impl MergeHost for AzureRepos {
     /// while a blocking branch policy (required reviewers, build validation) still evaluates
     /// it: it is ready only once they all pass, and never once one rejected it. It merges
     /// only on the checks its folder's agent ran without CI (#1153): Azure Pipelines come in
-    /// part 3. Strict, it is behind when its base branch moved on from the commit those
-    /// checks ran on.
+    /// part 3, so no CI check of its can be stuck in progress (#1623). Strict, it is behind
+    /// when its base branch moved on from the commit those checks ran on.
     async fn check_ready(
         &self,
         _host: &str,
@@ -660,6 +661,7 @@ impl MergeHost for AzureRepos {
         ready: &ReadyPullRequest,
         wait: ChecksWait,
         strict: bool,
+        _stuck: Option<&CheckLimits>,
     ) -> Result<PlanMergeCheck> {
         let url = self.azure.pull_request_url(ready.number);
         if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
@@ -1235,6 +1237,7 @@ mod tests {
                 ready,
                 wait,
                 false,
+                None,
             )
             .await
     }

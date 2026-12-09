@@ -13,6 +13,7 @@ use super::merge_queue::{self, Batch, BatchEnd, Done, Entry, Member, Outcome, St
 use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
+use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
     BatchBuild, BranchUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, UnattendedPull,
@@ -21,6 +22,7 @@ use crate::github::{
 use crate::llm::{Access, LlmTask};
 use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
+use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
 use crate::pulls::{ChecksVerdict, ChecksWait, CommitStatus, set_maintenance_status};
@@ -97,6 +99,9 @@ struct Pull {
     /// While they hold its ready pull request: what its card shows in place of the folder's
     /// agent's ready note, and that note.
     signoffs_shown: Option<(String, String)>,
+    /// The ready head whose stuck check the boss re-ran, and what its card says of it
+    /// (#1623).
+    rerun_note: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -365,12 +370,20 @@ enum AttemptKind {
     /// The plan's work on a merge queue batch or on its repository's workflow triggers
     /// (#1174): what it did is in the queues.
     Queue,
+    /// A check of the ready head was stuck in progress, and the boss re-ran its job (#1623):
+    /// the head and the check's name. The boss checks the head again.
+    Reran {
+        head: String,
+        check: String,
+    },
 }
 
-/// What [`try_merge`] did.
+/// What [`try_merge`] did: it merged, found the head behind its base, or re-ran the job of
+/// check `check`, stuck in progress (#1623).
 enum MergeOutcome {
     Merged,
     Behind { base: String },
+    Reran { check: String },
 }
 
 struct ReviewBatch {
@@ -396,6 +409,7 @@ impl Merges {
                     released: None,
                     signoffs: Vec::new(),
                     signoffs_shown: None,
+                    rerun_note: None,
                 },
             );
         }
@@ -486,12 +500,14 @@ impl Merges {
 
     /// Starts the boss's work on ready pull requests: delegated reviews of declines, and
     /// merges. Returns the steps whose place in a merge queue, or merge note, changed.
+    /// `history` gives how long each folder's CI checks took, for their limits (#1623).
     pub(super) fn start_ready(
         &mut self,
         agent: &Agent,
         ctx: &RunContext,
         plan: &Plan,
         states: &BTreeMap<String, StepState>,
+        history: &CheckHistory,
     ) -> Vec<String> {
         let mut changed = Vec::new();
         let Some(profile) = &ctx.owner_profile else {
@@ -814,6 +830,10 @@ impl Merges {
                     }
                 }
             }
+            // How long its folder's CI checks may run before they count as stuck (#1623).
+            let folder = step.share.as_deref();
+            let limits =
+                CheckLimits::new(folder.map(|f| history.ci_longest(f)).unwrap_or_default());
             let agent = agent.clone();
             let (step, ready) = (step.id.clone(), ready.clone());
             let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
@@ -834,6 +854,7 @@ impl Merges {
                     &sent,
                     &ready,
                     wait,
+                    &limits,
                     strict,
                     stopped,
                     cancelled,
@@ -845,6 +866,13 @@ impl Merges {
                         AttemptKind::Behind {
                             head: ready.head,
                             base,
+                        },
+                        String::new(),
+                    ),
+                    Ok(MergeOutcome::Reran { check }) => (
+                        AttemptKind::Reran {
+                            head: ready.head,
+                            check,
                         },
                         String::new(),
                     ),
@@ -951,7 +979,16 @@ impl Merges {
             .review_note
             .as_ref()
             .and_then(|(pr, note)| (progress.pull.as_ref() == Some(pr)).then_some(note));
-        for note in [review_note, merge_note.as_ref()].into_iter().flatten() {
+        // The boss re-ran the job of the ready head's stuck check (#1623).
+        let rerun_note = pull
+            .rerun_note
+            .as_ref()
+            .filter(|(head, _)| ready(progress).is_some_and(|ready| ready.head == *head))
+            .map(|(_, note)| note);
+        for note in [review_note, rerun_note, merge_note.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if !note.is_empty() && !progress.text.contains(note.as_str()) {
                 progress.text.push_str("; ");
                 progress.text.push_str(note);
@@ -1093,6 +1130,15 @@ impl Merges {
                         applies
                     }
                 }
+            }
+            AttemptKind::Reran { head, check } => {
+                // Not a merge attempt: the boss checks the head again while its job re-runs.
+                pull.sent.merge_attempts.remove(&head);
+                keep(ctx, &step, &pull.sent);
+                let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                let note = format!("Re-ran CI's `{check}` job: its check was stuck in progress");
+                pull.rerun_note = Some((head, note));
+                applies
             }
             AttemptKind::Told | AttemptKind::Queue => false,
         };
@@ -1631,6 +1677,7 @@ async fn try_merge(
     sent: &SentStep,
     ready: &ReadyPullRequest,
     wait: ChecksWait,
+    limits: &CheckLimits,
     strict: bool,
     stopped: RunCancellation,
     cancelled: RunCancellation,
@@ -1659,12 +1706,15 @@ async fn try_merge(
     let line = repo_line(&host, &slug);
     let seen = line.merges();
     checked_without_ci(agent, sent, task, ready)?;
-    // Waits while the ready head's checks haven't started or finished.
+    // Waits while the ready head's checks haven't started or finished, and re-runs the job of
+    // one stuck in progress once (#1623).
     let checked = tokio::select! {
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the step ended before the boss could merge"),
-        checked = creds.check_ready(&host, &slug, &ask.branch, ready, wait, strict) => checked,
+        checked = creds.check_ready(
+            &host, &slug, &ask.branch, ready, wait, strict, Some(limits),
+        ) => checked,
     };
     // Its checks were slowed if the token's rate limit ran low: the feed says so (#1212).
     if let Some(github) = creds.github() {
@@ -1674,6 +1724,7 @@ async fn try_merge(
         PlanMergeCheck::Ready(id) => (id, false),
         PlanMergeCheck::WithoutCi(id) => (id, true),
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
+        PlanMergeCheck::Reran(check) => return Ok(MergeOutcome::Reran { check }),
     };
     let merge = MergeFor {
         agent,
@@ -1879,6 +1930,9 @@ impl MergeFor<'_> {
                     PlanMergeCheck::Ready(again) => (id, without_ci) = (again, false),
                     PlanMergeCheck::WithoutCi(again) => (id, without_ci) = (again, true),
                     PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
+                    PlanMergeCheck::Reran(check) => {
+                        bail!("CI's `{check}` check was stuck in progress")
+                    }
                 }
             }
             self.confirm()?;
@@ -1959,7 +2013,7 @@ impl MergeFor<'_> {
                     strict,
                 } => {
                     creds
-                        .check_ready(host, slug, branch, ready, wait, strict)
+                        .check_ready(host, slug, branch, ready, wait, strict, None)
                         .await
                 }
                 Recheck::Unattended {
@@ -2375,12 +2429,13 @@ impl BatchLead {
         };
         let ready = member_ready(member);
         match creds
-            .check_plan_merge(host, slug, &member.branch, &ready, wait, false)
+            .check_plan_merge(host, slug, &member.branch, &ready, wait, false, None)
             .await?
         {
             PlanMergeCheck::Ready(id) => Ok((base, id)),
             PlanMergeCheck::WithoutCi(_) => bail!("its repository has no CI"),
             PlanMergeCheck::Behind { base } => bail!("it is behind {base}"),
+            PlanMergeCheck::Reran(check) => bail!("CI's `{check}` check was stuck in progress"),
         }
     }
 

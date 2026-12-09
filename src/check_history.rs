@@ -371,6 +371,26 @@ impl CheckHistory {
         median(&times)
     }
 
+    /// The longest the pull request CI of `folder` took to run each of its checks, in
+    /// milliseconds, by the check's name: over the last [`TYPICAL_OF`] merged pull requests
+    /// whose CI passed and timed it. The boss takes a check that runs past twice that for
+    /// stuck in progress (#1623).
+    pub fn ci_longest(&self, folder: &str) -> BTreeMap<String, u64> {
+        let mut times: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for ran in self.recent.iter().filter(|ran| ran.folder == folder) {
+            for (name, millis) in &ran.ci {
+                let runs = times.entry(name.clone()).or_default();
+                if runs.len() < TYPICAL_OF {
+                    runs.push(*millis);
+                }
+            }
+        }
+        times
+            .into_iter()
+            .filter_map(|(name, runs)| Some((name, runs.into_iter().max()?)))
+            .collect()
+    }
+
     /// Where a step's check its folder's pull request CI also runs goes, in `mode`, when
     /// `peer` would run it in `folder` (see [`place`]), and the times that decided it.
     pub fn place(
