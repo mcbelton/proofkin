@@ -7,8 +7,8 @@
 //   arrows no other path implies;
 // - `large`: a 30-step plan is drawn at 100%, never shrunk, its cards apart, growing downward;
 // - `live`: a running plan's statuses on its cards (an icon, a stripe and words) and in their
-//   accessible names, its parts' headers and its links; drawn again, focus stays on its step
-//   or link;
+//   accessible names, its parts' headers and its links, each named with what it shows first
+//   (WCAG 2.5.3); drawn again, focus stays on its step or link;
 // - `keys`: keyboard focus, the arrow keys, zoom never under 100%, the plan check's problems
 //   and the table;
 // - `labels`: no text in the drawing is outlined;
@@ -66,6 +66,33 @@ const press = async (key) => {
 /// part:<key>, a link by its text.
 const tabStops = (box) => box.querySelectorAll('.pg-svg [tabindex="0"], .pg-svg a').map((el) => el.getAttribute("data-step")
   ?? (el.getAttribute("data-part") ? `part:${el.getAttribute("data-part")}` : `link:${el.textContent}`));
+/// Text as axe's label-content-name-mismatch check compares a control's name with what it
+/// shows (WCAG 2.5.3): lowercase, without the punctuation it leaves out, its spaces single.
+const axeWords = (text) => String(text ?? "").toLowerCase()
+  .replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&£¢¥§€()*+,\-.\/:;<=>?@\[\]^_`{|}~±]/g, "")
+  .replace(/\s+/g, " ").trim();
+/// What `node` shows a screen reader, as that check reads it: its text, each SVG text element's
+/// apart from the next, without what is aria-hidden (a card's icon).
+const shownText = (node) => {
+  if (!(node instanceof Element)) return node.textContent;
+  if (node.getAttribute("aria-hidden") === "true") return "";
+  const text = node.childNodes.map(shownText).join("");
+  return node.localName === "text" ? ` ${text} ` : text;
+};
+/// Each card, part header and link drawn in `box`, and each link of its table, has in its name
+/// the text it shows (WCAG 2.5.3); `at` names the case. Read as above, and as one string, the
+/// strictest way such a check may read it: all of its text, aria-hidden or not, its SVG text
+/// elements apart only where the page has a space between them. Every card passed the first
+/// reading, yet the UX check's axe flagged each one (#1676); read the second way, each began
+/// with its task's desc and ran its lines together.
+function namedAsShown(box, at) {
+  for (const el of box.querySelectorAll(".pg-node, .pg-part-toggle, .pg-nodes a, .pg-table a")) {
+    const name = el.getAttribute("aria-label");
+    for (const shown of [shownText(el), el.textContent]) {
+      assert.ok(axeWords(name).includes(axeWords(shown)), `${at}: "${name}" has what it shows in it, "${shown.trim()}"`);
+    }
+  }
+}
 
 function textCases() {
   const text = [
@@ -222,10 +249,10 @@ function liveCases() {
   // Each card's status: on it as an icon, a stripe and words (never color alone), and in its
   // accessible name in words, with what it is doing; a waiting step says what it waits for.
   const expected = {
-    design: ["Done", "Done"], impl: ["Running", "Running: editing src/lib.rs"],
+    design: ["Done", "Done"], impl: ["Running", "Running, editing src/lib.rs"],
     review: ["Waiting for impl to finish", "Waiting for impl to finish"],
-    night: ["Paused", "Paused: bob is paused"], ok: ["Failed", "Failed"], ship: ["Skipped", "Skipped"],
-    lead: ["Cancelled", "Cancelled"], gh: ["Waiting on GitHub", "Waiting on GitHub: waiting for CI"],
+    night: ["Paused", "Paused, bob is paused"], ok: ["Failed", "Failed"], ship: ["Skipped", "Skipped"],
+    lead: ["Cancelled", "Cancelled"], gh: ["Waiting on GitHub", "Waiting on GitHub, waiting for CI"],
     late: ["Resumed in plan 20", "Resumed in plan 20"],
   };
   for (const [id, [word, words]] of Object.entries(expected)) {
@@ -239,16 +266,19 @@ function liveCases() {
     assert.equal(g.getAttribute("role"), "button");
     assert.ok(g.getAttribute("aria-label").endsWith(". Show its task"));
   }
-  assert.match(node("impl").getAttribute("aria-label"), /^Step impl, Model step on @bob:app, Running: editing src\/lib\.rs, model gpt-5\.1, checks test, lint, after design\. Show its task$/);
-  assert.match(node("review").getAttribute("aria-label"), /Squad step on #qa \(qa1\).*applies the work of impl/);
+  // Its name starts with what its card says, as drawn (WCAG 2.5.3), then what only its arrows
+  // show; so does each part header's and link's.
+  assert.match(node("impl").getAttribute("aria-label"), /^impl, do impl, Model step · @bob:app, Running, editing src\/lib\.rs, Checks: test, lint, Model gpt-5\.1, after design\. Show its task$/);
+  assert.match(node("review").getAttribute("aria-label"), /Squad step · #qa \(qa1\).*applies the work of impl/);
+  namedAsShown(box, "live");
   // Its kind and who runs it, on the card.
   assert.deepEqual(node("review").querySelectorAll('text[data-role="kind"]').map((t) => t.textContent), ["Squad step · #qa (qa1)"]);
   // Two parts: the pull request step ship with the steps that lead to it, and the steps after
   // it. Each header says its number and title, its progress, and its pull request; both parts
   // run, so both are open.
   assert.deepEqual(box.querySelectorAll(".pg-part-toggle").map((t) => [t.getAttribute("data-part"), t.getAttribute("aria-expanded"), t.getAttribute("aria-label")]), [
-    ["ship", "true", "Part 1 of 2: do ship. 1/5 done, 1 running, 1 failed. Pull request #12"],
-    ["*", "true", "Part 2 of 2: after the last pull request. 0/4 done, after part 1"],
+    ["ship", "true", "Part 1 of 2 · do ship, 1/5 done · 1 running · 1 failed, Pull request #12"],
+    ["*", "true", "Part 2 of 2 · after the last pull request, 0/4 done · after part 1"],
   ]);
   assert.deepEqual(box.querySelectorAll(".pg-part").map((p) => p.querySelectorAll("text").map((t) => t.textContent)), [
     ["Part 1 of 2 · do ship", "1/5 done · 1 running · 1 failed", "Pull request #12"],
@@ -262,8 +292,8 @@ function liveCases() {
     ["https://github.com/o/r/issues/7", "_blank", "Issue #7"],
     ["https://github.com/o/r/pull/12", "_blank", "PR #12"],
   ]);
-  assert.equal(links[0].getAttribute("aria-label"), "Part 1's pull request, #12 (opens a new tab)");
-  assert.equal(links[2].getAttribute("aria-label"), "Step ship's pull request, #12 (opens a new tab)");
+  assert.equal(links[0].getAttribute("aria-label"), "Pull request #12: part 1's pull request (opens a new tab)");
+  assert.equal(links[2].getAttribute("aria-label"), "PR #12: step ship's pull request (opens a new tab)");
   // The legend says what each line means and names the statuses it shows.
   const legend = box.querySelector(".pg-legend").textContent;
   for (const word of ["Solid arrow", "Dotted arrow", "apply", "Done", "Running", "Waiting", "Paused", "Failed", "Skipped", "Cancelled", "Resumed"]) {
@@ -279,10 +309,10 @@ function liveCases() {
   assert.equal(box.querySelectorAll(".pg").length, 1, "drawn again in place");
   assert.equal(document.activeElement, node("impl"));
   assert.equal(node("impl").getAttribute("data-status"), "done");
-  assert.ok(node("review").getAttribute("aria-label").includes(", Running: running test"));
+  assert.ok(node("review").getAttribute("aria-label").includes(", Running, running test"));
   // So does focus on a link: a step's issue or pull request, or a part's pull request.
   const linkIn = (label) => box.querySelectorAll(".pg-nodes a").find((a) => a.getAttribute("aria-label").startsWith(label));
-  for (const label of ["Step design's issue", "Step ship's pull request", "Part 1's pull request"]) {
+  for (const label of ["Issue #7: step design's issue", "PR #12: step ship's pull request", "Pull request #12: part 1's pull request"]) {
     linkIn(label).focus();
     G.show(box, G.fromTasks(moved), { label: "Plan 1", onActivate: (n) => activated.push(n.task) });
     assert.equal(document.activeElement, linkIn(label), `the focus stays on ${label}`);
@@ -364,7 +394,8 @@ async function keyCases() {
   assert.equal(at("c").getAttribute("data-problem"), "error");
   assert.equal(at("e").getAttribute("data-problem"), "warning");
   assert.equal(at("a").getAttribute("data-problem"), null);
-  assert.match(at("c").getAttribute("aria-label"), /, error: line 3: no peer w\. Go to its line$/);
+  assert.match(at("c").getAttribute("aria-label"), /, Error: line 3: no peer w, after a\. Go to its line$/);
+  namedAsShown(box, "keys");
   const said = (id, role) => at(id).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" ");
   assert.deepEqual([said("c", "error"), said("e", "warning")], ["Error: line 3: no peer w", "Warning: line 5: no reviewers"]);
   assert.ok(box.querySelector(".pg-legend").textContent.includes("A problem the plan check found"));
@@ -518,19 +549,20 @@ async function wrapCases() {
   // Each header: its number and title (its pull request step's), its progress and its pull
   // request, and whether it is open.
   assert.deepEqual(["layout-pr", "draw-pr", "wire-pr"].map((k) => [toggleIn(box, k).getAttribute("aria-expanded"), toggleIn(box, k).getAttribute("aria-label")]), [
-    ["true", "Part 1 of 3: Open the layout's pull request. 2/7 done, 1 running. Pull request not open yet"],
-    ["false", "Part 2 of 3: Open the drawing's pull request. 0/6 done, after part 1. Pull request not open yet"],
-    ["false", "Part 3 of 3: Open the page's pull request. 0/6 done, after part 2. Pull request not open yet"],
+    ["true", "Part 1 of 3 · Open the layout's pull request, 2/7 done · 1 running, Pull request not open yet"],
+    ["false", "Part 2 of 3 · Open the drawing's pull request, 0/6 done · after part 1, Pull request not open yet"],
+    ["false", "Part 3 of 3 · Open the page's pull request, 0/6 done · after part 2, Pull request not open yet"],
   ]);
   assert.deepEqual(toggleIn(box, "layout-pr").querySelectorAll("text").map((t) => t.textContent),
     ["Part 1 of 3 · Open the layout's pull request", "2/7 done · 1 running", "Pull request not open yet"]);
   const expand = box.querySelector(".pg-tools").querySelectorAll("button").find((b) => b.textContent === "Expand all");
   assert.ok(!expand.hidden && expand.getAttribute("aria-disabled") === "false", "Expand all, while parts are folded");
-  // Each card's accessible name says its status in words.
+  // Each card's accessible name says its status in words, as its card does.
   assert.equal(nodeIn(box, "layout-review").getAttribute("aria-label"),
-    "Step layout-review, Model step on @w:app, Running, after layout-check, layout. Show its task");
-  assert.match(nodeIn(box, "layout").getAttribute("aria-label"), /^Step layout, Model step on @w:app, Done\. Show its task$/);
-  assert.match(nodeIn(box, "layout-signoff").getAttribute("aria-label"), /^Step layout-signoff, Approval on @me, Waiting for layout-docs to finish, after layout-docs\. /);
+    "layout-review, Review the layout, Model step · @w:app, Running, after layout-check, layout. Show its task");
+  assert.match(nodeIn(box, "layout").getAttribute("aria-label"), /^layout, Lay out the plan view, Model step · @w:app, Done\. Show its task$/);
+  assert.match(nodeIn(box, "layout-signoff").getAttribute("aria-label"), /^layout-signoff, Sign off the layout, Approval · @me, Waiting for layout-docs to finish, after layout-docs\. /);
+  namedAsShown(box, "wrap");
 
   // The arrow keys follow the drawn arrows, onto the next row where they wrap.
   nodeIn(box, "layout-review").focus();
@@ -585,14 +617,15 @@ async function wrapCases() {
   G.show(again, G.fromTasks(moved), { label: "Plan 698" });
   assert.deepEqual(["layout-pr", "draw-pr", "wire-pr"].map((k) => toggleIn(again, k).getAttribute("aria-expanded")), ["false", "true", "false"]);
   assert.deepEqual(["layout-pr", "draw-pr"].map((k) => toggleIn(again, k).getAttribute("aria-label")), [
-    "Part 1 of 3: Open the layout's pull request. 7/7 done. Pull request #41, merged",
-    "Part 2 of 3: Open the drawing's pull request. 5/6 done, 1 running, after part 1. Pull request #42, open, CI failing",
+    "Part 1 of 3 · Open the layout's pull request, 7/7 done, Pull request #41 · merged",
+    "Part 2 of 3 · Open the drawing's pull request, 5/6 done · 1 running · after part 1, Pull request #42 · open, CI failing",
   ]);
   // A part's pull request is a link of its own, saying how it stands.
   assert.deepEqual(again.querySelectorAll(".pg-part .pg-link").map((a) => [a.getAttribute("href"), a.textContent, a.getAttribute("aria-label")]), [
-    ["https://github.com/o/r/pull/41", "Pull request #41 · merged", "Part 1's pull request, #41 (opens a new tab)"],
-    ["https://github.com/o/r/pull/42", "Pull request #42 · open, CI failing", "Part 2's pull request, #42 (opens a new tab)"],
+    ["https://github.com/o/r/pull/41", "Pull request #41 · merged", "Pull request #41 · merged: part 1's pull request (opens a new tab)"],
+    ["https://github.com/o/r/pull/42", "Pull request #42 · open, CI failing", "Pull request #42 · open, CI failing: part 2's pull request (opens a new tab)"],
   ]);
+  namedAsShown(again, "the plan moved on");
   again.remove();
 }
 
@@ -816,12 +849,13 @@ function statusCases() {
   assert.equal(now.getAttribute("x"), words.getAttribute("x"), "it starts where the status's words do");
   // The failed step's checks, how each ended.
   assert.equal(said("lint", "checks"), "Checks: test passed (3.0 s), lint failed (0.5 s)");
-  // The same in each card's accessible name.
+  // The same in each card's accessible name, as its card says it.
   assert.equal(card("impl").getAttribute("aria-label"),
-    "Step impl, Model step on w2, Running on w2 for 14 min, attempt 2 of 3: editing src/parser.rs, after design. Show its task");
-  assert.equal(card("design").getAttribute("aria-label"), "Step design, Model step on @bob:app, Done on w1 in 4 min 5 s. Show its task");
+    "impl, Build the parser, Model step · w2, Running on w2 for 14 min · attempt 2 of 3, editing src/parser.rs, after design. Show its task");
+  assert.equal(card("design").getAttribute("aria-label"), "design, Write the design, Model step · @bob:app, Done on w1 in 4 min 5 s. Show its task");
   assert.equal(card("lint").getAttribute("aria-label"),
-    "Step lint, Squad step on #qa (qa1), Failed: check lint failed, checks test passed (3.0 s), lint failed (0.5 s), after design. Show its task");
+    "lint, do lint, Squad step · #qa (qa1), Failed: check lint failed, Checks: test passed (3.0 s), lint failed (0.5 s), after design. Show its task");
+  namedAsShown(box, "status");
   fits(box, laid, "status");
   // Drawn again later, how long each has run keeps up; how long one took stays.
   G.show(box, G.fromTasks(tasks), { label: "Plan 1", now: NOW + 6 * 60_000, onActivate: () => {}, actionLabel: "Show its task" });
@@ -931,8 +965,9 @@ function waitsCases() {
   }
   // With what its peer says, under it, and in its accessible name.
   assert.equal(page.said("ci", "now"), "waiting for CI on #66");
-  assert.ok(page.card("ci").getAttribute("aria-label").includes(", Waiting for CI for 7 min: waiting for CI on #66, "));
-  assert.ok(page.card("carol").getAttribute("aria-label").startsWith("Step carol, Approval on carol, Waiting for carol's approval for 1 h 5 min, "));
+  assert.ok(page.card("ci").getAttribute("aria-label").includes(", Waiting for CI for 7 min, waiting for CI on #66, "));
+  assert.ok(page.card("carol").getAttribute("aria-label").startsWith("carol, do carol, Approval · carol, Waiting for carol's approval for 1 h 5 min, "));
+  namedAsShown(page.box, "waits");
   fits(page.box, page.laid, "waits");
   page.box.remove();
 }
@@ -982,16 +1017,17 @@ function pullsCases() {
     none: "No pull request opened",
   });
   assert.deepEqual(links("passing").map((a) => [a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("aria-label")]), [
-    ["https://github.com/o/r/pull/41", "_blank", "Step passing's pull request, #41, open, CI passing (opens a new tab)"],
+    ["https://github.com/o/r/pull/41", "_blank", "PR #41 · open, CI passing: step passing's pull request (opens a new tab)"],
   ]);
   assert.deepEqual([said("merged", "status"), said("closed", "status")], ["Done on w in 1 h", "Failed: pull request #44 closed without being merged"]);
   // The same in each card's accessible name, and in its part's header.
   const named = (id) => card(id).getAttribute("aria-label");
-  assert.ok(named("unopened").includes(", pull request not open yet. "), named("unopened"));
+  assert.ok(named("unopened").includes(", Pull request not open yet. "), named("unopened"));
   assert.ok(named("failing").includes(", pull request #42, open, CI failing. "), named("failing"));
   assert.ok(named("merged").includes(", pull request #43, merged. "), named("merged"));
-  assert.ok(named("none").includes(", no pull request opened. "), named("none"));
-  assert.equal(toggleIn(box, "failing").getAttribute("aria-label"), "Part 4 of 8: do failing. 0/1 done. Pull request #42, open, CI failing");
+  assert.ok(named("none").includes(", No pull request opened. "), named("none"));
+  assert.equal(toggleIn(box, "failing").getAttribute("aria-label"), "Part 4 of 8 · do failing, 0/1 done, Pull request #42 · open, CI failing");
+  namedAsShown(box, "pulls");
   fits(box, laid, "pulls");
   box.remove();
 }
@@ -1046,12 +1082,18 @@ async function detailsCases() {
     "Model gpt-5.1 (high reasoning)",
   ]);
   assert.ok(card("layout").getAttribute("aria-label")
-    .endsWith(", model gpt-5.1 (plan default), effort high (peer default), checks test passed, lint running. Show its task"));
+    .endsWith(", Checks: test passed, lint running, Model gpt-5.1 (plan default) · effort high (peer default). Show its task"));
+  namedAsShown(box, "details");
 
   // The whole task shows under its card on focus, and on hover after a moment; its card's
-  // description says the same to screen readers.
+  // description says the same to screen readers: a desc, by reference, hidden, and out of the
+  // card, in the drawing's defs, which are never drawn, so that it isn't part of what the card
+  // shows.
   const tip = box.querySelector(".pg-tip");
-  assert.equal(card("layout").querySelector("desc").textContent, long);
+  const desc = document.getElementById(card("layout").getAttribute("aria-describedby"));
+  assert.deepEqual([desc.localName, desc.textContent, desc.getAttribute("aria-hidden"), desc.parentNode.localName],
+    ["desc", long, "true", "defs"]);
+  assert.ok(!card("layout").contains(desc));
   assert.deepEqual([tip.hidden, tip.getAttribute("aria-hidden")], [true, "true"]);
   const at = laid.cards.find((c) => c.id === "layout");
   card("layout").focus();

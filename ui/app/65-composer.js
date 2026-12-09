@@ -154,6 +154,30 @@ const PLAN_EXAMPLE = "fix @alice:app skill=implement-change verify=test claims=C
 
 let composerBusy = false;
 
+/** Wires the message box's mode switch (Chat, Run task, Plan, Develop) as a radio group: the
+ * mode chosen, by a click or the arrow keys, is the one checked and the switch's one tab stop.
+ * Only the switch's own radios: the box carries its mode in data-mode, for its layout, and its
+ * form role allows no aria-checked (#1676); the factory's Form and JSON are a switch of their
+ * own. */
+function wireModeSwitch() {
+  const modes = $(".segmented");
+  const radios = () => modes.querySelectorAll('[role="radio"]');
+  radioGroup(modes, (btn, viaKeyboard) => {
+    state.mode = btn.dataset.mode;
+    for (const b of radios()) {
+      b.setAttribute("aria-checked", String(b === btn));
+      b.tabIndex = b === btn ? 0 : -1;
+    }
+    renderTaskOptions();
+    // Keyboard users stay in the switch (arrow keys); mouse users go straight to typing.
+    if (!viaKeyboard) {
+      $(state.mode === "chat" ? "#chat-input" : state.mode === "develop" ? "#develop-input" : "#composer-input").focus();
+    }
+    if (state.mode === "develop") developShown();
+  });
+  for (const b of radios()) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
+}
+
 function updateComposer() {
   const chatting = state.mode === "chat";
   const asking = chatting && chat.active === "ask";

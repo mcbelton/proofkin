@@ -32,6 +32,8 @@ class Node {
   }
   replaceChildren(...children) {
     for (const child of this.children) child.parent = null;
+    // As in a browser, a string is a text of its own.
+    children = children.map((child) => (typeof child === "string" ? new Node(null, child) : child));
     for (const child of children) child.parent = this;
     this.children = children;
   }
@@ -169,6 +171,8 @@ async function check() {
   assert(feed().includes("Asking Sales… 1s"), feed());
   assert.equal($("#ask-feed").children[0].querySelector("span").attrs.role, "status");
   assert.equal(button("Stop").disabled, true); // Until the server names the task.
+  // Named with what it says first (WCAG 2.5.3).
+  assert.equal(button("Stop").attrs["aria-label"], "Stop this question");
   assert($("#send-btn").disabled && sendLabel.textContent === "Asking…");
   assert.equal($("#chat-new-ask").disabled, true);
   answer(running(first));
@@ -211,6 +215,7 @@ async function check() {
   button("Stop").click();
   assert.deepEqual(deleted, ["/api/tasks/900"]);
   assert.equal(button("Stopping…").disabled, true);
+  assert.equal(button("Stopping…").attrs["aria-label"], "Stopping this question");
   await tick();
   page.upsertTask({ ...slow, status: "cancelled", output: "Stopped by you before Microsoft 365 answered." });
   assert.match(feed(), /The launch moved to May.*The source file confirms May.*Slowly: who moved it\?/);
@@ -218,7 +223,9 @@ async function check() {
   assert.equal(chat.thread.id, next.id);
   assert(!$("#send-btn").disabled);
 
-  // Try again asks once more; past the limit, the turn says it took too long.
+  // Try again asks once more, named as it says, what it does in its tooltip; past the limit,
+  // the turn says it took too long.
+  assert.deepEqual([button("Try again").attrs["aria-label"], button("Try again").attrs.title], [undefined, "Ask this question again"]);
   replies.push(running({ ...slow, id: 901 }));
   button("Try again").click();
   await tick();

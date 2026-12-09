@@ -1,0 +1,150 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-NAMES-1676",
+      "area": "web ui",
+      "claim": "A control named apart from what it shows has its visible text in its accessible name, at its start with any detail after it (issue #1676, WCAG 2.5.3, axe's label-content-name-mismatch). A plan graph's step card, part header and links say their lines as drawn, then what only its arrows and links show, and the card's whole task stays its description, by reference, out of what it shows; the plan table's links start with what they show (Issue #1399, PR #1528). A plan card's step chips say their step, peer and review words first, as the chip shows them; Move to…, Cancel plan, Release hold…, and its Issue and Plan record links say what they show. A button that says Saving…, Removing… or Stopping… is named as it says. The header's endpoint id, a peer description's More and Less, Board items' Plan it and Draft with a model…, and a Microsoft 365 question's Stop and Try again say what they show too.",
+      "tests": [
+        "ui::a_running_plans_statuses_show_on_its_graph_nodes",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view",
+        "ui::a_pull_request_steps_graph_card_says_how_its_pull_request_stands",
+        "ui::the_plan_table_scrolls_in_its_own_box_with_its_step_column_in_view_and_compact_links",
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
+        "ui::the_plan_card_distinguishes_a_review_redo_from_its_waiting_signoff",
+        "ui::a_plan_card_names_its_own_issue_and_its_plan_record_apart",
+        "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking",
+        "ui::board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs",
+        "ui::a_compact_peer_card_shows_its_details_when_expanded",
+        "ui::peer_cards_offer_local_pause_only_for_work_and_keep_resume",
+        "ui::peer_and_worker_menus_show_availability_and_confirm_offline_now",
+        "ui::this_agent_shows_the_allowed_web_ui_hosts_each_with_remove",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Conversation*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Peers pane*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Tasks*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Plan graph*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Plan table*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Board items*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Settings*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-WHOLE-WORDS-1676",
+      "area": "web ui",
+      "claim": "Words with a hyphen or a slash stay whole on one line where the UX check found them broken (issue #1676): in the line under the message box that says who sees a message (m365-meeting-notes, never m365- / meeting-notes) and the one that names Ask's responder; in each command in the Settings page's text (pull-requests, --profile, the profile's name), which still reads and copies as typed, and in This agent's sign-in service commands; and never-approve in Pull request reviews' hint. Each such word is in a .whole-word span, the words around it one text that wraps between words.",
+      "tests": [
+        "ui::chat_page_keeps_private_audiences_fixed_and_blocks_unavailable_recipients",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "ui::peer_cards_and_local_settings_show_the_sign_in_service",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api",
+        "ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Conversation*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Settings*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-PRESENCE-DOT-1676",
+      "area": "web ui",
+      "claim": "A small (18 px) avatar's presence dot, a squad member's in Settings › Peers and allowlist, sits in its corner inside the avatar's box at 1024, 1440 and 1920 px wide, in the light and the dark theme (issue #1676): it sat 2 px past the box's right and bottom edges.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Settings: Peers and allowlist*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-GRAPH-DIALOG-WIDTH-1676",
+      "area": "web ui",
+      "claim": "View graph lays its plan out for the dialog's own width from its first drawing, at 100% (issue #1676): the dialog opens before its graph is drawn, so the graph is never laid out for the width it takes while the dialog is closed (760 px) and then shown in the dialog's box. The UX check had found a one-row plan's 12 to 14 px card text drawn at 0.80× in View graph; it holds that graph's text to 12 px or more as drawn.",
+      "tests": [
+        "ui::view_graph_fits_a_one_row_plans_canvas_to_its_drawing"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs One-row plan graph*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-MODE-SWITCH-1676",
+      "area": "web ui",
+      "claim": "The message box's mode switch (Chat, Run task, Plan, Develop) checks only its own radios (issue #1676): the mode chosen, by a click or the arrow keys, is the one with aria-checked true and the switch's one tab stop. The message box itself, which keeps its mode in data-mode for its layout, gets neither aria-checked, which its form role doesn't allow (axe's critical aria-allowed-attr on Develop), nor a tab stop; and the factory's Form and JSON, a switch of their own, keep theirs.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Develop*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-TOP-BAR-ALIGN-1676",
+      "area": "web ui",
+      "claim": "The top bar's buttons (Documents, Settings, Reset layout) sit in the middle of their line, as the theme switch does, rather than at its top, so they share a baseline with its System, Light and Dark at 1024, 1440 and 1920 px wide, in the light and the dark theme (issue #1676): Documents' top was 10 px and System's 14 px, sharing neither a top nor a baseline.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Conversation*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-DEVELOP-COLUMNS-1676",
+      "area": "web ui",
+      "claim": "Develop's conversation and its session list share the Develop view's height, each scrolling in itself, at 1024, 1440 and 1920 px wide (issue #1676): the conversation no longer keeps the 160 px a narrow window gives a feed, which, under a tall message box at 1024 px, pushed the columns past their 121 px view and over the message box, a session's item named 49.5 px past them.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Develop*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-UX-PLAN-TABLE-LINKS-1676",
+      "area": "web ui",
+      "claim": "The UX check measures the plan table once a row shows its links (issue #1676): a step's issue comes from the board as the plan runs, so the check waits for a row's link beside its step's button before it measures, without changing what it measures or its thresholds. At 1920 px in the dark theme it had measured a table whose rows had no links yet.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Plan table*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

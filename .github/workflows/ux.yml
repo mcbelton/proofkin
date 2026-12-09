@@ -45,10 +45,6 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Run the UX check
         working-directory: e2e
-        # For now the check reports without failing, until #1676 fixes the screens; then this
-        # line goes, so it fails again. Every finding stays in the job's summary and in the
-        # ux-report artifact, which the next step uploads either way.
-        continue-on-error: true
         run: npx playwright test
       - name: Upload the screenshots and the report
         if: always()

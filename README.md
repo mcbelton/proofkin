@@ -3399,10 +3399,12 @@ With the keyboard:
 - Escape hides a card's whole task, and then closes **View graph**, with the focus back on
   the button that opened it. Drawn again as the plan moves on, the view keeps the focus where
   it was.
-- Each step's name for screen readers says its kind, who runs it, its status in words, its
-  model and effort, checks and pull request, what it runs after and applies, and its problems,
-  and its description is its whole task. A part's header says its number, title, progress and
-  pull request, and whether it is open. The Timeline's rows say in words what its bars show.
+- Each step's name for screen readers starts with what its card shows, as drawn (its name,
+  what it does, its kind and who runs it, its status in words, its checks, model and effort,
+  and its problems), then says its pull request and what it runs after and applies, and its
+  description is its whole task. A part's header says its number, title, progress and pull
+  request, as shown, and whether it is open; each link's name starts with what it shows too.
+  The Timeline's rows say in words what its bars show.
   Colors never say anything alone, and the view follows the light and dark themes and Windows
   high contrast.
 
@@ -6507,8 +6509,9 @@ page of 100 arrives (*more items coming…*). The dialog and the page behind it 
 blank while it loads, and an error shows above the list, which stays. It reads closed
 sub-issues from GitHub only while **Show closed sub-issues** is on, and one level of
 sub-issues at first: an item's deeper tree is read when you open it, or click *Show N more
-sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is one line: its number and title (cut with an ellipsis; the full title is
-in its tooltip), *N of M done* with a small progress bar, and its actions. Its tree opens
+sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is a row: its
+number and title (whole: a long title wraps between its words, never inside a name with a
+hyphen), *N of M done* with a small progress bar, and its actions. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
 indented lists; a closed one shows only where an open one sits under it, dimmed, and the
@@ -8542,18 +8545,18 @@ derive a stand-in's key from its name, so only a build with the `test-peers` car
 has the hook (it is off by default and never in a release; a build without it says it
 ignores the variable), and an agent refuses to start with the stand-ins on a profile whose
 allowlist has any other peer: they are for a throwaway test profile. GitHub is a
-fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository and its
-board. Nothing reaches a real service, and no account is needed. Once the agent runs, the
-check adds content through its API: a running plan whose hyphenated steps each have an issue
-on the board, a one-row plan, and a Develop session.
+fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
+and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
+the check adds content through its API: a running plan whose hyphenated steps each have an
+issue on the board, a one-row plan, and a Develop session.
 
 It opens these screens and dialogs:
 
 - the conversation, the Peers pane and Develop;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
-- Documents (the form, and a README with a table), From an idea, Get started, and its Set up
-  more with each capability's guided steps.
+- Documents (the form, and the linked repository's README with a table), From an idea, Get
+  started, and its Set up more with each capability's guided steps.
 
 It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme. A test fails
 when:
@@ -8582,13 +8585,20 @@ drawing (with its border, a scroll bar and what it lists under it): a one-row pl
 no taller than its row (`e2e/ux/plan-graph.mjs`). The plan table checks that each step's name
 is on one line wherever the table names it (Step, Depends on, a status), and that each row's
 Links cell, its button and its links stay inside the row, on one line
-(`e2e/ux/plan-table.mjs`).
+(`e2e/ux/plan-table.mjs`), once a row shows its links: a step's issue comes from the board as
+the plan runs, and the check waits for a row's link before it measures.
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
-in Tasks' plan cards (their chips never cut a name off) and in the conversation's notices,
-puts the message box's **Send** under the box rather than beside **Write | Preview**, and
-wraps its top bar onto a second line in a 1024 px window
-([docs/ux-guidelines.md](docs/ux-guidelines.md)).
+in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
+the line under the message box that says who sees a message, puts the message box's **Send**
+under the box rather than beside **Write | Preview**, and wraps its top bar onto a second
+line in a 1024 px window, its buttons in the middle of their line with the theme switch.
+Settings keeps each word of the commands in its text whole on one line (`pull-requests`,
+`--profile`, the profile's name), and `never-approve` in Pull request reviews' hint; a squad
+member's small avatar keeps its presence dot inside its box. View graph lays its plan out for
+the dialog's own width from its first drawing; Develop's conversation and session list share
+its height, each scrolling in itself; and the message box's mode switch checks only its own
+radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)).
 
 Each failure names the screen, width, theme, check, element and measurement. Each test
 keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by
@@ -8597,11 +8607,10 @@ screen.
 The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a small page
 with its fault, and passes the same page without it. The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
-that changes `ui/`, `src/ui*` or the check itself. It uploads the screenshots and the report
-as the `ux-report` artifact. For now it reports what it finds, in that artifact and the job's
-summary, without failing the pull request:
-[#1676](https://github.com/mcbelton/proofkin/issues/1676) fixes the screens, and makes it fail
-again. The node tests and the evidence job don't run it.
+that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
+screen (or a failing self-test). It lists every failure in the job's summary, and uploads the
+screenshots and the report as the `ux-report` artifact whether it passes or fails. The node
+tests and the evidence job don't run it.
 
 To run it locally (Node 20 or later):
 

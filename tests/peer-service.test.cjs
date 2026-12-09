@@ -31,8 +31,11 @@ const { renderPeers, renderMe } = vm.runInContext(
     peerUpgradeWaitText: () => null,
   }),
 );
-const text = (node) => typeof node === "string" ? node
-  : [node.attrs?.text, ...(node.children ?? []).map(text)].filter(Boolean).join(" ");
+const text = (node) => (typeof node === "string" ? node
+  : [node.attrs?.text, ...(node.children ?? []).map(text)].filter(Boolean).join(" ")).replace(/\s+/g, " ");
+/** The words a node keeps whole on one line: its .whole-word spans' texts. */
+const whole = (node) => (typeof node === "string" ? []
+  : [...(node.attrs?.class === "whole-word" ? [node.attrs.text] : []), ...(node.children ?? []).flatMap(whole)]);
 
 renderPeers();
 const row = $("#peer-list").children[0];
@@ -45,10 +48,17 @@ assert.doesNotMatch(text($("#peer-list")), /restarts on its own/);
 
 renderMe();
 assert.match(text($("#facts")), /proofkin service install --profile boss -- --ui/);
+// Each word of the command with a hyphen, the profile's name too, is whole on one line (#1676).
+assert.deepEqual(whole($("#facts")), ["--profile", "--ui"]);
+state.me.profile = "work-laptop";
+renderMe();
+assert.deepEqual(whole($("#facts")), ["--profile", "work-laptop", "--ui"]);
+state.me.profile = "boss";
 // Set up, but this copy was started by hand: check the entry, not set it up again.
 state.me.service_configured = true;
 renderMe();
 assert.match(text($("#facts")), /proofkin service status --profile boss/);
+assert.deepEqual(whole($("#facts")), ["--profile"]);
 assert.doesNotMatch(text($("#facts")), /proofkin service install/);
 state.me.service = true;
 renderMe();

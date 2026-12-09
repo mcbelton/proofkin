@@ -14757,7 +14757,9 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// The composer's Develop tab (ui/develop.js): after Plan in its radio group; a new session
+/// The composer's Develop tab (ui/develop.js): after Plan in its radio group, where choosing a
+/// mode checks it alone and makes it the one tab stop, never the message box itself (a form,
+/// whose data-mode is for its layout) nor the factory's Form and JSON (#1676); a new session
 /// with This agent's providers (Codex not usable), Run task's models and the tracker's folder,
 /// or, under Runs on, a peer that serves the provider chosen (not on standby, as in Run task),
 /// with Run task's models for it and its folders linked to a repository,
@@ -15416,7 +15418,9 @@ fn view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideway
 /// sits in a canvas as tall as its drawing and the canvas's border (it sat in one 468 px tall),
 /// the drawing its card and the margins around it, though the dialog has more room, which the
 /// table's box fills; in a window too short for it the canvas still shows the whole drawing,
-/// and at 1440 × 900 it is the same. The fake page lays nothing out, so the case measures
+/// and at 1440 × 900 it is the same. It is laid out for the dialog's own width from its first
+/// drawing, the dialog opening before its graph is drawn: never for the width it takes while
+/// hidden (#1676). The fake page lays nothing out, so the case measures
 /// heights as ui/app.css lays the dialog out (see the 698 case above), the drawing's height
 /// from its own style and the canvas's least height from the --pg-drawn the plan graph sets.
 #[test]
@@ -17811,7 +17815,8 @@ fn settings_cases(part: &str) {
 /// Each section of the Settings page, in the issue's order, has its heading and link; each
 /// setting shows its name, what it does and its value now, and its controls save through the
 /// same API as before (keep awake, upgrades, pause, peers, share limits and pull requests,
-/// models, merge, Work IQ's budget, the stand-in, workers, hosts, Connect and retention).
+/// models, merge, Work IQ's budget, the stand-in, workers, hosts, Connect and retention). The
+/// commands in its text keep each word whole on one line, the profile's name too (#1676).
 #[test]
 fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api() {
     settings_cases("sections");

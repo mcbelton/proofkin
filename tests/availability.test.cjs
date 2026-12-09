@@ -28,8 +28,8 @@ Object.assign(page, {
     if (error) throw new Error(error);
   },
 });
-const { peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen } = vm.runInContext(
-  [menu, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen })"].join(String.fromCharCode(10)),
+const { peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen, availabilityPending } = vm.runInContext(
+  [menu, workerCode, "({ peerAvailabilityMenu, peerState, workerNode, workerStatus, deferWhileMenuOpen, availabilityPending })"].join(String.fromCharCode(10)),
   page,
 );
 
@@ -55,6 +55,11 @@ async function cases() {
   const [button] = findAll(peerAvailabilityMenu(peer), (n) => n.attrs["aria-haspopup"] === "menu");
   assert.equal(button.attrs["aria-label"], "Availability for devbox");
   assert.deepEqual(button.children, ["Availability"]);
+  // While it saves, it says so, and its name says so first too.
+  availabilityPending.add("peer-control-peer1");
+  const [saving] = findAll(peerAvailabilityMenu(peer), (n) => n.attrs["aria-haspopup"] === "menu");
+  assert.deepEqual([saving.children, saving.attrs["aria-label"]], [["Saving…"], "Saving availability for devbox"]);
+  availabilityPending.delete("peer-control-peer1");
   assert.equal(choices(peerAvailabilityMenu(peer)), "*Online | Paused | Offline when idle | Offline now…");
   await choose(peerAvailabilityMenu(peer), "Online");
   assert.equal(calls.length, 0, "the current choice sends nothing");

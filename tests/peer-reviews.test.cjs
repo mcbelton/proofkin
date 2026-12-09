@@ -103,8 +103,12 @@ function cardCases() {
   assert.equal(find(changes, (n) => n.tag === "a").attrs.href, url);
   assert.equal(commented.textContent, "carol-agent reviewed (security agent): commented, 1 comment · re-review 2 · review");
   assert.equal(copilot.textContent, "dave-agent asked GitHub's Copilot code review · pull request");
-  assert.deepEqual(links.map((l) => l.label), ["belton-devbox's review on GitHub", "carol-agent's review on GitHub",
-    "dave-agent's review on GitHub"]);
+  // Each link's name has what it shows in it: its review, or the pull request Copilot reviews.
+  assert.deepEqual(links.map((l) => [l.text, l.label]), [
+    ["review", "belton-devbox's review on GitHub"], ["review", "carol-agent's review on GitHub"],
+    ["pull request", "pull request on GitHub, where Copilot reviews it"],
+  ]);
+  for (const l of links) assert.ok(l.label.includes(l.text), `"${l.label}" says "${l.text}"`);
   assert.ok(!findAll(changes, (n) => /approv/i.test(n.text)).length, "a peer's review never approves");
 
   // It couldn't, or wouldn't: why, as a warning.

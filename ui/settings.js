@@ -2,8 +2,9 @@
 // page is here, in sections; the main page keeps the peers, the conversation and the tasks,
 // and links to the settings they need. The controls themselves are the ones app.js and the
 // other scripts drive (same element ids, same API calls); this file opens the page and its
-// sections from the address, filters the settings by name, and shows each setting's current
-// value and what it does, read from the page's state. Uses app.js's el.
+// sections from the address, filters the settings by name, shows each setting's current
+// value and what it does, read from the page's state, and keeps each word of the commands in
+// its text whole on one line. Uses app.js's el and wholeWords.
 "use strict";
 
 const SETTINGS_SECTIONS = [
@@ -395,6 +396,16 @@ function settingsDecorate() {
   settingsRefresh();
 }
 
+/// Keeps each word of the page's commands whole on one line (#1676): in each `code` of
+/// ui/index.html (with the profile's name the agent filled in), a word with a hyphen or a slash
+/// (pull-requests, --profile) goes in a .whole-word span, so a line breaks only between words
+/// and the command still copies as typed.
+function settingsCommands() {
+  for (const code of document.querySelectorAll("#settings code")) {
+    if (!code.children.length) code.replaceChildren(...wholeWords(code.textContent));
+  }
+}
+
 /// Shows the sections (and their settings) for the page's route and search.
 function settingsShow() {
   const query = document.getElementById("settings-search").value.trim();
@@ -480,6 +491,7 @@ function initSettings(win) {
     search.value = "";
     settingsShow();
   });
+  settingsCommands();
   settingsDecorate();
   win.addEventListener("hashchange", () => settingsApply(win.location.hash));
   settingsApply(win.location.hash, false);

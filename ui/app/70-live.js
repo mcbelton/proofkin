@@ -362,20 +362,7 @@ function init() {
     localStorage.setItem(THEME_KEY, btn.dataset.themeChoice);
     applyTheme();
   });
-  radioGroup($(".segmented"), (btn, viaKeyboard) => {
-    state.mode = btn.dataset.mode;
-    for (const b of document.querySelectorAll("[data-mode]")) {
-      b.setAttribute("aria-checked", String(b === btn));
-      b.tabIndex = b === btn ? 0 : -1;
-    }
-    renderTaskOptions();
-    // Keyboard users stay in the switch (arrow keys); mouse users go straight to typing.
-    if (!viaKeyboard) {
-      $(state.mode === "chat" ? "#chat-input" : state.mode === "develop" ? "#develop-input" : "#composer-input").focus();
-    }
-    if (state.mode === "develop") developShown();
-  });
-  for (const b of document.querySelectorAll("[data-mode]")) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
+  wireModeSwitch();
   radioGroup($("#feed-filter"), (btn) => setFeedShow(btn.dataset.feedShow));
   for (const b of document.querySelectorAll("[data-feed-show]")) {
     b.setAttribute("aria-checked", String(b.dataset.feedShow === feedShow));

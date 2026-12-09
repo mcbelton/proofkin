@@ -52,7 +52,8 @@ The web app of Acme: sign-in, accounts and the dashboard.
 Run \`npm test\` before you push, and \`npm run lint\`.
 `;
 
-/** acme/app: a clone with its origin, a local bare repository, so fetching reaches nothing. */
+/** acme/app: a clone with its origin, a local bare repository, so fetching reaches nothing.
+ * Returns both: the fake GitHub reads the repository's files from its origin. */
 function makeRepository(dir) {
   const origin = path.join(dir, "acme-app.git");
   const clone = path.join(dir, "acme-app");
@@ -73,7 +74,7 @@ function makeRepository(dir) {
   git(clone, "remote", "add", "origin", origin);
   git(clone, "fetch", "-q", "origin");
   git(clone, "branch", "-q", "--set-upstream-to=origin/main", "main");
-  return clone;
+  return { clone, origin };
 }
 
 /** The fake GitHub CLI as a program the agent can run. */
@@ -145,7 +146,8 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
     UX_GH_STATE: path.join(dir, "github.json"),
     GIT_TERMINAL_PROMPT: "0",
   });
-  const clone = makeRepository(dir);
+  const { clone, origin: bare } = makeRepository(dir);
+  env.UX_GH_ORIGIN = bare;
   // Signed in to GitHub (the fake one) and to Copilot through it, as the GitHub CLI's account.
   writeJson(path.join(profileDir, "profile.json"), {
     github: { source: "gh", user: "alice", host: "github.com" },

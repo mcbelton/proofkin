@@ -7,8 +7,10 @@
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
  * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
  * sub-issue of the board's passkey sign-in issue, #101, which the run works on. The run makes
- * no issue of its own first, so GitHub's limit for creating content lets its steps' issues go
- * as it starts, and the page shows them on its steps (those it holds back show at its end). */
+ * no issue of its own first, and the one-row plan, whose run does, starts once this run's steps
+ * have their issues (see seed), so GitHub's limit for creating content lets them go as it
+ * starts, and the page shows them on its steps (those it held back would show only at its end,
+ * which its sign-off keeps it from reaching). */
 export const RUNNING_PLAN = `track: #101
 draft-login-form @builder-one:app Draft the login form with email and passkey fields
 add-session-store @builder-two:web verify=test,build Add a session store that survives a restart
@@ -65,7 +67,20 @@ export async function seed(agent) {
     const names = new Set(state.peers.map((p) => p.name));
     return PEERS.every((n) => names.has(n)) && state.peers.find((p) => p.name === "builder-one")?.machine;
   });
+  const notes = [];
   const running = await call(agent, "POST", "/api/plans", { text: RUNNING_PLAN });
+  // Its run makes its steps' issues as it starts, before its steps start. The one-row plan's
+  // run makes an issue of its own first: started alongside, it may make that sooner, and the
+  // account's pacer then holds the step issues back, to show only at the run's end. So the
+  // one-row plan starts once they are on the running plan's steps.
+  try {
+    await until("its running plan's step issues as its run started", 30000, async () => {
+      const steps = stepsOf(await call(agent, "GET", "/api/state"), running.plan);
+      return steps.length > 0 && steps.every((t) => t.issue?.url);
+    });
+  } catch (err) {
+    notes.push(err.message);
+  }
   const oneRow = await call(agent, "POST", "/api/plans", { text: ONE_ROW_PLAN });
   const session = await call(agent, "POST", "/api/develop/sessions", {
     folder: "app", provider: "copilot", peer: "builder-one", title: "Passkey sign-in for the login page",
@@ -77,7 +92,6 @@ export async function seed(agent) {
     return stepsOf(state, running.plan).some((t) => going.includes(t.status))
       && stepsOf(state, oneRow.plan).some((t) => going.includes(t.status));
   });
-  const notes = [];
   try {
     await call(agent, "POST", `/api/develop/sessions/${session.id}/messages`, {
       text: "What's left before passkey sign-in can ship? Check the board and the open plan.",

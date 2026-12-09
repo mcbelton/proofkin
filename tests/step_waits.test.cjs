@@ -60,8 +60,11 @@ function waitingStep(t, kind, text, title) {
   assert.equal(chip.attrs["data-wait"], kind);
   assert.equal(status.textContent, text);
   assert.equal(status.attrs.title, title);
-  const target = t.approval_wait ? "" : ` on ${t.target}`;
-  assert.equal(chip.attrs["aria-label"].split(/, |[.] Show it$/)[0], `Step ${t.step}: ${text}${target}`);
+  // The chip is named with what it shows first (its step, its peer and, waiting for an
+  // approval, that wait), then what it waits for.
+  assert.equal(chip.textContent, `${t.step} ${t.target}${t.approval_wait ? ` ${text}` : ""}`);
+  const shown = t.approval_wait ? `${t.step}, ${t.target}, ${text}` : `${t.step}, ${t.target}: ${text}`;
+  assert.ok(chip.attrs["aria-label"].startsWith(shown), `"${chip.attrs["aria-label"]}" starts with "${shown}"`);
   return task;
 }
 

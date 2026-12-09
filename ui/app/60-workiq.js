@@ -763,13 +763,14 @@ function renderTrackerItems() {
 }
 
 /** Board items' row for item `i` (of `all`, on the tracker `repo`, with what plan has each
- * issue, `claimed`: planTree.claims), on one line: a toggle for its sub-issue tree, its
- * number and title (cut, the whole in its tooltip), how many of its sub-issues are done, its
- * facts and open needs, and Plan it and Draft with a model… for an issue of the tracker's
- * repository that can be planned as one piece of work; then what plan has it or why it
- * can't be planned, and its tree, as `shows` says (its `closed` switch and filter `query`).
- * A tree read only to its first level reads the rest as it opens (readTrackerTree).
- * Null when the filter keeps neither it nor a sub-issue. */
+ * issue, `claimed`: planTree.claims), side by side: a toggle for its sub-issue tree, its
+ * number and title (whole, wrapping between its words and never inside a name with a
+ * hyphen; the same in its tooltip), how many of its sub-issues are done, its facts and open
+ * needs, and Plan it and Draft with a model… for an issue of the tracker's repository that
+ * can be planned as one piece of work; then what plan has it or why it can't be planned, and
+ * its tree, as `shows` says (its `closed` switch and filter `query`). A tree read only to its
+ * first level reads the rest as it opens (readTrackerTree). Null when the filter keeps
+ * neither it nor a sub-issue. */
 function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo, claimed) : null;
@@ -812,21 +813,21 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   row.append(
     el("div", { class: "tracker-item-line" },
       toggle,
-      i.url ? externalLink(i.url, name, name, { class: "task-title tracker-item-title", title: name })
-        : el("span", { class: "task-title tracker-item-title", text: name, title: name }),
+      i.url ? externalLink(i.url, wholeWords(name), name, { class: "task-title tracker-item-title", title: name })
+        : el("span", { class: "task-title tracker-item-title", title: name }, ...wholeWords(name)),
       sub ? el("span", { class: "tracker-item-done muted small" },
         el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
         `${sub[0]} of ${sub[1]} done`) : null,
       facts ? el("span", { class: "tracker-item-facts muted small", text: facts, title: facts }) : null,
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
-          type: "button", class: "btn small", "aria-label": `Plan #${i.number}`,
+          type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
           title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
           onclick: () => trackerWholeTree(ctx, tree.key, i, row,
             (item, every, at) => planFromItem(item, every, repo, at, { claimed })),
         }, "Plan it"),
         el("button", {
-          type: "button", class: "btn small", "aria-label": `Draft a plan for #${i.number} with a model`,
+          type: "button", class: "btn small", "aria-label": `Draft with a model: a plan for #${i.number}`,
           title: "Your profile's model reads the issue, its sub-issues and what they need, and writes a plan for it, for you to review and run",
           onclick: () => trackerWholeTree(ctx, tree.key, i, row, (item, every) => draftFromItem(item, every, repo, claimed)),
         }, "Draft with a model…")) : null));
@@ -909,7 +910,7 @@ function trackerUnitNode(parent, members, ctx) {
     el("span", { class: "tracker-node-line tracker-unit-line" },
       el("span", { text: `One piece of work: ${names} need one another` }),
       el("button", {
-        type: "button", class: "btn small", "aria-label": `Plan ${names} together`,
+        type: "button", class: "btn small", "aria-label": `Plan it: ${names} together`,
         title: `A plan for these sub-issues of ${parent.ref}: a step per open issue at the bottom of their trees, after the steps for what each needs`,
         onclick: () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
           (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names })),
@@ -1108,7 +1109,7 @@ async function loadAudit() {
         el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
         el("div", { class: "task-meta" }, stamp(e.ts_ms),
           e.url ? " · " : null,
-          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approving review on GitHub") : null)));
+          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approval on GitHub, an approving review") : null)));
       continue;
     }
     // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).

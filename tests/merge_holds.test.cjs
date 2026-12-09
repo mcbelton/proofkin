@@ -112,7 +112,8 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.equal(button(ready, "Hold merge"), undefined);
   const release = button(line, "Release hold…");
   assert.ok(release, "the notice of the hold offers Release hold…");
-  assert.equal(release.attrs["aria-label"], "Release the hold on step ship");
+  // Named with what it says first.
+  assert.equal(release.attrs["aria-label"], "Release hold on step ship");
   const actions = find(ready, (n) => n.className === "task-actions");
   assert.ok(button(actions, "Pause step"), "Pause step stays in the step's actions");
   assert.equal(button(actions, "Release hold…"), undefined, "the release isn't next to Pause step");
@@ -140,6 +141,7 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   const busyRelease = button(held(card.taskNode(step({ paused: holdBy }), true))[0], "Releasing…");
   assert.ok(busyRelease, "it says Releasing… while it asks");
   assert.equal(busyRelease.attrs.disabled, "");
+  assert.equal(busyRelease.attrs["aria-label"], "Releasing the hold on step ship");
   finish({ message: "Released the merge hold of step ship of plan 3" });
   await releasing;
   assert.equal(card.mergeReleases.size, 0);

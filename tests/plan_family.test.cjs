@@ -127,8 +127,13 @@ const title = (plan) => head(plan).querySelector(".task-title").textContent;
 const line = (plan) => card(plan).children.find((c) => c.localName === "p" && c.className === "task-meta").textContent;
 const resumeButtons = (plan) => head(plan).querySelectorAll("button").filter((b) => b.textContent === "Resume…");
 const resumedLinks = (plan) => head(plan).querySelectorAll("a").filter((a) => a.textContent.startsWith("Resumed in"));
-const chip = (plan, name) => card(plan).querySelector(".plan-graph").querySelectorAll("button")
-  .find((b) => b.getAttribute("aria-label").startsWith(`Step ${name}: `));
+const chip = (plan, name) => card(plan).querySelector(".plan-graph").querySelectorAll(".step-chip")
+  .find((b) => b.querySelector(".mono").textContent === name);
+/// Text as axe's label-content-name-mismatch check compares a control's name with what it
+/// shows (WCAG 2.5.3): lowercase, without the punctuation it leaves out, its spaces single.
+const axeWords = (text) => String(text ?? "").toLowerCase()
+  .replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&£¢¥§€()*+,\-.\/:;<=>?@\[\]^_`{|}~±]/g, "")
+  .replace(/\s+/g, " ").trim();
 
 function show(fixture, more = {}) {
   Object.assign(sandbox.state, { autoResumes: [], ...fixture, ...more });
@@ -162,7 +167,9 @@ async function cardCases() {
   // The earlier run's failed step shows resumed, linking to the run that took it up.
   assert.match(chip(10, "b").className, /\bresumed\b/);
   assert.doesNotMatch(chip(10, "b").className, /\bfailed\b/);
-  assert.equal(chip(10, "b").getAttribute("aria-label"), "Step b: Resumed in plan 20 on local. Show it");
+  // Named with what it shows first, its step and where it ran, then how it stands.
+  assert.equal(chip(10, "b").textContent, "b local");
+  assert.equal(chip(10, "b").getAttribute("aria-label"), "b, local: Resumed in plan 20. Show it");
   const stepCard = card(10).querySelector('[data-task="12"]');
   assert.equal(stepCard.querySelector(".status").className, "status resumed");
   const link = stepCard.querySelector('a[href="#plan-20"]');
@@ -246,6 +253,18 @@ async function cardCases() {
   assert.equal(resumeButtons(30).length, 0);
   assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…").length, 0);
   assert.match(chip(20, "b").className, /\bresumed\b/);
+  // The running plan's Move to… and Cancel plan are named with what they show first; every
+  // control of the family, its chips and its steps' actions too, has what it shows in its name
+  // (WCAG 2.5.3).
+  const renamed = head(30).querySelectorAll("button").filter((b) => ["Move to…", "Cancel plan"].includes(b.textContent));
+  assert.deepEqual(renamed.map((b) => [b.textContent, b.getAttribute("aria-label")]), [
+    ["Move to…", "Move to another peer or squad: plan 30's steps"], ["Cancel plan", "Cancel plan 30"],
+  ]);
+  assert.equal(chip(30, "b").nextElementSibling.getAttribute("aria-label"), "Move to another peer or squad: step b");
+  for (const b of list.querySelectorAll("button, a").filter((n) => axeWords(n.textContent))) {
+    const name = b.getAttribute("aria-label") ?? b.textContent;
+    assert.ok(axeWords(name).includes(axeWords(b.textContent)), `"${name}" has what it shows in it, "${b.textContent}"`);
+  }
 
   // The newest run finished: the family says so; nothing is left to resume.
   show({ ...twoResumes, tasks: [...first(), ...second(), ...third("done")],

@@ -363,11 +363,12 @@ const planGraph = (() => {
 
   // ---------- words ----------
 
-  /// The changes a model suggests (show's marks): on the step, in its name and in the legend.
+  /// The changes a model suggests (show's marks): on the step (a line of its card, so in its
+  /// name too), in the table and in the legend.
   const MARKS = {
-    added: { short: "Added", said: "suggested: add it", line: "Suggested: add it", legend: "Added: a step the model suggests adding" },
-    removed: { short: "Removed", said: "suggested: remove it", line: "Suggested: remove it", legend: "Removed: a step the model suggests removing" },
-    changed: { short: "Changed", said: "suggested: change it", line: "Suggested: change it", legend: "Changed: a step the model suggests changing" },
+    added: { short: "Added", line: "Suggested: add it", legend: "Added: a step the model suggests adding" },
+    removed: { short: "Removed", line: "Suggested: remove it", legend: "Removed: a step the model suggests removing" },
+    changed: { short: "Changed", line: "Suggested: change it", legend: "Changed: a step the model suggests changing" },
   };
 
   /// The mark `marks` (show's) puts on step `id`, if any.
@@ -427,8 +428,8 @@ const planGraph = (() => {
     return { text: word, timed: false };
   }
 
-  /// A node's status in one line, as its accessible name says it as of `now`: its card's
-  /// status line, with what it is doing.
+  /// A node's status in one line, as the table says it as of `now`: its card's status line,
+  /// with what it is doing.
   function statusText(n, now = Date.now()) {
     if (!n.status) return "";
     const line = statusLine(n, now).text.replaceAll(" · ", ", ");
@@ -465,23 +466,16 @@ const planGraph = (() => {
     return model ? [model, effort].filter(Boolean) : effort ? [`effort ${effort}`] : [];
   }
 
-  /// A node's accessible name, as of `now`: the step, its kind and who runs it, its status,
-  /// model and effort, checks, its pull request (a running plan's pull request step), what it
-  /// runs after and applies, and the plan check's problems with it.
-  function describe(n, problems = [], now = Date.now()) {
-    const parts = [`Step ${n.id}`, `${KINDS[n.kind] ?? KINDS.model}${n.target ? ` on ${n.target}` : ""}`];
-    if (n.status) parts.push(statusText(n, now));
-    parts.push(...modelWords(n));
-    const checks = checksWords(n);
-    if (checks) parts.push(`checks ${checks}`);
-    if (n.live && n.kind === "pr") {
-      const pull = pullText(n).replace(" · ", ", ");
-      parts.push(`${pull.charAt(0).toLowerCase()}${pull.slice(1)}`);
-    }
-    if (n.after.length) parts.push(`after ${n.after.join(", ")}`);
-    if (n.apply) parts.push(`applies the work of ${n.apply}`);
-    for (const p of problems) parts.push(`${p.error ? "error" : "warning"}: ${p.message}`);
-    return parts.join(", ");
+  /// What node `n`'s accessible name says after its card's lines: its pull request, which a
+  /// running plan's pull request step links to apart from its card, and what it runs after and
+  /// whose work it applies, which only its arrows show.
+  function unshown(n) {
+    const pull = n.live && n.kind === "pr" && n.pull?.url ? pullText(n).replace(" · ", ", ") : null;
+    return [
+      pull ? `${pull.charAt(0).toLowerCase()}${pull.slice(1)}` : null,
+      n.after.length ? `after ${n.after.join(", ")}` : null,
+      n.apply ? `applies the work of ${n.apply}` : null,
+    ].filter(Boolean);
   }
 
   /// How pull request step `n`'s pull request stands, in words: open (and how its CI stands),
@@ -508,8 +502,7 @@ const planGraph = (() => {
   /// What part `part` of `graph`'s layout (planLayout's heading) says in its header: its
   /// number and title (its pull request step's), its progress and the parts it runs after,
   /// and, in a running plan, its pull request and how it stands. `into` keeps, by the part's
-  /// number, the same in one line (the header's accessible name), its name and progress (the
-  /// Timeline's part headings) and its pull request step.
+  /// number, its name and progress (the Timeline's part headings) and its pull request step.
   function heading(graph, part, into) {
     const pr = part.pr == null ? null : graph.nodes[part.pr];
     const nodes = part.members.map((i) => graph.nodes[i]);
@@ -523,13 +516,7 @@ const planGraph = (() => {
     ].filter(Boolean);
     const pull = pr && live ? pullText(pr) : "";
     const name = `Part ${part.number} of ${part.count} · ${title}`;
-    into.set(part.number, {
-      pr: part.pr,
-      name,
-      progress: progress.join(" · "),
-      label: [`Part ${part.number} of ${part.count}: ${title}`, progress.join(", "), pull.replace(" · ", ", ")]
-        .filter(Boolean).join(". "),
-    });
+    into.set(part.number, { pr: part.pr, name, progress: progress.join(" · ") });
     return [
       { role: "name", text: name },
       { role: "progress", text: progress.join(" · ") },
@@ -538,18 +525,18 @@ const planGraph = (() => {
   }
 
   /// The links of node `n`: its issue and its pull request (with how that stands), each a line
-  /// of its card, and in short (`short`, its number) in the table, where its name still says
-  /// how it stands.
+  /// of its card, and in short (`short`, its number) in the table. A link's name starts with
+  /// what it shows, then says whose it is (`whose`), and in the table how it stands (`words`).
   const linksOf = (n) => {
     const words = n.pull?.url ? pullWords(n) : null;
     return [
       n.issue?.url ? {
         role: "issue", href: n.issue.url, text: `Issue #${n.issue.number}`, short: `Issue #${n.issue.number}`,
-        label: `Step ${n.id}'s issue, #${n.issue.number}`,
+        whose: `step ${n.id}'s issue`, words: null,
       } : null,
       n.pull?.url ? {
         role: "pull", href: n.pull.url, text: `PR #${n.pull.number}${words ? ` · ${words}` : ""}`, short: `PR #${n.pull.number}`,
-        label: `Step ${n.id}'s pull request, #${n.pull.number}${words ? `, ${words}` : ""}`,
+        whose: `step ${n.id}'s pull request`, words,
       } : null,
     ].filter(Boolean);
   };
@@ -614,8 +601,8 @@ const planGraph = (() => {
   /// suggests (`marks`), the plan check's `problems` with it, its checks, model and effort, and
   /// its issue and pull request; each part header with its number and title, progress and pull
   /// request. `open` and `expandAll` say which parts the user opened or folded. Its `headings`
-  /// keep each header's accessible name, and `timed` says whether a card says how long
-  /// something has gone on.
+  /// keep each header's name, progress and pull request step, and `timed` says whether a card
+  /// says how long something has gone on.
   function layout(graph, { width = WIDTH, open = null, expandAll = false, problems = null, marks = null, now = Date.now() } = {}) {
     const byStep = new Map();
     for (const p of problems ?? []) if (p.step) (byStep.get(p.step) ?? byStep.set(p.step, []).get(p.step)).push(p);
@@ -958,10 +945,33 @@ const planGraph = (() => {
     class: l.mono ? `${cls} pg-mono` : cls, x: l.x, y: l.y, "font-size": l.size, "font-weight": l.weight, "data-role": l.role,
   }, l.text);
 
+  /// SVG text elements `texts`, a space between each two in the page's text, as markup keeps
+  /// whitespace between its elements: what a control shows then reads as its lines with their
+  /// words apart, as its accessible name says them, also where its text is read as one string
+  /// (axe's label-content-name-mismatch, #1676). The space is drawn nowhere: SVG draws only the
+  /// text in a text element.
+  const apart = (texts) => texts.flatMap((t, i) => (i ? [" ", t] : [t]));
+
   /// The icon of `status` at `x`, `y` (its 12 × 12 box's corner).
   const statusIcon = (status, x, y) => svg("g", {
     class: "pg-icon", "data-status": status, "aria-hidden": "true", transform: `translate(${x} ${y})`,
   }, svg("path", { d: hasOwn(ICONS, status) ? ICONS[status] : ICONS.other }));
+
+  /// What laid-out `lines` say, in one line for an accessible name: each line's words as drawn,
+  /// the lines of one kind (a title on two) one after another, and the kinds apart, with no
+  /// stop at their ends. A name that starts with these has the visible text of what it names
+  /// in it as shown (WCAG 2.5.3), wherever a line wraps.
+  function linesSaid(lines) {
+    const said = [];
+    let role = null;
+    for (const l of lines) {
+      if (!l.text) continue;
+      if (said.length && l.role === role) said[said.length - 1] += ` ${l.text}`;
+      else said.push(l.text);
+      role = l.role;
+    }
+    return said.map((s) => s.replace(/[.,;:]+$/, "")).join(", ");
+  }
 
   /// Lays the graph out for its view's width and draws it: each part's header and its cards in
   /// tab order, over the arrows and the implied arrows (shown when asked for), with what is
@@ -993,12 +1003,15 @@ const planGraph = (() => {
     const parts = laid.parts.length;
     st.svg.setAttribute("aria-label", `${st.opts.label ?? "Plan graph"}: ${count} step${count === 1 ? "" : "s"}${parts > 1 ? ` in ${parts} parts` : ""}`);
     st.nodesG = svg("g", { class: "pg-nodes" });
+    // Each card's whole task, its description by reference, goes with what the drawing refers
+    // to and never draws: out of the card, so it isn't part of what the card shows.
+    const descs = [];
     for (const p of laid.parts) {
       if (p.header) st.nodesG.append(drawHeader(st, p));
-      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c));
+      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c, descs));
     }
     st.svg.replaceChildren(
-      svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied")),
+      svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied"), ...descs),
       svg("g", { class: "pg-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.arrows, (a) => a.kind)),
       svg("g", { class: "pg-implied-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.impliedArrows, () => "implied")),
       st.nodesG,
@@ -1133,59 +1146,70 @@ const planGraph = (() => {
 
   /// The SVG of part `p`'s header: a button that folds and opens the part, with its chevron and
   /// its lines (its number and title, progress and pull request), and its pull request, a link
-  /// of its own after it.
+  /// of its own after it. Each is named with its lines as drawn: the button with its pull
+  /// request's after them, and the link with whose it is.
   function drawHeader(st, p) {
     const h = p.header;
     const said = st.laid.headings.get(p.number);
     const pr = said?.pr == null ? null : st.graph.nodes[said.pr];
     const href = pr?.pull?.url ?? null;
     const linked = (l) => href != null && l.role === "pull";
+    const own = h.lines.filter((l) => !linked(l));
+    const pulls = h.lines.filter(linked);
     const toggle = svg("g", {
       class: "pg-part-toggle", tabindex: "0", role: "button", "aria-expanded": String(p.open),
-      "aria-label": said?.label ?? h.label, "data-part": p.key,
+      "aria-label": [linesSaid(own), linesSaid(pulls)].filter(Boolean).join(", "), "data-part": p.key,
     },
     svg("rect", { class: "pg-part-box", width: h.w, height: h.h, rx: 6 }),
     svg("path", { class: "pg-chevron", d: p.open ? "M13 15.5 L18 20.5 L23 15.5" : "M15.5 13 L20.5 18 L15.5 23" }),
-    ...h.lines.filter((l) => !linked(l)).map((l) => textOf(l, l.role === "name" ? "pg-part-name" : "pg-part-line")));
-    const pulls = h.lines.filter(linked);
+    ...apart(own.map((l) => textOf(l, l.role === "name" ? "pg-part-name" : "pg-part-line"))));
     const link = pulls.length ? svg("a", {
       class: "pg-link", href, target: "_blank", rel: "noopener",
-      "aria-label": `Part ${p.number}'s pull request, #${pr.pull.number} (opens a new tab)`,
+      "aria-label": `${linesSaid(pulls)}: part ${p.number}'s pull request (opens a new tab)`,
       "data-link": "part", "data-link-of": p.key,
-    }, ...pulls.map((l) => textOf(l, "pg-line"))) : null;
+    }, ...apart(pulls.map((l) => textOf(l, "pg-line")))) : null;
     return svg("g", { class: "pg-part", "data-part": p.key, "data-state": p.state, transform: `translate(${h.x} ${h.y})` }, toggle, link);
   }
 
   /// The SVG of card `c` (the layout's): a focusable group with its box, its status stripe,
-  /// icon and words, its name, what it does, its kind and who runs it and its other lines, and
-  /// its whole task as its description; then its issue and pull request, links of their own.
-  /// Hovering or focusing it traces it, and shows its whole task under it.
-  function drawCard(st, c) {
+  /// icon and words, its name, what it does, its kind and who runs it and its other lines; then
+  /// its issue and pull request, links of their own. Its whole task is its description, by
+  /// reference: a desc it adds to `descs` (the drawing's defs), out of the card, so it isn't
+  /// part of what the card shows. Its accessible name says its lines as drawn, then what only
+  /// its arrows and links show and what activating it does; each link's starts with what the
+  /// link shows. Hovering or focusing it traces it, and shows its whole task under it.
+  function drawCard(st, c, descs) {
     const n = st.graph.nodes[c.index];
     const problems = st.problems.get(n.id) ?? [];
     const worst = problems.some((p) => p.error) ? "error" : problems.length ? "warning" : null;
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
     const mark = markOf(st.opts.marks, n.id);
-    const name = [describe(n, problems, st.now), mark ? MARKS[mark].said : null].filter(Boolean).join(", ");
+    const own = c.lines.filter((l) => !LINKED.has(l.role));
+    const name = [linesSaid(own), ...unshown(n)].join(", ");
     const task = String(n.todo ?? "").trim();
-    const desc = task ? svg("desc") : null;
-    if (desc) desc.textContent = task;
+    // The card's description, by reference: hidden, so it is read only as its description.
+    const descId = task ? `${st.id}-desc-${c.index}` : null;
+    if (task) {
+      const desc = svg("desc", { id: descId, "aria-hidden": "true" });
+      desc.textContent = task;
+      descs.push(desc);
+    }
     const selected = st.opts.selected != null && st.opts.selected === n.id;
     const status = c.lines.find((l) => l.role === "status");
     const port = st.opts.onConnect ? svg("title") : null;
     if (port) port.textContent = `Drag to another step to make it run after ${n.id}`;
     const g = svg("g", {
       class: "pg-node", tabindex: "0", role: action ? "button" : "img",
-      "aria-label": action ? `${name}. ${action}` : name,
+      "aria-label": action ? `${name}. ${action}` : name, "aria-describedby": descId,
       "data-index": c.index, "data-step": c.id, "data-kind": c.kind, "data-status": c.status, "data-problem": worst,
       "data-mark": mark,
       "data-selected": selected ? "true" : null, "aria-current": selected ? "true" : null,
       transform: `translate(${c.x} ${c.y})`,
-    }, desc,
+    },
     svg("rect", { class: "pg-box", width: c.w, height: c.h, rx: 8 }),
     svg("rect", { class: "pg-bar", x: 4, y: 8, width: 6, height: Math.max(0, c.h - 16), rx: 3 }),
     status ? statusIcon(c.status, status.x - planLayout.SIZE.statusIcon, status.top + (status.lineHeight - 12) / 2) : null,
-    ...c.lines.filter((l) => !LINKED.has(l.role)).map((l) => textOf(l, hasOwn(CARD_TEXT, l.role) ? CARD_TEXT[l.role] : "pg-line")),
+    ...apart(own.map((l) => textOf(l, hasOwn(CARD_TEXT, l.role) ? CARD_TEXT[l.role] : "pg-line"))),
     // A handle to drag an arrow from (a shortcut: the designer's panel does the same).
     st.opts.onConnect ? svg("circle", { class: "pg-port", cx: c.w, cy: c.h / 2, r: 8, "aria-hidden": "true" }, port) : null);
     g.addEventListener("pointerenter", () => {
@@ -1201,9 +1225,10 @@ const planGraph = (() => {
     const links = linksOf(n).map((l) => {
       const lines = c.lines.filter((x) => x.role === l.role);
       return lines.length ? svg("a", {
-        class: "pg-link", href: l.href, target: "_blank", rel: "noopener", "aria-label": `${l.label} (opens a new tab)`,
+        class: "pg-link", href: l.href, target: "_blank", rel: "noopener",
+        "aria-label": `${linesSaid(lines)}: ${l.whose} (opens a new tab)`,
         "data-link": l.role, "data-link-of": c.id, transform: `translate(${c.x} ${c.y})`,
-      }, ...lines.map((x) => textOf(x, "pg-line"))) : null;
+      }, ...apart(lines.map((x) => textOf(x, "pg-line")))) : null;
     }).filter(Boolean);
     return [g, ...links];
   }
@@ -1480,7 +1505,7 @@ const planGraph = (() => {
       const named = action && `${action}: step ${n.id}`;
       const go = named ? html("button", { type: "button", class: "btn small pg-go", "aria-label": named, title: named }, goIcon()) : null;
       go?.addEventListener("click", () => st.opts.onActivate(n));
-      const links = linksOf(n).map((l) => outLink(l.href, l.short, l.label, false));
+      const links = linksOf(n).map((l) => outLink(l.href, l.short, `${l.short}: ${[l.whose, l.words].filter(Boolean).join(", ")}`, false));
       const mark = markOf(st.opts.marks, n.id);
       const problems = (st.problems.get(n.id) ?? []).map((p) => `${p.error ? "Error" : "Warning"}: ${p.message}`).join(" ");
       const cells = [
@@ -1617,7 +1642,7 @@ const planGraph = (() => {
   };
 
   return {
-    KINDS, STATUSES, MARKS, ZOOMS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, measure, describe, statusText,
+    KINDS, STATUSES, MARKS, ZOOMS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, measure, statusText,
     show, fit: fitShown, focusFirst,
   };
 })();

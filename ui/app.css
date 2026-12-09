@@ -95,7 +95,8 @@ svg text { stroke: none; }
 .mono { font-family: var(--mono); font-size: 12.5px; }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
-/* A name in running text (wholeWords in ui/app/10-core.js): never broken at its hyphen (#1395). */
+/* A name or a command's word in running text (wholeWords in ui/app/10-core.js): never broken at
+   its hyphen (#1395, #1676). */
 .whole-word { white-space: nowrap; }
 .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
@@ -125,6 +126,9 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .logo circle { fill: var(--accent-soft); }
 .me { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
 .topbar > .theme-switch { margin-left: auto; }
+/* Documents, Settings and Reset layout sit in the middle of their line, as the theme switch's
+   buttons do, not at its top (a small button's own alignment): they share a baseline (#1676). */
+.topbar > .btn.small { align-self: center; }
 .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip {
   border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
@@ -256,7 +260,8 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 }
 .avatar[data-kind="squad"] .avatar-face { border-radius: 28%; }
 .avatar.small { width: 18px; height: 18px; }
-.avatar.small .presence { width: 7px; height: 7px; border-width: 1.5px; right: -2px; bottom: -2px; }
+/* A small avatar's presence dot stays in its corner, inside its box (#1676). */
+.avatar.small .presence { width: 7px; height: 7px; border-width: 1.5px; right: 0; bottom: 0; }
 .avatar .presence { position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--surface); background: var(--muted); }
 .avatar .presence.on { background: var(--success); }
 @media (forced-colors: active) {
@@ -558,7 +563,11 @@ textarea { resize: vertical; }
 .develop-view { flex: 1; min-height: 0; display: flex; container-type: inline-size; }
 .develop-view[hidden] { display: none; }
 .develop-columns { flex: 1; min-width: 0; min-height: 0; display: flex; }
-.develop-columns > .develop-feed { flex: 1; min-width: 0; }
+/* The conversation and the session list share the view's height, each scrolling in itself:
+   the conversation doesn't keep the 160 px a narrow window gives a feed, which pushed the
+   columns past a short view (121 px under a tall message box at 1024 × 768) and over the
+   message box (#1676). */
+.develop-columns > .develop-feed { flex: 1; min-width: 0; min-height: 0; }
 .develop-list {
   flex: none; width: clamp(180px, 24%, 280px); display: flex; flex-direction: column; gap: 8px; padding: 12px 10px 12px 18px;
   border-inline-end: 1px solid var(--border); overflow-y: auto; overscroll-behavior: contain;
@@ -1593,9 +1602,11 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 #tracker-items-error { margin: 0 0 4px; }
 .list li.tracker-item { display: block; padding: 4px 8px; border: 1px solid var(--border); background: var(--surface); }
 .tracker-item p { margin: 2px 0 0; }
-/* An item on one line: its toggle, its title cut with an ellipsis, its progress, facts and actions. */
+/* An item's row: its toggle, its title, its progress, facts and actions side by side. Its title
+   is whole: it wraps between its words (wholeWords keeps a name with a hyphen in one piece), and
+   is never cut with an ellipsis, which the UX check counts as overflow (#1676). */
 .tracker-item-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; }
 .tracker-item a.task-title { color: var(--text); text-decoration: none; }
 .tracker-item a.task-title:hover, .tracker-item a.task-title:focus-visible { text-decoration: underline; }
 .tracker-item-done { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }

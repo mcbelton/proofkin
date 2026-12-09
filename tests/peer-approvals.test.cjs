@@ -270,7 +270,9 @@ async function auditCases() {
   assert.equal(items[0].textContent, `${entries[0].peer_approval_text}at ${NOW} · approval`);
   const link = find(items[0], (n) => n.tag === "a");
   assert.equal(link.attrs.href, entries[0].url);
-  assert.equal(link.attrs["aria-label"], "The approving review on GitHub");
+  // Named with what it shows in it.
+  assert.equal(link.attrs["aria-label"], "The approval on GitHub, an approving review");
+  assert.ok(link.attrs["aria-label"].includes(link.textContent));
   assert.equal(items[1].textContent, `${entries[1].peer_approval_text}at ${NOW}`, "a decline has no link");
   assert.ok(classes(items[1]).includes("declined"));
   console.log("ok: the audit log records each approval and decline this agent did for a peer");
