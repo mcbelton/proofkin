@@ -2,24 +2,13 @@
 //! sync with GitHub, and pushing task branches and their records, trying again when GitHub
 //! refuses a push for a moment.
 
+use super::transient::{Said, http_status, retry_wait};
 use super::*;
 
 /// Serializes clone updates and lets a task pin the base from its own fetch.
 static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
-
-/// How long a push waits before it tries again after `secs` of [`PUSH_RETRY_DELAYS`]:
-/// `PROOFKIN_TEST_PUSH_RETRY_MS_PER_S` milliseconds per second in tests, which keeps the waits'
-/// proportions and what the push reports.
-fn push_retry_wait(secs: u64) -> Duration {
-    std::env::var("PROOFKIN_TEST_PUSH_RETRY_MS_PER_S")
-        .ok()
-        .and_then(|ms| ms.parse::<u64>().ok())
-        .map_or(Duration::from_secs(secs), |ms| {
-            Duration::from_millis(secs.saturating_mul(ms))
-        })
-}
 
 /// A transient push refusal that lasted through all the push's own retries.
 #[derive(Debug)]
@@ -37,7 +26,8 @@ impl std::fmt::Display for PushRefused {
 impl std::error::Error for PushRefused {}
 
 tokio::task_local! {
-    /// Retry notices belong to the current pull request step, not to concurrent pushes.
+    /// Retry notices belong to the current pull request step, not to concurrent pushes: a
+    /// push's, and those of its rounds' calls to GitHub ([`super::retry_transient`]).
     pub(crate) static PUSH_PROGRESS: Box<dyn Fn(String) + Send + Sync>;
 }
 
@@ -148,7 +138,7 @@ impl GithubCredentials {
                     "GitHub refused the push ({reason}); trying again in {secs} s"
                 ));
             });
-            tokio::time::sleep(push_retry_wait(secs)).await;
+            tokio::time::sleep(retry_wait(secs)).await;
         }
     }
 
@@ -590,7 +580,9 @@ impl GithubCredentials {
 }
 
 /// A short reason to retry a failed push. An explicit rejection takes precedence over
-/// a transient-looking diagnostic elsewhere in git's output.
+/// a transient-looking diagnostic elsewhere in git's output. Besides the failures that pass
+/// for any call to GitHub ([`Said`]), a push tries again after any server error GitHub's git
+/// service gives, and after a refusal it doesn't explain (`(failed)`).
 fn push_retry_reason(stderr: &str) -> Option<String> {
     let mut failed = false;
     let mut explained = false;
@@ -626,29 +618,16 @@ fn push_retry_reason(stderr: &str) -> Option<String> {
         {
             return None;
         }
-        let transient = match push_http_code(&detail) {
-            Some(400..=499) => return None,
-            Some(code @ 500..=599) => Some(format!("HTTP {code}")),
-            _ if detail.contains("internal server error") => Some("Internal Server Error".into()),
-            _ if detail.contains("connection reset") || detail.contains("connection was reset") => {
-                Some("connection reset".into())
-            }
-            _ if [
-                "timed out",
-                "timeout was reached",
-                "connection timeout",
-                "i/o timeout",
-                "handshake timeout",
-                "due to timeout",
-            ]
-            .iter()
-            .any(|timeout| detail.contains(timeout))
-                || detail.ends_with(": timeout")
-                || detail == "timeout" =>
-            {
-                Some("timeout".into())
-            }
-            _ => None,
+        let transient = match Said::of(&detail) {
+            Said::Lasting => return None,
+            Said::Passing(transient) => Some(transient.to_string()),
+            Said::Nothing => match http_status(&detail) {
+                Some(code @ 500..=599) => Some(format!("HTTP {code}")),
+                _ if detail.contains("internal server error") => {
+                    Some("Internal Server Error".into())
+                }
+                _ => None,
+            },
         };
         if let Some(transient) = transient {
             reason.get_or_insert(transient);
@@ -660,31 +639,6 @@ fn push_retry_reason(stderr: &str) -> Option<String> {
         }
     }
     reason.or_else(|| (failed && !explained).then(|| "failed".to_owned()))
-}
-
-fn push_http_code(detail: &str) -> Option<u16> {
-    let code = if let Some((_, tail)) = detail.split_once("the requested url returned error:") {
-        tail.split_ascii_whitespace().next()?
-    } else {
-        let mut words = detail.split_ascii_whitespace();
-        words.find(|word| {
-            let word = word.trim_start_matches('(');
-            word == "http" || word.starts_with("http/")
-        })?;
-        let mut code = words.next()?;
-        if code == "status" {
-            code = words.next()?;
-        }
-        if code == "code" {
-            code = words.next()?;
-        }
-        code
-    };
-    let code = code.trim_end_matches([')', ',', ':', ';']);
-    if code.len() != 3 {
-        return None;
-    }
-    code.parse().ok()
 }
 
 /// Why git failed, in a line: the first line of `e`, at most 200 characters.
@@ -734,6 +688,23 @@ mod tests {
             ("fatal: Connection reset by peer", "connection reset"),
             ("error: RPC failed; curl 28 Operation timed out", "timeout"),
             ("fatal: Failed to connect: Timeout was reached", "timeout"),
+            (
+                "fatal: unable to access 'origin': SSL connection timeout",
+                "TLS handshake timeout",
+            ),
+            (
+                "fatal: unable to access 'origin': Failed to connect to github.com port 443: \
+                 Connection refused",
+                "connection refused",
+            ),
+            (
+                "fatal: unable to access 'origin': Could not resolve host: github.com",
+                "host name didn't resolve",
+            ),
+            (
+                "remote: You have exceeded a secondary rate limit (HTTP 403)",
+                "secondary rate limit",
+            ),
         ] {
             assert_eq!(
                 push_retry_reason(stderr).as_deref(),
@@ -751,7 +722,9 @@ mod tests {
             "remote: rate limit exceeded (HTTP 429)",
             "fatal: unable to access 'origin': The requested URL returned error: 403",
             "error: RPC failed; HTTP 5020 curl 22",
-            "fatal: unable to access 'connection reset': Could not resolve host",
+            "fatal: unable to access 'connection reset': SSL certificate problem: unable to get \
+             local issuer certificate",
+            "fatal: Authentication failed for 'https://github.com/acme/app.git/'",
             "error: failed to push some refs to 'origin'",
             "",
         ] {
@@ -760,6 +733,7 @@ mod tests {
         for detail in [
             "remote: error: GH006: Protected branch update failed for refs/heads/main.",
             "remote: Permission denied",
+            "remote: Permission to acme/app.git denied to mona.",
             "remote: error: commit message doesn't match repository rules",
         ] {
             let stderr = [detail, failed].join(&eol);

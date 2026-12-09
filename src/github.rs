@@ -28,6 +28,7 @@ mod git;
 mod proof;
 mod pull_requests;
 pub mod rate_limit;
+mod transient;
 
 pub(crate) use batches::BatchBuild;
 use branches::local_git;
@@ -44,6 +45,7 @@ pub(crate) use pull_requests::{
     BranchUpdate, MergeRefusal, PlanMergeCheck, UnattendedPull, UnattendedSeen, pull_head_author,
 };
 use pull_requests::{full_commit_id, safe_branch};
+pub(crate) use transient::{Repeat, Transient, retry_transient, secondary_rate_limit};
 
 #[derive(Clone)]
 pub struct GithubCredentials {

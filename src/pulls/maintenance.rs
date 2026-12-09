@@ -4,6 +4,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::evidence::CheckComparisons;
+use crate::github::Transient;
+use crate::llm::Access;
+use crate::pulls::reviews::{ReviewThread, ReviewThreads, Since};
 
 pub(crate) const RETRY_DELAYS: [Duration; 2] =
     [Duration::from_secs(600), Duration::from_secs(1800)];
@@ -19,15 +22,227 @@ impl fmt::Display for MachineStop {
 
 impl std::error::Error for MachineStop {}
 
+/// A review round's or CI fix's failure in its model's work or the checks of that work
+/// (#1588). They call nothing of GitHub's, so whatever its words say (a model provider's
+/// connection that was reset, say), it isn't GitHub's connection: [`Stop::of`] doesn't put the
+/// round off for it. It says what the failure it holds says.
+#[derive(Debug)]
+pub(crate) struct WorkFailed(anyhow::Error);
+
+impl WorkFailed {
+    /// `error`, a failure of a round's model or checks, held as one, unless the machine
+    /// stopped them ([`MachineStop`]): that still puts the round off.
+    pub(crate) fn hold(error: anyhow::Error) -> anyhow::Error {
+        if error.is::<MachineStop>() {
+            error
+        } else {
+            Self(error).into()
+        }
+    }
+}
+
+impl fmt::Display for WorkFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for WorkFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// What stopped a round's try before it finished, so that a later try goes on with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The machine stopped it ([`MachineStop`]).
+    Machine,
+    /// A call to GitHub kept failing for a moment through the call's own retries (#1588):
+    /// GitHub's connection, a server error or a secondary rate limit.
+    Github(Transient),
+}
+
+impl Stop {
+    /// What stopped the try that failed with `error`, if a later try can go on: a sign-in or
+    /// permission error, a failure of the model's work ([`WorkFailed`]), or any other failure,
+    /// isn't a stop.
+    pub(crate) fn of(error: &anyhow::Error) -> Option<Self> {
+        if error.is::<MachineStop>() {
+            return Some(Self::Machine);
+        }
+        if error.is::<WorkFailed>() {
+            return None;
+        }
+        Transient::of(&format!("{error:#}")).map(Self::Github)
+    }
+
+    /// What a round whose tries ran out says of its last stop to the person it then needs,
+    /// besides its last error: that it was GitHub's connection (#1588). Nothing for the
+    /// machine, whose error says what stopped it.
+    pub(crate) fn gave_up(self) -> Option<String> {
+        match self {
+            Self::Machine => None,
+            Self::Github(transient) => {
+                Some(format!("GitHub's connection kept failing ({transient})"))
+            }
+        }
+    }
+}
+
+/// Why a review round or CI fix that failed with `error` needs a person, in words: its error,
+/// after what [`Stop::gave_up`] says when GitHub's connection stopped its last try.
+pub(crate) fn why_failed(error: &anyhow::Error) -> String {
+    match Stop::of(error).and_then(Stop::gave_up) {
+        Some(gave_up) => format!("{gave_up}: {error:#}"),
+        None => format!("{error:#}"),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RetryRound {
     pub(crate) failures: Vec<String>,
     pub(crate) check_comparisons: CheckComparisons,
+    /// The tries that stopped before they finished ([`Stop`]).
     stops: usize,
     wait: Option<RetryWait>,
     pub(crate) done: bool,
     pub(crate) needs_person: bool,
     pub(crate) requested: bool,
+    /// A review round's or CI fix's work whose checks passed, from its try that a failure
+    /// after them stopped, for its next try ([`KeptRound`]).
+    pub(crate) kept: Option<KeptRound>,
+}
+
+/// A review round's or CI fix's work whose checks passed, kept when a failure after them
+/// stopped the round's try (#1588): reading the pull request or its review threads, pushing,
+/// or replying to or resolving a thread. The round's next try goes on with it without running
+/// the model again: it pushes the commit unless GitHub has it, then replies to and resolves
+/// the threads it hasn't.
+pub(crate) struct KeptRound {
+    /// The pull request's head the work was made on.
+    pub(crate) head: String,
+    /// The failed check a CI fix's work fixes: a try of another failed check doesn't go on
+    /// with it. None for a review round.
+    pub(crate) check: Option<String>,
+    /// The commit that merged the base into `head` first, which `commit` builds on.
+    pub(crate) merged: Option<String>,
+    /// The work's commit: none for a review round that fixed no thread.
+    pub(crate) commit: Option<String>,
+    /// Whether GitHub has `commit`: a try pushed it.
+    pub(crate) pushed: bool,
+    /// The requester's access the model made the work with: it is pushed only while they
+    /// still have it.
+    pub(crate) access: Access,
+    /// What the `proofkin` status on the pushed commit says, and the round's report.
+    pub(crate) status: String,
+    pub(crate) report: String,
+    /// A review round's replies, one for each of its threads.
+    pub(crate) replies: Vec<KeptReply>,
+}
+
+/// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).
+pub(crate) struct KeptReply {
+    /// The thread as the round read it when it began.
+    pub(crate) thread: ReviewThread,
+    pub(crate) body: String,
+    /// Whether the round resolves the thread once it replied.
+    pub(crate) resolve: bool,
+    pub(crate) replied: bool,
+    pub(crate) resolved: bool,
+    /// Whether someone answered the round's reply, or resolved the thread, before the round
+    /// resolved it: the round then leaves the thread as they left it.
+    pub(crate) answered: bool,
+}
+
+impl KeptReply {
+    /// Whether the round still resolves the thread once it replied.
+    pub(crate) fn resolves(&self) -> bool {
+        self.resolve && !self.resolved && !self.answered
+    }
+}
+
+/// What a round's try does with the work an earlier try kept ([`KeptRound::on_head`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeptOn {
+    /// It goes on with the work.
+    GoesOn,
+    /// The pull request's head moved before the round pushed or replied: the work is dropped,
+    /// and the model works on the new head.
+    Redo,
+    /// The head moved after the round pushed or replied: the try goes on only if the head
+    /// still has this commit, the round's pushed commit or, without one, the head it worked
+    /// on. Its replies say so.
+    Has(String),
+}
+
+impl KeptRound {
+    /// Whether GitHub has some of the work: the round pushed its commit or replied to a
+    /// thread.
+    pub(crate) fn posted(&self) -> bool {
+        self.pushed || self.replied()
+    }
+
+    /// Whether the round replied to one of its threads.
+    pub(crate) fn replied(&self) -> bool {
+        self.replies.iter().any(|reply| reply.replied)
+    }
+
+    /// What a try on the pull request's head `head` does with the work. A head that is the
+    /// work's commit shows that GitHub has it, though the push's answer was lost.
+    pub(crate) fn on_head(&mut self, head: &str) -> KeptOn {
+        if self.commit.as_deref() == Some(head) {
+            self.pushed = true;
+            return KeptOn::GoesOn;
+        }
+        let on = match &self.commit {
+            Some(commit) if self.pushed => commit,
+            _ => &self.head,
+        };
+        if head == on {
+            KeptOn::GoesOn
+        } else if self.posted() {
+            KeptOn::Has(on.clone())
+        } else {
+            KeptOn::Redo
+        }
+    }
+
+    /// Whether a CI fix's try of failed check `check`, on the pull request's head `head`, goes
+    /// on with this kept fix ([`Self::on_head`]): only for the check it fixed. GitHub may report
+    /// another failed check first by then, once the fixed one passed when someone ran it again:
+    /// the model fixes that one.
+    pub(crate) fn fixes(&mut self, check: &str, head: &str) -> bool {
+        self.check.as_deref() == Some(check) && self.on_head(head) == KeptOn::GoesOn
+    }
+
+    /// Matches the round's replies with its threads as GitHub reports them now, `current`
+    /// (#1588). A reply GitHub took, though its answer was lost, counts as made. A thread the
+    /// round replied to, and still resolves, stays open once someone answered the reply or
+    /// resolved the thread meanwhile ([`KeptReply::answered`]). Fails when a thread the round
+    /// hasn't replied to changed, or is no longer open.
+    pub(crate) fn match_threads(&mut self, current: &ReviewThreads) -> anyhow::Result<()> {
+        for reply in self
+            .replies
+            .iter_mut()
+            .filter(|reply| !reply.replied || reply.resolves())
+        {
+            let now = current
+                .candidates
+                .iter()
+                .chain(&current.replied)
+                .find(|thread| thread.id == reply.thread.id);
+            match (reply.replied, now.map(|now| now.since(&reply.thread))) {
+                (_, Some(Since::Replied)) => reply.replied = true,
+                (false, Some(Since::Unchanged)) => {}
+                (false, Some(Since::Changed) | None) => {
+                    anyhow::bail!("the threads changed while the model was addressing them")
+                }
+                (true, _) => reply.answered = true,
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -35,6 +250,7 @@ pub(crate) struct RetryWait {
     deadline: Instant,
     at: u64,
     why: String,
+    stop: Stop,
 }
 
 impl RetryWait {
@@ -42,12 +258,21 @@ impl RetryWait {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// What the step's card says while the round waits: when it tries again, and why. A try
+    /// that GitHub's connection stopped waits for GitHub (#1588).
     pub(crate) fn message(&self) -> String {
-        format!(
-            "trying again at {} UTC: the last try stopped for the machine: {}",
-            crate::runs::utc(self.at),
-            self.why,
-        )
+        let at = crate::runs::utc(self.at);
+        match self.stop {
+            Stop::Machine => format!(
+                "trying again at {at} UTC: the last try stopped for the machine: {}",
+                self.why,
+            ),
+            Stop::Github(_) => format!(
+                "waiting for GitHub: trying again at {at} UTC: the last try's call to GitHub \
+                 kept failing: {}",
+                self.why,
+            ),
+        }
     }
 }
 
@@ -57,6 +282,15 @@ impl RetryRound {
             requested: true,
             ..Self::default()
         }
+    }
+
+    /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
+    /// for the next try to go on with (#1588).
+    pub(crate) fn restart(&mut self) {
+        *self = Self {
+            kept: self.kept.take(),
+            ..Self::default()
+        };
     }
 
     pub(crate) fn waiting(&self) -> Option<&RetryWait> {
@@ -69,7 +303,9 @@ impl RetryRound {
         self.wait.as_ref().expect("a retry was scheduled")
     }
 
-    pub(crate) fn machine_exhausted(&self) -> bool {
+    /// Whether every try stopped before it finished, for the machine or GitHub's connection:
+    /// the round gave up without using one of the pull request's rounds.
+    pub(crate) fn stops_exhausted(&self) -> bool {
         self.stops > 2
     }
 
@@ -77,23 +313,45 @@ impl RetryRound {
         self.done || self.stops > 0
     }
 
-    /// There are three machine tries in all: the first try and two delayed retries.
-    pub(crate) fn stop(&mut self, stop: &MachineStop, delays: [Duration; 2]) -> bool {
+    /// Puts the round off after its try failed with `error`, when that stopped the try before
+    /// it finished ([`Stop::of`]): the round is tried again after the next of `delays`. There
+    /// are three tries in all: the first try and two delayed retries. False when `error` isn't
+    /// a stop, or once every try stopped: then the round is done.
+    pub(crate) fn put_off(&mut self, error: &anyhow::Error, delays: [Duration; 2]) -> bool {
+        let Some(stop) = Stop::of(error) else {
+            return false;
+        };
+        let why = match error.downcast_ref::<MachineStop>() {
+            Some(machine) => machine.0.clone(),
+            None => format!("{error:#}"),
+        };
         let delay = delays.get(self.stops);
         self.stops += 1;
         self.wait = delay.map(|delay| RetryWait {
             deadline: Instant::now() + *delay,
             at: crate::runs::unix_now().saturating_add(delay.as_secs()),
-            why: crate::runs::one_line(&crate::redact::redact(&stop.0).0),
+            why: crate::runs::one_line(&crate::redact::redact(&why).0),
+            stop,
         });
         self.done = self.wait.is_none();
         !self.done
     }
 
+    /// Puts the round off when the machine stopped its try ([`MachineStop`]); see
+    /// [`Self::put_off`].
     pub(crate) fn defer(&mut self, error: &anyhow::Error, pulls: &dyn super::PullRequests) -> bool {
-        error
-            .downcast_ref::<MachineStop>()
-            .is_some_and(|stop| self.stop(stop, pulls.maintenance_retry_delays()))
+        error.is::<MachineStop>() && self.put_off(error, pulls.maintenance_retry_delays())
+    }
+
+    /// Puts a review round or CI fix off as [`Self::defer`] does, and also when a call to
+    /// GitHub kept failing for a moment through its own retries (#1588): the later try waits
+    /// for GitHub, after the same delays.
+    pub(crate) fn defer_transient(
+        &mut self,
+        error: &anyhow::Error,
+        pulls: &dyn super::PullRequests,
+    ) -> bool {
+        self.put_off(error, pulls.maintenance_retry_delays())
     }
 }
 
@@ -188,7 +446,11 @@ pub(crate) fn failed_checks(results: &[crate::evidence::CheckResult], defer_to_c
 mod tests {
     use std::time::Duration;
 
-    use super::{MachineStop, RETRY_DELAYS, RetryRound};
+    use super::{
+        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, WorkFailed, why_failed,
+    };
+    use crate::github::Transient;
+    use crate::llm::Access;
 
     #[tokio::test(start_paused = true)]
     async fn machine_stops_wait_ten_then_thirty_minutes_without_spending_an_attempt() {
@@ -196,10 +458,11 @@ mod tests {
         retry
             .failures
             .push("the previous resolution failed".to_owned());
-        let stop = MachineStop("check claims timed out after 1800s".to_owned());
+        let stop: anyhow::Error =
+            MachineStop("check claims timed out after 1800s".to_owned()).into();
 
         for seconds in [600, 1800] {
-            assert!(retry.stop(&stop, RETRY_DELAYS));
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
             assert!(!retry.done);
             tokio::time::advance(Duration::from_secs(seconds - 1)).await;
             assert!(retry.waiting().is_some());
@@ -208,9 +471,164 @@ mod tests {
             assert!(!retry.done);
         }
 
-        assert!(!retry.stop(&stop, RETRY_DELAYS));
-        assert!(retry.machine_exhausted());
+        assert!(!retry.put_off(&stop, RETRY_DELAYS));
+        assert!(retry.stops_exhausted());
         assert!(retry.done);
         assert_eq!(retry.failures, ["the previous resolution failed"]);
+    }
+
+    /// Issue #1588: a try whose call to GitHub kept failing for a moment, through the call's
+    /// own retries, is put off as a machine stop is, after the same delays, and the step's
+    /// card says it waits for GitHub. Once the tries ran out, the round says it was GitHub's
+    /// connection. A machine stop keeps its words, timeout and all. A sign-in or permission
+    /// error, or any other failure, isn't put off: the round ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_that_github_kept_failing_waits_for_github_as_a_machine_stop_waits() {
+        let said = r#"the GitHub CLI failed: Post "https://api.github.com/graphql": net/http: TLS handshake timeout"#;
+        let github = anyhow::anyhow!(said);
+        assert_eq!(
+            Stop::of(&github),
+            Some(Stop::Github(Transient::TlsHandshake))
+        );
+        let mut retry = RetryRound::default();
+        for seconds in [600, 1800] {
+            assert!(retry.put_off(&github, RETRY_DELAYS));
+            let note = retry.waiting().unwrap().message();
+            assert!(
+                note.starts_with("waiting for GitHub: trying again at ")
+                    && note.ends_with(&format!(
+                        " UTC: the last try's call to GitHub kept failing: {said}"
+                    )),
+                "{note}"
+            );
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert!(retry.waiting().is_none());
+            assert!(!retry.done);
+        }
+        assert!(!retry.put_off(&github, RETRY_DELAYS));
+        assert!(retry.stops_exhausted() && retry.done);
+        assert_eq!(
+            why_failed(&github),
+            format!("GitHub's connection kept failing (TLS handshake timeout): {said}")
+        );
+
+        let machine: anyhow::Error =
+            MachineStop("check claims timed out after 1800s".to_owned()).into();
+        assert_eq!(Stop::of(&machine), Some(Stop::Machine));
+        let mut retry = RetryRound::default();
+        assert!(retry.put_off(&machine, RETRY_DELAYS));
+        let note = retry.scheduled().message();
+        assert!(
+            note.starts_with("trying again at ")
+                && note.ends_with(
+                    " UTC: the last try stopped for the machine: check claims timed out after 1800s"
+                ),
+            "{note}"
+        );
+        assert_eq!(why_failed(&machine), "check claims timed out after 1800s");
+
+        for lasting in [
+            "the GitHub CLI failed: HTTP 401: Bad credentials (https://api.github.com/graphql)",
+            "the GitHub CLI failed: GraphQL: Resource not accessible by integration (addComment)",
+            "the threads changed while the model was addressing them",
+        ] {
+            let error = anyhow::anyhow!(lasting);
+            assert_eq!(Stop::of(&error), None, "{lasting}");
+            let mut retry = RetryRound::default();
+            assert!(!retry.put_off(&error, RETRY_DELAYS), "{lasting}");
+            assert!(
+                retry.waiting().is_none() && !retry.already_tried(),
+                "{lasting}"
+            );
+            assert_eq!(why_failed(&error), lasting);
+        }
+    }
+
+    /// Issue #1588: a try goes on with the work an earlier try kept, on the head the work was
+    /// made on (it pushes the work), or on the work's commit, which GitHub has though the
+    /// push's answer was lost. If the head moved before the round pushed, the model works
+    /// again on the new head; if after, the try goes on only while the head still has the
+    /// pushed commit. The work stays through a put-off try and a person's ask to try again.
+    #[tokio::test(start_paused = true)]
+    async fn kept_work_goes_on_unless_the_head_moved_before_the_round_pushed_it() {
+        let (head, commit, moved) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut kept = KeptRound {
+            head: head.clone(),
+            check: None,
+            merged: None,
+            commit: Some(commit.clone()),
+            pushed: false,
+            access: Access::Full,
+            status: "Addressed review comments: 1 fixed, 0 declined".to_owned(),
+            report: String::new(),
+            replies: Vec::new(),
+        };
+        assert_eq!(kept.on_head(&head), KeptOn::GoesOn);
+        assert_eq!(kept.on_head(&moved), KeptOn::Redo);
+        assert!(!kept.posted());
+        assert_eq!(kept.on_head(&commit), KeptOn::GoesOn);
+        assert!(kept.pushed && kept.posted());
+        for later in [&moved, &head] {
+            assert_eq!(kept.on_head(later), KeptOn::Has(commit.clone()), "{later}");
+        }
+
+        let mut retry = RetryRound {
+            kept: Some(kept),
+            ..RetryRound::default()
+        };
+        let github = anyhow::anyhow!("the GitHub CLI failed: net/http: TLS handshake timeout");
+        assert!(retry.put_off(&github, RETRY_DELAYS));
+        retry.restart();
+        assert!(retry.waiting().is_none() && !retry.already_tried());
+        assert_eq!(retry.kept.map(|kept| kept.commit), Some(Some(commit)));
+    }
+
+    /// Issue #1588: a CI fix's try goes on with the fix an earlier try kept only for the failed
+    /// check that fix fixed, on its head. Once GitHub reports another failed check first (the
+    /// fixed one passed when someone ran it again), the model fixes that one.
+    #[test]
+    fn a_kept_ci_fix_goes_on_only_for_the_check_it_fixed() {
+        let (head, moved) = ("a".repeat(40), "c".repeat(40));
+        let kept = || KeptRound {
+            head: head.clone(),
+            check: Some("test".to_owned()),
+            merged: None,
+            commit: Some("b".repeat(40)),
+            pushed: false,
+            access: Access::Full,
+            status: "Fixed CI: test".to_owned(),
+            report: String::new(),
+            replies: Vec::new(),
+        };
+        assert!(kept().fixes("test", &head));
+        assert!(!kept().fixes("lint", &head));
+        assert!(!kept().fixes("test", &moved));
+    }
+
+    /// Issue #1588: a failure of a round's model or of its checks isn't GitHub's connection,
+    /// whatever its words: a model provider's reset connection or timeout doesn't put the round
+    /// off, also under more context, and it says what it said. A machine stop still does.
+    #[test]
+    fn a_model_failure_in_words_like_githubs_does_not_wait_for_github() {
+        let said = "Copilot task failed: read tcp 10.0.0.2:52914: connection reset by peer";
+        assert!(Stop::of(&anyhow::anyhow!(said)).is_some());
+        let model = WorkFailed::hold(anyhow::anyhow!(said));
+        assert_eq!(Stop::of(&model), None);
+        let mut retry = RetryRound::default();
+        assert!(!retry.put_off(&model, RETRY_DELAYS));
+        assert!(retry.waiting().is_none() && !retry.already_tried());
+        assert_eq!(why_failed(&model), said);
+
+        let timed_out =
+            WorkFailed::hold(anyhow::anyhow!("the request timed out").context("the model's API"));
+        assert_eq!(format!("{timed_out}"), "the model's API");
+        assert_eq!(
+            format!("{timed_out:#}"),
+            "the model's API: the request timed out"
+        );
+        assert_eq!(Stop::of(&timed_out.context("addressing comments")), None);
+
+        let machine = WorkFailed::hold(MachineStop("the model timed out".to_owned()).into());
+        assert_eq!(Stop::of(&machine), Some(Stop::Machine));
     }
 }

@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PR-GITHUB-TRANSIENT-DEFER-1588",
+      "area": "pull-requests",
+      "claim": "When a review round's or CI fix's call to GitHub still fails after its own three retries for a failure the shared classifier calls transient (a TLS handshake timeout, a connection reset or refused, a timeout, a host name that doesn't resolve, HTTP 502, 503 or 504, or a secondary rate limit), the round is put off as after a machine stop, with the same delays (10 minutes, then 30; 2 and 3 seconds in the tests), sharing its three tries. The step's card says it waits for GitHub and when it tries again (waiting for GitHub: trying again at <time> UTC: the last try's call to GitHub kept failing: <error>), and the round posts nothing meanwhile: no reply, no round comment, so its review thread isn't marked as tried; once GitHub answers again, the later try takes the thread (or the failed check) up and finishes by itself, with the model's checked work the first try kept: the model runs once. If GitHub fails all three tries (each try's push of the work the first try kept, with one model run in all), the step's card asks a person and says it was GitHub's connection (review comments need a person: GitHub's connection kept failing (TLS handshake timeout): <error>, or CI needs a person: `<job>`: GitHub's connection kept failing (TLS handshake timeout)), as does the round's comment, which carries no round marker: the thread isn't marked as tried, the head isn't marked as fixed, and the round doesn't count as one of the pull request's rounds.       A machine stop keeps its own words. A sign-in or permission error, or any other failure, isn't put off: a refused sign-in on a review round's read of the pull request after its model's work, or a refused permission on a CI fix's, isn't tried again, and the round asks a person at once and marks its thread as tried (or its head as fixed), so no later round takes it up by itself. Nor is a failure of the round's model or of its checks, whatever its words: when a review round's model provider fails both of its attempts saying its connection was reset, the round doesn't wait for GitHub or run its model again, and asks a person at once, as before (issue #1588).",
+      "tests": [
+        "lib::pulls::maintenance::a_try_that_github_kept_failing_waits_for_github_as_a_machine_stop_waits",
+              "lib::pulls::maintenance::a_model_failure_in_words_like_githubs_does_not_wait_for_github",
+        "pull_reviews::a_round_whose_calls_to_github_keep_failing_waits_for_github_and_a_later_try_takes_it_up",
+        "pull_reviews::a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_connection",
+              "pull_reviews::a_round_whose_sign_in_or_permission_github_refuses_asks_a_person_at_once",
+              "pull_reviews::a_model_that_fails_in_words_like_githubs_asks_a_person_without_waiting_for_github"
+      ]
+    }
+  ]
+}

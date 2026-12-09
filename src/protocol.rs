@@ -1576,7 +1576,7 @@ pub enum Waiting {
     Person,
     /// A sign-off: the folder's owner approving the pull request.
     Signoff,
-    /// A later try, after the machine stopped the last one.
+    /// A later try, after the machine or GitHub's connection stopped the last one.
     Retry,
     /// A peer finishing its work before an availability step changes it (offline when idle).
     Peer,
