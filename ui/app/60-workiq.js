@@ -1119,6 +1119,14 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: a plan step took a topic or skill of yours to a peer (#1551), named by its
+    // name, size and hash, never its text, with who approved it beyond its scope.
+    if (e.knowledge_share) {
+      list.append(el("li", { class: "audit-item knowledge-share-entry" },
+        el("span", { class: "task-title", text: e.knowledge_share_text ?? `Shared ${e.knowledge_share} ${e.name} with ${e.peer}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

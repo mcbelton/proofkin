@@ -267,9 +267,12 @@ function applyEvent(msg) {
     if (typeof onFactoryApprovals === "function") onFactoryApprovals();
     if (typeof onIdeasEvent === "function") onIdeasEvent();
     const asked = msg.approvals.filter((a) => !before.has(a.id));
+    // Your own plan step asks to share your knowledge beyond its scope (#1551).
+    const others = asked.filter((a) => !a.knowledge);
     // The factory asks you to sign off your own releases; a teammate asks for the rest.
-    if (asked.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
-    else if (asked.length) toast("A release of yours waits for your sign-off");
+    if (others.some((a) => !/^(Release|Sign off) agent /.test(a.title ?? ""))) toast("A teammate asks for your approval");
+    else if (others.length) toast("A release of yours waits for your sign-off");
+    else if (asked.length) toast("A plan step waits for you to approve sharing your knowledge beyond its scope");
   }
   else if (msg.type === "approval-review-changed") {
     const approval = (state.approvals ?? []).find((a) => a.id === msg.id);
@@ -596,6 +599,7 @@ function init() {
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
   $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
+  $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

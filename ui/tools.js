@@ -1,8 +1,8 @@
 // Proofkin web UI: Plugins & tools. Import plugins (reviewed before anything is
 // kept; importing runs nothing), offer MCP servers in shared folders, and add the
 // profile's own skills and agents. Uses app.js helpers: $, el, api, toast,
-// confirmDialog, radioGroup, openSkill, loadSkills, ACCESS_SHORT. Plugin and server
-// text is rendered with textContent only.
+// confirmDialog, radioGroup, openSkill, loadSkills, ACCESS_SHORT, sharingBadge, sharingSummary.
+// Plugin and server text is rendered with textContent only.
 "use strict";
 
 const tools = {
@@ -960,9 +960,11 @@ function renderSkillList() {
     el("h4", { text: `${title} (${skills.length})` }),
     el("ul", { class: "tool-list compact" }, ...skills.map((s) => el("li", { class: "tool-item" },
       el("div", { class: "task-top" },
-        el("button", { type: "button", class: "btn link", onclick: () => openSkill(s.name), "aria-label": `View skill ${s.name}` },
+        el("button", { type: "button", class: "btn link", onclick: () => openSkill(s.name), "aria-label": `View skill ${s.name}${removable ? `, ${sharingSummary(s.sharing)}` : ""}` },
           el("span", { class: "mono", text: s.name })),
         s.plugin ? el("span", { class: "badge neutral", text: `plugin ${s.plugin}` }) : null,
+        // Your own skills go only where their sharing scope says (#1551): change it in View.
+        removable ? sharingBadge(s.sharing, "skill") : null,
         removable ? el("button", { type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
       s.description ? el("div", { class: "task-meta", text: s.description }) : null)))) : null;
   box.replaceChildren(...[

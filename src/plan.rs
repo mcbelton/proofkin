@@ -88,6 +88,7 @@ mod pull_requests;
 mod rework;
 mod routing;
 mod running;
+mod sharing;
 mod step_clock;
 #[cfg(test)]
 mod testing;
@@ -319,6 +320,13 @@ pub struct Step {
     /// the worker can put its folder's repository skill of the same name in its place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_sections: Vec<crate::skills::SkillSection>,
+    /// The owner's knowledge its prompt carries once it is put there (see [`Plan::prepare`]):
+    /// each `context=` topic and profile skill with its sharing scope and where its section
+    /// is, so the step's send leaves out of a peer's prompt what its scope keeps from it, and
+    /// the private ones it names, which no step's prompt has (see
+    /// [`crate::knowledge::scope`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<crate::knowledge::scope::Part>,
     /// MCP servers of the peer's folder the model may use (`mcp=a,b`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -854,6 +862,12 @@ impl Plan {
     /// It is looked up in the boss's clone of the repository, which a run's start brings up
     /// to date first ([`crate::github::clones::Clones::update_plan`]), so a skill the
     /// repository added since the clone was made is found (#1576).
+    ///
+    /// The owner's topics and skills go only within their sharing scopes (#1551, see
+    /// [`crate::knowledge::scope`]): a private one is left out here, not even named, and each
+    /// step keeps where the others are in its prompt ([`Step::shared`]), so the send leaves
+    /// out of the prompt of the peer that gets it, whichever that turns out to be, what their
+    /// scopes keep from it.
     pub fn prepare(&self, kb: &KnowledgeBase, skills: &Skills) -> Result<Plan> {
         let mut plan = self.with_knowledge(kb)?;
         for step in &mut plan.steps {
@@ -885,26 +899,40 @@ impl Plan {
             let mut instructions = agent
                 .map(|a| format!("\n### Agent: {}\n{}\n", a.name, a.instructions))
                 .unwrap_or_default();
-            let (text, sections) = skills
-                .sections_in(&step.skills, step.share.as_deref())
+            let found = skills
+                .step_sections(&step.skills, step.share.as_deref())
                 .with_context(|| format!("step '{}'", step.id))?;
-            instructions += &text;
-            step.skill_sections = sections;
+            // Where the skills' sections start in the prompt.
+            let skills_at = crate::repo_skill::INSTRUCTIONS.len() + instructions.len();
+            instructions += &found.text;
+            step.skill_sections = found.sections;
+            let (placed, private): (Vec<_>, Vec<_>) =
+                found.parts.into_iter().partition(|p| p.at.is_some());
+            // A private skill goes into no step's prompt, not even by name.
+            step.skills
+                .retain(|name| !private.iter().any(|part| &part.name == name));
+            step.shared.extend(private);
             // Only skills its folder's repository keeps: the worker puts them in front.
             if instructions.is_empty() {
                 continue;
             }
             step.keep_brief();
-            step.prompt = format!(
-                "Follow these instructions:\n{instructions}\n---\n{}",
-                step.prompt
-            );
+            let head = format!("{}{instructions}\n---\n", crate::repo_skill::INSTRUCTIONS);
+            // The knowledge already in its prompt comes after the instructions.
+            step.shared = std::mem::take(&mut step.shared)
+                .into_iter()
+                .map(|part| part.shifted(head.len()))
+                .collect();
+            step.shared
+                .extend(placed.into_iter().map(|part| part.shifted(skills_at)));
+            step.prompt = format!("{head}{}", step.prompt);
         }
         Ok(plan)
     }
 
     /// The plan with each step's `context=` knowledge put in front of its prompt.
-    /// Fails if a topic doesn't exist.
+    /// Fails if a topic doesn't exist. A private topic is left out (see [`Plan::prepare`]),
+    /// and a step whose topics are all private gets no knowledge.
     pub fn with_knowledge(&self, kb: &KnowledgeBase) -> Result<Plan> {
         let mut plan = self.marked(kb);
         for step in &mut plan.steps {
@@ -912,12 +940,22 @@ impl Plan {
                 continue;
             }
             check_topics(kb, &step.context).with_context(|| format!("step '{}'", step.id))?;
-            let knowledge = kb.context(&step.context)?;
+            let found = kb
+                .step_context(&step.context)
+                .with_context(|| format!("step '{}'", step.id))?;
+            let (placed, private): (Vec<_>, Vec<_>) =
+                found.parts.into_iter().partition(|p| p.at.is_some());
+            step.shared.extend(private);
+            if found.text.is_empty() && found.private > 0 {
+                continue;
+            }
             step.keep_brief();
-            step.prompt = format!(
-                "Knowledge about this system (from earlier, verified work):\n{knowledge}\n---\n{}",
-                step.prompt
+            step.shared.extend(
+                placed
+                    .into_iter()
+                    .map(|part| part.shifted(sharing::KNOWLEDGE.len())),
             );
+            step.prompt = format!("{}{}\n---\n{}", sharing::KNOWLEDGE, found.text, step.prompt);
         }
         Ok(plan)
     }

@@ -559,6 +559,61 @@ pub enum AuditRecord {
     PeerReview(Box<PeerReviewRecord>),
     PeerApproval(Box<PeerApprovalRecord>),
     PeerAccount(Box<PeerAccountRecord>),
+    KnowledgeShare(Box<KnowledgeShareRecord>),
+}
+
+/// A topic or profile skill of the owner's that a plan step's prompt took to a peer (#1551):
+/// within its sharing scope, or approved beyond it, and by whom. Named by its name, size and
+/// hash, never its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeShareRecord {
+    pub ts_ms: u64,
+    /// What it is: a topic or a skill.
+    pub knowledge_share: crate::knowledge::scope::Kind,
+    pub name: String,
+    pub sha256: String,
+    pub chars: usize,
+    /// The peer it went to: its name on the allowlist, and its key.
+    pub peer: String,
+    pub peer_id: String,
+    /// Its sharing scope when it went.
+    pub scope: String,
+    /// Who approved it going beyond its scope: `you`, or the boss for you; none when it went
+    /// within its scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    /// The scope that approval widened it to for good, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widened: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub step: String,
+}
+
+impl KnowledgeShareRecord {
+    /// In words: "Shared topic notes (26 characters, SHA-256 0a1b2c3d4e5f…, scope own) with
+    /// theirs for step b of run r: approved by you".
+    pub fn describe(&self) -> String {
+        let run = self
+            .run
+            .as_deref()
+            .map_or_else(String::new, |run| format!(" of run {run}"));
+        let how = match (&self.approved_by, &self.widened) {
+            (None, _) => "within its scope".to_owned(),
+            (Some(by), None) => format!("approved by {by}"),
+            (Some(by), Some(scope)) => format!("approved by {by}, its scope now {scope}"),
+        };
+        format!(
+            "Shared {} {} ({} characters, SHA-256 {}…, scope {}) with {} for step {}{run}: {how}",
+            self.knowledge_share,
+            self.name,
+            self.chars,
+            &self.sha256[..self.sha256.len().min(12)],
+            self.scope,
+            self.peer,
+            self.step,
+        )
+    }
 }
 
 /// What happened to a peer's GitHub account here (see [`crate::account_proof`]).
@@ -833,6 +888,15 @@ impl AuditLog {
     /// Notes a peer's GitHub account proven, and its pause or resumption (see
     /// [`PeerAccountRecord`]).
     pub fn record_peer_account(&self, mut record: PeerAccountRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes one topic or skill of the owner's that a plan step's prompt took to a peer (see
+    /// [`KnowledgeShareRecord`]).
+    pub fn record_knowledge_share(&self, mut record: KnowledgeShareRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

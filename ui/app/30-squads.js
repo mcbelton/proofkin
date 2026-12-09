@@ -762,6 +762,8 @@ function renderApprovals() {
   $("#approvals-panel").hidden = !approvals.length;
   $("#approvals-count").textContent = approvals.length;
   list.replaceChildren(...approvals.map((a) => {
+    // A plan step's approval to share your knowledge beyond its scope (#1551) has its own answers.
+    if (a.knowledge) return knowledgeApprovalItem(a);
     // A peer's request to approve its pull request (#1128): Approve or Decline, a note optional.
     const pull = Boolean(a.pull_request);
     const note = el("textarea", {

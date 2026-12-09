@@ -211,6 +211,12 @@ pub struct LlmTask {
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_sections: Vec<crate::skills::SkillSection>,
+    /// The topics and profile skills of its requester's owner its prompt carries (#1551), by
+    /// name, size and hash: the worker keeps them, as its own topics or in what its memory
+    /// learns, only once its owner approves that (see [`crate::agent::ReceivedKnowledge`]).
+    /// Older requesters don't send them; older workers ignore them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<crate::knowledge::scope::SharedKnowledge>,
     /// A turn of the requester's lead session: the worker runs the model read-only in the
     /// folder and passes its calls to the lead's tools back to the requester, which runs
     /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
@@ -313,6 +319,7 @@ impl LlmTask {
             agent: None,
             skills: Vec::new(),
             skill_sections: Vec::new(),
+            shared: Vec::new(),
             lead: None,
             check_run: None,
             images: Vec::new(),

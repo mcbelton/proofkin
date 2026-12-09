@@ -1342,6 +1342,35 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .kb-origin { overflow-wrap: anywhere; }
 /* A Microsoft 365 topic its import cut to stay within the size kept. */
 .badge.cut { background: var(--warn-soft); color: var(--warn); }
+/* Sharing scopes (#1551): the run dialog's Sharing box for a topic or skill, its four scopes as
+   choices with what each does, and for Named peers the peers and squads to pick, as chips. */
+.run-sharing { display: flex; flex-direction: column; gap: 6px; flex: none; padding: 0 0 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.run-sharing h3 { margin: 0; font-size: 13px; }
+.run-sharing p { margin: 0; }
+.sharing, .sharing-form, .sharing-named { display: flex; flex-direction: column; gap: 10px; }
+.sharing-choices { display: flex; flex-direction: column; gap: 6px; }
+.sharing-choice { font-weight: 400; min-height: 24px; }
+.sharing-choice-name { display: block; font-weight: 600; }
+.sharing-picks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.sharing-picks .check { font-weight: 400; align-items: center; min-height: 24px; }
+.sharing-picks .check input { margin-top: 0; }
+.sharing-form .form-error:empty { display: none; }
+/* A knowledge approval names what it shares by its name, size and hash, never its text. */
+.knowledge-facts { margin: 6px 0; }
+.knowledge-approval .field { margin: 8px 0; }
+.knowledge-approval .field select { align-self: flex-start; max-width: 100%; }
+.knowledge-approval .form-error:empty { display: none; }
+/* Knowledge other people's agents sent with their tasks here, waiting for its owner. */
+.kb-received { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--warn); border-radius: var(--radius); background: var(--warn-soft); }
+.kb-received h3 { margin: 0 0 4px; font-size: 13px; }
+.kb-received > p { margin: 0 0 6px; }
+.kb-received .form-error:empty { display: none; }
+.kb-received-list, .kb-received-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.kb-received-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; background: var(--surface); }
+.kb-received-item form { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.kb-received-part { display: flex; flex-direction: column; gap: 4px; }
+.kb-received-part p, .kb-received-item form p { margin: 0; }
+.kb-received-part .field input { max-width: 28ch; }
 .incident-log { margin-top: 6px; font-size: 12.5px; }
 .incident-log .incident.resolved strong, .incident-log .incident.learned strong { color: var(--success); }
 .incident-log .incident.opened strong, .incident-log .incident.escalated strong { color: var(--danger); }

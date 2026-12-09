@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-SHARE-APPROVAL-1551",
+      "area": "knowledge",
+      "claim": "A topic or profile skill a plan step would take to a peer outside its sharing scope gets a plan-check warning that names it by its name, scope, size and hash with the peers outside, for any peer the step may run on (each member of its squad, or of a pinned step's fallback squad). When the step runs, it waits for an approval that names the topic or skill, its scope, size and hash, the peer and why, asked once, and the topic or skill goes out only once approved: the owner approves it this once or widens its scope for good, and isn't asked again for it; refused, the step runs without it and its card says who refused it, or stops if the owner says so, and nothing else of it waits. A private topic or skill never asks: it never goes. The run withdraws the approvals it still waits for when it ends (issue #1551).",
+      "tests": [
+        "agents::an_own_topic_for_another_owners_peer_is_warned_of_waits_for_approval_and_a_refusal_runs_without_it",
+        "lib::plan::sharing::a_share_beyond_its_scope_waits_for_approval_and_the_boss_approves_only_what_delegation_covers",
+        "lib::plan::checking::the_plan_check_warns_of_knowledge_outside_its_scope_for_any_peer_a_step_may_run_on"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-SHARE-DELEGATED-1551",
+      "area": "knowledge",
+      "claim": "With delegated knowledge approvals on (a profile setting beside delegated sign-offs, off by default), the boss approves for its owner sharing a topic beyond its scope only when the topic has no labels (no Microsoft 365 mark) and isn't marked personal, as prepared and as it is now; a topic with labels, one marked personal and a skill still wait for the owner, and the peer the share goes to can never approve. Turned off, the owner is asked again (issue #1551).",
+      "tests": [
+        "agents::with_delegated_knowledge_approvals_the_boss_approves_only_an_unlabeled_topic_not_marked_personal",
+        "lib::plan::sharing::a_share_beyond_its_scope_waits_for_approval_and_the_boss_approves_only_what_delegation_covers"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-SHARE-AUDIT-1551",
+      "area": "knowledge",
+      "claim": "Every topic or profile skill a plan step's prompt takes to a peer, within its scope or approved beyond it, writes one audit line once it is sent: the topic or skill, its size and SHA-256, the peer and its key, its scope and who approved it (none within its scope; you, or the boss for you, and the scope an approval widened it to for good), never its text; proofkin audit and the web UI say it in words (issue #1551).",
+      "tests": [
+        "agents::each_share_writes_one_audit_line_with_the_topics_hash_the_peer_and_who_approved_it",
+        "lib::plan::sharing::a_share_beyond_its_scope_waits_for_approval_and_the_boss_approves_only_what_delegation_covers",
+        "ui::the_audit_log_says_each_share_of_your_knowledge_in_words"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-SHARE-RECEIVED-1551",
+      "area": "knowledge",
+      "claim": "A task names the topics and skills of its requester's owner its prompt carries by name, size and hash. A peer that gets one from another person's agent notes them for its owner and keeps none of them, as its own topic or in a lesson its memory would learn from the task, until its owner approves that on the peer: then it keeps the topics its owner names, as the task had them by their hash, and the lesson it held back. A lesson whose share no longer waits, because its owner answered while the task ran or newer shares pushed it out, is never learned (issue #1551).",
+      "tests": [
+        "agents::a_peer_keeps_shared_knowledge_only_once_its_owner_approves_it_there",
+        "lib::agent::knowledge_shares::a_lesson_from_another_persons_knowledge_is_learned_only_once_its_owner_lets_it"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-SHARE-API-1551",
+      "area": "knowledge",
+      "claim": "The web UI's API lists the knowledge approvals plan steps wait for and answers them (share once, widen the scope for good, refuse and run without it, or refuse and stop), turns delegated knowledge approvals on and off, and lists and keeps or drops the knowledge other people's agents shared with this agent, only with the web UI's token, refusing what can't be in plain words (issue #1551).",
+      "tests": [
+        "ui::the_knowledge_approvals_api_answers_only_with_the_token_and_turns_delegation_on_and_off"
+      ]
+    }
+  ]
+}

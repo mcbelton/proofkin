@@ -535,6 +535,12 @@ pub struct ProfileConfig {
     /// Let the boss's model answer local plan sign-offs for the owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate_signoffs: bool,
+    /// Let the boss approve, for the owner, sharing a knowledge topic with a peer outside the
+    /// topic's sharing scope (#1551): only a topic without labels (no Microsoft 365 mark) that
+    /// isn't marked personal, never a skill, a labeled topic or a personal one (see
+    /// [`crate::knowledge::scope::Part::delegable`]). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate_knowledge: bool,
     /// Ask older peers that allow upgrades to install this agent's release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upgrade_peers: bool,
@@ -1008,6 +1014,15 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.delegate_signoffs = enabled;
+        profile.write_config()
+    }
+
+    /// Turns delegated knowledge approvals on or off (see
+    /// [`ProfileConfig::delegate_knowledge`]).
+    pub fn set_delegate_knowledge(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.delegate_knowledge = enabled;
         profile.write_config()
     }
 

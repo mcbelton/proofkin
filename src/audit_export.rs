@@ -204,6 +204,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         // The peer whose GitHub account this agent checked (#1204): its proof, or its pause.
         AuditRecord::PeerAccount(account) => Asker::Peer(&account.peer, Some(account.peer_id)),
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
+        // The owner's own plan shared it, with the peer the record names.
+        AuditRecord::KnowledgeShare(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

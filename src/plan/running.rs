@@ -36,6 +36,7 @@ use super::routing::{
     movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, routed,
     shift_reason, step_move, unless_moved, within_pauses,
 };
+use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::StepClock;
 use super::{
     AvailabilityStep, DEFAULT_CHANGE_ROUNDS, KeptWork, Plan, Recipients, RunContext, SentStep,
@@ -500,6 +501,12 @@ impl PinWaits {
             };
             let waiting = match states.get(&step.id) {
                 _ if moved.contains_key(&step.id) => None,
+                // Waiting for its owner's approval, not on its peer.
+                Some(StepState::WaitingForPeer { progress })
+                    if progress.waiting == Some(Waiting::Signoff) =>
+                {
+                    None
+                }
                 Some(StepState::WaitingForPeer { progress }) => Some(progress),
                 Some(StepState::Running {
                     progress: Some(progress),
@@ -605,6 +612,26 @@ fn wait_for_folder(
 ) {
     let waiting = StepState::WaitingForPeer {
         progress: folder_wait_progress(text),
+    };
+    if states[id] != waiting {
+        on_update(id, &waiting, None);
+        states.insert(id.to_owned(), waiting);
+    }
+}
+
+/// A step waits here for its owner's approval to share their knowledge with its peer beyond
+/// its scope (#1551): queued, for a sign-off, its card saying for what.
+fn wait_for_approval(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let waiting = StepState::WaitingForPeer {
+        progress: Progress {
+            waiting: Some(Waiting::Signoff),
+            ..Progress::new(Phase::Queued, text)
+        },
     };
     if states[id] != waiting {
         on_update(id, &waiting, None);
@@ -934,6 +961,9 @@ pub(crate) async fn run_plan_reporting(
     // Steps waiting at the boss because their peer is gone on purpose, with why (#1309).
     let mut peer_gone: Box<HashMap<String, String>> = Box::default();
     let mut pin_waits = Box::<PinWaits>::default();
+    // The answers it got to share the owner's knowledge beyond its scope (#1551); dropped
+    // with the run, it withdraws the approvals still asked.
+    let mut shares = Box::new(Shares::new(agent, ctx));
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
     'run: loop {
@@ -1345,7 +1375,6 @@ pub(crate) async fn run_plan_reporting(
                 {
                     issue += &changes::instruction();
                 }
-                let prompt = step_prompt_with(step, &deps, &issue);
                 let fail = |error: String| StepState::failed(None, error);
                 // What its card says while it is done again for a sign-off's changes.
                 let mut again: Option<String> = None;
@@ -1389,6 +1418,36 @@ pub(crate) async fn run_plan_reporting(
                                 changed = true;
                                 continue;
                             }
+                            // The owner's knowledge goes to its approver only within its
+                            // sharing scope (#1551).
+                            let recipients = fresh_recipients(agent, ctx);
+                            let receiver = match approver {
+                                Some(id) => Receiver::peer(&recipients, squads, &name, &id),
+                                None => Receiver::owner(squads),
+                            };
+                            let (shared, left_out) = match step.for_receiver(&receiver) {
+                                Ok(found) => found,
+                                Err(e) => {
+                                    let state = fail(format!("{e:#}"));
+                                    on_update(&step.id, &state, None);
+                                    states.insert(step.id.clone(), state);
+                                    changed = true;
+                                    continue;
+                                }
+                            };
+                            note = kept_note(&left_out, &name);
+                            // What its approver, a peer, is shown of the owner's knowledge is
+                            // within its scope, and audited (#1551).
+                            if let Some(id) = approver {
+                                let carried: Vec<_> = shared
+                                    .shared
+                                    .iter()
+                                    .filter(|part| part.at.is_some())
+                                    .map(|part| (part.clone(), None))
+                                    .collect();
+                                shares.audit(ctx, &step.id, &name, &id, &carried);
+                            }
+                            let prompt = step_prompt_with(&shared, &deps, &issue);
                             let (agent, title) = (agent.clone(), format!("Plan step {}", step.id));
                             // A person reads it: the rule for models is left out.
                             let mut text = approval_text(&prompt);
@@ -1547,6 +1606,8 @@ pub(crate) async fn run_plan_reporting(
                         }
                     }
                 } else if step.is_workiq() {
+                    // It names no topics or skills, and its question goes to Work IQ.
+                    let prompt = step_prompt_with(step, &deps, &issue);
                     let question = match reworks.remove(&step.id) {
                         Some(rework) => {
                             if legacy_review_progress {
@@ -1684,6 +1745,46 @@ pub(crate) async fn run_plan_reporting(
                         changed = true;
                         continue;
                     }
+                    // The owner's knowledge goes to this peer only within its sharing scope
+                    // (#1551), or once the owner approves it beyond it: until then the step
+                    // waits, and what is refused is left out of its prompt. Only the step is
+                    // kept while its Work IQ search runs, on the heap.
+                    let gated = {
+                        let recipients = fresh_recipients(agent, ctx);
+                        let receiver = Receiver::peer(&recipients, squads, &peer.name, &peer.id);
+                        shares.gate(ctx, step, &receiver, &peer.id)
+                    };
+                    let sent = match gated {
+                        Ok(Gate::Send(sent, said)) => {
+                            if let Some(said) = said {
+                                note = Some(match note.take() {
+                                    Some(note) => format!("{note}; {said}"),
+                                    None => said,
+                                });
+                            }
+                            sent
+                        }
+                        Ok(Gate::Wait(text)) => {
+                            wait_for_approval(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        Ok(Gate::Stop(why)) => {
+                            let state = StepState::failed(Some(peer.name), why);
+                            on_update(&step.id, &state, None);
+                            states.insert(step.id.clone(), state);
+                            changed = true;
+                            continue;
+                        }
+                        Err(e) => {
+                            let state = StepState::failed(Some(peer.name), format!("{e:#}"));
+                            on_update(&step.id, &state, None);
+                            states.insert(step.id.clone(), state);
+                            changed = true;
+                            continue;
+                        }
+                    };
+                    let step: &Step = &sent.step;
+                    let prompt = step_prompt_with(step, &deps, &issue);
                     let (prompt, context) = if step.workiq.is_empty() {
                         (prompt, None)
                     } else {
@@ -1986,6 +2087,15 @@ pub(crate) async fn run_plan_reporting(
                         step: Some(step.id.clone()),
                         task: None,
                     };
+                    // What its prompt takes of the owner's knowledge: its peer keeps that only as
+                    // its own owner approves (#1551), and each share is audited once it is sent.
+                    let carried: Vec<_> = sent
+                        .shared
+                        .iter()
+                        .filter(|(part, _)| task.prompt.contains(&part.kind.heading(&part.name)))
+                        .cloned()
+                        .collect();
+                    task.shared = carried.iter().map(|(part, _)| part.sent()).collect();
                     let keep_work =
                         ctx.journal.is_some() || (ctx.owner_profile.is_some() && step.pr);
                     let sent_work = keep_work.then(|| (task.clone(), origin.clone()));
@@ -2005,6 +2115,7 @@ pub(crate) async fn run_plan_reporting(
                             continue;
                         }
                     };
+                    shares.audit(ctx, &step.id, &peer.name, &peer.id, &carried);
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
                     }

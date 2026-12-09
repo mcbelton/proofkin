@@ -1270,7 +1270,9 @@ pub fn summary(import: &Import) -> String {
     match import.label.as_deref() {
         Some(crate::workiq::content::UNKNOWN) => {
             s += " Work IQ gave no sensitivity label information for it, so it is marked \
-                  unknown: only your own agents and digital workers get it.";
+                  unknown, and private: the plan's steps run without it until you give it a \
+                  sharing scope under Knowledge, and then only your own agents and digital \
+                  workers get it.";
         }
         Some(label) => {
             s += &format!(

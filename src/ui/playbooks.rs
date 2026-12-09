@@ -2,7 +2,24 @@ use super::*;
 
 pub(super) async fn list_skills(State(s): State<AppState>) -> Json<Value> {
     let skills = s.info.profile.skills();
-    Json(json!({ "skills": skills.list(), "agents": skills.agents() }))
+    // The profile's own skills with their sharing scopes (none while those can't be read).
+    let scopes = skills.scopes().ok();
+    let listed: Vec<Value> = skills
+        .list()
+        .into_iter()
+        .map(|skill| {
+            let sharing = scopes
+                .as_ref()
+                .filter(|_| skill.source == "profile")
+                .map(|scopes| crate::knowledge::scope::skill_sharing(scopes.get(&skill.name)));
+            let mut entry = json!(skill);
+            if let Some(sharing) = sharing {
+                entry["sharing"] = json!(sharing);
+            }
+            entry
+        })
+        .collect();
+    Json(json!({ "skills": listed, "agents": skills.agents() }))
 }
 
 pub(super) async fn agent_def(
@@ -18,17 +35,27 @@ pub(super) async fn agent_def(
     Ok(Json(json!(agent)))
 }
 
+/// A skill's text, and for one of the profile's own skills its sharing scope (see
+/// [`crate::knowledge::scope`]; why not, if that can't be read). A built-in or plugin skill has
+/// none: it goes with every step that names it.
 pub(super) async fn skill_text(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let text = s.info.profile.skills().text(&name).map_err(|e| {
+    let skills = s.info.profile.skills();
+    let text = skills.text(&name).map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("{e:#}") })),
         )
     })?;
-    Ok(Json(json!({ "name": name, "text": text })))
+    let mut result = json!({ "name": name, "text": text });
+    match skills.sharing(&name) {
+        Ok(Some(sharing)) => result["sharing"] = json!(sharing),
+        Ok(None) => {}
+        Err(e) => result["sharing_error"] = json!(format!("{e:#}")),
+    }
+    Ok(Json(result))
 }
 
 pub(super) async fn list_playbooks(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -298,13 +325,15 @@ pub(super) async fn import_workiq(
     Ok(Json(result))
 }
 
-/// A knowledge base topic: its text, its size in characters, and the stand-in topics that
+/// A knowledge base topic: its text, its size in characters, its sharing scope (see
+/// [`crate::knowledge::scope`]; why not, if that can't be read) and the stand-in topics that
 /// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons.
 pub(super) async fn kb_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let text = s.info.profile.knowledge().read(&topic).map_err(|e| {
+    let kb = s.info.profile.knowledge();
+    let text = kb.read(&topic).map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("{e:#}") })),
@@ -312,6 +341,10 @@ pub(super) async fn kb_topic(
     })?;
     let mut result = retro::topic_json(&topic, &text);
     result["chars"] = json!(text.chars().count());
+    match kb.sharing(&topic) {
+        Ok(sharing) => result["sharing"] = json!(sharing),
+        Err(e) => result["sharing_error"] = json!(format!("{e:#}")),
+    }
     add_standin_users(&mut result, &s.info.profile, &topic);
     Ok(Json(result))
 }

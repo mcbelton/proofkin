@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "SHARING-SCOPE-DEFAULTS-1551",
+      "area": "knowledge",
+      "claim": "Each knowledge topic and profile skill has a sharing scope (private, own, peers or any): topics and skills that existed before scopes read as any, and a new topic, one a step's save= makes included, starts as own. A topic its owner marks personal, and a topic made from Microsoft 365 content without label information, is private until its owner gives it another scope, one that existed before scopes too: privacy wins where the rules meet (issue #1551).",
+      "tests": [
+        "lib::knowledge::existing_topics_read_as_any_and_a_new_topic_as_own",
+        "lib::knowledge::a_personal_topic_or_a_microsoft_365_topic_without_label_information_is_private",
+        "lib::skills::existing_skills_read_as_any_and_a_private_one_stays_out_of_a_steps_sections",
+        "agents::plans_save_verified_results_as_knowledge_and_use_it_later"
+      ]
+    },
+    {
+      "id": "SHARING-SCOPE-PRIVATE-1551",
+      "area": "knowledge",
+      "claim": "A private topic or profile skill is never in a peer's prompt, not even the owner's own peer's, whether the step names it in context= or skill=, takes every topic (context=all) or acts as an agent= that follows the skill: the step runs without it, and its card names what wasn't sent by its name, scope, size and hash, never its text (issue #1551).",
+      "tests": [
+        "agents::a_private_topic_is_never_in_a_peers_prompt",
+        "lib::plan::sharing::a_step_leaves_out_of_a_peers_prompt_what_their_scopes_keep_from_it"
+      ]
+    },
+    {
+      "id": "SHARING-SCOPE-ANY-1551",
+      "area": "knowledge",
+      "claim": "A topic or profile skill scoped any goes into another person's peer's prompt exactly as every topic and skill did before scopes, the topics inside the external-content envelope, and the step's card says nothing was left out (issue #1551).",
+      "tests": [
+        "agents::an_any_topic_behaves_as_today"
+      ]
+    },
+    {
+      "id": "SHARING-SCOPE-GATE-1551",
+      "area": "knowledge",
+      "claim": "A step's context= topics and skill= texts go into the prompt of the peer that gets the step only within their scopes, decided when the step is sent for that peer (a squad's member here): own takes the owner's own peers, peers also takes the peers and squad members it names, and what a scope keeps from the peer is left out of its prompt with the names and sections of those skills, while its card names it by name, size and hash. A prompt changed since it was prepared sends nothing. A scope can be widened for good to a named peer or squad, and private never widens (issue #1551).",
+      "tests": [
+        "agents::an_own_topic_goes_only_to_the_owners_own_peer_that_gets_the_step",
+        "lib::plan::sharing::a_step_leaves_out_of_a_peers_prompt_what_their_scopes_keep_from_it",
+        "lib::knowledge::scope::a_peers_scope_takes_the_owners_own_its_peers_and_squads_and_widens_for_good"
+      ]
+    },
+    {
+      "id": "SHARING-SCOPE-API-1551",
+      "area": "knowledge",
+      "claim": "The web UI's API shows each topic's and each of the profile's own skills' sharing scope, with why it has it, in the knowledge list, a topic's page and the skills list, and changes it, and a topic's personal mark, only with the web UI's token: a peers scope names its peers and squads, a topic marked personal is private until it gets another scope, built-in and plugin skills take no scope, and what can't be is refused in plain words (issue #1551).",
+      "tests": [
+        "ui::the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scope"
+      ]
+    }
+  ]
+}

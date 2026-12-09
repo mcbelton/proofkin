@@ -78,9 +78,10 @@ async function raw(method, p) {
   return { status: res.status, body: await res.json() };
 }
 
-/// Opens the knowledge topic `name` from its line in the Knowledge list.
+/// Opens the knowledge topic `name` from its line in the Knowledge list: its button says who it
+/// is shared with (each topic here is new, so its own peers').
 async function open(name) {
-  const line = $("#kb-list").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === `Open knowledge topic ${name}`);
+  const line = $("#kb-list").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === `Open knowledge topic ${name}, shared with your own peers`);
   assert.ok(line, `the Knowledge list has ${name}: ${listed()}`);
   line.focus();
   await fire(line, "click");
@@ -123,7 +124,7 @@ async function deleting(name, yes, says) {
 
 async function run() {
   await page.loadOps();
-  assert.deepEqual(listed(), ["onboarding", "payments-release", "plan-lessons"].map((n) => `${n}${sandbox.state.knowledge.find((k) => k.name === n).chars} chars`));
+  assert.deepEqual(listed(), ["onboarding", "payments-release", "plan-lessons"].map((n) => `${n}Own peers${sandbox.state.knowledge.find((k) => k.name === n).chars} chars`));
 
   // The confirmation names the topic, its size and the stand-in topics answering from it;
   // Cancel deletes nothing.

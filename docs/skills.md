@@ -93,6 +93,29 @@ In short, for a name a step follows: **your profile skill with `overrides: repos
 then **the repository's**, then **your profile's**, then **the built-in**, then **a
 plugin's**.
 
+## Who your skills go to
+
+Your profile skills have a **sharing scope**, as knowledge topics do: `private`, `own` (your own
+peers), `peers` (your own and the peers and squads it names) or `any` (#1551). A step's `skill=`,
+or its `agent=`, puts one in the prompt of the peer that gets the step only within its scope.
+See [Sharing your knowledge with peers](knowledge-sharing.md) for the whole of it.
+
+- Each keeps `any` until you give it another scope, a new one too, so nothing that worked stops.
+- A `private` skill goes into no step's prompt, not even by name. The step runs without it, and
+  its card names it by its name, size and hash.
+- An `own` or `peers` skill that a step would take to a peer outside its scope waits for your
+  approval first: share it once, widen its scope for good, refuse and run the step without it,
+  or stop the step. The plan check warns of it. Delegated knowledge approvals never cover a
+  skill.
+- A skill left out of a peer's prompt is left out by name too. In a repository's folder, that
+  repository's own skill of the same name still goes, as every repository skill does.
+- A peer that gets one follows it for that task only: it can't keep it.
+
+Change a skill's scope by opening it under **Knowledge › Skills** or in **Plugins & tools**, under
+**Sharing**, or with `PUT /api/scopes/skills/{name}`. Built-in, plugin and repository skills
+have no scope: built-in and plugin skills go with every step that names them, and repository
+skills with every model task in their folder, as before.
+
 ## What the model gets, and what the evidence says
 
 Repository skills that don't replace one of the step's go first among its instructions:

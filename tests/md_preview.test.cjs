@@ -201,7 +201,8 @@ function page({ approvals = [] } = {}) {
         h("textarea", { id: "plan-draft-goal", "aria-describedby": "plan-draft-goal-hint" }))),
     h("section", { id: "approvals-panel" }, h("span", { id: "approvals-count" }), h("ul", { id: "approvals-list" })),
     h("div", { id: "panel-skills" }),
-    h("dialog", { id: "run-dialog" }, h("div", { id: "run-report" }), h("button", { id: "run-delete-topic", hidden: "" }),
+    h("dialog", { id: "run-dialog" }, h("section", { id: "run-sharing", hidden: "" }, h("div", { id: "run-sharing-body" })),
+      h("div", { id: "run-report" }), h("button", { id: "run-delete-topic", hidden: "" }),
       h("button", { id: "run-close" })));
   const $ = (selector) => find(document.body, (n) => n instanceof Element && `#${n.id}` === selector) ?? null;
   let served = null;

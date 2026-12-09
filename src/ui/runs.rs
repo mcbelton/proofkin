@@ -546,6 +546,9 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::PeerAccount(account) => {
                     Some(("peer_account_text", account.describe()))
                 }
+                crate::audit::AuditRecord::KnowledgeShare(share) => {
+                    Some(("knowledge_share_text", share.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

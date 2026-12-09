@@ -37,6 +37,11 @@ pub struct ApprovalInfo {
     /// approving posts the APPROVE review; declining needs no note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
+    /// A plan step waits for it to take a topic or skill of the owner's to a peer outside its
+    /// sharing scope (#1551): approving shares it this once, rejecting runs the step without
+    /// it (see [`Agent::answer_knowledge`] for more answers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<super::KnowledgeAsk>,
 }
 
 /// A local sign-off's snapshot of the earlier work it covers, in plan order.
@@ -439,6 +444,7 @@ impl Agent {
                 .values()
                 .map(|p| p.info.clone()),
         );
+        approvals.extend(self.knowledge_approval_infos());
         approvals.sort_by_key(|a| a.id);
         approvals
     }
@@ -500,6 +506,9 @@ impl Agent {
     ) -> Result<()> {
         let note = note.trim();
         if let Some(answered) = self.answer_pull_approval(id, answer, note, delegated.is_some()) {
+            return answered;
+        }
+        if let Some(answered) = self.answer_knowledge_approval(id, answer, delegated.is_some()) {
             return answered;
         }
         let request = {
@@ -669,6 +678,7 @@ impl Inner {
                         changes,
                         delegation_error: None,
                         pull_request: None,
+                        knowledge: None,
                     },
                     requester,
                     task_id,
