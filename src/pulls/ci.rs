@@ -1,5 +1,6 @@
 //! Check results on a pull request's head, and GitHub Actions logs for failures.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::process::Stdio;
@@ -26,7 +27,7 @@ const CHECKS: &str = "(
                 pageInfo { hasNextPage endCursor }
                 nodes {
                     ... on CheckRun {
-                        name status conclusion detailsUrl checkSuite { app { slug } }
+                        name status conclusion detailsUrl checkSuite { app { slug } status }
                         startedAt completedAt
                         isRequired(pullRequestNumber: $number)
                     }
@@ -60,6 +61,28 @@ async fn check_page(
 
 fn contexts(rollup: &Value) -> Result<Page<Value>> {
     Page::deserialize(&rollup["contexts"]).context("reading the pull request's check results")
+}
+
+/// A check run's conclusion, by the one rule the boss's merge and the step's card read check
+/// runs with (#1623): once it has one, it counts as completed with it when its status says
+/// so, when GitHub says when it completed (GraphQL's `completedAt`, REST's `completed_at`),
+/// or when its workflow run (its check suite) completed, whatever its status says. In upper
+/// case, as GraphQL has it. None without a conclusion, or with nothing saying it completed:
+/// it hasn't finished.
+pub(crate) fn check_run_conclusion(check: &Value) -> Option<String> {
+    let conclusion = check["conclusion"].as_str().filter(|c| !c.is_empty())?;
+    let completed = |status: &Value| {
+        status
+            .as_str()
+            .is_some_and(|status| status.eq_ignore_ascii_case("completed"))
+    };
+    let said = |field: &str| check[field].as_str().is_some_and(|at| !at.is_empty());
+    (completed(&check["status"])
+        || said("completedAt")
+        || said("completed_at")
+        || completed(&check["checkSuite"]["status"])
+        || completed(&check["check_suite"]["status"]))
+    .then(|| conclusion.to_ascii_uppercase())
 }
 
 /// One failed check to fix, with a job ID only for a trusted Actions check.
@@ -118,15 +141,14 @@ pub(super) async fn failed_check(
             if any_required && !required {
                 continue;
             }
-            let (name, job) = if check["status"].as_str() == Some("COMPLETED")
-                && matches!(
-                    check["conclusion"].as_str(),
-                    Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE")
-                ) {
+            let (name, job) = if matches!(
+                check_run_conclusion(&check).as_deref(),
+                Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE")
+            ) {
                 let job = check["detailsUrl"]
                     .as_str()
                     .filter(|_| check["checkSuite"]["app"]["slug"] == "github-actions")
-                    .and_then(|url| actions_job(repo, url));
+                    .and_then(|url| actions_job(&repo.host, &repo.slug, url));
                 (check["name"].as_str(), job)
             } else if matches!(check["state"].as_str(), Some("ERROR" | "FAILURE")) {
                 (check["context"].as_str(), None)
@@ -218,8 +240,169 @@ pub(crate) async fn ready_checks(
     number: u64,
     head: &str,
 ) -> Result<ChecksVerdict> {
-    let (_, checks) = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
-    Ok(checks_verdict(&checks))
+    let found = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
+    Ok(checks_verdict(&found.checks))
+}
+
+/// What the boss found of a ready head's checks (see [`ready_head`]).
+pub(crate) struct ReadyHead {
+    pub(crate) verdict: ChecksVerdict,
+    /// The GitHub Actions jobs of the checks that count (the required ones, or all when none
+    /// is required) whose check runs haven't finished.
+    pub(crate) running: Vec<RunningJob>,
+}
+
+/// The verdict on the checks GitHub reports for `head`, the ready head of pull request
+/// `number` of `slug` on `host`, and the GitHub Actions jobs among them that still run.
+pub(crate) async fn ready_head(
+    api: &GhApi,
+    host: &str,
+    slug: &str,
+    number: u64,
+    head: &str,
+) -> Result<ReadyHead> {
+    let found = check_results(api, slug, number, CheckedHead::Ready(head)).await?;
+    let any_required = found.checks.iter().any(|check| check.required);
+    let running = found
+        .running
+        .iter()
+        .filter(|check| !any_required || check["isRequired"].as_bool() == Some(true))
+        .filter_map(|check| RunningJob::of(host, slug, check))
+        .collect();
+    Ok(ReadyHead {
+        verdict: checks_verdict(&found.checks),
+        running,
+    })
+}
+
+/// The least time a check runs before the boss takes it for stuck in progress (#1623).
+pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// How long each of a folder's CI checks may run before the boss takes it for stuck in
+/// progress (#1623): twice the longest the same check took in the boss's recent runs (see
+/// [`crate::check_history::CheckHistory::ci_longest`]), and at least [`STUCK_AFTER`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CheckLimits {
+    /// The longest each check took, in milliseconds, by its name.
+    longest: BTreeMap<String, u64>,
+}
+
+impl CheckLimits {
+    pub(crate) fn new(longest: BTreeMap<String, u64>) -> Self {
+        Self { longest }
+    }
+
+    /// The limit of check `name`.
+    pub(crate) fn of(&self, name: &str) -> Duration {
+        let twice = self.longest.get(name).map_or(0, |ms| ms.saturating_mul(2));
+        Duration::from_millis(twice).max(STUCK_AFTER)
+    }
+}
+
+/// A GitHub Actions job whose check run hasn't finished (see [`check_run_conclusion`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningJob {
+    /// Its check's name, as GitHub names it (redacted).
+    check: String,
+    run: NonZeroU64,
+    job: NonZeroU64,
+    /// When its check run started.
+    started: chrono::DateTime<chrono::Utc>,
+}
+
+impl RunningJob {
+    /// The job of check run `check`, on a head of `slug` on `host`, if it is a GitHub Actions
+    /// job that started.
+    fn of(host: &str, slug: &str, check: &Value) -> Option<Self> {
+        if check["checkSuite"]["app"]["slug"] != "github-actions" {
+            return None;
+        }
+        let (run, job) = actions_job(host, slug, check["detailsUrl"].as_str()?)?;
+        let started = chrono::DateTime::parse_from_rfc3339(check["startedAt"].as_str()?).ok()?;
+        Some(Self {
+            check: crate::redact::redact(check["name"].as_str()?).0,
+            run,
+            job,
+            started: started.with_timezone(&chrono::Utc),
+        })
+    }
+
+    /// Its check's name, as plain text.
+    pub(crate) fn name(&self) -> String {
+        let name = self.check.replace(char::is_control, " ");
+        name.replace('`', "'").trim().to_owned()
+    }
+
+    /// Whether its check has run past its limit in `limits` as of `now`.
+    pub(crate) fn past(&self, limits: &CheckLimits, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let ran = (now - self.started).to_std().unwrap_or_default();
+        ran > limits.of(&self.check)
+    }
+}
+
+/// What GitHub Actions says of a job whose check run runs past its limit (see
+/// [`stuck_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StuckJob {
+    /// Its workflow run and the job still run, or the run runs again: it isn't stuck.
+    Running,
+    /// Its run or the job completed, and the job is of the run's first attempt.
+    Stuck,
+    /// Its run or the job completed, and the job is a re-run.
+    StuckAgain,
+}
+
+/// Whether `job` of `slug`, whose check run GitHub still reports unfinished past its limit,
+/// is stuck (#1623): its workflow run says the job is done, as the run or the job completed.
+pub(crate) async fn stuck_job(api: &GhApi, slug: &str, job: &RunningJob) -> Result<StuckJob> {
+    let run = api
+        .rest(
+            "GET",
+            &format!("repos/{slug}/actions/runs/{}", job.run),
+            None,
+        )
+        .await
+        .context("reading the workflow run of a check stuck in progress")?;
+    let actions = api
+        .rest(
+            "GET",
+            &format!("repos/{slug}/actions/jobs/{}", job.job),
+            None,
+        )
+        .await
+        .context("reading the job of a check stuck in progress")?;
+    stuck_state(&run, &actions)
+}
+
+/// What workflow run `run` and its job `job`, as GitHub Actions' REST API answers them, say
+/// of a job whose check run runs past its limit (see [`stuck_job`]).
+fn stuck_state(run: &Value, job: &Value) -> Result<StuckJob> {
+    let attempt = |of: &Value| {
+        of["run_attempt"]
+            .as_u64()
+            .context("GitHub didn't say which attempt of its workflow run a job is")
+    };
+    let (latest, attempt) = (attempt(run)?, attempt(job)?);
+    let completed = |of: &Value| of["status"].as_str() == Some("completed");
+    let done = completed(run) || completed(job) || check_run_conclusion(job).is_some();
+    // A run re-run since runs again: GitHub still reports its earlier attempt's check.
+    Ok(if !done || attempt < latest {
+        StuckJob::Running
+    } else if attempt > 1 {
+        StuckJob::StuckAgain
+    } else {
+        StuckJob::Stuck
+    })
+}
+
+/// Re-runs `job` of `slug` alone (with the jobs that need it), as `gh run rerun RUN --job JOB`
+/// does.
+pub(crate) async fn rerun_job(api: &GhApi, slug: &str, job: &RunningJob) -> Result<()> {
+    let endpoint = format!("repos/{slug}/actions/jobs/{}/rerun", job.job);
+    api.rest("POST", &endpoint, None)
+        .await
+        .context("re-running the job of a check stuck in progress")?;
+    Ok(())
 }
 
 /// Fails unless CI ran on `head` and its checks passed (see [`checks_verdict`]).
@@ -246,7 +429,7 @@ pub(crate) async fn lead_checks(
     head: &str,
 ) -> Result<(Vec<PullRequestCheck>, Option<(String, String)>)> {
     let api = GhApi::new(creds.clone());
-    let (_, checks) = check_results(&api, &repo.slug, number, CheckedHead::Ready(head)).await?;
+    let found = check_results(&api, &repo.slug, number, CheckedHead::Ready(head)).await?;
     let failed = match failed_check(repo, creds.clone(), number, head).await? {
         Some(failed) => {
             let log = match failed.log(repo, creds).await {
@@ -257,7 +440,7 @@ pub(crate) async fn lead_checks(
         }
         None => None,
     };
-    Ok((checks, failed))
+    Ok((found.checks, failed))
 }
 
 /// The checks GitHub reports for the head of merged pull request `number`, passing or not.
@@ -267,11 +450,11 @@ pub(crate) async fn merged_checks(
     number: u64,
     branch: &str,
 ) -> Result<MergedPullRequest> {
-    let (head, checks) = check_results(api, slug, number, CheckedHead::Merged(branch)).await?;
+    let found = check_results(api, slug, number, CheckedHead::Merged(branch)).await?;
     Ok(MergedPullRequest {
         number,
-        head,
-        checks,
+        head: found.head,
+        checks: found.checks,
     })
 }
 
@@ -280,18 +463,30 @@ enum CheckedHead<'a> {
     Merged(&'a str),
 }
 
+/// The checks GitHub reports for a head (see [`check_results`]).
+struct HeadChecks {
+    head: String,
+    checks: Vec<PullRequestCheck>,
+    /// The check runs among them that haven't finished (see [`check_run_conclusion`]).
+    running: Vec<Value>,
+}
+
 async fn check_results(
     api: &GhApi,
     slug: &str,
     number: u64,
     expected: CheckedHead<'_>,
-) -> Result<(String, Vec<PullRequestCheck>)> {
+) -> Result<HeadChecks> {
     let mut after = None;
-    let mut head = match expected {
+    let head = match expected {
         CheckedHead::Ready(head) => head.to_owned(),
         CheckedHead::Merged(_) => String::new(),
     };
-    let mut checks = Vec::new();
+    let mut found = HeadChecks {
+        head,
+        checks: Vec::new(),
+        running: Vec::new(),
+    };
     let operation = match expected {
         CheckedHead::Ready(_) => "PullRequestFailedChecks",
         CheckedHead::Merged(_) => "MergedPullRequestChecks",
@@ -307,54 +502,57 @@ async fn check_results(
                     && pr["isCrossRepository"].as_bool() == Some(false),
                 "GitHub didn't confirm a merged pull request for this step's branch"
             );
-            if head.is_empty() {
+            if found.head.is_empty() {
                 let merged = pr["headRefOid"]
                     .as_str()
                     .filter(|oid| {
                         matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit())
                     })
                     .context("GitHub didn't identify the merged head")?;
-                head = merged.to_owned();
+                found.head = merged.to_owned();
             }
         }
+        let head = found.head.as_str();
         anyhow::ensure!(
-            pr["headRefOid"].as_str() == Some(head.as_str())
-                && commit["oid"].as_str() == Some(head.as_str()),
+            pr["headRefOid"].as_str() == Some(head) && commit["oid"].as_str() == Some(head),
             "GitHub didn't report checks for the expected head; the head may have changed"
         );
         let rollup = commit
             .get("statusCheckRollup")
             .context("GitHub didn't report check results")?;
         if rollup.is_null() && after.is_none() {
-            return Ok((head, checks)); // GitHub reported no checks for this head.
+            return Ok(found); // GitHub reported no checks for this head.
         }
         let page = contexts(rollup)?;
         for check in page.nodes {
             let required = check["isRequired"]
                 .as_bool()
                 .context("GitHub didn't say whether a check was required")?;
+            let mut running = false;
             let (name, result) = if let Some(status) = check["status"].as_str() {
-                let result = if status == "COMPLETED" {
-                    check["conclusion"].as_str().unwrap_or(status)
-                } else {
-                    status
-                };
+                let conclusion = check_run_conclusion(&check);
+                // Unfinished, without a conclusion: a job that may be stuck (#1623).
+                running =
+                    status != "COMPLETED" && check["conclusion"].as_str().is_none_or(str::is_empty);
+                let result = conclusion.unwrap_or_else(|| status.to_owned());
                 (check["name"].as_str(), Some(result))
             } else {
-                (check["context"].as_str(), check["state"].as_str())
+                let state = check["state"].as_str().map(str::to_owned);
+                (check["context"].as_str(), state)
             };
-            checks.push(PullRequestCheck {
+            found.checks.push(PullRequestCheck {
                 name: crate::redact::redact(name.context("GitHub didn't name a check")?).0,
                 required,
-                result: result
-                    .context("GitHub didn't report a check's result")?
-                    .to_owned(),
+                result: result.context("GitHub didn't report a check's result")?,
                 millis: run_millis(&check),
             });
+            if running {
+                found.running.push(check);
+            }
         }
         after = page.page_info.next(after.as_deref())?;
         if after.is_none() {
-            return Ok((head, checks));
+            return Ok(found);
         }
     }
 }
@@ -366,13 +564,15 @@ fn run_millis(check: &Value) -> Option<u64> {
     u64::try_from(took.num_milliseconds()).ok()
 }
 
-fn actions_job(repo: &Repo, url: &str) -> Option<(NonZeroU64, NonZeroU64)> {
+/// The run and job IDs of the GitHub Actions job at `url`, a job of repository `slug` on
+/// `host`.
+fn actions_job(host: &str, slug: &str, url: &str) -> Option<(NonZeroU64, NonZeroU64)> {
     let url = reqwest::Url::parse(url).ok()?;
-    if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(&repo.host) {
+    if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(host) {
         return None;
     }
     let (prefix, rest) = url.path().split_once("/actions/runs/")?;
-    if !prefix.strip_prefix('/')?.eq_ignore_ascii_case(&repo.slug) {
+    if !prefix.strip_prefix('/')?.eq_ignore_ascii_case(slug) {
         return None;
     }
     let (run, job) = rest.split_once("/job/")?;
@@ -746,7 +946,106 @@ End your answer with one line: Reason: <what failed and what you changed, in one
 
 #[cfg(test)]
 mod tests {
-    use super::github_failure;
+    use super::*;
+
+    /// Issue #1623: one rule reads a check run, as GraphQL's rollup or REST's check runs give
+    /// it: with a conclusion, it counts as completed with it once GitHub says when it completed
+    /// or its workflow run completed, whatever its status says. Without, it hasn't finished.
+    #[test]
+    fn a_check_run_with_a_conclusion_counts_as_completed_once_github_says_when_or_its_run_did() {
+        let read = |check: Value| check_run_conclusion(&check);
+        let at = "2026-12-08T21:43:28Z";
+        // As GitHub reported the `changes` check of #1622.
+        let graphql = json!({"status": "IN_PROGRESS", "conclusion": "SUCCESS", "completedAt": at});
+        assert_eq!(read(graphql).as_deref(), Some("SUCCESS"));
+        let rest = json!({"status": "in_progress", "conclusion": "success", "completed_at": at});
+        assert_eq!(read(rest).as_deref(), Some("SUCCESS"));
+        // Its workflow run, its check suite, completed.
+        let suite = json!({
+            "status": "IN_PROGRESS", "conclusion": "FAILURE", "checkSuite": {"status": "COMPLETED"},
+        });
+        assert_eq!(read(suite).as_deref(), Some("FAILURE"));
+        let completed = json!({"status": "COMPLETED", "conclusion": "NEUTRAL"});
+        assert_eq!(read(completed).as_deref(), Some("NEUTRAL"));
+        for unfinished in [
+            json!({"status": "IN_PROGRESS", "conclusion": "SUCCESS", "completedAt": null}),
+            json!({"status": "in_progress", "conclusion": "", "completed_at": at}),
+            json!({
+                "status": "IN_PROGRESS", "conclusion": null, "completedAt": at,
+                "checkSuite": {"status": "COMPLETED"},
+            }),
+        ] {
+            assert_eq!(read(unfinished.clone()), None, "{unfinished}");
+        }
+    }
+
+    /// Issue #1623: a check's limit is twice the longest the same check took in the boss's
+    /// recent runs of the folder, and at least 30 minutes (30 minutes when no earlier time is
+    /// known). A GitHub Actions job of the repository whose check run ran longer is past it.
+    #[test]
+    fn a_checks_limit_is_twice_its_longest_recent_time_and_at_least_30_minutes() {
+        use crate::check_history::CheckHistory;
+        use crate::check_history::testing::{merged, run};
+        let now = crate::runs::unix_now();
+        let runs = vec![
+            merged("w1", "app", now - 300, &[("changes", 1200), ("test", 60)]),
+            merged("w1", "app", now - 200, &[("changes", 1500)]),
+            merged("w1", "web", now - 100, &[("changes", 3000)]),
+        ];
+        let history = CheckHistory::of_runs(&[run(runs)], now);
+        let limits = CheckLimits::new(history.ci_longest("app"));
+        assert_eq!(limits.of("changes"), Duration::from_secs(50 * 60));
+        assert_eq!(limits.of("test"), STUCK_AFTER);
+        assert_eq!(limits.of("lint"), STUCK_AFTER);
+        let unknown = CheckLimits::default();
+        assert_eq!(unknown.of("changes"), Duration::from_secs(30 * 60));
+        let at = chrono::Utc::now();
+        let check = |minutes: i64| {
+            json!({
+                "name": "changes", "status": "IN_PROGRESS",
+                "startedAt": (at - chrono::TimeDelta::minutes(minutes)).to_rfc3339(),
+                "checkSuite": {"app": {"slug": "github-actions"}},
+                "detailsUrl": "https://github.com/acme/app/actions/runs/42/job/713",
+            })
+        };
+        let job = |minutes| RunningJob::of("github.com", "acme/app", &check(minutes)).unwrap();
+        assert!(!job(49).past(&limits, at));
+        assert!(job(51).past(&limits, at));
+        assert!(!job(29).past(&unknown, at));
+        assert!(job(31).past(&unknown, at));
+        let mut elsewhere = check(31);
+        elsewhere["detailsUrl"] = json!("https://github.com/acme/other/actions/runs/42/job/713");
+        assert_eq!(RunningJob::of("github.com", "acme/app", &elsewhere), None);
+        let mut other_app = check(31);
+        other_app["checkSuite"]["app"]["slug"] = json!("circleci");
+        assert_eq!(RunningJob::of("github.com", "acme/app", &other_app), None);
+    }
+
+    /// Issue #1623: a job whose check run runs past its limit is stuck only once its workflow
+    /// run says it is done: the run, or the job itself, completed. A job of the run's first
+    /// attempt is re-run; one of a re-run, stuck again, is left to a person. A job of an
+    /// earlier attempt runs again in its run's re-run.
+    #[test]
+    fn a_job_past_its_limit_is_stuck_only_once_its_run_or_the_job_completed() {
+        use StuckJob::{Running, Stuck, StuckAgain};
+        let job = |status: &str, attempt: u64| json!({"status": status, "run_attempt": attempt});
+        let read = |run: &str, latest: u64, job: Value| {
+            stuck_state(&json!({"status": run, "run_attempt": latest}), &job).unwrap()
+        };
+        assert_eq!(read("in_progress", 1, job("in_progress", 1)), Running);
+        assert_eq!(read("completed", 1, job("in_progress", 1)), Stuck);
+        assert_eq!(read("in_progress", 1, job("completed", 1)), Stuck);
+        // The job's own conclusion and when it completed, by the rule for check runs.
+        let concluded = json!({
+            "status": "in_progress", "conclusion": "success",
+            "completed_at": "2026-12-08T21:43:28Z", "run_attempt": 1,
+        });
+        assert_eq!(read("in_progress", 1, concluded), Stuck);
+        assert_eq!(read("queued", 2, job("completed", 1)), Running);
+        assert_eq!(read("completed", 2, job("in_progress", 2)), StuckAgain);
+        let unnumbered = json!({"status": "completed"});
+        assert!(stuck_state(&unnumbered, &job("in_progress", 1)).is_err());
+    }
 
     #[test]
     fn only_a_first_marked_error_of_github_or_its_runner_is_a_failure_for_githubs_reasons() {

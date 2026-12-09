@@ -40,6 +40,9 @@ const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fr
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);
+// Once the boss re-ran a job whose check was stuck in progress (#1623), `state.jobRerun` does.
+const jobReruns = prior.filter((call) => call.op === "BossRerunJob").length;
+if (jobReruns && state.jobRerun) Object.assign(state, state.jobRerun);
 const user = (login) => ({ login, __typename: "User" });
 const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
 const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
@@ -289,6 +292,33 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }
+// A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and
+// the job, and re-runs the job alone, as `gh run rerun 42 --job <job>` does. The run has
+// completed, and each re-run is its next attempt.
+const stuckEndpoint = boss && args.find((arg) =>
+  /^repos[/]acme[/]app[/]actions[/](runs[/]\d+|jobs[/]\d+([/]rerun)?)$/.test(arg));
+if (stuckEndpoint) {
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const method = args[args.indexOf("--method") + 1];
+  const [, , , , kind, id, rerun] = stuckEndpoint.split("/");
+  const attempt = jobReruns + 1;
+  if (rerun) {
+    assert.equal(method, "POST");
+    record({ op: "BossRerunJob", variables: { job: Number(id), head: head() } });
+    console.log("{}");
+  } else if (kind === "runs") {
+    assert.equal(method, "GET");
+    assert.equal(id, "42");
+    record({ op: "BossRunStatus", variables: { id: 42, attempt } });
+    console.log(JSON.stringify({ id: 42, status: "completed", run_attempt: attempt }));
+  } else {
+    assert.equal(method, "GET");
+    record({ op: "BossJobStatus", variables: { job: Number(id), attempt } });
+    console.log(JSON.stringify({ id: Number(id), status: "in_progress", conclusion: null,
+      run_attempt: attempt }));
+  }
+  process.exit(0);
+}
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
@@ -493,7 +523,8 @@ switch (op) {
       ?? (givenChecks(current) ? undefined : ciState(current)) ?? (checks.length ? "SUCCESS" : undefined);
     const contexts = { pageInfo: { hasNextPage: false }, nodes: checks.map((check) =>
       check.context === undefined
-        ? { name: check.name, status: check.status, conclusion: check.conclusion }
+        ? { name: check.name, status: check.status, conclusion: check.conclusion,
+          completedAt: check.completedAt, checkSuite: check.checkSuite }
         : { context: check.context, state: check.state }) };
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;

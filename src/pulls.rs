@@ -658,38 +658,87 @@ impl Status {
     }
 }
 
-/// What the head's rollup (`statusCheckRollup`) says of the checks other than the step's own
-/// `proofkin` status (#1388): whether one is pending or failed, whether one failed, and that
-/// status's state. None when the rollup doesn't list that status, or doesn't list every check
-/// with its state: its own state then stands for CI's.
-fn ci_rollup(rollup: &serde_json::Value) -> Option<(bool, bool, String)> {
+/// A head's checks as its rollup (`statusCheckRollup`) lists them, each check run read by the
+/// rule for check runs (see [`ci::check_run_conclusion`], #1623).
+#[derive(Default)]
+struct RollupChecks {
+    /// A check other than the step's own `proofkin` status hasn't finished.
+    pending: bool,
+    /// One of them failed.
+    failed: bool,
+    /// A check run counts as finished by its conclusion, though its status says it isn't.
+    concluded: bool,
+    /// The step's own status's state, when the rollup lists it.
+    own: Option<String>,
+}
+
+/// The head's rollup read check by check (see [`RollupChecks`]); none when it doesn't list
+/// every check with its state.
+fn rollup_checks(rollup: &serde_json::Value) -> Option<RollupChecks> {
     let contexts = &rollup["contexts"];
     if contexts["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
         return None;
     }
-    let (mut pending, mut failed, mut own) = (false, false, None);
+    let mut checks = RollupChecks::default();
     for check in contexts["nodes"].as_array()? {
         if let Some(context) = check["context"].as_str() {
             let state = check["state"].as_str()?;
             if own_status(context) {
-                own = Some(state.to_owned());
+                checks.own = Some(state.to_owned());
                 continue;
             }
             match state {
                 "SUCCESS" => {}
-                "PENDING" | "EXPECTED" => pending = true,
-                _ => failed = true,
+                "PENDING" | "EXPECTED" => checks.pending = true,
+                _ => checks.failed = true,
             }
-        } else if check["status"].as_str()? != "COMPLETED" {
-            pending = true;
-        } else if !matches!(
-            check["conclusion"].as_str()?,
-            "SUCCESS" | "NEUTRAL" | "SKIPPED"
-        ) {
-            failed = true;
+            continue;
+        }
+        let status = check["status"].as_str()?;
+        match ci::check_run_conclusion(check) {
+            Some(conclusion) => {
+                checks.concluded |= status != "COMPLETED";
+                checks.failed |= !matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED");
+            }
+            // A completed check run without a conclusion isn't read.
+            None if status == "COMPLETED" => return None,
+            None => checks.pending = true,
         }
     }
-    Some((pending || failed, failed, own?))
+    Some(checks)
+}
+
+/// What the head's rollup (`statusCheckRollup`) says of the checks other than the step's own
+/// `proofkin` status (#1388): whether one is pending or failed, whether one failed, and that
+/// status's state. None when the rollup doesn't list that status, or doesn't list every check
+/// with its state: its own state then stands for CI's (see [`rollup_state`]).
+fn ci_rollup(rollup: &serde_json::Value) -> Option<(bool, bool, String)> {
+    let checks = rollup_checks(rollup)?;
+    Some((checks.pending || checks.failed, checks.failed, checks.own?))
+}
+
+/// The state of a head's rollup (`statusCheckRollup`) by the rule for check runs (#1623).
+/// GitHub's own `state` reads a check run by its status alone: while it says a check hasn't
+/// finished, and the rollup lists every check, a check run that counts as finished by its
+/// conclusion has the state worked out again from them, as GitHub works it out: `FAILURE`
+/// once one failed, even while another runs, else `PENDING` while one hasn't finished, else
+/// `SUCCESS`. None without a state.
+pub(crate) fn rollup_state(rollup: &serde_json::Value) -> Option<String> {
+    let state = rollup["state"].as_str()?;
+    let Some(checks) = rollup_checks(rollup)
+        .filter(|checks| checks.concluded && matches!(state, "PENDING" | "EXPECTED"))
+    else {
+        return Some(state.to_owned());
+    };
+    let own = checks.own.as_deref();
+    let state = if checks.failed || matches!(own, Some("FAILURE" | "ERROR")) {
+        "FAILURE"
+    } else if checks.pending || matches!(own, Some("PENDING" | "EXPECTED")) {
+        state
+    } else {
+        "SUCCESS"
+    };
+    Some(state.to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1366,11 +1415,14 @@ impl PullRequests for ProfilePulls {
         let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
         let (checks_pending_or_failed, checks_failed, own_status) = match ci_rollup(checks) {
             Some((pending_or_failed, failed, own)) => (pending_or_failed, failed, Some(own)),
-            None => (
-                !checks.is_null() && checks["state"].as_str() != Some("SUCCESS"),
-                matches!(checks["state"].as_str(), Some("FAILURE" | "ERROR")),
-                None,
-            ),
+            None => {
+                let state = rollup_state(checks);
+                (
+                    !checks.is_null() && state.as_deref() != Some("SUCCESS"),
+                    matches!(state.as_deref(), Some("FAILURE" | "ERROR")),
+                    None,
+                )
+            }
         };
         let draft_mergeable = merge_state == Some("DRAFT")
             && pr["mergeable"].as_str() == Some("MERGEABLE")
@@ -1712,7 +1764,10 @@ pub(crate) trait MergeHost: Send + Sync {
     fn confirm_account(&self, profile: &crate::Profile) -> Result<()>;
 
     /// Waits while the ready pull request `ready` of repository `slug` on `host` can't be
-    /// merged yet, from step branch `branch`: what it found, with the ID to merge it by.
+    /// merged yet, from step branch `branch`: what it found, with the ID to merge it by. With
+    /// `stuck`, the limits of its folder's CI checks, the job of a check stuck in progress past
+    /// its limit is re-run once ([`PlanMergeCheck::Reran`], #1623).
+    #[allow(clippy::too_many_arguments)]
     async fn check_ready(
         &self,
         host: &str,
@@ -1721,6 +1776,7 @@ pub(crate) trait MergeHost: Send + Sync {
         ready: &ReadyPullRequest,
         wait: ChecksWait,
         strict: bool,
+        stuck: Option<&ci::CheckLimits>,
     ) -> Result<PlanMergeCheck>;
 
     /// Whether `ready` was merged: `Some(true)` by this account at the ready head (a merge
@@ -1769,8 +1825,9 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
         wait: ChecksWait,
         strict: bool,
+        stuck: Option<&ci::CheckLimits>,
     ) -> Result<PlanMergeCheck> {
-        self.check_plan_merge(host, slug, branch, ready, wait, strict)
+        self.check_plan_merge(host, slug, branch, ready, wait, strict, stuck)
             .await
     }
 
@@ -2196,6 +2253,49 @@ mod tests {
             ..head(true, false, false)
         };
         assert_eq!(own_failing.ci(), Ci::Passing);
+    }
+
+    /// Issue #1623: the step's card and the boss's wait read a head's rollup by the rule for
+    /// check runs: one in progress, with its conclusion and when it completed, has finished,
+    /// though GitHub's rollup state reads it by its status as pending.
+    #[test]
+    fn a_rollup_reads_a_check_run_with_a_conclusion_and_completed_at_as_finished() {
+        let rollup = |nodes: serde_json::Value| {
+            json!({
+                "state": "PENDING",
+                "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": nodes},
+            })
+        };
+        let done = |conclusion: &str| {
+            json!({
+                "name": "changes", "status": "IN_PROGRESS", "conclusion": conclusion,
+                "completedAt": "2026-12-08T21:43:28Z",
+            })
+        };
+        let state = |nodes| rollup_state(&rollup(nodes));
+        assert_eq!(state(json!([done("SUCCESS")])).as_deref(), Some("SUCCESS"));
+        assert_eq!(state(json!([done("FAILURE")])).as_deref(), Some("FAILURE"));
+        // Another check that hasn't finished, or the step's own pending status, keeps it
+        // pending; a failed one wins over them, as it does in GitHub's own state, the card's
+        // reading with the step's own status listed, and the merge's.
+        let running = json!({"name": "test", "status": "IN_PROGRESS", "conclusion": null});
+        let own = json!({"context": "proofkin", "state": "PENDING"});
+        for other in [running, own] {
+            let nodes = json!([done("SUCCESS"), other.clone()]);
+            assert_eq!(state(nodes).as_deref(), Some("PENDING"));
+            let nodes = json!([done("FAILURE"), other]);
+            assert_eq!(state(nodes).as_deref(), Some("FAILURE"));
+        }
+        // With the step's own status listed, the card reads CI's checks apart from it.
+        let own = json!({"context": "proofkin", "state": "FAILURE"});
+        let read = ci_rollup(&rollup(json!([done("SUCCESS"), own])));
+        assert_eq!(read, Some((false, false, "FAILURE".to_owned())));
+        // GitHub's state stands when no check run reads otherwise, or not every check is listed.
+        let completed = json!({"name": "changes", "status": "COMPLETED", "conclusion": "SUCCESS"});
+        assert_eq!(state(json!([completed])).as_deref(), Some("PENDING"));
+        let mut partial = rollup(json!([done("SUCCESS")]));
+        partial["contexts"]["pageInfo"]["hasNextPage"] = json!(true);
+        assert_eq!(rollup_state(&partial).as_deref(), Some("PENDING"));
     }
 
     #[test]

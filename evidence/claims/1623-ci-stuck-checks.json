@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "CI-CHECK-RUN-CONCLUDED-1623",
+      "area": "pull-requests",
+      "claim": "The boss's merge and a pull request step's card read a check run by one rule (issue #1623): a check run with a conclusion counts as completed with that conclusion when GitHub says when it completed (GraphQL's completedAt, REST's completed_at) or its workflow run (its check suite) completed, whatever its status says; one without a conclusion hasn't finished. While GitHub's rollup of a head's checks, which reads check runs by their status alone, is pending only because of such check runs, the rollup's state is worked out again from the checks it lists, a failed check first as in GitHub's own state. So a check run GitHub reports in_progress with conclusion success and a completed_at counts as passed: the step's card says CI passes, a pull request the boss follows itself too, and the boss merges the pull request.",
+      "tests": [
+        "pull_reviews::a_check_run_in_progress_with_a_conclusion_and_completed_at_counts_as_passed_and_merges",
+        "lib::pulls::ci::a_check_run_with_a_conclusion_counts_as_completed_once_github_says_when_or_its_run_did",
+        "lib::pulls::a_rollup_reads_a_check_run_with_a_conclusion_and_completed_at_as_finished",
+        "lib::github::pull_requests::a_pull_request_the_boss_follows_says_how_its_ci_stands"
+      ]
+    },
+    {
+      "id": "CI-STUCK-CHECK-RERUN-1623",
+      "area": "pull-requests",
+      "claim": "A check's limit is twice the longest the same check took on the folder's last merged pull requests whose CI passed, in the boss's recent runs, and at least 30 minutes (30 minutes when no earlier time is known) (issue #1623). While the boss waits for a ready head's checks before it merges, a GitHub Actions check run of a check that counts, still in progress without a conclusion past its limit while its workflow run or its job says the job completed, is stuck: the boss re-runs that job alone, once, as gh run rerun RUN --job JOB does, its card says \"Re-ran CI's `NAME` job: its check was stuck in progress\", and it checks the head again. When the re-run's check is stuck too, the boss doesn't re-run it again: it leaves the merge to a person, and the step's card says \"the boss left the merge to you: CI's `NAME` check is stuck in progress\".",
+      "tests": [
+        "pull_reviews::a_check_stuck_in_progress_past_its_limit_is_rerun_once_then_left_to_a_person",
+        "lib::pulls::ci::a_checks_limit_is_twice_its_longest_recent_time_and_at_least_30_minutes",
+        "lib::pulls::ci::a_job_past_its_limit_is_stuck_only_once_its_run_or_the_job_completed"
+      ]
+    }
+  ]
+}
