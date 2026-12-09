@@ -91,6 +91,9 @@ pub mod start;
 pub mod store;
 pub mod team;
 pub mod telemetry;
+#[cfg(any(test, feature = "test-peers"))]
+#[doc(hidden)]
+pub mod test_peers;
 pub mod tracker;
 pub mod trust;
 pub mod ui;

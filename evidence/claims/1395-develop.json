@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-DEVELOP-1395",
+      "area": "web ui",
+      "claim": "Develop passes the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme. New session heads the session list on a line of its own, so it never lines up with a field's label instead of the field; the check asserts on top of its row check that any field on New session's line, or whose label is, shares the button's top or baseline, wherever it is in the page (e2e/ux/develop.mjs), and its self-test proves the assertion catches the button lined up with the Session label, catches a shared bottom alone that the row check passes, passes a button that shares the select's top or stands alone above the search, and fails a Develop with no New session. An open session's settings summary wraps on a narrow composer rather than being cut off, and Develop's badges (a session's state, a turn that ended, a tool call that failed) are 12 px. The check opens Develop once a session is open with its summary shown.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Develop*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs New session's row (Develop)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

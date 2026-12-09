@@ -166,10 +166,13 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
 .doc-body pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; overflow: auto; }
 .doc-body pre code { background: none; padding: 0; }
 /* Tables: each column as wide as its words need, never breaking inside one ("Provider" stays
-   whole); a table wider than the page scrolls in its own box. An address in a cell may break. */
+   whole, and so does "Tenant-wide": the reader puts a word with a hyphen or a slash in a
+   .cell-word); a table wider than the page scrolls in its own box. An address in a cell may
+   break. */
 .doc-body .table-wrap { overflow-x: auto; overscroll-behavior-x: contain; margin: 8px 0; }
 .doc-body table { border-collapse: collapse; }
 .doc-body th, .doc-body td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; overflow-wrap: normal; }
+.doc-body .cell-word { white-space: nowrap; }
 .doc-body :is(th, td) .ext-url { overflow-wrap: anywhere; }
 .doc-body th { background: var(--surface-2); }
 .doc-body hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }

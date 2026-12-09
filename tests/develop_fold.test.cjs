@@ -141,7 +141,7 @@ async function theSettingsFoldIntoALineOnceASessionStarts() {
   assert.equal($("#develop-summary-text").textContent,
     "Copilot · belton-devbox-office · claude-opus-5.5 · high · proofkin · Ask me first");
   assert.equal($("#develop-summary-text").getAttribute("title"), $("#develop-summary-text").textContent,
-    "cut to one line, the whole of it on hover");
+    "the whole of it on hover too");
   assert.ok($("#develop-settings").hidden, "no Lead and no Changes under the line");
   assert.ok(!shown(radios()[0]));
   assert.equal(change().textContent, "Change");

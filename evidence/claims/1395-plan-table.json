@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-PLAN-TABLE-1395",
+      "area": "web ui",
+      "claim": "The plan table passes the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme. Step names stay whole instead of wrapping at their hyphens: besides the Step, Depends on, Kind, Runs on, Model and Checks cells, which already kept each name whole, a status and a problem now wrap between their words only, each word whole on one line, so a step's or a peer's name in them (waiting for wire-passkey-sign-in, running on builder-two) never breaks at its hyphen; only a run of over 48 characters without a space, such as a hash, may still break. The Links column stays inside the table's rows at every width: every cell stays a table cell, and the step's button, its issue and its pull request share one line in their cell. The check asserts on the running plan's table that each step's name is on one line wherever the table names it, that some step's name has a hyphen to measure, and that each row's Links cell is inside its row and the table, its button and links inside the cell on one line, with a row holding the button and a link at least (e2e/ux/plan-table.mjs); its self-test proves the assertion catches a step name wrapping at its hyphen in its Step cell and in a status, links spilling past their cell, a Links cell pushed below its row and links wrapped to another line, passes a table whose names are whole and whose links fit, and fails a table with no links to measure and a dialog with no table.",
+      "tests": [
+        "ui::the_plan_tables_status_and_problems_keep_each_name_whole_on_one_line"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Plan table*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs the plan table's step names and links*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SEC-TEST-PEERS-1395",
+      "area": "security",
+      "claim": "The UX check's stand-in peers (PROOFKIN_TEST_PEERS, src/test_peers.rs), whose secret keys anyone can derive from their names, are only in tests and a build with the test-peers cargo feature, which is off by default: a release build can't add them (it says it ignores the variable), and the UX check's workflow builds its test agent with the feature. They go only on a throwaway test profile: allowing them on a profile whose allowlist has a peer other than the stand-ins, even one with a stand-in's name, fails and changes nothing, saying PROOFKIN_TEST_PEERS is for a throwaway test profile and naming that peer, so the agent doesn't start.",
+      "tests": [
+        "lib::test_peers::test_peers_refuse_a_profile_that_has_a_real_peer_even_under_a_stand_ins_name"
+      ]
+    }
+  ]
+}

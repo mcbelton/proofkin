@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-DOCUMENTS-1395",
+      "area": "web ui",
+      "claim": "Documents passes the UX check (issue #1395) at 1024, 1440 and 1920 px wide, in the light and the dark theme, its form and a README with a table. The form's row aligns at the top, so Branch or pull request's hint hangs under its input and never lifts it over the row, and its (optional) reads in the hints' weight so the label keeps to one line; the check opens the form once the linked repository is listed and asserts on top of its row check that the Branch or pull request field is on the Repository field's line and its input shares its top or baseline with each control there (e2e/ux/documents.mjs). The reader keeps a table's words whole: a cell breaks between words, never inside one, nor at a hyphen or a slash (a word with one is in a .cell-word that never wraps; only a web address or a run longer than 48 characters may break), and a table wider than the reader scrolls in its own box; the check asserts in the reader's frame that each word of a table's header is on one line inside its cell and that a header names Provider. Its self-test proves the assertions catch the field 60 px higher than its row, under a wrapped label, or wrapped to a line of its own, pass the top-aligned row, fail a form with no such field, catch Provider broken or cut off and a header broken at its hyphen, pass whole headers, fail a page with no Provider column, and run in a screen's frame.",
+      "tests": [
+        "ui::the_documents_reader_sizes_table_columns_to_their_words_and_scrolls_wide_tables"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Documents*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs Branch or pull request's row (Documents)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs a README table's header (Documents)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

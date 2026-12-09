@@ -639,7 +639,21 @@ const planGraph = (() => {
     }), { width, measure, open, expandAll, titleLines: TITLE_LINES, heading: (part) => heading(graph, part, headings) });
     laid.headings = headings;
     laid.timed = timed;
+    laid.height = drawnHeight(laid);
     return laid;
+  }
+
+  /// How tall `laid` is drawn (#1395): down to its lowest card, part header or arrow (an
+  /// implied one too), with the layout's margin under it. The layout leaves room under its last
+  /// row for arrows that go under it; where none does, the drawing ends at the row, so a
+  /// one-row plan's drawing is as tall as its row and the margins around it.
+  function drawnHeight(laid) {
+    const { pad } = planLayout.SIZE;
+    const lowest = Math.max(pad,
+      ...laid.cards.map((c) => c.y + c.h),
+      ...laid.parts.map((p) => (p.header ? p.header.y + p.header.h : 0)),
+      ...[...laid.arrows, ...laid.impliedArrows].flatMap((a) => (a.points ?? []).map((pt) => pt.y)));
+    return Math.min(laid.height, lowest + pad);
   }
 
   // ---------- drawing ----------
@@ -723,7 +737,8 @@ const planGraph = (() => {
     // Under the drawing, in the canvas it scrolls in, so the canvas keeps its height as they show
     // and hide with the step hovered or focused (#1539).
     st.notes = html("div", { class: "pg-notes", hidden: true }, st.impliedList, st.backLine);
-    st.canvas = html("div", { class: "pg-canvas" }, html("div", { class: "pg-stage" }, st.svg, st.tip), st.notes);
+    st.stage = html("div", { class: "pg-stage" }, st.svg, st.tip);
+    st.canvas = html("div", { class: "pg-canvas" }, st.stage, st.notes);
     // The table scrolls in its box, a region named by the table's caption that Tab stops on, so
     // the keys scroll it too.
     st.tableBox = html("div", { class: "pg-table-box", role: "region", tabindex: "0", "aria-labelledby": `${id}-table`, hidden: true });
@@ -898,6 +913,8 @@ const planGraph = (() => {
     // sizes its icons, and the drawing's own size wins over it.
     st.svg.style.width = `${w}px`;
     st.svg.style.height = `${h}px`;
+    // How tall the drawing is, for its canvas's least height in the graph dialog (ui/app.css).
+    st.canvas.style.setProperty("--pg-drawn", `${h}px`);
     st.level.textContent = `${Math.round(st.zoom * 100)}%`;
     st.zoomIn.setAttribute("aria-disabled", String(st.zoom >= ZOOMS.at(-1)));
     st.zoomOut.setAttribute("aria-disabled", String(st.zoom <= ZOOMS[0]));
@@ -1308,6 +1325,7 @@ const planGraph = (() => {
     if (!more) {
       st.tip.textContent = "";
       setFlag(st.tip, "data-step", null);
+      st.stage.style.minHeight = "";
       return;
     }
     st.tip.textContent = task;
@@ -1315,9 +1333,13 @@ const planGraph = (() => {
     // Under its card, from its left edge, or its right edge for a card on the right half.
     const z = st.zoom;
     const right = card.x + card.w / 2 > st.size.w / 2;
-    st.tip.style.top = `${Math.round((card.y + card.h - 1) * z)}px`;
+    const top = Math.round((card.y + card.h - 1) * z);
+    st.tip.style.top = `${top}px`;
     st.tip.style.left = right ? "auto" : `${Math.round(card.x * z)}px`;
     st.tip.style.right = right ? `${Math.round((st.size.w - card.x - card.w) * z)}px` : "auto";
+    // The drawing's stage reaches down to the tip's bottom, so a canvas as tall as the drawing
+    // (in the graph dialog) holds the tip while it shows, under a one-row plan's card too.
+    st.stage.style.minHeight = `${top + (st.tip.offsetHeight || 0)}px`;
   }
 
   /// Expand all, for a plan of several parts (offered while one is folded), the implied
@@ -1398,6 +1420,13 @@ const planGraph = (() => {
     ? items.flatMap((text, i) => [...(i ? [between] : []), html("span", { class: "pg-whole", text })])
     : ["—"]);
 
+  /// `text` for a cell of the table that wraps between its words (a status, a problem), each
+  /// word whole on one line: a step's or a peer's name in it (waiting for wire-passkey-sign-in,
+  /// running on builder-two) never wraps at its hyphen (#1395). A run longer than any line could
+  /// hold (over 48 characters without a space, such as a hash or an address) may still break.
+  const wordsWhole = (text) => text.split(/(\s+)/).filter(Boolean)
+    .map((part) => (/^\S{1,48}$/.test(part) ? html("span", { class: "pg-whole", text: part }) : part));
+
   /// What node `n` depends on, for its cell of the table (#1539): the steps it runs after, and
   /// the step whose work it builds on marked "(applies)" ("account (applies)"), last where it
   /// doesn't run after it too. Each name and the mark are whole on one line, the cell wrapping
@@ -1430,7 +1459,8 @@ const planGraph = (() => {
   /// it applies share one column, Depends on, and the Model column shows only where a step has a
   /// model or an effort to show. Step names (in Step and Depends on), kinds, peers, models and
   /// efforts and checks never break inside: a cell of several wraps between them only, and a
-  /// status or a problem between its words. Each step's model and effort are as they resolve
+  /// status or a problem between its words, each word whole (a name in it never wraps at its
+  /// hyphen). Each step's model and effort are as they resolve
   /// ("claude-opus-5.5 · high (default)"). Its links are an icon button, named for what
   /// activating the step does, and its issue and pull request by number. Drawn again, the
   /// control that had the focus has it again, without scrolling.
@@ -1461,8 +1491,8 @@ const planGraph = (() => {
         modeled ? html("td", {}, ...wholes(models[i], " · ")) : null,
         html("td", {}, ...wholes(n.checks)),
         marked ? html("td", { text: mark ? MARKS[mark].short : "—" }) : null,
-        live ? html("td", { class: "pg-said", text: statusText(n, st.now) || "—" }) : null,
-        checked ? html("td", { class: "pg-said", text: problems || "—" }) : null,
+        live ? html("td", { class: "pg-said" }, ...wordsWhole(statusText(n, st.now) || "—")) : null,
+        checked ? html("td", { class: "pg-said" }, ...wordsWhole(problems || "—")) : null,
         action || live ? html("td", {}, html("div", { class: "pg-links" }, go, ...links)) : null,
       ];
       return html("tr", { "data-step": n.id }, ...cells);

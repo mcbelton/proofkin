@@ -407,10 +407,10 @@ function progressParts(text) {
   const parts = [];
   let at = 0;
   for (const m of text.matchAll(/https:\/\/[^\s()]+\/pull\/(\d+)/g)) {
-    parts.push(text.slice(at, m.index), externalLink(m[0], m[0], `Pull request #${m[1]} on GitHub`));
+    parts.push(...wholeWords(text.slice(at, m.index)), externalLink(m[0], m[0], `Pull request #${m[1]} on GitHub`));
     at = m.index + m[0].length;
   }
-  parts.push(text.slice(at));
+  parts.push(...wholeWords(text.slice(at)));
   return parts.filter((p) => p !== "");
 }
 
@@ -563,16 +563,17 @@ function taskNode(t, planGoing = false) {
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const meta = t.status === "waiting"
     ? t.approval_wait || paused ? null
-      : el("div", { class: "task-meta", text: (t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via })
+      : el("div", { class: "task-meta" }, ...wholeWords((t.after?.length ? `Waits for: ${t.after.join(", ")}` : "Starting…") + via))
     : el("div", { class: "task-meta" }, `Started ${stamp(t.started_ms)}`,
       ran ? " · " : null,
       ran ? el("span", { class: "elapsed", "data-start": t.status === "running" ? t.started_ms : null, "data-waiting": waits || null }, ran) : null,
       t.usage ? " · " : null,
       t.usage ? el("span", { title: "What the work used, as its provider reported it" }, `used ${usageText(t.usage)}`) : null,
-      t.after?.length ? ` · after ${t.after.join(", ")}` : null, via || null);
+      t.after?.length ? " · " : null, t.after?.length ? wholeWords(`after ${t.after.join(", ")}`) : null,
+      via ? wholeWords(via) : null);
   const node = el("li", { class: `task ${t.status}`, id: `task-${t.id}`, "data-task": t.id, tabindex: "-1" },
     el("div", { class: "task-top" },
-      el("span", { class: "task-title", text: title }),
+      el("span", { class: "task-title" }, ...wholeWords(title)),
       t.issue ? externalLink(t.issue.url, `#${t.issue.number}`, `Its issue, #${t.issue.number}, on GitHub`, { class: "issue-link" }) : null,
       t.evidence ? el("span", {
         class: `badge evidence ${t.redo ? "earlier" : t.evidence}`,

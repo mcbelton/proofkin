@@ -853,7 +853,8 @@ still verify the evidence. From the saved runs the boss learns what each check t
 costs each member in each folder: the median time, peak memory and processor time of its
 last 5 passing runs. In the web UI, each machine under **Connected peers** shows the last
 hour's CPU, memory in use and fullest disk as small charts (a bar for each two minutes, a
-gap where no sample came, and the range in words), its work, what each check typically
+gap where no sample came, and the range in words on its own line under the bars, so it
+reads whole in the sidebar), its work, what each check typically
 costs there (*w1 in app: claims 14 min, 12 GiB peak memory, 40 min of processor time*),
 and each peer on an older release, with the release to upgrade to (*w2 (v0.53.0): history
 and check costs not reported: v0.54.0; upgrade to report them*; before v0.52.0,
@@ -7198,8 +7199,9 @@ choices.
   shows its text and its address.
 - The sandbox opens no web address. A web link shows its text, then its address. An autolink
   such as `<https://iroh.computer>` shows its address once, without the brackets.
-- Table columns are as wide as their words: a cell breaks between words, not inside one, and
-  only a web address in a cell may break. A table wider than the reader scrolls in its own
+- Table columns are as wide as their words: a cell breaks between words, not inside one, nor
+  at a hyphen or a slash (*Tenant-wide*, *read/write*), and only a web address in a cell may
+  break. A table wider than the reader scrolls in its own
   box, which you can focus and scroll from the keyboard.
 
 **Diagrams.** Flowchart, sequence, class, ER, state and C4 diagrams are drawn, and so are use
@@ -7602,8 +7604,14 @@ missing, with its action in place:
    repositories, or share a folder on this machine, with its checks (`NAME=COMMAND` lines).
    **A new GitHub repository** opens [New repository](#new-repository-starting-an-app)
    instead: its starter brings its checks and CI, and nothing is created until you confirm.
+   Once a folder is linked, the step counts its checks where they run: its own on this
+   machine, and those of your connected workers' folders of its name or repository, each
+   place named with its checks. A folder with no checks here or on a worker leaves the step
+   open, with **Add checks in Settings**.
 4. **Choose where work runs**: this machine, with its limits, or **Invite a worker…** (the
-   machine invite of Settings).
+   machine invite of Settings). Its workers are the connected coding peers (those with a
+   folder to work in); offline ones are named apart, and Microsoft 365 digital workers aren't
+   listed.
 5. **What do you want to build?**: **Open in Develop** opens Develop on the repository with
    your text in the message box. Send it, and the lead drafts the first plan.
 
@@ -7617,6 +7625,24 @@ Nothing is signed in, linked or chosen until you click. Leave the page whenever 
 **Get started** at the top brings it back until its steps are done. Its API is
 `GET /api/start` (the steps), `PUT /api/start/machine` (`{"here": true}`),
 `GET /api/start/repos?q=` and `POST /api/start/folder` (`{"name", "path", "checks"}`).
+
+**Set up more**, Get started's second part, is a checklist of what the agent can do besides
+building: **Work IQ and Microsoft 365**, the **Stand-in**, **Digital workers**, **MCP
+servers**, **Remote access**, **Peer approvals** (this agent approving your peers' pull
+requests), **Schedules** and **Plan conventions**. Each says whether it's set up, read from
+this agent's own settings as Settings shows them (*Set up: Offered: workiq in app*), or what
+it still needs (*Needs: a peer on the allowlist to review for …*). Its **Set up** button
+(**Change** once it is) opens its guided steps above its settings page (the main page for
+schedules), and each step clicks or focuses that page's own control: the Work IQ card's
+**Sign in…**, the Stand-in's **Set up…**, **New worker**, **Plugins & tools** at its MCP
+servers, the Dev Tunnel card's **Set up** and **Start**, **Add peer** and the **Pull request
+reviews** form, **Plan** mode and **Schedule…**, or **Link repo**. A step whose control
+isn't on its page yet (Schedule… before Plan mode) waits for the step before it, and done
+steps are ticked. **Back to Get started** returns to the list. Plan conventions come from each
+linked repository's `.proofkin/plan-conventions.md`
+([docs/plan-conventions.md](docs/plan-conventions.md)): a linked folder in `/api/state` says
+`plan_conventions` (`{"kept": true}`, or why the file is left out), and Settings › Shared
+folders shows it on the folder's line.
 
 In a terminal, `proofkin start --profile me` shows the same steps and asks for what's
 missing. `proofkin start --profile me --repo owner/repo [--as NAME] [--check NAME=COMMAND …]`
@@ -8194,7 +8220,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   sign-off's note, **Add a skill** and the plan editor's **Describe** tab, both its goal
   and its **What should change?** note) have **Write | Preview** at their top left, as
   GitHub's comment boxes do: two options, the current one selected (one radio group, so
-  screen readers announce which is checked; the arrow keys switch too). **Preview** shows
+  screen readers announce which is checked; the arrow keys switch too). In Chat and Develop,
+  **Send** goes under the box and its hint, on the right, as GitHub's **Comment** does.
+  **Preview** shows
   the text in the box's place as it will look
   (a message in its bubble, a note as the audit log shows it, a skill without its front
   matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box,
@@ -8374,6 +8402,102 @@ Every message box a model answers takes images with your message: **Ask an agent
 
 A task and a Develop message come back with their `images`: each one's `name`,
 `media_type`, `size`, `sha256` and `url`.
+
+### The UX check
+
+The node tests run the page's code in a fake DOM: they check what it does, not how it
+looks. The UX check (issue #1395, in [e2e/](e2e)) opens the real page in a real browser.
+[Playwright](https://playwright.dev) runs it, headless Chromium, against a test agent: the
+`proofkin` binary built from this tree, with a made-up Proofkin home in a temporary folder.
+Its peers are stand-ins (`PROOFKIN_TEST_PEERS`, a test-only hook in `src/test_peers.rs`):
+they connect over loopback and speak the real protocol, with the folders, checks and
+machine readings that [e2e/agent/peers.json](e2e/agent/peers.json) gives them. Anyone can
+derive a stand-in's key from its name, so only a build with the `test-peers` cargo feature
+has the hook (it is off by default and never in a release; a build without it says it
+ignores the variable), and an agent refuses to start with the stand-ins on a profile whose
+allowlist has any other peer: they are for a throwaway test profile. GitHub is a
+fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository and its
+board. Nothing reaches a real service, and no account is needed. Once the agent runs, the
+check adds content through its API: a running plan whose hyphenated steps each have an issue
+on the board, a one-row plan, and a Develop session.
+
+It opens these screens and dialogs:
+
+- the conversation, the Peers pane and Develop;
+- Tasks, the running plan's graph and table, and the one-row plan's graph;
+- Board items, every Settings section and the Stand-in dialog;
+- Documents (the form, and a README with a table), From an idea, Get started, and its Set up
+  more with each capability's guided steps.
+
+It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme. A test fails
+when:
+
+- an element spills past its container or the window, or its text is cut off (content a
+  scrolling container lets you scroll to is fine);
+- controls side by side in one row share neither a top nor a baseline;
+- text is drawn under 12 px: its font size times any scale, so 11 px SVG text drawn at 0.6×
+  fails;
+- a line breaks inside a word, such as a step name at its hyphen (a run of more than 48
+  characters without a space, such as a ticket or a hash, may break);
+- axe finds a serious or critical accessibility issue.
+
+A screen can add assertions of its own (`measure` in `e2e/ux/screens.mjs`). The Peers pane
+checks that each machine's numbers and each chart's range in words read whole: in a column
+at least 160 px wide (or on one line), never a word or two a line beside the chart
+(`e2e/ux/readings.mjs`). Develop checks that New session shares its top or baseline with
+any field on its line, or whose label is: it lines up with a field, never with its label
+(`e2e/ux/develop.mjs`). Documents checks that **Branch or pull request** sits in the
+Repository field's row, its input sharing a top or a baseline with each control there, and,
+in the reader's frame, that each word of a table's header (the README's **Provider**) is on
+one line inside its cell (`e2e/ux/documents.mjs`; a screen's `frameMeasure` runs in its
+frame). Both plan graphs check that the drawing is drawn at 100% or more, no taller than its
+cards, part headers and arrows and its margin, and that its canvas is no taller than the
+drawing (with its border, a scroll bar and what it lists under it): a one-row plan's graph is
+no taller than its row (`e2e/ux/plan-graph.mjs`). The plan table checks that each step's name
+is on one line wherever the table names it (Step, Depends on, a status), and that each row's
+Links cell, its button and its links stay inside the row, on one line
+(`e2e/ux/plan-table.mjs`).
+
+For the general checks, the page draws no text under 12 px, keeps step and peer names whole
+in Tasks' plan cards (their chips never cut a name off) and in the conversation's notices,
+puts the message box's **Send** under the box rather than beside **Write | Preview**, and
+wraps its top bar onto a second line in a 1024 px window
+([docs/ux-guidelines.md](docs/ux-guidelines.md)).
+
+Each failure names the screen, width, theme, check, element and measurement. Each test
+keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by
+screen.
+
+The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a small page
+with its fault, and passes the same page without it. The UX check's own CI workflow,
+[.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
+that changes `ui/`, `src/ui*` or the check itself. It uploads the screenshots and the report
+as the `ux-report` artifact. For now it reports what it finds, in that artifact and the job's
+summary, without failing the pull request:
+[#1676](https://github.com/mcbelton/proofkin/issues/1676) fixes the screens, and makes it fail
+again. The node tests and the evidence job don't run it.
+
+To run it locally (Node 20 or later):
+
+```sh
+cargo build --locked --features test-peers  # the test agent, with its stand-in peers, is target/debug/proofkin (or PROOFKIN_BIN)
+cd e2e
+npm install
+npx playwright install chromium     # once; on Linux add --with-deps
+npx playwright test                 # all: the self-test and every screen in both themes
+npx playwright test --project self-test
+npx playwright test --project light -g "Plan table"
+npx playwright show-report ux-report/html
+node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
+```
+
+Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_ones_stay_away`,
+`a_test_peer_answers_each_step_as_its_file_says`,
+`the_ux_checks_stand_ins_say_valid_hellos_messages_and_answers` and
+`test_peers_refuse_a_profile_that_has_a_real_peer_even_under_a_stand_ins_name`
+(src/test_peers.rs) for the stand-in peers. The screens' tests are the Playwright tests in
+[e2e/tests/screens.spec.mjs](e2e/tests/screens.spec.mjs), and the checks' own tests are in
+[e2e/tests/self-test.spec.mjs](e2e/tests/self-test.spec.mjs).
 
 ### Reach the web UI through a Dev Tunnel
 
@@ -8938,7 +9062,8 @@ The pane above the text box has:
     agent that is ready, in its default folder there, or **Runs on** says **None ready**.
   - Once a session has started, its settings fold into one line above the text box, like
     "Copilot · worker · claude-opus-5.5 · high · proofkin · Ask me first", so the
-    conversation keeps the room. **Change** opens them again: **Changes**, and the lead the
+    conversation keeps the room (on a narrow screen the line wraps, never cut). **Change**
+    opens them again: **Changes**, and the lead the
     session keeps (**New session** starts one with another lead). **Done** folds them.
   - The help text, what a lead does and what each setting means, is under **About**.
 - **Project**, once the profile has a
@@ -11046,6 +11171,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
 - [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
+- [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
 - [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines
 - [docs/plan-summary.md](docs/plan-summary.md): the plan view's summary strip ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a segment per step that goes to it, the counts by status, the running steps, the plan's `wait:` lines as chips, and when it started or how long it took

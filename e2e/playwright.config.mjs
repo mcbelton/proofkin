@@ -1,0 +1,36 @@
+// The UX check of the web UI (issue #1395): Playwright runs tests/ against the test agent
+// (agent/start.mjs), headless, in the light and dark themes. See README.md, "The UX check".
+import { defineConfig, devices } from "@playwright/test";
+
+export default defineConfig({
+  testDir: "tests",
+  outputDir: "test-results",
+  fullyParallel: true,
+  forbidOnly: Boolean(process.env.CI),
+  // The measurements don't change from one try to the next: a retry would only repeat them.
+  retries: 0,
+  workers: process.env.CI ? 3 : undefined,
+  timeout: 120000,
+  expect: { timeout: 20000 },
+  reporter: [
+    ["list"],
+    ["json", { outputFile: "ux-report/report.json" }],
+    ["html", { outputFolder: "ux-report/html", open: "never" }],
+    ["./ux/summary-reporter.mjs", { outputFile: "ux-report/summary.md" }],
+  ],
+  use: {
+    ...devices["Desktop Chrome"],
+    screenshot: "on",
+    trace: "retain-on-failure",
+    // A video of each failing screen adds nothing its screenshot and measurements don't say.
+    video: "off",
+    reducedMotion: "reduce",
+    locale: "en-US",
+    timezoneId: "UTC",
+  },
+  projects: [
+    { name: "self-test", testMatch: /self-test\.spec\.mjs/ },
+    { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
+  ],
+});

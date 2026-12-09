@@ -1,0 +1,62 @@
+name: ux
+
+# The web UI's UX check (e2e/, README "The UX check"): every screen of a test agent built from
+# this tree, in a real browser at three widths and in both themes, checked for overflow,
+# misaligned rows, text under 12 px, words broken across lines and serious accessibility
+# issues. Apart from ci.yml: its node tests and evidence don't run it.
+on:
+  pull_request:
+    paths:
+      - 'ui/**'
+      - 'src/ui*'
+      - 'src/ui*/**'
+      - 'src/test_peers.rs'
+      - 'e2e/**'
+      - .github/workflows/ux.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ux-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
+      # restored on pull requests.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+      - name: Build the test agent
+        run: cargo build --locked --features test-peers
+      - name: Install Playwright and Chromium
+        working-directory: e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Run the UX check
+        working-directory: e2e
+        # For now the check reports without failing, until #1676 fixes the screens; then this
+        # line goes, so it fails again. Every finding stays in the job's summary and in the
+        # ux-report artifact, which the next step uploads either way.
+        continue-on-error: true
+        run: npx playwright test
+      - name: Upload the screenshots and the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-report
+          # summary.md and failures.json (every failure, by screen), report.json, and the HTML
+          # report with each test's screenshots and a failing one's trace.
+          path: e2e/ux-report/
+          retention-days: 14
+          if-no-files-found: warn

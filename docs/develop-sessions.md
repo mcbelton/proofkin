@@ -45,7 +45,8 @@ kept only with the provider it was chosen for.
 Once the session has started, its settings fold into one line above the text box: provider,
 where it runs, model, reasoning, folder (and project) and **Ask me first** or **Act on its
 own**, as in "Copilot · belton-devbox-office · claude-opus-5.5 · high · proofkin · Ask me
-first" (the whole line in its tooltip when it is cut). **Change** opens them again:
+first" (on a narrow screen it wraps rather than being cut, and its tooltip has it too).
+**Change** opens them again:
 **Changes**, saved at once, and the lead the session keeps, in words (a session keeps its
 lead: **New session** starts one with another). **Done** folds them. Opening another session
 folds them too. The help text, what a lead does and what each setting means, is under

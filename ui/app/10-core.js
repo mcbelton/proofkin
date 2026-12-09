@@ -22,6 +22,21 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+/** `text` for an element that wraps between words, as its parts: each word with a hyphen or
+ * a slash (a step's or a peer's name, acme/app) in a .whole-word span, so a line never breaks
+ * inside it (draft-login-form, not draft- / login-form; #1395), the words between them as one
+ * string. A run longer than any line could hold (over 48 characters without a space, such as
+ * a hash) stays text that may break. */
+function wholeWords(text) {
+  const parts = [];
+  for (const part of String(text ?? "").split(/(\s+)/)) {
+    if (/^\S{2,48}$/.test(part) && /\S[-/]\S/.test(part)) parts.push(el("span", { class: "whole-word", text: part }));
+    else if (typeof parts.at(-1) === "string") parts[parts.length - 1] += part;
+    else if (part !== "") parts.push(part);
+  }
+  return parts;
+}
+
 function icon(paths) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");

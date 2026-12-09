@@ -66,6 +66,8 @@ async function loadSchedules() {
 }
 
 function renderSchedules(schedules) {
+  // Get started's Set up more reads them.
+  state.schedules = schedules;
   const list = $("#schedule-list");
   $("#schedules-count").textContent = schedules.length;
   list.replaceChildren();
