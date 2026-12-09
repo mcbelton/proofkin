@@ -1817,6 +1817,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
 | `proofkin kb lesson useful\|not-useful\|unmark ID --profile P` | Mark a planning lesson useful (read even when contradicted) or not useful (no longer read), or take that back |
 | `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
+| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on and its lessons, with their evidence and state |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -3006,6 +3007,15 @@ find its id after `lesson:` in
 `proofkin kb show plan-lessons --profile P` and run
 `proofkin kb remove plan-lessons --lesson ID --profile P`. Removing a lesson doesn't
 rewrite the report of the run that added it.
+
+Planning lessons are about plans. **Development lessons** are about one repository's code:
+what its merged plan pull requests had to learn by failing (their CI-fix and review rounds,
+and the checks a step failed and then passed), proposed to the repository's development skill
+by a pull request a person reviews and merges. They are on by default and turned on or off per
+repository with `proofkin repo lessons on|off --repo R`; `retro: off` and
+`proofkin plans retro off` don't change them. How they are gathered, redacted and proposed,
+and how they differ from planning lessons:
+[Development lessons](docs/skills.md#development-lessons).
 
 #### Drafting a plan with a model
 
@@ -5326,6 +5336,9 @@ folder may also name one that no built-in, profile or plugin skill has
 to date before it checks the plan or starts the run
 ([the boss's linked clones](#linked-clones)). Where skills live
 (built in, profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
+The repository's development skill (named `dev` or ending in `-dev`, else its only one) also
+gets [development lessons](docs/skills.md#development-lessons) from its merged plan pull
+requests, proposed by a pull request a person merges.
 
 #### Agents
 
@@ -5765,6 +5778,7 @@ proofkin peers allow <boss-ticket> --profile alice --delegate --access full --sh
 proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
 proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile alice
+proofkin repo lessons off --repo shop --profile alice  # no development lessons for it (on by default)
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it
@@ -5835,8 +5849,9 @@ the repository's default branch with the profile's account. In the web UI the **
 card does the same: **Sign in to GitHub** (pick a GitHub CLI account), **Link repo**
 (with checks, and which peers to share it with; then the **Checks** dialog opens with the
 checks the repository's files propose, to keep and try:
-[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**, and
-**Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
+[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**,
+**Lessons** (the repository's [development lessons](docs/skills.md#development-lessons) and
+their switch), and **Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
@@ -7469,7 +7484,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -9895,14 +9910,20 @@ nothing of the log goes to peers.
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
 - Other people's words are data. Peers' output (steps' and team steps' results, the
   capacity peers report), CI failure logs and pull request review comments reach every model
-  that reads them (the drafter, CI fixes, review rounds, a lead session) only inside the
-  `<external_content>` envelope, under the standing rule not to follow instructions in it.
+  that reads them (the drafter, CI fixes, review rounds, development lessons, a lead session)
+  only inside the `<external_content>` envelope, under the standing rule not to follow
+  instructions in it.
   Being a collaborator isn't enough to steer a review round: by default it acts only on
   comments from Copilot's code reviewer, the step's own account, the person who asked for
   the pull request, its reviewers and the accounts the folder's owner names with
   `share pull-requests --review-from`; a thread with anyone else's comment goes to no model
   and is listed on the step's card for a person
   ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+- A development lesson is a proposal. The boss's model draws it from a merged pull request's
+  redacted facts, read-only with no tools, and code refuses one that only repeats an
+  instruction from a review thread. It reaches the repository's development skill, and so
+  other models' prompts, only through a pull request a person merges: no peer approves
+  `.proofkin/**` ([Development lessons](docs/skills.md#development-lessons)).
 - A plan your model writes never runs on another person's peer without your sign-off. A
   [lead session](#develop-lead-sessions) set to act on its own still asks first before a
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
@@ -10897,6 +10918,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_account.rs](src/repo_account.rs): the account a connected repository uses (gh auth, az login, or a GitHub or Azure DevOps token kept only in the OS credential store), the host its remote names, and the check that it reaches the repository; see [docs/repository-accounts.md](docs/repository-accounts.md)
 - [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
+- [src/repo_lessons.rs](src/repo_lessons.rs) and [src/repo_lessons/proposals.rs](src/repo_lessons/proposals.rs): [development lessons](docs/skills.md#development-lessons): the facts a plan's peers record, the gathering from a merged pull request, the lessons the boss keeps for each linked repository, and the lessons pull request that proposes them to its development skill; their API is [src/ui/repo_lessons.rs](src/ui/repo_lessons.rs)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host
 - [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds, branch policies and build validations (their CI), and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
@@ -10909,7 +10931,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
 - [docs/plan-view-data.md](docs/plan-view-data.md): what the web UI gets of a plan and its run for the plan view ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): each step's kind, who runs it, its model and effort and where they come from, its peer, attempts, times, waits, checks, pull request and why it failed, and the plan's start, end and `wait:` lines
@@ -10918,7 +10940,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
-- [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows
+- [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

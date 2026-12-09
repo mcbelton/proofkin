@@ -3,7 +3,8 @@
 // reviews, edits and saves it here. Nothing uses a draft: only the saved skill goes with the
 // model tasks in the folder, unless their step names skills of its own. Or the owner proposes
 // it to the repository by pull request, as one of the skills it keeps in .proofkin/skills/
-// (new, or updating the one there). Plain JS; text only through textContent.
+// (new, or updating the one there). Below it, the development lessons (#1550) the boss proposes
+// to the repository's development skill. Plain JS; text only through textContent.
 "use strict";
 
 const repoSkill = {
@@ -541,6 +542,227 @@ function initRepoSkill() {
     const back = repoSkill.opener?.isConnected ? repoSkill.opener
       : document.querySelector(`#github [data-repo-skill="${CSS.escape(name)}"]`) ?? $("#link-repo-btn");
     repoSkill.opener = null;
+    back?.focus();
+  });
+}
+
+// ---------- Development lessons (#1550) ----------
+// What your model learned from a linked repository's merged pull requests, for its development
+// skill (GET /api/repos/{name}/lessons): the lessons waiting for a lessons pull request, those
+// in the open one, linked, and those its owner rejected, each with its evidence, and the switch
+// that turns them on or off (PUT). Nothing here applies a lesson: the boss proposes them by
+// pull request, and a person merges it. Lesson text and evidence show as plain text.
+
+const repoLessons = {
+  /// The linked repository the dialog shows (from /api/github), and the button that opened it.
+  repo: null,
+  opener: null,
+  /// What the API answered for it last; null until it does.
+  shown: null,
+  /// Whether the dialog loads, and the folders whose switch saves now.
+  loading: false,
+  saving: new Set(),
+  /// Answers older than the last request for the dialog are dropped.
+  seq: 0,
+};
+
+/** How many lessons waiting open a lessons pull request (PROPOSE_AT in
+ * src/repo_lessons/proposals.rs; the API doesn't say). */
+const REPO_LESSONS_PROPOSE_AT = 5;
+
+/** Where the API keeps linked repository `name`'s development lessons. */
+const repoLessonsPath = (name) => `/api/repos/${encodeURIComponent(name)}/lessons`;
+
+/** Whether the dialog is open on linked repository `r`'s lessons. */
+function repoLessonsShows(r) {
+  return $("#repo-lessons-dialog").open && repoLessons.repo?.name === r.name;
+}
+
+/** Opens the development lessons of linked repository `r`, from `opener`. */
+async function openRepoLessons(r, opener) {
+  const seq = ++repoLessons.seq;
+  Object.assign(repoLessons, { repo: r, opener, shown: null, loading: true });
+  $("#repo-lessons-h").textContent = `Development lessons of ${r.slug}`;
+  $("#repo-lessons-error").textContent = "";
+  $("#repo-lessons-on-why").textContent = "";
+  $("#repo-lessons-list").replaceChildren(el("p", { class: "muted small", text: "Loading the lessons…" }));
+  syncRepoLessonsSwitch();
+  $("#repo-lessons-dialog").showModal();
+  let shown;
+  try {
+    shown = await api(repoLessonsPath(r.name));
+  } catch (err) {
+    if (seq !== repoLessons.seq) return;
+    repoLessons.loading = false;
+    syncRepoLessonsSwitch();
+    $("#repo-lessons-list").replaceChildren();
+    $("#repo-lessons-error").textContent = err.message;
+    return;
+  }
+  if (seq !== repoLessons.seq) return;
+  repoLessons.loading = false;
+  renderRepoLessons(shown);
+  if (repoLessonsShows(r)) $("#repo-lessons-on").focus();
+}
+
+/** Shows the switch as the dialog's lessons are: on or off, or what it is doing. */
+function syncRepoLessonsSwitch() {
+  const { repo: r, shown, loading } = repoLessons;
+  const saving = Boolean(r && repoLessons.saving.has(r.name));
+  const button = $("#repo-lessons-on");
+  button.disabled = saving || loading || !shown;
+  button.setAttribute("aria-checked", String(Boolean(shown?.on)));
+  const said = saving ? "Saving…" : loading ? "Loading…" : !shown ? "" : shown.on ? "On" : "Off";
+  const line = $("#repo-lessons-on-state");
+  if (line.textContent !== said) line.textContent = said;
+}
+
+/** Shows `shown`, what the API answers for the dialog's repository: whether its lessons are on,
+ * why none are gathered while it keeps no skills, and its lessons by state, each with its
+ * evidence. */
+function renderRepoLessons(shown) {
+  repoLessons.shown = shown;
+  syncRepoLessonsSwitch();
+  $("#repo-lessons-on-why").replaceChildren(...(shown.skills ? [] : [
+    "This repository keeps no skills in ", el("span", { class: "mono", text: ".proofkin/skills/" }),
+    " yet, so nothing is gathered: lessons go into its development skill. Propose one first, from Learn this repository.",
+  ]));
+  const lessons = shown.lessons ?? [];
+  const items = (state) => lessons.filter((lesson) => lesson.state === state)
+    .map((lesson) => repoLessonItem(lesson, shown.repository));
+  const waiting = items("waiting");
+  const proposed = items("in_pull_request");
+  const rejected = items("rejected");
+  const groups = [];
+  if (waiting.length) {
+    groups.push(repoLessonsGroup("waiting", "Waiting", repoLessonsWait(shown, lessons), waiting));
+  }
+  if (shown.pull_request) {
+    groups.push(repoLessonsGroup("proposed", "In the open pull request", repoLessonsPull(shown), proposed));
+  }
+  if (rejected.length) {
+    groups.push(repoLessonsGroup("rejected", "Rejected", ["They are never proposed again."], rejected));
+  }
+  $("#repo-lessons-list").replaceChildren(...(groups.length ? groups
+    : [el("p", { class: "muted small", text: repoLessonsEmpty(shown) })]));
+}
+
+/** A group of the dialog's lessons: `title` with how many, then `note` (text and links) and
+ * the lessons' `items`. */
+function repoLessonsGroup(id, title, note, items) {
+  const heading = `repo-lessons-${id}-h`;
+  return el("section", { class: "repo-lessons-group", "aria-labelledby": heading },
+    el("h3", { id: heading, text: `${title} (${items.length})` }),
+    el("p", { class: "small" }, ...note),
+    items.length ? el("ul", { class: "repo-lessons-items" }, ...items) : null);
+}
+
+/** What the lessons waiting for the dialog's repository (`shown`, its `lessons`) wait for. */
+function repoLessonsWait(shown, lessons) {
+  if (!shown.on) return ["Nothing is proposed while development lessons are off."];
+  if (!shown.skills) return ["Nothing is proposed while the repository keeps no development skill."];
+  const pull = shown.pull_request;
+  if (pull) return [`They wait until pull request #${pull.number} merges or closes: one lessons pull request is open at a time.`];
+  const waiting = lessons.filter((lesson) => lesson.state === "waiting");
+  if (waiting.length >= REPO_LESSONS_PROPOSE_AT) return ["Enough wait: the boss proposes them in one pull request at its next check."];
+  const oldest = Math.min(...waiting.map((lesson) => lesson.at_unix));
+  return [`The boss proposes them in one pull request once ${REPO_LESSONS_PROPOSE_AT} wait, or once one has waited a week: the oldest was kept ${stamp(oldest * 1000)}.`];
+}
+
+/** What the dialog says of the open lessons pull request of its repository (`shown`), linked. */
+function repoLessonsPull(shown) {
+  const pull = shown.pull_request;
+  const name = `Pull request #${pull.number}`;
+  return [
+    repoLessonsLink(pull.url, name, `${name} of ${shown.repository} on GitHub`) ?? name,
+    " adds them to ", el("span", { class: "mono", text: pull.file }), `, opened ${stamp(pull.at_unix * 1000)}. `,
+    "Review it on GitHub: edit a line to keep its lesson in your words, or remove it to reject the lesson. Closing it without merging rejects them all.",
+  ];
+}
+
+/** A link to `url` that opens a new tab, saying `text` (`label` to screen readers); null when
+ * `url` isn't a web address. */
+function repoLessonsLink(url, text, label) {
+  return /^https?:\/\//i.test(url ?? "") ? externalLink(url, text, label) : null;
+}
+
+/** Lesson `lesson` of repository `slug` as the dialog lists it: its text, then its evidence and
+ * when it was kept, and for a rejected one where and why. */
+function repoLessonItem(lesson, slug) {
+  const evidence = (lesson.evidence ?? []).flatMap((cited, i) => [i ? "; " : "Evidence: ", ...repoLessonEvidence(cited)]);
+  const kept = `Kept ${stamp(lesson.at_unix * 1000)}.`;
+  return el("li", { class: "repo-lesson" },
+    el("p", { class: "repo-lesson-text", text: lesson.text }),
+    el("p", { class: "muted small" }, ...(evidence.length ? [...evidence, `. ${kept}`] : [kept])),
+    lesson.state === "rejected" ? el("p", { class: "muted small" }, ...repoLessonRejected(lesson, slug)) : null);
+}
+
+/** A piece of a lesson's evidence in words: its pull request, its round (ci-1: the first CI-fix
+ * round; review-1: the first review round; check-1: the first check a step fixed between its
+ * attempts) and its commit's first 10 characters, the whole commit in their tooltip. */
+function repoLessonEvidence(cited) {
+  const [, kind, n] = /^(ci|review|check)-(\d+)$/.exec(cited.round ?? "") ?? [];
+  const round = kind === "ci" ? `CI-fix round ${n}`
+    : kind === "review" ? `review round ${n}`
+    : kind === "check" ? `check ${n} fixed between attempts`
+    : `round ${cited.round}`;
+  const said = `#${cited.pull_request} ${round}`;
+  if (!cited.commit) return [said];
+  return [`${said}, commit `, el("span", { class: "mono", title: cited.commit, text: cited.commit.slice(0, 10) })];
+}
+
+/** Where and why `lesson` of repository `slug` was rejected: its lessons pull request, linked. */
+function repoLessonRejected(lesson, slug) {
+  const why = lesson.why ? `: ${lesson.why}.` : ".";
+  const number = /\/pull\/(\d+)\/?$/.exec(lesson.pull_request ?? "")?.[1];
+  const link = number ? repoLessonsLink(lesson.pull_request, `#${number}`, `Pull request #${number} of ${slug} on GitHub`) : null;
+  return link ? ["Rejected in ", link, why] : [`Rejected${why}`];
+}
+
+/** What the dialog says while the repository (`shown`) has no lessons. */
+function repoLessonsEmpty(shown) {
+  if (!shown.on) return "No lessons. Turn development lessons on for your model to learn from this repository's merged pull requests.";
+  if (!shown.skills) return "No lessons yet.";
+  return "No lessons yet. Once one of this repository's pull requests merges after a CI-fix or review round, or a check fixed between attempts, your model keeps what it teaches here, with its evidence.";
+}
+
+/** Turns development lessons on or off for the dialog's repository, as its switch asks. The
+ * switch says "Saving…" meanwhile; a refusal shows under it in the server's words, the switch
+ * staying as it was. */
+async function switchRepoLessons() {
+  const { repo: r, shown } = repoLessons;
+  if (!r || !shown || repoLessons.loading || repoLessons.saving.has(r.name)) return;
+  repoLessons.saving.add(r.name);
+  $("#repo-lessons-error").textContent = "";
+  syncRepoLessonsSwitch();
+  try {
+    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ on: !shown.on }) });
+    if (repoLessonsShows(r)) {
+      // A load that started before the switch saved would show it as it was.
+      repoLessons.seq += 1;
+      repoLessons.loading = false;
+      renderRepoLessons(answer);
+    }
+  } catch (err) {
+    if (repoLessonsShows(r)) $("#repo-lessons-error").textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    repoLessons.saving.delete(r.name);
+    syncRepoLessonsSwitch();
+    // Disabled while it saved, the switch may have lost the focus.
+    if (repoLessonsShows(r) && !$("#repo-lessons-dialog").contains(document.activeElement)) $("#repo-lessons-on").focus();
+  }
+}
+
+function initRepoLessons() {
+  $("#repo-lessons-on").addEventListener("click", switchRepoLessons);
+  $("#repo-lessons-close").addEventListener("click", () => $("#repo-lessons-dialog").close());
+  // Back to the button that opened it, drawn again by then if the card was: found by its folder.
+  $("#repo-lessons-dialog").addEventListener("close", () => {
+    const name = repoLessons.repo?.name ?? "";
+    const back = repoLessons.opener?.isConnected ? repoLessons.opener
+      : document.querySelector(`#github [data-repo-lessons="${CSS.escape(name)}"]`) ?? $("#link-repo-btn");
+    repoLessons.opener = null;
     back?.focus();
   });
 }

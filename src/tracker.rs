@@ -143,8 +143,8 @@ pub use settling::{
 use tracking::holds_m365;
 pub use tracking::{PauseNotice, Tracking, resume, start, take_up};
 
-#[cfg(doc)]
-use comments::scrub;
+// Development lessons go on GitHub too, in a lessons pull request.
+pub(crate) use comments::scrub;
 #[cfg(doc)]
 use tracking::follow;
 

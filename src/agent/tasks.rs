@@ -1574,6 +1574,9 @@ Your task:
             }
         };
         let mut results = Vec::<CheckResult>::new();
+        // The checks an attempt failed, until a later one passes them: development facts for a
+        // plan's boss (#1550).
+        let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
         let mut perf_reports = Vec::<crate::perf::PerfReport>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
         let mut check_comparisons = CheckComparisons::new();
@@ -1911,6 +1914,11 @@ Your task:
                         check: result.into(),
                     },
                 );
+            }
+            if origin.is_some_and(|origin| origin.run.is_some()) {
+                for fact in fixed_checks.after(used, &results, worktree.as_ref()).await {
+                    self.send_progress(id, task_id, fact.progress());
+                }
             }
             // The next attempt's deps says what changed since this one passed. The model's next
             // run updates Cargo.lock first only after a manifest changes from what it is now.

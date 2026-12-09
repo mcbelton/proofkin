@@ -2720,6 +2720,24 @@
     </form>
   </dialog>
 
+  <dialog id="repo-lessons-dialog" class="wide" aria-labelledby="repo-lessons-h">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="repo-lessons-h">Development lessons</h2>
+        <span class="head-actions"><button type="button" class="btn small" id="repo-lessons-close">Close</button></span>
+      </div>
+      <p class="muted small">Lessons your model drew from this repository's merged pull requests: what would have prevented a failed check or a review comment. Each cites its evidence: the pull request, the round and that round's commit. Nothing applies them: once 5 wait, or one has waited a week, the boss opens one pull request that adds them to the repository's development skill, for you to review, edit and merge.</p>
+      <div class="merge-part">
+        <button type="button" role="switch" class="merge-switch" id="repo-lessons-on" aria-checked="false" aria-describedby="repo-lessons-on-state repo-lessons-on-why repo-lessons-on-hint" disabled>Development lessons</button>
+        <p class="small merge-state" id="repo-lessons-on-state" aria-live="polite"></p>
+        <p class="small merge-state" id="repo-lessons-on-why"></p>
+        <p class="muted small" id="repo-lessons-on-hint">On: once one of its pull requests merges, your model reads what had to be fixed in it (its CI-fix and review rounds, and checks fixed between attempts, redacted) and keeps the lessons here. The repository gets them only by a pull request you merge. Off: its merged pull requests aren't gathered or sent to a model, and nothing is proposed. The lessons kept stay.</p>
+        <p class="form-error" id="repo-lessons-error" role="alert"></p>
+      </div>
+      <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
+    </div>
+  </dialog>
+
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
     <form method="dialog" id="tracker-form" novalidate>
       <h2 id="tracker-dialog-h">Track plan runs on GitHub</h2>

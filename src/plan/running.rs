@@ -199,6 +199,15 @@ impl ReadyRun {
             |line| eprintln!("{line}"),
         )
         .await;
+        crate::repo_lessons::finish(
+            agent.local_executor(),
+            &self.profile,
+            &self.ready,
+            &ctx.lessons,
+            &run,
+            |line| eprintln!("{line}"),
+        )
+        .await;
         run
     }
 }
@@ -2611,6 +2620,8 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Progress(id, mut progress) => {
+                // A development fact goes to the run's lessons, never on the step's card.
+                ctx.lessons.observe(&id, &mut progress);
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }

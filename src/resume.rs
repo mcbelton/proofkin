@@ -1664,18 +1664,31 @@ impl ReadyResume {
             &states,
             &run.id,
         );
-        // Ctrl+C after the run is saved needn't wait for its retrospective.
+        // Ctrl+C after the run is saved needn't wait for its retrospective or its development
+        // lessons.
         tokio::select! {
             biased;
             _ = ctx.cancellation.cancelled() => {},
-            _ = crate::retro::finish(
-                agent.local_executor(),
-                &self.profile,
-                &self.ready,
-                &ctx.retro,
-                &mut run,
-                |line| eprintln!("{line}"),
-            ) => {},
+            _ = async {
+                crate::retro::finish(
+                    agent.local_executor(),
+                    &self.profile,
+                    &self.ready,
+                    &ctx.retro,
+                    &mut run,
+                    |line| eprintln!("{line}"),
+                )
+                .await;
+                crate::repo_lessons::finish(
+                    agent.local_executor(),
+                    &self.profile,
+                    &self.ready,
+                    &ctx.lessons,
+                    &run,
+                    |line| eprintln!("{line}"),
+                )
+                .await;
+            } => {},
         }
         run
     }

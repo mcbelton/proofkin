@@ -1470,6 +1470,9 @@ pub struct RunContext {
     pub notices: Option<Arc<Notifier>>,
     /// Output-free facts for a retrospective once the run ends.
     pub retro: crate::retro::Trace,
+    /// The development facts its steps' peers told, for development lessons from its merged
+    /// pull requests once the run ends (see [`crate::repo_lessons`]).
+    pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).

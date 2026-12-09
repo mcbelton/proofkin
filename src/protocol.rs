@@ -1508,6 +1508,12 @@ pub struct Progress {
     /// retrospective. Sent with the round's progress only, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_round: Option<crate::retro::PullRound>,
+    /// A development fact for the boss's development lessons (#1550): a pull request step's
+    /// CI-fix or review round that pushed a fix, or a check a later attempt of a step fixed.
+    /// Sent with that progress only, never kept for a reconnect; the boss takes it off before
+    /// the step's card shows the progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lesson_fact: Option<Box<crate::repo_lessons::Observed>>,
     /// For a ready pull request step: its place in the boss's merge queue for its
     /// repository, e.g. "2nd in the merge queue for acme/app, after #5". Set by the boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
