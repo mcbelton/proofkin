@@ -271,28 +271,44 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     );
 }
 
-/// Issue #1696: once the Windows tests pass on main again (a push, the nightly run or one by
-/// hand), close-failure-issue comments on the issue report-failure opened, linking the passing
-/// run and its commit, and closes it as completed. Runs for a pull request, which ci.yml calls
-/// or the `windows` label starts, and runs on other branches never close it.
-#[test]
-fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
-    let windows = workflow("windows.yml");
-    let report = job(&windows, "report-failure");
-    let close = job(&windows, "close-failure-issue");
+/// The issue lookup in a job's script: the open issue titled exactly `$title`.
+fn issue_lookup(job: &str) -> &str {
+    let start = job
+        .find("issue=$(gh issue list")
+        .unwrap_or_else(|| panic!("an issue lookup in {job}"));
+    let end = job[start..]
+        .find(" | .number')\n")
+        .unwrap_or_else(|| panic!("the lookup's end in {job}"));
+    &job[start..start + end + " | .number')".len()]
+}
 
-    // Only after the Windows tests passed on main: a pull request's runs, called from ci.yml
-    // or not, have its event and its merge ref (refs/pull/<n>/merge).
-    assert!(close.contains("\n    needs: test-windows\n"), "{close}");
+/// A workflow's close-failure-issue job: once the job `needs` passes on main (a push, the
+/// nightly run or one by hand), it comments on the issue `title` that report-failure opened,
+/// linking the passing run and its commit, and closes it as completed. Runs for a pull
+/// request and runs on other branches never close it.
+fn assert_a_pass_on_main_closes_the_failure_issue(
+    workflow: &str,
+    needs: &str,
+    group: &str,
+    title: &str,
+) {
+    let report = job(workflow, "report-failure");
+    let close = job(workflow, "close-failure-issue");
+
+    // Only after the job passed on main: a pull request's runs have its event and its merge
+    // ref (refs/pull/<n>/merge).
+    assert!(
+        close.contains(&format!("\n    needs: {needs}\n")),
+        "{close}"
+    );
     assert_eq!(
         job_block(close, "if").join(" "),
         "success() && github.ref == 'refs/heads/main' && (github.event_name == 'push' \
          || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
     );
 
-    // Only issues: write, which ci.yml's windows job grants (the test above checks it grants
-    // what each job asks for), and no checkout. report-failure's concurrency group: the two
-    // jobs never change the issue at once.
+    // Only issues: write and no checkout. report-failure's concurrency group: the two jobs
+    // never change the issue at once.
     assert_eq!(
         job_block(close, "permissions"),
         ["issues: write"],
@@ -301,34 +317,26 @@ fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
     assert!(!close.contains("actions/checkout"), "{close}");
     for job in [report, close] {
         assert!(
-            job.contains("\n    concurrency: windows-failure-issue\n"),
+            job.contains(&format!("\n    concurrency: {group}\n")),
             "{job}"
         );
     }
 
     // It finds the issue as report-failure does: open, and titled exactly so.
-    fn lookup(job: &str) -> &str {
-        let start = job
-            .find("issue=$(gh issue list")
-            .unwrap_or_else(|| panic!("an issue lookup in {job}"));
-        let end = job[start..]
-            .find(" | .number')\n")
-            .unwrap_or_else(|| panic!("the lookup's end in {job}"));
-        &job[start..start + end + " | .number')".len()]
-    }
-    assert_eq!(lookup(close), lookup(report));
+    let lookup = issue_lookup(close);
+    assert_eq!(lookup, issue_lookup(report));
     for part in ["--state open", "select(.title == $title)"] {
-        assert!(lookup(close).contains(part), "{part:?} in {close}");
+        assert!(lookup.contains(part), "{part:?} in {close}");
     }
     for job in [report, close] {
         assert!(
-            job.contains("\n          title='Windows CI is failing on main'\n"),
+            job.contains(&format!("\n          title='{title}'\n")),
             "{job}"
         );
     }
 
     // With none open it says so and stops, right after the lookup: it changes nothing.
-    let after = &close[close.find(lookup(close)).unwrap() + lookup(close).len()..];
+    let after = &close[close.find(lookup).unwrap() + lookup.len()..];
     let (none_open, rest) = after
         .strip_prefix("\n          if [[ -z \"$issue\" ]]; then\n")
         .and_then(|block| block.split_once("\n          fi\n"))
@@ -370,6 +378,142 @@ fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
             "gh issue close \"$issue\" --repo \"$GITHUB_REPOSITORY\" --reason completed",
         ],
         "{close}"
+    );
+}
+
+/// Issue #1696: once the Windows tests pass on main again, close-failure-issue closes the
+/// issue report-failure opened. Runs for a pull request, which ci.yml calls or the `windows`
+/// label starts, and runs on other branches never close it.
+#[test]
+fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
+    // Its only permission, issues: write, is one ci.yml's windows job grants (the test above
+    // checks it grants what each job asks for).
+    assert_a_pass_on_main_closes_the_failure_issue(
+        &workflow("windows.yml"),
+        "test-windows",
+        "windows-failure-issue",
+        "Windows CI is failing on main",
+    );
+}
+
+/// Issue #1753: the UX check runs on every commit on main, whatever it changes (a release
+/// waits for it on its commit), nightly and by hand, as well as for pull requests that change
+/// the UI or the check.
+#[test]
+fn the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_requests() {
+    let ux = workflow("ux.yml");
+    let header = workflow_header(&ux);
+    let on = &header[header.find("\non:\n").expect("triggers") + 1..];
+    let on = &on[..on.find("\n\n").unwrap_or(on.len())];
+
+    // A push to main with no paths filter, and a daily schedule, as windows.yml has.
+    let (_, push) = on
+        .split_once("\n  push:\n")
+        .unwrap_or_else(|| panic!("a push trigger in {on}"));
+    let push: Vec<&str> = push
+        .lines()
+        .take_while(|line| line.starts_with("    "))
+        .collect();
+    assert_eq!(push, ["    branches: [main]"], "{on}");
+    assert!(
+        on.contains("\n  schedule:\n    - cron: '0 4 * * *'\n"),
+        "{on}"
+    );
+    assert!(on.contains("\n  workflow_dispatch:"), "{on}");
+
+    // Pull requests keep their paths: the UI, its server, the test peers and the check.
+    let (_, pull) = on
+        .split_once("\n  pull_request:\n    paths:\n")
+        .unwrap_or_else(|| panic!("pull_request paths in {on}"));
+    let paths: Vec<&str> = pull
+        .lines()
+        .map_while(|line| line.strip_prefix("      - "))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "'ui/**'",
+            "'src/ui*'",
+            "'src/ui*/**'",
+            "'src/test_peers.rs'",
+            "'e2e/**'",
+            ".github/workflows/ux.yml",
+        ],
+        "{on}"
+    );
+
+    // Only a pull request's push cancels its run in progress: every commit on main finishes.
+    assert!(
+        header.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+        "{header}"
+    );
+}
+
+/// Issue #1753: a UX check failure on main (never on a pull request) opens the issue "UX
+/// check is failing on main" with a link to the failed run, or comments on it if it is open,
+/// as windows.yml's report-failure does; the next pass on main closes it.
+#[test]
+fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
+    let ux = workflow("ux.yml");
+    let windows = workflow("windows.yml");
+    let report = job(&ux, "report-failure");
+    let windows_report = job(&windows, "report-failure");
+
+    // After the UX check failed, on main or the nightly run: a pull request's run has its
+    // merge ref (refs/pull/<n>/merge), so it never opens the issue. windows.yml's condition.
+    assert!(report.contains("\n    needs: ux\n"), "{report}");
+    let condition = "\n    if: failure() && (github.ref == 'refs/heads/main' \
+                     || github.event_name == 'schedule')\n";
+    assert!(report.contains(condition), "{report}");
+    assert!(windows_report.contains(condition), "{windows_report}");
+    assert_eq!(
+        job_block(report, "permissions"),
+        ["issues: write"],
+        "{report}"
+    );
+    assert!(!report.contains("actions/checkout"), "{report}");
+
+    // The issue's body links the failed run and its commit.
+    for url in [
+        "run_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\"",
+        "commit_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA\"",
+    ] {
+        assert!(report.contains(url), "{url:?} in {report}");
+    }
+    let body: String = report
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("body"))
+        .collect();
+    for link in ["]($run_url)", "]($commit_url)"] {
+        assert!(body.contains(link), "the issue links {link:?}: {body}");
+    }
+
+    // It finds the open issue as windows.yml does, comments on it, or opens one if none is.
+    let lookup = issue_lookup(report);
+    assert_eq!(lookup, issue_lookup(windows_report));
+    let after = &report[report.find(lookup).unwrap() + lookup.len()..];
+    let changes: Vec<&str> = after
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "if [[ -n \"$issue\" ]]; then",
+            "gh issue comment \"$issue\" --repo \"$GITHUB_REPOSITORY\" --body \"$body\"",
+            "else",
+            "gh issue create --repo \"$GITHUB_REPOSITORY\" --title \"$title\" --body \"$body\"",
+            "fi",
+        ],
+        "{report}"
+    );
+
+    assert_a_pass_on_main_closes_the_failure_issue(
+        &ux,
+        "ux",
+        "ux-failure-issue",
+        "UX check is failing on main",
     );
 }
 

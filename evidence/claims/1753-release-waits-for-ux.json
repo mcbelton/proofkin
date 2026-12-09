@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-WAITS-FOR-UX-1753",
+      "area": "evidence",
+      "claim": "Publishing a release (proofkin release publish, and the Develop lead's release_publish) tags a commit only once its CI is green (GitHub's combined check status, which holds it for a failed or unfinished check run such as the Windows tests' or ux's) and, when the commit has .github/workflows/ux.yml, the latest ux run on that commit passed. A commit with no ux run is held with \"ux has no run on commit <short sha> of <branch>: a release waits for the UX check (.github/workflows/ux.yml) to pass on its commit. Nothing was tagged\"; a failed ux check run holds it as a failed Windows one does, and a latest ux run that failed or hasn't finished holds it with its state and link. Nothing is tagged then, and the lead hears why; a commit where CI, the Windows tests and ux all passed is tagged and published (issue #1753).",
+      "tests": [
+        "lib::release_publish::publish_goes_ahead_once_ci_the_windows_tests_and_ux_all_passed_on_the_commit",
+        "lib::release_publish::publish_holds_a_commit_whose_ux_run_is_missing_or_failed_and_tags_nothing",
+        "lib::ui::develop::a_release_publish_whose_commit_has_no_ux_run_tags_nothing_and_tells_the_lead"
+      ]
+    }
+  ]
+}

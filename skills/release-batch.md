@@ -18,8 +18,10 @@ first gate that fails, and say why.
 3. **Bump.** Change only the project's version lines (its manifests and the lockfile's own
    entry) to the version the owner accepted. Its pull request merges once CI is green.
 4. **Tag.** `proofkin release publish vX.Y.Z --notes FILE` tags the bump's merge commit on
-   the default branch. It does so only when the tag doesn't exist and that commit's CI is
-   green. Never move or reuse a tag.
+   the default branch. It does so only when the tag doesn't exist, that commit's CI is
+   green, and, when the commit has the UX check (`.github/workflows/ux.yml`), its latest
+   run on that commit passed: a commit with no ux run isn't tagged. Never move or reuse a
+   tag.
 5. **Verify the assets.** The tag's release workflow builds the assets. Every asset matches
    `SHA256SUMS`, every platform's archive is there, and the release shows as Latest. If
    something fails after the tag, stop: the tag stays, and a person finishes the release.

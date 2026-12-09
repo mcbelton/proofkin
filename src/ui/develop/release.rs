@@ -2,9 +2,10 @@
 //! saves the notes since the last release (`release_notes`), runs the version bump's plan
 //! from the release playbook (`release_bump`: the notes and version for the owner's sign-off,
 //! then the bump's pull request), publishes the release once the bump merged with main's CI
-//! green (`release_publish`: tags the merge commit, waits for `release.yml` and publishes the
-//! notes as the latest release) and upgrades the peers (`upgrade_peers`, through the peer
-//! upgrade), keeping the batch's live checks until they run the release (see [`after`]).
+//! green and the UX check passed on it (`release_publish`: tags the merge commit, waits for
+//! `release.yml` and publishes the notes as the latest release) and upgrades the peers
+//! (`upgrade_peers`, through the peer upgrade), keeping the batch's live checks until they run
+//! the release (see [`after`]).
 //!
 //! Each always asks the owner first, even in a session that lets the lead act on its own.
 
@@ -656,8 +657,9 @@ pub(super) fn tools() -> Vec<Value> {
                  default branch's head (the bump's merge commit) as the version, wait for the \
                  release workflow to build the assets, check them against SHA256SUMS and \
                  publish the notes as the latest release. Nothing is tagged when the tag \
-                 exists or CI isn't green. It runs in the background: you hear how it went. \
-                 {always}"
+                 exists, CI isn't green, or the commit has the UX check (ux.yml) and its run \
+                 on the commit is missing or didn't pass. It runs in the background: you hear \
+                 how it went. {always}"
             ),
             "inputSchema": {
                 "type": "object",

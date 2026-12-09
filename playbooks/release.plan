@@ -3,7 +3,8 @@
 // request that bumps the version (its version lines only), merged once its CI passes (with
 // automatic merges on: proofkin plans merge auto). Save the list first, as knowledge:
 //   proofkin release notes --profile P | proofkin kb add release-changes - --profile P
-// Once the bump merged with its CI green, publish the release with the accepted notes:
+// Once the bump merged with its CI green and the UX check (ux.yml, when the repository has it)
+// passed on the merge commit, publish the release with the accepted notes:
 //   proofkin release publish vX.Y.Z --notes notes.md --profile P
 // Vars: peer, folder (the peer's clone of the repository, taking pull request steps),
 //       list (the knowledge topic with the list), build, approver
