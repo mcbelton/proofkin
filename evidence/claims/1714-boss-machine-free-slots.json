@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "BOSS-MACHINE-SLOTS-1714",
+      "area": "squads",
+      "claim": "A squad or #any step prefers members off the boss's own machine only among members that can start it now: a member with a free task slot whose machine is under its task budget (a machine without one is under it) (issue #1714). While no member elsewhere can start it now and one on the boss's machine can, its machine also above its floors, its folder for the step free and its tools able to pass the step's checks, it goes to one there that can, rather than queue behind the work of full members elsewhere, even when their queues are full; its card says why, naming each member elsewhere (on office (the boss's machine): no member elsewhere has a free slot (devbox 2 of 2, devbox2's machine 3 of 3)). A check of another step's work still goes to a member other than the one that did that work first (#1671), its card saying so too. While a member elsewhere can start it now, or no member can, it goes off the boss's machine as before, and with work kept off that machine (proofkin machine work off) it never goes there.",
+      "tests": [
+        "lib::plan::placement::a_squad_step_goes_to_the_boss_machine_while_no_member_elsewhere_has_a_free_slot",
+        "lib::plan::placement::a_squad_step_goes_elsewhere_while_a_member_there_has_a_free_slot",
+        "lib::plan::placement::a_squad_step_goes_elsewhere_while_no_member_can_start_it_now",
+        "lib::plan::placement::with_work_off_a_squad_step_never_goes_to_the_boss_machine_for_a_free_slot"
+      ]
+    }
+  ]
+}
