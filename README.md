@@ -2662,7 +2662,9 @@ below:
   checks run on them again*), and so does the round's report on the pull request. If the
   changes don't apply there, or the pull request's head moved, the round starts over. The
   boss waits up to a minute for the peer it stops to answer. A peer on an older release
-  doesn't hand its round on, or starts it over.
+  doesn't hand its round on, or starts it over. A round waiting to try again after its model
+  timed out hands on the work it kept for that try the same way
+  ([#1677](docs/troubleshooting.md#when-a-rounds-model-times-out)).
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
   (`note` of the step's state in its `run.json`).
@@ -4625,11 +4627,20 @@ ship after ok pr @alice:shop
   `auto` that left none to CI, in a repository whose conventions don't say `checks: ci`), the
   prompts say none of this, and a review round runs the checks and the tests its fix touches.
 - A check that times out or runs out of disk space or memory, or a model that runs out of
-  time, doesn't spend a conflict, CI or review attempt. The step says when and why it
-  will try again: after 10 minutes, then after 30 more minutes if the machine stops it
-  again. After three machine stops on the same fetched base, head or review round, it
-  leaves that work to a person. Checks that found a problem and conflict markers left
-  in the files still count as failed attempts.
+  time on a round's last attempt, doesn't spend a conflict, CI or review attempt. The step
+  says when and why it will try again: after 10 minutes, then after 30 more minutes if the
+  machine stops it again. After three machine stops on the same fetched base, head or
+  review round, it leaves that work to a person. Checks that found a problem and conflict
+  markers left in the files still count as failed attempts.
+- A round whose model run hits its 60-minute limit keeps its work (#1677). With attempts
+  left, its next attempt goes on in the same worktree, told what the last run changed, the
+  checks it ran and its last notes, and the step's card says how far it got (`… going on
+  from its last run's 14 changed files (it timed out after 60 minutes)`). On its last
+  attempt, it waits to try again as above, and a review round or CI fix hands what it
+  changed and hadn't committed to that try, as a moved round does: the next try applies it
+  and its model goes on from it (`the model timed out after 60 minutes; the next try goes on
+  from its 14 changed files`). A run that changed nothing, and a conflict update, start over
+  ([more](docs/troubleshooting.md#when-a-rounds-model-times-out)).
 - A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
   handshake timeout, a connection reset or refused, a timeout, a host name that doesn't
   resolve, HTTP 502, 503 or 504, or a secondary rate limit. It tries up to three more

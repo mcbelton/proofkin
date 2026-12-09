@@ -8,7 +8,7 @@ use iroh::EndpointId;
 
 use super::moved_rounds::{Answer, Handed};
 use super::tasks::with_task_notes;
-use super::{Inner, workspace};
+use super::{Inner, PullAsks, workspace};
 use crate::authorship;
 use crate::evidence::{
     CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind,
@@ -2315,53 +2315,81 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
         }
-        // The work the peer the step moved from handed on for this round (#1600): without its
-        // model's answer, this round's model goes on from what it changed.
+        // The work the peer the step moved from handed on for this round (#1600), or that this
+        // peer's last try of it kept when the machine stopped it (#1677): without its model's
+        // answer, this round's model goes on from what it changed.
         let mut handed = handed;
-        let handed_from = handed.as_ref().map(|handed| handed.from.clone());
+        let handed_note = handed.as_ref().map(|handed| match &handed.stopped {
+            Some(why) => format!(" It went on with the work its last try kept when {why}."),
+            None => format!(
+                " It went on with the work {} handed on when the step moved here.",
+                handed.from
+            ),
+        });
         if let Some(Handed {
             from,
+            stopped,
             answer: None,
             changes,
         }) = &handed
         {
-            let why = format!(
-                "the step moved here from {from}, which stopped this round while its model \
-                 worked; what it had changed is applied in your folder"
-            );
+            let why = match stopped {
+                Some(why) => format!(
+                    "this round's last try stopped because {why}; what its model had changed is \
+                     applied in your folder"
+                ),
+                None => format!(
+                    "the step moved here from {from}, which stopped this round while its model \
+                     worked; what it had changed is applied in your folder"
+                ),
+            };
             task.prompt =
                 crate::evidence::resume_prompt(&asked, &why, changes.as_deref(), &[], &[]);
         }
-        // Where a review round or CI fix records its model's answer, for a move (#1600).
+        // Where a review round or CI fix records its model's answer, for a move (#1600), and
+        // keeps its work for its next try when the machine stops it (#1677).
         let here = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_))
             .then(|| self.pull_asks(id, task_id))
             .flatten();
+        // A review round or CI fix counts the files its model changed when it times out: the
+        // work its next run or try goes on from.
+        let counts_files = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_));
+        // How far the last run got, when it timed out and the next run goes on (#1677).
+        let mut resumed: Option<String> = None;
         let work = async {
             for used in first..=attempts {
                 if let Some(here) = &here {
                     here.round_answered(None);
                 }
+                let doing = match resumed.take() {
+                    Some(resumed) => format!("the model is {action}, {resumed}"),
+                    None => format!("the model is {action}"),
+                };
                 let progress = Progress {
                     attempt: Some(used),
                     attempts: Some(attempts),
                     ..Progress::new(
                         Phase::Running,
-                        format!("{round} · attempt {used} of {attempts}: the model is {action}"),
+                        format!("{round} · attempt {used} of {attempts}: {doing}"),
                     )
                 };
                 let answered = handed.as_mut().and_then(|handed| {
                     let answer = handed.answer.take()?;
-                    Some((handed.from.clone(), answer))
+                    let whose = match &handed.stopped {
+                        Some(_) => "its last try kept".to_owned(),
+                        None => format!("{} handed on", handed.from),
+                    };
+                    Some((whose, answer))
                 });
-                let (ran, by) = if let Some((from, answer)) = answered {
+                let (ran, by) = if let Some((whose, answer)) = answered {
                     // Its checks run again on the work handed on, without the model.
                     self.send_progress(
                         id,
                         task_id,
                         Progress {
                             text: format!(
-                                "{round} · attempt {used} of {attempts}: checking the work {from} \
-                                 handed on, without running the model again"
+                                "{round} · attempt {used} of {attempts}: checking the work \
+                                 {whose}, without running the model again"
                             ),
                             ..progress.clone()
                         },
@@ -2371,6 +2399,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 } else {
                     self.send_progress(id, task_id, progress.clone());
                     let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
+                    let started = std::time::Instant::now();
                     let ran = if let Some(activity) = &activity {
                         activity
                             .during(
@@ -2392,27 +2421,51 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     };
                     let ran = match ran {
                         Ok(ran) => ran,
+                        // Its work so far is kept (#1677): its next run goes on from it, or,
+                        // with no attempts left, the round's next try.
                         Err(error)
                             if error.is::<crate::llm::ModelTimeout>()
                                 || error.is::<tokio::time::error::Elapsed>() =>
                         {
-                            return Err(
-                                MachineStop(format!("the model timed out: {error:#}")).into()
+                            let took = took_words(started.elapsed());
+                            let files = left_count(wt, counts_files).await;
+                            let why = format!("the model timed out after {took}");
+                            if used == attempts {
+                                let stop = kept_for_next_try(here.as_deref(), &why, files);
+                                return Err(MachineStop(stop).into());
+                            }
+                            retry.failures.push(MODEL_UNFINISHED.to_owned());
+                            resumed = Some(match files {
+                                Some(0) => format!(
+                                    "after its last run timed out after {took}, having changed \
+                                     nothing"
+                                ),
+                                Some(n) => format!(
+                                    "going on from its last run's {} (it timed out after {took})",
+                                    files_words(n)
+                                ),
+                                None => format!(
+                                    "going on from where its last run stopped (it timed out \
+                                     after {took})"
+                                ),
+                            });
+                            let changes = self.round_changes(wt, task_id).await;
+                            let (checks, notes) = activity
+                                .as_ref()
+                                .map_or_else(Default::default, ActivityReporter::handoff);
+                            task.prompt = crate::evidence::resume_prompt(
+                                &asked,
+                                &why,
+                                changes.as_deref(),
+                                &checks,
+                                &notes,
                             );
+                            continue;
                         }
                         Err(error) if used < attempts => {
                             retry.failures.push(MODEL_UNFINISHED.to_owned());
                             let changes = if activity.is_some() {
-                                match wt.diff_stat().await {
-                                    Ok(stat) => Some(stat),
-                                    Err(error) => {
-                                        eprintln!(
-                                            "{}: could not summarize the worktree for task {task_id}: {error:#}",
-                                            self.name
-                                        );
-                                        None
-                                    }
-                                }
+                                self.round_changes(wt, task_id).await
                             } else {
                                 None
                             };
@@ -2656,10 +2709,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     |model| format!("{} ({by})", conflicts_named(&[model])),
                 );
                 let mut details = format!("Model: {model}.");
-                if let Some(from) = &handed_from {
-                    details += &format!(
-                        " It went on with the work {from} handed on when the step moved here."
-                    );
+                if let Some(note) = &handed_note {
+                    details += note;
                 }
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
@@ -2704,16 +2755,87 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             unreachable!("both attempts return or retry")
         };
         if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
-            tokio::time::timeout(Duration::from_secs(limit), work)
-                .await
-                .map_err(|_| {
-                    MachineStop(format!(
-                        "the model's {label} task reached the agent's time limit"
-                    ))
-                })?
+            match tokio::time::timeout(Duration::from_secs(limit), work).await {
+                Ok(done) => done,
+                Err(_) => {
+                    let why = format!("the model's {label} task reached the agent's time limit");
+                    let files = left_count(wt, counts_files).await;
+                    Err(MachineStop(kept_for_next_try(here.as_deref(), &why, files)).into())
+                }
+            }
         } else {
             work.await
         }
+    }
+
+    /// What `wt` changed so far, for the prompt of a model that goes on from it: none when
+    /// that can't be read.
+    async fn round_changes(&self, wt: &Worktree, task_id: u64) -> Option<String> {
+        match wt.diff_stat().await {
+            Ok(stat) => Some(stat),
+            Err(error) => {
+                eprintln!(
+                    "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                    self.name
+                );
+                None
+            }
+        }
+    }
+}
+
+/// How many files a review round's or CI fix's model changed in `wt` so far, as its work would
+/// be handed on (#1677): none for another round (`counts` false), or when that can't be read.
+async fn left_count(wt: &Worktree, counts: bool) -> Option<usize> {
+    if !counts {
+        return None;
+    }
+    match wt.left_files().await {
+        Ok(files) => Some(files.len()),
+        Err(error) => {
+            eprintln!(
+                "could not list what is left in {}: {error:#}",
+                wt.path.display()
+            );
+            None
+        }
+    }
+}
+
+/// How long a model run that timed out took, in words, in the whole minutes (or, under a
+/// minute, seconds) it reached: a run stopped at its 60-minute limit took 60 minutes, not the
+/// 61 that [`crate::pulls::duration_words`], which rounds a wait up, would say.
+fn took_words(took: Duration) -> String {
+    let seconds = took.as_secs();
+    let whole = if seconds < 60 {
+        seconds
+    } else {
+        seconds - seconds % 60
+    };
+    crate::pulls::duration_words(Duration::from_secs(whole))
+}
+
+/// `n` changed files, in words.
+fn files_words(n: usize) -> String {
+    format!("{n} changed file{}", if n == 1 { "" } else { "s" })
+}
+
+/// Why the machine stopped a round's try (`why`), for the step's card, with how far it got
+/// (#1677). A review round or CI fix (`here`) keeps what its model changed, `files` files, for
+/// the round's next try, which goes on from it; the next try of a round that changed nothing,
+/// or of a conflict round, starts over. Unknown `files` (none) keeps whatever is left.
+fn kept_for_next_try(here: Option<&PullAsks>, why: &str, files: Option<usize>) -> String {
+    match (here, files) {
+        (_, Some(0)) => format!("{why}, having changed nothing; the next try starts over"),
+        (Some(here), Some(n)) => {
+            here.keep_round(why);
+            format!("{why}; the next try goes on from its {}", files_words(n))
+        }
+        (Some(here), None) => {
+            here.keep_round(why);
+            format!("{why}; the next try goes on from what it changed")
+        }
+        (None, _) => format!("{why}; the next try starts over"),
     }
 }
 
@@ -3677,5 +3799,414 @@ mod tests {
         drop(wt);
         w1.shutdown().await;
         w2.shutdown().await;
+    }
+
+    /// A model whose first `timeouts` runs each add a line to `a.txt` and a file `b<run>.txt`
+    /// (or, without `edits`, change nothing) and then time out as a Copilot run does at its
+    /// limit, without waiting for it. Its later runs wait for `gate`, if any, then finish the
+    /// fix in `a.txt`. It records each run's prompt and what `a.txt` held when it ran.
+    struct Staller {
+        timeouts: usize,
+        edits: bool,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl Staller {
+        fn new(timeouts: usize, edits: bool, gate: Option<Arc<tokio::sync::Notify>>) -> Self {
+            Self {
+                timeouts,
+                edits,
+                gate,
+                seen: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Staller {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let file = ctx.workspace.join("a.txt");
+            let held = std::fs::read_to_string(&file)?;
+            let run = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((task.prompt.clone(), held.clone()));
+                seen.len()
+            };
+            if run <= self.timeouts {
+                if self.edits {
+                    std::fs::write(&file, format!("{held}run {run}\n"))?;
+                    std::fs::write(ctx.workspace.join(format!("b{run}.txt")), "added\n")?;
+                }
+                return Err(crate::llm::ModelTimeout("timed out after 3600s".to_owned()).into());
+            }
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            std::fs::write(&file, format!("{held}finished\n"))?;
+            Ok(Ran::new("Reason: finished the fix", None))
+        }
+    }
+
+    /// `text` with how long each timed-out run took ([`crate::pulls::duration_words`]) as
+    /// `<time>`: tests don't depend on how fast a run that times out at once ends.
+    fn timeless(text: &str) -> String {
+        const AFTER: &str = "timed out after ";
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(AFTER) {
+            out += &rest[..at + AFTER.len()];
+            rest = &rest[at + AFTER.len()..];
+            let digits = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest = &rest[digits..];
+            for unit in [" seconds", " second", " minutes", " minute"] {
+                if let Some(after) = rest.strip_prefix(unit) {
+                    rest = after;
+                    break;
+                }
+            }
+            out += "<time>";
+        }
+        out + rest
+    }
+
+    /// A peer `w1` that follows pull request 7 with a [`Staller`] model, for a CI fix of
+    /// `CI / build` whose check passes once `a.txt` says the fix finished.
+    struct TimingOut {
+        repo: tempfile::TempDir,
+        _worktrees: tempfile::TempDir,
+        root: PathBuf,
+        head: String,
+        agent: crate::agent::Agent,
+        _events: tokio::sync::mpsc::UnboundedReceiver<crate::agent::Event>,
+        model: Arc<Staller>,
+        requester: EndpointId,
+        asks: Arc<PullAsks>,
+        opened: Opened,
+        share: Share,
+        signed: Evidence,
+        failed: FailedCheck,
+        log: CiLog,
+    }
+
+    const TIMING_OUT_ROUND: &str = "CI fix 1 of 2";
+
+    impl TimingOut {
+        async fn new(model: Staller) -> Self {
+            let repo = crate::worktree::tests::repo().await;
+            let worktrees = tempfile::tempdir().unwrap();
+            let root = worktrees.path().join("app");
+            let head = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+            let model = Arc::new(model);
+            let mut config = crate::agent::tests::local_peer("w1");
+            config.executor = Some(model.clone());
+            let (agent, events) = crate::agent::Agent::bind(config).await.unwrap();
+            let requester = SecretKey::generate().public();
+            let asks = Arc::new(PullAsks::default());
+            let url = "https://github.com/acme/app/pull/7";
+            let pull = crate::pulls::retry::PullRef {
+                number: 7,
+                url: url.to_owned(),
+            };
+            let notify = Arc::new(tokio::sync::Notify::new());
+            agent
+                .inner
+                .served
+                .lock()
+                .unwrap()
+                .pulls
+                .insert((requester, 7), (pull, notify, Arc::clone(&asks)));
+            let opened = Opened {
+                number: 7,
+                url: url.to_owned(),
+                state: "OPEN".to_owned(),
+                existed: true,
+                proof: false,
+            };
+            let command = "git grep -q finished -- a.txt";
+            let mut share = ci_share(&[]);
+            share.path = repo.path().to_owned();
+            share.checks = [("fixed".to_owned(), command.to_owned())].into();
+            let key = SecretKey::generate().public();
+            let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+            signed.checks = vec![CheckResult {
+                name: "fixed".into(),
+                command: command.into(),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                millis: 1,
+                output: String::new(),
+                cost: None,
+            }];
+            Self {
+                repo,
+                _worktrees: worktrees,
+                root,
+                head,
+                agent,
+                _events: events,
+                model,
+                requester,
+                asks,
+                opened,
+                share,
+                signed,
+                failed: FailedCheck::named("CI / build"),
+                log: CiLog::read("fake CI failure", "the failed job's log", 1),
+            }
+        }
+
+        /// A try of the CI fix: its worktree, readied as the round readies it
+        /// ([`Inner::carry_round`]), and what that applied.
+        async fn worktree(&self) -> (Worktree, Option<Handed>) {
+            let mut wt =
+                Worktree::for_pull_request(self.repo.path(), &self.root, "p2p/boss/1", &self.head)
+                    .await
+                    .unwrap();
+            let carried = self
+                .agent
+                .inner
+                .carry_round(
+                    &self.requester,
+                    7,
+                    &self.opened,
+                    TIMING_OUT_ROUND,
+                    &mut wt,
+                    &self.head,
+                    Some("CI / build"),
+                    Vec::new(),
+                )
+                .await;
+            (wt, carried)
+        }
+
+        async fn run(
+            &self,
+            wt: &Worktree,
+            retry: &mut RetryRound,
+            carried: Option<Handed>,
+        ) -> Result<VerifiedPullTask> {
+            self.agent
+                .inner
+                .run_pull_task(
+                    &self.requester,
+                    7,
+                    Access::Full,
+                    &self.share,
+                    wt,
+                    PullTask::Ci(&self.failed, &self.log, None, &self.head),
+                    TIMING_OUT_ROUND,
+                    &self.signed,
+                    retry,
+                    CHECK_TIMEOUT,
+                    carried,
+                )
+                .await
+        }
+
+        /// What the step's card says of the round now.
+        fn card(&self) -> String {
+            let progress = self.agent.inner.last_progress.lock().unwrap();
+            progress
+                .get(&(self.requester, 7))
+                .map(|progress| progress.text.clone())
+                .unwrap_or_default()
+        }
+
+        /// What the step's card says while the round waits for its next try, once the machine
+        /// stopped its try with `error`.
+        fn waiting_card(retry: &mut RetryRound, error: &anyhow::Error) -> String {
+            assert!(
+                retry.put_off(error, crate::pulls::maintenance::RETRY_DELAYS),
+                "{error:#}"
+            );
+            let message = retry.scheduled().message();
+            let (_, why) = message
+                .split_once(" UTC: ")
+                .unwrap_or_else(|| panic!("{message}"));
+            timeless(why)
+        }
+
+        /// What `tree` holds in `path`.
+        fn file_in(&self, tree: &str, path: &str) -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(self.repo.path())
+                .args(["show", &format!("{tree}:{path}")])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        }
+    }
+
+    /// Issue #1677: a CI fix whose model's first run times out doesn't stop for the machine:
+    /// its second run goes on in the same worktree from the first run's edits, told what
+    /// changed, and the step's card says how far the first run got. Once its checks pass, the
+    /// work it commits holds both runs' edits.
+    #[tokio::test]
+    async fn a_round_whose_model_times_out_goes_on_in_its_next_run_from_its_edits() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fx = TimingOut::new(Staller::new(1, true, Some(Arc::clone(&gate)))).await;
+        let (wt, carried) = fx.worktree().await;
+        assert!(carried.is_none());
+        let mut retry = RetryRound::default();
+        let running = fx.run(&wt, &mut retry, carried);
+        // The card while the second run works.
+        let watching = async {
+            loop {
+                let card = fx.card();
+                if card.contains("attempt 2 of 2") {
+                    gate.notify_one();
+                    return card;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (fixed, card) = tokio::join!(running, watching);
+        let fixed = fixed.unwrap();
+        assert_eq!(
+            timeless(&card),
+            "CI fix 1 of 2 · attempt 2 of 2: the model is fixing failed check `CI / build`, \
+             going on from its last run's 2 changed files (it timed out after <time>)"
+        );
+        let seen = fx.model.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].1, "one\nrun 1\n", "the first run's edits were kept");
+        let prompt = timeless(&seen[1].0);
+        assert!(
+            prompt.contains("the model timed out after <time>")
+                && prompt.contains("Files changed in the worktree so far:")
+                && prompt.contains("b1.txt"),
+            "{prompt}"
+        );
+        assert_eq!(retry.failures, [MODEL_UNFINISHED]);
+        assert_eq!(fixed.ci_reason.as_deref(), Some("finished the fix"));
+        assert_eq!(
+            fx.file_in(&fixed.tree, "a.txt"),
+            "one\nrun 1\nfinished\n",
+            "its commit holds both runs' edits"
+        );
+        assert_eq!(fx.file_in(&fixed.tree, "b1.txt"), "added\n");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #1677: a CI fix whose model times out on its last attempt stops for the machine,
+    /// and hands what it changed and hadn't committed to the round's next try, as a moved
+    /// round does (#1600): the step's card says how far it got. The next try applies those
+    /// edits before its model runs, tells its model so, and commits the work once its checks
+    /// pass.
+    #[tokio::test]
+    async fn a_round_that_times_out_on_its_last_attempt_hands_its_edits_to_its_next_try() {
+        let fx = TimingOut::new(Staller::new(2, true, None)).await;
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+            panic!("the try stopped as its model timed out");
+        };
+        assert!(error.is::<MachineStop>(), "{error:#}");
+        // The worktree goes as the try ends, handing on what it left.
+        drop(wt);
+        assert_eq!(
+            TimingOut::waiting_card(&mut retry, &error),
+            "the last try stopped for the machine: the model timed out after <time>; the next \
+             try goes on from its 3 changed files"
+        );
+
+        let (wt, carried) = fx.worktree().await;
+        let carried = carried.expect("the next try goes on with the last try's edits");
+        assert!(carried.answer.is_none());
+        assert_eq!(
+            timeless(&fx.card()),
+            "pull request #7: CI fix 1 of 2: applied what its last try changed and hadn't \
+             committed when the model timed out after <time>; its model goes on from them \
+             (https://github.com/acme/app/pull/7)"
+        );
+        let fixed = fx.run(&wt, &mut retry, Some(carried)).await.unwrap();
+        let seen = fx.model.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[2].1, "one\nrun 1\nrun 2\n",
+            "applied before the model ran"
+        );
+        let prompt = timeless(&seen[2].0);
+        assert!(
+            prompt.contains(
+                "this round's last try stopped because the model timed out after <time>; what \
+                 its model had changed is applied in your folder"
+            ) && prompt.contains("b2.txt"),
+            "{prompt}"
+        );
+        assert!(
+            timeless(&fixed.details)
+                .contains("It went on with the work its last try kept when the model timed out"),
+            "{}",
+            fixed.details
+        );
+        assert_eq!(
+            fx.file_in(&fixed.tree, "a.txt"),
+            "one\nrun 1\nrun 2\nfinished\n"
+        );
+        assert_eq!(fx.file_in(&fixed.tree, "b2.txt"), "added\n");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #1677: a CI fix whose model times out on both attempts without changing anything
+    /// (the CI log saved for it doesn't count) stops for the machine as before, and its card
+    /// says so: its next try starts over from the pull request's head, with nothing applied.
+    #[tokio::test]
+    async fn a_timed_out_round_with_no_edits_retries_from_the_start() {
+        let fx = TimingOut::new(Staller::new(2, false, None)).await;
+        let (wt, _) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run(&wt, &mut retry, None).await else {
+            panic!("the try stopped as its model timed out");
+        };
+        assert!(error.is::<MachineStop>(), "{error:#}");
+        assert_eq!(
+            timeless(&fx.card()),
+            "CI fix 1 of 2 · attempt 2 of 2: the model is fixing failed check `CI / build`, \
+             after its last run timed out after <time>, having changed nothing"
+        );
+        drop(wt);
+        assert!(fx.asks.moved_round().is_none(), "nothing was kept");
+        assert_eq!(
+            TimingOut::waiting_card(&mut retry, &error),
+            "the last try stopped for the machine: the model timed out after <time>, having \
+             changed nothing; the next try starts over"
+        );
+
+        let (wt, carried) = fx.worktree().await;
+        assert!(carried.is_none(), "nothing was kept");
+        fx.run(&wt, &mut retry, None).await.unwrap();
+        let seen = fx.model.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[2].1, "one\n", "the next try started from the head");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #1677: the card says a run stopped at its 60-minute limit timed out after 60
+    /// minutes, though it ended a moment after the limit, and a run under a minute in whole
+    /// seconds.
+    #[test]
+    fn a_timed_out_run_is_said_to_take_the_whole_minutes_it_reached() {
+        assert_eq!(took_words(Duration::from_millis(3_600_400)), "60 minutes");
+        assert_eq!(took_words(Duration::from_secs(3_659)), "60 minutes");
+        assert_eq!(took_words(Duration::from_millis(59_900)), "59 seconds");
     }
 }
