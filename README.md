@@ -4332,8 +4332,9 @@ ship after ok pr @alice:shop
   those files and say to resolve the conflicts by hand. The step
   waits
   for the head or base to change, or for a person to resolve the conflicts. When a running
-  step needs a person after failed conflict resolution, a failed CI fix or review threads
-  it couldn't address, its card offers **Try another round** (and, for review threads,
+  step needs a person after failed conflict resolution, a failed CI fix, failed checks once
+  its rounds are used up (one CI fix per head, below) or review threads it couldn't
+  address, its card offers **Try another round** (and, for review threads,
   **Address review comments**, below). There is no button while
   the model works or while the step is only waiting for checks or a merge. You can also
   run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
@@ -4484,7 +4485,21 @@ ship after ok pr @alice:shop
   re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
   say the re-run was tried. It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
-  failed head. Use `ci=off` (the builder's **Leave
+  failed head. Once the three rounds are used up (#1680), failed checks on the head wait for a
+  person, whatever made the head, a review round's commit included: no CI fix starts by
+  itself. The card says why, with how the rounds were used, which check failed on which
+  commit, and what Retry does, e.g. "waiting for a person: its 3 rounds are used up (review
+  rounds 2, CI fixes 1) and `test` failed on `abc1234`; Retry starts one more CI fix".
+  **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head (here
+  `CI fix 2, asked for`), and the step records it for that head. If that fix fails, the
+  card says "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2,
+  CI fixes 2), and `test` still fails on `abc1234` after the CI fix Retry started", no
+  longer offers **Try another round**, and another Retry on the same head starts no CI fix.
+  A fix whose every try stopped for the machine or GitHub's connection doesn't count: the
+  card offers Retry again.
+  A new head, such as one a person pushes, gets its own Retry. The folder's agent keeps
+  that record only while it runs: after a restart, Retry can start one more CI fix on the
+  head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - **Checks of a maintenance round.** A review round, a conflict resolution and a CI fix
   run the `verify=` checks of the step that made the branch's work. Their owner can name

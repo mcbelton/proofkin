@@ -648,6 +648,9 @@ pub(crate) struct MaintenanceRounds {
     tried: HashSet<String>,
     ci_heads: HashSet<String>,
     pub(crate) ci_retries: HashMap<String, RetryRound>,
+    /// The heads whose CI fix a person's Retry started once the rounds were used up (#1680):
+    /// each gets one.
+    ci_asked: HashSet<String>,
     /// The failed jobs re-run because they failed for GitHub's reasons, by head and job name:
     /// each at most once.
     ci_reruns: HashMap<(String, String), super::ci::CiRerun>,
@@ -703,14 +706,70 @@ impl MaintenanceRounds {
                 && !retry.is_some_and(|r| r.done))
     }
 
+    /// Whether failed checks on `head` wait for a person: a CI fix on it gave up, or the rounds
+    /// are used up, whatever made the head (#1680).
     pub(crate) fn ci_needs_person(&self, head: &str) -> bool {
-        self.ci_retries
-            .get(head)
-            .map_or_else(|| self.ci_heads.contains(head), |retry| retry.needs_person)
+        self.ci_retries.get(head).map_or_else(
+            || self.ci_heads.contains(head) || (self.loaded && self.exhausted()),
+            |retry| retry.needs_person,
+        )
+    }
+
+    /// Whether a person's Retry can start a CI fix on `head`: once the rounds are used up, a
+    /// head gets one (#1680).
+    pub(crate) fn can_ask_ci(&self, head: &str) -> bool {
+        !self.ci_asked.contains(head)
+    }
+
+    /// A person's Retry of the CI fix on `head`, which waits for a person: its record, asked
+    /// for. Once the rounds are used up, it is that head's one (#1680).
+    pub(crate) fn ask_ci(&mut self, head: &str) -> &mut RetryRound {
+        if self.exhausted() {
+            self.ci_asked.insert(head.to_owned());
+        }
+        let retry = self.ci_retries.entry(head.to_owned()).or_default();
+        *retry = RetryRound::requested();
+        retry
+    }
+
+    /// What failed check `check` on `head` waits for, when it waits for a person. Once the
+    /// rounds are used up, it says how they were used and what Retry does, or that a person
+    /// pushes a fix once the head's Retry is used (#1680).
+    pub(crate) fn ci_person_wait(&self, head: &str, check: &str) -> String {
+        if !self.exhausted() {
+            return "a person to fix CI".to_owned();
+        }
+        let short: String = head.chars().take(7).collect();
+        let (reviews, fixes) = (self.ids.len(), self.ci_heads.len());
+        let used = format!(
+            "its {} rounds are used up (review rounds {reviews}, CI fixes {fixes})",
+            reviews + fixes
+        );
+        if self.can_ask_ci(head) {
+            format!(
+                "a person: {used} and `{check}` failed on `{short}`; Retry starts one more CI fix"
+            )
+        } else {
+            format!(
+                "a person to push a fix: {used}, and `{check}` still fails on `{short}` after \
+                 the CI fix Retry started"
+            )
+        }
     }
 
     pub(crate) fn record_ci(&mut self, head: &str) {
         self.ci_heads.insert(head.to_owned());
+    }
+
+    /// The end of a CI fix on `head`: it used one of the rounds, unless every try stopped for
+    /// the machine or GitHub's connection (`stopped`). Such a fix didn't use the head's Retry
+    /// either, so a person can still ask for one (#1680).
+    pub(crate) fn end_ci(&mut self, head: &str, stopped: bool) {
+        if stopped {
+            self.ci_asked.remove(head);
+        } else {
+            self.record_ci(head);
+        }
     }
 
     /// The re-run of failed job `job` on `head`, if there was one.
@@ -1169,6 +1228,97 @@ mod tests {
         for changed in [answered, unmarked, edited, other] {
             assert_eq!(changed.since(&before), Since::Changed, "{changed:?}");
         }
+    }
+
+    /// Issue #1680: once two review rounds and a CI fix used the rounds up, failed checks on a
+    /// head a review round made wait for a person, and say why. A person's Retry starts one
+    /// CI fix there; once it failed, the head waits for a person to push a fix, and another
+    /// Retry starts none. With rounds left, a failed CI fix waits as before, and each Retry
+    /// starts another.
+    #[test]
+    fn once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head() {
+        let (earlier, head) = ("a".repeat(40), "b".repeat(40));
+        let fail = |rounds: &mut MaintenanceRounds, head: &str| {
+            let retry = rounds.ci_retries.get_mut(head).unwrap();
+            retry.done = true;
+            retry.needs_person = true;
+            rounds.end_ci(head, false);
+        };
+
+        let mut left = MaintenanceRounds::default();
+        left.sync(&ReviewThreads::default());
+        left.ci_retries.insert(head.clone(), RetryRound::default());
+        fail(&mut left, &head);
+        assert!(!left.exhausted() && left.ci_needs_person(&head));
+        assert_eq!(left.ci_person_wait(&head, "test"), "a person to fix CI");
+        for _ in 0..2 {
+            assert!(left.can_ask_ci(&head));
+            left.ask_ci(&head);
+            assert!(left.can_fix_ci(&head) && !left.ci_needs_person(&head));
+            fail(&mut left, &head);
+        }
+
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&ReviewThreads {
+            rounds: (1..=2)
+                .map(|n| ReviewRound {
+                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                    tried: vec![format!("earlier-{n}")],
+                })
+                .collect(),
+            ci_heads: vec![earlier],
+            ..ReviewThreads::default()
+        });
+        assert!(rounds.exhausted() && !rounds.can_fix_ci(&head));
+        assert!(rounds.ci_needs_person(&head));
+        assert_eq!(
+            rounds.ci_person_wait(&head, "test"),
+            "a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` \
+             failed on `bbbbbbb`; Retry starts one more CI fix"
+        );
+        assert!(rounds.can_ask_ci(&head));
+        assert!(rounds.ask_ci(&head).requested);
+        assert!(rounds.can_fix_ci(&head) && !rounds.ci_needs_person(&head));
+        assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
+
+        fail(&mut rounds, &head);
+        assert!(!rounds.can_fix_ci(&head) && rounds.ci_needs_person(&head));
+        assert!(!rounds.can_ask_ci(&head));
+        assert_eq!(
+            rounds.ci_person_wait(&head, "test"),
+            "a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), \
+             and `test` still fails on `bbbbbbb` after the CI fix Retry started"
+        );
+    }
+
+    /// Issue #1680: once the rounds are used up, a CI fix Retry started whose every try stopped
+    /// for the machine or GitHub's connection uses neither a round nor the head's Retry: the
+    /// head still waits for a person's Retry, which starts the CI fix again.
+    #[test]
+    fn a_ci_fix_retry_started_whose_tries_all_stopped_leaves_the_head_its_retry() {
+        let head = "b".repeat(40);
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&ReviewThreads {
+            rounds: (1..=2)
+                .map(|n| ReviewRound {
+                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                    tried: vec![format!("earlier-{n}")],
+                })
+                .collect(),
+            ci_heads: vec!["a".repeat(40)],
+            ..ReviewThreads::default()
+        });
+        let wait = rounds.ci_person_wait(&head, "test");
+        let retry = rounds.ask_ci(&head);
+        retry.done = true;
+        retry.needs_person = true;
+        rounds.end_ci(&head, true);
+
+        assert!(rounds.ci_needs_person(&head) && rounds.can_ask_ci(&head));
+        assert_eq!(rounds.ci_person_wait(&head, "test"), wait);
+        assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
+        rounds.ask_ci(&head);
+        assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));
     }
 
     /// Issue #1588: the round whose try stopped after it replied to some of its threads goes
