@@ -8331,7 +8331,10 @@ The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a 
 with its fault, and passes the same page without it. The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself. It uploads the screenshots and the report
-as the `ux-report` artifact. The node tests and the evidence job don't run it.
+as the `ux-report` artifact. For now it reports what it finds, in that artifact and the job's
+summary, without failing the pull request:
+[#1676](https://github.com/mcbelton/proofkin/issues/1676) fixes the screens, and makes it fail
+again. The node tests and the evidence job don't run it.
 
 To run it locally (Node 20 or later):
 
