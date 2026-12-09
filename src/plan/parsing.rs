@@ -7,9 +7,10 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
-    ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_MOVE_AFTER,
-    MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, Plan, SquadStore, Step, Target, Track,
-    WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, valid_workiq_agent_id, waits,
+    ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_LABEL_CHARS,
+    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, Plan, SquadStore,
+    Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, label_ok, valid_workiq_agent_id,
+    waits,
 };
 use crate::llm::Provider;
 use crate::profile::validate_name;
@@ -746,7 +747,7 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=`, `effort=` or `context=max|default`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [labels=a,b] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
@@ -758,7 +759,10 @@ requests for you review it with their own GitHub account: those `reviewers=` nam
 one whose work it is while another can. `approvers=` says who is asked for the approvals \
 it lacks, code-owned paths first: `auto` (the default) asks peers that approve automatically \
 on their owners' conditions, then those that ask their owners, then people; `ask` only peers \
-that ask their owners, then people; `people` only people; `none` no one. `comments=off` leaves \
+that ask their owners, then people; `people` only people; `none` no one. \
+`labels=windows,ci` (at most 10): labels the step adds to the pull request when it opens it, \
+with those the plan conventions of its folder's repository give (`pr_labels:`), so that a \
+workflow that runs on a label runs before the merge. `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
@@ -1054,6 +1058,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let (mut model, mut effort, mut context_window) = (None, None, None::<String>);
     let (mut levels, mut timeout, mut issue) = (None, None, None);
     let mut reviewers: Option<Vec<String>> = None;
+    let mut labels: Option<Vec<String>> = None;
     let mut approvers = None;
     let (mut update_off, mut comments_off, mut draft) = (false, false, false);
     let mut ci_off = false;
@@ -1231,6 +1236,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "reviewers" | "reviewer" => {
                         add(reviewers.get_or_insert_with(Vec::new), value);
                     }
+                    "labels" => add(labels.get_or_insert_with(Vec::new), value),
                     "approvers" => {
                         if !pr {
                             bail!(
@@ -1365,6 +1371,14 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         }
         check_reviewers(list)?;
     }
+    if let Some(list) = &labels {
+        if !pr {
+            bail!(
+                "labels= is for pull request steps (name after steps pr @peer:folder or #squad:folder)"
+            );
+        }
+        check_labels("labels=", list)?;
+    }
     if changes.is_some() && !approve {
         bail!(
             "changes= is for sign-offs (name after steps approve @person): how many times the approver may ask for changes"
@@ -1461,6 +1475,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         comments_off,
         ci_off,
         draft,
+        labels: labels.unwrap_or_default(),
         merge_owner,
         merge_hold,
         changes,
@@ -1509,6 +1524,25 @@ pub fn parse_reviewers(value: &str) -> Result<Vec<String>> {
     }
     check_reviewers(&mut list)?;
     Ok(list)
+}
+
+/// Checks the labels `what` names (a pull request step's `labels=`, or the plan conventions'
+/// `pr_labels:`): at least one, each a name GitHub takes ([`label_ok`]), at most
+/// [`MAX_LABELS`].
+pub(super) fn check_labels(what: &str, labels: &[String]) -> Result<()> {
+    if labels.is_empty() {
+        bail!("{what} needs label names, such as windows");
+    }
+    if let Some(bad) = labels.iter().find(|label| !label_ok(label)) {
+        bail!(
+            "{what} names {bad:?}, which can't be a label: a label has at most \
+             {MAX_LABEL_CHARS} characters, and no comma or control character"
+        );
+    }
+    if labels.len() > MAX_LABELS {
+        bail!("{what} names at most {MAX_LABELS} labels");
+    }
+    Ok(())
 }
 
 /// Adds the sources of a `workiq=` value to `list`: `all`, or names from
@@ -2413,6 +2447,48 @@ p after a pr @bob:app {option}"
         }
     }
 
+    /// Issue #1646: a pull request step names the labels it adds to the pull request it
+    /// opens, a list that adds up when repeated, each a name GitHub takes, at most 10. Other
+    /// steps open no pull request to label.
+    #[test]
+    fn a_pull_request_step_names_the_labels_it_adds_and_other_steps_take_none() {
+        let plan = |option: &str| {
+            Plan::parse(&format!("a @bob:app Do it\np after a pr @bob:app {option}"))
+        };
+        assert!(plan("").unwrap().steps[1].labels.is_empty());
+        let labeled = plan("labels=windows labels=ci,windows").unwrap();
+        assert_eq!(labeled.steps[1].labels, ["windows", "ci"]);
+        let wire = serde_json::to_value(&labeled.steps[1]).unwrap();
+        assert_eq!(wire["labels"], serde_json::json!(["windows", "ci"]));
+        let long = format!("labels={}", "x".repeat(51));
+        for (option, why) in [
+            ("labels=,", "labels= needs label names"),
+            (long.as_str(), "which can't be a label"),
+            (
+                "labels=a,b,c,d,e,f,g,h,i,j,k",
+                "labels= names at most 10 labels",
+            ),
+        ] {
+            let error = format!("{:#}", plan(option).unwrap_err());
+            assert!(error.contains(why), "{option}: {error}");
+        }
+        for step in [
+            "a @bob:app",
+            "a team @bob:app",
+            "a approve @bob",
+            "a @workiq",
+        ] {
+            let error = format!(
+                "{:#}",
+                Plan::parse(&format!("{step} labels=windows Do it")).unwrap_err()
+            );
+            assert!(
+                error.contains("labels= is for pull request steps"),
+                "{step}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn approvers_say_who_a_pull_request_step_asks_to_approve() {
         use crate::pulls::peer_approve::Approvers;
@@ -2845,6 +2921,7 @@ p after a pr @bob:app {option}"
             format!("`levels=N` (1 to {})", crate::team::MAX_LEVELS),
             format!("(0 to {MAX_CHANGE_ROUNDS}, default {DEFAULT_CHANGE_ROUNDS})"),
             format!("at most {MAX_REVIEWERS}, or `none`"),
+            format!("`labels=windows,ci` (at most {MAX_LABELS})"),
         ];
         for provider in <Provider as clap::ValueEnum>::value_variants() {
             parts.push(format!("`using {provider}`"));

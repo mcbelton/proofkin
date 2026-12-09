@@ -443,8 +443,9 @@ impl PullRequests for FastPulls {
         share: &str,
         number: u64,
         head: &str,
+        labels: &[String],
     ) -> Result<Option<FailedCheck>> {
-        self.inner.failed_check(share, number, head).await
+        self.inner.failed_check(share, number, head, labels).await
     }
 
     async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
@@ -1814,6 +1815,7 @@ impl StoppedPull<'_> {
             ci_off: false,
             ci_cancel_off: false,
             draft: false,
+            labels: Vec::new(),
             retry_profile: None,
             takeover: Some(Box::new(PullTakeover {
                 pull: PullRef {
@@ -3424,6 +3426,7 @@ async fn run_case(gh: &Path, case: Case) {
         ci_off: false,
         ci_cancel_off: false,
         draft: false,
+        labels: Vec::new(),
         retry_profile: None,
         takeover: None,
         boss_merges: false,

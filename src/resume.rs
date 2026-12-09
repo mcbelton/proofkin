@@ -499,6 +499,9 @@ impl ContinuedPull {
             ci_off: step.ci_off,
             ci_cancel_off: false,
             draft: step.draft,
+            // Not added again to the pull request it takes over, but the checks they start still
+            // hold its merge and get CI-fix rounds (#1646).
+            labels: step.labels.clone(),
             retry_profile: None,
             takeover: Some(Box::new(self.request.clone())),
             boss_merges: false,
@@ -1896,6 +1899,49 @@ mod tests {
             refused.starts_with("no step before it has a verified signed record"),
             "{refused}"
         );
+    }
+
+    /// Issue #1646: a pull request step that takes its open pull request over, resumed or
+    /// moved, keeps the labels it names (`labels=`) in what it asks the peer that takes it
+    /// over, so that the boss still waits for the checks they start before it merges, and
+    /// that peer fixes a failed one.
+    #[test]
+    fn a_pull_request_step_that_takes_its_pull_request_over_keeps_its_labels() {
+        let plan =
+            Plan::parse("make @worker:app Make it\nship after make pr @worker:app labels=windows")
+                .unwrap();
+        let key = iroh::SecretKey::generate().public();
+        let mut signed = crate::evidence::Evidence::new(EvidenceKind::Task, "worker", key, key, 1);
+        signed.git = Some(GitCommit {
+            branch: "p2p/boss/1".into(),
+            base: "a".repeat(40),
+            commit: Some("b".repeat(40)),
+            files: vec!["README.md".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let pull = ContinuedPull {
+            request: PullTakeover {
+                pull: retry::PullRef {
+                    number: 7,
+                    url: "https://github.com/acme/app/pull/7".into(),
+                },
+                signed,
+                from: "worker".into(),
+                why: "worker stopped".into(),
+            },
+            repo: Some(PullRepo {
+                host: "github.com".into(),
+                slug: "acme/app".into(),
+            }),
+            on_boss: false,
+        };
+        let ask = pull
+            .ask(&plan.steps[1], &takeover_peer("replacement", true))
+            .unwrap();
+        assert!(ask.takeover.is_some());
+        assert_eq!(ask.labels, ["windows"]);
     }
 
     #[test]

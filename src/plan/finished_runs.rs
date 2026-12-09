@@ -218,6 +218,7 @@ pub fn run_pull_request(
         ci_off: true,
         ci_cancel_off: true,
         draft: false,
+        labels: Vec::new(),
         retry_profile: None,
         takeover: None,
         boss_merges: false,

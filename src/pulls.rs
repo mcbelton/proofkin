@@ -24,7 +24,9 @@ use tokio::process::Command;
 
 use crate::azure_repos::AzureRepos;
 use crate::evidence::{Evidence, EvidenceKind};
-use crate::github::{CloneUpdate, GithubCredentials, PlanMergeCheck, Repo, TaskBase};
+use crate::github::{
+    CloneUpdate, GithubCredentials, LabeledChecks, PlanMergeCheck, Repo, TaskBase,
+};
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::RepoHost;
 use crate::tracker::Api;
@@ -185,6 +187,12 @@ pub struct PullRequestAsk {
     /// Open as a draft and mark it ready for review once the draft's work is ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
+    /// The labels added to it once it is opened (see [`crate::plan::Step::labels`]), so that a
+    /// workflow that runs on a label runs before the merge; a failed check run from one gets
+    /// a CI-fix round, as a failed required check does (#1646). Agents before
+    /// [`LABELS_SINCE`] ignore them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// The requester's local profile name, which can differ from its name on the allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_profile: Option<String>,
@@ -212,6 +220,10 @@ pub struct PullRequestAsk {
 /// The first release whose pull request steps ask Copilot on their boss's switch
 /// ([`PullRequestAsk::copilot_review`]).
 pub const COPILOT_ASK_SINCE: &str = "0.55.2";
+
+/// The first release whose pull request steps add the labels they are asked for
+/// ([`PullRequestAsk::labels`]).
+pub const LABELS_SINCE: &str = "0.56.6";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
@@ -358,6 +370,44 @@ pub fn reviews_text(reviews: &[Review]) -> String {
     }
     if !not.is_empty() {
         text += &format!(" Not asked to review: {}.", not.join("; "));
+    }
+    text
+}
+
+/// The labels of `ask` that can be added (names GitHub takes, each once, case aside, at most
+/// [`crate::plan::MAX_LABELS`]), and the others, each with why it can't be.
+pub(crate) fn labels_to_add(ask: &PullRequestAsk) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut ok, mut not): (Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new());
+    for label in &ask.labels {
+        if ok.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+            continue;
+        }
+        let clean: String = label.chars().filter(|c| !c.is_control()).take(50).collect();
+        if !crate::plan::label_ok(label) {
+            not.push((clean, "not a label's name".to_owned()));
+        } else if ok.len() == crate::plan::MAX_LABELS {
+            let why = format!("more than {} labels", crate::plan::MAX_LABELS);
+            not.push((clean, why));
+        } else {
+            ok.push(label.clone());
+        }
+    }
+    (ok, not)
+}
+
+/// What a pull request step's output says about its labels: those it added to the pull
+/// request, and those it didn't and why.
+pub(crate) fn labels_text(added: &[String], not: &[(String, String)]) -> String {
+    let mut text = String::new();
+    if !added.is_empty() {
+        text += &format!(" Labeled: {}.", added.join(", "));
+    }
+    if !not.is_empty() {
+        let not: Vec<String> = not
+            .iter()
+            .map(|(label, why)| format!("{label} ({why})"))
+            .collect();
+        text += &format!(" Not labeled: {}.", not.join("; "));
     }
     text
 }
@@ -889,12 +939,14 @@ pub trait PullRequests: Send + Sync {
         Ok(None)
     }
 
-    /// A failed required check on the pull request's specified head, if there is one.
+    /// A failed required check on the pull request's specified head, if there is one. A failed
+    /// check run from a workflow the step's `labels` start counts as a required one (#1646).
     async fn failed_check(
         &self,
         _share: &str,
         _number: u64,
         _head: &str,
+        _labels: &[String],
     ) -> Result<Option<FailedCheck>> {
         Ok(None)
     }
@@ -1014,6 +1066,12 @@ pub trait PullRequests: Send + Sync {
     /// request for one it can't ask. Its own account, the pull request's author, isn't
     /// asked.
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review>;
+
+    /// Adds `labels` to pull request `number` of folder `share`'s repository (one it just
+    /// opened), so that a workflow that runs on a label runs on it.
+    async fn add_labels(&self, _share: &str, _number: u64, _labels: &[String]) -> Result<()> {
+        bail!("this agent doesn't label pull requests")
+    }
 
     /// The approval policy of base branch `base` for pull request `number` of folder
     /// `share`'s repository (see [`approvals::Policy`]); none when this agent doesn't
@@ -1531,18 +1589,20 @@ impl PullRequests for ProfilePulls {
         Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
     }
 
-    /// On Azure Repos, the blocking build validation that failed.
+    /// On Azure Repos, the blocking build validation that failed: its pull requests aren't
+    /// labeled.
     async fn failed_check(
         &self,
         share: &str,
         number: u64,
         head: &str,
+        labels: &[String],
     ) -> Result<Option<FailedCheck>> {
         if let Some(azure) = self.azure(share).await? {
             return azure.failed_build(number).await;
         }
         let (repo, creds) = self.linked(share)?;
-        ci::failed_check(&repo, creds, number, head).await
+        ci::failed_check(&repo, creds, number, head, labels).await
     }
 
     /// On Azure Repos, the logs of the failed build's failed tasks.
@@ -1747,6 +1807,32 @@ impl PullRequests for ProfilePulls {
         reviews
     }
 
+    /// On GitHub, through its issues API, which answers with the pull request's labels; Azure
+    /// Repos' pull requests aren't labeled.
+    async fn add_labels(&self, share: &str, number: u64, labels: &[String]) -> Result<()> {
+        if self.on_azure(share) {
+            bail!("Proofkin adds labels only to pull requests on GitHub");
+        }
+        let (repo, creds) = self.linked(share)?;
+        let endpoint = format!("repos/{}/issues/{number}/labels", repo.slug);
+        let answer = crate::tracker::GhApi::new(creds)
+            .rest("POST", &endpoint, Some(&json!({ "labels": labels })))
+            .await?;
+        let has = |label: &String| {
+            answer.as_array().is_some_and(|all| {
+                all.iter().any(|have| {
+                    have["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(label))
+                })
+            })
+        };
+        if let Some(missing) = labels.iter().find(|label| !has(label)) {
+            bail!("GitHub didn't confirm that it added the label {missing}");
+        }
+        Ok(())
+    }
+
     /// On Azure Repos, none: the step leaves approvals to Azure DevOps' merge state and its
     /// branch policies.
     async fn approval_policy(
@@ -1847,7 +1933,8 @@ pub(crate) trait MergeHost: Send + Sync {
     /// Waits while the ready pull request `ready` of repository `slug` on `host` can't be
     /// merged yet, from step branch `branch`: what it found, with the ID to merge it by. With
     /// `stuck`, the limits of its folder's CI checks, the job of a check stuck in progress past
-    /// its limit is re-run once ([`PlanMergeCheck::Reran`], #1623).
+    /// its limit is re-run once ([`PlanMergeCheck::Reran`], #1623). It waits for the checks the
+    /// step's labels start as `labeled` says (#1646).
     #[allow(clippy::too_many_arguments)]
     async fn check_ready(
         &self,
@@ -1858,6 +1945,7 @@ pub(crate) trait MergeHost: Send + Sync {
         wait: ChecksWait,
         strict: bool,
         stuck: Option<&ci::CheckLimits>,
+        labeled: &LabeledChecks,
     ) -> Result<PlanMergeCheck>;
 
     /// Whether `ready` was merged: `Some(true)` by this account at the ready head (a merge
@@ -1907,8 +1995,9 @@ impl MergeHost for GithubCredentials {
         wait: ChecksWait,
         strict: bool,
         stuck: Option<&ci::CheckLimits>,
+        labeled: &LabeledChecks,
     ) -> Result<PlanMergeCheck> {
-        self.check_plan_merge(host, slug, branch, ready, wait, strict, stuck)
+        self.check_plan_merge(host, slug, branch, ready, wait, strict, stuck, labeled)
             .await
     }
 
@@ -2033,6 +2122,7 @@ mod tests {
             ci_off: false,
             ci_cancel_off: false,
             draft: false,
+            labels: Vec::new(),
             retry_profile: None,
             takeover: None,
             boss_merges: false,
@@ -2071,6 +2161,35 @@ mod tests {
             " Asked to review: carol, dave. Not asked to review: erin (not a collaborator of acme/app); boss (the pull request's author)."
         );
         assert_eq!(reviews_text(&[]), "");
+    }
+
+    /// Issue #1646: a pull request step adds each label it is asked for once, case aside (as
+    /// GitHub tells labels apart), up to the most a step adds, and its output says which it
+    /// added and which it didn't, and why. An ask from an older boss has none.
+    #[test]
+    fn labels_are_added_once_each_and_the_output_says_which_were_not() {
+        let ask = |labels: Vec<String>| -> PullRequestAsk {
+            serde_json::from_value(json!({
+                "branch": "p2p/boss/1", "commit": "c", "title": "t", "labels": labels,
+            }))
+            .unwrap()
+        };
+        let older: PullRequestAsk =
+            serde_json::from_value(json!({ "branch": "p2p/boss/1", "commit": "c", "title": "t" }))
+                .unwrap();
+        assert!(older.labels.is_empty());
+        let named = ["windows", "Windows", "a,b", "ci: slow"].map(String::from);
+        let (ok, not) = labels_to_add(&ask(named.to_vec()));
+        assert_eq!(ok, ["windows", "ci: slow"]);
+        assert_eq!(not, [("a,b".to_owned(), "not a label's name".to_owned())]);
+        let (ok, not) = labels_to_add(&ask((0..12).map(|n| format!("l{n}")).collect()));
+        assert_eq!((ok.len(), not.len()), (10, 2));
+        assert_eq!(not[0], ("l10".to_owned(), "more than 10 labels".to_owned()));
+        assert_eq!(
+            labels_text(&ok[..2], &not[..1]),
+            " Labeled: l0, l1. Not labeled: l10 (more than 10 labels)."
+        );
+        assert_eq!(labels_text(&[], &[]), "");
     }
 
     #[test]

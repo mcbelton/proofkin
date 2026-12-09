@@ -34,7 +34,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::Profile;
-use crate::github::{CloneUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, Repo, TaskBase};
+use crate::github::{
+    CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck, Repo, TaskBase,
+};
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::reviews::{HostComment, HostThread};
@@ -875,7 +877,8 @@ impl MergeHost for AzureRepos {
     /// to, only on the checks its folder's agent ran without CI (#1153). Strict, it is behind
     /// when its base branch moved on from the commit its builds merged it with, or from the
     /// one those checks ran on. A build still in progress is waited for: re-running a check
-    /// stuck in progress past its limit (#1623) is GitHub Actions', so `_stuck` isn't read.
+    /// stuck in progress past its limit (#1623) is GitHub Actions', so `_stuck` isn't read, nor
+    /// is `_labeled`: Azure Repos' pull requests aren't labeled (#1646).
     async fn check_ready(
         &self,
         _host: &str,
@@ -885,6 +888,7 @@ impl MergeHost for AzureRepos {
         wait: ChecksWait,
         strict: bool,
         _stuck: Option<&CheckLimits>,
+        _labeled: &LabeledChecks,
     ) -> Result<PlanMergeCheck> {
         let url = self.azure.pull_request_url(ready.number);
         if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
@@ -1717,6 +1721,7 @@ mod tests {
                 wait,
                 false,
                 None,
+                &LabeledChecks::default(),
             )
             .await
     }

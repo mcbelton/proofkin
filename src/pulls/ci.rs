@@ -101,19 +101,22 @@ pub struct FailedCheck {
 
 /// A failed required check, or any failed check if GitHub requires none on the pull request
 /// (as in a repository without branch protection), when every check has to pass for it to be
-/// ready. Prefer a check with a job log to a status reported by an external CI service.
+/// ready. A failed check run from a workflow the pull request step's `labels` start counts as
+/// a required one (#1646). Prefer a check with a job log to a status reported by an external
+/// CI service.
 pub(super) async fn failed_check(
     repo: &Repo,
     creds: GithubCredentials,
     number: u64,
     head: &str,
+    labels: &[String],
 ) -> Result<Option<FailedCheck>> {
-    let api = GhApi::new(creds);
+    let api = GhApi::new(creds.clone());
     let mut after = None;
     let mut any_required = false;
     let mut required_without_log = None;
-    let mut optional = None;
-    let mut optional_without_log = None;
+    // The failed checks GitHub doesn't require, each with its node of the rollup.
+    let mut unrequired: Vec<(Value, FailedCheck)> = Vec::new();
     loop {
         let data = check_page(
             &api,
@@ -142,7 +145,8 @@ pub(super) async fn failed_check(
             }
             let required = check["isRequired"].as_bool() == Some(true);
             any_required |= required;
-            if any_required && !required {
+            // Once one is required, another counts only from a workflow the labels start.
+            if any_required && !required && labels.is_empty() {
                 continue;
             }
             let (name, job) = if matches!(
@@ -174,20 +178,40 @@ pub(super) async fn failed_check(
             };
             match (required, job.is_some()) {
                 (true, true) => return Ok(Some(failed)),
-                (true, false) => required_without_log.get_or_insert(failed),
-                (false, true) => optional.get_or_insert(failed),
-                (false, false) => optional_without_log.get_or_insert(failed),
-            };
+                (true, false) => {
+                    required_without_log.get_or_insert(failed);
+                }
+                (false, _) => unrequired.push((check, failed)),
+            }
         }
         after = page.page_info.next(after.as_deref())?;
         if after.is_none() {
-            return Ok(if any_required {
-                required_without_log
-            } else {
-                optional.or(optional_without_log)
-            });
+            break;
         }
     }
+    if !any_required {
+        // Every check counts: the first with a job log, else the first.
+        let at = unrequired
+            .iter()
+            .position(|(_, failed)| failed.job.is_some());
+        return Ok((!unrequired.is_empty()).then(|| unrequired.swap_remove(at.unwrap_or(0)).1));
+    }
+    // A GitHub Actions job of a workflow the step's labels start, with its log.
+    if !labels.is_empty() && unrequired.iter().any(|(_, failed)| failed.job.is_some()) {
+        let workflows = creds.labeled_workflows(&repo.slug, labels).await?;
+        if !workflows.is_empty() {
+            let runs = creds
+                .labeled_runs(&repo.host, &repo.slug, head, &workflows)
+                .await?;
+            if let Some((_, failed)) = unrequired
+                .into_iter()
+                .find(|(check, _)| runs.workflow_of(check).is_some())
+            {
+                return Ok(Some(failed));
+            }
+        }
+    }
+    Ok(required_without_log)
 }
 
 /// Cancels the queued and running `pull_request` workflow runs on `head`, answering how many
@@ -255,6 +279,9 @@ pub(crate) struct ReadyHead {
     /// The GitHub Actions jobs of the checks that count (the required ones, or all when none
     /// is required) whose check runs haven't finished.
     pub(crate) running: Vec<RunningJob>,
+    /// Every check run GitHub reports for the head, as its rollup lists them: those of the
+    /// workflows its step's labels start count too (#1646).
+    pub(crate) check_runs: Vec<Value>,
 }
 
 /// The verdict on the checks GitHub reports for `head`, the ready head of pull request
@@ -277,6 +304,7 @@ pub(crate) async fn ready_head(
     Ok(ReadyHead {
         verdict: checks_verdict(&found.checks),
         running,
+        check_runs: found.check_runs,
     })
 }
 
@@ -318,7 +346,7 @@ pub(crate) struct RunningJob {
 impl RunningJob {
     /// The job of check run `check`, on a head of `slug` on `host`, if it is a GitHub Actions
     /// job that started.
-    fn of(host: &str, slug: &str, check: &Value) -> Option<Self> {
+    pub(crate) fn of(host: &str, slug: &str, check: &Value) -> Option<Self> {
         if check["checkSuite"]["app"]["slug"] != "github-actions" {
             return None;
         }
@@ -435,7 +463,7 @@ pub(crate) async fn lead_checks(
 ) -> Result<(Vec<PullRequestCheck>, Option<(String, String)>)> {
     let api = GhApi::new(creds.clone());
     let found = check_results(&api, &repo.slug, number, CheckedHead::Ready(head)).await?;
-    let failed = match failed_check(repo, creds.clone(), number, head).await? {
+    let failed = match failed_check(repo, creds.clone(), number, head, &[]).await? {
         Some(failed) => {
             let log = match failed.log(repo, creds).await {
                 Ok(log) => log.text,
@@ -474,6 +502,8 @@ struct HeadChecks {
     checks: Vec<PullRequestCheck>,
     /// The check runs among them that haven't finished (see [`check_run_conclusion`]).
     running: Vec<Value>,
+    /// Every check run among them.
+    check_runs: Vec<Value>,
 }
 
 async fn check_results(
@@ -491,6 +521,7 @@ async fn check_results(
         head,
         checks: Vec::new(),
         running: Vec::new(),
+        check_runs: Vec::new(),
     };
     let operation = match expected {
         CheckedHead::Ready(_) => "PullRequestFailedChecks",
@@ -540,6 +571,7 @@ async fn check_results(
                 running =
                     status != "COMPLETED" && check["conclusion"].as_str().is_none_or(str::is_empty);
                 let result = conclusion.unwrap_or_else(|| status.to_owned());
+                found.check_runs.push(check.clone());
                 (check["name"].as_str(), Some(result))
             } else {
                 let state = check["state"].as_str().map(str::to_owned);
@@ -571,7 +603,7 @@ fn run_millis(check: &Value) -> Option<u64> {
 
 /// The run and job IDs of the GitHub Actions job at `url`, a job of repository `slug` on
 /// `host`.
-fn actions_job(host: &str, slug: &str, url: &str) -> Option<(NonZeroU64, NonZeroU64)> {
+pub(crate) fn actions_job(host: &str, slug: &str, url: &str) -> Option<(NonZeroU64, NonZeroU64)> {
     let url = reqwest::Url::parse(url).ok()?;
     if url.scheme() != "https" || !url.host_str()?.eq_ignore_ascii_case(host) {
         return None;

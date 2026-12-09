@@ -3027,12 +3027,15 @@ makes the next feature wait for that pull request to merge.
 
 A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
 skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
-whether plans wait for overlapping work, and how many steps a change gets. The drafter reads
-them from your linked repositories' clones, which the boss brings up to date first
+whether plans wait for overlapping work, how many steps a change gets, and the labels its
+pull requests get (`pr_labels: windows`). The drafter reads them from your linked
+repositories' clones, which the boss brings up to date first
 ([the boss's linked clones](#linked-clones)), and applies them to every plan for their
 folders, so a goal needs no conventions note. The plan check warns, without refusing it,
 where a plan you write by hand departs from them, naming the convention
-([docs/plan-conventions.md](docs/plan-conventions.md)).
+([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
+request steps of their folders in plans you write by hand too: the boss adds them when it
+sends the step ([labels](#pull-request-labels)).
 
 With `wait: overlapping`, a drafted plan waits for the plans running here that have started
 and the open pull requests that change the same files. An overlap only in the repository's
@@ -3907,6 +3910,40 @@ ship after ok pr @alice:shop
   before); GitHub only asks the repository's collaborators, and never the pull request's
   author (the agent's owner). The step's result says who was asked, and who wasn't and
   why.
+- <a id="pull-request-labels"></a>**Labels** (#1646). `labels=windows,ci` names labels the
+  folder's agent adds to the pull request with its owner's GitHub account as soon as it
+  opens it, so that the workflows that run when a label is added run before the merge, as
+  this repository's Windows tests do for `windows`. Repeat `labels=` to add more: at most
+  10, each at most 50 characters, with no comma. A repository's
+  [plan conventions](docs/plan-conventions.md#labels-for-pull-requests) can label the pull
+  requests of every pull request step in its folders with a `pr_labels:` line, such as
+  `pr_labels: windows`: the boss adds them after the step's own when it sends the step,
+  each once whatever its case. A pull request an earlier try opened isn't labeled again,
+  and pull requests on Azure Repos aren't labeled. If GitHub refuses the labels, the step
+  goes on: its result says which labels it added, and which it didn't and why. A peer on a
+  release before 0.56.6 opens the pull request without them: the plan check warns about
+  such peers for a step with `labels=`, and the step's card says so when the boss sends it
+  to one, for example **old (v0.56.5) would open its pull request without the label
+  windows: peers before v0.56.6 don't add labels**.
+- <a id="labeled-checks"></a>**The checks a label starts** (#1646). With automatic merges
+  on, the boss waits for a check run from each workflow the step's labels start to pass on
+  the ready head before it merges the pull request, even where GitHub doesn't require it.
+  Such a workflow runs on `pull_request` events of type `labeled`, as the repository's
+  default branch has it; one that reads the label's name counts only for the labels it
+  names. The check runs of jobs in other workflows that call it count too, such as `ci`'s
+  `windows / test-windows` on later pushes, but a skipped one, as for another label,
+  doesn't. Only the labels the pull request has count, so a label the agent didn't add
+  holds nothing.
+  - **Up to 5 minutes for a check run to appear.** While one is missing or in progress on
+    the ready head, the boss doesn't merge. It waits up to 5 minutes for one to appear,
+    then for it to finish, as for any other check. If none has appeared by then, the
+    step's card says so, for example **no check run from `windows.yml` (label `windows`)
+    appeared on `abc1234` in 5 minutes: the boss merges without it**, and the boss merges
+    once the head's other checks passed.
+  - **A failed one gets a CI-fix round.** It stops the merge of that head, and the folder's
+    agent fixes it with its job's log, like any failed check (see the CI fixes below).
+  - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
+    for a check run that hasn't appeared yet; one in progress or failed still holds it.
 - The step then waits until the pull request is merged (done) or closed without being
   merged (failed), asking GitHub every minute. Its card links the pull request while it
   waits, and on a tracked run its issue is **In review**. Branch protection still
@@ -4297,7 +4334,10 @@ ship after ok pr @alice:shop
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
   (redacted, as external content) in a worktree of the pull request's branch. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
-  every check must pass for it to be ready, so any failed check is fixed the same way.
+  every check must pass for it to be ready, so any failed check is fixed the same way. So
+  is a failed check run from a workflow the step's labels start, such as `test-windows` on
+  a pull request labeled `windows`, even when GitHub requires only other checks
+  ([the checks a label starts](#labeled-checks)).
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
@@ -4521,13 +4561,14 @@ ship after ok pr @alice:shop
   automatic merges are on, the boss checks that the pull request is still open, clean and
   mergeable at that head, the head is green (at least one check other than `proofkin` ran
   on it, and all required checks, or all checks when none are required, passed), and no
-  unresolved review thread from someone with write access is open. Earlier versions of the
-  folder's agent report a head ready as soon as GitHub reports `CLEAN`, so while the ready
-  head's checks haven't started or finished, the boss checks it again every 30 seconds for
-  up to 30 minutes and merges once they pass. It stops waiting when the step stops, the
-  plan is cancelled or the head changes. If a check fails, it leaves the merge to you and
-  says why. It does the same if after 30 minutes no check has started, the checks are
-  still running or GitHub still doesn't call the pull request clean and mergeable, for
+  unresolved review thread from someone with write access is open. It also waits for the
+  checks its step's labels start ([the checks a label starts](#labeled-checks)). Earlier
+  versions of the folder's agent report a head ready as soon as GitHub reports `CLEAN`, so
+  while the ready head's checks haven't started or finished, the boss checks it again every
+  30 seconds for up to 30 minutes and merges once they pass. It stops waiting when the step
+  stops, the plan is cancelled or the head changes. If a check fails, it leaves the merge to
+  you and says why. It does the same if after 30 minutes no check has started, the checks
+  are still running or GitHub still doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
@@ -4577,9 +4618,10 @@ ship after ok pr @alice:shop
   attention and waits for a peer or a person. To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
-- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
-  (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
+  `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or
+  `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
+  folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
@@ -4796,13 +4838,14 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `approvers=`, `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
+| `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
