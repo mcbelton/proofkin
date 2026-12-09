@@ -305,6 +305,7 @@ impl TestPeer {
                 stopped: None,
                 model: None,
                 usage: None,
+                round: None,
             }),
             _ => None,
         })
