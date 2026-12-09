@@ -25,6 +25,7 @@ mod branches;
 mod ci_start;
 pub mod clones;
 mod git;
+mod labeled;
 mod proof;
 mod pull_requests;
 pub mod rate_limit;
@@ -39,6 +40,7 @@ pub use branches::{
 pub use ci_start::{ActionsStatus, CI_START_WAIT, CiNotStarted, NotStartedWhy, actions_status};
 pub use git::{CloneUpdate, TaskBase};
 pub(crate) use git::{PUSH_PROGRESS, PushRefused, first_line};
+pub(crate) use labeled::{LABELED_CHECKS_WAIT, LabeledChecks};
 pub use proof::{Proof, ProofContext, branch_proof};
 pub use pull_requests::login_ok;
 pub(crate) use pull_requests::{

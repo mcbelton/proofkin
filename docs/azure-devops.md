@@ -224,3 +224,5 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
   request waits for its agent or for you.
 - A step's `reviewers=` takes GitHub logins and peers. Name the Azure DevOps users whose threads
   the rounds act on with `proofkin share pull-requests <folder> --review-from ada@example.com`.
+- A pull request step's labels (`labels=`, and its repository's `pr_labels:`) go only on
+  GitHub's pull requests: on Azure Repos, its result says it didn't add them.

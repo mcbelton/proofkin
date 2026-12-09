@@ -104,6 +104,8 @@ record, and its comment on the pull request, name the Azure DevOps account.
   declined comments only on GitHub. Copilot reviews only GitHub's pull requests.
 - A step's `reviewers=` takes GitHub logins and peers: name Azure DevOps reviewers whose threads
   the rounds act on with `--review-from`.
+- A pull request step's labels (`labels=`, and its repository's `pr_labels:`) go only on
+  GitHub's pull requests: on Azure Repos, its result says it didn't add them.
 - [Connect a repository](connect-repository.md) takes Azure DevOps repositories: it connects
   one to an az login account or an Azure DevOps token, clones it on your digital workers and
   takes it through the same stages as a GitHub repository. Its CI stage finds the repository's

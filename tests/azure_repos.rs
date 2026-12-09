@@ -173,8 +173,9 @@ impl PullRequests for FastPulls {
         share: &str,
         number: u64,
         head: &str,
+        labels: &[String],
     ) -> Result<Option<FailedCheck>> {
-        self.0.failed_check(share, number, head).await
+        self.0.failed_check(share, number, head, labels).await
     }
 
     async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {

@@ -10,6 +10,7 @@
 //! wait: overlapping
 //! shared: README.md, docs/**
 //! steps: 3-5
+//! pr_labels: windows
 //! ---
 //! - Each step runs only the tests it adds or changes.
 //! - A change gets steps that each change one area, then an independent review, then its
@@ -20,8 +21,10 @@
 //! `checks:` line), `verify:` the checks each model step there runs (`verify=`), `wait:
 //! overlapping` makes a plan wait for the plans running here that have started and the open
 //! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
-//! CODEOWNERS patterns (README.md and CHANGELOG.md without it), and `steps:` how many steps a
-//! change gets (`N`: at most N, `M-N`: M to N). The text after the front matter is the rest,
+//! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
+//! change gets (`N`: at most N, `M-N`: M to N), and `pr_labels:` the labels each pull request
+//! step there adds to the pull request it opens, with its own (`labels=`), so that a workflow
+//! that runs on a label runs before the merge. The text after the front matter is the rest,
 //! in the repository's words.
 //!
 //! An overlap only in shared docs holds no plan: every plan's docs change README.md, and
@@ -37,7 +40,9 @@
 //! get its squad (unless the owner's words name the peer or squad they are on), its
 //! `verify=` checks, and the plan its `checks:` and `wait:` lines. The plan check warns
 //! where a plan written by hand departs from them ([`Linked::departures`],
-//! [`Linked::overlap_problems`]), and runs it anyway.
+//! [`Linked::overlap_problems`]), and runs it anyway. Their `pr_labels:` hold for every plan:
+//! the boss gives them to each pull request step of the repository's folders as it sends it,
+//! after the step's own labels ([`Linked::pr_labels`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -45,7 +50,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use super::parsing::continuation_after;
+use super::parsing::{check_labels, continuation_after};
 use super::waits::{self, OpenPull, Overlap, Running, Wait};
 use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
 use crate::agent::PeerInfo;
@@ -135,6 +140,9 @@ pub struct Conventions {
     pub shared: Option<Vec<String>>,
     /// How many steps a change gets (`steps:`).
     pub steps: Option<StepsPerChange>,
+    /// The labels each pull request step of its folders adds to the pull request it opens
+    /// (`pr_labels:`), after the step's own (see [`Linked::pr_labels`]).
+    pub pr_labels: Vec<String>,
     /// The rest, after the front matter.
     pub text: String,
 }
@@ -194,8 +202,13 @@ impl Conventions {
                     };
                     conventions.steps = Some(steps);
                 }
+                "pr_labels" => {
+                    check_labels("pr_labels:", &values)?;
+                    conventions.pr_labels = values;
+                }
                 other => bail!(
-                    "{other}: isn't a plan convention (squad, checks, verify, wait, shared, steps)"
+                    "{other}: isn't a plan convention (squad, checks, verify, wait, shared, steps, \
+                     pr_labels)"
                 ),
             }
         }
@@ -372,6 +385,27 @@ impl Linked {
         }
     }
 
+    /// The labels pull request step `step` adds to the pull request it opens: its own
+    /// (`labels=`), then those the plan conventions of its folder's repository give its pull
+    /// requests (`pr_labels:`), each once, case aside, as GitHub tells labels apart. The
+    /// repository is the one its folder is linked to, as `peers` share it, else the linked
+    /// repository of its folder's name. A step that isn't a pull request step adds none.
+    pub fn pr_labels(&self, step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Vec<String> {
+        if !step.pr {
+            return Vec::new();
+        }
+        let given = self
+            .of_step(step, peers, squads)
+            .map(|repo| &repo.conventions.pr_labels);
+        let mut labels: Vec<String> = Vec::new();
+        for label in step.labels.iter().chain(given.into_iter().flatten()) {
+            if !labels.iter().any(|have| have.eq_ignore_ascii_case(label)) {
+                labels.push(label.clone());
+            }
+        }
+        labels
+    }
+
     /// What the drafting model is told of them; empty when no linked repository has any.
     pub fn prompt_text(&self, squads: &SquadStore) -> String {
         if self.repos.is_empty() && self.left_out.is_empty() {
@@ -381,7 +415,8 @@ impl Linked {
             "These repositories keep plan conventions ({FILE}), versioned with their code. \
              They hold for every step in a folder linked to the repository, whatever the goal \
              says. Proofkin applies their squad, `checks:`, `verify=` and `wait:` to the plan \
-             you write; follow the rest of what they say.\n"
+             you write, and gives its pull request steps their `pr_labels:`; follow the rest \
+             of what they say.\n"
         );
         for repo in &self.repos {
             let c = &repo.conventions;
@@ -418,6 +453,15 @@ impl Linked {
             }
             if let Some(steps) = c.steps {
                 text += &format!("- A change gets {} (`steps: {steps}`).\n", steps.words());
+            }
+            if !c.pr_labels.is_empty() {
+                text += &format!(
+                    "- Its pull request steps add the label{} `{}` to the pull requests they \
+                     open, with their own `labels=` (`pr_labels: {}`).\n",
+                    if c.pr_labels.len() == 1 { "" } else { "s" },
+                    c.pr_labels.join("`, `"),
+                    c.pr_labels.join(", ")
+                );
             }
             if !c.text.is_empty() {
                 text += &format!("\n{}\n", crate::redact::redact(&c.text).0);
@@ -1030,7 +1074,8 @@ mod tests {
     fn plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use() {
         let read = Conventions::parse(
             "---\nsquad: '#devboxes'\nchecks: CI\nverify: fmt, clippy\nwait: overlapping\n\
-             steps: 2-5\n---\n- Each step runs only the tests it adds or changes.\n",
+             steps: 2-5\npr_labels: windows, ci: slow\n---\n\
+             - Each step runs only the tests it adds or changes.\n",
         )
         .unwrap();
         assert_eq!(
@@ -1042,6 +1087,7 @@ mod tests {
                 wait_on_overlap: true,
                 shared: None,
                 steps: Some(StepsPerChange { min: 2, max: 5 }),
+                pr_labels: vec!["windows".into(), "ci: slow".into()],
                 text: "- Each step runs only the tests it adds or changes.".into(),
             }
         );
@@ -1067,10 +1113,46 @@ mod tests {
                 "squad: \"a b\" isn't a squad's name",
             ),
             ("---\nsteps: 5-2\n---\n", "steps: takes N or M-N"),
+            ("---\npr_labels:\n---\n", "pr_labels: needs label names"),
+            (
+                "---\npr_labels: a, b, c, d, e, f, g, h, i, j, k\n---\n",
+                "pr_labels: names at most 10 labels",
+            ),
         ] {
             let error = format!("{:#}", Conventions::parse(text).unwrap_err());
             assert!(error.contains(said), "{error}");
         }
+    }
+
+    /// Issue #1646: folder app's repository, acme/app, gives its pull requests the label
+    /// windows (`pr_labels:`). A pull request step in app adds it after its own labels, each
+    /// once, case aside; one in another folder, and a step that opens no pull request, add
+    /// only their own.
+    #[test]
+    fn a_repositorys_pr_labels_go_on_its_folders_pull_request_steps_after_their_own() {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse("---\npr_labels: windows\n---\n").unwrap(),
+            }],
+            ..Linked::default()
+        };
+        let plan = Plan::parse(
+            "a @w1:app do\nship after a pr @w1:app\n\
+             b after ship @w1:app do\nown after b pr @w1:app labels=ci,Windows\n\
+             c @w1:web do\nweb after c pr @w1:web labels=ci",
+        )
+        .unwrap();
+        let labels = |id: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            linked.pr_labels(step, &[], &SquadStore::default())
+        };
+        assert_eq!(labels("ship"), ["windows"]);
+        assert_eq!(labels("own"), ["ci", "Windows"]);
+        assert_eq!(labels("web"), ["ci"]);
+        assert!(labels("a").is_empty());
     }
 
     /// This repository's own plan conventions (issue #1394): steps on #devboxes, checks in

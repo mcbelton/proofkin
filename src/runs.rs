@@ -727,6 +727,7 @@ impl RunRecord {
             comments_off: false,
             ci_off: false,
             draft: false,
+            labels: Vec::new(),
             merge_owner: false,
             merge_hold: false,
             changes: None,

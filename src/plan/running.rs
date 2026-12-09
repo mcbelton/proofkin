@@ -9,11 +9,12 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use super::checking::{copilot_version_note, preflight, same_peer_note};
+use super::checking::{copilot_version_note, labels_warning, preflight, same_peer_note};
 use super::controls::{
     MoveAsk, Moves, StepMoved, StepStopped, keep_handover, moved_takeover, stops_to_move,
     unless_stopped,
 };
+use super::conventions::Linked;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
 use super::m365::{
@@ -1859,6 +1860,18 @@ pub(crate) async fn run_plan_reporting(
                             .map_or_else(|| pr_ask(plan, original, &states, &peer.name), Ok);
                         match ask {
                             Ok(mut ask) => {
+                                // Its own labels, then those the plan conventions of its
+                                // folder's repository give its pull requests, as this boss's
+                                // clone of the repository has them. A pull request it takes
+                                // over keeps them: the boss waits for the checks they start,
+                                // and a failed one gets a CI-fix round (#1646).
+                                if let Some(profile) = &ctx.owner_profile {
+                                    ask.labels = Linked::of(profile).pr_labels(
+                                        step,
+                                        std::slice::from_ref(&*peer),
+                                        squads,
+                                    );
+                                }
                                 if let Some(takeover) = &ask.takeover {
                                     note = Some(takeover.assignment_note(&peer.name));
                                     task.prompt = format!(
@@ -1872,6 +1885,12 @@ pub(crate) async fn run_plan_reporting(
                                         &agent.id(),
                                         &fresh_recipients(agent, ctx),
                                     );
+                                    if let Some(old) = labels_warning(&ask.labels, &[&*peer]) {
+                                        note = Some(match note.take() {
+                                            Some(note) => format!("{note}; {old}"),
+                                            None => old,
+                                        });
+                                    }
                                     task.prompt = format!(
                                         "Open a pull request from {}: {}",
                                         ask.branch, ask.title
