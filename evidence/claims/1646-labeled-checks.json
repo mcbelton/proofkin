@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "PR-LABELS-3",
+      "area": "pull-requests",
+      "claim": "After a pull request step labels its pull request, the boss merges it only once a check run from each workflow those labels start is on its ready head and completed, even where GitHub requires only other checks, which passed: it waits while one is missing or in progress, and doesn't merge once one failed. A workflow a label starts runs on pull_request events of type labeled, as the repository's default branch has it (one that reads the label's name, only for the labels it names), and its check runs include those of the jobs of other workflows that call it, as ci.yml runs windows.yml for a pull request labeled windows; a skipped one, as for another label, doesn't count. If none appears within 5 minutes (at most the boss's whole wait for checks), the step's card says which workflow and label, and the boss merges without it. A pull request step that takes its pull request over, resumed or moved, keeps its labels for this and for its CI fixes, though it doesn't add them again.",
+      "tests": [
+        "pull_reviews::the_boss_merges_a_labeled_pull_request_only_once_a_check_run_from_each_workflow_its_labels_start_passed",
+        "pull_reviews::without_a_check_run_from_a_workflow_its_labels_start_the_boss_says_so_on_the_card_and_merges_after_the_wait",
+        "lib::github::labeled::the_workflows_a_label_starts_run_on_labeled_pull_requests_for_it_and_are_called_by_other_jobs",
+        "lib::github::labeled::check_runs_of_a_labeled_workflow_or_of_jobs_calling_it_count_and_skipped_ones_dont",
+        "lib::resume::a_pull_request_step_that_takes_its_pull_request_over_keeps_its_labels"
+      ]
+    },
+    {
+      "id": "PR-LABELS-4",
+      "area": "pull-requests",
+      "claim": "A failed check run from a workflow a pull request step's labels start, such as the Windows tests on windows, starts a CI-fix round with its job's log, as a failed required check does, even where GitHub requires only other checks, which passed.",
+      "tests": [
+        "pull_reviews::a_failed_check_run_from_a_workflow_the_steps_labels_start_gets_a_ci_fix_round_with_its_log",
+        "lib::github::labeled::check_runs_of_a_labeled_workflow_or_of_jobs_calling_it_count_and_skipped_ones_dont"
+      ]
+    }
+  ]
+}

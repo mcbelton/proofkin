@@ -265,6 +265,31 @@ fn repository_skills_warning(names: &[&String], able: &[&PeerInfo]) -> Option<St
     ))
 }
 
+/// What the check, and a pull request step's card, say when the step adds `labels` and peers
+/// that can open its pull request (`able`) run a release from before
+/// [`crate::pulls::LABELS_SINCE`]: they would open it without them.
+pub(super) fn labels_warning(labels: &[String], able: &[&PeerInfo]) -> Option<String> {
+    let since = crate::pulls::LABELS_SINCE;
+    if labels.is_empty() {
+        return None;
+    }
+    let older: Vec<String> = able
+        .iter()
+        .filter(|peer| peer.older_than(since))
+        .filter_map(|peer| Some(format!("{} (v{})", peer.name, peer.version.as_deref()?)))
+        .collect();
+    if older.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} would open its pull request without the label{} {}: peers before v{since} don't \
+         add labels",
+        older.join(", "),
+        if labels.len() == 1 { "" } else { "s" },
+        labels.join(", ")
+    ))
+}
+
 pub(super) fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Option<String> {
     if !step.pr {
         return None;
@@ -892,6 +917,9 @@ pub fn preflight(
             report(Some(step), false, why);
         }
         if let Some(why) = repository_skills_warning(&repository_only, &able) {
+            report(Some(step), false, why);
+        }
+        if let Some(why) = labels_warning(&step.labels, &able) {
             report(Some(step), false, why);
         }
         // A squad can run the step if any eligible member allows the settings together.
@@ -2158,6 +2186,51 @@ ship after build pr #any:app",
         );
         assert!(problems("c @new:app skill=house-style do").is_empty());
         assert!(problems("d @old:app skill=code-review do").is_empty());
+    }
+
+    /// Issue #1646: a pull request step that adds labels is warned of the peers that could
+    /// open its pull request from before labels: they would open it without them. One that
+    /// adds them, or a step without labels, gets no such warning.
+    #[test]
+    fn the_plan_check_warns_when_a_peer_before_labels_could_open_a_labeled_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let since = crate::pulls::LABELS_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.5".into());
+        peers[1].version = Some(since.into());
+        for peer in &mut peers {
+            peer.shares[0].pull_requests = true;
+        }
+        let mut squads = SquadStore::default();
+        squads
+            .set("pair", vec!["old".into(), "new".into()])
+            .unwrap();
+        let problems = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .map(|p| {
+                    let kind = if p.error { "E" } else { "W" };
+                    format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = format!(
+            "W ship: old (v0.56.5) would open its pull request without the label windows: \
+             peers before v{since} don't add labels"
+        );
+        assert_eq!(
+            problems("a @old:app do\nship after a pr @old:app labels=windows"),
+            std::slice::from_ref(&old)
+        );
+        assert_eq!(
+            problems("a #pair:app do\nship after a pr #pair:app labels=windows"),
+            [old]
+        );
+        assert!(problems("a @new:app do\nship after a pr @new:app labels=windows").is_empty());
+        assert!(problems("a @old:app do\nship after a pr @old:app").is_empty());
     }
 
     /// The plan check warns when more steps can run at once on one machine's agents (named,

@@ -1,10 +1,10 @@
 # Plan conventions
 
 A repository can say how plans for it are written: the squad its steps run on, where their
-checks run, the checks each step runs, whether a plan waits for overlapping work, and how
-many steps a change gets. These are its **plan conventions**. They live with its code in
-`.proofkin/plan-conventions.md`, beside its [skills](skills.md) (`.proofkin/skills/`), so
-they are versioned and reviewed like the code.
+checks run, the checks each step runs, whether a plan waits for overlapping work, how many
+steps a change gets, and the labels its pull requests get. These are its **plan
+conventions**. They live with its code in `.proofkin/plan-conventions.md`, beside its
+[skills](skills.md) (`.proofkin/skills/`), so they are versioned and reviewed like the code.
 
 When the profile's model [drafts a plan](../README.md#drafting-a-plan-with-a-model), the
 drafter applies them to every plan for the repository's folders. Your goal needs no
@@ -22,6 +22,7 @@ verify: fmt, clippy
 wait: overlapping
 shared: README.md, docs/**
 steps: 3-5
+pr_labels: windows
 ---
 - Each step runs only the tests it adds or changes.
 - A change gets steps that each change one area, then an independent review against its
@@ -36,6 +37,7 @@ steps: 3-5
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one; for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
+| `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
 
 The text after the front matter covers everything else, in the repository's own words. The
 model follows it. Proofkin doesn't enforce it.
@@ -108,7 +110,9 @@ It is a warning: the plan still runs, with the conventions of the clone as it is
 
 The plan is still yours to change before **Run plan**. Conventions only shape the draft,
 except `checks: ci`, which also guides the review rounds and CI fixes of the repository's
-pull requests, whatever the plan's own `checks:` line says.
+pull requests, whatever the plan's own `checks:` line says, and `pr_labels:`, which the boss
+gives every pull request step in the repository's folders when it sends it
+([Labels for pull requests](#labels-for-pull-requests)).
 
 ## Overlaps that make no plan wait
 
@@ -148,6 +152,29 @@ other waits for it when it starts, as the plan conventions of proofkin (mcbelton
 say (wait: overlapping)*.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
+
+## Labels for pull requests
+
+`pr_labels: windows` labels the pull request of every pull request step in the repository's
+folders, so that a workflow that runs when the label is added, such as the repository's
+Windows tests, runs on each one before it merges. It holds for every plan, drafted or
+written by hand: when the boss sends a pull request step, it gives the step these labels
+after its own (`labels=`), each once whatever its case, as the boss's clone of the repository
+has them then. A step in a folder of another repository gets none. The drafting model is
+told them too.
+
+The folder's agent adds the labels as it opens the pull request. With automatic merges on,
+the boss then waits for a check run from each workflow the labels start to pass on its
+ready head before it merges it. It waits up to 5 minutes for one to appear. If none does,
+the step's card says so, for example *no check run from `windows.yml` (label `windows`)
+appeared on `abc1234` in 5 minutes: the boss merges without it*, and the boss merges once
+the other checks passed. A failed one gets a CI-fix round with its job's log, like any
+failed check ([Labels](../README.md#pull-request-labels) and
+[the checks a label starts](../README.md#labeled-checks)).
+
+The line names at most 10 labels, each at most 50 characters, with no comma. Pull requests
+on Azure Repos aren't labeled, and a peer on a release before v0.56.6 opens its pull
+requests without the labels: the step's card says so when the boss sends it to one.
 
 ## How the plan check warns
 
