@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CI-ARTIFACTS-FILES-1657",
+      "area": "pull-requests",
+      "claim": "Of an artifact of a failed GitHub Actions job's run, a CI-fix round saves only the text files (.md, .json, .txt, .log, .xml), each of at most 1 MiB and redacted as the job's log is, at their paths in .proofkin-tmp/ci/artifacts/<artifact>/ of the checkout its model works in. It skips the files that aren't text, by their names or a NUL byte in them, a bigger file, whose reading stops at the cap whatever size the zip gives it, a path over 150 characters, a link, and a file named like one saved before. It refuses an entry whose path is absolute, has a .. part, or names a drive or a Windows device, and writes nothing outside the artifact's folder. The round's prompt lists each saved file with its length, after the log, and names the skipped files as skipped, and why (issue #1657).",
+      "tests": [
+        "lib::pulls::ci::artifacts::a_ci_fix_saves_only_an_artifacts_small_text_files_and_names_those_it_skipped"
+      ]
+    },
+    {
+      "id": "CI-ARTIFACTS-DOWNLOAD-1657",
+      "area": "pull-requests",
+      "claim": "Of the artifacts GitHub lists for a failed job's run, a CI-fix round downloads the smallest first while their zips come to at most 10 MiB, and skips a bigger artifact and an expired one without asking for them, naming them as skipped. It asks GitHub's REST API for an artifact's zip with its GitHub token, and the address GitHub redirects the download to without the token (issue #1657).",
+      "tests": [
+        "lib::pulls::ci::artifacts::a_ci_fix_downloads_only_small_artifacts_and_sends_githubs_token_only_to_github"
+      ]
+    },
+    {
+      "id": "CI-ARTIFACTS-RULE-1657",
+      "area": "pull-requests",
+      "claim": "A CI-fix round reads a failed run's artifacts under the rule it reads the job's log by: only for a GitHub Actions job of the pull request's repository, and only once it read the job's log. It asks GitHub for none for an Azure Pipelines build or another CI service's status, nor when CI's evidence report stood in for the job's log (issue #1657).",
+      "tests": [
+        "lib::pulls::ci::artifacts::a_ci_fix_reads_a_runs_artifacts_only_with_its_trusted_jobs_log"
+      ]
+    }
+  ]
+}

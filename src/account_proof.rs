@@ -300,7 +300,7 @@ impl GithubLookup {
 }
 
 /// Where `host`'s REST API is.
-fn api_base(host: &str) -> String {
+pub(crate) fn api_base(host: &str) -> String {
     if host == DEFAULT_GITHUB_HOST {
         "https://api.github.com".to_owned()
     } else if host.ends_with(".ghe.com") {

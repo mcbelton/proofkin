@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "CI-LOG-EXCERPT-1657",
+      "area": "pull-requests",
+      "claim": "A CI-fix round shows its model a failed check's log, a GitHub Actions job's or an Azure Pipelines build's, redacted: whole when it has at most 400 lines, and its prompt says so (Log (all 205 lines):). Of a longer log it shows an excerpt of at most 400 lines (issue #1657): its first error lines in log order (a line with Error:, error[, error:, panicked at, FAILED, AssertionError, Traceback or ##[error]), each with the 2 lines before it and up to 12 after it but not those that lead to the next error line (a test's result line such as cargo's test name ... FAILED alone), then the log's last 200 lines. An error that later lines repeat (the same text after the job, step or task and time CI puts before each line; a Rust panic's without the thread it names, its test and any ID) is shown once, followed by a note that says how many tests failed with it, counting a retried test once, and names the first three: [198 tests failed with this same error: a; b; c; and 195 more], adding how many times the log has it when that is more (; the log has it 6 times), or how many times the log has it when no test is named. A line says how many lines each gap leaves out ([… 2,955 lines left out …]), and error lines that don't fit are left out. The prompt says what the excerpt holds instead of last 200 lines: Log (an excerpt of its 3,454 lines: its first 2 different error lines with the lines around them, then its last 200 lines), and how many more error lines it leaves out.",
+      "tests": [
+        "lib::pulls::ci::excerpt::a_short_log_is_shown_whole_and_redacted",
+        "lib::pulls::ci::excerpt::a_long_playwright_log_shows_each_error_once_with_its_tests_then_its_last_lines",
+        "lib::pulls::ci::excerpt::a_long_cargo_test_log_keeps_its_failed_tests_and_shows_each_panic_once",
+        "lib::pulls::ci::excerpt::a_note_counts_a_retried_test_once_and_says_how_often_the_log_has_its_error",
+        "lib::pulls::ci::excerpt::an_excerpt_shows_the_first_errors_that_fit_and_says_how_many_it_leaves_out",
+        "lib::azure_repos::a_failed_azure_pipelines_builds_failed_task_logs_feed_its_ci_fix_round"
+      ]
+    },
+    {
+      "id": "CI-LOG-EXCERPT-FAILING-TESTS-1657",
+      "area": "pull-requests",
+      "claim": "A CI-fix round reads the tests CI's log names as failing from the excerpt it shows its model, which keeps each of cargo's test name ... FAILED lines even far from a long log's end, so the round still runs those cargo tests first (issue #1657).",
+      "tests": [
+        "lib::agent::pull_rounds::a_ci_fix_finds_the_failing_cargo_tests_of_a_long_log_in_its_excerpt"
+      ]
+    }
+  ]
+}

@@ -23,17 +23,18 @@ use crate::pulls::maintenance::{
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
 use crate::pulls::{
-    CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests, Updated,
+    CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
+    Updated,
 };
 use crate::shares::{Share, effective_access};
 use crate::worktree::{PendingMerge, Worktree, conflicts_named, markers_named};
 
 #[derive(Clone, Copy)]
 pub(super) enum PullTask<'a> {
-    /// The failed check it fixes, its job's log, why its failing tests plainly fail
-    /// because of the pull request's change, if they do (see [`plainly_caused`]), and the
-    /// pull request's head that CI ran on.
-    Ci(&'a FailedCheck, &'a str, Option<&'a str>, &'a str),
+    /// The failed check it fixes, its job's log as the round read it, why its failing tests
+    /// plainly fail because of the pull request's change, if they do (see
+    /// [`plainly_caused`]), and the pull request's head that CI ran on.
+    Ci(&'a FailedCheck, &'a CiLog, Option<&'a str>, &'a str),
     Conflicts(&'a PendingMerge),
     /// A fix commit after the merge of the named base, whose resolution failed its checks.
     Fix(&'a str, &'a UnverifiedMerge),
@@ -1009,7 +1010,7 @@ impl Inner {
                 None
             } else {
                 // Read the log before taking a model slot: it can wait up to 10 minutes for it.
-                let log = pulls.ci_log(&share.name, check).await?;
+                let mut log = pulls.ci_log(&share.name, check).await?;
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
                 // No change fixes a failure of GitHub's: its jobs run again once instead.
                 if rerun.is_none()
@@ -1026,6 +1027,9 @@ impl Inner {
                         }
                     }
                 }
+                // Its model gets the run's small artifacts too, read under the same rule as
+                // the job's log (#1657).
+                log.read_artifacts(check, &repo, &creds).await;
                 Some(log)
             };
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
@@ -1067,7 +1071,7 @@ impl Inner {
                         access,
                         &active,
                         &wt,
-                        PullTask::Ci(check, &log.text, caused.as_deref(), &tip.commit),
+                        PullTask::Ci(check, &log, caused.as_deref(), &tip.commit),
                         round,
                         signed,
                         retry,
@@ -2109,7 +2113,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// peer its step moved from handed on for it (#1600), applied in `wt` already: its checks
     /// run on that model's answer first, without running the model, or, when that model hadn't
     /// finished, this round's model goes on from what it changed. The round records its own
-    /// model's answer while its checks run, for a move meanwhile.
+    /// model's answer while its checks run, for a move meanwhile. A CI-fix round saves CI's
+    /// whole log, and the text files of its run's small artifacts, in `wt` before its model
+    /// starts (#1657, see [`CiLog::save`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_pull_task(
         &self,
@@ -2178,7 +2184,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // A CI fix runs the tests CI's log names first, before any check that runs them too.
         let failing_command = match work {
             PullTask::Ci(_, log, ..) if access >= Access::Full => {
-                failing_tests_check(log, share, !left_to_ci.is_empty() || broad.is_some())
+                failing_tests_check(&log.text, share, !left_to_ci.is_empty() || broad.is_some())
             }
             _ => None,
         };
@@ -2262,8 +2268,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             PullTask::Ci(check, log, ..) => {
                 failed_check = format!("fixing failed check `{}`", check.name);
+                // Its model can search CI's whole log, and its run's artifacts' text files,
+                // saved in its checkout first (#1657).
+                let saved = log
+                    .save(&wt.path, &check.name)
+                    .await
+                    .context("saving CI's log and artifacts for the model")?;
                 (
-                    check.prompt(log, &guidance),
+                    check.prompt(log, &saved, &guidance),
                     failed_check.as_str(),
                     "CI fix",
                 )
@@ -2594,7 +2606,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
                 let waived = match work {
-                    PullTask::Ci(_, log, _, head) => passed_in_ci(wt, head, log, &results).await,
+                    PullTask::Ci(_, log, _, head) => {
+                        passed_in_ci(wt, head, &log.text, &results).await
+                    }
                     _ => Vec::new(),
                 };
                 let blocks = |r: &CheckResult| {
@@ -2824,6 +2838,38 @@ mod tests {
         assert_eq!(
             failing_tests_check("test a::b ... FAILED", &bare, true).as_deref(),
             Some("cargo test -- a::b")
+        );
+    }
+
+    /// Issue #1657: a CI fix's round reads the failing tests from the excerpt of the log it
+    /// shows its model. Of a long log, the excerpt keeps the `test ... FAILED` lines cargo
+    /// prints long before the log's end, so the round still runs those cargo tests first.
+    #[test]
+    fn a_ci_fix_finds_the_failing_cargo_tests_of_a_long_log_in_its_excerpt() {
+        let mut lines: Vec<String> = (0..1000)
+            .map(|i| format!("test app::tests::case_{i} ... ok"))
+            .collect();
+        lines[100] = "test shares::tests::keeps_ci_checks ... FAILED".to_owned();
+        lines[600] = "test plan::tests::parses ... FAILED".to_owned();
+        lines.extend(
+            [
+                "",
+                "test result: FAILED. 998 passed; 2 failed; 0 ignored; 0 measured; 0 filtered \
+                 out; finished in 9.20s",
+                "",
+                "error: test failed, to rerun pass `--lib`",
+            ]
+            .map(str::to_owned),
+        );
+        let log: String = lines
+            .iter()
+            .map(|line| format!("test\tRun cargo test\t2026-12-08T10:00:00.1234567Z {line}\n"))
+            .collect();
+        let read = CiLog::read(&log, "the failed job's log", 1);
+        assert!(read.text.lines().count() <= 400, "{}", read.text);
+        assert_eq!(
+            failing_tests_check(&read.text, &ci_share(&["test"]), true).as_deref(),
+            Some("cargo test --locked -- shares::tests::keeps_ci_checks plan::tests::parses")
         );
     }
 
@@ -3164,6 +3210,7 @@ mod tests {
             cost: None,
         }];
         let failed = FailedCheck::named("CI / build");
+        let log = CiLog::read("fake CI failure", "the failed job's log", 1);
         let round = "CI fix 1 of 2";
         let build = Some("CI / build");
 
@@ -3184,7 +3231,7 @@ mod tests {
         let carried = inner
             .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
             .await;
-        let work = PullTask::Ci(&failed, "fake CI failure", None, &head);
+        let work = PullTask::Ci(&failed, &log, None, &head);
         let mut retry = RetryRound::default();
         let fixed = inner
             .run_pull_task(
@@ -3242,7 +3289,7 @@ mod tests {
         let carried = inner
             .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
             .await;
-        let work = PullTask::Ci(&failed, "fake CI failure", None, &head);
+        let work = PullTask::Ci(&failed, &log, None, &head);
         let mut retry = RetryRound::default();
         let fixed = inner
             .run_pull_task(
@@ -3269,6 +3316,121 @@ mod tests {
         );
         assert_eq!(seen[0].1, "one\nhanded\n", "applied before the model ran");
         assert_eq!(fixed.ci_reason.as_deref(), Some("finished the fix"));
+        drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// A task [`LogReader`] ran: its prompt, and each file saved under `.proofkin-tmp/ci/` in
+    /// its workspace when it ran, with its lines.
+    type ReadRun = (String, Vec<(String, usize)>);
+
+    /// A model that records each task it runs ([`ReadRun`]), then fixes `a.txt`.
+    #[derive(Default)]
+    struct LogReader {
+        seen: std::sync::Mutex<Vec<ReadRun>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for LogReader {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let mut saved = Vec::new();
+            for entry in std::fs::read_dir(ctx.workspace.join(".proofkin-tmp").join("ci"))? {
+                let path = entry?.path();
+                let lines = std::fs::read_to_string(&path)?.lines().count();
+                let name = path.file_name().context("a file name")?;
+                saved.push((name.to_string_lossy().into_owned(), lines));
+            }
+            self.seen.lock().unwrap().push((task.prompt.clone(), saved));
+            std::fs::write(ctx.workspace.join("a.txt"), "one\nfixed\n")?;
+            Ok(Ran::new("Reason: fixed a.txt", None))
+        }
+    }
+
+    /// Issue #1657: before a CI fix's model starts, its round saves the failed job's whole
+    /// log in the checkout the model works in, as `.proofkin-tmp/ci/<check>.log`, once it has
+    /// cleared that folder of an earlier round's files, and its prompt names the file. The
+    /// fix it checks, which becomes its commit, has nothing under `.proofkin-tmp/`.
+    #[tokio::test]
+    async fn a_ci_fix_saves_the_whole_log_where_its_model_works_and_commits_none_of_it() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let head = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        let root = worktrees.path().join("app");
+        let wt = Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        let earlier = wt.path.join(".proofkin-tmp").join("ci");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("lint.log"), "an earlier round's log\n").unwrap();
+        let lines: String = (1..=1000).map(|i| format!("CI log line {i}\n")).collect();
+        let log = CiLog::read(&lines, "the failed job's log", 1);
+
+        let model = Arc::new(LogReader::default());
+        let mut config = crate::agent::tests::local_peer("w1");
+        config.executor = Some(model.clone());
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let command = "git grep -q fixed -- a.txt";
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        share.checks = [("fixed".to_owned(), command.to_owned())].into();
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        signed.checks = vec![CheckResult {
+            name: "fixed".into(),
+            command: command.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        }];
+        let failed = FailedCheck::named("CI / build");
+        let fixed = agent
+            .inner
+            .run_pull_task(
+                &SecretKey::generate().public(),
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                PullTask::Ci(&failed, &log, None, &head),
+                "CI fix 1 of 2",
+                &signed,
+                &mut RetryRound::default(),
+                CHECK_TIMEOUT,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let seen = model.seen.lock().unwrap().clone();
+        let [(prompt, saved)] = seen.as_slice() else {
+            panic!("one model run: {seen:?}");
+        };
+        assert_eq!(saved, &[("CI-build.log".to_owned(), 1000)]);
+        assert!(
+            prompt.contains(
+                "Saved: `.proofkin-tmp/ci/CI-build.log`, the job's whole log, redacted (1,000 \
+                 lines)"
+            ),
+            "{prompt}"
+        );
+        let tree = git(&wt.path, &["ls-tree", "-r", "--name-only", &fixed.tree]);
+        assert_eq!(tree, "a.txt\n");
         drop(wt);
         agent.shutdown().await;
     }
