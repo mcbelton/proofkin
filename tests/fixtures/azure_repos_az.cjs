@@ -7,7 +7,16 @@
 // pull request completes once it is shown (`completeOnShow`), the comment threads of each pull
 // request by its number (`threads`), and the evaluations of its branch policies (`policies`,
 // as `az repos pr policy list` lists them), which all approve once they were listed
-// `policiesPassAfter` times. Each call adds a line to calls.jsonl (its arguments, with the
+// `policiesPassAfter` times, or once the pull request's source branch moved
+// (`policiesPassOnPush`); `az repos pr policy queue` gives the evaluation it names a new,
+// running build (with `queuedBuildAfter`, it reads queued without a build for that many
+// listings, then has a build that passed), and adds a line to queued.jsonl. The Azure
+// Pipelines builds whose failed tasks'
+// logs a CI round reads are `pipelines`, by build ID: each with its timeline's records
+// (`timeline`) and its logs' lines by log ID (`logs`). The pipelines that build acme/app/app
+// are `definitions` (`az pipelines list`, `az pipelines show`), each with its ID, name and the
+// YAML file it runs (`yamlFilename`; none for a classic pipeline). Each call adds a line to
+// calls.jsonl (its arguments, with the
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
@@ -60,12 +69,20 @@ function tipOf(branch) {
   }).trim();
 }
 
-// An active pull request follows its source branch, as Azure DevOps does after a push.
+// An active pull request follows its source branch, as Azure DevOps does after a push; with
+// `policiesPassOnPush`, its build validations then build the new head, and pass.
 function follow(pr) {
   if (state.origin && pr.status === "active") {
     const head = tipOf(pr.sourceRefName.slice("refs/heads/".length));
     if (head !== pr.lastMergeSourceCommit.commitId) {
       pr.lastMergeSourceCommit = { commitId: head };
+      if (state.policiesPassOnPush) {
+        for (const p of state.policies || []) {
+          state.builds = (state.builds || 0) + 1;
+          p.status = "approved";
+          p.context = { buildId: 100 + state.builds, isExpired: false };
+        }
+      }
       save();
     }
   }
@@ -108,10 +125,32 @@ function threadsOf(pr) {
   return state.threads[key];
 }
 
+// A REST call of Azure Pipelines' Build API through `az devops invoke`: a build's timeline, and
+// one of its logs as JSON lines, from `pipelines` in the state, by the build's ID.
+function invokeBuild(route) {
+  if (route.project !== "app") fail("TF200016: The following project does not exist: x");
+  const resource = flag("resource");
+  const method = flag("http-method");
+  record("invoked.jsonl", { area: "build", resource, method, route, body: null });
+  const build = (state.pipelines || {})[route.buildId];
+  if (!build) fail(`TF215015: The requested build ${route.buildId} could not be found.`);
+  if (resource === "timeline" && method === "GET") {
+    return { id: "timeline", records: build.timeline };
+  }
+  if (resource === "logs" && method === "GET") {
+    const lines = (build.logs || {})[route.logId];
+    if (!lines) fail(`The requested log ${route.logId} was not found.`);
+    return { count: lines.length, value: lines };
+  }
+  fail(`unexpected build REST call: ${method} ${resource}`, 2);
+}
+
 // A REST call of Azure DevOps' Git API through `az devops invoke`.
 function invoke() {
   inOrganization();
-  if (flag("area") !== "git" || flag("api-version") !== "7.1") fail("unexpected API area or version");
+  if (flag("api-version") !== "7.1") fail("unexpected API version");
+  if (flag("area") === "build") return invokeBuild(routeParameters());
+  if (flag("area") !== "git") fail("unexpected API area");
   const route = routeParameters();
   if (route.project !== "app" || route.repositoryId !== "app") fail("TF401019: no such repository");
   const resource = flag("resource");
@@ -232,11 +271,56 @@ if (command.startsWith("account show")) {
   inOrganization();
   pullRequest(flag("id"));
   state.policyLists = (state.policyLists || 0) + 1;
+  // A build validation queued again with `queuedBuildAfter` gets its build only now, passed.
+  for (const p of state.policies || []) {
+    if (p.listsWithoutBuild === undefined) continue;
+    if (p.listsWithoutBuild > 0) {
+      p.listsWithoutBuild -= 1;
+      continue;
+    }
+    delete p.listsWithoutBuild;
+    state.builds = (state.builds || 0) + 1;
+    p.status = "approved";
+    p.context = { buildId: 100 + state.builds, isExpired: false };
+  }
   if (state.policiesPassAfter !== undefined && state.policyLists >= state.policiesPassAfter) {
     for (const p of state.policies || []) p.status = "approved";
   }
   save();
   console.log(JSON.stringify(state.policies || []));
+} else if (command === "repos pr policy queue") {
+  // Queues a policy's evaluation again: a build validation gets a new build, running; with
+  // `queuedBuildAfter`, it reads queued, without a build, for that many listings first.
+  inOrganization();
+  pullRequest(flag("id"));
+  const id = flag("evaluation-id");
+  const evaluation = (state.policies || []).find((p) => p.evaluationId === id);
+  if (!evaluation) fail("TF401182: The policy evaluation was not found.");
+  if (state.queuedBuildAfter) {
+    evaluation.status = "queued";
+    evaluation.context = {};
+    evaluation.listsWithoutBuild = state.queuedBuildAfter;
+  } else {
+    state.builds = (state.builds || 0) + 1;
+    evaluation.status = "running";
+    evaluation.context = { buildId: 100 + state.builds, isExpired: false };
+  }
+  save();
+  record("queued.jsonl", { id: flag("id"), evaluationId: id });
+  console.log(JSON.stringify(evaluation));
+} else if (command === "pipelines list") {
+  // The Azure Pipelines pipelines (`definitions`) that build a repository on Azure Repos.
+  inRepository();
+  if ((flag("repository-type") || "").toLowerCase() !== "tfsgit") fail("unexpected repository type");
+  const listed = (state.definitions || []).map(({ id, name }) => ({ id, name, path: "\\" }));
+  console.log(JSON.stringify(listed));
+} else if (command === "pipelines show") {
+  inOrganization();
+  if (flag("project") !== "app") fail("TF200016: The following project does not exist: x");
+  const found = (state.definitions || []).find((d) => String(d.id) === flag("id"));
+  if (!found) fail(`Pipeline definition with id ${flag("id")} does not exist.`);
+  const process = found.yamlFilename ? { type: 2, yamlFilename: found.yamlFilename } : { type: 1 };
+  console.log(JSON.stringify({ id: found.id, name: found.name, process, repository: { name: "app", type: "TfsGit" } }));
 } else if (command === "devops invoke") {
   console.log(JSON.stringify(invoke()));
 } else {

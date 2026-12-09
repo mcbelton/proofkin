@@ -24,8 +24,8 @@ use proofkin::github::{
 use proofkin::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
 use proofkin::profile::PlanMerge;
 use proofkin::pulls::{
-    Asked, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened, ProfilePulls,
-    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
+    Asked, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
+    ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
 };
 use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
 use proofkin::worktree::Worktree;
@@ -177,6 +177,10 @@ impl PullRequests for FastPulls {
         self.0.failed_check(share, number, head).await
     }
 
+    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+        self.0.ci_log(share, check).await
+    }
+
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {
         self.0.cancel_ci(share, number, head).await
     }
@@ -188,11 +192,23 @@ impl PullRequests for FastPulls {
     async fn ci_not_started(
         &self,
         share: &str,
+        number: u64,
         head: &str,
         waited: Duration,
         wait: Duration,
     ) -> Result<Option<CiNotStarted>> {
-        self.0.ci_not_started(share, head, waited, wait).await
+        self.0
+            .ci_not_started(share, number, head, waited, wait)
+            .await
+    }
+
+    async fn queue_ci(
+        &self,
+        share: &str,
+        number: u64,
+        found: &CiNotStarted,
+    ) -> Result<Option<String>> {
+        self.0.queue_ci(share, number, found).await
     }
 
     async fn actions_status(&self, share: &str) -> Result<Option<ActionsStatus>> {
@@ -288,6 +304,12 @@ impl PullRequests for FastPulls {
         Duration::from_millis(20)
     }
 
+    /// A build validation no build of was queued counts as CI that didn't start after 3 s,
+    /// not 10 minutes.
+    fn ci_start_wait(&self) -> Duration {
+        Duration::from_secs(3)
+    }
+
     fn rate_notice(&self) -> Option<String> {
         self.0.rate_notice()
     }
@@ -331,6 +353,32 @@ impl Executor for FixingModel {
         self.shown.lock().unwrap().push(threads);
         Ok(Ran::new(
             json!(answers).to_string(),
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+/// A model that, asked to fix a failed CI check, makes the README's text valid and says so.
+#[derive(Default)]
+struct CiFixingModel {
+    /// The prompt of each round.
+    shown: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for CiFixingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        if !task.prompt.contains("## Fix a failing pull request check") {
+            anyhow::bail!("the model was asked for something other than a CI fix");
+        }
+        self.shown.lock().unwrap().push(task.prompt.clone());
+        fs::write(ctx.workspace.join("README.md"), "valid work CI passes\n")?;
+        Ok(Ran::new(
+            "Reason: the README check failed on the app's description; it is valid now.".to_owned(),
             Some("fake-model".into()),
         ))
     }
@@ -705,10 +753,9 @@ async fn a_plans_pull_request_step_on_an_azure_repos_repository_opens_its_pull_r
 /// reviewer's thread through the pull requests' seam, and the boss merges the pull request
 /// itself once its blocking branch policy passes. The round's model fixes what the thread
 /// asks; its agent pushes the fix with the account, replies in the thread and resolves it.
-/// While the build policy runs the step waits for it; once it passes, the folder's checks run
-/// on the head merged with its base (Azure Pipelines aren't followed yet), and the boss,
-/// through its own connected account, completes the pull request at that head without
-/// bypassing a policy.
+/// While the build policy runs the step waits for it; once it passes (part 3: the build
+/// validation is the pull request's CI), the boss, through its own connected account, completes
+/// the pull request at that head on CI without bypassing a policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once_the_policies_pass()
 {
@@ -767,8 +814,6 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
             .shares
             .set_review_from("app", &[REVIEWER.to_owned()])
             .unwrap();
-        // Without CI to follow, the boss merges on the checks the folder's agent runs.
-        worker.shares.set_merge_without_ci("app", true).unwrap();
     });
     let (boss, worker) = world.start(worker).await;
 
@@ -780,10 +825,11 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
         panic!("{:?}\n{said:#?}", states["ship"]);
     };
     assert!(verified);
+    // It merged on CI, the build that passed, not on the folder's checks.
     assert!(
         output.starts_with(
             "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
-        ) && output.contains("This repository has no CI: it merged on"),
+        ) && !output.contains("This repository has no CI"),
         "{output}"
     );
 
@@ -859,11 +905,300 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
     }
     let config = fs::read_to_string(world.clone.join(".git").join("config")).unwrap();
     assert!(!config.contains("fake-aad-token"), "{config}");
-    // Strict, the boss made sure the base hadn't moved since the folder's checks ran.
+    // Strict, the boss made sure the base hadn't moved since the build merged it.
     let commands = world.commands();
     for wanted in ["repos pr policy list", "repos ref list", "devops invoke"] {
         assert!(commands.iter().any(|c| c == wanted), "{commands:?}");
     }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1396, part 3: on Azure Repos, a plan's pull request step follows the pull request's
+/// build validation as its CI, and one that didn't run on the head is CI that didn't start, as
+/// #1367 tells it on GitHub: the step says so, naming the build and why, and queues it again
+/// (`az repos pr policy queue`, by its evaluation) without a commit. It then waits for the
+/// build, and once it passes the boss completes the pull request at the same head, on CI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_build_validation_that_didnt_start_is_reported_and_queued_again() {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // The blocking build validation's last result expired: no build of it runs on the
+        // head until it is queued again. It passes once listed 12 times.
+        "policies": [{
+            "evaluationId": "ci-evaluation",
+            "configuration": {
+                "isBlocking": true,
+                "isEnabled": true,
+                "isDeleted": false,
+                "type": {
+                    "id": "0609b952-1397-4640-95ec-e00a01b2c241",
+                    "displayName": "Build",
+                },
+                "settings": { "displayName": "CI" },
+            },
+            "status": "approved",
+            "context": { "buildId": 1, "isExpired": true },
+        }],
+        "policiesPassAfter": 12,
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    // It runs no model: it serves its folder for the pull request step.
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ) && !output.contains("This repository has no CI"),
+        "{output}"
+    );
+    // The step said why CI didn't start, and that it queued the build again.
+    let short = &world.signed[..7];
+    assert!(
+        said.iter().any(|text| text.contains(&format!(
+            "CI didn't start on `{short}`: Azure Pipelines didn't run its build validation \
+             `Build (CI)` (its last build's result expired)"
+        ))),
+        "{said:#?}"
+    );
+    assert!(
+        said.iter().any(|text| text.contains(&format!(
+            "queued the build validation `Build (CI)` again on `{short}` to start CI"
+        ))),
+        "{said:#?}"
+    );
+    // Queued once, by its evaluation, with no commit: the boss merged the signed work's head.
+    let queued = lines(&world.az.join("queued.jsonl"));
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0]["evaluationId"], "ci-evaluation");
+    assert_eq!(queued[0]["id"], "7");
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1396, part 3: on Azure Repos, a build validation no build of was queued for the
+/// wait for CI to start is queued again once, and what it queued gets that whole wait to start
+/// too, as an empty commit's CI does on GitHub. Azure DevOps shows the queued evaluation without
+/// a build for a while: the step doesn't queue it again meanwhile, and once its build passed,
+/// the boss completes the pull request at the same head, on CI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_queued_build_validation_gets_the_wait_for_ci_to_start_before_another_queue()
+ {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // No build of the blocking build validation was queued for the head. Queued again, it
+        // reads queued without a build for two more listings, then has a build that passed.
+        "policies": [{
+            "evaluationId": "ci-evaluation",
+            "configuration": {
+                "isBlocking": true,
+                "isEnabled": true,
+                "isDeleted": false,
+                "type": {
+                    "id": "0609b952-1397-4640-95ec-e00a01b2c241",
+                    "displayName": "Build",
+                },
+                "settings": { "displayName": "CI" },
+            },
+            "status": "queued",
+            "context": {},
+        }],
+        "queuedBuildAfter": 2,
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ) && !output.contains("This repository has no CI"),
+        "{output}"
+    );
+    let short = &world.signed[..7];
+    assert!(
+        said.iter().any(|text| text.contains(&format!(
+            "CI didn't start on `{short}`: Azure Pipelines didn't run its build validation \
+             `Build (CI)` (no build of it was queued in 3 seconds)"
+        ))),
+        "{said:#?}"
+    );
+    // Queued once: the step waited for the build it queued rather than queuing it again.
+    let queued = lines(&world.az.join("queued.jsonl"));
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(
+        !said.iter().any(|text| text.contains("it queued CI again")),
+        "{said:#?}"
+    );
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1396, part 3: on Azure Repos, a plan's pull request step whose blocking build
+/// validation failed starts a CI-fix round with the failed Azure Pipelines build's log, as it
+/// does with a failed GitHub Actions job's: the logs of the build's failed tasks, read through
+/// the pull requests' seam (the build's timeline and logs, `az devops invoke`). The round's
+/// model is shown that log, under the build validation's name, and not the logs of the tasks
+/// that passed or of the job around the failed task; its fix is pushed with the account, the
+/// build validation passes on the new head, and the boss completes the pull request there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_failed_azure_pipelines_build_starts_a_ci_fix_round_with_its_log() {
+    let _az = FAKE_AZ.lock().await;
+    let record = |kind: &str, name: &str, result: &str, log: u64, start: &str| {
+        json!({
+            "type": kind,
+            "name": name,
+            "result": result,
+            "state": "completed",
+            "startTime": start,
+            "log": { "id": log },
+        })
+    };
+    let mut world = World::new(json!({
+        "prs": [],
+        // The blocking build validation failed: its build 41 failed in one task. Once the
+        // step's branch moves, it builds the new head, and passes.
+        "policies": [{
+            "evaluationId": "ci-evaluation",
+            "configuration": {
+                "isBlocking": true,
+                "isEnabled": true,
+                "isDeleted": false,
+                "type": {
+                    "id": "0609b952-1397-4640-95ec-e00a01b2c241",
+                    "displayName": "Build",
+                },
+                "settings": { "displayName": "CI" },
+            },
+            "status": "rejected",
+            "context": { "buildId": 41 },
+        }],
+        "policiesPassOnPush": true,
+        "pipelines": { "41": {
+            "timeline": [
+                record("Job", "Linux", "failed", 2, "2026-12-08T10:00:00Z"),
+                record("Task", "Checkout", "succeeded", 3, "2026-12-08T10:00:01Z"),
+                record("Task", "Check the README", "failed", 4, "2026-12-08T10:01:00Z"),
+            ],
+            "logs": {
+                "2": ["the job's own log"],
+                "3": ["Cloning the repository"],
+                "4": [
+                    "2026-12-08T10:01:30Z README.md doesn't describe the app",
+                    "##[error]Bash exited with code '1'.",
+                ],
+            },
+        }},
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    let model = Arc::new(CiFixingModel::default());
+    let worker = world.worker(|worker| worker.executor = Some(model.clone()));
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none update=off").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+
+    // One CI-fix round, which read the failed build's log and showed it to the model.
+    assert!(
+        said.iter()
+            .any(|text| text.contains("read the failed build's log for failed check `Build (CI)`")),
+        "{said:#?}"
+    );
+    let shown = model.shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    let prompt = &shown[0];
+    assert!(
+        prompt.contains("source=\"Azure Pipelines failed build\"")
+            && prompt.contains("Failed build: Build (CI)")
+            && prompt.contains(
+                "Check the README\t2026-12-08T10:01:30Z README.md doesn't describe the app"
+            )
+            && prompt.contains("Check the README\t##[error]Bash exited with code '1'.")
+            && !prompt.contains("Cloning the repository")
+            && !prompt.contains("the job's own log"),
+        "{prompt}"
+    );
+    let read: Vec<(Value, Value)> = lines(&world.az.join("invoked.jsonl"))
+        .into_iter()
+        .filter(|call| call["area"] == "build")
+        .map(|call| (call["resource"].clone(), call["route"]["logId"].clone()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (json!("timeline"), Value::Null),
+            (json!("logs"), json!("4"))
+        ]
+    );
+
+    // Its fix was pushed with the account, and the boss completed the pull request there.
+    let head = bare_git(
+        &world.origin,
+        &["rev-parse", &format!("refs/heads/{BRANCH}")],
+    );
+    assert_ne!(head, world.signed);
+    assert_eq!(
+        bare_git(&world.origin, &["show", &format!("{head}:README.md")]),
+        "valid work CI passes"
+    );
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        head.as_str()
+    );
     boss.shutdown().await;
     worker.shutdown().await;
 }

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-PIPELINES-BUILDS-ARE-CHECKS",
+      "area": "azure repos",
+      "claim": "An Azure Repos pull request's blocking build validations are its checks, read through the pull requests' seam as GitHub's are: CI started once each has a build on the head, it is pending while one runs, failing once one failed, and the step sees which build failed (the check a CI round is for); once each passed the step reports it ready and the boss merges it on CI. Optional and not applicable build validations aren't checks. A pull request none applies to has no CI: the step waits for checks to start, and the boss merges it only on the record of the checks its folder's agent ran without CI.",
+      "tests": [
+        "lib::azure_repos::the_build_validation_runs_of_an_azure_pull_request_are_its_checks"
+      ]
+    },
+    {
+      "id": "AZURE-PIPELINES-NOT-STARTED-QUEUED-AGAIN",
+      "area": "azure repos",
+      "claim": "A build validation that didn't run on an Azure Repos pull request's head is CI that didn't start, as #1367 tells it on GitHub: at once when its result expired or Azure DevOps couldn't queue it, and once the wait for CI to start is over when no build of it was queued.       The step says so, naming each build and why, and queues it again with az repos pr policy queue, by its evaluation, without a commit; then it waits for the build, giving what it queued the whole wait for CI to start before it queues it again, and once it passes the boss completes the pull request at the same head, on CI.",
+      "tests": [
+        "lib::azure_repos::an_azure_build_validation_that_didnt_start_is_reported_and_queued_again",
+              "azure_repos::on_azure_repos_a_build_validation_that_didnt_start_is_reported_and_queued_again",
+              "azure_repos::on_azure_repos_a_queued_build_validation_gets_the_wait_for_ci_to_start_before_another_queue"
+      ]
+    }
+  ]
+}

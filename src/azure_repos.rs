@@ -13,9 +13,19 @@
 //!
 //! What Proofkin writes for az (titles, descriptions, comments) goes to az in files
 //! (`--title=@<file>`, `--in-file`), never on its command line, where Windows' batch launcher
-//! and az's own parsing would change it. Azure Pipelines come in part 3: until then a
-//! repository on Azure Repos counts as one without CI, and the folder's checks decide (#1153).
+//! and az's own parsing would change it.
+//!
+//! Azure Pipelines are the pull request's CI (part 3): its blocking build validations, as their
+//! policy evaluations report them, are its checks. The step waits for them and names the one
+//! that failed; its CI-fix round reads the logs of that build's failed tasks (its timeline and
+//! logs, through `az devops invoke`), as it reads a failed GitHub Actions job's. A build
+//! validation that didn't run on the head is reported and queued again
+//! (`az repos pr policy queue`), as an empty commit starts GitHub Actions again (#1367). A pull
+//! request no build validation applies to has no CI, and the folder's checks decide (#1153).
+//! Connect a repository's CI stage names the pipelines that build it ([`pipelines`]).
 
+use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,11 +36,11 @@ use serde_json::{Value, json};
 use crate::Profile;
 use crate::github::{CloneUpdate, GithubCredentials, MergeRefusal, PlanMergeCheck, Repo, TaskBase};
 use crate::protocol::ReadyPullRequest;
-use crate::pulls::ci::CheckLimits;
+use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::reviews::{HostComment, HostThread};
 use crate::pulls::{
-    Asked, ChecksWait, CommitStatus, Conflict, MergeHost, Opened, PullHead, PullRequestAsk,
-    ReviewThreads, Status,
+    Asked, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck, MergeHost, Opened, PullHead,
+    PullRequestAsk, ReviewThreads, Status,
 };
 use crate::repo_account::{AzureRepo, Cli, OsCredentialStore, RepoAccount, RepoAccounts};
 
@@ -52,6 +62,49 @@ pub(crate) const POLICIES_PENDING: &str = "AZURE_POLICIES_PENDING";
 
 /// The merge state of an active pull request a blocking branch policy rejected.
 pub(crate) const POLICY_REJECTED: &str = "AZURE_POLICY_REJECTED";
+
+/// The type of Azure DevOps' build validation policy.
+const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
+
+/// A blocking build validation that applies to a pull request, as its policy evaluation
+/// reports it: one of the pull request's checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Build {
+    /// Its name, as [`policy_name`] gives it.
+    name: String,
+    /// Its policy evaluation's ID, which queues it again.
+    evaluation: Option<String>,
+    /// Its latest Azure Pipelines build, whose log a CI round reads once it failed.
+    build: Option<NonZeroU64>,
+    state: BuildState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BuildState {
+    Passed,
+    Failed,
+    /// Its build is queued for an agent or running.
+    Running,
+    /// No build of it runs for the head, and why. `now`: that is so at once (Azure DevOps
+    /// couldn't queue it, its result expired, it is queued only by hand); otherwise only once
+    /// it stays so for the wait for CI to start.
+    NotStarted {
+        why: &'static str,
+        now: bool,
+    },
+}
+
+/// A build validation that didn't run on a pull request's head (see
+/// [`AzureRepos::ci_not_started`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledBuild {
+    /// Its name, as the step's card says it.
+    pub name: String,
+    /// Why it didn't run, in words.
+    pub why: String,
+    /// Its policy evaluation's ID, which queues it again.
+    pub evaluation: Option<String>,
+}
 
 /// How a pull request's branch policies stand, as their evaluations report them
 /// (`az repos pr policy list`). Only the blocking ones count, as when Azure DevOps completes
@@ -146,30 +199,7 @@ impl AzureRepos {
 
     /// Runs az with `args` and the account; its JSON answer.
     async fn az(&self, args: &[&str]) -> Result<Value> {
-        let what: Vec<&str> = args
-            .iter()
-            .take_while(|arg| !arg.starts_with('-'))
-            .copied()
-            .collect();
-        let mut cmd = self.cli.command(args);
-        cmd.envs(self.account.az_env(&self.token));
-        let out = tokio::time::timeout(AZ_TIMEOUT, self.cli.run(&mut cmd))
-            .await
-            .map_err(|_| anyhow!("az {} didn't answer in 2 minutes", what.join(" ")))??;
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            let said = crate::redact::redact(said.trim()).0;
-            bail!(
-                "az {} failed: {}",
-                what.join(" "),
-                crate::runs::one_line(&said)
-            );
-        }
-        if out.stdout.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&out.stdout)
-            .with_context(|| format!("reading the answer of az {}", what.join(" ")))
+        az_json(&self.cli, &self.account, &self.token, args).await
     }
 
     /// Calls Azure DevOps' Git REST API on `resource` (`az devops invoke`), at `route` (the
@@ -181,12 +211,28 @@ impl AzureRepos {
         method: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        let mut route = route.to_vec();
+        route.insert(0, ("repositoryId", self.azure.repository.clone()));
+        self.devops_invoke("git", resource, &route, method, body)
+            .await
+    }
+
+    /// Calls Azure DevOps' REST API `area` on `resource` (`az devops invoke`), at `route` (the
+    /// project is added), with `body` in a file.
+    async fn devops_invoke(
+        &self,
+        area: &str,
+        resource: &str,
+        route: &[(&str, String)],
+        method: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let files = AzFiles::new()?;
         let mut args: Vec<String> = [
             "devops",
             "invoke",
             "--area",
-            "git",
+            area,
             "--resource",
             resource,
             "--api-version",
@@ -201,7 +247,6 @@ impl AzureRepos {
         args.push(self.organization());
         args.push("--route-parameters".to_owned());
         args.push(format!("project={}", self.azure.project));
-        args.push(format!("repositoryId={}", self.azure.repository));
         args.extend(route.iter().map(|(name, value)| format!("{name}={value}")));
         if let Some(body) = body {
             let path = files.write("body.json", &body.to_string())?;
@@ -351,33 +396,209 @@ impl AzureRepos {
         Ok(opened)
     }
 
-    /// State and mergeability of pull request `number`. Azure Pipelines come in part 3:
-    /// until then no check counts as started on its head. An active pull request Azure DevOps
-    /// could merge waits while its blocking branch policies haven't all passed.
+    /// State and mergeability of pull request `number`. Its blocking build validations are its
+    /// checks: CI started once each has a build on the head, and they pass once each passed.
+    /// An active pull request Azure DevOps could merge waits while its blocking branch
+    /// policies, build validations among them, haven't all passed.
     pub async fn status(&self, number: u64) -> Result<Status> {
         let status = status_of(&self.show(number).await?, number);
-        if status.state != "OPEN" || status.merge_state.as_deref() != Some("CLEAN") {
+        if status.state != "OPEN" {
             return Ok(status);
         }
-        Ok(held_by(status, &self.policies(number).await?))
+        let evaluations = self.evaluations(number).await?;
+        let builds = builds_of(&evaluations)?;
+        let status = with_builds(status, &builds);
+        if status.merge_state.as_deref() != Some("CLEAN") {
+            return Ok(status);
+        }
+        Ok(held_by(status, &policies_of(&evaluations)?, &builds))
     }
 
-    /// How the blocking branch policies of pull request `number` stand.
-    async fn policies(&self, number: u64) -> Result<Policies> {
+    /// The policy evaluations of pull request `number` (`az repos pr policy list`).
+    async fn evaluations(&self, number: u64) -> Result<Value> {
         let id = format!("--id={number}");
-        let evaluations = self
-            .az(&[
+        self.az(&[
+            "repos",
+            "pr",
+            "policy",
+            "list",
+            &id,
+            &self.organization(),
+            "--output",
+            "json",
+        ])
+        .await
+    }
+
+    /// A blocking build validation that failed on pull request `number`: the check a CI round
+    /// is for, with its failed build, whose failed tasks' logs the round reads (see
+    /// [`Self::build_log`]).
+    pub async fn failed_build(&self, number: u64) -> Result<Option<FailedCheck>> {
+        let builds = builds_of(&self.evaluations(number).await?)?;
+        Ok(builds
+            .into_iter()
+            .find(|build| build.state == BuildState::Failed)
+            .map(|build| FailedCheck::azure_build(build.name, build.build)))
+    }
+
+    /// The log a CI-fix round reads of failed build validation `check`: the logs of its Azure
+    /// Pipelines build's failed tasks, as the build's timeline lists them (through
+    /// `az devops invoke`: az pipelines has no command for a build's logs), redacted and cut
+    /// to their last 200 lines. Like a GitHub Actions job's log, it is asked for again on an
+    /// error or while the timeline names no failed task's log yet ([`LOG_TRIES`] times over
+    /// 10 minutes).
+    pub async fn build_log(&self, check: &FailedCheck) -> Result<CiLog> {
+        let build = check.build.with_context(|| {
+            format!(
+                "Azure DevOps didn't say which build of `{}` failed",
+                check.name
+            )
+        })?;
+        let wait = crate::pulls::ci::log_retry_wait();
+        let mut error = None;
+        for attempt in 1..=LOG_TRIES {
+            if attempt > 1 {
+                tokio::time::sleep(wait).await;
+            }
+            match self.failed_tasks_log(build).await {
+                Ok(Some(log)) => return Ok(CiLog::read(&log, "the failed build's log", attempt)),
+                Ok(None) => error = None,
+                Err(e) => error = Some(e),
+            }
+        }
+        match error {
+            Some(error) => Err(error.context(format!(
+                "Azure Pipelines didn't provide build {build}'s log in {LOG_TRIES} tries over \
+                 10 minutes"
+            ))),
+            None => bail!(
+                "Azure Pipelines build {build} named no failed task with a log in {LOG_TRIES} \
+                 tries over 10 minutes"
+            ),
+        }
+    }
+
+    /// The logs of the failed tasks of Azure Pipelines build `build` (without any, of its
+    /// failed jobs), each line after its task's name, as `gh run view --log-failed` puts a
+    /// step's; none while its timeline names no failed one with a log.
+    async fn failed_tasks_log(&self, build: NonZeroU64) -> Result<Option<String>> {
+        let build = build.to_string();
+        let timeline = self
+            .devops_invoke(
+                "build",
+                "timeline",
+                &[("buildId", build.clone())],
+                "GET",
+                None,
+            )
+            .await?;
+        let records = timeline["records"]
+            .as_array()
+            .context("Azure Pipelines didn't list the build's timeline")?;
+        let failed = |kind: &str| {
+            let mut found: Vec<(&Value, u64)> = records
+                .iter()
+                .filter(|record| {
+                    record["type"].as_str() == Some(kind)
+                        && record["result"].as_str() == Some("failed")
+                })
+                .filter_map(|record| Some((record, record["log"]["id"].as_u64()?)))
+                .collect();
+            found.sort_by_key(|(record, _)| {
+                (
+                    record["startTime"].as_str().unwrap_or_default().to_owned(),
+                    record["order"].as_u64(),
+                )
+            });
+            found
+        };
+        let mut tasks = failed("Task");
+        if tasks.is_empty() {
+            tasks = failed("Job");
+        }
+        let mut log = String::new();
+        for (task, id) in tasks {
+            let lines = self
+                .devops_invoke(
+                    "build",
+                    "logs",
+                    &[("buildId", build.clone()), ("logId", id.to_string())],
+                    "GET",
+                    None,
+                )
+                .await?;
+            let lines = lines["value"]
+                .as_array()
+                .context("Azure Pipelines didn't give a failed task's log lines")?;
+            let name = task["name"]
+                .as_str()
+                .unwrap_or("a failed task")
+                .replace(char::is_control, " ");
+            for line in lines.iter().filter_map(Value::as_str) {
+                writeln!(log, "{name}\t{line}").expect("writing to a String");
+            }
+        }
+        Ok((!log.trim().is_empty()).then_some(log))
+    }
+
+    /// Whether CI didn't start on `head` of pull request `number`, a head whose build
+    /// validations the step first saw not running `waited` ago: Azure DevOps couldn't queue
+    /// one, its result expired, or it is queued only by hand; or, after `wait`, none of its
+    /// builds was queued for the head.
+    pub async fn ci_not_started(
+        &self,
+        number: u64,
+        head: &str,
+        waited: Duration,
+        wait: Duration,
+    ) -> Result<Option<crate::github::CiNotStarted>> {
+        let builds = builds_of(&self.evaluations(number).await?)?;
+        let stalled = stalled_builds(&builds, waited, wait);
+        Ok((!stalled.is_empty()).then(|| crate::github::CiNotStarted {
+            head: head.to_owned(),
+            why: crate::github::NotStartedWhy::BuildValidation { builds: stalled },
+        }))
+    }
+
+    /// Queues the build validations of pull request `number` that didn't run (`found`) again
+    /// (`az repos pr policy queue`): what it queued, in words.
+    pub async fn queue_builds(
+        &self,
+        number: u64,
+        found: &crate::github::CiNotStarted,
+    ) -> Result<String> {
+        let crate::github::NotStartedWhy::BuildValidation { builds } = &found.why else {
+            bail!("Azure DevOps queues only build validations again");
+        };
+        let id = format!("--id={number}");
+        let mut queued = Vec::new();
+        for build in builds {
+            let evaluation = build.evaluation.as_deref().with_context(|| {
+                format!(
+                    "Azure DevOps didn't say which evaluation of `{}` to queue again",
+                    build.name
+                )
+            })?;
+            let evaluation = format!("--evaluation-id={evaluation}");
+            self.az(&[
                 "repos",
                 "pr",
                 "policy",
-                "list",
+                "queue",
                 &id,
+                &evaluation,
                 &self.organization(),
                 "--output",
                 "json",
             ])
-            .await?;
-        policies_of(&evaluations)
+            .await
+            .with_context(|| format!("queuing `{}` again", build.name))?;
+            queued.push(format!("`{}`", build.name));
+        }
+        Ok(format!(
+            "queued the build validation {} again",
+            queued.join(", ")
+        ))
     }
 
     pub async fn mark_ready(&self, number: u64) -> Result<()> {
@@ -649,10 +870,12 @@ impl MergeHost for AzureRepos {
 
     /// Waits while Azure DevOps works out whether the ready pull request can be merged, and
     /// while a blocking branch policy (required reviewers, build validation) still evaluates
-    /// it: it is ready only once they all pass, and never once one rejected it. It merges
-    /// only on the checks its folder's agent ran without CI (#1153): Azure Pipelines come in
-    /// part 3, so no CI check of its can be stuck in progress (#1623). Strict, it is behind
-    /// when its base branch moved on from the commit those checks ran on.
+    /// it: it is ready only once they all pass, and never once one rejected it. It merges on
+    /// CI once each blocking build validation passed on the head; a pull request none applies
+    /// to, only on the checks its folder's agent ran without CI (#1153). Strict, it is behind
+    /// when its base branch moved on from the commit its builds merged it with, or from the
+    /// one those checks ran on. A build still in progress is waited for: re-running a check
+    /// stuck in progress past its limit (#1623) is GitHub Actions', so `_stuck` isn't read.
     async fn check_ready(
         &self,
         _host: &str,
@@ -676,11 +899,7 @@ impl MergeHost for AzureRepos {
             .without_ci
             .as_deref()
             .and_then(|record| record.git.as_ref())
-            .map(|git| git.base.clone())
-            .context(
-                "Proofkin doesn't follow Azure Pipelines yet: the boss merges a pull request on \
-                 Azure Repos only on the checks its folder's agent ran without CI",
-            )?;
+            .map(|git| git.base.clone());
         let deadline = tokio::time::Instant::now() + wait.up_to;
         loop {
             let mut pending = None;
@@ -702,24 +921,55 @@ impl MergeHost for AzureRepos {
                     if self.has_open_thread(ready.number).await? {
                         bail!("an open review thread needs to be resolved");
                     }
-                    match self.policies(ready.number).await? {
+                    let evaluations = self.evaluations(ready.number).await?;
+                    let builds = builds_of(&evaluations)?;
+                    match policies_of(&evaluations)? {
                         Policies::Rejected(names) => bail!(
                             "Azure DevOps' branch policies rejected the pull request: {}",
                             names.join(", ")
                         ),
                         Policies::Pending(names) => pending = Some(names),
+                        // A build of an earlier merge passes its policy, but not as CI here.
+                        Policies::Passed
+                            if builds.iter().any(|build| build.state != BuildState::Passed) =>
+                        {
+                            pending = Some(
+                                builds
+                                    .iter()
+                                    .filter(|build| build.state != BuildState::Passed)
+                                    .map(|build| build.name.clone())
+                                    .collect(),
+                            );
+                        }
                         Policies::Passed => {
+                            let with_ci = !builds.is_empty();
+                            let tested = if with_ci {
+                                pr["lastMergeTargetCommit"]["commitId"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                            } else {
+                                Some(checked_base.clone().context(
+                                    "no Azure Pipelines build validation applies to the pull \
+                                     request, and its folder's agent sent no record of the \
+                                     checks it ran without CI",
+                                )?)
+                            };
                             if strict {
                                 let base = branch_of(&pr["targetRefName"]).context(
                                     "Azure DevOps didn't report the pull request's base branch",
                                 )?;
-                                if self.branch_head(base).await? != checked_base {
+                                if Some(self.branch_head(base).await?) != tested {
                                     return Ok(PlanMergeCheck::Behind {
                                         base: base.to_owned(),
                                     });
                                 }
                             }
-                            return Ok(PlanMergeCheck::WithoutCi(ready.number.to_string()));
+                            let id = ready.number.to_string();
+                            return Ok(if with_ci {
+                                PlanMergeCheck::Ready(id)
+                            } else {
+                                PlanMergeCheck::WithoutCi(id)
+                            });
                         }
                     }
                 }
@@ -814,6 +1064,126 @@ impl MergeHost for AzureRepos {
     async fn comment(&self, id: &str, body: &str) -> Result<()> {
         AzureRepos::comment(self, Self::number(id)?, body).await
     }
+}
+
+/// Runs `cli` (az) with `args`, as `account` with its `token`; its JSON answer.
+async fn az_json(cli: &Cli, account: &RepoAccount, token: &str, args: &[&str]) -> Result<Value> {
+    let what: Vec<&str> = args
+        .iter()
+        .take_while(|arg| !arg.starts_with('-'))
+        .copied()
+        .collect();
+    let mut cmd = cli.command(args);
+    cmd.envs(account.az_env(token));
+    let out = tokio::time::timeout(AZ_TIMEOUT, cli.run(&mut cmd))
+        .await
+        .map_err(|_| anyhow!("az {} didn't answer in 2 minutes", what.join(" ")))??;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = crate::redact::redact(said.trim()).0;
+        bail!(
+            "az {} failed: {}",
+            what.join(" "),
+            crate::runs::one_line(&said)
+        );
+    }
+    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("reading the answer of az {}", what.join(" ")))
+}
+
+/// The most pipelines of a repository [`pipelines`] reads, each with an az call of its own.
+pub const MAX_PIPELINES: usize = 20;
+
+/// An Azure Pipelines pipeline that builds a repository on Azure Repos.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Pipeline {
+    pub id: u64,
+    pub name: String,
+    /// The YAML file it runs, from the repository's root; `None`: a classic pipeline, which
+    /// Azure Pipelines keeps itself.
+    pub yaml: Option<String>,
+}
+
+/// The Azure Pipelines pipelines that build `azure`'s repository, as `account` with `token`
+/// sees them: those `az pipelines list` lists for it, each with the YAML file it runs
+/// (`az pipelines show`, as the list doesn't say), up to [`MAX_PIPELINES`]. With how many it
+/// listed.
+pub async fn pipelines(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+) -> Result<(Vec<Pipeline>, usize)> {
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let repository = format!("--repository={}", azure.repository);
+    let listed = az_json(
+        cli,
+        account,
+        token,
+        &[
+            "pipelines",
+            "list",
+            &organization,
+            &project,
+            &repository,
+            "--repository-type=tfsgit",
+            "--output",
+            "json",
+        ],
+    )
+    .await?;
+    let listed = listed
+        .as_array()
+        .context("az pipelines list didn't answer a list")?;
+    let mut found = Vec::new();
+    for definition in listed.iter().take(MAX_PIPELINES) {
+        let id = definition["id"]
+            .as_u64()
+            .context("az pipelines list answered a pipeline without its ID")?;
+        let id_arg = format!("--id={id}");
+        let shown = az_json(
+            cli,
+            account,
+            token,
+            &[
+                "pipelines",
+                "show",
+                &id_arg,
+                &organization,
+                &project,
+                "--output",
+                "json",
+            ],
+        )
+        .await?;
+        let name = shown["name"]
+            .as_str()
+            .or_else(|| definition["name"].as_str())
+            .unwrap_or_default();
+        let yaml = shown["process"]["yamlFilename"]
+            .as_str()
+            .map(|file| plain(file.trim_start_matches('/')))
+            .filter(|file| !file.is_empty());
+        found.push(Pipeline {
+            id,
+            name: plain(name),
+            yaml,
+        });
+    }
+    Ok((found, listed.len()))
+}
+
+/// `text` as Azure DevOps gave it, on one line and without control characters.
+fn plain(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::runs::one_line(&text)
 }
 
 /// Files az reads what Proofkin writes from, in a folder of their own that goes when dropped.
@@ -948,6 +1318,14 @@ fn status_of(pr: &Value, number: u64) -> Status {
     }
 }
 
+/// Whether a branch policy's configuration counts when Azure DevOps completes a pull request:
+/// unless it says it is optional, disabled or deleted.
+fn blocking(config: &Value) -> bool {
+    config["isBlocking"].as_bool() != Some(false)
+        && config["isEnabled"].as_bool() != Some(false)
+        && config["isDeleted"].as_bool() != Some(true)
+}
+
 /// How the blocking branch policies stand in their `evaluations` (as
 /// `az repos pr policy list` lists them). A policy counts unless it says it is optional,
 /// disabled or deleted; it passes once it approved the pull request or doesn't apply to it;
@@ -959,10 +1337,7 @@ fn policies_of(evaluations: &Value) -> Result<Policies> {
     let (mut pending, mut rejected) = (Vec::new(), Vec::new());
     for evaluation in evaluations {
         let config = &evaluation["configuration"];
-        if config["isBlocking"].as_bool() == Some(false)
-            || config["isEnabled"].as_bool() == Some(false)
-            || config["isDeleted"].as_bool() == Some(true)
-        {
+        if !blocking(config) {
             continue;
         }
         let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
@@ -979,6 +1354,107 @@ fn policies_of(evaluations: &Value) -> Result<Policies> {
     } else {
         Policies::Passed
     })
+}
+
+/// The blocking build validations that apply to a pull request, in its policy `evaluations`
+/// (as `az repos pr policy list` lists them): its checks. A build validation has a build on the
+/// head while it is queued with one, running or done; it has none when Azure DevOps couldn't
+/// queue it (`broken`), its result expired, its build ran on an earlier merge, or none was
+/// queued yet.
+fn builds_of(evaluations: &Value) -> Result<Vec<Build>> {
+    let evaluations = evaluations
+        .as_array()
+        .context("Azure DevOps didn't list the pull request's policy evaluations")?;
+    let is_build = |config: &Value| {
+        config["type"]["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(BUILD_POLICY))
+            || config["type"]["displayName"].as_str() == Some("Build")
+    };
+    Ok(evaluations
+        .iter()
+        .filter(|evaluation| {
+            let config = &evaluation["configuration"];
+            blocking(config)
+                && is_build(config)
+                && evaluation["status"].as_str() != Some("notApplicable")
+        })
+        .map(|evaluation| {
+            let config = &evaluation["configuration"];
+            let context = &evaluation["context"];
+            let state = match evaluation["status"].as_str() {
+                Some("broken") => BuildState::NotStarted {
+                    why: "Azure DevOps couldn't queue its build",
+                    now: true,
+                },
+                _ if context["isExpired"].as_bool() == Some(true) => BuildState::NotStarted {
+                    why: "its last build's result expired",
+                    now: true,
+                },
+                _ if context["buildIsNotCurrent"].as_bool() == Some(true) => {
+                    BuildState::NotStarted {
+                        why: "its last build ran on an earlier merge of the pull request",
+                        now: false,
+                    }
+                }
+                Some("approved") => BuildState::Passed,
+                Some("rejected") => BuildState::Failed,
+                Some("running") => BuildState::Running,
+                _ if !context["buildId"].is_null() => BuildState::Running,
+                _ if config["settings"]["manualQueueOnly"].as_bool() == Some(true) => {
+                    BuildState::NotStarted {
+                        why: "it is queued only by hand",
+                        now: true,
+                    }
+                }
+                _ => BuildState::NotStarted {
+                    why: "no build of it was queued",
+                    now: false,
+                },
+            };
+            Build {
+                name: policy_name(config).replace('`', "'"),
+                evaluation: evaluation["evaluationId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && !id.starts_with('-'))
+                    .map(str::to_owned),
+                build: context["buildId"].as_u64().and_then(NonZeroU64::new),
+                state,
+            }
+        })
+        .collect())
+}
+
+/// `status` with `builds` as its checks: CI started once each has a build on the head, and
+/// they pass once each passed. Without any, as in a repository without CI, none started.
+fn with_builds(mut status: Status, builds: &[Build]) -> Status {
+    status.ci_started = !builds.is_empty()
+        && builds
+            .iter()
+            .all(|build| !matches!(build.state, BuildState::NotStarted { .. }));
+    status.checks_failed = builds.iter().any(|build| build.state == BuildState::Failed);
+    status.checks_pending_or_failed = builds.iter().any(|build| build.state != BuildState::Passed);
+    status
+}
+
+/// The `builds` that didn't run on the head the step first saw `waited` ago: at once those
+/// Azure DevOps says so of, and after `wait` those with no build.
+fn stalled_builds(builds: &[Build], waited: Duration, wait: Duration) -> Vec<StalledBuild> {
+    builds
+        .iter()
+        .filter_map(|build| match build.state {
+            BuildState::NotStarted { why, now } if now || waited >= wait => Some(StalledBuild {
+                name: build.name.clone(),
+                why: if now {
+                    why.to_owned()
+                } else {
+                    format!("{why} in {}", crate::pulls::duration_words(wait))
+                },
+                evaluation: build.evaluation.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A branch policy's name, as the boss's words give it: its kind ("Build", "Required
@@ -999,11 +1475,13 @@ fn policy_name(config: &Value) -> String {
 }
 
 /// `status` of a pull request Azure DevOps could merge, held while its blocking branch
-/// policies haven't all passed.
-fn held_by(mut status: Status, policies: &Policies) -> Status {
+/// policies haven't all passed, or while one of its `builds` passed only on an earlier merge.
+fn held_by(mut status: Status, policies: &Policies, builds: &[Build]) -> Status {
     match policies {
-        Policies::Passed => {}
-        Policies::Pending(_) => status.merge_state = Some(POLICIES_PENDING.to_owned()),
+        Policies::Passed if builds.iter().all(|build| build.state == BuildState::Passed) => {}
+        Policies::Passed | Policies::Pending(_) => {
+            status.merge_state = Some(POLICIES_PENDING.to_owned());
+        }
         Policies::Rejected(_) => status.merge_state = Some(POLICY_REJECTED.to_owned()),
     }
     status
@@ -1042,7 +1520,8 @@ mod tests {
         let tip = status.head.unwrap();
         assert_eq!((tip.id.as_str(), tip.branch.as_str()), ("7", "p2p/boss/1"));
         assert_eq!(status.base.as_deref(), Some("main"));
-        // No Azure Pipelines yet: the step waits for checks, as in a repository without CI.
+        // Without a build validation on its head, the step waits for checks to start, as in a
+        // repository without CI.
         assert_eq!(
             status_of(&pr, 7).merge_wait(),
             Some(crate::pulls::CHECKS_TO_START)
@@ -1324,26 +1803,27 @@ mod tests {
         );
         assert!(fake.lines("merges.jsonl").is_empty());
 
-        // Built again, the build passes while the boss waits: it merges then, at the head.
+        // Built again, the build passes while the boss waits: it merges then, at the head, on
+        // CI, the build that passed.
         fake.change(|state| {
             state["policies"][1]["status"] = json!("running");
             let listed = state["policyLists"].as_u64().unwrap();
             state["policiesPassAfter"] = json!(listed + 2);
         });
         let checked = check(&azure, &ready, Duration::from_secs(120)).await;
-        assert!(
-            matches!(&checked, Ok(PlanMergeCheck::WithoutCi(id)) if id == "7"),
-            "{:#}",
-            checked.err().unwrap()
-        );
+        match &checked {
+            Ok(PlanMergeCheck::Ready(id)) => assert_eq!(id, "7"),
+            Ok(_) => panic!("the boss didn't merge on the build that passed"),
+            Err(error) => panic!("{error:#}"),
+        }
         assert_eq!(
             fake.state()["policyLists"],
             fake.state()["policiesPassAfter"],
             "the boss asked again until the build passed"
         );
-        // The step reports it ready then, on its own checks until Azure Pipelines are followed.
+        // The step reports it ready then: its build validation, its CI, passed.
         let status = azure.status(7).await.unwrap();
-        assert_eq!(status.merge_wait(), Some(crate::pulls::CHECKS_TO_START));
+        assert_eq!(status.merge_wait(), None);
         azure.merge("acme/app/app", "7", &ready).await.unwrap();
         let merges = fake.lines("merges.jsonl");
         assert_eq!(merges.len(), 1, "{merges:?}");
@@ -1440,5 +1920,350 @@ mod tests {
         let replied: Vec<&str> = after.replied.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(replied, ["7:3"]);
         assert!(azure.has_open_thread(7).await.unwrap());
+    }
+
+    /// A blocking build validation's evaluation, with its policy evaluation's ID and its
+    /// context (its build, whether its result expired).
+    fn build(name: &str, evaluation: &str, status: &str, context: Value) -> Value {
+        let mut build = policy("Build", Some(name), true, status);
+        build["configuration"]["type"]["id"] = json!(BUILD_POLICY);
+        build["evaluationId"] = json!(evaluation);
+        build["context"] = context;
+        build
+    }
+
+    /// The signed record of the checks the folder's agent ran without CI on `head`.
+    fn checks_without_ci(head: &str) -> crate::evidence::Evidence {
+        let key = crate::SecretKey::generate();
+        let mut checked = crate::evidence::Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            "worker",
+            key.public(),
+            key.public(),
+            1,
+        );
+        checked.git = Some(
+            serde_json::from_value(json!({
+                "branch": "p2p/boss/1",
+                "base": "b".repeat(40),
+                "commit": head,
+                "files": ["README.md"],
+                "patch_sha256": null,
+            }))
+            .unwrap(),
+        );
+        checked
+    }
+
+    /// Issue #1396, part 3: an Azure Repos pull request's blocking build validations are its
+    /// checks, as GitHub's checks are a GitHub pull request's: CI started once each has a build
+    /// on the head, it is pending while one runs, failing once one failed, and the step sees
+    /// which one (the check a CI round is for); once each passed the step reports it ready, and
+    /// the boss merges it on CI. Optional and not applicable build validations aren't checks.
+    /// A pull request none applies to has no CI: the step waits for checks to start, and the
+    /// boss merges it only on the record of the checks its folder's agent ran without CI.
+    #[tokio::test]
+    async fn the_build_validation_runs_of_an_azure_pull_request_are_its_checks() {
+        use crate::protocol::Ci;
+        let head = "a".repeat(40);
+        let mut optional = build("nightly", "e-nightly", "rejected", json!({ "buildId": 3 }));
+        optional["configuration"]["isBlocking"] = json!(false);
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [active_pull_request(&head)],
+            "policies": [
+                policy("Required reviewers", None, true, "approved"),
+                build("CI", "e-ci", "running", json!({ "buildId": 1 })),
+                build("lint", "e-lint", "approved", json!({ "buildId": 2 })),
+                optional,
+                build("docs", "e-docs", "notApplicable", json!({})),
+            ],
+        }));
+        let azure = fake.repos();
+
+        // While a build runs, CI started and is pending: the step waits, and none failed.
+        let status = azure.status(7).await.unwrap();
+        assert!(status.ci_started);
+        assert_eq!(status.ci(), Ci::Pending);
+        assert_eq!(
+            status.merge_wait(),
+            Some(crate::pulls::POLICIES_PENDING_WAIT)
+        );
+        assert!(azure.failed_build(7).await.unwrap().is_none());
+
+        // Once it failed, CI is failing, and the step sees which build failed.
+        fake.change(|state| state["policies"][1]["status"] = json!("rejected"));
+        let status = azure.status(7).await.unwrap();
+        assert!(status.checks_failed && status.checks_pending_or_failed);
+        assert_eq!(status.ci(), Ci::Failing);
+        let failed = azure.failed_build(7).await.unwrap();
+        assert_eq!(
+            failed.map(|check| check.name).as_deref(),
+            Some("Build (CI)")
+        );
+
+        // Once each passed, CI passed: the step reports it ready, and the boss merges on CI.
+        fake.change(|state| state["policies"][1]["status"] = json!("approved"));
+        let status = azure.status(7).await.unwrap();
+        assert_eq!(status.ci(), Ci::Passing);
+        assert_eq!(status.merge_wait(), None);
+        let ready = ReadyPullRequest {
+            url: azure.azure.pull_request_url(7),
+            number: 7,
+            head: head.clone(),
+            without_ci: None,
+        };
+        match check(&azure, &ready, Duration::from_millis(300)).await {
+            Ok(PlanMergeCheck::Ready(id)) => assert_eq!(id, "7"),
+            Ok(_) => panic!("the boss didn't merge on the builds that passed"),
+            Err(error) => panic!("{error:#}"),
+        }
+
+        // None applies: no CI. The step waits for checks to start, as without CI, and the boss
+        // merges only on the record of the checks the folder's agent ran.
+        fake.change(|state| {
+            state["policies"] = json!([
+                policy("Required reviewers", None, true, "approved"),
+                build("docs", "e-docs", "notApplicable", json!({})),
+            ]);
+        });
+        let status = azure.status(7).await.unwrap();
+        assert!(!status.ci_started);
+        assert_eq!(status.merge_wait(), Some(crate::pulls::CHECKS_TO_START));
+        let error = check(&azure, &ready, Duration::from_millis(300))
+            .await
+            .err()
+            .expect("the boss merges without CI or the folder's checks");
+        assert!(
+            format!("{error:#}").contains("no Azure Pipelines build validation applies"),
+            "{error:#}"
+        );
+        let ready = ReadyPullRequest {
+            without_ci: Some(Box::new(checks_without_ci(&head))),
+            ..ready
+        };
+        match check(&azure, &ready, Duration::from_millis(300)).await {
+            Ok(PlanMergeCheck::WithoutCi(id)) => assert_eq!(id, "7"),
+            Ok(_) => panic!("the boss merged on CI that didn't run"),
+            Err(error) => panic!("{error:#}"),
+        }
+    }
+
+    /// Issue #1396, part 3: a build validation that didn't run on an Azure Repos pull request's
+    /// head is CI that didn't start, as #1367 tells it on GitHub: at once when its result
+    /// expired or Azure DevOps couldn't queue it, and once the wait for CI to start is over
+    /// when no build of it was queued. The step's words name each build and why; queued again
+    /// (`az repos pr policy queue`, by its evaluation), each has a build, and CI started.
+    #[tokio::test]
+    async fn an_azure_build_validation_that_didnt_start_is_reported_and_queued_again() {
+        use crate::protocol::Ci;
+        let head = "a".repeat(40);
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [active_pull_request(&head)],
+            "policies": [
+                build("CI", "e-ci", "approved", json!({ "buildId": 1, "isExpired": true })),
+                build("lint", "e-lint", "queued", json!({})),
+                build("docs", "e-docs", "running", json!({ "buildId": 2 })),
+            ],
+        }));
+        let azure = fake.repos();
+        let wait = Duration::from_secs(600);
+
+        // A build whose result expired didn't run on the head: CI didn't start, said at once.
+        let status = azure.status(7).await.unwrap();
+        assert!(!status.ci_started);
+        assert_eq!(status.ci(), Ci::NotStarted);
+        assert_eq!(
+            status.merge_wait(),
+            Some(crate::pulls::POLICIES_PENDING_WAIT)
+        );
+        let found = azure
+            .ci_not_started(7, &head, Duration::ZERO, wait)
+            .await
+            .unwrap()
+            .expect("an expired build counts as running");
+        assert_eq!(
+            found.describe(),
+            "CI didn't start on `aaaaaaa`: Azure Pipelines didn't run its build validation \
+             `Build (CI)` (its last build's result expired)"
+        );
+        // One no build of was queued, only once the wait for CI to start is over.
+        let found = azure
+            .ci_not_started(7, &head, wait, wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let said = found.describe();
+        assert!(
+            said.contains("`Build (CI)` (its last build's result expired)")
+                && said.contains("`Build (lint)` (no build of it was queued in 10 minutes)")
+                && !said.contains("docs"),
+            "{said}"
+        );
+
+        // Queued again, by their evaluations, each has a build: CI started.
+        let queued = azure.queue_builds(7, &found).await.unwrap();
+        assert_eq!(
+            queued,
+            "queued the build validation `Build (CI)`, `Build (lint)` again"
+        );
+        let asked: Vec<(Value, Value)> = fake
+            .lines("queued.jsonl")
+            .into_iter()
+            .map(|line| (line["id"].clone(), line["evaluationId"].clone()))
+            .collect();
+        assert_eq!(
+            asked,
+            [(json!("7"), json!("e-ci")), (json!("7"), json!("e-lint"))]
+        );
+        let status = azure.status(7).await.unwrap();
+        assert!(status.ci_started);
+        assert_eq!(status.ci(), Ci::Pending);
+        assert!(
+            azure
+                .ci_not_started(7, &head, wait, wait)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // One Azure DevOps couldn't queue is said at once too.
+        fake.change(|state| state["policies"][2]["status"] = json!("broken"));
+        let found = azure
+            .ci_not_started(7, &head, Duration::ZERO, wait)
+            .await
+            .unwrap()
+            .expect("a broken build counts as running");
+        assert!(
+            found
+                .describe()
+                .ends_with("`Build (docs)` (Azure DevOps couldn't queue its build)"),
+            "{}",
+            found.describe()
+        );
+    }
+
+    /// A record of an Azure Pipelines build's timeline.
+    fn record(kind: &str, name: &str, result: &str, log: Option<u64>, start: &str) -> Value {
+        json!({
+            "type": kind,
+            "name": name,
+            "result": result,
+            "state": "completed",
+            "startTime": start,
+            "log": log.map(|id| json!({ "id": id })),
+        })
+    }
+
+    /// The fix for the step's CI on Azure Repos: a failed Azure Pipelines build's log, the logs
+    /// of its failed tasks, goes to the CI-fix round through the pull requests' seam as a
+    /// GitHub Actions job's failed steps do. The round's failed check carries the build the
+    /// failed build validation names; its timeline (`az devops invoke`, as az pipelines has no
+    /// command for it) lists the failed tasks, in the order they ran, and each one's log lines
+    /// follow its name, redacted. A task that passed, and the job and stage around a failed
+    /// task, add nothing; a build whose job failed without a failed task gives the job's log.
+    /// The round's prompt names the Azure Pipelines build, with that log.
+    #[tokio::test]
+    async fn a_failed_azure_pipelines_builds_failed_task_logs_feed_its_ci_fix_round() {
+        let head = "a".repeat(40);
+        let token = format!("github_pat_{}", "x".repeat(40));
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [active_pull_request(&head)],
+            "policies": [
+                build("lint", "e-lint", "approved", json!({ "buildId": 40 })),
+                build("CI", "e-ci", "rejected", json!({ "buildId": 41 })),
+            ],
+            "pipelines": {
+                "41": {
+                    "timeline": [
+                        record("Stage", "Build", "failed", Some(1), "2026-12-08T10:00:00Z"),
+                        record("Job", "Linux", "failed", Some(2), "2026-12-08T10:00:01Z"),
+                        record("Task", "Clippy", "failed", Some(6), "2026-12-08T10:03:00Z"),
+                        record("Task", "Checkout", "succeeded", Some(3), "2026-12-08T10:00:02Z"),
+                        record("Task", "cargo test", "failed", Some(5), "2026-12-08T10:01:00Z"),
+                        record("Task", "Publish", "failed", None, "2026-12-08T10:04:00Z"),
+                    ],
+                    "logs": {
+                        "1": ["the stage's log"],
+                        "2": ["the job's log"],
+                        "3": ["Cloning the repository"],
+                        "5": [
+                            "2026-12-08T10:01:30Z test tests::adds ... FAILED",
+                            format!("2026-12-08T10:01:31Z pushing with {token}"),
+                            "##[error]Bash exited with code '101'.",
+                        ],
+                        "6": ["##[error]Clippy exited with code '1'."],
+                    },
+                },
+                "42": {
+                    "timeline": [
+                        record("Job", "Linux", "failed", Some(2), "2026-12-08T11:00:00Z"),
+                    ],
+                    "logs": { "2": ["##[error]The job running on agent Hosted Agent ran longer \
+                                     than the maximum time of 60 minutes."] },
+                },
+            },
+        }));
+        let azure = fake.repos();
+
+        let check = azure.failed_build(7).await.unwrap().expect("CI failed");
+        assert_eq!(check.name, "Build (CI)");
+        assert_eq!(check.build, NonZeroU64::new(41));
+        let log = azure.build_log(&check).await.unwrap();
+        assert_eq!(log.source, "read the failed build's log");
+        assert_eq!(
+            log.text,
+            "cargo test\t2026-12-08T10:01:30Z test tests::adds ... FAILED\n\
+             cargo test\t2026-12-08T10:01:31Z pushing with [REDACTED:github-token]\n\
+             cargo test\t##[error]Bash exited with code '101'.\n\
+             Clippy\t##[error]Clippy exited with code '1'.\n"
+        );
+        let asked: Vec<Value> = fake
+            .lines("invoked.jsonl")
+            .into_iter()
+            .map(|call| {
+                json!([
+                    call["area"],
+                    call["resource"],
+                    call["route"]["buildId"],
+                    call["route"]["logId"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                json!(["build", "timeline", "41", null]),
+                json!(["build", "logs", "41", "5"]),
+                json!(["build", "logs", "41", "6"]),
+            ]
+        );
+        let prompt = check.prompt(&log.text, "");
+        assert!(
+            prompt.contains("source=\"Azure Pipelines failed build\"")
+                && prompt.contains("Failed build: Build (CI)")
+                && prompt.contains("test tests::adds ... FAILED")
+                && !prompt.contains("GitHub"),
+            "{prompt}"
+        );
+
+        // A job that failed without a failed task, such as one that timed out, gives its log.
+        let timed_out = FailedCheck::azure_build("Build (CI)".into(), NonZeroU64::new(42));
+        let log = azure.build_log(&timed_out).await.unwrap();
+        assert!(
+            log.text
+                .starts_with("Linux\t##[error]The job running on agent Hosted Agent ran longer"),
+            "{}",
+            log.text
+        );
+        // Without a build to read, there is no log to give the round.
+        let unnamed = FailedCheck::azure_build("Build (CI)".into(), None);
+        let error = azure.build_log(&unnamed).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Azure DevOps didn't say which build of `Build (CI)` failed"
+        );
     }
 }

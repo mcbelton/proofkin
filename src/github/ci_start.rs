@@ -36,6 +36,11 @@ pub enum NotStartedWhy {
     /// No GitHub Actions check suite appeared on the head in `waited` (at least the wait
     /// for one), though the repository has workflows.
     NoSuite { waited: Duration },
+    /// Azure Pipelines build validations of an Azure Repos pull request didn't run on the
+    /// head (#1396, part 3): each one, and why.
+    BuildValidation {
+        builds: Vec<crate::azure_repos::StalledBuild>,
+    },
 }
 
 impl CiNotStarted {
@@ -59,6 +64,17 @@ impl CiNotStarted {
                 "CI didn't start on `{short}`: no GitHub Actions workflow run appeared on it in {}",
                 crate::pulls::duration_words(*waited)
             ),
+            NotStartedWhy::BuildValidation { builds } => {
+                let named: Vec<String> = builds
+                    .iter()
+                    .map(|build| format!("`{}` ({})", build.name, build.why))
+                    .collect();
+                format!(
+                    "CI didn't start on `{short}`: Azure Pipelines didn't run its build \
+                     validation {}",
+                    named.join(", ")
+                )
+            }
         }
     }
 }

@@ -990,10 +990,11 @@ impl Inner {
                 bail!("the linked clone isn't the shared folder");
             }
             // Read the log before taking a model slot: it can wait up to 10 minutes for it.
-            let log = check.log(&repo, &creds).await?;
+            let log = pulls.ci_log(&share.name, check).await?;
             report(&format!("{round}: {} for failed check `{job}`", log.source));
             // No change fixes a failure of GitHub's: its jobs run again once instead.
             if rerun.is_none()
+                && check.on_actions()
                 && let Some(why) = crate::pulls::ci::github_failure(&log.text)
             {
                 match check.rerun(&repo, &creds, why.clone()).await? {

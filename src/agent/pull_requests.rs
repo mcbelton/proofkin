@@ -1159,7 +1159,7 @@ impl Inner {
                     .map_or(Duration::ZERO, |(_, seen)| seen.elapsed());
                 let wait = pulls.ci_start_wait();
                 match pulls
-                    .ci_not_started(&share.name, &tip.commit, waited, wait)
+                    .ci_not_started(&share.name, opened.number, &tip.commit, waited, wait)
                     .await
                 {
                     Ok(Some(found)) => {
@@ -1180,6 +1180,13 @@ impl Inner {
                                 pushed_round = Some((commit.clone(), "Start CI again".to_owned()));
                                 approvals_watch.pushed(&commit);
                                 head = commit;
+                                last_wait.clear();
+                                continue;
+                            }
+                            CiStart::Queued => {
+                                // The head stays: what it queued gets the whole wait to start,
+                                // as an empty commit's CI does.
+                                head_seen = Some((tip.commit.clone(), tokio::time::Instant::now()));
                                 last_wait.clear();
                                 continue;
                             }

@@ -12,8 +12,10 @@
 //! 3. [`Stage::Skill`]: Learn this repository drafts its skill (see [`crate::repo_skill`]),
 //!    saved for the folder once the owner OKs it, as they edited it.
 //! 4. [`Stage::Ci`]: its CI: the GitHub Actions workflows it has, or Add CI's pull request
-//!    (see [`crate::add_ci`]) when it has none. Azure Pipelines come in part 3: until then a
-//!    repository on Azure Repos has nothing to add here.
+//!    (see [`crate::add_ci`]) when it has none. On Azure Repos, its Azure Pipelines: the
+//!    pipeline YAML files in it and the pipelines az lists for it (see
+//!    [`crate::azure_repos::pipelines`]); there is nothing to add there: a pull request's build
+//!    validations are its CI.
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
@@ -248,7 +250,11 @@ pub enum Detail {
     Ci {
         /// The GitHub Actions workflows it has.
         workflows: Vec<Workflow>,
-        /// Pipelines of other CI systems it has, which part 3 takes up.
+        /// On Azure Repos, the Azure Pipelines pipelines az lists for it.
+        pipelines: Vec<crate::azure_repos::Pipeline>,
+        /// The Azure Pipelines YAML files it has.
+        yaml: Vec<String>,
+        /// Pipelines of other CI systems it has: on GitHub, its Azure Pipelines YAML files.
         other: Vec<String>,
         /// Add CI's offer, when it has no workflow.
         add_ci: Option<Box<crate::add_ci::Offer>>,
@@ -540,7 +546,7 @@ impl<'a> Connector<'a> {
                 )?;
                 self.find_skill(repo, request, model, by, progress).await
             }
-            Stage::Ci => self.find_ci(repo, request),
+            Stage::Ci => self.find_ci(repo, request).await,
             Stage::Plan => self.find_plan(repo, request),
         }
     }
@@ -981,31 +987,114 @@ impl<'a> Connector<'a> {
         Ok(lines)
     }
 
-    fn find_ci(&self, repo: RepoRef, request: &Request) -> Result<Found> {
+    /// What the CI stage finds: on GitHub, its GitHub Actions workflows (or Add CI's offer); on
+    /// Azure Repos, its Azure Pipelines.
+    async fn find_ci(&self, repo: RepoRef, request: &Request) -> Result<Found> {
         let linked = self.linked(&repo, request)?;
         let (first, clone) = &linked[0];
-        let other = other_ci(&clone.path);
-        if repo.host_kind() == RepoHost::AzureRepos {
-            // GitHub Actions don't run on Azure Repos, and Add CI writes their workflows.
-            let mut lines = other.clone();
-            lines.push(
-                "Azure Repos: Proofkin doesn't follow its CI until part 3 brings Azure \
-                 Pipelines. Until then the boss merges a plan's pull request on the checks the \
-                 folder's agent ran, once its branch policies pass"
-                    .into(),
-            );
-            return Ok(Found {
-                stage: Stage::Ci,
-                repo,
-                lines,
-                ask: None,
-                detail: Detail::Ci {
-                    workflows: Vec::new(),
-                    other,
-                    add_ci: None,
-                },
-            });
+        match repo.host_kind() {
+            RepoHost::Github => self.find_ci_github(repo, first, clone),
+            RepoHost::AzureRepos => self.find_pipelines(repo, clone).await,
         }
+    }
+
+    /// The Azure Pipelines of `repo`, on Azure Repos: the pipeline YAML files in its `clone`,
+    /// and the pipelines az lists for it, with the YAML each runs. GitHub Actions don't run
+    /// there, and Add CI writes their workflows, so there is nothing to add.
+    async fn find_pipelines(&self, repo: RepoRef, clone: &Repo) -> Result<Found> {
+        let mut yaml = pipeline_yaml(&clone.path);
+        let listed =
+            match crate::repo_account::kept_account(&self.owner.dir, &repo, self.store, self.cli)
+                .await
+            {
+                Ok((account, token)) => {
+                    let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
+                    crate::azure_repos::pipelines(self.cli, &azure, &account, &token).await
+                }
+                Err(e) => Err(e),
+            };
+        let mut lines = Vec::new();
+        let pipelines = match listed {
+            Ok((pipelines, count)) => {
+                for p in &pipelines {
+                    let name = format!("Azure Pipelines: pipeline {} (#{})", p.name, p.id);
+                    lines.push(match &p.yaml {
+                        Some(file) if in_clone(&clone.path, file) => {
+                            if !yaml.contains(file) {
+                                yaml.push(file.clone());
+                            }
+                            format!("{name} runs {file}")
+                        }
+                        Some(file) => format!(
+                            "{name} runs {file}, which isn't in the repository's {} branch",
+                            clone.branch
+                        ),
+                        None => format!(
+                            "{name} is a classic pipeline: Azure Pipelines keeps its steps, not a \
+                             YAML file in the repository"
+                        ),
+                    });
+                }
+                if count > pipelines.len() {
+                    lines.push(format!(
+                        "Azure Pipelines: {count} pipelines build it; Proofkin read the first {}",
+                        pipelines.len()
+                    ));
+                }
+                for file in &yaml {
+                    if !pipelines.iter().any(|p| p.yaml.as_ref() == Some(file)) {
+                        lines.push(format!(
+                            "Azure Pipelines: {file} is in the repository, but no pipeline runs \
+                             it. To make it the pull requests' CI, create a pipeline from it and \
+                             add that pipeline to the {} branch's policies as a build validation",
+                            clone.branch
+                        ));
+                    }
+                }
+                if pipelines.is_empty() && yaml.is_empty() {
+                    lines.push(
+                        "No Azure Pipelines: the repository has no pipeline YAML, and az lists no \
+                         pipeline that builds it"
+                            .into(),
+                    );
+                }
+                pipelines
+            }
+            Err(e) => {
+                lines.extend(
+                    yaml.iter()
+                        .map(|file| format!("Azure Pipelines: {file} is in the repository")),
+                );
+                lines.push(format!(
+                    "Azure Pipelines: az couldn't list the pipelines that build it: {e:#}"
+                ));
+                Vec::new()
+            }
+        };
+        yaml.sort();
+        lines.push(
+            "Azure Repos: a pull request's blocking build validations are its CI. The boss merges \
+             a plan's pull request once they pass on its head; one no build validation applies \
+             to, on the checks the folder's agent ran, once its branch policies pass"
+                .into(),
+        );
+        Ok(Found {
+            stage: Stage::Ci,
+            repo,
+            lines,
+            ask: None,
+            detail: Detail::Ci {
+                workflows: Vec::new(),
+                pipelines,
+                yaml,
+                other: Vec::new(),
+                add_ci: None,
+            },
+        })
+    }
+
+    fn find_ci_github(&self, repo: RepoRef, first: &Profile, clone: &Repo) -> Result<Found> {
+        let other = other_ci(&clone.path);
         let workflows = workflows(&clone.path);
         let mut lines = Vec::new();
         for w in &workflows {
@@ -1057,6 +1146,8 @@ impl<'a> Connector<'a> {
             ask,
             detail: Detail::Ci {
                 workflows,
+                pipelines: Vec::new(),
+                yaml: pipeline_yaml(&clone.path),
                 other,
                 add_ci,
             },
@@ -1066,11 +1157,11 @@ impl<'a> Connector<'a> {
     async fn apply_ci(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
         if repo.host_kind() == RepoHost::AzureRepos {
             bail!(
-                "Add CI writes GitHub Actions workflows, which don't run on Azure Repos: Azure \
-                 Pipelines come in part 3"
+                "Add CI writes GitHub Actions workflows, which don't run on Azure Repos: there, a \
+                 pull request's build validations are its CI"
             );
         }
-        let found = self.find_ci(repo.clone(), request)?;
+        let found = self.find_ci(repo.clone(), request).await?;
         if !matches!(
             &found.detail,
             Detail::Ci {
@@ -1298,20 +1389,46 @@ fn workflows(root: &Path) -> Vec<Workflow> {
 
 /// What the clone at `root` has of CI systems other than GitHub Actions.
 fn other_ci(root: &Path) -> Vec<String> {
-    let mut other = Vec::new();
-    for file in [
-        "azure-pipelines.yml",
-        "azure-pipelines.yaml",
-        ".azure-pipelines",
-    ] {
-        if root.join(file).exists() {
-            other.push(format!(
-                "Azure Pipelines ({file}): Connect a repository finds Azure Pipelines in part 3; \
-                 until then the boss doesn't follow its runs"
-            ));
-        }
+    pipeline_yaml(root)
+        .into_iter()
+        .map(|file| {
+            format!(
+                "Azure Pipelines ({file}): on Azure Repos, the boss follows the runs its branch \
+                 policies' build validations queue as a pull request's checks"
+            )
+        })
+        .collect()
+}
+
+/// The Azure Pipelines YAML files of the clone at `root`, where Azure Pipelines looks for them:
+/// `azure-pipelines.yml` (or `.yaml`) and the YAML files in `.azure-pipelines`.
+fn pipeline_yaml(root: &Path) -> Vec<String> {
+    let mut found: Vec<String> = ["azure-pipelines.yml", "azure-pipelines.yaml"]
+        .into_iter()
+        .filter(|file| root.join(file).is_file())
+        .map(str::to_owned)
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(root.join(".azure-pipelines")) {
+        let mut nested: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".yml") || name.ends_with(".yaml"))
+            .map(|name| format!(".azure-pipelines/{name}"))
+            .collect();
+        nested.sort();
+        found.extend(nested);
     }
-    other
+    found
+}
+
+/// Whether `file`, a path from a repository's root as Azure Pipelines gives it, is a file in
+/// the clone at `root`. A path that leaves the clone isn't.
+fn in_clone(root: &Path, file: &str) -> bool {
+    let path = Path::new(file);
+    path.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && root.join(path).is_file()
 }
 
 /// What the checks stage's model task found: the checks it proposes, with why, its findings,
@@ -2035,8 +2152,8 @@ mod tests {
             .unwrap();
         assert_eq!(worker.shares().unwrap().get("app").unwrap().checks, kept);
 
-        // CI: its Azure Pipelines are named; GitHub Actions don't run there, and Add CI has
-        // nothing to offer.
+        // CI: its Azure Pipelines YAML is named, which no pipeline az lists runs; GitHub
+        // Actions don't run there, and Add CI has nothing to offer.
         let found = connector
             .find(Stage::Ci, &request, None, "boss", &quiet())
             .await
@@ -2048,7 +2165,11 @@ mod tests {
             panic!("{found:?}");
         };
         assert!(workflows.is_empty() && add_ci.is_none(), "{found:?}");
-        assert!(found.lines[0].starts_with("Azure Pipelines (azure-pipelines.yml)"));
+        assert!(
+            found.lines[0]
+                .starts_with("Azure Pipelines: azure-pipelines.yml is in the repository, but no"),
+            "{found:?}"
+        );
         assert!(found.ask.is_none());
 
         // A first plan, as for a GitHub repository.
@@ -2057,5 +2178,153 @@ mod tests {
             .await
             .unwrap();
         assert!(found.ask.is_some(), "{found:?}");
+    }
+
+    /// The CI stage of a repository on Azure Repos finds its Azure Pipelines: the pipelines az
+    /// lists for it, each with the YAML file it runs (`az pipelines show`), and the pipeline YAML
+    /// in its clone that no pipeline runs. It says what it found, asks nothing and changes
+    /// nothing.
+    #[tokio::test]
+    async fn connecting_an_azure_devops_repository_finds_its_azure_pipelines_from_its_yaml_and_the_pipelines_az_lists()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
+        owner.save().unwrap();
+        let worker = owner.create_digital_worker("builder", None).unwrap();
+        let az_dir = tmp.path().join("az");
+        let az = fake_az(&az_dir);
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(az_dir.join("state.json")).unwrap())
+                .unwrap();
+        state["definitions"] = serde_json::json!([
+            { "id": 12, "name": "app CI", "yamlFilename": "/azure-pipelines.yml" },
+            { "id": 13, "name": "nightly", "yamlFilename": "/ci/nightly.yml" },
+            { "id": 14, "name": "release\u{1b}[31m" },
+        ]);
+        std::fs::write(az_dir.join("state.json"), state.to_string()).unwrap();
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = Request {
+            url: "https://dev.azure.com/acme/app/_git/app".into(),
+            workers: vec!["builder".into()],
+            ..Request::default()
+        };
+        let account = RepoAccount::AzLogin {
+            user: AZ_USER.into(),
+        };
+        let (repo, _) = connector
+            .connect_account(&request.url, account, None)
+            .await
+            .unwrap();
+
+        // The worker's clone, as the clone stage links it: two pipeline YAML files.
+        let clone = tmp.path().join("clone");
+        for file in ["azure-pipelines.yml", ".azure-pipelines/docs.yml"] {
+            let path = clone.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "steps:\n- script: make test\n").unwrap();
+        }
+        let linked = Repo {
+            name: "app".into(),
+            slug: repo.slug.clone(),
+            host: repo.host.clone(),
+            path: clone.clone(),
+            branch: "main".into(),
+        };
+        RepoStore {
+            repos: vec![linked.clone()],
+        }
+        .save(&worker.repos_path())
+        .unwrap();
+        let before = std::fs::read_to_string(az_dir.join("calls.jsonl")).unwrap();
+
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert_eq!(
+            found.lines,
+            [
+                "Azure Pipelines: pipeline app CI (#12) runs azure-pipelines.yml",
+                "Azure Pipelines: pipeline nightly (#13) runs ci/nightly.yml, which isn't in the \
+                 repository's main branch",
+                "Azure Pipelines: pipeline release [31m (#14) is a classic pipeline: Azure \
+                 Pipelines keeps its steps, not a YAML file in the repository",
+                "Azure Pipelines: .azure-pipelines/docs.yml is in the repository, but no pipeline \
+                 runs it. To make it the pull requests' CI, create a pipeline from it and add \
+                 that pipeline to the main branch's policies as a build validation",
+                "Azure Repos: a pull request's blocking build validations are its CI. The boss \
+                 merges a plan's pull request once they pass on its head; one no build \
+                 validation applies to, on the checks the folder's agent ran, once its branch \
+                 policies pass",
+            ]
+        );
+        assert!(found.ask.is_none(), "{found:?}");
+        let Detail::Ci {
+            workflows,
+            pipelines,
+            yaml,
+            add_ci,
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(workflows.is_empty() && add_ci.is_none(), "{found:?}");
+        let pipeline = |id: u64, name: &str, yaml: Option<&str>| crate::azure_repos::Pipeline {
+            id,
+            name: name.into(),
+            yaml: yaml.map(str::to_owned),
+        };
+        assert_eq!(
+            pipelines,
+            &[
+                pipeline(12, "app CI", Some("azure-pipelines.yml")),
+                pipeline(13, "nightly", Some("ci/nightly.yml")),
+                pipeline(14, "release [31m", None),
+            ]
+        );
+        assert_eq!(yaml, &[".azure-pipelines/docs.yml", "azure-pipelines.yml"]);
+
+        // What it asked az, with az's own sign-in: the pipelines that build the repository, and
+        // each one's YAML file.
+        let calls = std::fs::read_to_string(az_dir.join("calls.jsonl")).unwrap();
+        let calls: Vec<Value> = calls[before.len()..]
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(calls.iter().all(|call| call["pat"].is_null()), "{calls:?}");
+        let commands: Vec<String> = calls
+            .iter()
+            .map(|call| {
+                let args: Vec<&str> = call["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap())
+                    .collect();
+                args.join(" ")
+            })
+            .filter(|command| command.starts_with("pipelines"))
+            .collect();
+        let show = |id: u64| {
+            format!(
+                "pipelines show --id={id} --organization=https://dev.azure.com/acme \
+                 --project=app --output json"
+            )
+        };
+        assert_eq!(
+            commands,
+            [
+                "pipelines list --organization=https://dev.azure.com/acme --project=app \
+                 --repository=app --repository-type=tfsgit --output json"
+                    .to_owned(),
+                show(12),
+                show(13),
+                show(14),
+            ]
+        );
+        // Nothing changed: the clone and its link are as they were.
+        assert_eq!(linked_on(&worker, &repo).unwrap(), Some(linked));
+        assert!(worker.shares().unwrap().get("app").is_none());
     }
 }

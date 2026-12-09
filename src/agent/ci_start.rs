@@ -2,8 +2,9 @@
 //! so, and the step, which holds the branch, starts CI again with an empty commit of the
 //! head's tree once GitHub's status page reports Actions operational, at most
 //! [`CI_RESTARTS`] times for a head and the empty commits it pushed on it; then it waits
-//! for its owner. Its owner's Run CI again pushes one at once. None of this is a CI
-//! failure: no CI fix round runs and no attempt is spent.
+//! for its owner. Its owner's Run CI again pushes one at once. On a host that queues its CI
+//! again without a commit (Azure DevOps' build validations, #1396), it queues it instead, as
+//! often. None of this is a CI failure: no CI fix round runs and no attempt is spent.
 
 use iroh::EndpointId;
 
@@ -18,12 +19,16 @@ use crate::shares::Share;
 /// those it pushed on the empty commits before it, until its owner steps in.
 pub(super) const CI_RESTARTS: u32 = 2;
 
-/// The empty commits a pull request step pushed to start CI again.
+/// The empty commits a pull request step pushed to start CI again, or the times it queued its
+/// host's CI again on a head (on Azure Repos, its build validations).
 #[derive(Default)]
 pub(super) struct CiRestarts {
-    /// The last one it pushed, and how many it pushed in a row up to it: on any other head
-    /// (a round's or a person's push), the count starts again.
+    /// The last one it pushed (or the head it queued CI on), and how many it pushed or queued
+    /// in a row up to it: on any other head (a round's or a person's push), the count starts
+    /// again.
     last: Option<(String, u32)>,
+    /// Whether it queued CI again rather than pushing empty commits.
+    queued: bool,
     /// Which CI that didn't start the feed last heard of (its head and why).
     told: String,
 }
@@ -42,6 +47,8 @@ impl CiRestarts {
 pub(super) enum CiStart {
     /// It pushed this empty commit: CI starts again on it.
     Pushed(String),
+    /// It queued its host's CI again on the head, without a commit.
+    Queued,
     /// It waits, saying this.
     Waiting(String, Waiting),
 }
@@ -89,6 +96,34 @@ impl Inner {
             .is_ok_and(|status| status.as_ref().is_none_or(ActionsStatus::operational));
         if asked || (pushes < CI_RESTARTS && operational) {
             let n = pushes + 1;
+            let short: String = tip.commit.chars().take(7).collect();
+            // A host that queues its CI again (Azure DevOps) needs no commit.
+            match pulls.queue_ci(&share.name, opened.number, found).await {
+                Ok(Some(queued)) => {
+                    restarts.last = Some((tip.commit.clone(), n));
+                    restarts.queued = true;
+                    let why = if asked {
+                        "its owner asked to run CI again".to_owned()
+                    } else {
+                        format!("{n} of the {CI_RESTARTS} times it queues it on its own")
+                    };
+                    let note = format!("{queued} on `{short}` to start CI: {why}");
+                    self.pull_notice(id, task_id, opened, &redact(&note));
+                    return CiStart::Queued;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return CiStart::Waiting(
+                        redact(&format!("{said}; couldn't queue CI again: {error:#}")),
+                        if asked {
+                            Waiting::Person
+                        } else {
+                            Waiting::Github
+                        },
+                    );
+                }
+            }
+            restarts.queued = false;
             let why = if asked {
                 "its owner asked to run CI again".to_owned()
             } else {
@@ -97,7 +132,6 @@ impl Inner {
                      pushes on its own"
                 )
             };
-            let short: String = tip.commit.chars().take(7).collect();
             let message = format!(
                 "Start CI again\n\n{said}.\n\nProofkin pushed this empty commit, with the tree of \
                  `{short}`, so that GitHub starts the pull request's CI again: {why}."
@@ -149,11 +183,13 @@ impl Inner {
             };
         }
         let (next, waiting) = if pushes >= CI_RESTARTS {
+            let restarted = if restarts.queued {
+                format!("it queued CI again {pushes} times")
+            } else {
+                format!("it pushed {pushes} empty commits to start CI again")
+            };
             (
-                format!(
-                    "it pushed {pushes} empty commits to start CI again: waiting for you to run \
-                     CI again or push a commit"
-                ),
+                format!("{restarted}: waiting for you to run CI again or push a commit"),
                 Waiting::Person,
             )
         } else {

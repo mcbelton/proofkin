@@ -1123,8 +1123,9 @@ fn heading_anchors(text: &str) -> std::collections::BTreeSet<String> {
 }
 
 /// The get-started guide connects a GitHub or an Azure DevOps repository and links the Azure
-/// DevOps page; their links to other documents, and to those documents' headings, resolve;
-/// and the options the Azure DevOps page names are the CLI's.
+/// DevOps page, which documents Azure Pipelines as CI and the permissions it needs; their links
+/// to other documents, and to those documents' headings, resolve; and the options the Azure
+/// DevOps page names are the CLI's.
 #[test]
 fn the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1138,6 +1139,7 @@ fn the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page() {
         "--az-user",
         "az login",
         "](azure-devops.md)",
+        "](azure-devops.md#azure-pipelines-as-ci)",
     ] {
         assert!(
             flat(&guide).contains(said),
@@ -1153,6 +1155,14 @@ fn the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page() {
         "required reviewers",
         "Build validation",
         "## The boss's merge",
+        "## Azure Pipelines as CI",
+        "### Build validation runs are the pull request's checks",
+        "### A failed run's log in the CI-fix round",
+        "### Restarting a run that didn't start",
+        "az repos pr policy queue",
+        "View build pipeline",
+        "View builds",
+        "Queue builds",
     ] {
         assert!(
             flat(&page).contains(said),

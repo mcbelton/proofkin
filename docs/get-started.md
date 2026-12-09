@@ -136,7 +136,7 @@ and only that button changes it. **Skip: change nothing** goes on without it.
 | 1. Clone it on each worker | That the account reaches the repository, and which workers have it already | **Clone it**: each worker clones it with the account and shares it as a folder, with full access for you and pull request steps. A worker that has it keeps its folder. A running worker needs a restart before it lets you use the folder, and the stage says so. |
 | 2. Find how to build, test and lint it | The checks its build files propose, then a model task, following the `build-run-discovery` skill, that reads its docs, build and CI files read-only and proposes checks of its own, each with why | **Save the checks**: you keep, edit or drop each check, and only those you keep are saved on each worker's folder. A step's work counts only once its checks pass. |
 | 3. Draft its skill | [Learn this repository](../README.md#learn-this-repository)'s draft of the folder's skill | **Save the skill**, as you edited it, for every model task in the folder. |
-| 4. Find its CI | Its GitHub Actions workflows, and whether each runs on pull requests. On Azure DevOps, its Azure Pipelines file, if it has one | Without a workflow on GitHub, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. On Azure DevOps it changes nothing: Azure Pipelines come later. |
+| 4. Find its CI | On GitHub, its GitHub Actions workflows, and whether each runs on pull requests. On Azure DevOps, its Azure Pipelines: the pipeline YAML in it (`azure-pipelines.yml`, and the YAML in `.azure-pipelines/`), and the pipelines az lists for it, each with the file it runs, a classic pipeline, or one whose file isn't on its default branch | Without a workflow on GitHub, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. On Azure DevOps, it changes nothing: its branch policies' build validations are its pull requests' CI ([Azure Pipelines as CI](azure-devops.md#azure-pipelines-as-ci)). |
 | 5. A first plan | The `discover` playbook on the first worker's folder | **Save the plan**, as your playbook `connect-<folder>`. A folder without checks gets no plan. |
 
 A stage with nothing to change offers **Next** (**Finish** at the end). A stage that fails
@@ -177,10 +177,12 @@ describe what you want in your words. The lead drafts the plan, and you approve 
 anything runs.
 
 On Azure DevOps, its pull requests wait for the repository's required branch policies
-(required reviewers, build validation) to pass before the boss merges them, and until
-Proofkin follows Azure Pipelines, the boss merges them only on the folder's checks: turn that
-on with `proofkin share pull-requests <folder> --merge-without-ci`. See
-[Azure DevOps](azure-devops.md#branch-policies).
+(required reviewers, build validation) to pass before the boss merges them: their build
+validations are their CI, and a failed one starts a CI-fix round with its log. One no build
+validation applies to, the boss merges only on the folder's checks: turn that on with
+`proofkin share pull-requests <folder> --merge-without-ci`. See
+[Azure DevOps](azure-devops.md#branch-policies) and
+[Azure Pipelines as CI](azure-devops.md#azure-pipelines-as-ci).
 
 ## Starting from nothing: a new repository
 

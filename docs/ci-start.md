@@ -46,3 +46,17 @@ head, as after any push.
   page says and however many the step pushed. It counts as one of the two.
 
 None of this is a CI failure: no CI fix round runs and no attempt is spent.
+
+## On Azure Repos
+
+On Azure Repos, a pull request's CI is its blocking build validations (see
+[Azure Repos](azure-repos.md#azure-pipelines)). A build validation didn't run on the head when
+Azure DevOps couldn't queue its build (`broken`), when its last build's result expired, or when
+it is queued only by hand, said at once; or when no build of it was queued 10 minutes after
+the step first saw the head. The card and the feed name each one and why, for example **CI
+didn't start on `9834022`: Azure Pipelines didn't run its build validation `Build (CI)` (its
+last build's result expired)**. The step queues them again
+(`az repos pr policy queue`, by their evaluations), without a commit, and gives what it queued
+the same 10 minutes to start, at most twice in a row on a head, and
+**Run CI again** queues them at once. Azure DevOps has no status page Proofkin reads, so the
+step doesn't wait for one.

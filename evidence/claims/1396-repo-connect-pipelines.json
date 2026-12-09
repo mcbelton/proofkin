@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-CONNECT-AZURE-PIPELINES",
+      "area": "connect a repository",
+      "claim": "On Azure Repos, Connect a repository's CI stage finds the repository's Azure Pipelines before the owner's OK, with the repository's account: the pipelines az pipelines list lists for it, each with the YAML file az pipelines show says it runs, and the pipeline YAML in its clone. It names each pipeline and its file, a pipeline whose file isn't on the default branch, a classic pipeline, and a YAML file no pipeline runs; it asks nothing and changes nothing.",
+      "tests": [
+        "lib::repo_connect::connecting_an_azure_devops_repository_finds_its_azure_pipelines_from_its_yaml_and_the_pipelines_az_lists"
+      ]
+    }
+  ]
+}

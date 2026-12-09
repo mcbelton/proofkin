@@ -1,6 +1,6 @@
 # Azure Repos
 
-Pull request steps work the same way on Azure Repos as on GitHub (issue #1396, part 2). A
+Pull request steps work the same way on Azure Repos as on GitHub (issue #1396, parts 2 and 3). A
 folder's linked repository is on Azure Repos when its remote is: `https://dev.azure.com/<org>/
 <project>/_git/<repo>`, an organization's `https://<org>.visualstudio.com/...`, or their ssh
 forms (see [Repository accounts](repository-accounts.md)). Its account is the one the folder's
@@ -43,10 +43,10 @@ person: the next round doesn't answer it again, and the boss doesn't merge while
 
 ## Branch policies
 
-Once Azure DevOps can merge the pull request, the step reads its branch policies' evaluations
-(`az repos pr policy list`): required reviewers, a minimum number of reviewers, build
-validation and the rest. Only blocking policies count, as when Azure DevOps completes a pull
-request; optional, disabled and not applicable ones hold nothing.
+The step reads the pull request's branch policies' evaluations (`az repos pr policy list`):
+required reviewers, a minimum number of reviewers, build validation and the rest. Only blocking
+policies count, as when Azure DevOps completes a pull request; optional, disabled and not
+applicable ones hold nothing.
 
 - While a blocking policy still evaluates the pull request (a build queued or running, a build
   whose result expired, a reviewer yet to approve), the step waits for Azure DevOps' branch
@@ -54,28 +54,57 @@ request; optional, disabled and not applicable ones hold nothing.
 - Once one rejected it (a failed build, a reviewer who rejected it), the step waits for a
   person, who fixes what it rejected or changes their vote.
 
+## Azure Pipelines
+
+A pull request's blocking build validations, the Azure Pipelines runs its branch policies
+queue, are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull request's:
+
+- CI started on the head once each of them has a build for it; it is pending while one is
+  queued or running, failing once one failed, and passing once each passed. The step's card
+  says so, and the step reports the pull request ready only once they all passed.
+- A failed build is a failed check: a CI round fixes it (`Build (CI)`, its kind and the name
+  its policy gives it), as it fixes a failed GitHub Actions job. The round reads the logs of the
+  build's failed tasks, as its timeline lists them (through `az devops invoke`, since
+  `az pipelines` has no command for a build's logs; a job that failed without a failed task
+  gives its own log), each line after its task's name, redacted, and shows the model their last
+  200 lines. It asks again on an error, or while the timeline names no failed task's log, up to
+  5 times over 10 minutes, and says which it read
+  ("read the failed build's log"). Unlike a GitHub Actions job, a build isn't re-run for its
+  host's reasons: a failure goes to the model.
+- A build validation that didn't run on the head is CI that didn't start, as on GitHub
+  ([When a pull request's CI doesn't start](ci-start.md)): at once when Azure DevOps couldn't
+  queue its build (`broken`), when its last build's result expired, or when it is queued only
+  by hand; and when no build of it was queued 10 minutes after the step first saw the head.
+  The step's card and the boss's feed name each such build and why. The step queues them again
+  (`az repos pr policy queue`, by their evaluations), without a commit, at most twice in a row
+  on a head; then it waits for you. **Run CI again** queues them at once.
+- A pull request no build validation applies to has no CI: as in a GitHub repository without
+  workflows, the boss merges it only on the checks the folder's agent ran on the head merged
+  with its base, when the folder lets it
+  (`proofkin share pull-requests <folder> --merge-without-ci`,
+  [Repositories without CI](../README.md#repositories-without-ci), #1153).
+
 ## The boss's merge
 
 The boss merges a ready pull request on Azure Repos with the account its owner connected the
 repository to: it checks that the pull request is active, at the ready head, from the step's
 branch, not a draft, mergeable and without an open thread, and that every blocking branch
-policy passed. It asks again while one still evaluates it, as long as it waits for checks on
-GitHub, and leaves the pull request to its owner once one rejected it, or when they didn't
-pass in time. It then completes the pull request at that head with a merge commit, which Azure
-DevOps refuses if the head moved; it never bypasses a policy. Its merge record, and its comment
-on the pull request, name the Azure DevOps account.
+policy passed, each build validation on a build of the head. It asks again while one still
+evaluates it, as long as it waits for checks on GitHub, and leaves the pull request to its owner
+once one rejected it, or when they didn't pass in time. In the merge queue, the pull request is
+behind when its base branch moved on from the commit its builds merged it with (without CI: the
+one the folder's checks ran on). It then completes the pull request at that head with a merge
+commit, which Azure DevOps refuses if the head moved; it never bypasses a policy. Its merge
+record, and its comment on the pull request, name the Azure DevOps account.
 
 ## Not yet
 
-- Azure Pipelines come in part 3. Until then a repository on Azure Repos counts as one without
-  CI: the boss merges only on the checks the folder's agent ran on the head merged with its base
-  ([Repositories without CI](../README.md#repositories-without-ci), #1153), once the branch
-  policies, build validation among them, pass. A failed build waits for a person: the rounds
-  that fix a failed check come with Azure Pipelines.
+- A merged pull request's evidence doesn't record its Azure Pipelines builds.
 - The boss builds merge-queue batches, follows a pull request whose peer is gone, and reviews
   declined comments only on GitHub. Copilot reviews only GitHub's pull requests.
 - A step's `reviewers=` takes GitHub logins and peers: name Azure DevOps reviewers whose threads
   the rounds act on with `--review-from`.
 - [Connect a repository](connect-repository.md) takes Azure DevOps repositories: it connects
   one to an az login account or an Azure DevOps token, clones it on your digital workers and
-  takes it through the same stages as a GitHub repository.
+  takes it through the same stages as a GitHub repository. Its CI stage finds the repository's
+  Azure Pipelines: its pipeline YAML, and the pipelines az lists for it.

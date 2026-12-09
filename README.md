@@ -520,9 +520,9 @@ store, and its account must reach the repository before it is kept or used; see
 [Repository accounts](docs/repository-accounts.md). A repository on Azure Repos uses an
 `az login` account or an Azure DevOps token, and its pull request steps, review rounds and the
 boss's merges go through the Azure CLI; the boss merges only once the pull request's blocking
-branch policies pass. See [Azure DevOps](docs/azure-devops.md) for its account, the
-permissions it needs and the branch policies Proofkin waits for, and
-[Azure Repos](docs/azure-repos.md) for each call.
+branch policies pass, and its build validations are its CI. See
+[Azure DevOps](docs/azure-devops.md) for its account, the permissions it needs and the branch
+policies Proofkin waits for, and [Azure Repos](docs/azure-repos.md) for each call.
 
 **Isolation guarantees**
 
@@ -4255,6 +4255,8 @@ ship after ok pr @alice:shop
   ask for a person, saying why. The progress note and comment say which source it read, e.g.
   "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
   wasn't available".
+  On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
+  way: the logs of its failed tasks ([Azure Repos](docs/azure-repos.md#azure-pipelines)).
   No change fixes a failure of GitHub's, so before the model sees the log, the step checks
   whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
   marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
@@ -5763,9 +5765,10 @@ the new repository (see
 **Connect a repository** (`proofkin repo connect`) brings an existing GitHub or Azure DevOps
 repository in: it is cloned on your digital workers with the repository's account (gh auth or a
 GitHub token; az login or an Azure DevOps token), Proofkin finds how to build, test and lint it,
-drafts its skill, finds its CI and offers a first plan, and each stage asks for your OK before
-it changes anything. In the web UI, **Connect a repository** on Settings › GitHub takes you
-through the same stages. See [docs/connect-repository.md](docs/connect-repository.md), and the
+drafts its skill, finds its CI (GitHub Actions, or Azure Pipelines on Azure DevOps) and offers a
+first plan, and each stage asks for your OK before it changes anything. In the web UI,
+**Connect a repository** on Settings › GitHub takes you through the same stages. See
+[docs/connect-repository.md](docs/connect-repository.md), and the
 [get-started guide](docs/get-started.md) for where it fits.
 
 ```powershell
@@ -10604,7 +10607,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host
-- [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds and branch policies, and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
+- [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds, branch policies and build validations (their CI), and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
 - [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
