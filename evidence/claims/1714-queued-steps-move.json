@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "QUEUED-STEP-MOVES-1714",
+      "area": "squads",
+      "claim": "A squad or #any step its member queued behind other work before its model starts there (every task slot of the member in use, its machine at its task budget, or its folder busy) moves to a member that can start it now as soon as one frees up, as a pull request step's round does (issue #1714, #1670). The boss looks every few seconds and picks with squad placement among the members that can start it now (not paused, a free slot, their machine under its task budget and above its floors, their folder free), never one with less work but no free slot: off the boss's own machine first, and on it only while no member elsewhere can start it now. With work kept off the boss's machine (proofkin machine work off) it never moves there. While no other member can start it now it stays where it is queued, a check never moves to the member that did the work it checks (#1671), and no step moves to a member whose tools fail its checks while its own member's pass them. It goes to the member picked, and its card says why it moved, worded as when a step is placed on the boss's machine (moved here: far: waiting for a free slot on far (next in line); on here (the boss's machine): no member elsewhere has a free slot (far 2 of 2 and 1 queued)). A step pinned to a peer never moves this way (its fallback squad takes it after its move-after= minutes), and a step its machine holds back for memory, disk or processors moves after 30 minutes, as before.",
+      "tests": [
+        "lib::plan::placement::a_squad_step_queued_on_a_full_member_moves_to_one_that_can_start_it_now",
+        "lib::plan::running::a_squad_step_queued_behind_other_work_looks_for_a_member_that_can_start_it_now",
+        "agents::a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_can_start_it"
+      ]
+    }
+  ]
+}

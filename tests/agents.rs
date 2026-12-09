@@ -13625,6 +13625,97 @@ async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
     );
 }
 
+/// Issue #1714, through a run: every slot of far and of here, on the boss's machine, is taken,
+/// so a squad step goes off the boss's machine, to far, and waits there. Once here frees up while
+/// far is still full, the step moves before its model starts on far, runs on here, and its card
+/// says why it moved, naming far's slots as when a step is placed on the boss's machine.
+#[tokio::test]
+async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_can_start_it() {
+    use proofkin::agent::MAX_CONCURRENT_TASKS;
+    let own = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    boss.machine_home = Some(own.path().to_path_buf());
+    let mut far = Node::new("far").serving(vec![Provider::Copilot]);
+    far.machine_home = Some(other.path().to_path_buf());
+    let mut here = Node::new("here").serving(vec![Provider::Copilot]);
+    here.machine_home = Some(own.path().to_path_buf());
+    mutual(&mut far, &mut boss);
+    mutual(&mut here, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (far, _fe) = far.start().await;
+    let (here, _he) = here.start().await;
+    boss.connect(far.addr()).await.unwrap();
+    boss.connect(here.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let fill = |worker: &Agent| -> Vec<_> {
+        (0..MAX_CONCURRENT_TASKS)
+            .map(|_| {
+                boss.send_task(worker.id(), LlmTask::new(Provider::Copilot, "hang"), None)
+                    .unwrap()
+            })
+            .collect()
+    };
+    let _far_busy = fill(&far);
+    let here_busy = fill(&here);
+    wait_until(|| {
+        let peers = boss.peers();
+        peers.len() == 2
+            && peers.iter().all(|p| {
+                p.machine.is_some()
+                    && p.load
+                        .is_some_and(|l| l.running as usize == MAX_CONCURRENT_TASKS)
+            })
+    })
+    .await;
+
+    let (said, mut cards) = mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("work #any do it").unwrap();
+            run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+                if let StepState::Running {
+                    peer,
+                    progress: Some(progress),
+                } = state
+                {
+                    let _ = said.send((peer.clone(), progress.text.clone()));
+                }
+            })
+            .await
+        }
+    });
+    let mut seen = Vec::new();
+    timeout(wait(), async {
+        while let Some(card) = cards.recv().await {
+            let queued = card.0 == "far" && card.1.starts_with("waiting for a free slot on far");
+            seen.push(card);
+            if queued {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("it waits on far");
+    drop(here_busy);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"),
+        "{states:?}"
+    );
+    while let Ok(card) = cards.try_recv() {
+        seen.push(card);
+    }
+    let moved = "moved here: far: waiting for a free slot on far (next in line); on here (the \
+                 boss's machine): no member elsewhere has a free slot (far 2 of 2";
+    assert!(
+        seen.iter()
+            .any(|(peer, text)| peer == "here" && text.starts_with(moved)),
+        "{seen:?}"
+    );
+}
+
 #[tokio::test]
 async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_running_them() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;

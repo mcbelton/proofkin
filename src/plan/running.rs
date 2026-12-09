@@ -39,7 +39,7 @@ use super::round_moves::{
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
     movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, round_blocked,
-    routed, shift_reason, step_move, unless_moved, within_pauses,
+    routed, shift_left_out, shift_reason, step_move, unless_moved, within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::StepClock;
@@ -395,8 +395,9 @@ impl MachineWait {
         }
     }
 
-    /// Whether its peer said, for at least [`SHIFT_LOOK`], that it is queued there for
-    /// something other than its machine (#1286).
+    /// Whether its peer said, for at least [`SHIFT_LOOK`], that it is queued there behind other
+    /// work: for a free slot, of its own or in its machine's task budget (#1714), or for its
+    /// folder (#1286), not for its machine's resources.
     fn queued(&self, now: std::time::Instant) -> bool {
         self.queued_since
             .is_some_and(|since| now.duration_since(since) >= SHIFT_LOOK)
@@ -429,7 +430,7 @@ impl MachineWait {
             self.since = None;
             self.looked = None;
         }
-        if progress.phase == Phase::Queued && !held_by_machine(progress) {
+        if progress.phase == Phase::Queued && !crate::resources::is_wait(&progress.text) {
             self.queued_since.get_or_insert(now);
         } else {
             self.queued_since = None;
@@ -1675,9 +1676,10 @@ pub(crate) async fn run_plan_reporting(
                         continue;
                     }
                     let route = routes.get(&step.id);
-                    // Moved for a round its peer couldn't start (#1670), it goes to the member
-                    // the boss picked while that one can take it, unless its owner moved it off
-                    // that squad since; else as its target places it.
+                    // Moved for a round its peer couldn't start (#1670), or, queued on its member,
+                    // to one that can start it now (#1714), it goes to the member the boss picked
+                    // while that one can take it, unless its owner moved it off that squad since;
+                    // else as its target places it.
                     let picked = route
                         .and_then(|route| route.member.as_ref())
                         .and_then(|member| member.step(step))
@@ -2387,9 +2389,44 @@ pub(crate) async fn run_plan_reporting(
                 ..StepRoute::default()
             };
             route.tried.insert(peer.clone());
+            // Queued there, it moves only to a member that can start it now, as a pull request
+            // step's round does (#1670): squad placement picks among those, off the boss's
+            // machine first (#1714).
+            let peers = agent.peers();
+            let holder = peers.iter().find(|p| &p.name == peer);
+            let queued = queued.as_deref().zip(holder).map(|(card, at)| (at, card));
+            let left_out = match queued {
+                Some(_) if member => {
+                    // Not a peer gone on purpose that is still closing its connection (#1309).
+                    let members: Vec<&PeerInfo> = squads
+                        .online(squad, &peers)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| agent.departure(&p.name).is_none())
+                        .collect();
+                    let maker = checked_work_maker(plan, &step, &states);
+                    shift_left_out(&step, &members, peer, maker, |member, folder| {
+                        own_tasks_in(agent, member.id, folder, ctx, id)
+                    })
+                }
+                _ => Vec::new(),
+            };
+            route
+                .tried
+                .extend(left_out.iter().map(|(member, _)| member.name.clone()));
             let next = pick_for_step(&step, &states, Some(&route), &history);
-            if let Some(why) = shift_reason(squad, member, queued.as_deref(), &next) {
-                wait.take_back(why);
+            let own = agent.machine_id();
+            let why = shift_reason(squad, member, queued, &next, own.as_deref(), &left_out);
+            if let Some(why) = why
+                && wait.take_back(why)
+                && member
+                && let Ok(choice) = &next
+            {
+                // It goes to the member picked, as a pull request step moved for its round does.
+                routes.entry(id.clone()).or_default().member = Some(RoundMember {
+                    squad: squad.clone(),
+                    peer: choice.peer.name.clone(),
+                });
             }
         }
         // A pull request step's round its peer can't start moves to a member of its squad that
@@ -3282,18 +3319,23 @@ mod tests {
         };
         let waits = FolderWait("waiting for a free proofkin folder on #devboxes (6 busy)".into());
         let none: Result<Choice> = Err(waits.into());
-        let why = shift_reason("devboxes", true, Some(card), &to(&free)).unwrap();
+        let holder = checked_peers(&["worker3"]).remove(0);
+        let at = Some((&holder, card));
+        let why = shift_reason("devboxes", true, at, &to(&free), None, &[]).unwrap();
         assert_eq!(why, format!("{card}; w2 can start it now"));
-        assert_eq!(shift_reason("devboxes", true, Some(card), &to(&full)), None);
-        assert_eq!(shift_reason("devboxes", true, Some(card), &none), None);
         assert_eq!(
-            shift_reason("devboxes", true, None, &to(&free)),
+            shift_reason("devboxes", true, at, &to(&full), None, &[]),
+            None
+        );
+        assert_eq!(shift_reason("devboxes", true, at, &none, None, &[]), None);
+        assert_eq!(
+            shift_reason("devboxes", true, None, &to(&free), None, &[]),
             None,
             "not queued there"
         );
         for next in [&to(&full), &none] {
             assert_eq!(
-                shift_reason("devboxes", false, None, next).as_deref(),
+                shift_reason("devboxes", false, None, next, None, &[]).as_deref(),
                 Some("it left #devboxes")
             );
         }
@@ -3311,6 +3353,39 @@ mod tests {
         let after = later + SHIFT_LOOK;
         assert!(!started.queued(after) && !started.shift_due(after));
         assert!(!started.take_back("it left #devboxes".into()));
+    }
+
+    /// Issue #1714: a squad step its member queued behind other work, for a free slot of the
+    /// member's own or in its machine's task budget, looks every few seconds for a member that
+    /// can start it now, as one queued for its folder does (#1286); one held back for its
+    /// machine's memory, disk or processors waits for them first ([`RESOURCE_WAIT_MOVE`]). A
+    /// step pinned to a peer never moves this way: it waits there, its fallback squad taking it
+    /// after its `move-after=` (#1050).
+    #[test]
+    fn a_squad_step_queued_behind_other_work_looks_for_a_member_that_can_start_it_now() {
+        let start = std::time::Instant::now();
+        let later = start + SHIFT_LOOK;
+        let queued = |text: &str| Progress::new(Phase::Queued, text);
+        let wait_on = |squad: bool, text: &str| {
+            let (mover, _moved) = tokio::sync::oneshot::channel();
+            let mut wait = MachineWait::new(mover);
+            wait.squad = squad;
+            wait.saw(&queued(text), start);
+            wait
+        };
+        for text in [
+            "waiting for a free slot on worker3 (next in line)",
+            "waiting for a free slot on this machine: 3 of 3 in use (1 task ahead)",
+        ] {
+            let mut wait = wait_on(true, text);
+            assert!(wait.queued(later) && wait.shift_due(later), "{text}");
+        }
+        let memory = "waiting for memory: 1.4 GiB available, the floor is 2 GiB (next in line)";
+        let wait = wait_on(true, memory);
+        assert!(!wait.queued(later) && wait.waiting());
+
+        let mut pinned = wait_on(false, "waiting for a free slot on worker3 (next in line)");
+        assert!(!pinned.shift_due(later));
     }
 
     /// Issue #1286: until its model starts, a squad step sent to a member doesn't count as

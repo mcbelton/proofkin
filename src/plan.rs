@@ -1776,9 +1776,10 @@ struct StepRoute {
     /// The open pull request of a moved pull request step, which it takes over where it
     /// moved (#1309).
     pull: Option<crate::resume::ContinuedPull>,
-    /// The member of its squad the boss moved a pull request step to for a round its peer
-    /// couldn't start (#1670): it goes there while that member can take it and its owner hasn't
-    /// moved it off that squad since, else as its target places it.
+    /// The member of its squad the boss moved a step to (#1670, #1714): a pull request step, for
+    /// a round its peer couldn't start, or a squad step queued on its member, as one that can
+    /// start it now. It goes there while that member can take it and its owner hasn't moved it
+    /// off that squad since, else as its target places it.
     member: Option<round_moves::RoundMember>,
 }
 

@@ -245,8 +245,9 @@ impl RoundWaits {
     }
 }
 
-/// The member of squad `squad` the boss moved a pull request step to, for a round its peer
-/// couldn't start (#1670).
+/// The member of squad `squad` the boss moved a step to: a pull request step, for a round its
+/// peer couldn't start (#1670), or a squad step queued on its member, as one that can start it
+/// now (#1714).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RoundMember {
     pub(super) squad: String,

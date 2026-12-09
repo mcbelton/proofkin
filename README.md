@@ -1841,7 +1841,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin project create <name> --repo OWNER/REPO --repo OWNER/REPO… [--order OWNER/REPO,…] [--tracker OWNER/REPO] --profile P` | Link an app's repositories in a [project](#projects-an-app-of-several-repositories), in the order their changes land; a plan with `project: <name>` is tracked in its tracker and its pull requests merge in that order. `proofkin project list` lists them, `proofkin project remove <name>` removes one |
-| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it, and a step that checks another's work while only the member that did that work can) |
+| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it or start it now, and a step that checks another's work while only the member that did that work can) |
 | `proofkin machines --profile P` | The connected peers' machines from the running agent: what each has now, its [last hour](#machine-telemetry) of CPU, memory and disk as charts, its work, what each check typically costs there, and peers on older releases with the release to upgrade to |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
@@ -2226,10 +2226,17 @@ report after api,tests @helper Write a one-paragraph status report
   progress says so (*on worker: its machine has more room than w2's …*). It skips a member
   whose machine is under its memory or disk floor (see **Resource floors** above) while
   another member can run it, and says
-  why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It never
-  picks an agent on the boss's own machine (the same machine ID) while another member can
-  run it, so the boss's machine keeps its room for the boss; a step that checks another
-  step's work goes there rather than to the member that did that work (below).
+  why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*.
+- **The boss's own machine comes last.** A squad or `#any` step keeps off the boss's own
+  machine (the same machine ID), so that machine keeps its room for the boss, and with
+  [work kept off it](#work-off) never goes there. Otherwise it goes to an agent there only
+  when no member elsewhere can run it, or when none elsewhere can start it now (a free task
+  slot, and its machine under its task budget) and one there can, its card saying why: *on
+  w1 (the boss's machine): no member elsewhere has a free slot (w2 2 of 2, worker3's machine
+  3 of 3)*. That agent must also have its machine above its floors, its folder free and the
+  tools the step's checks need. When no member can start it now, it goes to a member
+  elsewhere. A step that checks another step's work goes there rather than to the member
+  that did that work (below).
 - <a id="work-off"></a>**Keep work off this machine.** `proofkin machine work off --profile
   boss` (or **Keep work off this machine** in the web UI's **Settings**, under the agent's
   settings) makes it strict: no squad, `#any` or fallback step goes to an agent on the
@@ -2245,8 +2252,9 @@ report after api,tests @helper Write a one-paragraph status report
   minutes on its worker for memory, disk space, the processors or a free task slot on that
   machine moves to another member that can run it now, as a turned-down step moves (its
   card says **moved here**: *it waited 30 minutes for its machine: waiting for memory: …*).
-  If no other member can take it, it keeps waiting where it is. A step on a named `@peer`
-  keeps waiting there, and its progress says why, unless it has a
+  One waiting for a free task slot on that machine moves as soon as another member can start
+  it now (below). If no other member can take it, it keeps waiting where it is. A step on a
+  named `@peer` keeps waiting there, and its progress says why, unless it has a
   [fallback](#plan-move) or you move it.
 - <a id="squad-folders"></a>**Squad steps start where their folder can start them now.**
   Each peer reports each folder's task limit (`share tasks`) and how many editing tasks it
@@ -2260,10 +2268,16 @@ report after api,tests @helper Write a one-paragraph status report
 - **A step sent to a member doesn't run until its model starts.** Until then its card and
   `progress` say what it waits for, not **Running**: *sent to worker3: waiting for it to
   start*, or, queued there for its folder, *waiting for worker3's proofkin folder: plan
-  402's build is using it (next in line)*. While its model hasn't started, it moves to
-  another member that can start it now (its card says **moved here** and why), and it
-  moves when its member leaves the squad (*moved here: worker3: it left #devboxes*). A step
-  whose model has started stays. Steps on a named `@peer`, pull request steps and
+  402's build is using it (next in line)*. Queued there behind other work (for a free slot,
+  its machine's task budget or its folder), it moves as soon as another member can start it
+  now, as a pull request step's round does (below). It goes to one of the members that can,
+  picked as for any squad step (above), and its card says **moved here** and why (*moved
+  here: worker3: waiting for a free slot on worker3 (next in line); on w1 (the boss's
+  machine): no member elsewhere has a free slot (worker3 2 of 2 and 1 queued)*). While none
+  can, it stays queued. A check never moves to the member that did the work it checks, and
+  no step moves to a member whose tools fail its checks while its own member's pass them.
+  It also moves when its member leaves the squad (*moved here: worker3: it left #devboxes*).
+  A step whose model has started stays. Steps on a named `@peer`, pull request steps and
   **Move to…** keep working as before, though a pull request step moves for a round its
   peer can't start (below).
 - **A pull request step moves for a round its peer can't start.** Once its pull request is

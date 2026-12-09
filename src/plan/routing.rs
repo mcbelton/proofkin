@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
 
-use super::checking::{admits_step, checked_step, unable};
+use super::checking::{admits_step, checked_step, checks_held_back, unable};
 use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
 use super::placement::{
-    Choice, FolderUse, choose_peer_with, folder_use, origin_name, round_folder_use,
-    waits_for_member,
+    Choice, FolderUse, NoFreeSlot, choose_peer_with, folder_use, maker_skipped_text, off_machine,
+    origin_name, own_machine_why, round_folder_use, waits_for_member,
 };
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
@@ -159,8 +159,9 @@ fn starts_now(peer: &PeerInfo) -> bool {
 
 /// Why `peer` can't start a step now, if it can't (#1286): it is paused, doesn't say how busy
 /// it is, has no free task slot past the tasks waiting for one, or its machine has no room for
-/// a task, as its agent would hold one back: it runs as many tasks as its budget allows, or is
-/// under one of its floors (#1670), or, withholding its readings, it says so (#1214).
+/// a task, as its agent would hold one back: it runs as many tasks as its budget allows (see
+/// [`NoFreeSlot`]), or is under one of its floors (#1670), or, withholding its readings, it says
+/// so (#1214).
 pub(super) fn start_refusal(peer: &PeerInfo) -> Option<String> {
     let name = &peer.name;
     if let Some(pause) = peer.pause() {
@@ -172,37 +173,38 @@ pub(super) fn start_refusal(peer: &PeerInfo) -> Option<String> {
     if load.paused {
         return Some(format!("{name} is paused"));
     }
-    if load.slots <= load.running + load.queued {
-        let queued = match load.queued {
-            0 => String::new(),
-            n => format!(", {n} queued"),
-        };
-        return Some(format!(
-            "{name} has no free slot ({} of {} in use{queued})",
-            load.running, load.slots
-        ));
-    }
-    if let Some(machine) = &peer.machine {
-        if let Some(budget) = machine
-            .task_budget
-            .filter(|budget| machine.tasks_running >= *budget)
-        {
+    match NoFreeSlot::of(peer) {
+        Some(NoFreeSlot::Member {
+            running,
+            slots,
+            queued,
+        }) => {
+            let queued = match queued {
+                0 => String::new(),
+                n => format!(", {n} queued"),
+            };
             return Some(format!(
-                "{name}'s machine has no free slot ({} of {budget} in use)",
-                machine.tasks_running
+                "{name} has no free slot ({running} of {slots} in use{queued})"
             ));
         }
-        if let Some(why) = machine.under_floor() {
-            return Some(format!("{name}'s machine has {why}"));
+        Some(NoFreeSlot::Machine { running, budget }) => {
+            return Some(format!(
+                "{name}'s machine has no free slot ({running} of {budget} in use)"
+            ));
         }
+        None => {}
+    }
+    if let Some(machine) = &peer.machine
+        && let Some(why) = machine.under_floor()
+    {
+        return Some(format!("{name}'s machine has {why}"));
     }
     (load.room == Some(false)).then(|| format!("{name}'s machine has no room for a task now"))
 }
 
 /// The members among `members` (the online members of pull request step `step`'s squad),
 /// besides `holder` (the peer the step's round waits on), that can't start that round now,
-/// with why (#1670): see [`start_refusal`], and a member whose folder for the step runs as many
-/// tasks as it may, `own` naming the boss's tasks in a member's folder.
+/// with why (#1670): see [`start_blocker`].
 pub(super) fn round_blocked<'a>(
     step: &Step,
     members: impl IntoIterator<Item = &'a PeerInfo>,
@@ -212,43 +214,128 @@ pub(super) fn round_blocked<'a>(
     members
         .into_iter()
         .filter(|member| member.name != holder)
+        .filter_map(|member| Some((member.name.clone(), start_blocker(step, member, &own)?)))
+        .collect()
+}
+
+/// Why `member` can't start `step` now, or a round of pull request step `step`, if it can't
+/// (#1670, #1714): see [`start_refusal`], or its folder for the step runs as many tasks as it
+/// may, `own` naming the boss's tasks in a member's folder.
+fn start_blocker(
+    step: &Step,
+    member: &PeerInfo,
+    own: impl Fn(&PeerInfo, &str) -> Vec<String>,
+) -> Option<String> {
+    start_refusal(member).or_else(|| {
+        let folder = step.share.as_deref()?;
+        let own = own(member, folder);
+        let used = folder_use(step, member, &own)
+            .or_else(|| round_folder_use(step, member, &own))
+            .filter(FolderUse::full)?;
+        Some(format!(
+            "{}'s {} folder is busy: {}",
+            member.name,
+            used.folder,
+            used.users()
+        ))
+    })
+}
+
+/// The members among `members` (the online members of squad step `step`'s squad), besides
+/// `holder` (the member it is queued on), it doesn't move to, with why (#1714): those that can't
+/// start it now, as for a pull request step's round (see [`start_blocker`], #1670), the member
+/// that did the work it checks (`maker`): its check stays independent (#1671), and one whose
+/// tools fail the step's checks while its holder's pass them, as squad placement skips one.
+pub(super) fn shift_left_out<'a>(
+    step: &Step,
+    members: &[&'a PeerInfo],
+    holder: &str,
+    maker: Option<&str>,
+    own: impl Fn(&PeerInfo, &str) -> Vec<String>,
+) -> Vec<(&'a PeerInfo, String)> {
+    let holder_passes = members
+        .iter()
+        .any(|member| member.name == holder && checks_held_back(step, member).is_empty());
+    let share = step.share.as_deref().unwrap_or_default();
+    members
+        .iter()
+        .copied()
+        .filter(|member| member.name != holder)
         .filter_map(|member| {
-            let why = start_refusal(member).or_else(|| {
-                let folder = step.share.as_deref()?;
-                let used =
-                    round_folder_use(step, member, &own(member, folder)).filter(FolderUse::full)?;
-                Some(format!(
-                    "{}'s {} folder is busy: {}",
-                    member.name,
-                    used.folder,
-                    used.users()
-                ))
-            })?;
-            Some((member.name.clone(), why))
+            let why = start_blocker(step, member, &own)
+                .or_else(|| {
+                    (maker == Some(member.name.as_str()))
+                        .then(|| maker_skipped_text(step, &member.name))
+                })
+                .or_else(|| {
+                    let failing = checks_held_back(step, member);
+                    (holder_passes && !failing.is_empty()).then(|| {
+                        format!(
+                            "{} skipped in '{share}': {}",
+                            member.name,
+                            failing.join("; ")
+                        )
+                    })
+                })?;
+            Some((member, why))
         })
         .collect()
 }
 
 /// Why a squad step sent to a member of `#squad`, whose model hasn't started there, moves
 /// (#1286), given where it would go next (`next`): its member left the squad (`member` is
-/// false), or the step is queued there (`queued`, what its card says) while another member
-/// can start it now. None: it stays.
+/// false), or the step is queued there (`queued`: that member, and what the step's card says)
+/// while another member can start it now. Squad placement picked `next` among those, the others
+/// left out (`left_out`, see [`shift_left_out`]): off the boss's own machine (`own_machine`)
+/// first, and on it only while no member elsewhere can start it now, the card then saying why
+/// as when a step is placed there (#1714). None: it stays.
 pub(super) fn shift_reason(
     squad: &str,
     member: bool,
-    queued: Option<&str>,
+    queued: Option<(&PeerInfo, &str)>,
     next: &Result<Choice>,
+    own_machine: Option<&str>,
+    left_out: &[(&PeerInfo, String)],
 ) -> Option<String> {
     match next {
         Ok(_) if !member => Some(format!("it left #{squad}")),
         Err(error) if !member && waits_for_member(error) => Some(format!("it left #{squad}")),
-        Ok(choice) if starts_now(&choice.peer) => queued.map(|text| {
-            format!(
-                "{}; {} can start it now",
-                crate::runs::one_line(text),
-                choice.peer.name
-            )
-        }),
+        Ok(choice) if starts_now(&choice.peer) => {
+            let (holder, card) = queued?;
+            let card = crate::runs::one_line(card);
+            let to = &choice.peer.name;
+            // On the boss's machine, though members elsewhere were passed over, its card names
+            // each of them, as when a step is placed there: by its slots when it has no free
+            // one, its own member first, else by why it was left out.
+            let elsewhere = |peer: &&PeerInfo| off_machine(peer, own_machine);
+            let passed: Vec<_> = left_out
+                .iter()
+                .filter(|(peer, _)| elsewhere(peer))
+                .collect();
+            if !off_machine(&choice.peer, own_machine) && (elsewhere(&holder) || !passed.is_empty())
+            {
+                let slots = |peer: &PeerInfo| Some(NoFreeSlot::of(peer)?.named(&peer.name));
+                let mut full: Vec<String> = Some(holder)
+                    .filter(elsewhere)
+                    .and_then(slots)
+                    .into_iter()
+                    .collect();
+                let mut more = Vec::new();
+                for (peer, why) in passed {
+                    match slots(peer) {
+                        Some(named) => full.push(named),
+                        None => more.push(why.clone()),
+                    }
+                }
+                more.extend(choice.why.clone());
+                return Some(format!("{card}; {}", own_machine_why(to, &full, &more)));
+            }
+            let on = format!("on {to}: ");
+            let more = choice.why.as_deref().map_or_else(String::new, |why| {
+                format!("; {}", why.strip_prefix(&on).unwrap_or(why))
+            });
+            Some(format!("{card}; {to} can start it now{more}"))
+        }
         _ => None,
     }
 }
