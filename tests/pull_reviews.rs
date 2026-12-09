@@ -116,7 +116,9 @@ impl Executor for Reviewer {
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.mode == Mode::ModelTimeout && attempt == 1 {
+        // Both attempts of the round's first try time out: the first goes on in the second,
+        // and the second, its last, stops the try for the machine (#1677).
+        if self.mode == Mode::ModelTimeout && attempt <= 2 {
             timeout(Duration::from_millis(10), std::future::pending::<()>()).await?;
         }
         assert_eq!(task.attempts, Some(2));
@@ -6502,8 +6504,17 @@ fn a_timed_out_model_does_not_consume_a_review_round() {
                     .unwrap()
                     .contains("Addressed review comments: 1 fixed")
             );
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
             let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().any(|p| {
+                    p.text.starts_with(
+                        "review round 1 of 3 · attempt 2 of 2: the model is addressing pull \
+                         request review comments, after its last run timed out after ",
+                    ) && p.text.ends_with(", having changed nothing")
+                }),
+                "{progress:?}"
+            );
             assert!(
                 progress.iter().any(|p| {
                     p.text.contains("trying again at ")
