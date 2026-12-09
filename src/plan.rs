@@ -86,6 +86,7 @@ mod placement;
 mod prompts;
 mod pull_requests;
 mod rework;
+mod round_moves;
 mod routing;
 mod running;
 mod sharing;
@@ -1773,6 +1774,10 @@ struct StepRoute {
     /// The open pull request of a moved pull request step, which it takes over where it
     /// moved (#1309).
     pull: Option<crate::resume::ContinuedPull>,
+    /// The member of its squad the boss moved a pull request step to for a round its peer
+    /// couldn't start (#1670): it goes there while that member can take it and its owner hasn't
+    /// moved it off that squad since, else as its target places it.
+    member: Option<round_moves::RoundMember>,
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
-use super::placement::{FolderWait, folder_queue_card, pause_wait};
+use super::placement::{FolderWait, folder_queue_card, pause_wait, queued_folder};
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
@@ -31,10 +31,13 @@ use super::rework::{
     Rework, changes_asked, choose_approver, redoable, review_note, rework_progress, rework_targets,
     rework_text,
 };
+use super::round_moves::{
+    RoundMember, RoundMove, RoundWaits, cant_move, noted, round_move, round_squad,
+};
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
-    movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, routed,
-    shift_reason, step_move, unless_moved, within_pauses,
+    movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, round_blocked,
+    routed, shift_reason, step_move, unless_moved, within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::StepClock;
@@ -368,8 +371,9 @@ struct MachineWait {
     queued_since: Option<std::time::Instant>,
 }
 
-/// How often a squad step queued at a member looks for one that can start it now (#1286).
-const SHIFT_LOOK: Duration = Duration::from_secs(5);
+/// How often a squad step queued at a member looks for one that can start it now (#1286), and
+/// a pull request step's round queued on its peer (#1670).
+pub(super) const SHIFT_LOOK: Duration = Duration::from_secs(5);
 
 /// How often the run looks again at the clock of a step whose task runs, to say on its card
 /// how much of its timeout it has used (#1629).
@@ -896,6 +900,8 @@ pub(crate) async fn run_plan_reporting(
     let mut routes: Box<HashMap<String, StepRoute>> = Box::default();
     // Squad steps sent to a member, while they may wait there for its machine.
     let mut machine_waits: Box<HashMap<String, MachineWait>> = Box::default();
+    // Pull request steps whose round waits on their peer (#1670).
+    let mut round_waits = Box::new(RoundWaits::new(plan));
     // The timeout clock of each step's work (#1629): its card says how much of its timeout it
     // has used.
     let mut clocks: Box<HashMap<String, StepClock>> = Box::default();
@@ -1641,7 +1647,15 @@ pub(crate) async fn run_plan_reporting(
                         continue;
                     }
                     let route = routes.get(&step.id);
-                    let picked = pick_for_step(step, &states, route, &history);
+                    // Moved for a round its peer couldn't start (#1670), it goes to the member
+                    // the boss picked while that one can take it, unless its owner moved it off
+                    // that squad since; else as its target places it.
+                    let picked = route
+                        .and_then(|route| route.member.as_ref())
+                        .and_then(|member| member.step(step))
+                        .map(|to_member| pick_for_step(&to_member, &states, route, &history))
+                        .filter(Result::is_ok)
+                        .unwrap_or_else(|| pick_for_step(step, &states, route, &history));
                     // Its peer is gone on purpose (#1309): why, if it waits here for its
                     // squad or its owner rather than for that peer.
                     let gone_why = picked.as_ref().err().and_then(|error| {
@@ -2118,6 +2132,7 @@ pub(crate) async fn run_plan_reporting(
                     shares.audit(ctx, &step.id, &peer.name, &peer.id, &carried);
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
+                        route.member = None;
                     }
                     // What a move hands on with the pull request it follows (#1519).
                     if let Some(ask) = pull_ask {
@@ -2338,6 +2353,108 @@ pub(crate) async fn run_plan_reporting(
                 wait.take_back(why);
             }
         }
+        // A pull request step's round its peer can't start moves to a member of its squad that
+        // can start it now, as Move to… moves it (#1670): that member takes its pull request
+        // over, and the step stays one of its squad. While none can, its card says why.
+        for (id, queued) in round_waits.due(now, |id| moving.contains_key(id)) {
+            let (Some(planned), Some(StepState::Running { peer, .. })) =
+                (plan.steps.iter().find(|s| s.id == id), states.get(&id))
+            else {
+                continue;
+            };
+            // Its owner moves it once this round ends (#1600): it goes where they said.
+            if ctx.moves.after_of(&id).is_some() {
+                continue;
+            }
+            let Some(squad) = round_squad(planned, targets.get(&id)).map(str::to_owned) else {
+                continue;
+            };
+            let peer = peer.clone();
+            let peers: Vec<PeerInfo> = agent
+                .peers()
+                .into_iter()
+                .filter(|p| agent.departure(&p.name).is_none())
+                .collect();
+            let load = peers.iter().find(|p| p.name == peer).and_then(|p| p.load);
+            let held = queued.held(&peer, load);
+            // What it takes over where it goes, as a move by its owner does (#1309).
+            let before = routes
+                .get(&id)
+                .and_then(|route| route.pull.as_ref())
+                .or_else(|| ctx.resume.pulls.get(&id))
+                .or_else(|| handovers.get(&id));
+            let takeover = |to: Option<&Target>, why: &str| {
+                moved_takeover(
+                    agent,
+                    plan,
+                    planned,
+                    &states,
+                    squads,
+                    &peer,
+                    to,
+                    open_pulls.get(&id),
+                    pull_asks.get(&id),
+                    before,
+                    why,
+                )
+            };
+            let decided = match takeover(None, "") {
+                Err(why) => RoundMove::Stays(cant_move(&peer, &queued, &why)),
+                Ok(pull) => {
+                    let on_squad = Step {
+                        target: Target::Squad(squad.clone()),
+                        ..planned.clone()
+                    };
+                    // Squad placement picks among the members that can start it now.
+                    let members = squads.online(&squad, &peers).unwrap_or_default();
+                    let blocked = round_blocked(&on_squad, members, &peer, |member, folder| {
+                        own_tasks_in(agent, member.id, folder, ctx, &id)
+                    });
+                    let mut route = StepRoute {
+                        tried: routes.get(&id).map(|r| r.tried.clone()).unwrap_or_default(),
+                        pull: Some(pull),
+                        ..StepRoute::default()
+                    };
+                    route.tried.insert(peer.clone());
+                    route
+                        .tried
+                        .extend(blocked.iter().map(|(name, _)| name.clone()));
+                    let next = pick_for_step(&on_squad, &states, Some(&route), &history);
+                    round_move(&squad, &peer, &queued, &held, &blocked, &next)
+                }
+            };
+            let note = match decided {
+                RoundMove::To { peer: member, why } => {
+                    match takeover(Some(&Target::Peer(member.clone())), &why) {
+                        Ok(pull) => {
+                            let stopped = stops
+                                .remove(&id)
+                                .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                            if stopped {
+                                handing.insert(id.clone(), pull);
+                                routes.entry(id.clone()).or_default().member = Some(RoundMember {
+                                    squad: squad.clone(),
+                                    peer: member,
+                                });
+                                moving.insert(id.clone(), (Target::Squad(squad), why, false));
+                            }
+                            continue;
+                        }
+                        Err(why) => cant_move(&peer, &queued, &why),
+                    }
+                }
+                RoundMove::Stays(note) => note,
+            };
+            if let Some(before) = round_waits.stay(&id, note.clone())
+                && let Some(StepState::Running {
+                    progress: Some(progress),
+                    ..
+                }) = states.get_mut(&id)
+            {
+                progress.text = noted(&progress.text, before.as_deref(), &note);
+                on_update(&id, &states[&id], None);
+            }
+        }
         // A pinned step that waited on its peer for its `move-after=` goes to its fallback.
         let mut fell_back = false;
         for (id, to, why) in pin_waits.due(plan, &states, &targets, now, minute) {
@@ -2366,7 +2483,8 @@ pub(crate) async fn run_plan_reporting(
             continue 'run;
         }
         let machine_waiting = machine_waits.values().any(MachineWait::waiting)
-            || machine_waits.values().any(MachineWait::may_shift);
+            || machine_waits.values().any(MachineWait::may_shift)
+            || round_waits.waiting();
         for id in merges.start_ready(agent, ctx, plan, &states, &history) {
             if let Some(StepState::Running {
                 progress: Some(progress),
@@ -2431,6 +2549,9 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 machine_waits.remove(&id);
+                // What its peer said of it before its task ended, still on its way, comes after
+                // this: none of it is what the step's next task says (#1670).
+                round_waits.ended(&id, progress_rx.len());
                 clocks.remove(&id);
                 stops.remove(&id);
                 // Its task ended: a move hands on what its next task asks for (#1519).
@@ -2781,11 +2902,12 @@ pub(crate) async fn run_plan_reporting(
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }
+                // A pull request step of a squad whose round waits on its peer may move (#1670):
+                // the waits count every report the run takes in.
+                round_waits.saw(&id, &progress);
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
                     // Queued at its member for its folder: the card says who uses it (#1286).
-                    if progress.phase == Phase::Queued
-                        && let Some(rest) = progress.text.strip_prefix("waiting for folder ")
-                        && let Some((folder, _)) = rest.split_once(':')
+                    if let Some(folder) = queued_folder(&progress)
                         && let Some(info) = agent.peers().into_iter().find(|p| &p.name == peer)
                     {
                         let own = own_tasks_in(agent, info.id, folder, ctx, &id);
@@ -2857,6 +2979,12 @@ pub(crate) async fn run_plan_reporting(
                     // Where its owner moves it once this attempt or round ends (#1600).
                     if let Some(after) = ctx.moves.after_of(&id) {
                         progress.text = format!("{}; {}", progress.text, after.note());
+                    }
+                    // Why no other member of its squad can start the round that waits (#1670).
+                    if let Some(note) = round_waits.stays(&id)
+                        && !progress.text.contains(note)
+                    {
+                        progress.text = format!("{}; {note}", progress.text);
                     }
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         let before = match states.get(&id) {
@@ -3143,6 +3271,17 @@ mod tests {
         assert_eq!(
             unknown.text,
             "waiting for worker3's proofkin folder: another task is using it (next in line)"
+        );
+        // A pull request step's round its peer names keeps its name (#1670).
+        let round = Progress::new(
+            Phase::Queued,
+            "CI fix 1 of 3: waiting for folder proofkin: another task works there (next in line)",
+        );
+        assert_eq!(queued_folder(&round), Some("proofkin"));
+        assert_eq!(
+            folder_queue_card(&round, "worker3", &own).unwrap().text,
+            "CI fix 1 of 3: waiting for worker3's proofkin folder: plan 402's build is using it \
+             (next in line)"
         );
         let slot = Progress::new(Phase::Queued, "waiting for a free slot on worker3");
         assert_eq!(folder_queue_card(&slot, "worker3", &own), None);
