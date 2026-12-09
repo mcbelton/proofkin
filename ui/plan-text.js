@@ -82,7 +82,7 @@ const planText = (() => {
       apply: "starts from the work of an earlier step it runs after (@workiq: makes its changes)",
       agent: "acts as that agent: its instructions first, its skills and MCP servers added",
       levels: "how many levels down the lead's team may hand the work",
-      timeout: "the longest the step may take (30m, 2h, 1d); then it is cancelled",
+      timeout: "the longest the step may run once it starts (30m, 2h, 1d); then it is cancelled",
       issue: "the issue the step works on (#N or owner/repo#N): it gets the issue's text",
       model: "the model the step's task runs (the peer must allow it)",
       effort: "how hard the step's model reasons (the peer must allow it)",

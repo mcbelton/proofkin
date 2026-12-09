@@ -2299,8 +2299,19 @@ report after api,tests @helper Write a one-paragraph status report
   forecast only orders the members those rules and the owner's limits leave, and the
   worker's own admission still decides when the step starts. When one member has no
   telemetry (an older agent, or no run in that folder yet), members are ordered as above.
-- `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that takes longer, on
-  every peer working on it; it fails with the reason. Time the machine sleeps doesn't count.
+- `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that runs longer, on
+  every peer working on it; it fails with the reason, saying how long it ran and how long it
+  had waited (*cancelled: it took longer than its timeout=1h: it ran 1 h and had waited
+  50 min*). Only the time its task runs counts: the clock starts when its member starts the
+  task. Like paused time and time the machine sleeps, the time the step waits at a member
+  before its task starts doesn't count: for a free slot, its machine or a folder, or for its
+  peer to upgrade or come back. The clock stops again if the step goes back to waiting
+  (moved, or queued again after a refusal), and a step moved while it runs starts its clock
+  again on the new member, counting only the time it runs there. Once its task runs, its
+  card says how much of its timeout it has used (*Timeout: ran 16 min of its 1 h*). Work
+  the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
+  from its start. To give a step its timeout cancelled more time, resume it with a new
+  timeout ([resuming a run](#run-resume)).
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
   Steps without dependencies run at once.
@@ -2618,6 +2629,11 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `#any:folder` for the least busy peer that can run it), for example a faster worker for
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
+- **A new timeout**: a step that runs again can run with another timeout than the plan
+  gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step its
+  timeout cancelled that needs more time. [**Resume…**](#web-ui-resume) offers one for such
+  a step, and the API takes one (below); `proofkin runs resume` doesn't. The step keeps it
+  after a restart, and a later resume of its run keeps it too.
 - **An open pull request** goes on without opening a new one. **Resume…** lists other
   connected peers whose folder is linked to the step folder's GitHub repository, takes
   pull request steps and gives the boss edit access: for example, **go on from
@@ -2649,11 +2665,14 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   asks you for your sign-offs on the terminal. In the web UI, [**Resume…**](#web-ui-resume) on
   the run's plan card or in its evidence run does it. The web UI resumes a run with
   `POST /api/runs/{id}/resume` and `{"steps": {"review": {"how": "send_back"}}, "note": "…"}`
-  (or `{"how": "again", "on": "@fast:app"}` for a step), answering as `POST /api/plans`
-  does. A run's details (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse
-  and run, how each step ended and the steps it runs after, and for each failed step the
-  steps its work could be sent back to, what would run then and the other peers and
-  folders the plan check accepts for it; or why it can't be resumed (`refused`).
+  (or `{"how": "again", "on": "@fast:app"}` for a step, and `{"how": "again", "timeout": "2h"}`
+  to run it with a new timeout), answering as `POST /api/plans` does. A run's details
+  (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse and run, how each step
+  ended and the steps it runs after, and for each failed step the steps its work could be
+  sent back to, what would run then, the other peers and folders the plan check accepts for
+  it, and its timeout as it ran (`timeout_secs`) and, when its timeout cancelled it, how long
+  it ran and had waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run
+  didn't say); or why it can't be resumed (`refused`).
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.
@@ -3454,6 +3473,10 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   usual: 31 min, usually 14 min on w1" (in the warning color in the web UI). A check with no
   history there shows only how long it has run. The CLI's live progress says the same, and
   so does `proofkin runs show` for a running run's running steps.
+- **Its timeout**: once its task runs, a plan step with a `timeout=` also says how much of
+  its timeout it has used, as the boss counts it: "Timeout: ran 16 min of its 1 h" on its
+  card in the web UI (`progress.timeout`). Only the time its task runs counts, not the time
+  it waited at its peer before it started ([squads and plans](#squads-and-plans)).
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -4761,7 +4784,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
-| `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, or time the machine sleeps. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 
@@ -4899,7 +4922,7 @@ review @alice:app verify=test Check the change:
 - **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
   counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
   doesn't count either; Claude and Codex runs have no limit of their own; a step's
-  `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
+  `timeout=`, which counts all the time its task runs, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped. After a Copilot run, the next attempt also sees the worktree's changes since
@@ -4936,7 +4959,8 @@ review @alice:app verify=test Check the change:
   dependencies**). These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
-  this machine (3 checks running)**. A step's own `timeout=` still covers the whole step.
+  this machine (3 checks running)**. A step's own `timeout=` still counts that wait, as it
+  counts all the time the step's task runs.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
@@ -7919,9 +7943,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   work back with its result**, offered only when the step builds on a model step's work.
   Then the steps that made that work are done again first, and the steps after them run
   too; the lists follow your choice. While work is sent back, an optional note goes with
-  it. **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
-  refused (the run is being resumed already, say, or a record it would reuse doesn't check
-  out), the dialog says why in the agent's words, naming the step. A run and the runs that
+  it. A step its timeout cancelled says how long it ran and had waited (*Its timeout=1h
+  cancelled it: it ran 1 h and had waited 44 min.*), and under **Run it again** offers an
+  optional **New timeout**, written as in the plan (such as `90m`, `2h` or `1d`; at most
+  7d), beside the one it ran with (*instead of 1h*); left empty, the step keeps that one.
+  **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
+  refused (the run is being resumed already, say, a record it would reuse doesn't check
+  out, or a new timeout is over 7 days), the dialog says why in the agent's words,
+  naming the step. A run and the runs that
   resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
   resumes (a second resume inside the first), titled with how it started, such as
   *Resumed automatically · try 1 of 2 · plan 71 · resumes plan 70* or *Resumed manually ·
@@ -8992,9 +9021,10 @@ theme's colors in both themes.
 - **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
   a new run of its plan that keeps the steps that finished. Each failed step runs again
   where the plan put it, unless the lead says otherwise. It can run `again` on another
-  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`), or
-  `send_back` its result to the model steps that made its work, with a `note`. A step
-  with an open pull request continues it. The session follows the new run.
+  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`) or with a new
+  timeout (`timeout`, written as the plan's `timeout=`, such as `2h` for a step its timeout
+  cancelled), or `send_back` its result to the model steps that made its work, with a
+  `note`. A step with an open pull request continues it. The session follows the new run.
 - **`cancel_retry`** cancels the automatic resume a stopped run has coming, for a lead
   that replaced it with a `resume_run` of its own. It is refused for a run that is still
   going or has no automatic resume coming.

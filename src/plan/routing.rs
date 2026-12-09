@@ -9,9 +9,9 @@ use iroh::EndpointId;
 use super::checking::{admits_step, checked_step, unable};
 use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
-use super::parsing::timeout_text;
 use super::placement::{Choice, FolderUse, FolderWait, choose_peer_with, folder_use, origin_name};
 use super::pull_requests::pr_branch_sources;
+use super::step_clock::{StepClock, TimedOut};
 use super::{
     Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute, StepState,
     Target,
@@ -226,7 +226,8 @@ pub(super) async fn unless_moved(
 
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
-/// agent stops again.
+/// agent stops again. Its task's peer tells `clock` when the task runs there (see
+/// [`StepClock::at_member`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
@@ -237,6 +238,7 @@ pub(super) fn rejoin(
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
     pull_pauses: Option<&RunPauses>,
+    clock: &StepClock,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -247,6 +249,7 @@ pub(super) fn rejoin(
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
+            let report = clock.clone().reporting(report);
             match pull_pauses {
                 Some(pauses) => pausing_rounds(delegation, pauses, step, report),
                 None => Box::pin(delegation.finish(report)),
@@ -302,19 +305,23 @@ pub(super) async fn within<T>(
         Some(secs) => crate::awake::timeout(std::time::Duration::from_secs(secs), work)
             .await
             .unwrap_or_else(|| {
-                Err(anyhow!(
-                    "cancelled: it took longer than its timeout={}",
-                    timeout_text(secs)
-                ))
+                Err(TimedOut {
+                    timeout: secs,
+                    ran: None,
+                    waited: None,
+                }
+                .into())
             }),
     }
 }
 
-/// [`within`] for step `id` of a run with `pauses`: time the plan or the step is paused
-/// doesn't count toward its timeout, and when `stoppable`, pausing the step stops its work
-/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
+/// [`within`] for step `id` of a run with `pauses`, its timeout on `clock`: only the time its
+/// task runs counts toward it (#1629), not the time it waits at its member before it starts
+/// nor the time the plan or the step is paused (see [`StepClock`]); a step it cancels says how
+/// long it ran and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its
+/// work ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
 pub(super) async fn within_pauses<T>(
-    secs: Option<u64>,
+    clock: StepClock,
     pauses: RunPauses,
     id: String,
     stoppable: bool,
@@ -332,20 +339,16 @@ pub(super) async fn within_pauses<T>(
         }
     };
     let timed = async {
-        match secs {
+        match clock.limit() {
             None => work.await,
-            Some(secs) => crate::awake::timeout_except(
+            Some(secs) => crate::awake::timeout_tallied(
                 std::time::Duration::from_secs(secs),
-                || pauses.holds(&id),
+                || pauses.holds(&id) || !clock.runs(),
+                |awake, counted| clock.tally(awake, counted),
                 work,
             )
             .await
-            .unwrap_or_else(|| {
-                Err(anyhow!(
-                    "cancelled: it took longer than its timeout={}",
-                    timeout_text(secs)
-                ))
-            }),
+            .unwrap_or_else(|| Err(clock.timed_out(secs).into())),
         }
     };
     tokio::select! {

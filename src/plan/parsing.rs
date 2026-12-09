@@ -736,7 +736,9 @@ task (Work IQ must be signed in).
 - `issue=#N` or `issue=owner/repo#N`: the step works on that issue and gets its text. A \
 step's `issue=` can't be the run's own `track: #N` or `track: owner/repo#N`: name the same \
 issue one way, not both.
-- `timeout=30m` (s, m, h or d; at most 7d): the longest it may take; then it is cancelled.
+- `timeout=30m` (s, m, h or d; at most 7d): the longest its task may run; then it is \
+cancelled. Only the time its task runs counts: not the time it waits at its peer before it \
+starts (for a free slot, its machine, a folder or the peer to come back), nor paused time.
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \

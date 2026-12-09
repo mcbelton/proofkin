@@ -35,6 +35,7 @@ use super::routing::{
     movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, routed,
     shift_reason, step_move, unless_moved, within_pauses,
 };
+use super::step_clock::StepClock;
 use super::{
     AvailabilityStep, DEFAULT_CHANGE_ROUNDS, KeptWork, Plan, Recipients, RunContext, SentStep,
     SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog, ancestors, merge_queue,
@@ -359,6 +360,10 @@ struct MachineWait {
 /// How often a squad step queued at a member looks for one that can start it now (#1286).
 const SHIFT_LOOK: Duration = Duration::from_secs(5);
 
+/// How often the run looks again at the clock of a step whose task runs, to say on its card
+/// how much of its timeout it has used (#1629).
+const CLOCK_LOOK: Duration = Duration::from_secs(30);
+
 impl MachineWait {
     fn new(mover: tokio::sync::oneshot::Sender<String>) -> Self {
         Self {
@@ -535,7 +540,8 @@ pub struct ReviewRound {
 /// member with the least work (counting other agents' tasks) and move to another
 /// member when theirs refuses or drops them. When a member stops after starting,
 /// another member can take over once with its kept work. `timeout=` cancels a step
-/// (on every level below it too) that takes too long.
+/// (on every level below it too) that runs too long: only the time its task runs counts,
+/// not the time it waits at its member before it starts (#1629).
 pub async fn run_plan_with(
     agent: &Agent,
     squads: &SquadStore,
@@ -853,6 +859,9 @@ pub(crate) async fn run_plan_reporting(
     let mut routes: Box<HashMap<String, StepRoute>> = Box::default();
     // Squad steps sent to a member, while they may wait there for its machine.
     let mut machine_waits: Box<HashMap<String, MachineWait>> = Box::default();
+    // The timeout clock of each step's work (#1629): its card says how much of its timeout it
+    // has used.
+    let mut clocks: Box<HashMap<String, StepClock>> = Box::default();
     // How to stop each running step to move it (#1309), and the open pull request each pull
     // request step follows, as its peer last said.
     let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<String>>> = Box::default();
@@ -1159,6 +1168,9 @@ pub(crate) async fn run_plan_reporting(
                     let record_checks = record_pull_request_checks && plan.claims.is_empty();
                     merges::send_approved(&approvals, plan, &states);
                     let plan = plan.clone();
+                    // The boss follows it itself: its timeout counts from now (#1629).
+                    let clock = StepClock::running(step.timeout);
+                    clocks.insert(id.clone(), clock.clone());
                     running.spawn(on_heap(move || async move {
                         let pauses = ctx.pauses.clone();
                         let work = merges::watch_without_peer(
@@ -1172,7 +1184,7 @@ pub(crate) async fn run_plan_reporting(
                             record_checks,
                             report,
                         );
-                        let work = within_pauses(step.timeout, pauses, id.clone(), false, work);
+                        let work = within_pauses(clock, pauses, id.clone(), false, work);
                         (id, peer, work.await)
                     }));
                     continue;
@@ -1220,6 +1232,12 @@ pub(crate) async fn run_plan_reporting(
                         SentWork::Task { task, .. } => task.pull_request.as_deref().cloned(),
                         _ => None,
                     };
+                    // A task's timeout counts from when its peer says it runs there (#1629).
+                    let clock = if matches!(sent.work, SentWork::Task { .. }) {
+                        StepClock::at_member(step.timeout)
+                    } else {
+                        StepClock::running(step.timeout)
+                    };
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -1229,6 +1247,7 @@ pub(crate) async fn run_plan_reporting(
                         approval_steps,
                         review,
                         step.pr.then_some(&ctx.pauses),
+                        &clock,
                     );
                     if let Some(ask) = pull_ask {
                         let handover = moved_takeover(
@@ -1262,7 +1281,7 @@ pub(crate) async fn run_plan_reporting(
                     };
                     on_update(&step.id, &state, None);
                     states.insert(step.id.clone(), state);
-                    let (id, timeout) = (step.id.clone(), step.timeout);
+                    let id = step.id.clone();
                     ctx.retro.started(&id, &peer_name);
                     ctx.retro.resumed(&id);
                     let work: Work = if stops_to_move(step) {
@@ -1272,8 +1291,8 @@ pub(crate) async fn run_plan_reporting(
                     } else {
                         work
                     };
-                    let work =
-                        within_pauses(timeout, ctx.pauses.clone(), id.clone(), !step.pr, work);
+                    clocks.insert(id.clone(), clock.clone());
+                    let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), !step.pr, work);
                     running.spawn(async move { (id, peer_name, work.await) });
                     continue;
                 }
@@ -1317,6 +1336,9 @@ pub(crate) async fn run_plan_reporting(
                 let mut note: Option<String> = None;
                 // Why it went to the squad member it did, when that needs saying.
                 let mut reason: Option<String> = None;
+                // Its timeout's clock (#1629): work the boss does itself counts from its start;
+                // a task sent to a member, from when the member says it runs there.
+                let mut clock = StepClock::running(step.timeout);
                 let (peer_name, work): (
                     String,
                     std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>,
@@ -1993,6 +2015,9 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
+                    // Its timeout counts from when its member says its task runs (#1629).
+                    clock = StepClock::at_member(step.timeout);
+                    let progress = clock.clone().reporting(progress);
                     let work: Work = if step.pr {
                         pausing_rounds(delegation, &ctx.pauses, &step.id, progress)
                     } else {
@@ -2049,7 +2074,7 @@ pub(crate) async fn run_plan_reporting(
                 };
                 on_update(&step.id, &state, None);
                 states.insert(step.id.clone(), state);
-                let (id, timeout) = (step.id.clone(), step.timeout);
+                let id = step.id.clone();
                 ctx.retro.started(&id, &peer_name);
                 let label = step.is_workiq().then(|| {
                     let run = ctx
@@ -2061,7 +2086,8 @@ pub(crate) async fn run_plan_reporting(
                 // Pausing a step stops its work, but not a pull request's (its rounds wait)
                 // nor Microsoft 365 changes being made (none is made again).
                 let stoppable = !step.pr && step.applies_changes().is_none();
-                let work = within_pauses(timeout, ctx.pauses.clone(), id.clone(), stoppable, work);
+                clocks.insert(id.clone(), clock.clone());
+                let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), stoppable, work);
                 running.spawn(async move {
                     let _label = label;
                     (id, peer_name, work.await)
@@ -2205,6 +2231,23 @@ pub(crate) async fn run_plan_reporting(
         if !ctx.resume.pulls.is_empty() {
             merges::send_approved(&approvals, plan, &states);
         }
+        // Each running step's card says how much of its timeout it has used (#1629), as its
+        // clock goes.
+        for (id, clock) in clocks.iter() {
+            let Some(StepState::Running {
+                progress: Some(progress),
+                ..
+            }) = states.get_mut(id)
+            else {
+                continue;
+            };
+            let used = clock.used();
+            if progress.timeout.as_ref().map(|it| &it.text) != used.as_ref().map(|it| &it.text) {
+                progress.timeout = used;
+                on_update(id, &states[id], None);
+            }
+        }
+        let ticking = clocks.values().any(StepClock::ticking);
         let woke = Box::pin(async {
             tokio::select! {
                 biased;
@@ -2214,6 +2257,7 @@ pub(crate) async fn run_plan_reporting(
                 Ok(()) = move_changes.changed() => Woke::Changed,
                 () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
                     if waiting || machine_waiting || pin_waits.any() => Woke::Changed,
+                () = tokio::time::sleep(CLOCK_LOOK), if ticking => Woke::Changed,
                 // Queued pull requests watch for their turn.
                 () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => Woke::Changed,
                 joined = running.join_next(), if !running.is_empty() => Woke::Ended(joined),
@@ -2238,6 +2282,7 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 machine_waits.remove(&id);
+                clocks.remove(&id);
                 stops.remove(&id);
                 // Its task ended: a move hands on what its next task asks for (#1519).
                 pull_asks.remove(&id);
@@ -2662,6 +2707,8 @@ pub(crate) async fn run_plan_reporting(
                         };
                         history.time(&mut progress, before, peer, step, merge_queue::now_ms());
                     }
+                    // How much of its timeout it has used, once its task runs (#1629).
+                    progress.timeout = clocks.get(&id).and_then(StepClock::used);
                     let state = StepState::Running {
                         peer: peer.clone(),
                         progress: Some(progress),

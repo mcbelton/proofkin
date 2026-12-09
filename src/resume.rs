@@ -26,8 +26,8 @@ use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::Access;
 use crate::plan::{
     self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework,
-    RunCancellation, RunContext, SquadStore, Step, StepState, Target, WorkLog, WorkRecord,
-    cut_text, result_labels,
+    RunCancellation, RunContext, SquadStore, Step, StepState, Target, TimedOut, WorkLog,
+    WorkRecord, cut_text, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::pulls::retry::{self, PullRepo, Receipt};
@@ -49,10 +49,14 @@ pub const MAX_NOTE: usize = 4_000;
 #[serde(tag = "how", rename_all = "snake_case")]
 pub enum GoOn {
     /// It runs again: where the plan put it, or `on` (`@peer:folder`, `@peer`, `#squad:folder`
-    /// or `#squad`; see [`parse_on`]), which the plan check must accept.
+    /// or `#squad`; see [`parse_on`]), which the plan check must accept; with `timeout`, a
+    /// timeout of its own, written as the plan's `timeout=` (such as `2h`), say for one its
+    /// timeout cancelled (#1629).
     Again {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<String>,
     },
     /// It sends the work it built on back with its result: the model steps that made that
     /// work are done again with what it found (see [`send_back_to`]), then it runs again.
@@ -87,6 +91,7 @@ impl Ask {
             })?;
             let again = GoOn::Again {
                 on: Some(place.to_owned()),
+                timeout: None,
             };
             if steps.insert(step.to_owned(), again).is_some() {
                 bail!("step {step} is given more than one way to go on: --send-back or one --on");
@@ -238,7 +243,8 @@ impl Automatic {
 
 /// What a run that resumes another is kept with while it goes (so that after its agent
 /// restarts it goes on as it started): the run it resumes, the steps it reuses from it, the
-/// steps it runs elsewhere than the plan put them, and those it does again first.
+/// steps it runs elsewhere than the plan put them or with another timeout, and those it does
+/// again first.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Resuming {
     pub run: String,
@@ -246,6 +252,10 @@ pub struct Resuming {
     pub reused: Vec<String>,
     #[serde(default)]
     pub moved: BTreeMap<String, String>,
+    /// The steps that run with another timeout than the plan gives them, and theirs, in
+    /// seconds (see [`GoOn::Again`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timeouts: BTreeMap<String, u64>,
     #[serde(default)]
     pub redo: BTreeMap<String, Rework>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +278,15 @@ pub fn move_steps(plan: &mut Plan, moved: &BTreeMap<String, String>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Gives the steps of `plan` that `timeouts` names the timeout it says (seconds).
+pub fn set_timeouts(plan: &mut Plan, timeouts: &BTreeMap<String, u64>) {
+    for step in &mut plan.steps {
+        if let Some(secs) = timeouts.get(&step.id) {
+            step.timeout = Some(*secs);
+        }
+    }
 }
 
 /// `plan` without the steps `reused`: what the steps that run need set up (Work IQ's
@@ -321,6 +340,8 @@ pub struct Resumed {
     pub runs: Vec<String>,
     /// The steps that run elsewhere than the plan put them, and where (`@peer:folder`).
     pub moved: BTreeMap<String, String>,
+    /// The steps that run with another timeout than the plan gives them, and theirs (seconds).
+    pub timeouts: BTreeMap<String, u64>,
     /// The steps done again from their earlier work first, with what failed steps found in it.
     pub redo: BTreeMap<String, Rework>,
     /// The reused steps' results, as re-checked now (a done step with its patch).
@@ -715,11 +736,13 @@ fn prepare_with(
     let written = Plan::parse(&earlier.plan_text)
         .with_context(|| format!("run {id}'s plan doesn't parse now"))?;
     let mut plan = written.clone();
-    // As it ran: a step an earlier resume moved stays where it went.
+    // As it ran: a step an earlier resume moved stays where it went, and one it gave another
+    // timeout keeps it.
     for step in &mut plan.steps {
         if let Some(ran) = earlier.steps.iter().find(|s| s.step.id == step.id) {
             step.target = ran.step.target.clone();
             step.share = ran.step.share.clone();
+            step.timeout = ran.step.timeout;
         }
     }
     let dir = runs_dir.join(&earlier.id);
@@ -774,8 +797,17 @@ fn prepare_with(
                 "step {name} of run {id} is done: only a step that didn't finish runs elsewhere or sends its work back"
             );
         }
+        if let GoOn::Again {
+            timeout: Some(timeout),
+            ..
+        } = how
+        {
+            timeout_of(step, timeout).with_context(|| format!("step {name}"))?;
+        }
         match how {
-            GoOn::Again { on: Some(place) } => {
+            GoOn::Again {
+                on: Some(place), ..
+            } => {
                 if !pulls.contains_key(name) && !can_retarget(step, states.get(name)) {
                     bail!(
                         "step {name} runs where the plan puts it: only a model, team, unsent pull request step, or step with a recorded open pull request runs on another peer or folder"
@@ -906,13 +938,18 @@ fn prepare_with(
         .collect();
     let workiq = reused_workiq(runs_dir, &earlier, &reused);
     for step in &mut plan.steps {
-        let Some(GoOn::Again { on: Some(place) }) = ask.steps.get(&step.id) else {
+        let Some(GoOn::Again { on, timeout }) = ask.steps.get(&step.id) else {
             continue;
         };
-        let (target, folder) = parse_on(place)?;
-        step.target = target;
-        if folder.is_some() {
-            step.share = folder;
+        if let Some(place) = on {
+            let (target, folder) = parse_on(place)?;
+            step.target = target;
+            if folder.is_some() {
+                step.share = folder;
+            }
+        }
+        if let Some(timeout) = timeout {
+            step.timeout = Some(timeout_of(step, timeout)?);
         }
     }
     // Moved now, or by an earlier resume of the run.
@@ -923,12 +960,21 @@ fn prepare_with(
         .filter(|(now, then)| place_of(now) != place_of(then))
         .map(|(now, _)| (now.id.clone(), place_of(now)))
         .collect();
+    // Given another timeout now, or by an earlier resume.
+    let timeouts: BTreeMap<String, u64> = plan
+        .steps
+        .iter()
+        .zip(&written.steps)
+        .filter(|(now, then)| now.timeout != then.timeout)
+        .filter_map(|(now, _)| Some((now.id.clone(), now.timeout?)))
+        .collect();
     Ok(Resumed {
         earlier,
         plan,
         reused,
         runs,
         moved,
+        timeouts,
         redo,
         finished,
         workiq,
@@ -936,6 +982,15 @@ fn prepare_with(
         pulls,
         requested_pulls,
     })
+}
+
+/// The seconds of `timeout`, a timeout for `step` to run again with, written as the plan's
+/// `timeout=` is (see [`GoOn::Again`]).
+fn timeout_of(step: &Step, timeout: &str) -> Result<u64> {
+    if step.availability.is_some() {
+        bail!("an availability step takes no timeout=");
+    }
+    plan::parse_timeout(timeout)
 }
 
 fn can_retarget(step: &Step, state: Option<&StepState>) -> bool {
@@ -1196,6 +1251,7 @@ impl Resumed {
             run: self.earlier.id.clone(),
             reused: self.reused.clone(),
             moved: self.moved.clone(),
+            timeouts: self.timeouts.clone(),
             redo: self.redo.clone(),
             automatic: None,
             pulls: self.pulls.clone(),
@@ -1217,7 +1273,10 @@ impl Resumed {
     /// after, and each failed step with where it ran, the steps its work would be sent back
     /// to (none: it can only run again) and every step that would run then, and, for a model
     /// or team step, the other places of `peers` and `squads` it could run on that `check`,
-    /// the plan check, accepts (see [`Resumed::places`]).
+    /// the plan check, accepts (see [`Resumed::places`]). Each failed step says its timeout as
+    /// it ran (`timeout_secs`) and, when its timeout cancelled it, how long it ran and had
+    /// waited at its member (`timed_out`, in seconds; null where its run didn't say), for the
+    /// dialog to offer it more time (#1629).
     pub fn preview(
         &self,
         peers: &[PeerInfo],
@@ -1259,6 +1318,10 @@ impl Resumed {
                     Some(StepState::Failed { peer, .. }) => (peer, false),
                     Some(StepState::Cancelled { peer, .. }) if movable => (peer, true),
                     _ => return None,
+                };
+                let timed_out = match state {
+                    Some(StepState::Failed { error, .. }) => TimedOut::of_error(error),
+                    _ => None,
                 };
                 let mut send_back = self.send_back.get(&step.id).cloned().unwrap_or_default();
                 // A step that never reached a peer couldn't review work, but the boss
@@ -1304,6 +1367,10 @@ impl Resumed {
                     "runs_if_sent_back": then,
                     "movable": movable,
                     "places": places,
+                    "timeout_secs": step.timeout,
+                    "timed_out": timed_out.map(|t| {
+                        json!({ "ran_secs": t.ran, "waited_secs": t.waited })
+                    }),
                 }))
             })
             .collect();
@@ -1914,7 +1981,13 @@ mod tests {
         assert_eq!(cli, api);
         let plain: Ask =
             serde_json::from_value(json!({ "steps": { "x": { "how": "again" } } })).unwrap();
-        assert_eq!(plain.steps["x"], GoOn::Again { on: None });
+        assert_eq!(
+            plain.steps["x"],
+            GoOn::Again {
+                on: None,
+                timeout: None,
+            }
+        );
         assert!(Ask::of_cli(&["review".into()], &["review=@fast".into()], None).is_err());
         assert!(Ask::of_cli(&["a".into(), "a".into()], &[], None).is_err());
         assert!(Ask::of_cli(&[], &["review".into()], None).is_err());
@@ -2178,5 +2251,77 @@ review after impl @w:app apply=impl check it";
             json!(["@w1:app", "@w3:app", "@w2:app"]),
             "w2 made impl's work: {preview}"
         );
+    }
+
+    /// Issue #1629: resuming a step its timeout cancelled with `{"how":"again","timeout":"2h"}`
+    /// runs it with two hours: the plan that runs gives it them, a restart keeps them, and so
+    /// does a later resume of its run. The Resume… dialog learns it timed out, how long it ran
+    /// and had waited, and its timeout. A timeout the plan's `timeout=` refuses is refused.
+    #[test]
+    fn a_step_its_timeout_cancelled_runs_again_with_the_timeout_its_resume_gives() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "docs @w:app timeout=1h Write the docs\nship after docs @w:app Ship them";
+        let timed_out = TimedOut {
+            timeout: 3600,
+            ran: Some(3600),
+            waited: Some(2640),
+        };
+        let failed = StepState::failed(Some("w".into()), timed_out.to_string());
+        let skipped = StepState::Skipped {
+            reason: "step docs did not succeed".into(),
+        };
+        let ended = [("docs", failed), ("ship", skipped)];
+        saved(runs.path(), "boss-id", text, &ended);
+        let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        let preview = plain.preview(&[], &SquadStore::default(), |_| Vec::new());
+        let docs = &preview["failed"][0];
+        assert_eq!(docs["step"], "docs");
+        assert_eq!(docs["timeout_secs"], 3600);
+        assert_eq!(
+            docs["timed_out"],
+            json!({ "ran_secs": 3600, "waited_secs": 2640 })
+        );
+
+        let ask: Ask = serde_json::from_value(json!({
+            "steps": { "docs": { "how": "again", "timeout": "2h" } },
+        }))
+        .unwrap();
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+        assert_eq!(resumed.runs, ["docs", "ship"]);
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = crate::skills::Skills::new(dir.path().join("skills"));
+        let ready = resumed.plan.prepare(&kb, &skills).unwrap();
+        let timeouts: Vec<Option<u64>> = ready.steps.iter().map(|s| s.timeout).collect();
+        assert_eq!(timeouts, [Some(7200), None]);
+        let kept = resumed.resuming();
+        assert_eq!(kept.timeouts, BTreeMap::from([("docs".to_owned(), 7200)]));
+        let mut restarted = Plan::parse(text).unwrap();
+        set_timeouts(&mut restarted, &kept.timeouts);
+        assert_eq!(restarted.steps[0].timeout, Some(7200));
+
+        // Its own run, resumed in turn, keeps the timeout it ran with.
+        let states: BTreeMap<String, StepState> = ended
+            .iter()
+            .map(|(step, state)| ((*step).to_owned(), state.clone()))
+            .collect();
+        let mut again = RunRecord::new("boss", "boss-id", text, &resumed.plan, &states, 0);
+        again.id = "run-2".into();
+        again.save(runs.path()).unwrap();
+        let next = prepare(runs.path(), "run-2", "boss-id", &Ask::default()).unwrap();
+        assert_eq!(next.plan.steps[0].timeout, Some(7200));
+
+        for (timeout, said) in [("2w", "timeout= needs a unit"), ("8d", "at most 7 days")] {
+            let ask: Ask = serde_json::from_value(json!({
+                "steps": { "docs": { "how": "again", "timeout": timeout } },
+            }))
+            .unwrap();
+            let refused = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap_err();
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.starts_with("step docs: ") && refused.contains(said),
+                "{refused}"
+            );
+        }
     }
 }

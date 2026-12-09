@@ -154,14 +154,20 @@ round) is already doing. With no finding, post a short `comment` saying what you
 `resume_run` is the owner's **Resume…**: it resumes stopped run `run` as a new plan of its
 unfinished steps, which you follow. In `steps`, say how each failed step goes on:
 `{"how": "again"}` runs it again where the plan put it, `{"how": "again", "on": "@peer"}`
-(or `@peer:folder`, `#squad`) runs it on another peer, and `{"how": "send_back"}` sends its
-result back to the model steps that made its work, to be done again, with your `note` if
-you give one. `cancel_retry` cancels the automatic resume a stopped run has coming.
+(or `@peer:folder`, `#squad`) runs it on another peer, `{"how": "again", "timeout": "2h"}`
+runs it with a new timeout, written as the plan's `timeout=`, and `{"how": "send_back"}`
+sends its result back to the model steps that made its work, to be done again, with your
+`note` if you give one. `cancel_retry` cancels the automatic resume a stopped run has
+coming.
 
 - **A step ran out of time and an automatic resume is coming** (its plan's line in `state`
   says when, with its run): leave it, as it tries again by itself. Or, when it would fail
   the same way (a peer too slow, one that stopped), resume it with `resume_run` on another
   peer, then cancel the automatic resume it replaces with `cancel_retry`.
+- **A step its `timeout=` cancelled** says how long it ran and had waited
+  (`cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 50 min`). Only
+  the time its task ran counts, not the time it waited at its peer, and nothing resumes it
+  by itself. When it needs more time, resume it with a longer `timeout`.
 - **A peer went offline**: resume the run with its steps `on` another peer that shares the
   folder and has free slots (see `state`).
 - **Parallel pull requests conflict**: say which ones and where, then plan the fix: a plan

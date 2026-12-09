@@ -120,10 +120,12 @@ function developAfterWords(args) {
   return `Starts once issue ${repo}#${args.issue ?? ""} closes as completed.`;
 }
 
-/** How resume_run resumes a step: Resume…'s own choices. */
+/** How resume_run resumes a step: Resume…'s own choices, with the new timeout it may give a
+ * step (#1629). */
 function developResumeWords(go) {
   if (go?.how === "send_back") return "its result goes back to the model steps that made its work, then it runs again";
-  return go?.on ? `run again on ${go.on}` : "run again where the plan put it";
+  const again = go?.on ? `run again on ${go.on}` : "run again where the plan put it";
+  return go?.timeout ? `${again}, with timeout=${go.timeout}` : again;
 }
 
 /** The folders a lead may read: those this agent shares that are linked to a repository

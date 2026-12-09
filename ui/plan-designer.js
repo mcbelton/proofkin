@@ -1011,7 +1011,7 @@ const planDesigner = (() => {
     if (planText.takesOption(s, "timeout")) {
       fields.push(selectField(d, "timeout", "Timeout", TIMEOUTS, planText.valuesOf(s, "timeout")[0] ?? "",
         (v) => change(d, "timeout", setOption(d.opts.getText(), s.id, "timeout", v || null)),
-        "The longest it may take; then it is cancelled"));
+        "The longest it may run once it starts; then it is cancelled"));
     }
     if (planText.takesOption(s, "issue")) {
       const issue = html("input", { type: "text", class: "mono", spellcheck: "false", autocomplete: "off", placeholder: "#12 or owner/repo#12" });
