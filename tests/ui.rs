@@ -17213,6 +17213,31 @@ fn the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on()
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step's timeout in the web UI, now that only the time its task runs counts (#1629): a
+/// running step's card says how much of its timeout it has used ("ran 16 min of its 1 h"), and
+/// still does queued again; a step its timeout cancelled says how long it ran and had waited.
+/// The Resume… dialog says that of such a step, and offers it a new timeout written as the
+/// plan's timeout=, beside the one it ran with: resuming with one asks
+/// {"how":"again","timeout":…} (with its new place too), without one as before. Sending its
+/// work back takes none, a refusal shows in the agent's words keeping what was typed, and
+/// other failures are offered none. The cases (tests/step_timeout.test.cjs) run in node on
+/// the small fake page of tests/fake-page.cjs.
+#[test]
+fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_timeout.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step timeout tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A stopped run offers Resume… on its plan's card in Tasks and in its evidence run, whose
 /// line also links the run it resumes and the runs that resume it. The dialog lists what
 /// resuming reuses and runs, then each failed step's choice and a note, labelled above and

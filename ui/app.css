@@ -1629,6 +1629,10 @@ dialog form > .dialog-footer {
 .resume-step { display: flex; flex-direction: column; gap: 6px; }
 .resume-step .check { font-weight: 400; }
 .resume-step p { margin: 0; }
+/* A step its timeout cancelled (#1629): how long it ran and had waited, and its new timeout
+   with the one it ran with beside it. */
+.resume-step .resume-timed-out { font-weight: 400; }
+.resume-timeout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 400; }
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }
 /* Move step (#1600): how far a running step got, then what each of its buttons does. */

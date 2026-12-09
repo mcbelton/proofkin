@@ -35,15 +35,33 @@ pub async fn sleep(wait: Duration) {
 /// Waits until `wait` of awake time has passed, not counting the time `paused()` holds: a
 /// tick that ends while it holds counts nothing, as a suspended tick does.
 pub async fn sleep_except(wait: Duration, paused: impl Fn() -> bool) {
+    sleep_tallied(wait, paused, |_, _| {}).await;
+}
+
+/// [`sleep_except`], telling `tally` the awake time of each tick and whether it counted
+/// (false: it ended while `paused()` held).
+pub async fn sleep_tallied(
+    wait: Duration,
+    paused: impl Fn() -> bool,
+    mut tally: impl FnMut(Duration, bool),
+) {
     let mut left = wait;
     while !left.is_zero() {
-        // A whole tick while paused, so a wait with little left doesn't wake every moment.
-        let asked = if paused() { TICK } else { left.min(TICK) };
+        // A whole tick while paused (no longer than the wait), so a wait with little left
+        // doesn't wake every moment.
+        let asked = if paused() {
+            TICK.min(wait)
+        } else {
+            left.min(TICK)
+        };
         let start = Instant::now();
         tokio::time::sleep(asked).await;
-        if !paused() {
-            left = left.saturating_sub(counted(asked, start.elapsed()));
+        let awake = counted(asked, start.elapsed());
+        let counts = !paused();
+        if counts {
+            left = left.saturating_sub(awake);
         }
+        tally(awake, counts);
     }
 }
 
@@ -53,15 +71,28 @@ pub async fn timeout<T>(limit: Duration, work: impl Future<Output = T>) -> Optio
 }
 
 /// What `work` gives, or None (and `work` is dropped) if `limit` of awake time passes first,
-/// not counting the time `paused()` holds (see [`sleep_except`]).
-pub async fn timeout_except<T>(
+/// not counting the time `paused()` holds (see [`sleep_except`]). It is [`timeout_tallied`]'s
+/// future itself, not an `async fn` that awaits it: a layer of its own would copy `work` into
+/// one more frame when polled, and a debug build's frames for a large `work` (an owner's
+/// sign-off of a Microsoft 365 change) overflow a 2 MiB runtime thread's stack.
+pub fn timeout_except<T>(
     limit: Duration,
     paused: impl Fn() -> bool,
+    work: impl Future<Output = T>,
+) -> impl Future<Output = Option<T>> {
+    timeout_tallied(limit, paused, |_, _| {}, work)
+}
+
+/// [`timeout_except`], telling `tally` each tick of its wait (see [`sleep_tallied`]).
+pub async fn timeout_tallied<T>(
+    limit: Duration,
+    paused: impl Fn() -> bool,
+    tally: impl FnMut(Duration, bool),
     work: impl Future<Output = T>,
 ) -> Option<T> {
     tokio::select! {
         out = work => Some(out),
-        () = sleep_except(limit, paused) => None,
+        () = sleep_tallied(limit, paused, tally) => None,
     }
 }
 

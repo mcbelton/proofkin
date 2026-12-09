@@ -369,10 +369,11 @@ pub(super) fn tools_list() -> Vec<Value> {
             "description": "Resume a plan run that stopped, as Resume… does: a new run of its \
                             plan that keeps the steps that finished and runs the others. Each \
                             failed step runs again where the plan put it, unless steps says \
-                            otherwise: again on another peer or folder (on), or send_back its \
-                            work to the steps that made it, with the note. A step with an open \
-                            pull request continues it. It is a change: unless this session lets \
-                            you act on your own, it asks the owner first and ends your turn.",
+                            otherwise: again on another peer or folder (on), with another \
+                            timeout (timeout), or send_back its work to the steps that made \
+                            it, with the note. A step with an open pull request continues it. \
+                            It is a change: unless this session lets you act on your own, it \
+                            asks the owner first and ends your turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -387,6 +388,11 @@ pub(super) fn tools_list() -> Vec<Value> {
                                 "on": text(
                                     "For again: @peer:folder, @peer, #squad:folder or \
                                      #squad; a peer that shares the folder.",
+                                ),
+                                "timeout": text(
+                                    "For again: its timeout, as the plan's timeout= (s, m, h \
+                                     or d; at most 7d), such as 2h for a step its timeout \
+                                     cancelled. Only the time its task runs counts.",
                                 ),
                             },
                             "required": ["how"],
