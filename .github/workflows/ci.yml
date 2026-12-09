@@ -123,9 +123,14 @@ jobs:
           rm .env proofkin_identity
 
   # The Windows tests (windows.yml) in this run, only for pull requests labeled `windows`:
-  # without the label the job shows as skipped, so a push makes one run.
+  # without the label the job shows as skipped, so a push makes one run. Not when the pull
+  # request opens: one opened with the label gets windows.yml's own run for the label, and
+  # this one would share its concurrency group, so one of the two would be cancelled and its
+  # cancelled check would stay on the head.
   windows:
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'windows')
+    if: >-
+      github.event_name == 'pull_request' && github.event.action != 'opened'
+      && contains(github.event.pull_request.labels.*.name, 'windows')
     uses: ./.github/workflows/windows.yml
     # What windows.yml's jobs ask for (issues: write for its failure report on main).
     permissions:

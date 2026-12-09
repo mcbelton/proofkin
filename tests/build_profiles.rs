@@ -184,7 +184,9 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     let windows = workflow("windows.yml");
 
     // ci runs for pushes to a pull request (not for labels), and calls the Windows tests only
-    // for pull requests labeled `windows`.
+    // for pull requests labeled `windows`, and not as one opens: one opened with the label
+    // gets windows.yml's own run for it, and two runs in one concurrency group would leave a
+    // cancelled check on its head.
     let ci_triggers = workflow_header(&ci);
     assert!(ci_triggers.contains("\n  pull_request:\n"), "{ci_triggers}");
     assert!(!ci_triggers.contains("labeled"), "{ci_triggers}");
@@ -195,8 +197,9 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     );
     assert!(
         call.contains(
-            "if: github.event_name == 'pull_request' \
-             && contains(github.event.pull_request.labels.*.name, 'windows')"
+            "    if: >-\n      github.event_name == 'pull_request' \
+             && github.event.action != 'opened'\n      \
+             && contains(github.event.pull_request.labels.*.name, 'windows')\n"
         ),
         "{call}"
     );
