@@ -9,7 +9,9 @@ use iroh::EndpointId;
 use super::checking::{admits_step, checked_step, unable};
 use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
-use super::placement::{Choice, FolderUse, FolderWait, choose_peer_with, folder_use, origin_name};
+use super::placement::{
+    Choice, FolderUse, FolderWait, choose_peer_with, folder_use, origin_name, round_folder_use,
+};
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
 use super::{
@@ -148,13 +150,82 @@ pub(super) fn held_by_machine(progress: &Progress) -> bool {
             || progress.text.contains(crate::check_slots::MACHINE_FULL))
 }
 
-/// Whether `peer` can start a step now (#1286): it says how busy it is, it isn't paused, it
-/// has room and a free task slot. Placement already left out members whose folder is busy.
+/// Whether `peer` can start a step now (#1286): see [`start_refusal`]. Placement already left
+/// out members whose folder is busy.
 fn starts_now(peer: &PeerInfo) -> bool {
-    peer.pause().is_none()
-        && peer.load.is_some_and(|load| {
-            !load.paused && load.room != Some(false) && load.slots > load.running + load.queued
+    start_refusal(peer).is_none()
+}
+
+/// Why `peer` can't start a step now, if it can't (#1286): it is paused, doesn't say how busy
+/// it is, has no free task slot past the tasks waiting for one, or its machine has no room for
+/// a task, as its agent would hold one back: it runs as many tasks as its budget allows, or is
+/// under one of its floors (#1670), or, withholding its readings, it says so (#1214).
+pub(super) fn start_refusal(peer: &PeerInfo) -> Option<String> {
+    let name = &peer.name;
+    if let Some(pause) = peer.pause() {
+        return Some(pause.summary());
+    }
+    let Some(load) = peer.load else {
+        return Some(format!("{name} doesn't say how busy it is"));
+    };
+    if load.paused {
+        return Some(format!("{name} is paused"));
+    }
+    if load.slots <= load.running + load.queued {
+        let queued = match load.queued {
+            0 => String::new(),
+            n => format!(", {n} queued"),
+        };
+        return Some(format!(
+            "{name} has no free slot ({} of {} in use{queued})",
+            load.running, load.slots
+        ));
+    }
+    if let Some(machine) = &peer.machine {
+        if let Some(budget) = machine
+            .task_budget
+            .filter(|budget| machine.tasks_running >= *budget)
+        {
+            return Some(format!(
+                "{name}'s machine has no free slot ({} of {budget} in use)",
+                machine.tasks_running
+            ));
+        }
+        if let Some(why) = machine.under_floor() {
+            return Some(format!("{name}'s machine has {why}"));
+        }
+    }
+    (load.room == Some(false)).then(|| format!("{name}'s machine has no room for a task now"))
+}
+
+/// The members among `members` (the online members of pull request step `step`'s squad),
+/// besides `holder` (the peer the step's round waits on), that can't start that round now,
+/// with why (#1670): see [`start_refusal`], and a member whose folder for the step runs as many
+/// tasks as it may, `own` naming the boss's tasks in a member's folder.
+pub(super) fn round_blocked<'a>(
+    step: &Step,
+    members: impl IntoIterator<Item = &'a PeerInfo>,
+    holder: &str,
+    own: impl Fn(&PeerInfo, &str) -> Vec<String>,
+) -> Vec<(String, String)> {
+    members
+        .into_iter()
+        .filter(|member| member.name != holder)
+        .filter_map(|member| {
+            let why = start_refusal(member).or_else(|| {
+                let folder = step.share.as_deref()?;
+                let used =
+                    round_folder_use(step, member, &own(member, folder)).filter(FolderUse::full)?;
+                Some(format!(
+                    "{}'s {} folder is busy: {}",
+                    member.name,
+                    used.folder,
+                    used.users()
+                ))
+            })?;
+            Some((member.name.clone(), why))
         })
+        .collect()
 }
 
 /// Why a squad step sent to a member of `#squad`, whose model hasn't started there, moves

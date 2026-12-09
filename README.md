@@ -2230,7 +2230,30 @@ report after api,tests @helper Write a one-paragraph status report
   another member that can start it now (its card says **moved here** and why), and it
   moves when its member leaves the squad (*moved here: worker3: it left #devboxes*). A step
   whose model has started stays. Steps on a named `@peer`, pull request steps and
-  **Move to…** keep working as before.
+  **Move to…** keep working as before, though a pull request step moves for a round its
+  peer can't start (below).
+- **A pull request step moves for a round its peer can't start.** Once its pull request is
+  open, a pull request step on a squad (`#any` included) runs its CI-fix, review and
+  conflict rounds on the peer holding its branch. When that peer can't start one, because
+  its task slots or its machine's task budget are full or its machine is under its memory
+  or disk floor, the round queues there, and the step's card names it (*CI fix 1 of 3:
+  waiting for a free slot on w1 (next in line)*). The boss then moves the step to another
+  member of its squad that can take its pull request over and start the round now, chosen
+  as for any squad step (above). That member follows the pull request as after
+  [**Move to…**](#plan-move-running): the peer the step leaves drops the queued round, and
+  the member takes the same pull request over and starts the round at once. The boss looks
+  as soon as the round queues, and again while it waits. A move keeps the pull request, its
+  review threads, its rounds count and its timeout, and the step stays on its squad, so a
+  later round can move again. If you move it yourself (**Move to…**) before it gets there, it
+  goes where you moved it. Its card, its result and the run's record say where it moved
+  and why (*moved to w3: w1 had no free slot for its CI-fix round (2 of 2 in use)*). While
+  no other member can start the round, it stays queued, and the step's card and, while the
+  run goes on, `proofkin runs show` say where it waits and why no other member can take it:
+  *its CI-fix round waits on w1: no other member of #devboxes can start it now: w2 is paused
+  by its owner; w3 has no free slot (2 of 2 in use)*. A step pinned to a peer
+  (`pr @peer:folder`) or moved to one never moves this way, nor does a round that waits for
+  its folder or whose model has started, until the round ends: a try of it that its machine
+  or GitHub's connection stopped waits to try again on the same peer, with the work it kept.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or

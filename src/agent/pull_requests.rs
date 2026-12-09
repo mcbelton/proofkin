@@ -800,7 +800,13 @@ impl Inner {
             report(last_wait, &wait.message(), Waiting::Retry);
             *poll_after = (*poll_after).min(wait.remaining());
         };
-        let mut poll_after = pulls.poll();
+        // One it takes over is looked at at once (#1670): a round the peer it moved from
+        // couldn't start, or stopped as it moved, goes on here now, not a poll later.
+        let mut poll_after = if ask.takeover.is_some() {
+            Duration::ZERO
+        } else {
+            pulls.poll()
+        };
         let mut retry_requested = false;
         // Its owner asked it to address its review comments (#1388), until a review poll
         // takes the ask; and whether its card last offered that.
@@ -2176,7 +2182,7 @@ impl Inner {
                 &format!("Addressing {} review comment{plural}", threads.len()),
             )
             .await;
-        let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+        let _slot = self.take_round_slot(id, task_id, &share.name, round).await;
         let (access, active) = self.pull_update_access(id, share)?;
         let (repo, creds) = pulls.merge_repository(&share.name).await?;
         if repo.path.canonicalize()? != share.path.canonicalize()? {

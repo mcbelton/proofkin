@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "PR-ROUND-MOVES-1670-1",
+      "area": "plans",
+      "claim": "A pull request step placed on a squad whose review, CI-fix or conflict round can't start on the peer holding its branch (its task slots or its machine's task budget are full, or its machine is under a resource floor) moves to a member of its squad that can start the round now, as Move to… moves it (issue #1670): the boss looks as soon as the peer says the round waits, and again every few seconds while it does, and picks the member with squad placement (#1286) among those that can start it now, skipping a paused or draining peer and the boss's machine when work is kept off it, the least loaded machine first. That member takes the same pull request over and starts the round at once, the peer it leaves drops the queued round, and the step keeps its timeout there. While the round waits, its peer's card names it (CI fix 1 of 3: waiting for a free slot on w1). The step's card, its result and the run record say why it moved (moved to w3: w1 had no free slot for its CI-fix round (2 of 2 in use)).",
+      "tests": [
+        "pull_updates::a_round_queued_on_a_full_member_moves_to_an_idle_member_which_follows_the_pull_request",
+        "lib::plan::round_moves::a_round_queued_on_a_full_member_moves_to_an_idle_member_skipping_a_paused_one",
+        "lib::agent::slots::a_queued_pull_request_round_names_its_round_in_its_reports"
+      ]
+    },
+    {
+      "id": "PR-ROUND-MOVES-1670-2",
+      "area": "plans",
+      "claim": "A pull request step's round stays queued on its peer while no other member of its squad can start it now, and the step's card says where it waits and why no other member could take it: paused, no free slot, its machine at its task budget or under a floor, its folder busy, unable to take the pull request over, or none online (issue #1670).",
+      "tests": [
+        "lib::plan::round_moves::a_round_stays_queued_when_no_other_member_can_start_it_and_says_why"
+      ]
+    },
+    {
+      "id": "PR-ROUND-MOVES-1670-3",
+      "area": "plans",
+      "claim": "The boss never moves a pull request step for a round its peer can't start when the plan pins the step to a peer (pr @peer:folder) or its owner moved it to one, nor once the round has started: a round whose model runs, a try of it that its machine or GitHub's connection stopped and that waits to try again with the work it kept, until the round ends, one waiting for a free folder, and any other wait stay where they are (issue #1670).",
+      "tests": [
+        "lib::plan::round_moves::a_pull_request_step_pinned_to_a_peer_never_moves_for_its_round",
+        "lib::plan::round_moves::a_started_round_never_moves"
+      ]
+    },
+    {
+      "id": "PR-ROUND-MOVES-1670-4",
+      "area": "plans",
+      "claim": "A pull request step the boss moved for its round doesn't move again, or back, on what the peer it left said of that round before its task there ended, which the boss takes in after the step went on; and if its owner moves it elsewhere (Move to…) before it gets to the member the boss picked, it goes where its owner said (issue #1670).",
+      "tests": [
+        "lib::plan::round_moves::what_the_peer_a_step_left_said_of_its_round_doesnt_move_it_again",
+        "lib::plan::round_moves::a_step_its_owner_moves_while_it_moves_for_a_round_goes_where_they_said"
+      ]
+    }
+  ]
+}

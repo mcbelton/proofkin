@@ -59,6 +59,9 @@ struct WaitingTask {
     id: TaskId,
     /// Only editing tasks count against a folder's limit.
     folder: Option<String>,
+    /// What its reports say waits, when that needs naming: a pull request step's round, as
+    /// its card names it ("CI fix 1 of 3", #1670).
+    what: Option<String>,
     ready: oneshot::Sender<()>,
 }
 
@@ -210,7 +213,11 @@ impl Slots {
                     n => format!("{n} tasks ahead"),
                 };
                 *ahead += 1;
-                (task.id, format!("{waiting} ({place})"))
+                let text = match &task.what {
+                    Some(what) => format!("{what}: {waiting} ({place})"),
+                    None => format!("{waiting} ({place})"),
+                };
+                (task.id, text)
             })
             .collect()
     }
@@ -334,8 +341,32 @@ impl Inner {
         task_id: u64,
         folder: Option<&str>,
     ) -> Place<'_> {
+        self.wait_for_slot(peer, task_id, folder, None).await
+    }
+
+    /// [`Self::take_slot`] for pull request step `task_id`'s round in `folder` (`round`, as
+    /// its card names it: "CI fix 1 of 3"): while it waits, its reports name the round, so its
+    /// requester knows which round can't start here and may move the step (#1670).
+    pub(super) async fn take_round_slot(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: &str,
+        round: &str,
+    ) -> Place<'_> {
+        self.wait_for_slot(peer, task_id, Some(folder), Some(round))
+            .await
+    }
+
+    async fn wait_for_slot(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: Option<&str>,
+        what: Option<&str>,
+    ) -> Place<'_> {
         let (place, wait) = self
-            .queue_task(peer, task_id, folder, false)
+            .queue_task(peer, task_id, folder, what, false)
             .expect("unbounded");
         wait.await
             .expect("a queued task stays until scheduled or cancelled");
@@ -343,13 +374,15 @@ impl Inner {
     }
 
     /// Queues a task for an agent slot and, for editing work, room in its folder; the
-    /// receiver fires when it has them. With `bounded`, refuses a task that would wait past
-    /// a full queue (`proofkin agent limits --queue`).
+    /// receiver fires when it has them. Its reports name `what` waits, if given. With
+    /// `bounded`, refuses a task that would wait past a full queue (`proofkin agent limits
+    /// --queue`).
     pub(super) fn queue_task(
         &self,
         peer: &EndpointId,
         task_id: u64,
         folder: Option<&str>,
+        what: Option<&str>,
         bounded: bool,
     ) -> Result<(Place<'_>, oneshot::Receiver<()>)> {
         let id = (*peer, task_id);
@@ -359,6 +392,7 @@ impl Inner {
             slots.queue.push_back(WaitingTask {
                 id,
                 folder: folder.map(str::to_owned),
+                what: what.map(str::to_owned),
                 ready,
             });
             if !bounded {
@@ -670,6 +704,7 @@ mod tests {
         slots.queue.push_back(WaitingTask {
             id,
             folder: None,
+            what: None,
             ready,
         });
         started
@@ -742,6 +777,7 @@ mod tests {
         slots.queue.push_back(WaitingTask {
             id: (boss, 3),
             folder: Some("proofkin".into()),
+            what: None,
             ready,
         });
         let folders = slots.folder_tasks(&["proofkin".into(), "docs".into()], &boss);
@@ -918,5 +954,39 @@ mod tests {
         b.fill(&shares, Some(&other));
         assert!(fourth.try_recv().is_ok());
         assert_eq!(b.held, None);
+    }
+
+    /// Issue #1670: while a pull request step's round waits for a slot, its reports name the
+    /// round, so its requester knows which round can't start there; other tasks' say what they
+    /// always did.
+    #[test]
+    fn a_queued_pull_request_round_names_its_round_in_its_reports() {
+        let shares = ShareStore::default();
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        let mut running: Vec<_> = (1..=2).map(|n| queued(&mut slots, (peer, n))).collect();
+        slots.fill(&shares, None);
+        assert!(running.iter_mut().all(|task| task.try_recv().is_ok()));
+        let (ready, _round) = oneshot::channel();
+        slots.queue.push_back(WaitingTask {
+            id: (peer, 3),
+            folder: Some("app".into()),
+            what: Some("CI fix 1 of 3".into()),
+            ready,
+        });
+        let _task = queued(&mut slots, (peer, 4));
+        assert_eq!(
+            slots.queue_reports(&shares, "worker"),
+            [
+                (
+                    (peer, 3),
+                    "CI fix 1 of 3: waiting for a free slot on worker (next in line)".to_owned()
+                ),
+                (
+                    (peer, 4),
+                    "waiting for a free slot on worker (1 task ahead)".to_owned()
+                ),
+            ]
+        );
     }
 }

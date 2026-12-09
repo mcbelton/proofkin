@@ -134,7 +134,15 @@ enum Case {
     /// The worker that opened the pull request drops while it follows it, and the plan's
     /// owner moves the step to `replacement` while the boss waits for the worker (#1519).
     MovedDropped,
+    /// The worker's conflict round on a squad's pull request step queues for a free slot, its
+    /// two slots taken by other tasks: the boss moves the step to `replacement`, an idle member
+    /// of the squad, not to `paused`, which it paused, and the replacement takes the pull
+    /// request over and runs the round at once (#1670).
+    QueuedRound,
 }
+
+/// The prompt of a task that only holds one of the worker's task slots until it is cancelled.
+const HOLD_SLOT: &str = "Hold one of the worker's task slots";
 
 /// Whether the round a test stops (#1309) started, and was dropped.
 static ROUND_STARTED: AtomicBool = AtomicBool::new(false);
@@ -187,6 +195,7 @@ impl Case {
                     | Self::MovedAgain
                     | Self::Unmovable
                     | Self::MovedDropped
+                    | Self::QueuedRound
             )
     }
 
@@ -212,6 +221,9 @@ impl Executor for Resolver {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        if task.prompt == HOLD_SLOT {
+            return std::future::pending().await;
+        }
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(task.attempts, Some(2));
         if self.case == Case::OutsideGuard {
@@ -1123,6 +1135,19 @@ fn a_pull_request_step_whose_peer_dropped_moves_on_with_its_pull_request() {
     );
 }
 
+/// Issue #1670: a squad's pull request step whose conflict round queues for a free slot on the
+/// worker, its two slots taken by other tasks, moves to `replacement`, an idle member of the
+/// squad, not to `paused`, which the boss paused: the replacement takes the same pull request
+/// over and resolves the conflict at once, and the step's card, its result and the run record
+/// say why it moved; its timeout holds there.
+#[test]
+fn a_round_queued_on_a_full_member_moves_to_an_idle_member_which_follows_the_pull_request() {
+    with_fake_gh(
+        "a_round_queued_on_a_full_member_moves_to_an_idle_member_which_follows_the_pull_request",
+        &[Case::QueuedRound],
+    );
+}
+
 #[test]
 fn the_boss_waits_for_checks_to_start_on_a_clean_pull_request_when_no_peer_can_take_over() {
     with_fake_gh(
@@ -1232,6 +1257,17 @@ impl StoppedPull<'_> {
     /// work (`record`, `patch`), with `make` and its sign-off done, and fake GitHub ready to
     /// open it: the plan's text, the plan, and the run's context.
     fn opening_plan(&self, record: Evidence, patch: Option<String>) -> (String, Plan, RunContext) {
+        let ship = "ship after ok pr @worker:app comments=off reviewers=none";
+        self.opening_plan_with(record, patch, ship)
+    }
+
+    /// [`Self::opening_plan`], with `ship` the line of its pull request step.
+    fn opening_plan_with(
+        &self,
+        record: Evidence,
+        patch: Option<String>,
+        ship: &str,
+    ) -> (String, Plan, RunContext) {
         let mut opened = pull_reply("OPEN", "UNKNOWN", self.initial, self.signed);
         if self.case == Case::WrongReportedRepo {
             change_pull_url_to_other_repo(
@@ -1254,7 +1290,7 @@ impl StoppedPull<'_> {
             "claim: checked The signed work passes its checks",
             "make @worker:app verify=both-intents claim=checked Signed work",
             "ok after make approve @me Sign off on the work",
-            "ship after ok pr @worker:app comments=off reviewers=none",
+            ship,
         ]
         .join(&char::from(10).to_string());
         let plan = Plan::parse(&text).unwrap();
@@ -1466,7 +1502,10 @@ impl StoppedPull<'_> {
         });
         config.pulls = Some(pulls.clone());
         config.executor = Some(Arc::new(Resolver {
-            case: if matches!(self.case, Case::Takeover | Case::MovedRound) {
+            case: if matches!(
+                self.case,
+                Case::Takeover | Case::MovedRound | Case::QueuedRound
+            ) {
                 Case::Resolved
             } else {
                 self.case
@@ -2151,6 +2190,188 @@ impl StoppedPull<'_> {
         worker.shutdown().await;
     }
 
+    /// Issue #1670: the plan's pull request step on #devboxes (the worker, `paused` and
+    /// `replacement`) follows pull request #7 on the worker, which holds its branch. Two other
+    /// tasks take the worker's two task slots, and GitHub reports a conflict with main: the
+    /// worker's conflict round queues for a free slot, its card naming the round. The boss moves
+    /// the step to `replacement`, the member that can start the round now (`paused`, first by
+    /// name, is paused by the boss), as Move to… would: the worker drops its queued round, and
+    /// the replacement takes the same pull request over and resolves the conflict at once. The
+    /// step's card, its result and the run record say why it moved, and its 1 h timeout holds
+    /// on the replacement.
+    async fn move_queued_round(
+        &self,
+        worker: Agent,
+        record: Evidence,
+        patch: Option<String>,
+        keys: (SecretKey, SecretKey),
+    ) {
+        let ship = "ship after ok pr #devboxes:app comments=off reviewers=none timeout=1h";
+        let (text, plan, ctx) = self.opening_plan_with(record, patch, ship);
+        let (first, second) = keys;
+        let (replacement, _) = self.replacement(first, &worker, "acme/app", "app").await;
+        // `paused` has a clone of its own.
+        let own = self.other_clone.with_file_name("seed2");
+        git(
+            self.other_clone.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                self.origin.to_str().unwrap(),
+                own.to_str().unwrap(),
+            ],
+        );
+        git(&own, &["config", "core.autocrlf", "false"]);
+        let (paused, _) = self
+            .named_replacement("paused", second, &worker, "acme/app", "app", &own)
+            .await;
+        let mut squads = SquadStore::default();
+        let members = ["worker", "paused", "replacement"]
+            .map(String::from)
+            .to_vec();
+        squads.set("devboxes", members).unwrap();
+        let started = unix_now();
+        let (said, mut cards) = mpsc::unbounded_channel();
+        let (boss, running_plan) = (self.boss.clone(), plan.clone());
+        let run = tokio::spawn(async move {
+            run_plan_with(&boss, &squads, &running_plan, &ctx, |step, state| {
+                if step == "ship"
+                    && let StepState::Running {
+                        peer,
+                        progress: Some(progress),
+                    } = state
+                {
+                    let pull = progress.pull.as_ref().map(|pull| pull.number);
+                    let limit = progress.timeout.as_ref().map(|used| used.timeout_secs);
+                    let _ = said.send((peer.clone(), progress.text.clone(), pull, limit));
+                }
+            })
+            .await
+        });
+        // The worker, which holds the branch, opens the pull request and follows it.
+        timeout(wait(), async {
+            loop {
+                let (peer, _, pull, _) = cards.recv().await.expect("the step ended");
+                if peer == "worker" && pull == Some(7) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the worker didn't report the open pull request");
+        // Two other tasks take the worker's two task slots.
+        let hold = || LlmTask::new(Provider::Copilot, HOLD_SLOT).in_share("app");
+        let held: Vec<_> = (0..2)
+            .map(|_| self.boss.send_task(worker.id(), hold(), None).unwrap())
+            .collect();
+        let load = |name: &str| {
+            let peers = self.boss.peers();
+            peers.into_iter().find(|peer| peer.name == name)?.load
+        };
+        wait_for(self.case, "the worker's slots to fill", || {
+            load("worker").is_some_and(|load| load.running == 2)
+        })
+        .await;
+        wait_for(self.case, "the replacement to say how busy it is", || {
+            load("replacement").is_some()
+        })
+        .await;
+
+        // GitHub reports a conflict with main: the worker's conflict round queues for a slot.
+        commit(
+            self.other_clone,
+            "README.md",
+            &readme_with("theirs", "last"),
+            "New base",
+        );
+        git(self.other_clone, &["push", "-q", "origin", "main"]);
+        let base = git(self.other_clone, &["rev-parse", "HEAD"]);
+        reply(self.gh, "OPEN", "CONFLICTING", &base, self.signed);
+        timeout(wait(), async {
+            loop {
+                let (peer, text, _, _) = cards.recv().await.expect("the step ended");
+                if peer == "worker"
+                    && text.contains("conflict update with main at")
+                    && text.contains("waiting for a free slot on worker")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the worker's conflict round didn't queue for a free slot");
+        let moved =
+            "moved to replacement: worker had no free slot for its conflict round (2 of 2 in use)";
+        timeout(wait(), async {
+            loop {
+                let (peer, text, _, _) = cards.recv().await.expect("the step ended");
+                assert_ne!(peer, "paused", "the step went to a paused member: {text}");
+                if peer == "replacement" && text.contains(moved) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the step's card didn't say why it moved to the replacement");
+        // It follows the same pull request there, its timeout holding.
+        timeout(wait(), async {
+            loop {
+                let (peer, text, pull, limit) = cards.recv().await.expect("the step ended");
+                assert_eq!(peer, "replacement", "{text}");
+                if pull == Some(7) && limit == Some(3600) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the replacement didn't follow pull request #7 within the step's timeout");
+        wait_for(self.case, "the replacement to push the merge", || {
+            bare_git(self.origin, &["rev-parse", BRANCH]) != self.signed
+        })
+        .await;
+        let head = bare_git(self.origin, &["rev-parse", BRANCH]);
+        assert_eq!(
+            bare_git(self.origin, &["show", "-s", "--format=%P", &head]),
+            format!("{} {base}", self.signed)
+        );
+        assert_eq!(self.open_count(), 1, "the pull request was opened once");
+
+        reply(self.gh, "MERGED", "MERGEABLE", &base, &head);
+        let states = timeout(wait(), run).await.unwrap().unwrap();
+        let StepState::Done {
+            peer, output, note, ..
+        } = &states["ship"]
+        else {
+            panic!("ship didn't finish: {:?}", states["ship"]);
+        };
+        assert_eq!(peer, "replacement");
+        assert!(output.contains("Pull request #7 was merged"), "{output}");
+        let took = format!("took over the pull request from worker: {moved}");
+        assert!(output.contains(&took), "{output}");
+        assert!(
+            note.as_deref().unwrap_or_default().contains(moved),
+            "{note:?}"
+        );
+        let record = RunRecord::new(
+            "boss",
+            &self.boss.id().to_string(),
+            &text,
+            &plan,
+            &states,
+            started,
+        );
+        let ship = record.steps.iter().find(|r| r.step.id == "ship").unwrap();
+        assert!(
+            ship.state.note().unwrap_or_default().contains(moved),
+            "{:?}",
+            ship.state
+        );
+        drop(held);
+        paused.shutdown().await;
+        replacement.shutdown().await;
+        worker.shutdown().await;
+    }
+
     async fn run(
         self,
         worker: Agent,
@@ -2175,6 +2396,11 @@ impl StoppedPull<'_> {
         }
         if self.case == Case::MovedDropped {
             self.move_from_dropped(worker, record, patch, key.unwrap())
+                .await;
+            return;
+        }
+        if self.case == Case::QueuedRound {
+            self.move_queued_round(worker, record, patch, (key.unwrap(), second.unwrap()))
                 .await;
             return;
         }
@@ -3356,6 +3582,7 @@ async fn run_case(gh: &Path, case: Case) {
                 | Case::MovedAgain
                 | Case::Unmovable
                 | Case::MovedDropped
+                | Case::QueuedRound
         ))
     .then(SecretKey::generate);
     if let Some(key) = &replacement_key {
@@ -3364,12 +3591,19 @@ async fn run_case(gh: &Path, case: Case) {
         allowed.name = "replacement".into();
         boss.trust.allow(allowed);
     }
-    // The peer a step that moved to the replacement moves to next (#1519).
-    let second_key = (case == Case::MovedAgain).then(SecretKey::generate);
+    // The peer a step that moved to the replacement moves to next (#1519), or a member of the
+    // step's squad the boss paused, which the step doesn't move to for a queued round (#1670).
+    let second_key = matches!(case, Case::MovedAgain | Case::QueuedRound).then(SecretKey::generate);
     if let Some(key) = &second_key {
         let mut allowed = boss.trust.get(&worker.secret_key.public()).unwrap().clone();
         allowed.id = key.public();
-        allowed.name = "replacement2".into();
+        allowed.name = if case == Case::QueuedRound {
+            "paused"
+        } else {
+            "replacement2"
+        }
+        .into();
+        allowed.paused = case == Case::QueuedRound;
         boss.trust.allow(allowed);
     }
     // A step whose peer dropped stays on it while the boss waits, for its owner to move (#1519).

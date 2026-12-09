@@ -166,6 +166,17 @@ pub(crate) fn folder_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option
     if step.pr || step.team.is_some() || step.approve || step.availability.is_some() {
         return None;
     }
+    editing_use(step, peer, own)
+}
+
+/// How busy `peer`'s folder is for a round of pull request step `step` (#1670): a review,
+/// CI-fix or conflict round edits there as a step does (see [`folder_use`]), though the step
+/// itself mostly waits for GitHub.
+pub(crate) fn round_folder_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option<FolderUse> {
+    step.pr.then(|| editing_use(step, peer, own)).flatten()
+}
+
+fn editing_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option<FolderUse> {
     let folder = step.share.as_deref()?;
     let share = peer.shares.iter().find(|share| share.name == folder)?;
     if share.access < crate::llm::Access::WorkspaceWrite {
@@ -181,23 +192,38 @@ pub(crate) fn folder_use(step: &Step, peer: &PeerInfo, own: &[String]) -> Option
     })
 }
 
+/// The folder a step queued on its peer waits for (#1286), as the peer says it: "waiting for
+/// folder proofkin: another task works there (next in line)", after the round that waits when
+/// the peer names it (a pull request step's, #1670). None for any other progress.
+pub(super) fn queued_folder(progress: &Progress) -> Option<&str> {
+    folder_wait(progress).map(|(_, folder, _)| folder)
+}
+
+/// What a step queued for its folder waits for, as its peer says (see [`queued_folder`]):
+/// what of it waits ("CI fix 1 of 3: ", or nothing), the folder, and its place in line.
+fn folder_wait(progress: &Progress) -> Option<(&str, &str, &str)> {
+    if progress.phase != Phase::Queued {
+        return None;
+    }
+    let (what, rest) = progress.text.split_once("waiting for folder ")?;
+    let (folder, place) = rest.split_once(": another task works there")?;
+    Some((what, folder, place))
+}
+
 /// What a step queued on `peer` for its folder says it waits for (#1286), in place of the
 /// member's "waiting for folder proofkin: another task works there (next in line)": e.g.
 /// "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)",
-/// with `own` the boss's other tasks there by name. None for any other progress.
+/// with `own` the boss's other tasks there by name, after the round that waits when its peer
+/// names it (#1670). None for any other progress.
 pub(super) fn folder_queue_card(
     progress: &Progress,
     peer: &str,
     own: &[String],
 ) -> Option<Progress> {
-    if progress.phase != Phase::Queued {
-        return None;
-    }
-    let rest = progress.text.strip_prefix("waiting for folder ")?;
-    let (folder, place) = rest.split_once(": another task works there")?;
+    let (what, folder, place) = folder_wait(progress)?;
     let users = folder_users(own, own.len() as u32);
     Some(Progress {
-        text: format!("waiting for {peer}'s {folder} folder: {users}{place}"),
+        text: format!("{what}waiting for {peer}'s {folder} folder: {users}{place}"),
         waiting: Some(Waiting::Folder),
         ..progress.clone()
     })

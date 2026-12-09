@@ -1032,7 +1032,7 @@ impl Inner {
                 log.read_artifacts(check, &repo, &creds).await;
                 Some(log)
             };
-            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let _slot = self.take_round_slot(id, task_id, &share.name, round).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
@@ -1486,7 +1486,7 @@ impl Inner {
         // A round whose merge needs a fix commit: the resolution's failed attempts.
         let mut merge_failures: Vec<String> = Vec::new();
         let result = async {
-            let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
+            let _slot = self.take_round_slot(id, task_id, &share.name, &round).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,

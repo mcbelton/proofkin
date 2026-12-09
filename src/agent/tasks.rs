@@ -582,8 +582,13 @@ impl Inner {
         }
         // Past a full queue it is refused, before it counts as admitted.
         let editing = ctx.access >= Access::WorkspaceWrite;
-        let (place, ready) =
-            self.queue_task(id, task_id, editing.then_some(share.name.as_str()), true)?;
+        let (place, ready) = self.queue_task(
+            id,
+            task_id,
+            editing.then_some(share.name.as_str()),
+            None,
+            true,
+        )?;
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
