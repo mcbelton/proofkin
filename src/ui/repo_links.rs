@@ -593,3 +593,54 @@ pub(super) async fn branch_proof(
         },
     ))
 }
+
+/// This boss's clones of its linked repositories, as `profile` has them now, brought up to
+/// date with the accounts of their hosts, but never one a task works in (#1576).
+pub(super) fn linked_clones(s: &Shared, profile: &Profile) -> crate::github::clones::Clones {
+    let agent = s.agent.clone();
+    crate::github::clones::Clones::of(profile).sparing(move |path| agent.works_in(path))
+}
+
+/// Tells the feed of the clones `updated` reads as they are, each once (see
+/// [`crate::github::clones::Notices`]).
+pub(super) fn tell_kept_clones(s: &Shared, updated: &crate::github::clones::Updated) {
+    let now = crate::runs::unix_now();
+    for kept in s.kept_clones.news(updated) {
+        s.system("warn", kept.text(now));
+    }
+}
+
+/// Brings this boss's clones of the linked repositories `plan`'s folders use up to date
+/// before it checks or starts the plan, as a task's is before it starts (#1576), with
+/// `profile`, the connected `peers` and `squads` as the check has them: the feed hears once
+/// of each it reads as it is, and the plan check warns of them.
+pub(super) async fn plan_clones(
+    s: &Shared,
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> crate::github::clones::Updated {
+    let updated = linked_clones(s, profile)
+        .update_plan(plan, peers, squads)
+        .await;
+    tell_kept_clones(s, &updated);
+    updated
+}
+
+/// Brings this boss's linked clones up to date every [`crate::github::clones::EVERY`] while
+/// it runs (#1576), as [`repo_branches`] only fetches their repositories' branches: what it
+/// reads of them stays current between plans. A clone a task works in waits for the next
+/// time; the feed hears once of each kept as it is.
+pub(super) fn keep_clones_current(s: &AppState) {
+    let (profile, feed) = (Arc::downgrade(s), Arc::downgrade(s));
+    crate::github::clones::keep_current(
+        &s.agent,
+        move || profile.upgrade().map(|s| s.profile_now()),
+        move |updated| {
+            if let Some(s) = feed.upgrade() {
+                tell_kept_clones(&s, updated);
+            }
+        },
+    );
+}

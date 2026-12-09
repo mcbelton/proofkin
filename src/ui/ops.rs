@@ -171,6 +171,9 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     let profile = s.profile_now();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
     let peers = s.agent.peers();
+    // The clones of its folders' repositories first: their plan conventions and skills are
+    // read below, as the repositories have them now (#1576).
+    let clones = plan_clones(s, &profile, &plan, &peers, &squads).await;
     let mut problems = crate::plan::preflight(
         &plan,
         &peers,
@@ -205,6 +208,8 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     problems.extend(conventions.departures(&plan, &peers, &squads, profile.config.plan_checks));
     let overlaps = plan_overlaps(s, &plan, None, tracker_repo.as_deref()).await;
     problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
+    // Each clone it reads as it is: once, however many of its steps use it.
+    problems.extend(clones.problems());
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
@@ -294,8 +299,10 @@ pub(super) async fn draft_plan(
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let linked = linked_clones(s, &profile);
     let mut available =
-        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked).await;
+    tell_kept_clones(s, &available.clones);
     available.read_overlaps(running_plans(s)).await;
     let (executor, own) = factory::executor_for(s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
@@ -357,7 +364,10 @@ pub(super) async fn improve_plan(
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-    let available = plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients).await;
+    let linked = linked_clones(&s, &profile);
+    let available =
+        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked).await;
+    tell_kept_clones(&s, &available.clones);
     let (executor, own) = factory::executor_for(&s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
     let improved = plan_improve::improve(

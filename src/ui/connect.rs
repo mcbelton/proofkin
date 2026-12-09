@@ -466,7 +466,7 @@ async fn mcp_modern(
         }
         "tools/call" => {
             settle_for_plans(s, params).await;
-            if let Some(stream) = progress_stream(s, headers, id, params, true) {
+            if let Some(stream) = progress_stream(s, headers, id, params, true).await {
                 return stream;
             }
             if let Some(stream) = factory_stream(s, headers, id, params, true).await {
@@ -507,7 +507,7 @@ fn progress_token(params: &Value) -> Option<Value> {
 /// progress notifications (see [`follow_progress`]), when the client asks for one: it
 /// sent a progress token and accepts `text/event-stream`. Other calls get `None`, and
 /// are answered with JSON.
-fn progress_stream(
+async fn progress_stream(
     s: &AppState,
     headers: &HeaderMap,
     id: &Value,
@@ -533,7 +533,7 @@ fn progress_stream(
         return None;
     }
     // A call that can't start is answered with JSON, as its error.
-    let job = start_job(s, name, &args).ok()?;
+    let job = start_job(s, name, &args).await.ok()?;
     let (tx, rx) = mpsc::channel(16);
     let shared = s.clone();
     let id = id.clone();
@@ -652,7 +652,7 @@ async fn mcp_legacy(
         "tools/list" => tools(),
         "tools/call" => {
             settle_for_plans(s, params).await;
-            if let Some(stream) = progress_stream(s, headers, id, params, false) {
+            if let Some(stream) = progress_stream(s, headers, id, params, false).await {
                 return stream;
             }
             if let Some(stream) = factory_stream(s, headers, id, params, false).await {
@@ -1169,7 +1169,7 @@ async fn call_tool(s: &AppState, params: &Value) -> Result<Value, String> {
     let outcome = match name {
         "list_peers" => Ok(peers(s)),
         "capacity" => capacity_tool(s, &args),
-        "delegate" | "run_plan" | "get_task" => match start_job(s, name, &args) {
+        "delegate" | "run_plan" | "get_task" => match start_job(s, name, &args).await {
             Ok(job) => {
                 wait(s, &job, wait_arg(&args)).await;
                 Ok(job_json(s, &job))
@@ -1423,8 +1423,8 @@ fn start_delegation(s: &AppState, ask: &Ask, via: &'static str) -> Result<Work, 
 }
 
 /// Starts plan `text` for another agent; its outcome is kept when it ends.
-fn start_plan_for(s: &AppState, text: &str, via: &'static str) -> Result<Work, String> {
-    let started = start_plan(s, text.to_owned(), Some(via))?;
+async fn start_plan_for(s: &AppState, text: &str, via: &'static str) -> Result<Work, String> {
+    let started = start_plan(s, text.to_owned(), Some(via)).await?;
     let mut steps: Vec<(String, u64)> = started.steps.into_iter().collect();
     steps.sort_by_key(|(_, id)| *id);
     let outcome = Arc::new(Mutex::new(None));
@@ -1613,7 +1613,7 @@ fn find_job(s: &Shared, id: &str) -> Result<Job, String> {
 }
 
 /// The work that delegate, run_plan or get_task is about (started, or looked up).
-fn start_job(s: &AppState, name: &str, args: &Value) -> Result<Job, String> {
+async fn start_job(s: &AppState, name: &str, args: &Value) -> Result<Job, String> {
     match name {
         "delegate" => {
             let ask = Ask {
@@ -1630,7 +1630,7 @@ fn start_job(s: &AppState, name: &str, args: &Value) -> Result<Job, String> {
             Ok(job)
         }
         "run_plan" => {
-            let work = start_plan_for(s, &text_arg(args, "plan")?, "MCP")?;
+            let work = start_plan_for(s, &text_arg(args, "plan")?, "MCP").await?;
             let job = new_job(work, "MCP", None, None);
             s.connect.add(job.clone());
             Ok(job)
@@ -1999,7 +1999,7 @@ async fn start_message(s: &AppState, params: &Value, streaming: bool) -> Result<
             _ => crate::plan::Plan::parse(&text).is_ok(),
         };
         if plan {
-            start_plan_for(s, &text, "A2A")
+            start_plan_for(s, &text, "A2A").await
         } else {
             start_delegation(s, &ask, "A2A")
         }

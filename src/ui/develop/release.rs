@@ -350,7 +350,8 @@ pub(super) async fn carry_out(
         ),
         Release::Bump { plan, .. } => {
             s.agent.settle_peers().await;
-            match crate::ui::start_plan_for(s, plan.clone(), Some(VIA), Some(&origin.session)) {
+            let session = Some(origin.session.as_str());
+            match crate::ui::start_plan_for(s, plan.clone(), Some(VIA), session).await {
                 Ok(started) => {
                     let done = Done {
                         text: format!(

@@ -35,7 +35,7 @@ pub(super) async fn create_plan(
     Json(body): Json<PlanBody>,
 ) -> Result<Json<Value>, ApiError> {
     s.agent.settle_peers().await;
-    let started = start_plan(&s, body.text, None).map_err(bad_request)?;
+    let started = start_plan(&s, body.text, None).await.map_err(bad_request)?;
     Ok(Json(
         json!({ "plan": started.plan, "steps": started.steps }),
     ))
@@ -367,12 +367,12 @@ pub(super) fn step_view(
 }
 
 /// Starts plan `text` (`via`: another agent started it, over MCP or A2A).
-pub(super) fn start_plan(
+pub(super) async fn start_plan(
     s: &AppState,
     text: String,
     via: Option<&'static str>,
 ) -> Result<StartedPlan, String> {
-    start_plan_for(s, text, via, None)
+    start_plan_for(s, text, via, None).await
 }
 
 /// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`]): each as an
@@ -397,8 +397,30 @@ pub(super) fn wait_problems(
 }
 
 /// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows
-/// through on its run.
-pub(super) fn start_plan_for(
+/// through on its run. The clones of the linked repositories its folders use are brought up
+/// to date first, as a task's is before it starts (#1576): [`crate::plan::Plan::prepare`]
+/// looks the skills its steps name up in them. One that can't be is read as it is, which the
+/// feed says; the plan starts all the same.
+pub(super) async fn start_plan_for(
+    s: &AppState,
+    text: String,
+    via: Option<&'static str>,
+    session: Option<&str>,
+) -> Result<StartedPlan, String> {
+    if let Ok(plan) = Plan::parse(&text) {
+        let profile = s.profile_now();
+        let squads = s.squads.lock().unwrap().clone();
+        plan_clones(s, &profile, &plan, &s.agent.peers(), &squads).await;
+    }
+    start_plan_now(s, text, via, session)
+}
+
+/// [`start_plan_for`] with the linked repositories' clones as they are: for the scheduler,
+/// which starts its plans where it can't wait. A plan that can't start then (one names a
+/// skill its folder's repository added since its clone was last brought up to date) is tried
+/// again every few minutes, and [`keep_clones_current`] brings the clone up to date
+/// meanwhile.
+pub(super) fn start_plan_now(
     s: &AppState,
     text: String,
     via: Option<&'static str>,

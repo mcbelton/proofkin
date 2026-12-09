@@ -526,6 +526,22 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     let retries = automatic_resumes(&profile, &agent);
     retries.restore();
     start_schedules(&profile, &agent, retries.clone())?;
+    // The linked repositories' clones every 10 minutes, as the web UI keeps them current
+    // (#1576): each read as it is is said once.
+    let (reload, notices) = (
+        profile.clone(),
+        proofkin::github::clones::Notices::default(),
+    );
+    proofkin::github::clones::keep_current(
+        &agent,
+        move || Some(reload.reload().unwrap_or_else(|_| reload.clone())),
+        move |updated| {
+            let now = proofkin::runs::unix_now();
+            for kept in notices.news(updated) {
+                println!("! {}", kept.text(now));
+            }
+        },
+    );
     // The agent factory's releases waiting for sign-offs, and deployments for their canary.
     if profile.config.owner.is_none() {
         let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|name: &str| {
@@ -908,6 +924,18 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 let recipients = proofkin::plan::Recipients::of(&agent, &profile);
                 // A peer reconnecting (e.g. both agents dialed at once) is waited for.
                 agent.settle_peers().await;
+                // The clones of its folders' repositories first: their plan conventions and
+                // skills are read below, as the repositories have them now (#1576).
+                let clones = match text.as_deref().map(Plan::parse) {
+                    Ok(Ok(plan)) => {
+                        let busy = agent.clone();
+                        proofkin::github::clones::Clones::of(&profile)
+                            .sparing(move |path| busy.works_in(path))
+                            .update_plan(&plan, &agent.peers(), &squads_now)
+                            .await
+                    }
+                    _ => Default::default(),
+                };
                 let parsed = text.and_then(|text| {
                     let plan = Plan::parse(&text)?;
                     proofkin::tracker::check_plan(&profile, &plan)?;
@@ -940,6 +968,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             profile.config.plan_checks,
                         ),
                     );
+                    problems.extend(clones.problems());
                     for p in &problems {
                         println!(
                             "  {} {}{}",

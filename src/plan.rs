@@ -826,6 +826,9 @@ impl Plan {
     /// knowledge put in front of its prompt. Fails if a skill or topic doesn't exist. A skill
     /// that only the step's folder's linked repository keeps is sent by name, with no text:
     /// the worker puts the repository's skill in the prompt (see [`Skills::sections_in`]).
+    /// It is looked up in the boss's clone of the repository, which a run's start brings up
+    /// to date first ([`crate::github::clones::Clones::update_plan`]), so a skill the
+    /// repository added since the clone was made is found (#1576).
     pub fn prepare(&self, kb: &KnowledgeBase, skills: &Skills) -> Result<Plan> {
         let mut plan = self.with_knowledge(kb)?;
         for step in &mut plan.steps {

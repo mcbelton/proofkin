@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "CLONE-1",
+      "area": "plans",
+      "claim": "Checking a plan brings the boss's clone of each linked repository the plan's folders use up to the repository's latest commit first, as a task's is before it starts, with no task in the clone and no `proofkin repo sync`: when the repository added plan conventions (`.proofkin/plan-conventions.md` with `checks: ci`) after the clone was made, checking a plan with `checks: local` warns where it departs from them (`plan_conventions`), with their fix (#1576).",
+      "tests": [
+        "linked_clones::checking_a_plan_reads_the_plan_conventions_its_repository_added_since_the_clone"
+      ]
+    },
+    {
+      "id": "CLONE-2",
+      "area": "plans",
+      "claim": "Starting a run brings the boss's clone of each linked repository the plan's folders use up to date before `Plan::prepare` looks the skills its steps name up in it: a skill the repository added to `.proofkin/skills/` after the clone was made, which no profile skill has, resolves and the run starts, with no `proofkin repo sync` (#1576).",
+      "tests": [
+        "linked_clones::a_repository_skill_added_since_the_clone_was_made_resolves_when_a_run_starts"
+      ]
+    },
+    {
+      "id": "CLONE-3",
+      "area": "plans",
+      "claim": "A linked repository's clone whose local changes the update would overwrite is kept as it is, its commit and its changes: each plan check that reads it warns, once however many steps use it (`old_clone`, a warning, so the plan still runs), that it reads an old copy, naming the folder, the repository, the clone, its commit and how old that is, and why; the feed says so once however many checks read it (#1576).",
+      "tests": [
+        "linked_clones::a_clone_with_local_changes_is_kept_and_the_check_warns_it_reads_an_old_copy"
+      ]
+    },
+    {
+      "id": "CLONE-4",
+      "area": "plans",
+      "claim": "The feed hears of a linked repository's clone the boss reads as it is once, however many plan checks, drafts, run starts and 10-minute updates read it so; again when it is kept for another reason or at another commit, or kept again after it was brought up to date. git's words in the reason, which differ at each failed fetch (how long it waited), don't make it another (#1576).",
+      "tests": [
+        "lib::github::clones::the_feed_hears_of_a_kept_clone_once_until_it_changes_or_was_brought_up_to_date",
+        "lib::github::clones::the_feed_hears_once_of_a_clone_it_cant_fetch_however_git_words_each_failure"
+      ]
+    },
+    {
+      "id": "CLONE-5",
+      "area": "plans",
+      "claim": "The boss brings the clone of a repository linked on Azure Repos up to date with the account its owner connected the repository to, as a task's agent does, not with the profile's GitHub account; with none connected, the clone is read as it is and the warning says why (#1576).",
+      "tests": [
+        "lib::github::clones::a_clone_on_azure_repos_is_brought_up_to_date_with_its_own_account_not_githubs"
+      ]
+    }
+  ]
+}

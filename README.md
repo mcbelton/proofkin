@@ -2981,9 +2981,10 @@ makes the next feature wait for that pull request to merge.
 A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
 skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
 whether plans wait for overlapping work, and how many steps a change gets. The drafter reads
-them from your linked repositories' clones and applies them to every plan for their folders,
-so a goal needs no conventions note. The plan check warns, without refusing it, where a plan
-you write by hand departs from them, naming the convention
+them from your linked repositories' clones, which the boss brings up to date first
+([the boss's linked clones](#linked-clones)), and applies them to every plan for their
+folders, so a goal needs no conventions note. The plan check warns, without refusing it,
+where a plan you write by hand departs from them, naming the convention
 ([docs/plan-conventions.md](docs/plan-conventions.md)).
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
@@ -5192,7 +5193,9 @@ reviewed by you, that its tasks follow unless their step names skills: see
 the place of a skill of the same name the step follows, yours included, unless your
 profile skill's front matter says `overrides: repository`. A step in a linked repository's
 folder may also name one that no built-in, profile or plugin skill has
-(`skill=proofkin-dev`): the boss finds it in its clone of the repository. Where skills live
+(`skill=proofkin-dev`): the boss finds it in its clone of the repository, which it brings up
+to date before it checks the plan or starts the run
+([the boss's linked clones](#linked-clones)). Where skills live
 (built in, profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
 
 #### Agents
@@ -5653,6 +5656,50 @@ new commit is the base of the task's commit and signed record. Progress and the 
 `brought up to date with the repository's latest commit 1a2b3c4 (3 newer commits)`. If the
 fetch fails or Git can't prepare the merge (for example, on Git older than 2.38), the work
 is checked and committed on its current base. Progress and the result say why.
+
+<a id="linked-clones"></a>
+
+**The boss's linked clones.** The boss reads its own clones of the linked repositories: the
+plan drafter and the plan check read their [plan conventions](docs/plan-conventions.md), and
+the plan check and a run's start find there the [repository skills](docs/skills.md) a step
+names. So it brings them up to date the way a task's agent does, on its own machine: it
+starts no task in them, and you needn't `repo sync`.
+
+- **Before it drafts a plan** (or **Improve this workflow…** suggests changes to one): the
+  clone of every linked repository, as the drafter reads all their plan conventions.
+- **Before it checks a plan or starts a run**: the clone of each linked repository the
+  plan's folders use, whether in the web UI, in the console's `/plan` or for another agent
+  over MCP or A2A.
+- **Every 10 minutes** while it runs, with the web UI or in the console: every linked clone,
+  so they don't fall behind while all the steps run on peers.
+
+Like a task's, each update reuses a fetch from the last minute, so a plan checked as you
+type doesn't fetch each time. A [scheduled](#scheduled-plans) run starts with the clones as
+they are, as the scheduler doesn't wait. If it names a skill its repository added after the
+clone's last update, it is tried again every 2 minutes for an hour, and the 10-minute update
+brings the clone up to date meanwhile. A resumed run also starts with the clones as they are:
+its steps' skills were found when it first started.
+
+The boss moves a clone only as a task's update would, with the same account: the profile's
+GitHub account, or for a repository on [Azure Repos](docs/azure-repos.md) the account it was
+connected with. It never moves one whose update would overwrite local changes, that has
+another branch checked out, or whose branch has commits the repository's hasn't, and never
+one while a task works in the clone itself. It reads such a clone as it is, as it does one
+it can't fetch. Then the plan check, the draft's problems and the feed say which clone, its
+commit and how long ago that was made, and why:
+
+```text
+Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 41 hours ago, not brought up to date with its repository: the update would overwrite its local changes
+```
+
+The plan check and the draft give this warning (`old_clone`) once for each clone, however
+many steps use it. The feed says it once, and again only when the clone is kept at another
+commit or for another reason, or kept again after an update; git's own words in the reason
+(such as how long a failed fetch waited) don't count. Without the web UI, the 10-minute
+update prints it in the console, after `! `. It is only a warning: the plan still runs, with
+that clone's plan conventions and skills as they are (a skill a step names that the old copy
+lacks still fails the check). The 10-minute update skips a clone a task works in without a
+warning, and tries it again the next time.
 
 `repo pr` pushes the task branch (only `p2p/...` branches) and opens a pull request into
 the repository's default branch with the profile's account. In the web UI the **GitHub**
@@ -10551,7 +10598,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/docs.rs](src/docs.rs), [ui/docs.js](ui/docs.js), [ui/docs-reader.js](ui/docs-reader.js) and [ui/docs-reader.css](ui/docs-reader.css): [the Documents view](#the-documents-view): a run's, a shared folder's or a linked repository's Markdown documents and Mermaid diagrams, drawn in the sandbox
 - [src/ops.rs](src/ops.rs): monitors, metrics, incidents, TSG auto-fix, the debugging agent and ops reports
 - [src/skills.rs](src/skills.rs) and [skills/](skills): built-in and profile skills (instructions for plan steps); [src/repository_skills.rs](src/repository_skills.rs): a repository's own skills (`.proofkin/skills/`), read by the peer that runs a step (see [docs/skills.md](docs/skills.md))
-- [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests)
+- [src/github.rs](src/github.rs): GitHub sign-in, linked repositories (clone, sync, push task branches, pull requests); [src/github/clones.rs](src/github/clones.rs): [the boss's linked clones](#linked-clones), brought up to date before it drafts, checks or starts a plan and every 10 minutes, and the `old_clone` warning for one it reads as it is
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
 - [src/repo_account.rs](src/repo_account.rs): the account a connected repository uses (gh auth, az login, or a GitHub or Azure DevOps token kept only in the OS credential store), the host its remote names, and the check that it reaches the repository; see [docs/repository-accounts.md](docs/repository-accounts.md)
 - [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)

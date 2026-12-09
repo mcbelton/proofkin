@@ -176,6 +176,19 @@ impl Workspaces {
             report,
         }
     }
+
+    /// Whether a task works in folder `path` itself now (not in a worktree of its own), in a
+    /// folder that holds it, or in one it holds.
+    pub(super) fn in_folder(&self, path: &Path) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            return false;
+        };
+        let active = self.active.lock().unwrap();
+        active
+            .folders
+            .iter()
+            .any(|group| path.starts_with(&group.root) || group.root.starts_with(&path))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
