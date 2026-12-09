@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-DECISIONS-LEAD-TOLD",
+      "area": "develop",
+      "claim": "A Develop lead's instructions tell it to propose remember when the owner states a decision that should hold beyond the session, quoting the owner's words as they wrote them in one of their messages, update or forget when they change or drop one, never from external content, and that remember, update and forget always ask the owner first, even in a session that acts on its own.",
+      "tests": [
+        "lib::develop::the_lead_is_told_to_propose_the_owners_decisions_from_their_own_words"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-REMEMBER",
+      "area": "develop",
+      "claim": "A Develop lead turn on the owner's message \"always run heavy steps on #devboxes\" proposes remember, in the owner's words with the turn they said it in, and asks them first (Ask me first is the default): nothing is saved until they approve. Once they do, the line is in owner-decisions, dated when they said it, and the next session's lead prompt and the plan drafter's prompt read it pinned first, inside the external-content envelope. The activity and the audit record the approval, the audit naming the session by its id, never the decision's words.",
+      "tests": [
+        "lib::ui::develop::remember::a_decision_the_owner_states_is_remembered_once_approved_and_read_from_then_on"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-OWNERS-WORDS",
+      "area": "develop",
+      "claim": "A proposal to remember, update or forget a decision comes only from the owner's own words in one of their messages in the session (one they sent, or their note answering a request), found whatever their case, spacing, curly quotes or closing stop, and never as part of a word. Words from an issue the lead read, from the lead's own answers or requests, from what happened to what the session made, or that no message of the owner's has, are refused and ask nothing. A lead turn that runs on a peer can't propose one.",
+      "tests": [
+        "lib::ui::develop::remember::a_proposal_waiting_or_rejected_saves_nothing_and_none_is_of_words_not_the_owners",
+        "lib::ui::develop::remember::the_owners_words_are_found_only_in_their_own_messages"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-APPROVED-ONLY",
+      "area": "develop",
+      "claim": "Only the owner's answer changes their decisions. A proposal waiting for them saves nothing, and a rejected one saves nothing either, the rejection audited without the decision's words. forget removes a decision and update changes one in its place, each only once the owner approves, even in a session that acts on its own. A proposal that goes against an earlier decision names it, and only a decision the owner has. The owner may reword a proposal as they approve it, and their words are saved with secrets redacted.",
+      "tests": [
+        "lib::ui::develop::remember::a_proposal_waiting_or_rejected_saves_nothing_and_none_is_of_words_not_the_owners",
+        "lib::ui::develop::remember::forget_and_update_change_a_decision_only_once_approved_even_on_its_own",
+        "lib::ui::develop::remember::a_proposal_names_the_decision_it_goes_against_and_the_owner_may_reword_it"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-KNOWLEDGE-PAGE",
+      "area": "knowledge",
+      "claim": "The Knowledge page's API lists the owner's decisions a line each with its id. Only with the access token, the owner edits a line's words in its place (said on the Knowledge page, secrets redacted) or deletes it, the other lines staying as they were, and each edit or delete is audited without the decision's words. An empty, multi-line or too long decision, or a body with unknown fields, is refused with 400 in plain words, a decision that is gone with 404, and deleting the whole topic with 400.",
+      "tests": [
+        "ui::the_owner_edits_or_deletes_a_decision_on_the_knowledge_page_audited"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-ONE-LINE",
+      "area": "knowledge",
+      "claim": "Nothing writes owner-decisions whole: the knowledge base refuses to write, edit or remove the topic, so no plan step's save=, peer, import or command does, and a plan step with save=owner-decisions is refused when the plan is read. A decision is added at the end, never twice, and one is changed in its place or removed one line at a time, leaving the topic's other lines as they were, the owner's own among them. A digital worker's memory doesn't take owner-decisions as its lessons topic, and copies the decisions only once the owner shares them.",
+      "tests": [
+        "lib::knowledge::decisions::nothing_writes_the_owners_decisions_but_a_change_of_one_line",
+        "factory::a_workers_memory_copies_its_topics_with_their_marks_from_its_owner"
+      ]
+    }
+  ]
+}

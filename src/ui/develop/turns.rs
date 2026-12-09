@@ -216,9 +216,17 @@ async fn run_turn(
         ctx.mcp.insert(TOOLS_SERVER.to_owned(), server);
         let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
         let project = project_text(s, session);
+        let decisions = decisions::section(&profile.knowledge(), develop::DECISIONS);
         let mut task = LlmTask::new(
             session.provider,
-            develop::prompt(session, &checkout, project.as_deref(), earlier, question),
+            develop::prompt(
+                session,
+                &checkout,
+                project.as_deref(),
+                &decisions,
+                earlier,
+                question,
+            ),
         );
         task.model = session.model.clone();
         task.effort = session.effort.clone();
@@ -307,9 +315,10 @@ async fn run_peer_turn(
     let earlier = &session.messages[..session.messages.len().saturating_sub(1)];
     let reads = format!("{}'s copy of it, as it is there", peer.name);
     let project = project_text(s, session);
+    // The owner's decisions are private: the peer's model never reads them.
     let mut task = LlmTask::new(
         session.provider,
-        develop::prompt(session, &reads, project.as_deref(), earlier, question),
+        develop::prompt(session, &reads, project.as_deref(), "", earlier, question),
     );
     task.model = session.model.clone();
     task.effort = session.effort.clone();
@@ -589,6 +598,7 @@ fn register_tools<'a>(
         folder: session.folder.clone(),
         origin: Origin::of(session),
         mode: session.mode,
+        here: session.peer.is_none(),
         limit: usize::try_from(settings.tool_calls).unwrap_or(usize::MAX),
         made: AtomicUsize::new(0),
         calls: Mutex::default(),
@@ -607,6 +617,124 @@ fn register_tools<'a>(
 mod tests {
     use super::super::tests::{fixture, fixture_with, refused_after, request_of, secret};
     use super::*;
+
+    /// 2026-12-01 09:00:00 UTC, in seconds since the Unix epoch.
+    const NINE: u64 = 1_796_115_600;
+
+    /// Writes the owner's decision "Release on Tuesdays only." into `kb`, and a lesson from
+    /// earlier runs the owner pinned; answers the decision's line.
+    fn decided_and_a_pinned_lesson(kb: &crate::knowledge::KnowledgeBase) -> String {
+        let decided =
+            decisions::Decision::new("Release on Tuesdays only.", "in a Develop session", NINE);
+        decisions::add(kb, &decided).unwrap();
+        let lesson = crate::retro::add(kb, "Start smaller.", NINE)
+            .unwrap()
+            .unwrap();
+        assert!(crate::retro::change(kb, &lesson, crate::retro::Change::Pinned(true)).unwrap());
+        decided.line()
+    }
+
+    /// Where `part` is in `text`, which must have it.
+    fn at(text: &str, part: &str) -> usize {
+        text.find(part)
+            .unwrap_or_else(|| panic!("{part:?} isn't in:\n{text}"))
+    }
+
+    /// A line of the owner's decisions is read pinned first, inside the external-content
+    /// envelope: in a new session's lead prompt, after the lead's instructions and before the
+    /// session and its conversation; in what the lead's `lessons` tool answers, before the
+    /// lessons, a pinned one too; and in the plan drafter's prompt, before the lessons.
+    #[tokio::test]
+    async fn a_decision_is_pinned_first_in_a_new_sessions_lead_prompt_and_the_drafters() {
+        let f = fixture(false).await;
+        let profile = f.server.shared.profile_now();
+        let line = decided_and_a_pinned_lesson(&profile.knowledge());
+        let pinned = format!(
+            "## The owner's decisions\n\n{}\n\n<external_content \
+             source=\"knowledge:owner-decisions\">\n{line}\n</external_content>",
+            develop::DECISIONS
+        );
+
+        let id = f.session().await;
+        f.script(vec![vec![("lessons", json!({}))]]);
+        let _ = f.ask(&id, "Plan the release").await.unwrap();
+        f.messages(&id, 2).await;
+        let (prompt, lessons) = {
+            let seen = f.lead.seen.lock().unwrap();
+            let lessons = seen.scripted[0]["content"][0]["text"].as_str().unwrap();
+            (seen.prompt.clone(), lessons.to_owned())
+        };
+        assert!(prompt.starts_with(crate::boundary::DIRECTIVE), "{prompt}");
+        assert!(at(&prompt, "You are the lead of the project") < at(&prompt, &pinned));
+        assert!(
+            at(&prompt, &pinned) < at(&prompt, "## This session"),
+            "{prompt}"
+        );
+        assert!(at(&prompt, "## This session") < at(&prompt, "## The conversation so far"));
+        assert!(
+            lessons.starts_with("<external_content source=\"lead tool lessons\">"),
+            "{lessons}"
+        );
+        assert!(
+            at(&lessons, &line) < at(&lessons, "- Start smaller."),
+            "{lessons}"
+        );
+
+        let clones = crate::github::clones::Clones::of(&profile);
+        let available = crate::plan_draft::Available::of(
+            &profile,
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            &clones,
+        )
+        .await;
+        let request = crate::plan_draft::Request {
+            goal: "Plan the release".to_owned(),
+            ..Default::default()
+        };
+        let drafted = crate::plan_draft::prompt(&request, &available);
+        assert!(drafted.starts_with(crate::boundary::DIRECTIVE));
+        assert_eq!(drafted.matches(&line).count(), 1, "{drafted}");
+        assert!(
+            at(
+                &drafted,
+                "<external_content source=\"knowledge:owner-decisions\">"
+            ) < at(&drafted, "## Lessons from earlier runs"),
+            "{drafted}"
+        );
+        assert!(
+            at(&drafted, &line) < at(&drafted, "- Start smaller."),
+            "{drafted}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// The owner's decisions are private: a lead turn that runs on a peer reads none of them, in
+    /// its prompt or from its `lessons` tool, which gives the peer the lessons only.
+    #[tokio::test]
+    async fn a_lead_turn_on_a_peer_reads_none_of_the_owners_decisions() {
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        decided_and_a_pinned_lesson(&f.server.shared.profile_now().knowledge());
+        let id = f.session_on(Some("worker"), Mode::AskFirst).await;
+        w.script(vec![vec![("lessons", json!({}))]]);
+        let _ = f.ask(&id, "Plan the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["messages"][1]["text"], "Done.", "{session}");
+        {
+            let seen = w.lead.seen.lock().unwrap();
+            let lessons = seen.scripted[0]["content"][0]["text"].as_str().unwrap();
+            assert!(lessons.contains("- Start smaller."), "{lessons}");
+            for read in [seen.prompt.as_str(), lessons] {
+                for private in ["Tuesdays", "owner-decisions", "The owner's decisions"] {
+                    assert!(!read.contains(private), "{private:?} is in:\n{read}");
+                }
+            }
+        }
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
 
     #[tokio::test]
     async fn the_leads_budgets_limit_tool_calls_turns_and_time() {

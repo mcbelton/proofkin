@@ -1031,8 +1031,9 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
   adds no lesson until the worker's owner lets its memory learn from it
   ([what a peer keeps](docs/knowledge-sharing.md#6-on-the-peer-that-gets-it)). The topics you
   copy here aren't held to their [sharing scopes](docs/knowledge-sharing.md), which govern
-  what plan steps send. With no options it shows the memory; `--off` clears it. It takes
-  effect when the worker next starts.
+  what plan steps send, but [your decisions](docs/owner-decisions.md) are refused while they
+  are private, and as the `--lessons` topic. With no options it shows the memory; `--off`
+  clears it. It takes effect when the worker next starts.
 
 **Stand-in** (designed, not built yet): a personal AI assistant that answers for you in
 Microsoft Teams while you're away, from knowledge topics you choose, always labeled as an AI
@@ -3178,6 +3179,10 @@ overlap as notes, with no fix to wait for them.
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](docs/plan-conventions.md)).
+- **Your decisions** ([`owner-decisions`](docs/owner-decisions.md)): the last of them that fit
+  in 6,000 characters, as external content, ahead of the lessons; the model is told they
+  outrank any lesson, and not to copy them into the plan. A plan a Develop lead drafts in a
+  turn that runs on a peer has none: it goes back to the peer's model.
 - **Lessons from earlier runs:** up to 20 planning lessons, pinned ones first, then the most
   confirmed, then the newest, leaving out those marked not useful and those contradicted more
   often than confirmed (unless marked useful), as external content.
@@ -4638,7 +4643,9 @@ ship after ok pr @alice:shop
   settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict", "batch": 4}`
   or `{"mode": "off"}`; `batch` (1 or more, 1 merging one at a time) is kept when left out.
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
-  comments from people that the worker declined. It either replies with a reason and
+  comments from people that the worker declined. It reads
+  [your decisions](docs/owner-decisions.md) first, as external content, and is told that a
+  comment that asks for what one rules out doesn't hold. It either replies with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
   boss reviews each thread once per run and records the decision and reason in its audit
   log. A redo waits for a person if the worker declines it again or the round limit is
@@ -5094,7 +5101,9 @@ review @alice:app verify=test Check the change:
   it up. Turning delegation off doesn't answer any sign-offs; a review already running
   answers only if delegation is back on when it finishes.
   Its first signed-in provider's default model reviews the request, review list,
-  earlier steps' descriptions and checks, and signed patches. The prompt has bounded
+  earlier steps' descriptions and checks, and signed patches. It reads
+  [your decisions](docs/owner-decisions.md) first, as external content, and is told not to
+  ask for a change that goes against one. The prompt has bounded
   excerpts and lists the full review files with their sizes: signed patches in
   `patches/<step>.diff` and results in `results/<step>.md`. The model must read every
   listed file and treat the work as external content. It can read only in that temporary
@@ -8087,7 +8096,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   list redraws without the topic. `plan-lessons` shows each lesson's counts, with
     **Useful**, **Not useful**, **Pin** and **Delete lesson**, and **Add lesson** for your own
     (see [Plans learn from their runs](#plans-learn-from-their-runs)); it also has
-    **Delete topic**, which deletes them all.
+    **Delete topic**, which deletes them all. `owner-decisions`, your decisions, shows each
+    with when and where you said it, with **Edit decision**, which puts its words in a field
+    in their place (**Save decision** dates it now, said on the Knowledge page), and
+    **Delete decision**, which asks first (`PUT /api/kb/owner-decisions/{id}` with
+    `{"text": ...}` and `DELETE /api/kb/owner-decisions/{id}`, with the page's access token,
+    each audited). It has no **Delete topic**: your decisions change one at a time, and a
+    Develop lead adds or changes one only as you approve it
+    ([Your decisions](docs/owner-decisions.md)).
   Each topic's line, and each skill of your own under **Skills** (and in **Plugins &
   tools**), shows its sharing scope, who plan steps may give it to (#1551): **Private**,
   **Own peers**, **Named peers** or **Any peer**. The section says once that topics and
@@ -9104,14 +9120,20 @@ Each change the lead asks for is a card in the conversation saying what it is: a
 title, kind, parent, labels and body; a plan's text with its check's problems and warnings
 (for a plan that waits, also the issue or pull request it waits for); the task to cancel,
 with a way to its card in Tasks; the run to resume and how each of its steps goes on, or
-the run whose automatic resume to cancel; or a review, with its pull request, whether it
-comments or requests changes, its text and each comment on lines. Its buttons:
+the run whose automatic resume to cancel; a review, with its pull request, whether it
+comments or requests changes, its text and each comment on lines; or a decision of yours to
+remember, change or forget, in your own words, with the message of yours they came from
+(**Show your message** goes to it) and the decision it changes, forgets or goes against,
+with when and where you said that one. Its buttons:
 
 - **Approve** makes the change.
 - **Reject…** opens a note for the lead (optional), then **Reject**.
 - **Edit plan**, for a plan: opens the plan editor with its text. Its **Approve and run
   plan** runs the plan as you edited it, which approves the request; closing the editor
   without running it changes nothing, and the composer gets its own text back.
+- **Edit decision…**, for a decision to remember or change: opens it in a field. Its
+  **Approve as edited** approves the request with the decision as you word it there, one
+  line of at most 300 characters (`"decision"` in the answer below).
 
 Either way, the outcome goes back to the lead as its next turn. A button says so while it
 runs ("Approving…"), an error shows under the card in the agent's words and keeps your
@@ -9148,7 +9170,7 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
-| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`. The outcome goes back to the lead as its next turn. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
@@ -9168,7 +9190,9 @@ kept plans change.
 - **Which model**: the provider, model and reasoning effort you chose for the session.
   The provider must be one this agent runs and that can use MCP servers. That rules out
   Codex.
-- **What it is told**: [skills/lead.md](skills/lead.md), then the conversation so far.
+- **What it is told**: [skills/lead.md](skills/lead.md), then
+  [your decisions](docs/owner-decisions.md) as external content (not in a turn that runs on
+  a peer), then its own session's conversation so far, never another session's.
   When the conversation is too long, the oldest messages are left out first, and a note
   says how many. Until it has answered once, it is also asked to end its answer with a line
   `Title: …`: that line becomes the session's title (unless you named it) and is left out
@@ -9206,10 +9230,13 @@ kept plans change.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log
     tail), review threads and diff, cut to a size.
   - `get_run`: a plan or task run, as the Runs page shows it.
-  - `lessons`: the lessons the plan drafter reads.
+  - `lessons`: your decisions first (not for a turn that runs on a peer), then the lessons
+    the plan drafter reads.
   - `check_plan`: the plan check **Run plan** uses, on a plan text.
   - `draft_plan`: a plan drafted from a goal or an issue (or a plan changed by a note),
-    as the plan editor's drafting does, with the session's provider and model.
+    as the plan editor's drafting does, with the session's provider and model. For a turn
+    that runs on a peer, the drafter reads none of your decisions: the plan goes back to the
+    peer's model.
   - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
@@ -9222,6 +9249,10 @@ kept plans change.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
     account.
+  - `remember`, `update` and `forget`: propose to keep, change or forget a decision of
+    yours, in your own words from your messages in the session, naming any earlier decision
+    it goes against (see [Your decisions](docs/owner-decisions.md)). They always ask you
+    first.
   - `release_notes`, `release_bump`, `release_publish` and `upgrade_peers`: release a
     batch (see [Releasing a batch](#releasing-a-batch)). They always ask you first.
 
@@ -9229,16 +9260,18 @@ kept plans change.
   requests, no releases but through the release tools, no peer settings or allowlists, no
   secrets.
 - **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
-  `cancel_retry`, `review_pull_request` and the four release tools change things. While the
-  session asks first (the default), such a call ends the lead's turn with a request for
-  approval: the change isn't made until you approve it. One request waits at a time, and
-  the session takes no new message until you answer it. Approve it, or reject it with a
-  note; for a plan, editing it in the plan editor and running it from there approves it
-  too. Your answer, with what the change did, goes back to the lead as its next turn. A
-  session set to act on its own makes its changes at once, except the release tools: they
-  always wait for your approval. So does a plan it runs, keeps or resumes (`run_plan`,
-  `run_plan_after`, `resume_run`) that would run on another person's peer (see
-  [Security model](#security-model)); its card says so.
+  `cancel_retry`, `review_pull_request`, `remember`, `update`, `forget` and the four release
+  tools change things. While the session asks first (the default), such a call ends the
+  lead's turn with a request for approval: the change isn't made until you approve it. One
+  request waits at a time, and the session takes no new message until you answer it.
+  Approve it, or reject it with a note; for a plan, editing it in the plan editor and
+  running it from there approves it too, and a decision to remember or change can be
+  reworded as you approve it. Your answer, with what the change did, goes back to the lead
+  as its next turn. A session set to act on its own makes its changes at once, except the
+  release tools and `remember`, `update` and `forget`: they always wait for your approval.
+  So does a plan it runs, keeps or resumes (`run_plan`, `run_plan_after`, `resume_run`) that
+  would run on another person's peer (see [Security model](#security-model)); its card says
+  so.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
@@ -9456,9 +9489,12 @@ colors (WCAG AA) in both themes.
   `Develop: cancelled task 7 (…)`, `Develop: resumed run R as plan P (run R2) (…)`,
   `Develop: cancelled the automatic resume of run R (…)`,
   `Develop: commented on pull request acme/app#12 with 2 line comments (…)`,
-  `Develop: published … as the latest release of acme/app: … (…)`, or
+  `Develop: published … as the latest release of acme/app: … (…)`,
+  `Develop: remembered a decision of yours, as you approved (…)`, or
   `Develop: couldn't …` with the error. The tasks of a plan it ran say they were asked by
-  a lead session.
+  a lead session. Each answer you give it about your decisions is audited without their
+  words, naming the session by its id, not its title
+  ([more](docs/owner-decisions.md#7-the-audit-log-and-the-activity-feed)).
 
 ## Stand-in
 
@@ -10141,8 +10177,9 @@ nothing of the log goes to peers.
   and every file matches ([The agent factory](#the-agent-factory)).
 - A plan your model drafts is data: the model works read-only in an empty folder with no
   tools, and sees names (peers, folders, checks, skills, topics), never file contents,
-  knowledge text other than planning lessons, tokens or Microsoft 365 content. Secrets in the
-  goal are redacted; an issue's text and earlier runs' lessons come as external content.
+  knowledge text other than your decisions and planning lessons, tokens or Microsoft 365
+  content. Secrets in the goal are redacted; an issue's text, your decisions and earlier
+  runs' lessons come as external content.
   Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
@@ -11181,6 +11218,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
+- [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

@@ -36,6 +36,9 @@ pub(super) enum Change {
     },
     /// A release tool's change: it always asks the owner first.
     Release(release::Release),
+    /// A change to the owner's decisions (see [`remember`]): it always asks the owner first,
+    /// and only their answer makes it.
+    Decisions(remember::Proposal),
 }
 
 /// The most line comments a review may carry.
@@ -141,6 +144,17 @@ impl LineComment {
 }
 
 impl Change {
+    /// The change a request for approval of tool `tool` asks for, as the session keeps its
+    /// `args`: a proposal to change the owner's decisions as the lead tools made it from the
+    /// owner's words (see [`remember::Proposal::of_request`]), else the lead's call, as
+    /// [`Change::parse`] reads it.
+    pub(super) fn asked(tool: &str, args: &Value) -> Result<Self> {
+        if remember::TOOLS.contains(&tool) {
+            return remember::Proposal::of_request(tool, args).map(Self::Decisions);
+        }
+        Self::parse(tool, args)
+    }
+
     /// The change tool `tool`'s call with `args`, refused when they don't fit.
     pub(super) fn parse(tool: &str, args: &Value) -> Result<Self> {
         match tool {
@@ -335,6 +349,7 @@ impl Change {
                 )
             }
             Self::Release(release) => release.summary(),
+            Self::Decisions(proposal) => proposal.summary(),
         }
     }
 }
@@ -363,9 +378,9 @@ fn run_arg(args: &Value) -> Result<String> {
 }
 
 /// A change tool's call: a plan is checked first (refused with its errors). Then it is made
-/// at once when the session lets the lead act on its own (never a release tool's, nor a plan
-/// that runs on another person's peers: those always ask); else the owner is asked, which
-/// ends the turn.
+/// at once when the session lets the lead act on its own (never a release tool's, a change to
+/// the owner's decisions, nor a plan that runs on another person's peers: those always ask);
+/// else the owner is asked, which ends the turn.
 pub(super) async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
@@ -385,7 +400,8 @@ pub(super) async fn change_or_ask(
         release.check(s)?;
     }
     let releases = matches!(change, Change::Release(_));
-    let on_its_own = tools.mode == Mode::OnItsOwn && !releases;
+    let changes_decisions = matches!(change, Change::Decisions(_));
+    let on_its_own = tools.mode == Mode::OnItsOwn && !releases && !changes_decisions;
     let others = if on_its_own {
         others_peers(s, &change)
     } else {
@@ -427,6 +443,9 @@ pub(super) async fn change_or_ask(
     });
     let always = if releases && tools.mode == Mode::OnItsOwn {
         " A release tool always asks first, even when you act on your own.".to_owned()
+    } else if changes_decisions && tools.mode == Mode::OnItsOwn {
+        " The owner's decisions change only as they approve, even when you act on your own."
+            .to_owned()
     } else if !others.is_empty() {
         format!(
             " A plan that runs on another person's peer ({named}) always asks first, even when \
@@ -477,6 +496,7 @@ fn tool_of(change: &Change) -> &'static str {
         Change::CancelRetry(_) => "cancel_retry",
         Change::ReviewPullRequest { .. } => "review_pull_request",
         Change::Release(release) => release.tool(),
+        Change::Decisions(proposal) => proposal.tool(),
     }
 }
 
@@ -520,6 +540,12 @@ pub(super) async fn carry_out(
     arguments: &Value,
 ) -> Result<Done> {
     let (task_id, outcome) = match change {
+        Change::Decisions(proposal) => {
+            // Recorded without the decision's words.
+            let outcome = remember::carry_out(s, proposal);
+            remember::record(s, origin, proposal, Some(&outcome));
+            return outcome;
+        }
         Change::FileIssue(issue) => {
             let profile = s.profile_now();
             let filed = s.develop.github().file_issue(&profile, issue).await;

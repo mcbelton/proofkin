@@ -34,6 +34,9 @@ Privacy wins where the rules meet:
 - **A topic you mark personal is `private`** until you give it another scope. It stays marked
   personal, so [delegated knowledge approvals](#5-delegated-knowledge-approvals) never cover
   it. Unmarking it leaves it private until you choose another scope.
+- **Your decisions are `private`**: the topic `owner-decisions`, which changes only as you say,
+  is private and marked personal however it was made, until you give it another scope
+  ([Your decisions](owner-decisions.md#3-it-is-private)).
 - **A topic made from Microsoft 365 content without label information is `private`**: one
   whose mark names no labels, or names `unknown` (content Work IQ gave no label information
   for). That holds for one from before scopes too. It stays private until you give it a scope
@@ -59,7 +62,9 @@ labels still apply on top. Open a topic or a skill of yours to change it under *
   under the form, in the agent's words, keeping your choice; **Cancel** puts back what is saved.
 
 A built-in or plugin skill has no **Sharing** form: its dialog says it goes with every plan step
-that names it.
+that names it. The topic `owner-decisions` lists your decisions, each with **Edit decision** and
+**Delete decision**, and has no **Delete topic**
+([Your decisions](owner-decisions.md#5-on-the-knowledge-page)).
 
 The page uses `GET` and `PUT /api/scopes/topics/{topic}` and `/api/scopes/skills/{name}`:
 
@@ -269,7 +274,8 @@ Scopes decide what a plan step's prompt takes to a peer. They don't apply to:
 
 - a [digital worker's memory](../README.md#digital-workers)
   (`proofkin worker memory --context`): the topics you copy to it go in front of the tasks it
-  serves, within their Microsoft 365 labels;
+  serves, within their Microsoft 365 labels. It refuses [your decisions](owner-decisions.md)
+  while they are private;
 - the [stand-in](stand-in.md)'s topics, which follow the stand-in's own settings and labels;
 - what a [team step](../README.md#team-steps-handing-work-down-a-level)'s lead does with its
   task: the lead gets your knowledge within its scope, or approved beyond it, as any step's peer

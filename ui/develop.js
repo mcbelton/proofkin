@@ -2,9 +2,11 @@
 // lead, a model that reads a repository's code and the board through the lead tools, answers,
 // and files issues, runs, resumes and keeps plans, cancels tasks and automatic resumes, and
 // reviews pull requests; while its session asks first, each change waits for the owner's
-// approval on a card in the conversation (Approve, Reject with a note, or Edit a plan in the
-// plan editor, whose Run approves it). Tasks shows the plans leads keep to run after an issue
-// or a pull request, under Waiting to start, each with Cancel. The sessions are listed beside
+// approval on a card in the conversation (Approve, Reject with a note, Edit a plan in the
+// plan editor, whose Run approves it, or Edit a decision to remember or change, approved as
+// the owner words it). A change to the owner's decisions (#1763) always asks, in their own
+// words. Tasks shows the plans leads keep to run after an issue or a pull request, under
+// Waiting to start, each with Cancel. The sessions are listed beside
 // the conversation (above it when it is narrow): New session, each session's title (renamed
 // in place), folder, last activity and whether its lead answers or waits for approval, with
 // Pin, Archive or Restore, and Delete with an Undo; a search over titles and messages; and
@@ -92,8 +94,11 @@ const DEVELOP_TOOLS = {
   cancel_retry: "Cancel an automatic resume", review_pull_request: "Review a pull request",
   release_notes: "Save the release's changes", release_bump: "Run the release plan",
   release_publish: "Publish a release", upgrade_peers: "Upgrade peers, then run the live checks",
+  remember: "Remember a decision of yours", update: "Change a decision of yours", forget: "Forget a decision of yours",
 };
 const DEVELOP_RELEASE_TOOLS = new Set(["release_notes", "release_bump", "release_publish", "upgrade_peers"]);
+// The tools that change the owner's decisions, from their own words: they always ask first.
+const DEVELOP_DECISION_TOOLS = new Set(["remember", "update", "forget"]);
 const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
 const DEVELOP_EVENTS = {
   pull_opened: "Pull request opened", ci_failed: "CI failed", ci_passed: "CI passed",
@@ -1123,8 +1128,81 @@ function developReleaseNodes(tool, args, waiting, head, id) {
   return nodes;
 }
 
+/** One of the owner's decisions as a request names it, by its line in owner-decisions ("- {text}
+ * ({date} UTC, {said})"): its words, when it was said (ms) and where. A line that isn't one is
+ * all words, with no date. */
+function developDecisionLine(line) {
+  const text = String(line ?? "");
+  const found = /^- (.+) \((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC, (.+)\)$/.exec(text.trimEnd());
+  const at = found ? Date.parse(`${found[2].replace(" ", "T")}Z`) : NaN;
+  return Number.isFinite(at) ? { text: found[1], at, said: found[3] } : { text, at: null, said: "" };
+}
+
+/** What a request to remember, change or forget a decision of the owner's holds: the decision
+ * in the owner's words with the message of theirs they came from (and a way to it), the decision
+ * it changes or forgets and any earlier one it goes against, each with when and where it was
+ * said; and that it always asks. Every word is set as text. */
+function developDecisionNodes(tool, args, session) {
+  const facts = [];
+  const fact = (term, nodes) => facts.push(el("dt", { text: term }), el("dd", {}, ...nodes));
+  const decided = (line) => {
+    const decision = developDecisionLine(line);
+    return [el("div", { class: "develop-decision", text: decision.text }),
+      decision.at === null ? null : el("div", { class: "muted small" },
+        "Said ", el("time", { text: stamp(decision.at) }), `, ${decision.said}`)];
+  };
+  const at = args.said_ms;
+  const shown = Number.isFinite(at) && (session.messages ?? []).some((m) => m.role === "owner" && m.at_ms === at);
+  const owners = (words) => [el("div", { class: "develop-decision", text: words ?? "" }),
+    Number.isFinite(at) ? el("div", { class: "muted small" }, "In your message of ", el("time", { text: stamp(at) }),
+      shown ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => developShowSaid(at) }, "Show your message")] : null)
+      : null];
+  fact("Decision", tool === "remember" ? owners(args.decision) : decided(args.decision));
+  if (tool === "update") fact("Change it to", owners(args.to));
+  if (tool === "forget") fact("You said", owners(args.because));
+  if (args.contradicts) fact("Goes against", decided(args.contradicts));
+  return [el("dl", { class: "develop-facts" }, ...facts),
+    el("p", { class: "muted small", text: "Your decisions change only as you approve, even in a session that acts on its own. Edit or delete them any time in Knowledge › owner-decisions." })];
+}
+
+/** Shows the open session's message of the owner's written at `at` (ms), and focuses it: where
+ * a request's words came from. */
+function developShowSaid(at) {
+  const messages = developState.open?.messages ?? [];
+  const keys = developKeys(messages);
+  const i = messages.map((m) => m.role === "owner" && m.at_ms === at).lastIndexOf(true);
+  const node = i < 0 ? null : [...$("#develop-feed").children].find((c) => c.getAttribute("data-key") === keys[i]);
+  if (!node) return;
+  node.setAttribute("tabindex", "-1");
+  node.scrollIntoView?.({ block: "center" });
+  node.focus();
+}
+
+/** For a request to remember or change a decision (`words`: the decision as the lead proposed
+ * it), Edit decision… and the form it opens: the decision in a field, to approve as the owner
+ * words it. */
+function developRewordNodes(head, tool, words) {
+  const open = el("button", {
+    type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reword`,
+  }, "Edit decision…");
+  const input = el("input", {
+    type: "text", id: `${head}-decision`, maxlength: "300", autocomplete: "off",
+    "aria-describedby": `${head}-decision-hint ${head}-error`,
+  });
+  input.value = words;
+  const cancel = el("button", { type: "button", class: "btn small" }, "Cancel");
+  const send = el("button", { type: "submit", class: "btn small primary" }, "Approve as edited");
+  const form = el("form", { class: "develop-reword", id: `${head}-reword`, novalidate: true, hidden: true },
+    el("label", { for: `${head}-decision` }, tool === "update" ? "Change it to" : "Decision"),
+    input,
+    el("p", { class: "muted small", id: `${head}-decision-hint`, text: "One line in your own words, up to 300 characters. Approving keeps the decision as you write it here." }),
+    el("div", { class: "develop-actions" }, cancel, send));
+  return { open, input, cancel, send, form };
+}
+
 /** A change the lead asks for: what it is, then Approve, Reject (with a note) and, for a
- * plan, Edit; once answered, what was decided. */
+ * plan, Edit plan, or for a decision to remember or change, Edit decision; once answered, what
+ * was decided. */
 function developApprovalNode(approval, session) {
   const id = approval.id;
   const head = `develop-approval-${id}`;
@@ -1183,6 +1261,8 @@ function developApprovalNode(approval, session) {
     what.push(el("p", { class: "muted small", text: "Posted through this profile's GitHub account. A lead never approves or merges a pull request." }));
   } else if (DEVELOP_RELEASE_TOOLS.has(approval.tool)) {
     what.push(...developReleaseNodes(approval.tool, args, waiting, head, id));
+  } else if (DEVELOP_DECISION_TOOLS.has(approval.tool)) {
+    what.push(...developDecisionNodes(approval.tool, args, session));
   }
   if (approval.why) what.push(el("p", { class: "muted small", text: approval.why }));
   const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
@@ -1207,6 +1287,8 @@ function developApprovalNode(approval, session) {
   const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
   const edit = approval.tool === "run_plan"
     ? el("button", { type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
+  const words = approval.tool === "remember" ? args.decision : approval.tool === "update" ? args.to : null;
+  const reword = typeof words === "string" ? developRewordNodes(head, approval.tool, words) : null;
   const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
   const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
   const sendReject = el("button", { type: "button", class: "btn small primary" }, "Reject");
@@ -1215,22 +1297,54 @@ function developApprovalNode(approval, session) {
     note,
     el("p", { class: "muted small", id: `${head}-note-hint`, text: "It goes to the lead as its next message: say what to change, or why not." }),
     el("div", { class: "develop-actions" }, cancelReject, sendReject));
-  const buttons = [approve, reject, edit, cancelReject, sendReject].filter(Boolean);
-  const parts = { error, approve, sendReject, buttons };
-  approve.addEventListener("click", () => developDecide(approval, true, "", parts));
+  const buttons = [approve, reject, edit, cancelReject, sendReject, reword?.open, reword?.cancel, reword?.send].filter(Boolean);
+  // One form opens at a time: Reject…'s note, or Edit decision…'s field.
+  const forms = [[reject, rejectForm], ...(reword ? [[reword.open, reword.form]] : [])];
+  const unfold = (opener) => {
+    for (const [button, form] of forms) {
+      form.hidden = button !== opener;
+      button.setAttribute("aria-expanded", String(button === opener));
+    }
+  };
+  approve.addEventListener("click", () => developDecide(approval, { approve: true }, { error, pressed: approve, buttons }));
   reject.addEventListener("click", () => {
-    rejectForm.hidden = false;
-    reject.setAttribute("aria-expanded", "true");
+    unfold(reject);
     note.focus();
   });
   cancelReject.addEventListener("click", () => {
-    rejectForm.hidden = true;
-    reject.setAttribute("aria-expanded", "false");
+    unfold(null);
     reject.focus();
   });
-  sendReject.addEventListener("click", () => developDecide(approval, false, note.value.trim(), parts));
+  sendReject.addEventListener("click", () =>
+    developDecide(approval, { approve: false, note: note.value.trim() }, { error, pressed: sendReject, buttons }));
   edit?.addEventListener("click", () => developEdit(approval, edit));
-  card.append(rejectForm, error, el("div", { class: "develop-actions" }, reject, edit, approve));
+  reword?.open.addEventListener("click", () => {
+    unfold(reword.open);
+    reword.input.focus();
+  });
+  reword?.cancel.addEventListener("click", () => {
+    // The page's own refusal of an empty decision goes with its field.
+    if (reword.input.hasAttribute("aria-invalid")) error.textContent = "";
+    reword.input.removeAttribute("aria-invalid");
+    unfold(null);
+    reword.open.focus();
+  });
+  reword?.form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const text = reword.input.value.trim();
+    if (!text) {
+      error.textContent = "Write the decision in a few words first.";
+      reword.input.setAttribute("aria-invalid", "true");
+      reword.input.focus();
+      return;
+    }
+    reword.input.removeAttribute("aria-invalid");
+    // Approved as the lead proposed it when the owner changed nothing.
+    const decision = text === words.trim() ? null : reword.input.value;
+    await developDecide(approval, { approve: true, decision }, { error, pressed: reword.send, buttons });
+  });
+  card.append(rejectForm, ...(reword ? [reword.form] : []), error,
+    el("div", { class: "develop-actions" }, reject, edit, reword?.open, approve));
   return card;
 }
 
@@ -1312,21 +1426,27 @@ function developImagesQuery(query) {
   return target && provider ? query({ target, provider, model: developState.picker?.selected().model }) : null;
 }
 
-/** Answers the lead's request: approves it (the change is made now) or rejects it, with the
- * owner's note. The answer is the lead's next turn. */
-async function developDecide(approval, approve, note, { error, approve: approveButton, sendReject, buttons }) {
+/** Answers the lead's request: approves it (the change is made now), with the decision it
+ * proposes as the owner reworded it (`decision`) if they did, or rejects it, with the owner's
+ * note. The answer is the lead's next turn. While it runs, `pressed` says so and `buttons`
+ * are disabled; a refusal shows in `error`. */
+async function developDecide(approval, { approve, note = "", decision = null }, { error, pressed, buttons }) {
   if (developState.deciding) return;
   developState.deciding = approval.id;
   error.textContent = "";
   for (const b of buttons) b.disabled = true;
-  const pressed = approve ? approveButton : sendReject;
+  const label = pressed.textContent;
   pressed.textContent = approve ? "Approving…" : "Rejecting…";
+  const answer = !approve ? { approve: false, ...(note ? { note } : {}) }
+    : decision === null ? { approve: true } : { approve: true, decision };
   try {
     const res = await api(`/api/develop/approvals/${encodeURIComponent(approval.id)}`, {
-      method: "POST", body: JSON.stringify(approve ? { approve: true } : { approve: false, ...(note ? { note } : {}) }),
+      method: "POST", body: JSON.stringify(answer),
     });
     developState.deciding = null;
-    toast(approve ? "Approved: the lead is told what came of it" : "Rejected: the lead is told, with your note");
+    toast(!approve ? "Rejected: the lead is told, with your note"
+      : decision === null ? "Approved: the lead is told what came of it"
+        : "Approved as you edited it: the lead is told what came of it");
     developShow(res.session);
     if (res.next_turn) $("#develop-error").textContent = `The lead couldn't answer: ${res.next_turn}`;
     $("#develop-input").focus();
@@ -1334,7 +1454,7 @@ async function developDecide(approval, approve, note, { error, approve: approveB
     developState.deciding = null;
     error.textContent = err.message;
     for (const b of buttons) b.disabled = false;
-    pressed.textContent = approve ? "Approve" : "Reject";
+    pressed.textContent = label;
     pressed.focus();
   }
 }

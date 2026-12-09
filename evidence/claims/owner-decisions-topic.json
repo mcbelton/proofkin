@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-DECISIONS-PRIVATE",
+      "area": "knowledge",
+      "claim": "The owner's decisions (the owner-decisions topic: readable Markdown, a decision a line with its date and where it was said) are in the private scope of #1551 however the topic was made, one put in the knowledge base's folder by hand too, which no sharing record names: private and marked personal until the owner gives the topic another scope on the Knowledge page. No peer's prompt has them, not the owner's own peer's nor another person's, whether a step names them in context= or takes every topic with context=all: the step runs without them, and its card names them by name, size and hash, never their text. A lead turn that runs on a peer reads none of them, in its prompt or from its lessons tool, and the plan drafter's prompt has none for a plan that goes back to a model on a peer, whatever goal it gives; a digital worker's memory refuses them while they are private, copying nothing.",
+      "tests": [
+        "agents::owner_decisions_never_reach_a_peers_prompt_even_with_context_all",
+        "lib::ui::develop::turns::a_lead_turn_on_a_peer_reads_none_of_the_owners_decisions",
+        "lib::plan_draft::a_plan_drafted_for_a_peer_reads_none_of_the_owners_decisions",
+        "factory::a_workers_memory_copies_its_topics_with_their_marks_from_its_owner"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-PINNED",
+      "area": "knowledge",
+      "claim": "A line of the owner's decisions is read pinned first, inside the external-content envelope (#1213): in a new Develop session's lead prompt, after the lead's instructions and before the session and its conversation, when its turn runs on this agent; in what the lead's lessons tool answers, before the lessons, a pinned one too; and in the plan drafter's prompt, once, before the lessons from earlier runs. Nothing of another session's conversation comes with it (#1397).",
+      "tests": [
+        "lib::ui::develop::turns::a_decision_is_pinned_first_in_a_new_sessions_lead_prompt_and_the_drafters"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-JUDGMENT",
+      "area": "knowledge",
+      "claim": "The boss's delegated judgment reads the owner's decisions pinned first, inside the external-content envelope, with what to do with them: its review of a sign-off before the review files and the excerpts of the work, and its review of declined pull request comments before the plan task, the threads and the diff.",
+      "tests": [
+        "lib::signoff::the_delegated_reviews_read_the_owners_decisions_pinned_first"
+      ]
+    }
+  ]
+}

@@ -31,9 +31,10 @@ use chrono::{DateTime, Utc};
 use crate::evidence::{ContextUse, sha256_hex};
 use crate::factory::blueprint::MAX_RETENTION_DAYS;
 pub use crate::factory::blueprint::Memory;
+use crate::knowledge::scope::Scope;
 use crate::knowledge::{
-    KnowledgeBase, MAX_CONTEXT_CHARS, check_topics, front_matter, labels_of_mark, parse_mark,
-    union_labels, with_mark,
+    KnowledgeBase, MAX_CONTEXT_CHARS, check_topics, decisions, front_matter, labels_of_mark,
+    parse_mark, union_labels, with_mark,
 };
 use crate::profile::{Profile, name_ok};
 
@@ -774,8 +775,9 @@ pub fn prune_lessons(text: &str, now: DateTime<Utc>, retention_days: u32) -> (St
 
 /// Sets digital worker `worker`'s memory to `settings`: its context topics checked as a
 /// step's `context=` is, then copied with their marks from its owner's knowledge into its
-/// own (its lessons topic is its own, and may be one of them). Returns the topics copied.
-/// It takes effect when the worker next starts.
+/// own (its lessons topic is its own, and may be one of them). The owner's decisions are
+/// refused while they are private (see [`decisions`]), and as its lessons topic. Returns the
+/// topics copied. It takes effect when the worker next starts.
 pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> {
     let owner = worker.config.owner.clone().ok_or_else(|| {
         anyhow!(
@@ -787,6 +789,12 @@ pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> 
         && !name_ok(topic)
     {
         bail!("{topic:?} can't name a knowledge topic");
+    }
+    if settings.lessons.as_deref() == Some(decisions::TOPIC) {
+        bail!(
+            "{} holds {owner}'s decisions: name another topic for the worker's lessons",
+            decisions::TOPIC
+        );
     }
     if let Some(days) = settings.retention_days
         && (days == 0 || days > MAX_RETENTION_DAYS)
@@ -806,10 +814,27 @@ pub fn configure(worker: &mut Profile, settings: Memory) -> Result<Vec<String>> 
         .collect();
     let owners = worker.account_profile()?.knowledge();
     check_topics(&owners, &topics).with_context(|| format!("in {owner}'s knowledge"))?;
+    // A worker's memory puts its topics in front of every task it serves, whoever asks: the
+    // owner's decisions go into no peer's prompt while they are private (#1551).
+    if topics.iter().any(|t| t == decisions::TOPIC)
+        && owners.sharing(decisions::TOPIC)?.scope == Scope::Private
+    {
+        bail!(
+            "{} is private to {owner}: a worker's memory doesn't take it, as no plan step does \
+             (give it another sharing scope under Knowledge to share it)",
+            decisions::TOPIC
+        );
+    }
     let mine = worker.knowledge();
     for topic in &topics {
         let text = owners.read(topic)?;
-        mine.write(topic, &text, &format!("copied from {owner}'s knowledge"))?;
+        let source = format!("copied from {owner}'s knowledge");
+        if topic == decisions::TOPIC {
+            // Shared by the owner, as checked above: nothing else writes the topic whole.
+            decisions::copy(&mine, &text, &source)?;
+        } else {
+            mine.write(topic, &text, &source)?;
+        }
     }
     worker.config.memory = settings;
     worker.save()?;

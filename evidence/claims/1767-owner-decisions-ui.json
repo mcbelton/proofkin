@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-DECISIONS-UI-CARDS",
+      "area": "develop",
+      "claim": "On the Develop tab, a lead's request to remember, change or forget a decision of the owner's is a card saying what it is: the decision in the owner's words with the message of theirs those words came from (Show your message goes to it and focuses it, while the session has it), the decision it changes or forgets and any earlier one it goes against, each with when and where it was said, every word set as text, never as markup. It takes Approve and Reject… with a note, as any request, and to remember or change a decision, Edit decision…, a field with the decision, its label above and its hint below, whose Approve as edited approves the decision as the owner words it (as asked when they changed nothing). An empty decision is refused inline before anything is sent, a refusal shows in the agent's words keeping what was typed, the button says Approving… while it runs, and one form opens at a time.",
+      "tests": [
+        "ui::develop_decision_cards_show_the_owners_words_and_take_approve_edit_or_reject"
+      ]
+    },
+    {
+      "id": "OWNER-DECISIONS-UI-KNOWLEDGE",
+      "area": "knowledge",
+      "claim": "On the Knowledge page, owner-decisions lists each decision with when and where it was said, its words set as text, never as markup, and has no Delete topic; its Sharing says the decisions start private and marked personal, not that the owner marked them. Edit decision puts its words in a field in their place, its label above and its hint below: an empty one is refused inline, the agent's refusal shows in its words keeping what was typed, and Save decision saves it in its place, said now on the Knowledge page, through the audited route. Delete decision asks first, naming what is lost and what stays. A decision gone meanwhile is said inline, once the last one is deleted the list says how decisions are kept, and the text meets WCAG AA in both themes.",
+      "tests": [
+        "ui::the_knowledge_page_shows_the_owners_decisions_and_edits_or_deletes_them"
+      ]
+    }
+  ]
+}

@@ -14853,6 +14853,28 @@ fn develop_turn_cost_lines_say_the_models_multiplier_and_the_session_total() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Develop tab's cards of a lead's proposals to remember, change or forget a decision of
+/// the owner's (#1763): the decision in the owner's words with the message of theirs they came
+/// from (Show your message focuses it), the decision it changes or forgets and any earlier one
+/// it goes against, each with when and where it was said, every word set as text, never markup.
+/// Approve, Reject… with a note and, to remember or change one, Edit decision…, whose field
+/// approves the decision as the owner words it: an empty one is refused inline before anything
+/// is sent, the agent's refusal shows in its words keeping what was typed, and one form opens
+/// at a time (tests/develop_decisions.test.cjs, run in node).
+#[test]
+fn develop_decision_cards_show_the_owners_words_and_take_approve_edit_or_reject() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_decisions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop decision card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Plan step badges and chips name and color waits, with text contrast in both themes.
 /// Pull request cards show when the wait began and the last maintenance round's report, and
 /// list the review threads their rounds leave for a person (#1213); a model's activity shows
@@ -24615,6 +24637,123 @@ async fn plan_lessons_take_useful_not_useful_pins_and_new_lessons_only_with_the_
     agent.shutdown().await;
 }
 
+/// The owner's decisions on the Knowledge page (#1763): `GET /api/kb/owner-decisions` lists each
+/// line with its id; only with the access token, `PUT /api/kb/owner-decisions/{id}` changes a
+/// line's words in its place, said now on the Knowledge page with secrets redacted, and
+/// `DELETE` removes it, the other lines staying as they were. Each is audited without the
+/// decision's words. A bad body is refused with 400 in plain words, a decision that is gone
+/// with 404, and the page's Delete of the whole topic with 400: nothing else writes it.
+#[tokio::test]
+async fn the_owner_edits_or_deletes_a_decision_on_the_knowledge_page_audited() {
+    use proofkin::knowledge::decisions::{self, Decision};
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let kb = profile.knowledge();
+    let tuesdays = Decision::new("Release on Tuesdays only.", "in a Develop session", 1_000);
+    let heavy = Decision::new(
+        "Run heavy steps on #devboxes.",
+        "in a Develop session",
+        2_000,
+    );
+    decisions::add(&kb, &tuesdays).unwrap();
+    decisions::add(&kb, &heavy).unwrap();
+    let listed = |decision: &Decision| {
+        json!({
+            "id": decision.id(),
+            "text": decision.text,
+            "date": decision.date,
+            "said": decision.said,
+        })
+    };
+    let topic = "/api/kb/owner-decisions";
+    let shown = standin_call(port, &token, "GET", topic, Value::Null, 200).await;
+    assert_eq!(
+        shown["decisions"],
+        json!([listed(&tuesdays), listed(&heavy)])
+    );
+
+    let path = format!("{topic}/{}", tuesdays.id());
+    let before = kb.read(decisions::TOPIC).unwrap();
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let edit = json!({ "text": format!("Release on Wednesdays only, with token {secret}") });
+    let anonymous = call_ui(port, None, "PUT", &path, edit.clone()).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let anonymous = call_ui(port, None, "DELETE", &path, Value::Null).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let refused = [
+        (
+            json!({ "text": " \n " }),
+            "Write the decision in a few words first.",
+        ),
+        (
+            json!({ "text": "Release on\nWednesdays" }),
+            "A decision is one line of at most 300 characters.",
+        ),
+        (
+            json!({ "text": "x".repeat(301) }),
+            "A decision is one line of at most 300 characters.",
+        ),
+    ];
+    for (body, why) in refused {
+        let answer = standin_call(port, &token, "PUT", &path, body, 400).await;
+        assert_eq!(answer["error"], why);
+    }
+    let unknown = json!({ "text": "Release on Wednesdays.", "colour": "red" });
+    let answer = standin_call(port, &token, "PUT", &path, unknown, 400).await;
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.contains("colour"), "{answer}");
+    let whole = standin_call(port, &token, "DELETE", topic, Value::Null, 400).await;
+    let why = whole["error"].as_str().unwrap();
+    assert!(why.contains("change one line at a time"), "{whole}");
+    assert_eq!(kb.read(decisions::TOPIC).unwrap(), before);
+
+    let changed = standin_call(port, &token, "PUT", &path, edit, 200).await;
+    let now = &changed["decisions"];
+    assert_eq!(now.as_array().unwrap().len(), 2, "{changed}");
+    assert_eq!(
+        now[0]["text"],
+        "Release on Wednesdays only, with token [REDACTED:github-token]"
+    );
+    assert_eq!(now[0]["said"], "on the Knowledge page");
+    assert_eq!(now[0]["id"], changed["changed"]);
+    assert_eq!(now[1], listed(&heavy), "the other line stays as it was");
+    let gone = standin_call(port, &token, "PUT", &path, json!({ "text": "Any." }), 404).await;
+    assert_eq!(
+        gone["error"],
+        "That decision is no longer in owner-decisions."
+    );
+
+    let heavy_path = format!("{topic}/{}", heavy.id());
+    let deleted = standin_call(port, &token, "DELETE", &heavy_path, Value::Null, 200).await;
+    assert_eq!(deleted["removed"], heavy.id());
+    assert_eq!(deleted["decisions"], json!([now[0]]));
+    standin_call(port, &token, "DELETE", &heavy_path, Value::Null, 404).await;
+    let text = kb.read(decisions::TOPIC).unwrap();
+    assert!(
+        !text.contains(&secret) && !text.contains("devboxes"),
+        "{text}"
+    );
+
+    let audited: Vec<_> = AuditLog::read(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.peer, entry.origin))
+        .collect();
+    let did = |what: &str| {
+        let origin = format!(
+            "Knowledge: boss {what} one of their decisions (owner-decisions) on the Knowledge page"
+        );
+        ("boss".to_owned(), Some(origin))
+    };
+    assert_eq!(audited, [did("changed"), did("deleted")]);
+    let log = std::fs::read_to_string(profile.audit_path()).unwrap();
+    for words in ["Tuesdays", "Wednesdays", "devboxes"] {
+        assert!(!log.contains(words), "{log}");
+    }
+    agent.shutdown().await;
+}
+
 /// The plan-lessons dialog (tests/plan_lessons.test.cjs, on the page's own scripts against
 /// alice's web UI): each lesson shows where it came from, its counts and whether the drafter
 /// reads it, with Useful, Not useful and Pin as toggles named for the lesson that keep the
@@ -24665,6 +24804,72 @@ async fn plan_lessons_dialog_shows_counts_and_takes_feedback_pins_and_new_lesson
         .find(|row| row.text == "Keep checks small.")
         .unwrap();
     assert!(small.pinned && small.feedback.is_none(), "{text}");
+    agent.shutdown().await;
+}
+
+/// The owner's decisions on the Knowledge page (tests/owner_decisions.test.cjs, on the page's
+/// own scripts against the boss's web UI, #1763): owner-decisions lists each decision with when
+/// and where it was said, its words set as text, never markup, and has no Delete topic; its
+/// Sharing says the decisions start private and marked personal, not that the owner marked them.
+/// Edit decision puts its words in a field in their place, its label above and its hint below,
+/// refuses an empty one inline and shows the agent's refusal in its words keeping what was
+/// typed, then saves it in its place, said now on the Knowledge page; Delete decision asks
+/// first. A decision gone meanwhile is said inline, and once the last one is deleted the list
+/// says how decisions are kept. Each change goes through the audited routes, the topic staying;
+/// text meets WCAG AA in both themes.
+#[tokio::test]
+async fn the_knowledge_page_shows_the_owners_decisions_and_edits_or_deletes_them() {
+    use proofkin::knowledge::decisions::{self, Decision};
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let kb = profile.knowledge();
+    // 2026-12-01 09:00:00 UTC, in seconds since the Unix epoch.
+    let nine = 1_796_115_600;
+    for (text, said, at) in [
+        ("Release on Tuesdays only.", "in a Develop session", nine),
+        (
+            "Run heavy steps on #devboxes.",
+            "in a Develop session",
+            nine + 60,
+        ),
+        (
+            "Ship <b>only</b> after review & sign-off.",
+            "on the Knowledge page",
+            nine + 120,
+        ),
+    ] {
+        decisions::add(&kb, &Decision::new(text, said, at)).unwrap();
+    }
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/owner_decisions.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the owner's decisions tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    let text = kb.read(decisions::TOPIC).unwrap();
+    assert!(decisions::decisions(&text).is_empty(), "{text}");
+    let audited: Vec<_> = AuditLog::read(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.origin)
+        .collect();
+    let did = |what: &str| {
+        format!(
+            "Knowledge: boss {what} one of their decisions (owner-decisions) on the Knowledge page"
+        )
+    };
+    assert_eq!(
+        audited,
+        ["changed", "deleted", "deleted", "deleted"].map(did)
+    );
     agent.shutdown().await;
 }
 
