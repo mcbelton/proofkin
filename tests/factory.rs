@@ -1086,6 +1086,45 @@ fn a_workers_memory_copies_its_topics_with_their_marks_from_its_owner() {
         "{}",
         out.out
     );
+    // The owner's decisions are private: a worker's memory doesn't take them (#1551).
+    std::fs::write(
+        knowledge.join("owner-decisions.md"),
+        "# Owner decisions\n\n\
+         - Release on Tuesdays only. (2026-12-08 10:15:02 UTC, in a Develop session)\n",
+    )
+    .unwrap();
+    let out = memory(&["--context", "glossary,owner-decisions"]);
+    assert!(
+        !out.ok && out.out.contains("owner-decisions is private to alice"),
+        "{}",
+        out.out
+    );
+    assert!(!worker.join("knowledge").join("owner-decisions.md").exists());
+    let out = memory(&["--lessons", "owner-decisions"]);
+    assert!(
+        !out.ok && out.out.contains("owner-decisions holds alice's decisions"),
+        "{}",
+        out.out
+    );
+    // Once the owner shares them, it copies them as any topic.
+    proofkin::Profile::open_in(&home.path().join("profiles"), "alice")
+        .unwrap()
+        .knowledge()
+        .set_sharing(
+            "owner-decisions",
+            Some(proofkin::knowledge::scope::Scope::Own),
+            None,
+        )
+        .unwrap();
+    let out = memory(&["--context", "glossary,owner-decisions"]);
+    assert!(out.ok, "{}", out.out);
+    let copied =
+        std::fs::read_to_string(worker.join("knowledge").join("owner-decisions.md")).unwrap();
+    assert!(
+        copied.contains("copied from alice's knowledge")
+            && copied.contains("- Release on Tuesdays only. (2026-12-08 10:15:02 UTC"),
+        "{copied}"
+    );
     let out = home.proofkin(&["worker", "memory", "alice", "--lessons", "x"]);
     assert!(
         !out.ok && out.out.contains("'alice' isn't a digital worker"),

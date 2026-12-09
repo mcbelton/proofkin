@@ -327,7 +327,8 @@ pub(super) async fn import_workiq(
 
 /// A knowledge base topic: its text, its size in characters, its sharing scope (see
 /// [`crate::knowledge::scope`]; why not, if that can't be read) and the stand-in topics that
-/// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons.
+/// answer from it (see [`add_standin_users`]); plan-lessons also gets its lessons, and
+/// owner-decisions its decisions, each with its id (see [`super::decisions`]).
 pub(super) async fn kb_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,
@@ -340,6 +341,9 @@ pub(super) async fn kb_topic(
         )
     })?;
     let mut result = retro::topic_json(&topic, &text);
+    if topic == crate::knowledge::decisions::TOPIC {
+        result["decisions"] = super::decisions::listed(&text);
+    }
     result["chars"] = json!(text.chars().count());
     match kb.sharing(&topic) {
         Ok(sharing) => result["sharing"] = json!(sharing),
@@ -350,7 +354,8 @@ pub(super) async fn kb_topic(
 }
 
 /// Deletes the knowledge base topic `topic`, as `proofkin kb remove` does, and answers the
-/// stand-in topics that answered from it (see [`add_standin_users`]).
+/// stand-in topics that answered from it (see [`add_standin_users`]). Refused for the owner's
+/// decisions, which change one line at a time (see [`super::decisions`]).
 pub(super) async fn delete_topic(
     State(s): State<AppState>,
     Path(topic): Path<String>,

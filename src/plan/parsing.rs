@@ -1192,6 +1192,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     "save" => {
                         validate_name(value)
                             .map_err(|_| anyhow!("save= needs a topic name, got {value:?}"))?;
+                        crate::knowledge::check_writable(value)
+                            .map_err(|e| anyhow!("save= can't write it: {e:#}"))?;
                         save = Some(value.to_owned());
                     }
                     "agent" if target == Target::Workiq => {

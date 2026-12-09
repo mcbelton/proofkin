@@ -108,6 +108,7 @@ impl Release {
                 crate::profile::validate_name(&topic).map_err(|_| {
                     anyhow!("give the topic as a knowledge topic's name, as in {TOPIC}")
                 })?;
+                crate::knowledge::check_writable(&topic)?;
                 Ok(Self::Notes {
                     repo: repo_arg(args)?.map(str::to_owned),
                     since,

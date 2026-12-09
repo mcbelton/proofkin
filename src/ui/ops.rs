@@ -263,16 +263,19 @@ pub(super) async fn draft_plan_route(
 ) -> Result<Json<crate::plan_draft::Drafted>, ApiError> {
     let ask = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let by = factory::owner(&s);
-    draft_plan(&s, ask, &by).await.map(Json)
+    draft_plan(&s, ask, &by, false).await.map(Json)
 }
 
 /// The plan `ask` asks for, which `by` asked for: drafted by the profile's own model (see
 /// [`crate::plan_draft`]), checked as Run plan checks it, and recorded in the activity and
-/// the audit. Its progress goes out as `plan-draft` events. It runs nothing.
+/// the audit. Its progress goes out as `plan-draft` events. It runs nothing. With `for_peer`,
+/// the plan goes back to a model on a peer, so the drafter reads none of the owner's decisions
+/// (see [`crate::plan_draft::Request::for_peer`]).
 pub(super) async fn draft_plan(
     s: &Shared,
     ask: crate::plan_draft::Ask,
     by: &str,
+    for_peer: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
     use crate::plan_draft;
     let started = SystemTime::now();
@@ -325,6 +328,7 @@ pub(super) async fn draft_plan(
         model,
         &plan_draft::Request {
             project,
+            for_peer,
             ..ask.request(issue)
         },
         &available,

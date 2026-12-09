@@ -403,11 +403,16 @@ pub(in crate::ui) struct DecideBody {
     pub(super) approve: bool,
     #[serde(default)]
     pub(super) note: Option<String>,
+    /// The owner's own wording of the decision the lead proposed to remember or update (see
+    /// [`remember`]), which they approve as they reworded it.
+    #[serde(default)]
+    pub(super) decision: Option<String>,
 }
 
 /// `POST /api/develop/approvals/{id}`: the owner approves the change the lead asked for (it
-/// is made now) or rejects it, with a note if they like. What came of it is the lead's next
-/// turn.
+/// is made now) or rejects it, with a note if they like. A decision the lead proposed to
+/// remember or update may be approved as the owner rewords it (`decision`). What came of it is
+/// the lead's next turn.
 pub(in crate::ui) async fn approve(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -417,10 +422,18 @@ pub(in crate::ui) async fn approve(
         .map(|note| develop::check_message(&note))
         .transpose()
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let answer = if body.approve {
-        Answer::Approve(note)
-    } else {
-        Answer::Reject(note)
+    let answer = match (body.approve, body.decision) {
+        (true, Some(decision)) => Answer::Reworded {
+            decision: decisions::checked(&decision).map_err(bad_request)?,
+            note,
+        },
+        (false, Some(_)) => {
+            return Err(bad_request(
+                "a decision is reworded only to approve it: leave it out to reject the request",
+            ));
+        }
+        (true, None) => Answer::Approve(note),
+        (false, None) => Answer::Reject(note),
     };
     decide(&s, &id, answer).await.map(Json)
 }
@@ -431,6 +444,11 @@ pub(in crate::ui) enum Answer {
     Reject(Option<String>),
     /// They changed the plan the lead asked to run in the plan editor, and ran it from there.
     Edited(String),
+    /// They reworded the decision the lead proposed to remember or update, and approved it.
+    Reworded {
+        decision: String,
+        note: Option<String>,
+    },
 }
 
 /// Answers the lead's request `id`: makes the change if the owner approves, records the
@@ -466,15 +484,18 @@ pub(in crate::ui) async fn decide(
     let origin = Origin::of(&session);
     let asked = &approval.summary;
     let (state, note, made, result, text) = match answer {
-        Answer::Reject(note) => (
-            Decision::Rejected,
-            note,
-            None,
-            Value::Null,
-            format!("I rejected your request to {asked}."),
-        ),
+        Answer::Reject(note) => {
+            remember::rejected(s, &origin, &approval);
+            (
+                Decision::Rejected,
+                note,
+                None,
+                Value::Null,
+                format!("I rejected your request to {asked}."),
+            )
+        }
         Answer::Approve(note) => {
-            let outcome = match Change::parse(&approval.tool, &approval.arguments) {
+            let outcome = match Change::asked(&approval.tool, &approval.arguments) {
                 Ok(change) => carry_out(s, &origin, &change, &approval.arguments).await,
                 Err(e) => Err(e),
             };
@@ -494,6 +515,43 @@ pub(in crate::ui) async fn decide(
                     Value::Null,
                     format!(
                         "I approved your request to {asked}, but it failed: {}",
+                        crate::redact::redact(&format!("{e:#}")).0
+                    ),
+                ),
+            }
+        }
+        Answer::Reworded { decision, note } => {
+            let proposal = remember::Proposal::of_request(&approval.tool, &approval.arguments)
+                .ok()
+                .and_then(|proposal| proposal.reworded(&decision))
+                .ok_or_else(|| {
+                    bad_request(
+                        "only a decision the lead proposes to remember or update can be \
+                         reworded: approve or reject this request",
+                    )
+                })?;
+            let arguments = proposal.stored();
+            let change = Change::Decisions(proposal);
+            let outcome = carry_out(s, &origin, &change, &arguments).await;
+            let made = made_call(&approval.tool, &arguments, &outcome);
+            let reworded = format!(
+                "I reworded the decision as \"{decision}\" and approved your request to {asked}"
+            );
+            match outcome {
+                Ok(done) => (
+                    Decision::Approved,
+                    note,
+                    Some(made),
+                    done.result,
+                    format!("{reworded}: {}.", done.text),
+                ),
+                Err(e) => (
+                    Decision::Approved,
+                    note,
+                    Some(made),
+                    Value::Null,
+                    format!(
+                        "{reworded}, but it failed: {}",
                         crate::redact::redact(&format!("{e:#}")).0
                     ),
                 ),

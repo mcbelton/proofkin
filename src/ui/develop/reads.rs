@@ -1,4 +1,5 @@
-//! The read tools on this agent: `state`, `get_plan`, `get_run` and `lessons`.
+//! The read tools on this agent: `state`, `get_plan`, `get_run` and `lessons` (with the
+//! owner's decisions pinned first, for a turn on this agent).
 
 use super::*;
 use crate::plan::{Wait, WaitOn};
@@ -516,14 +517,31 @@ pub(super) fn get_run(s: &Shared, args: &Value) -> Result<Value> {
     }))
 }
 
-/// The `lessons` tool: the lessons earlier runs taught, as the plan drafter reads them.
-pub(super) fn lessons(profile: &Profile) -> Value {
-    let lines = crate::retro::drafter_lines(&profile.knowledge());
-    if lines.is_empty() {
-        Value::String("There are no lessons from earlier runs yet.".to_owned())
+/// The `lessons` tool: the owner's decisions pinned first, then the lessons earlier runs
+/// taught, as the plan drafter reads them both. A turn that runs on a peer (`here` false) gets
+/// the lessons only: the owner's decisions are private (see [`decisions`]).
+pub(super) fn lessons(profile: &Profile, here: bool) -> Value {
+    let kb = profile.knowledge();
+    let lines = crate::retro::drafter_lines(&kb);
+    let lessons = if lines.is_empty() {
+        "There are no lessons from earlier runs yet.".to_owned()
     } else {
-        Value::String(lines.join("\n"))
+        lines.join("\n")
+    };
+    let decided = if here {
+        decisions::lines(&kb)
+    } else {
+        Vec::new()
+    };
+    if decided.is_empty() {
+        return Value::String(lessons);
     }
+    Value::String(format!(
+        "The owner's decisions, pinned first. {}\n{}\n\nLessons from earlier runs, as the plan \
+         drafter reads them:\n{lessons}",
+        develop::DECISIONS,
+        decided.join("\n")
+    ))
 }
 
 #[cfg(test)]

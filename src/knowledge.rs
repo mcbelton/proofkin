@@ -38,6 +38,11 @@
 //!
 //! Each topic has a sharing scope (see [`scope`]): a step's `context=` puts it in the prompt
 //! of the peer that runs the step only within it ([`KnowledgeBase::step_context`]).
+//!
+//! The owner's decisions are a topic of their own (see [`decisions`]), private however it was
+//! made until its owner gives it another scope: the boss's own models read it, no peer's prompt
+//! has it. It changes one line at a time, only as its owner says: nothing else writes or
+//! removes it, not a step's `save=` nor a peer (see [`check_writable`]).
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -47,6 +52,7 @@ use serde::Serialize;
 
 use crate::profile::validate_name;
 
+pub mod decisions;
 pub mod scope;
 
 use scope::{Kind, Part, Record, Scope, ScopeStore, Sharing, Span};
@@ -273,7 +279,7 @@ impl KnowledgeBase {
         let text = self.read(topic)?;
         let store = self.scopes()?;
         Ok(scope::topic_sharing(
-            store.get(topic),
+            record_of(&store, topic).as_ref(),
             parse_mark(&text).as_deref(),
         ))
     }
@@ -293,7 +299,7 @@ impl KnowledgeBase {
             .as_deref()
             .is_some_and(scope::without_label_information);
         ScopeStore::update(&self.scope_path(), |store| {
-            let record = store.records.entry(topic.to_owned()).or_default();
+            let mut record = record_of(store, topic).unwrap_or_default();
             match personal {
                 Some(true) if !record.personal => {
                     record.personal = true;
@@ -306,13 +312,16 @@ impl KnowledgeBase {
                 record.scope = Some(scope);
                 record.over_unlabeled = unlabeled;
             }
-            Ok(scope::topic_sharing(Some(record), mark.as_deref()))
+            let sharing = scope::topic_sharing(Some(&record), mark.as_deref());
+            store.records.insert(topic.to_owned(), record);
+            Ok(sharing)
         })
     }
 
     /// Records `topic`, whose file is at `path`, as new unless that file exists: a topic made
-    /// now starts as `own` (see [`scope`]), and doesn't keep what was set for a topic of its
-    /// name removed before. Called under the topic's lock, before its file is made.
+    /// now starts as `own` (see [`scope`]), but for the owner's decisions, which start private
+    /// (see [`record_of`]), and doesn't keep what was set for a topic of its name removed
+    /// before. Called under the topic's lock, before its file is made.
     fn made(&self, path: &Path, topic: &str) -> Result<()> {
         if path.exists() {
             return Ok(());
@@ -345,8 +354,16 @@ impl KnowledgeBase {
 
     /// Writes `topic`, with a note of where the knowledge came from. Secrets are
     /// redacted: knowledge goes into prompts that other peers' models read. A new topic
-    /// starts as the owner's own (see [`scope`]).
+    /// starts as the owner's own (see [`scope`]). Refused for the owner's decisions (see
+    /// [`check_writable`]).
     pub fn write(&self, topic: &str, text: &str, source: &str) -> Result<()> {
+        check_writable(topic)?;
+        self.write_topic(topic, text, source)
+    }
+
+    /// [`Self::write`] for any topic: the owner's decisions are written whole only as a digital
+    /// worker's memory copies them (see [`decisions::copy`]).
+    fn write_topic(&self, topic: &str, text: &str, source: &str) -> Result<()> {
         let path = self.path(topic)?;
         let _lock = crate::store::FileLock::acquire(&path)?;
         let (text, _) = crate::redact::redact(text);
@@ -365,8 +382,19 @@ impl KnowledgeBase {
     }
 
     /// Change a topic under the same lock as write/remove. `None` for the new text
-    /// leaves the topic alone.
+    /// leaves the topic alone. Refused for the owner's decisions (see [`check_writable`]).
     pub(crate) fn edit<T>(
+        &self,
+        topic: &str,
+        edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T)>,
+    ) -> Result<T> {
+        check_writable(topic)?;
+        self.edit_topic(topic, edit)
+    }
+
+    /// [`Self::edit`] for any topic: the owner's decisions change through it only by their
+    /// owner's own changes (see [`decisions`]).
+    fn edit_topic<T>(
         &self,
         topic: &str,
         edit: impl FnOnce(Option<&str>) -> Result<(Option<String>, T)>,
@@ -387,7 +415,10 @@ impl KnowledgeBase {
         Ok(result)
     }
 
+    /// Removes `topic`: whether it was there. Refused for the owner's decisions (see
+    /// [`check_writable`]).
     pub fn remove(&self, topic: &str) -> Result<bool> {
+        check_writable(topic)?;
         let path = self.path(topic)?;
         let _lock = crate::store::FileLock::acquire(&path)?;
         match std::fs::remove_file(&path) {
@@ -419,9 +450,9 @@ impl KnowledgeBase {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             let workiq = parse_mark(&text);
-            let sharing = scopes
-                .as_ref()
-                .map(|store| scope::topic_sharing(store.get(name), workiq.as_deref()));
+            let sharing = scopes.as_ref().map(|store| {
+                scope::topic_sharing(record_of(store, name).as_ref(), workiq.as_deref())
+            });
             topics.push(Topic {
                 name: name.to_owned(),
                 chars: text.chars().count(),
@@ -523,7 +554,8 @@ impl KnowledgeBase {
         let mut found = StepKnowledge::default();
         for name in &self.context_names(topics) {
             let body = self.read(name)?;
-            let sharing = scope::topic_sharing(store.get(name), parse_mark(&body).as_deref());
+            let record = record_of(&store, name);
+            let sharing = scope::topic_sharing(record.as_ref(), parse_mark(&body).as_deref());
             let content = body.trim();
             let mut part = Part::of(Kind::Topic, name, sharing.scope, content);
             part.personal = sharing.personal;
@@ -560,6 +592,22 @@ impl KnowledgeBase {
     }
 }
 
+/// What the owner set for topic `name`, as `store` keeps it. The owner's decisions (see
+/// [`decisions`]) have no default but private: until their owner gives the topic a scope, it is
+/// private and marked personal, however it was made, so no step's prompt has it and the boss
+/// never approves sharing it.
+fn record_of(store: &ScopeStore, name: &str) -> Option<Record> {
+    let record = store.get(name).cloned();
+    if name != decisions::TOPIC || record.as_ref().is_some_and(|r| r.scope.is_some()) {
+        return record;
+    }
+    Some(Record {
+        scope: Some(Scope::Private),
+        personal: true,
+        ..record.unwrap_or_default()
+    })
+}
+
 /// The name of the topic kept in the file at `path`: the file name without `.md`, if it has
 /// that extension and the name is a valid one.
 fn topic_name(path: &Path) -> Option<&str> {
@@ -568,14 +616,35 @@ fn topic_name(path: &Path) -> Option<&str> {
     (markdown && validate_name(name).is_ok()).then_some(name)
 }
 
+/// Fails for `topic` when nothing may write it whole: the owner's decisions, which change one
+/// line at a time, only as their owner says (see [`decisions`]). So no step's `save=`, peer,
+/// import or command writes, edits or removes them; a digital worker's memory copies them only
+/// once their owner shares them (see [`decisions::copy`]).
+pub fn check_writable(topic: &str) -> Result<()> {
+    if topic == decisions::TOPIC {
+        bail!(
+            "{topic} holds the owner's decisions, which change one line at a time, only as the \
+             owner says: on the Knowledge page, or by approving a Develop lead's proposal"
+        );
+    }
+    Ok(())
+}
+
 /// Fails unless every topic in `topics` exists (or is `all`).
 pub fn check_topics(kb: &KnowledgeBase, topics: &[String]) -> Result<()> {
     for topic in topics.iter().filter(|t| *t != "all") {
-        if kb.read(topic).is_err() {
+        if kb.read(topic).is_ok() {
+            continue;
+        }
+        if topic == decisions::TOPIC {
             bail!(
-                "the knowledge base has no topic '{topic}' (add it with a step's save={topic}, or proofkin kb add)"
+                "the knowledge base has no topic '{topic}': the owner's decisions are added by \
+                 approving a Develop lead's proposal to remember one"
             );
         }
+        bail!(
+            "the knowledge base has no topic '{topic}' (add it with a step's save={topic}, or proofkin kb add)"
+        );
     }
     Ok(())
 }

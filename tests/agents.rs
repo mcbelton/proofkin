@@ -10314,6 +10314,95 @@ async fn a_private_topic_is_never_in_a_peers_prompt() {
     let _ = mine;
 }
 
+/// The owner's decisions are private (#1551) however the topic was made, one put in the
+/// knowledge base's folder by hand too, which no sharing record names: no peer's prompt has
+/// them, not the owner's own peer's nor another person's, whether a step names them in
+/// `context=` or takes every topic (`context=all`). The step that names them runs without them,
+/// and its result names them by their name, size and hash, never their text.
+#[tokio::test]
+async fn owner_decisions_never_reach_a_peers_prompt_even_with_context_all() {
+    use proofkin::knowledge::decisions::{self, Decision};
+    use proofkin::knowledge::scope::{Scope, Why};
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    std::fs::create_dir_all(kb.dir()).unwrap();
+    let decided = Decision::new("Release on Tuesdays only.", "in a Develop session", 1);
+    let topic = decisions::topic(&[decided]);
+    let file = kb.dir().join(format!("{}.md", decisions::TOPIC));
+    std::fs::write(&file, &topic).unwrap();
+    std::fs::write(kb.dir().join("notes.md"), "The API talks to Postgres.\n").unwrap();
+    let sharing = kb.sharing(decisions::TOPIC).unwrap();
+    assert_eq!(
+        (sharing.scope, sharing.why, sharing.personal),
+        (Scope::Private, Why::Personal, true)
+    );
+
+    let mut mine = Node::new("mine").serving(vec![Provider::Copilot]);
+    let mut theirs = Node::new("theirs").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut mine, &mut boss);
+    mutual(&mut theirs, &mut boss);
+    let entry = boss.trust.peers.iter_mut().find(|p| p.name == "mine");
+    entry.unwrap().own = true;
+    let (mine, _me) = mine.start().await;
+    let (theirs, _te) = theirs.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(mine.addr()).await.unwrap();
+    boss.connect(theirs.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let plan = Plan::parse(
+        "named @mine context=owner-decisions,notes Plan the release\n\
+         every @mine context=all Sum it up\n\
+         others @theirs context=all Sum it up",
+    )
+    .unwrap()
+    .prepare(&kb, &skills)
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    for id in ["named", "every", "others"] {
+        let (output, _) = echoed(&states, id);
+        for private in [
+            "Release on Tuesdays only.",
+            "### Knowledge: owner-decisions",
+        ] {
+            assert!(!output.contains(private), "{private:?} is in:\n{output}");
+        }
+        assert!(
+            output.contains("### Knowledge: notes") && output.contains("talks to Postgres"),
+            "the topics from before scopes go to any peer:\n{output}"
+        );
+    }
+    let (_, note) = echoed(&states, "named");
+    let note = note.expect("the step says what wasn't sent");
+    let body = topic.trim();
+    let hash = proofkin::evidence::sha256_hex(body.as_bytes());
+    assert!(
+        note.contains(&format!(
+            "not sent to mine, outside their sharing scope: topic owner-decisions (private, {} \
+             characters, SHA-256 {}…)",
+            body.chars().count(),
+            &hash[..12]
+        )),
+        "{note}"
+    );
+    assert!(!note.contains("Tuesdays"), "{note}");
+    for id in ["every", "others"] {
+        let (_, note) = echoed(&states, id);
+        assert!(
+            note.is_none_or(|note| !note.contains("owner-decisions")),
+            "context=all leaves it out without naming it"
+        );
+    }
+    let _ = (mine, theirs);
+}
+
 /// A topic or skill scoped `any` goes into another person's peer's prompt just as every
 /// topic and skill did before scopes (#1551): a topic made before scopes keeps `any`, and so
 /// does a skill; the owner can give a topic made since `any` too.

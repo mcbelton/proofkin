@@ -45,6 +45,7 @@ mod capacity;
 mod chat;
 mod checks;
 mod connect;
+mod decisions;
 mod develop;
 mod documents;
 mod factory;
@@ -2024,6 +2025,11 @@ async fn start_inner(
         .route(
             "/api/kb/plan-lessons/{id}",
             put(retro::change_lesson).delete(retro::delete_lesson),
+        )
+        // The owner's own edit or delete of one of their decisions, audited.
+        .route(
+            "/api/kb/owner-decisions/{id}",
+            put(decisions::edit_decision).delete(decisions::delete_decision),
         )
         // What each topic and skill of the owner's may go to in a step's prompt (#1551).
         .route(

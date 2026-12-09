@@ -122,6 +122,16 @@ minutes end, or as soon as it starts if they ended while it was stopped. The
 [images](../README.md#images-in-a-message) sent with its messages, kept owner-only in the
 profile's `develop/images/<session>`, go with it.
 
+## A session's conversation stays its own
+
+A lead reads its own session's conversation, never another session's. What carries over from one
+session to the next is what you decide: the lead can propose to keep a decision of yours with
+`remember` (or change one with `update`, or drop one with `forget`), and once you approve it on
+its card, it is a line of [your decisions](owner-decisions.md), which the lead of every session
+that runs on this agent reads first. That line says it was said in a Develop session, never which
+one or what else was said there. Archiving or deleting a session leaves the decisions you
+approved in it.
+
 ## Search
 
 `GET /api/develop/search?q=…` finds the sessions, at hand and archived, whose title or

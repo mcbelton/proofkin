@@ -1182,7 +1182,7 @@ async fn call_tool(s: &AppState, params: &Value) -> Result<Value, String> {
             Err(error) => Err(error),
         },
         "draft_plan" => match serde_json::from_value(args.clone()) {
-            Ok(ask) => super::draft_plan(s, ask, BY_AGENT)
+            Ok(ask) => super::draft_plan(s, ask, BY_AGENT, false)
                 .await
                 .map(|drafted| {
                     let mut answer = json!(drafted);

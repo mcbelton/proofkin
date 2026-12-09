@@ -21,7 +21,10 @@
 //! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
 //! the lead act on its own instead. The release tools (see [`release`]: the notes since the
 //! last release, the version bump's plan, publishing the release, upgrading peers with the
-//! batch's live checks) always ask first, even then. Each change is in the activity and the
+//! batch's live checks) always ask first, even then. So do the tools that change the owner's
+//! decisions (see [`remember`]: remember, update, forget), which propose a change from the
+//! owner's own words in the session, never from external content: the owner approves it,
+//! rewords it or rejects it, and each answer is audited. Each change is in the activity and the
 //! audit, naming the session. The lead's turns are limited a day, in time and in tool calls
 //! (see [`Settings`]). A review never approves a pull request, and no tool merges one.
 //!
@@ -38,6 +41,7 @@ mod github;
 pub(super) mod kept;
 mod reads;
 mod release;
+mod remember;
 mod routes;
 mod tools;
 mod turns;
@@ -71,6 +75,7 @@ use crate::develop::{
     self, Approval, Decision, Ended, Message, Mode, NewSession, Role, Session, Sessions, Settings,
     ToolCall,
 };
+use crate::knowledge::decisions;
 use crate::llm::{
     Access, ActivityReporter, Executor, LeadTurn, LlmTask, Provider, Ran, TaskContext,
 };
@@ -99,9 +104,9 @@ use turns::{begin, begin_with, set_status};
 
 /// The name a turn's model knows the lead tools by.
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
-/// The lead tools: those that read, then those that plan, then those that change, then the
-/// release tools.
-const TOOLS: [&str; 21] = [
+/// The lead tools: those that read, then those that plan, then those that change (those of the
+/// owner's decisions last), then the release tools.
+const TOOLS: [&str; 24] = [
     "state",
     "get_plan",
     "capacity",
@@ -119,6 +124,9 @@ const TOOLS: [&str; 21] = [
     "resume_run",
     "cancel_retry",
     "review_pull_request",
+    "remember",
+    "update",
+    "forget",
     "release_notes",
     "release_bump",
     "release_publish",
@@ -173,6 +181,10 @@ struct ToolSession {
     folder: String,
     origin: Origin,
     mode: Mode,
+    /// Whether the turn runs on this agent: one on a peer reads none of the owner's decisions,
+    /// which are private (see [`decisions`]), not even through the plans it drafts, nor proposes
+    /// a change to them (see [`remember`]).
+    here: bool,
     /// The most tool calls the turn may make, and how many it made.
     limit: usize,
     made: AtomicUsize,
@@ -1003,12 +1015,26 @@ pub(in crate::ui) mod tests {
             approve: bool,
             note: Option<&str>,
         ) -> Result<Value, ApiError> {
+            self.decide(request, approve, note, None).await
+        }
+
+        /// Answers request `request` as the owner does on its card: approved or not, with
+        /// `note`, and for a decision the lead proposed, the owner's own wording of it
+        /// (`decision`).
+        pub(super) async fn decide(
+            &self,
+            request: &str,
+            approve: bool,
+            note: Option<&str>,
+            decision: Option<&str>,
+        ) -> Result<Value, ApiError> {
             super::approve(
                 State(self.shared()),
                 Path(request.to_owned()),
                 Json(DecideBody {
                     approve,
                     note: note.map(str::to_owned),
+                    decision: decision.map(str::to_owned),
                 }),
             )
             .await

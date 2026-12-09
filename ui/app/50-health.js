@@ -81,7 +81,7 @@ async function loadOps() {
       el("span", { class: "kb-facts" },
         origin ? el("span", { class: "muted small kb-origin", title: origin.title, text: origin.text }) : null,
         // Who plan steps may give it to (#1551).
-        sharingBadge(k.sharing, "topic"),
+        sharingBadge(k.sharing, "topic", k.name),
         k.tsg ? el("span", { class: `badge ${k.tsg.status === "active" ? "ok" : "neutral"}`, text: `TSG · ${k.tsg.status}` })
           : el("span", { class: "muted small", text: `${k.chars} chars` }),
         cut ? el("span", { class: "badge cut", title: "Cut at import to stay within the size kept: the topic ends with a line saying where and about how much wasn't kept.", text: "cut" }) : null)));
@@ -557,17 +557,181 @@ function showPlanLessons(report, lessons) {
   report.replaceChildren(form, error, empty, list);
 }
 
+/** The owner's decisions (owner-decisions) in the run dialog's `report`, in the topic's order,
+ * as GET /api/kb/owner-decisions answered them (`decisions`): each one's words, then when and
+ * where it was said, with Edit decision, which puts its words in a field in their place (Save
+ * decision or Cancel), and Delete decision, confirmed first. There is no Add: a Develop lead
+ * proposes one from the owner's words, kept once they approve it. Every word is set as text.
+ * Changes redraw the decisions in place, keeping an edit under way in another one. */
+function showOwnerDecisions(report, decisions) {
+  const intro = el("p", {
+    class: "muted small",
+    text: "What you decided, one a line: the Develop leads and the plan drafter read them first. A lead adds or changes one only once you approve it in its session.",
+  });
+  const empty = el("p", {
+    class: "muted small",
+    text: "No decisions kept. When you decide something in a Develop session, its lead proposes keeping it in your words, and it is kept here once you approve.",
+  });
+  const error = el("p", { class: "form-error lesson-error decision-error", role: "alert" });
+  const list = el("ul", { class: "lesson-list decision-list", role: "list", "aria-label": "Your decisions" });
+  const shown = new Map();
+
+  /** The decisions as the agent answered them now: those kept stay as they are (an edit under
+   * way too), new ones go in their place and those gone go. */
+  const sync = (fresh) => {
+    const ids = new Set(fresh.map((d) => d.id));
+    for (const [id, item] of shown) {
+      if (ids.has(id)) continue;
+      item.row.remove();
+      shown.delete(id);
+    }
+    const rows = fresh.map((d) => (shown.get(d.id) ?? decisionRow(d)).row);
+    if (rows.some((row, i) => list.children[i] !== row)) {
+      const focused = document.activeElement;
+      list.replaceChildren(...rows);
+      if (focused !== document.activeElement && list.contains(focused)) focused.focus();
+    }
+    empty.hidden = fresh.length > 0;
+  };
+
+  function decisionRow(decision) {
+    const about = decision.text.length > 60 ? `${decision.text.slice(0, 60)}…` : decision.text;
+    const id = `decision-${decision.id}`;
+    const at = Date.parse(`${decision.date.replace(" ", "T")}Z`);
+    const words = el("p", { class: "lesson-text", text: decision.text });
+    const said = el("p", { class: "muted small" }, "Said ",
+      Number.isFinite(at) ? el("time", { text: stamp(at) }) : `${decision.date} UTC`, `, ${decision.said}`);
+    const edit = el("button", {
+      type: "button", class: "btn small", text: "Edit decision", "aria-label": `Edit decision: ${about}`,
+      "aria-expanded": "false", "aria-controls": `${id}-form`,
+    });
+    const remove = el("button", {
+      type: "button", class: "btn small", text: "Delete decision", "aria-label": `Delete decision: ${about}`,
+    });
+    const actions = el("div", { class: "lesson-actions", role: "group", "aria-label": `Your say on: ${about}` }, edit, remove);
+    const input = el("input", {
+      type: "text", id: `${id}-text`, maxlength: "300", autocomplete: "off",
+      "aria-describedby": `${id}-hint ${id}-error`,
+    });
+    const formError = el("p", { class: "form-error", id: `${id}-error`, role: "alert" });
+    const cancel = el("button", { type: "button", class: "btn small", text: "Cancel" });
+    const save = el("button", { type: "submit", class: "btn small primary", text: "Save decision" });
+    const form = el("form", { class: "decision-edit", id: `${id}-form`, novalidate: true, hidden: true },
+      el("div", { class: "field" },
+        el("label", { for: `${id}-text`, text: "Decision" }),
+        input,
+        el("p", {
+          class: "muted small", id: `${id}-hint`,
+          text: "One line in your own words, up to 300 characters. Saving dates it now, said on the Knowledge page.",
+        }),
+        formError),
+      el("div", { class: "form-actions" }, cancel, save));
+    const row = el("li", {}, words, said, actions, form);
+    const item = { row, edit };
+    shown.set(decision.id, item);
+
+    const editing = (on) => {
+      words.hidden = on;
+      actions.hidden = on;
+      form.hidden = !on;
+      edit.setAttribute("aria-expanded", String(on));
+    };
+    edit.addEventListener("click", () => {
+      input.value = decision.text;
+      formError.textContent = "";
+      input.removeAttribute("aria-invalid");
+      editing(true);
+      input.focus();
+    });
+    cancel.addEventListener("click", () => {
+      editing(false);
+      edit.focus();
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      formError.textContent = "";
+      input.removeAttribute("aria-invalid");
+      if (!input.value.trim()) {
+        formError.textContent = "Write the decision in a few words first.";
+        input.setAttribute("aria-invalid", "true");
+        input.focus();
+        return;
+      }
+      // Unchanged, it keeps its date and where it was said.
+      if (input.value.trim() === decision.text) {
+        editing(false);
+        edit.focus();
+        return;
+      }
+      save.disabled = true;
+      cancel.disabled = true;
+      save.textContent = "Saving…";
+      try {
+        const res = await api(`/api/kb/owner-decisions/${encodeURIComponent(decision.id)}`, {
+          method: "PUT", body: JSON.stringify({ text: input.value }),
+        });
+        error.textContent = "";
+        sync(res.decisions);
+        toast("Saved the decision: the leads and the plan drafter read it as you wrote it");
+        if (report.contains(list)) shown.get(res.changed)?.edit.focus();
+      } catch (err) {
+        formError.textContent = err.message;
+        if (err.status === 400) input.setAttribute("aria-invalid", "true");
+        if (report.contains(input)) input.focus();
+      } finally {
+        save.disabled = false;
+        cancel.disabled = false;
+        save.textContent = "Save decision";
+      }
+    });
+    remove.addEventListener("click", async () => {
+      if (remove.disabled) return;
+      if (!(await confirmDialog({
+        title: `Delete the decision “${about}”?`,
+        body: "The Develop leads and the plan drafter no longer read it. Your other decisions stay as they are.",
+        confirm: "Delete decision", danger: true,
+      }))) return;
+      error.textContent = "";
+      remove.disabled = true;
+      remove.textContent = "Deleting…";
+      try {
+        const res = await api(`/api/kb/owner-decisions/${encodeURIComponent(decision.id)}`, { method: "DELETE" });
+        sync(res.decisions);
+        toast("Deleted the decision");
+        if (report.contains(list)) $("#run-close").focus();
+      } catch (err) {
+        error.textContent = err.message;
+        if (report.contains(remove)) {
+          remove.disabled = false;
+          remove.textContent = "Delete decision";
+          remove.focus();
+        }
+      }
+    });
+    return item;
+  }
+
+  for (const decision of decisions) list.append(decisionRow(decision).row);
+  empty.hidden = decisions.length > 0;
+  report.replaceChildren(intro, error, empty, list);
+}
+
 async function openTopic(topic) {
   try {
     const res = await api(`/api/kb/${encodeURIComponent(topic)}`);
     runDialogFor(`Knowledge: ${topic}`);
     if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
+    else if (res.decisions) showOwnerDecisions($("#run-report"), res.decisions);
     else $("#run-report").replaceChildren(markdownShown.topic(res.text));
     shownTopic = topic;
     showSharing("topic", topic, res);
-    const remove = $("#run-delete-topic");
-    remove.hidden = false;
-    remove.onclick = () => deleteTopic(topic, res, remove);
+    // The owner's decisions are deleted one at a time: the agent refuses deleting them whole.
+    if (!res.decisions) {
+      const remove = $("#run-delete-topic");
+      remove.hidden = false;
+      remove.onclick = () => deleteTopic(topic, res, remove);
+    }
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {

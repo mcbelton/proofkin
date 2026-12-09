@@ -37,11 +37,13 @@ function sharingSummary(sharing) {
   }
 }
 
-/** Why a topic or skill (`kind`) has its scope, in a sentence. */
-function sharingWhy(sharing, kind) {
+/** Why a topic or skill (`kind`) named `name` has its scope, in a sentence. */
+function sharingWhy(sharing, kind, name) {
   switch (sharing.why) {
     case "chosen": return "You chose it.";
-    case "personal": return "You marked it personal: it stays private until you give it another scope.";
+    case "personal": return sharingDecisions(kind, name)
+      ? "Your decisions start private and marked personal: they stay private until you give them another scope."
+      : "You marked it personal: it stays private until you give it another scope.";
     case "unlabeled": return "It holds Microsoft 365 content with no label information: it stays private until you give it a scope.";
     default:
       if (kind === "skill") return "Every skill of yours starts as Any peer.";
@@ -49,15 +51,23 @@ function sharingWhy(sharing, kind) {
   }
 }
 
-/** Who it goes to now and why, in sentences, as the Sharing box and the badge's tooltip say it. */
-function sharingNow(sharing, kind) {
-  const said = sharing.scope === "private" ? "private to you: no plan step gets it" : sharingSummary(sharing);
-  const marked = sharing.personal && sharing.why !== "personal" ? " You marked it personal." : "";
-  return `${said[0].toUpperCase()}${said.slice(1)}. ${sharingWhy(sharing, kind)}${marked}`;
+/** Whether topic or skill (`kind`) `name` is the owner's decisions, which the agent keeps private
+ * and marked personal until the owner gives them another scope (the owner didn't mark them). */
+function sharingDecisions(kind, name) {
+  return kind === "topic" && name === "owner-decisions";
 }
 
-/** A topic's or skill's (`kind`) scope as a badge, who it goes to and why in its tooltip. */
-function sharingBadge(sharing, kind) {
+/** Who it goes to now and why, in sentences, as the Sharing box and the badge's tooltip say it. */
+function sharingNow(sharing, kind, name) {
+  const said = sharing.scope === "private" ? "private to you: no plan step gets it" : sharingSummary(sharing);
+  const mark = sharingDecisions(kind, name) ? " It is marked personal." : " You marked it personal.";
+  const marked = sharing.personal && sharing.why !== "personal" ? mark : "";
+  return `${said[0].toUpperCase()}${said.slice(1)}. ${sharingWhy(sharing, kind, name)}${marked}`;
+}
+
+/** A topic's or skill's (`kind`, named `name`) scope as a badge, who it goes to and why in its
+ * tooltip. */
+function sharingBadge(sharing, kind, name) {
   if (!sharing) {
     return el("span", {
       class: "badge warn sharing-badge", title: "What you set for its sharing can't be read: no plan step gets it until it can.",
@@ -65,7 +75,7 @@ function sharingBadge(sharing, kind) {
     });
   }
   return el("span", {
-    class: "badge neutral sharing-badge", "data-scope": sharing.scope, title: sharingNow(sharing, kind),
+    class: "badge neutral sharing-badge", "data-scope": sharing.scope, title: sharingNow(sharing, kind, name),
     text: sharingScopeName(sharing.scope),
   });
 }
@@ -178,7 +188,7 @@ function sharingForm(kind, name, sharing) {
     picks(squadsBox, (state.squads ?? []).filter((s) => !s.built_in).map((s) => s.name), fresh.squads ?? [], "#",
       "No squads of your own yet.");
     if (personal) personal.checked = Boolean(fresh.personal);
-    now.textContent = sharingNow(fresh, kind);
+    now.textContent = sharingNow(fresh, kind, name);
     sync();
   };
   const checkedChoice = () => (choices.find((c) => c.input.checked) ?? choices[0]).input;
