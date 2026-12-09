@@ -315,6 +315,11 @@ pub(super) fn spawn_plan(
     let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
         .ok()
         .flatten();
+    // A plan none of whose steps was sent hasn't started: it holds no other until it passes
+    // the check at its start (#1593). A run that resumes another started with it.
+    if progress.resumes.is_none() && progress.finished.is_empty() && progress.sent.is_empty() {
+        shared.starting.lock().unwrap().insert(progress.plan);
+    }
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
@@ -438,13 +443,15 @@ const WAIT_POLL: Duration = Duration::from_secs(60);
 
 /// Holds plan `plan_id` while its `wait:` lines aren't met (#1094): looks at what each waits
 /// for when the plans here change and every [`WAIT_POLL`], has the card say where each is,
-/// and lets the plan start once all are met. `repo` is the plans' tracker repository. The
+/// and lets the plan start once all are met, unless the check at its start (see
+/// [`check_start`]) makes it wait for more first. `repo` is the plans' tracker repository. The
 /// plan view shows what it was started waiting for (`asked`, none for a run that resumes
 /// another) and the waits added since, each with whether GitHub said its issue is open and
 /// the plan here working on what it waits for (#1399).
 async fn watch_waits(
     shared: AppState,
     plan_id: u64,
+    plan: Plan,
     repo: Option<String>,
     pauses: crate::plan::RunPauses,
     asked: Vec<crate::plan::Wait>,
@@ -500,6 +507,18 @@ async fn watch_waits(
                 },
             };
             seen.push((on.wait.clone(), status));
+        }
+        // All it waits for is done, so it reaches its start: the waits the check there gives
+        // it hold it before these let it go (#1593).
+        if seen.iter().all(|(_, status)| matches!(status, Status::Met)) {
+            Box::pin(check_start(
+                &shared,
+                plan_id,
+                &plan,
+                &pauses,
+                repo.as_deref(),
+            ))
+            .await;
         }
         let (met, blocked) = pauses.saw(seen);
         for text in blocked {
@@ -636,6 +655,86 @@ pub(super) async fn plan_overlaps(
         (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
     );
     crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable)
+}
+
+/// The check at the start of plan `plan_id` (#1593), which it reaches before its first step is
+/// sent: all it waited for is done, or it waits for nothing. Where the plan conventions of its
+/// steps' folders say `wait: overlapping`, it waits for the plans running here that started
+/// before it and the open pull requests that change the same files (see
+/// [`crate::plan::conventions::Linked::overlap_waits`]), as for its `wait:` lines: its card
+/// says what it waits for, and **Start without waiting** starts it anyway. With nothing to
+/// wait for, it has started, and holds the plans that reach their start after it. The checks
+/// run one at a time, holding [`Shared::starting`]: two checked at once would each see the
+/// other as not started, and both would start. `repo` is the plans' tracker repository.
+pub(super) async fn check_start(
+    shared: &Shared,
+    plan_id: u64,
+    plan: &Plan,
+    pauses: &crate::plan::RunPauses,
+    repo: Option<&str>,
+) {
+    if !shared.starting.lock().unwrap().contains(&plan_id) {
+        return;
+    }
+    let profile = shared.profile_now();
+    let peers = shared.agent.peers();
+    let squads = shared.squads.lock().unwrap().clone();
+    let mut linked = crate::plan::conventions::Linked::of(&profile);
+    let checked = linked.waits_on_overlap(plan, &peers, &squads);
+    if checked {
+        linked.read_pulls(&profile).await;
+    }
+    let mut starting = shared.starting.lock().unwrap();
+    // Its owner may have started it without waiting meanwhile.
+    if !starting.contains(&plan_id) {
+        return;
+    }
+    // What it must wait for, and of that what it didn't wait for yet: another check of it may
+    // have added some already.
+    let (mut found, mut added) = (Vec::new(), Vec::new());
+    if checked {
+        linked.running = running_plans(shared);
+        linked.unstarted = starting.clone();
+        let waiting: BTreeMap<u64, Vec<u64>> = shared
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, control)| (*id, control.waits_for.clone()))
+            .collect();
+        for wait in linked.overlap_waits(plan, Some(plan_id), &peers, &squads, repo) {
+            // A wait for a plan that waits for this one would never end.
+            if matches!(wait, crate::plan::Wait::Plan(n)
+                if crate::plan::waits::waits_through(&waiting, n, plan_id))
+            {
+                continue;
+            }
+            if pauses.wait_for(wait.clone()) {
+                added.push(wait.clone());
+            }
+            found.push(wait);
+        }
+    }
+    if found.is_empty() {
+        starting.remove(&plan_id);
+        return;
+    }
+    if added.is_empty() {
+        return;
+    }
+    if let Some(control) = shared.plans.lock().unwrap().get_mut(&plan_id) {
+        control.waits_for.extend(plan_waits_for(&added));
+    }
+    drop(starting);
+    let names: Vec<String> = added.iter().map(ToString::to_string).collect();
+    shared.system(
+        "info",
+        format!(
+            "Plan {plan_id} doesn't start yet: it changes the same files as {} (wait: \
+             overlapping)",
+            names.join(" and ")
+        ),
+    );
 }
 
 /// The open pull requests of `slug` on `host`, if the profile is signed in there; none when
@@ -865,10 +964,28 @@ async fn run_plan_here(
     let watcher = tokio::spawn(watch_waits(
         shared.clone(),
         plan_id,
+        plan.clone(),
         wait_repo.clone(),
         pauses.clone(),
         asked,
     ));
+    // One that waits for nothing reaches its start now, before its first step is sent: the
+    // check there may make it wait (#1593). One that waits reaches it once all it waits for is
+    // done (see watch_waits).
+    if pauses.waits().is_empty() {
+        // On the heap, as the run itself: the run's future is large enough (#1532).
+        let check = Box::pin(check_start(
+            &shared,
+            plan_id,
+            &plan,
+            &pauses,
+            wait_repo.as_deref(),
+        ));
+        tokio::select! {
+            () = check => {},
+            () = cancellation.cancelled() => {},
+        }
+    }
     // Checked again each time one of its steps commits (#1171): what it changed replaces
     // what its text names.
     let recheck = Arc::new(tokio::sync::Notify::new());
@@ -1039,6 +1156,8 @@ async fn run_plan_here(
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
     shared.plans.lock().unwrap().remove(&plan_id);
+    // Only once it isn't running: no check at another plan's start sees it as started then.
+    shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     // When it ended, as the plan view shows it (#1399).
     let ended = now_ms();

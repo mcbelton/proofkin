@@ -6189,6 +6189,92 @@ async fn a_cancelled_dependency_leaves_the_plan_waiting_for_its_owner_until_it_s
     boss.agent.shutdown().await;
 }
 
+/// With `wait: overlapping` in the plan conventions of folder data (acme/data), a plan waits at
+/// its start for the overlapping plans that started before it, and one that hasn't started
+/// holds none (#1593). Plan A waits for plan C, so it hasn't started. Plan B changes src/x.rs,
+/// as plan A does: the plan check notes the overlap with plan A without a fix, and plan B
+/// starts at once. Once plan C is done, plan A reaches its start and waits for plan B: its card
+/// says so and its step doesn't start until plan B is done.
+#[tokio::test]
+async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_before_it() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let rig = PauseRig::new(&["hold", "edit src/x.rs"]).await;
+    let clone = rig.home.path().join("clone");
+    std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nwait: overlapping\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "data".into(),
+            slug: "acme/data".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let boss = rig.boss().await;
+    let c = boss.plan("hold @worker hold").await;
+    rig.until_started("hold", 1).await;
+    let a = boss
+        .plan(&format!("wait: plan {c}\nfix @worker:data fix src/x.rs"))
+        .await;
+    boss.until("plan A waits for plan C", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| p["waits"][0]["wait"] == format!("plan {c}"))
+    })
+    .await;
+
+    let edit = "edit @worker:data edit src/x.rs";
+    let problems = boss.check(edit).await;
+    let overlaps = problems_coded(&problems, "plan_overlap");
+    assert_eq!(overlaps.len(), 1, "{problems:#?}");
+    let message = overlaps[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!(
+            "plan {a} hasn't started, so it makes no plan wait"
+        )),
+        "{message}"
+    );
+    assert!(overlaps[0]["fixes"].is_null(), "{problems:#?}");
+    let b = boss.plan(edit).await;
+    rig.until_started("edit src/x.rs", 1).await;
+
+    rig.open("hold", 1);
+    boss.until("plan A, at its start, waits for plan B", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| {
+            p["waits"].as_array().is_some_and(|waits| waits.len() == 1)
+                && p["waits"][0]["wait"] == format!("plan {b}")
+                && p["waits"][0]["text"].as_str().is_some_and(|text| {
+                    text.starts_with(&format!("Waiting for plan {b} ("))
+                        && text.ends_with("to finish and merge its pull requests")
+                })
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        rig.started("fix src/x.rs"),
+        0,
+        "plan A started beside plan B"
+    );
+
+    rig.open("edit src/x.rs", 1);
+    let steps = boss
+        .until("plan A started once plan B was done", |steps| {
+            status_of(steps, "fix") == "done"
+        })
+        .await;
+    assert!(step_of(&steps, "fix")["paused"].is_null(), "{steps:#?}");
+    assert_eq!(rig.started("fix src/x.rs"), 1);
+    boss.agent.shutdown().await;
+}
+
 /// Runs git `args` in repository `dir`.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")

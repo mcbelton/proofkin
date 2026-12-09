@@ -561,12 +561,13 @@ impl Linked {
     /// ([`Conventions::shares`]) holds nothing. `tracker` is the plans' tracker repository,
     /// which a plan can wait for a pull request of.
     ///
-    /// Drafting adds them ([`Self::apply`]). It is also the check for a plan as it reaches
-    /// its start (#1593), with `this` its number, whether its waits were just met or it has
-    /// none: it waits for the overlapping plans that started before it, so that whichever of
-    /// two starts first goes first. For the two never to run at once, these checks run one
-    /// at a time, and a plan that passes one leaves [`Self::unstarted`] before the next:
-    /// checked together, each would see the other as not started, and both would start.
+    /// Drafting adds them ([`Self::apply`]). It is also the check the boss runs for a plan as
+    /// it reaches its start (#1593), before its first step is sent, with `this` its number,
+    /// whether its waits were just met or it has none: it waits for the overlapping plans that
+    /// started before it, so that whichever of two starts first goes first. For the two never
+    /// to run at once, these checks run one at a time, and a plan that passes one leaves
+    /// [`Self::unstarted`] before the next: checked together, each would see the other as not
+    /// started, and both would start.
     pub fn overlap_waits(
         &self,
         plan: &Plan,
@@ -641,6 +642,14 @@ impl Linked {
             }
         }
         added
+    }
+
+    /// Whether the conventions of `plan`'s steps' folders make it wait on overlapping work
+    /// (`wait: overlapping`): only then has the check at its start anything to look at.
+    pub fn waits_on_overlap(&self, plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> bool {
+        self.used(plan, peers, squads)
+            .iter()
+            .any(|r| r.conventions.wait_on_overlap)
     }
 
     /// The conventions `plan`'s steps follow, each once, in the order of its steps.
