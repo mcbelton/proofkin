@@ -1,7 +1,8 @@
 //! Audit log of tasks peers asked this agent to run: one JSON object per line in the
 //! profile's `audit.jsonl`. Records who asked, which provider, the access granted,
 //! the outcome and how long it took. The prompt itself is not stored, only its
-//! SHA-256 and length, so the log can be kept without holding peers' prompts.
+//! SHA-256 and length, so the log can be kept without holding peers' prompts; the images
+//! sent with it are named by their name, size and SHA-256, never their content.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -101,6 +102,10 @@ pub struct AuditEntry {
     /// The owner's MCP servers the task was given, which run with the owner's credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// The images sent with the message, each by its name, type, size and SHA-256: never their
+    /// content (see [`crate::images`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::images::ImageRef>,
 }
 
 /// How many of a task's checks passed.
@@ -259,7 +264,15 @@ impl AuditEntry {
             automatic_merge: false,
             account: None,
             mcp: Vec::new(),
+            images: crate::images::told(&task.images),
         }
+    }
+
+    /// The entry, naming `images`, the images sent with its message, by name, type, size and
+    /// SHA-256 only.
+    pub fn with_images(mut self, images: &[crate::images::ImageRef]) -> Self {
+        self.images = images.to_vec();
+        self
     }
 
     /// Whether it records the boss merging a plan's pull request rather than a task. Entries
@@ -925,6 +938,77 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A message's images are named in its entry by name, type, size and SHA-256; their
+    /// content is never written, and an entry without images says nothing of them.
+    #[test]
+    fn the_audit_names_a_messages_images_never_their_content() {
+        use crate::images::{NewImage, check, describe};
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let id = iroh::SecretKey::generate().public();
+        let task = LlmTask::new(Provider::Copilot, "What is wrong on this screen?");
+        let screen = b"\x89PNG\r\n\x1a\nsecret-pixels-xyz".to_vec();
+        let sketch = b"GIF89a-secret-sketch-abc".to_vec();
+        let images = check(&[
+            NewImage::new("screen.png", screen.clone()),
+            NewImage::new("sketch.gif", sketch.clone()),
+        ])
+        .unwrap();
+        let ok: anyhow::Result<String> = Ok(String::new());
+        let now = SystemTime::now();
+        let entry = AuditEntry::new("bob", &id, 1, &task, Some(Access::ReadOnly), &ok, now);
+        log.record(&entry.clone().with_images(&images));
+        log.record(&entry);
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        for content in [&screen, &sketch] {
+            assert!(!text.contains(&String::from_utf8_lossy(&content[6..]).into_owned()));
+            assert!(!text.contains(&data_encoding::BASE64.encode(content)));
+        }
+        let entries = AuditLog::read(log.path(), 10).unwrap();
+        assert_eq!(entries[0].images, images);
+        let named: Vec<(&str, &str, u64, String)> = entries[0]
+            .images
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    i.media_type.as_str(),
+                    i.size,
+                    i.sha256.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    "screen.png",
+                    "image/png",
+                    screen.len() as u64,
+                    crate::evidence::sha256_hex(&screen)
+                ),
+                (
+                    "sketch.gif",
+                    "image/gif",
+                    sketch.len() as u64,
+                    crate::evidence::sha256_hex(&sketch)
+                ),
+            ]
+        );
+        assert_eq!(
+            describe(&entries[0].images),
+            format!(
+                "screen.png (25 bytes, sha256 {}), sketch.gif (24 bytes, sha256 {})",
+                crate::evidence::sha256_hex(&screen),
+                crate::evidence::sha256_hex(&sketch)
+            )
+        );
+        assert!(entries[1].images.is_empty());
+        let without = text.lines().nth(1).unwrap();
+        assert!(!without.contains("images"), "{without}");
     }
 
     #[test]

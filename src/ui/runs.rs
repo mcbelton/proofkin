@@ -398,6 +398,7 @@ pub(super) async fn open_run_pull_request(
         paused: StepPauses::default(),
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
+        images: Vec::new(),
     };
     s.add_task(&view);
     s.system(

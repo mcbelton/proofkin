@@ -229,6 +229,7 @@ impl Executor for Model {
             efforts: Vec::new(),
             default_effort: None,
             windows: Vec::new(),
+            vision: None,
         };
         Ok(match provider {
             Provider::Copilot => vec![

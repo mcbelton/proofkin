@@ -422,6 +422,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l16-8-6 16-2-7-8-1z"></path></svg><span>Send</span>
           </button>
         </div>
+        <div id="composer-images" hidden></div>
         <div id="chat-lookup-options" hidden>
           <label class="mcp-chip"><input type="checkbox" id="chat-lookup" checked aria-describedby="chat-lookup-preview"> Look up context in peers' shared notes</label>
           <span class="muted small chat-lookup-status" role="status">Updating…</span>
@@ -1374,6 +1375,7 @@
             <textarea id="plan-draft-goal" rows="5" maxlength="4000" placeholder="e.g. Add CSV export to the reports page, with tests, and let me sign it off…" aria-describedby="plan-draft-goal-hint"></textarea>
             <span class="muted small" id="plan-draft-goal-hint">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
           </div>
+          <div id="plan-draft-images" hidden></div>
           <label class="field narrow">
             <span>GitHub issue (optional)</span>
             <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42 or owner/repo#42">
@@ -1741,6 +1743,7 @@
             <textarea id="standin-try-question" rows="3" aria-describedby="standin-try-question-error"></textarea>
             <p class="form-error field-error" id="standin-try-question-error" role="alert"></p>
           </div>
+          <div id="standin-try-images" hidden></div>
           <p class="form-error field-error" id="standin-try-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-try-cancel">Cancel</button>
@@ -2821,6 +2824,7 @@
         <textarea id="idea-problem" rows="4" maxlength="4000" aria-describedby="idea-problem-hint"></textarea>
         <span class="muted small" id="idea-problem-hint">What goes wrong today, and for whom. Its first sentence names the flow.</span>
       </label>
+      <div id="idea-images" hidden></div>
       <label class="field">
         <span>Its users <span class="muted">(optional)</span></span>
         <textarea id="idea-users" rows="2" maxlength="4000" aria-describedby="idea-users-hint"></textarea>
@@ -2919,9 +2923,24 @@
           <dt>Problem</dt><dd id="idea-problem-text"></dd>
           <dt>Users</dt><dd id="idea-users-text"></dd>
           <dt>Constraints</dt><dd id="idea-constraints-text"></dd>
+          <dt id="idea-images-h" hidden>Images</dt><dd id="idea-images-shown" hidden></dd>
         </dl>
       </details>
       <ol class="idea-stages" id="idea-stages" aria-label="Stages"></ol>
+    </div>
+  </dialog>
+
+  <dialog id="image-view-dialog" class="wide image-view" aria-labelledby="image-view-h" aria-describedby="image-view-about">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="image-view-h">Image</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="image-view-close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="image-view-about"></p>
+      <p class="form-error" id="image-view-error" role="alert"></p>
+      <div class="image-view-frame"><img id="image-view-img" alt=""></div>
     </div>
   </dialog>
 

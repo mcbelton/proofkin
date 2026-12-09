@@ -2141,6 +2141,12 @@ impl Profile {
         self.dir.join("tasks.json")
     }
 
+    /// The images sent with the web UI's tasks, plans and plan steps (Chat, Run task, Plan),
+    /// beside them, by task or plan id: they go when their task does (see [`crate::images`]).
+    pub fn task_images(&self) -> crate::images::ImageStore {
+        crate::images::ImageStore::new(self.dir.join("task-images"))
+    }
+
     /// The web UI's plan runs in progress, one file each, so they go on after a restart.
     pub fn runs_in_progress_dir(&self) -> PathBuf {
         self.dir.join("runs-in-progress")

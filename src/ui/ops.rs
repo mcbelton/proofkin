@@ -290,6 +290,15 @@ pub(super) async fn draft_plan(
     let model = ask
         .pick_model(&profile, provider)
         .map_err(|error| bad_request(format!("{error:#}")))?;
+    // The images sent with it go to the model that writes the plan, as other turns' do
+    // (#1401): only once they keep to the limits, and only if that model takes them.
+    let told = super::images::checked(&ask.images)?;
+    if !told.is_empty() {
+        super::images::learn_models(s, provider).await;
+        super::images::here(s, provider, model.model())
+            .map_err(|e| super::images::refused(format!("{e:#}")))?;
+    }
+    let model = model.with_images(crate::images::as_told(&ask.images, &told));
     let issue = match &ask.issue {
         Some(n) => Some(
             plan_draft::read_issue(&profile, n)
@@ -326,6 +335,10 @@ pub(super) async fn draft_plan(
         own.stop().await;
     }
     let drafted = drafted.map_err(|e| internal(format!("{e:#}")))?;
+    let drafted = crate::plan_draft::Drafted {
+        images: told,
+        ..drafted
+    };
     plan_draft::record(&profile, &drafted, by, &s.agent.id().to_string(), started);
     s.system("info", plan_draft::activity(&drafted, by));
     Ok(drafted)

@@ -88,13 +88,14 @@ use changes::{
 use github::{LeadGithub, LiveGithub};
 pub(super) use kept::{list_archived, pin, rename, search, set_archived, undelete};
 use reads::{get_plan, get_run, lessons, state};
+pub(super) use routes::find as find_session;
 pub(super) use routes::{
     Answer, approve, cancel, create, decide, delete, get, list, send, set_mode, set_settings,
     settings,
 };
 use routes::{executor_for, find, lead_peer, view};
 use tools::{call, listen, tools_list};
-use turns::{begin, set_status};
+use turns::{begin, begin_with, set_status};
 
 /// The name a turn's model knows the lead tools by.
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
@@ -327,7 +328,7 @@ fn now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::github::Posted;
     use super::routes::{CreateBody, DecideBody, MessageBody};
     use super::*;
@@ -733,7 +734,7 @@ mod tests {
         }
     }
 
-    fn git(dir: &std::path::Path, args: &[&str]) {
+    pub(in crate::ui) fn git(dir: &std::path::Path, args: &[&str]) {
         // The machine's own line-ending settings (core.safecrlf refuses LF files with
         // core.autocrlf) don't apply to these repositories.
         let out = std::process::Command::new("git")
@@ -799,7 +800,11 @@ mod tests {
     }
 
     /// `name`, allowed to delegate tasks reading `shares`.
-    pub(super) fn trusted(name: &str, id: iroh::EndpointId, shares: Vec<String>) -> TrustedPeer {
+    pub(in crate::ui) fn trusted(
+        name: &str,
+        id: iroh::EndpointId,
+        shares: Vec<String>,
+    ) -> TrustedPeer {
         TrustedPeer {
             name: name.to_owned(),
             id,
@@ -1039,6 +1044,7 @@ mod tests {
                 Path(id.to_owned()),
                 Json(MessageBody {
                     text: text.to_owned(),
+                    images: Vec::new(),
                 }),
             )
             .await

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -52,6 +52,7 @@ mod github;
 mod github_sign_in;
 pub mod hosts;
 mod ideas;
+mod images;
 mod invites;
 mod kept_tasks;
 mod live;
@@ -59,6 +60,7 @@ mod models;
 mod ops;
 mod peers;
 mod plan_controls;
+mod plan_images;
 mod plan_runs;
 mod plan_start;
 mod plan_view;
@@ -117,7 +119,8 @@ use plan_runs::{
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
-    show_tracked, start_plan, start_plan_for, start_plan_now, step_view, wait_problems,
+    show_tracked, start_plan, start_plan_for, start_plan_now, start_plan_with_images, step_view,
+    wait_problems,
 };
 use plan_view::{PlanRunView, StepCard};
 use playbooks::{
@@ -156,7 +159,8 @@ use settings::{
 };
 use tasks::{
     Settled, TaskBody, cancel_running, cancel_task, cancelled_by, clear_tasks, create_task,
-    deliver_with, finish_task, prune_tasks, settle, standalone_task, start_task, start_task_with,
+    deliver_with, finish_task, forget_images, forget_images_of_others, prune_tasks, settle,
+    standalone_task, start_task, start_task_with,
 };
 pub use tunnel::{TunnelAction, tunnel_command};
 use watchers::{watch_keep_awake, watch_workers};
@@ -179,6 +183,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/60-workiq.js"),
+    include_str!("../ui/app/62-images.js"),
     include_str!("../ui/app/65-composer.js"),
     include_str!("../ui/app/70-live.js"),
 );
@@ -359,6 +364,10 @@ struct TaskView {
     /// ended, and its `wait:` lines (#1399).
     #[serde(skip_serializing_if = "PlanRunView::is_empty")]
     plan_run: PlanRunView,
+    /// The images sent with it (Run task, Chat), each with the link that serves it (see
+    /// [`images`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<crate::images::ShownImage>,
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -1272,12 +1281,16 @@ impl Shared {
         json!(shares)
     }
 
-    /// Adds and publishes a task, letting the oldest finished ones go.
+    /// Adds and publishes a task, letting the oldest finished ones go, with their images.
     fn add_task(&self, view: &TaskView) {
-        let mut tasks = self.tasks.lock().unwrap();
-        tasks.push(view.clone());
-        prune_tasks(&mut tasks, TASK_LIMIT);
-        self.send(json!({ "type": "task", "task": view }));
+        let gone = {
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.push(view.clone());
+            let gone = prune_tasks(&mut tasks, TASK_LIMIT);
+            self.send(json!({ "type": "task", "task": view }));
+            gone
+        };
+        forget_images(&self.info.profile.task_images(), &gone);
         self.unsaved.notify_one();
     }
 
@@ -1442,6 +1455,8 @@ async fn start_inner(
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
     let (tasks, stopped, kept_id) = load_tasks(&info.profile.tasks_path());
+    // The images of tasks that weren't kept across the restart went with them.
+    forget_images_of_others(&info.profile.task_images(), &tasks);
     // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
     let next_task_id = first_task_id(&info.profile, &tasks, kept_id);
     let ui_hosts = hosts::Settings::of(
@@ -1826,16 +1841,23 @@ async fn start_inner(
         }
     });
 
+    // A message's images make its request larger than a request's default limit.
+    let message_limit = || DefaultBodyLimit::max(crate::images::MAX_MESSAGE_REQUEST);
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
         .route("/api/chat", post(chat::public))
-        .route("/api/chat/ask", post(chat::ask))
+        .route("/api/chat/ask", post(chat::ask).layer(message_limit()))
         .route("/api/chat/context-preview", post(chat::context_preview))
         .route("/api/private-chat", get(chat::history).post(chat::private))
         .route("/api/private-chat/events", get(chat::events))
-        .route("/api/tasks", post(create_task).delete(clear_tasks))
+        .route(
+            "/api/tasks",
+            post(create_task).layer(message_limit()).delete(clear_tasks),
+        )
         .route("/api/tasks/{id}", delete(cancel_task))
+        .route("/api/tasks/{id}/images/{at}", get(images::task_image))
+        .route("/api/images/takes", get(images::takes))
         .route("/api/audit", get(audit))
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
@@ -1849,9 +1871,13 @@ async fn start_inner(
             post(dismiss_limit_proposal),
         )
         .route("/api/pause", put(change_pause))
-        .route("/api/plans", post(create_plan_route))
-        .route("/api/ideas", get(ideas::list).post(ideas::create))
+        .route("/api/plans", post(create_plan_route).layer(message_limit()))
+        .route(
+            "/api/ideas",
+            get(ideas::list).post(ideas::create).layer(message_limit()),
+        )
         .route("/api/ideas/{id}", get(ideas::get))
+        .route("/api/ideas/{id}/images/{at}", get(plan_images::idea_image))
         .route("/api/ideas/{id}/pause", post(ideas::pause))
         .route("/api/ideas/{id}/resume", post(ideas::resume_route))
         .route("/api/ideas/{id}/redo", post(ideas::redo))
@@ -1937,6 +1963,10 @@ async fn start_inner(
         )
         .route("/api/plans/{id}/steps/{step}/hold", post(hold_step_route))
         .route(
+            "/api/plans/{id}/steps/{step}/images",
+            put(plan_images::put_step_images).layer(message_limit()),
+        )
+        .route(
             "/api/plans/{id}/steps/{step}/release",
             post(release_step_route),
         )
@@ -1974,7 +2004,9 @@ async fn start_inner(
         .route("/api/plans/check", post(check_plan))
         .route(
             "/api/plans/draft",
-            get(plan_draft_options).post(draft_plan_route),
+            get(plan_draft_options)
+                .post(draft_plan_route)
+                .layer(message_limit()),
         )
         .route("/api/plans/improve", post(improve_plan))
         .route("/api/github", get(github_state))
@@ -2113,7 +2145,10 @@ async fn start_inner(
             "/api/standin/never/{subject}",
             delete(standin::remove_never),
         )
-        .route("/api/standin/try", post(standin::try_question))
+        .route(
+            "/api/standin/try",
+            post(standin::try_question).layer(message_limit()),
+        )
         .route("/api/standin/queue", get(standin::queue_list))
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
         .route(
@@ -2213,7 +2248,14 @@ async fn start_inner(
             "/api/develop/sessions/{id}",
             get(develop::get).delete(develop::delete),
         )
-        .route("/api/develop/sessions/{id}/messages", post(develop::send))
+        .route(
+            "/api/develop/sessions/{id}/messages",
+            post(develop::send).layer(message_limit()),
+        )
+        .route(
+            "/api/develop/sessions/{id}/messages/{message}/images/{at}",
+            get(images::develop_image),
+        )
         .route("/api/develop/sessions/{id}/cancel", post(develop::cancel))
         .route("/api/develop/sessions/{id}/mode", post(develop::set_mode))
         .route("/api/develop/sessions/{id}/title", post(develop::rename))
@@ -2942,6 +2984,7 @@ mod tests {
             paused: StepPauses::default(),
             card: StepCard::default(),
             plan_run: PlanRunView::default(),
+            images: Vec::new(),
         }
     }
 }

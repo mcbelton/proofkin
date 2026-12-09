@@ -559,13 +559,27 @@ pub fn squad_member(
     Ok(squad_choice(agent, squads, squad, task, tried)?.peer)
 }
 
-/// A standalone squad task's member and the reason when machine load changes the pick.
+/// A standalone squad task's member and the reason when machine load changes the pick. A task
+/// with images goes only to a member that takes them (see [`squad_choice_with`]).
 pub fn squad_choice(
     agent: &Agent,
     squads: &SquadStore,
     squad: &str,
     task: &LlmTask,
     tried: &HashSet<String>,
+) -> Result<Choice> {
+    squad_choice_with(agent, squads, squad, task, tried, !task.images.is_empty())
+}
+
+/// [`squad_choice`], among the members that take images with `task` (its provider and model,
+/// see [`Agent::takes_images`]) when `images`: the others refuse it, saying why.
+pub fn squad_choice_with(
+    agent: &Agent,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &HashSet<String>,
+    images: bool,
 ) -> Result<Choice> {
     let mut step = Plan::parse(&format!("task #{squad} using {} the task", task.provider))?
         .steps
@@ -581,6 +595,15 @@ pub fn squad_choice(
         tried: tried.clone(),
         ..StepRoute::default()
     };
+    let takes_images = |peer: &PeerInfo| {
+        if !images {
+            return None;
+        }
+        agent
+            .takes_images(peer.id, task.provider, task.model.as_deref())
+            .err()
+            .map(|e| format!("{e:#}"))
+    };
     pick_peer(
         agent,
         &step,
@@ -592,7 +615,7 @@ pub fn squad_choice(
         &[],
         None,
         false,
-        |_| None,
+        takes_images,
     )
 }
 

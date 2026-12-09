@@ -84,6 +84,11 @@ pub struct Ask {
     /// model learns its repositories in their order, and the plan says `project:` (#1158).
     #[serde(default)]
     pub project: Option<String>,
+    /// The images sent with it in the Plan box (#1401), each `{"name", "data"}` with the
+    /// content in base64: they go only to the model that writes the plan, with each try, and
+    /// are kept nowhere.
+    #[serde(default)]
+    pub images: Vec<crate::images::NewImage>,
 }
 
 fn issue_of<'de, D: serde::Deserializer<'de>>(
@@ -555,6 +560,9 @@ pub struct Drafted {
     pub goal_sha256: String,
     #[serde(skip)]
     pub goal_chars: usize,
+    /// What is told of the images it was asked with (#1401), for the audit.
+    #[serde(skip)]
+    pub images: Vec<crate::images::ImageRef>,
 }
 
 impl Drafted {
@@ -924,6 +932,7 @@ pub(crate) async fn write(
         tries: tried.tries,
         goal_sha256: crate::evidence::sha256_hex(request.goal.trim().as_bytes()),
         goal_chars: request.goal.trim().chars().count(),
+        images: Vec::new(),
     })
 }
 
@@ -1006,6 +1015,7 @@ pub fn record(profile: &Profile, drafted: &Drafted, by: &str, own_id: &str, star
         automatic_merge: false,
         account: None,
         mcp: Vec::new(),
+        images: drafted.images.clone(),
     });
 }
 
@@ -1921,6 +1931,33 @@ mod tests {
                 format!("copilot's model ({expected_model}) is writing the plan")
             );
         }
+    }
+
+    /// #1401: the images sent with the Plan box go to the turn that writes the plan, with each
+    /// of its tries, as the runner attaches them; never into its prompt or the plan.
+    #[tokio::test]
+    async fn the_plan_box_images_go_with_every_try_of_the_turn_that_writes_the_plan() {
+        let f = fixture();
+        let sketch = crate::images::NewImage::new("sketch.png", crate::images::tests::png(64));
+        let model = Scripted::new(&[fenced(BAD), fenced(GOOD)]);
+        let drafted = write(
+            &model,
+            default_model().with_images(vec![sketch.clone()]),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(drafted.tries, 2);
+        let asked = model.asked();
+        assert_eq!(asked.len(), 2);
+        let encoded = data_encoding::BASE64.encode(&sketch.data);
+        for (task, _) in asked {
+            assert_eq!(task.images, std::slice::from_ref(&sketch));
+            assert!(!task.prompt.contains(&encoded));
+        }
+        assert!(!drafted.plan.contains("sketch.png") && !drafted.plan.contains(&encoded));
     }
 
     #[tokio::test]

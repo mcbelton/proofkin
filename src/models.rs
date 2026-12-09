@@ -718,6 +718,10 @@ pub struct Offered {
     /// and the model runs on its normal window).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<Window>,
+    /// Whether it takes images, as the provider lists it (none: the list doesn't say, as
+    /// older peers' don't). See [`crate::llm::images::takes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 /// The models each provider offers an agent's account.
@@ -817,6 +821,10 @@ impl Offered {
                 .and_then(text)
                 .filter(|e| e.len() <= 20 && e.chars().all(|c| c.is_ascii_alphanumeric())),
             windows: windows_of(model),
+            vision: field(model, "capabilities")
+                .and_then(|c| field(c, "supports"))
+                .and_then(|s| field(s, "vision"))
+                .and_then(serde_json::Value::as_bool),
             id,
         })
     }

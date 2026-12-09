@@ -1,4 +1,6 @@
 mod cli;
+#[cfg(test)]
+pub(crate) mod fake_cli;
 mod permissions;
 
 use std::collections::BTreeMap;
@@ -14,14 +16,15 @@ use copilot_sdk::rpc::SandboxConfig;
 use copilot_sdk::session::Session;
 use copilot_sdk::session_events::UsageGetMetricsResult;
 use copilot_sdk::subscription::RecvErrorKind;
-use copilot_sdk::types::{CreateSessionOptions, MessageOptions, SystemMessageConfig};
+use copilot_sdk::types::{Attachment, CreateSessionOptions, MessageOptions, SystemMessageConfig};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::images::{ImageFile, ImageFiles};
 use super::policy::{
     BuildTools, RustToolchain, Workspace, home_secret_paths, patch_paths, temp_folder,
 };
-use super::{Access, ActivityReporter, LlmTask, Ran, Usage};
+use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::mcp::McpServer;
 use crate::profile::{CopilotCredentials, DEFAULT_GITHUB_HOST, github_login};
 use crate::protocol::{ActivityCheck, ActivityCheckStatus};
@@ -110,6 +113,25 @@ fn task_instructions(prompt: &str, shell_gets_temp: bool) -> String {
         Some(task) => format!("{rule}{TEMP_FOLDER_NOTE}\n\n{task}"),
         None => format!("{TEMP_FOLDER_NOTE}\n\n{prompt}"),
     }
+}
+
+/// The message a task's session is sent: its `instructions`, with each of its `images`
+/// attached as a file by its path, Copilot's own option for them (the CLI's `--attachment`).
+fn task_message(instructions: String, images: &[ImageFile]) -> MessageOptions {
+    let message = MessageOptions::new(instructions).with_wait_timeout(SDK_WAIT);
+    if images.is_empty() {
+        return message;
+    }
+    message.with_attachments(
+        images
+            .iter()
+            .map(|file| Attachment::File {
+                path: file.path.clone(),
+                display_name: Some(file.image.name.clone()),
+                line_range: None,
+            })
+            .collect(),
+    )
 }
 
 /// A chat question gets its own instructions in place of the CLI's system message.
@@ -373,6 +395,16 @@ impl CopilotBackend {
             .find(|m| m.id.eq_ignore_ascii_case(model))
     }
 
+    /// Refuses images for a run on `model` (none: Copilot's own default) unless Copilot lists
+    /// it as a model that takes them (see [`super::images::takes`]).
+    pub async fn takes_images(&self, model: Option<&str>) -> Result<()> {
+        let listed = match model {
+            Some(model) => self.listed(model).await,
+            None => None,
+        };
+        super::images::takes(Provider::Copilot, model, listed.as_slice())
+    }
+
     /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
     /// it) and the MCP servers `mcp`, on its model (if it names one) out of `allowed`
     /// (empty: any). The result names the models that answered, as the CLI's usage
@@ -413,6 +445,8 @@ impl CopilotBackend {
         // The model's temp folder goes when its run does, unless it was there before.
         let _temp = (access == Access::Full && !task.question_only)
             .then(|| TempFolderGuard::new(temp_folder(workspace)));
+        // Its images, in its temp folder until its run ends, are attached to its message.
+        let images = ImageFiles::write(workspace, &task.images)?;
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
@@ -537,8 +571,7 @@ impl CopilotBackend {
         // If this future is dropped (the task was cancelled), stop the model too.
         let mut guard = AbortOnDrop(Some(session.clone()));
         let instructions = task_instructions(&task.prompt, policy.temp.is_some());
-        let wait =
-            session.send_and_wait(MessageOptions::new(instructions).with_wait_timeout(SDK_WAIT));
+        let wait = session.send_and_wait(task_message(instructions, images.files()));
         let checking = || checks.lock().unwrap().waiting(Instant::now());
         let reply = match crate::awake::timeout_except(TASK_TIMEOUT, checking, wait).await {
             Some(reply) => reply.map_err(anyhow::Error::from),
@@ -2106,5 +2139,83 @@ mod tests {
             env.contains(&("VCINSTALLDIR".to_owned(), vc.join("").into_os_string())),
             "the CLI still starts with Visual C++'s folder: {env:?}"
         );
+    }
+
+    /// #1401: a fake Copilot CLI gets a file attachment, Copilot's own option for images (the
+    /// CLI's `--attachment`), for each of a task's images: its file in the task's temp folder,
+    /// named by the runner, holding the image while the model runs. They go with the run, and
+    /// the task's commit has only the model's work. A model Copilot doesn't list as taking
+    /// images, or its unknown default, never gets any.
+    #[tokio::test]
+    async fn a_fake_copilot_cli_gets_an_attachment_for_each_image_in_the_temp_folder_never_committed()
+     {
+        let repo = crate::worktree::tests::repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = crate::worktree::Worktree::create(repo.path(), root.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let sees = crate::models::Offered {
+            id: "sees".into(),
+            vision: Some(true),
+            ..Default::default()
+        };
+        let fake = fake_cli::FakeCli::start(wt.path.clone(), true, vec![sees]);
+        let backend = &fake.backend;
+        let mut task = LlmTask::new(Provider::Copilot, "describe the screenshots");
+        task.model = Some("sees".into());
+        task.images = crate::llm::images::tests::sent();
+        backend.takes_images(task.model.as_deref()).await.unwrap();
+        let ran = backend
+            .run(
+                &task,
+                Access::WorkspaceWrite,
+                &wt.path,
+                &BTreeMap::new(),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let sent = fake.sent();
+        assert_eq!(ran.output, fake_cli::answer(&sent[0]));
+        assert!(
+            ran.output.contains(&format!(
+                "evil.png (sha256 {})",
+                crate::evidence::sha256_hex(&task.images[0].data)
+            )),
+            "the model's answer names each image it was given: {}",
+            ran.output
+        );
+        assert_eq!(sent.len(), 1, "one message");
+        let temp = std::path::absolute(temp_folder(&wt.path)).unwrap();
+        let attached = &sent[0];
+        assert_eq!(attached.len(), task.images.len(), "one attachment each");
+        for (file, image) in attached.iter().zip(&task.images) {
+            let attachment = &file["attachment"];
+            assert_eq!(attachment["type"], "file");
+            let path = PathBuf::from(attachment["path"].as_str().unwrap());
+            assert!(path.starts_with(&temp), "{path:?}");
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("image-")
+            );
+            assert_eq!(file["held"], crate::evidence::sha256_hex(&image.data));
+        }
+        let shown: Vec<&Value> = attached
+            .iter()
+            .map(|f| &f["attachment"]["displayName"])
+            .collect();
+        assert_eq!(shown, [&json!("evil.png"), &json!("diagram.gif")]);
+        assert!(!temp.exists(), "they go with the run");
+        let (record, patch) = wt.commit("task 1").await.unwrap();
+        assert_eq!(record.files, ["notes.md"]);
+        assert!(record.left_out.is_empty(), "{:?}", record.left_out);
+        assert!(!patch.unwrap().contains("image-1"));
+
+        assert!(backend.takes_images(Some("blind")).await.is_err());
+        assert!(backend.takes_images(None).await.is_err());
     }
 }

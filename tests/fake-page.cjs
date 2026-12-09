@@ -215,9 +215,14 @@ class Element extends Node {
         const result = fn.call(n, event);
         if (result && typeof result.then === "function") event.pending.push(result);
       }
-      if (!["click", "submit", "change", "input", "keydown"].includes(event.type)) break;
+      if (!["click", "submit", "change", "input", "keydown", "paste", "dragover", "dragleave", "drop"].includes(event.type)) break;
     }
     return !event.defaultPrevented;
+  }
+  // A click as the browser's own click() makes one: a file input's opens its picker, which a
+  // test plays by setting its `files` and firing change.
+  click() {
+    return this.dispatchEvent(newEvent("click"));
   }
   focus() {
     document.activeElement = this;

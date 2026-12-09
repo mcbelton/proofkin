@@ -732,7 +732,7 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
             let trial = standin
-                .ask_with_model(&profile, asker, &question, bridge.path())
+                .ask_with_model(&profile, asker, &question, bridge.path(), &[])
                 .await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&trial)?);

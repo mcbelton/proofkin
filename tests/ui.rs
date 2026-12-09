@@ -26875,6 +26875,31 @@ fn an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// #1401: every message box a model answers takes images with its message. Attach image, a
+/// paste and a drop each add a thumbnail, Remove takes it out, and a file the agent would refuse
+/// (not a PNG, JPEG, GIF or WebP image by its content, over 5 MB, or a sixth) is refused before
+/// sending, saying why and the limits. Run task and Develop send the images with the message in
+/// the requests the Rust tests of turns send (POST /api/tasks and POST
+/// /api/develop/sessions/{id}/messages with images as {name, data}), and Plan with each step a
+/// model runs. When the chosen model can't take images the box says so before sending, in the
+/// agent's words, and Send without images sends the message alone, as it does after the agent
+/// refuses them. A sent image shows as a thumbnail named by it in the task's or step's card and
+/// the conversation, which opens it full size; Escape and Close go back to it
+/// (tests/message_images.test.cjs, run in node).
+#[test]
+fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_images.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message image tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1152: a shared folder's Checks… dialog proposes the checks its files suggest, each
 /// saying where it came from, less what its checks already run. Try checks runs the checks
 /// as the owner kept or edited them once, here, in a clean checkout of the folder's commit,

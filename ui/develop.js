@@ -1054,6 +1054,7 @@ function developMessageNode(m, session) {
       meta,
       m.ended ? el("span", { class: "badge danger", text: DEVELOP_ENDED[m.ended] ?? m.ended }) : null,
       el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", chatRefs())),
+      m.images?.length ? imageShownList(m.images, mine ? "Images you sent" : "Images") : null,
       m.tools?.length ? developToolsNode(m) : null,
       m.approval ? developApprovalNode(m.approval, session) : null));
 }
@@ -1263,8 +1264,9 @@ async function developCheckNode(id, plan, box) {
 
 // ---------- doing ----------
 
-/** Sends the owner's message: to the open session, or to a new one with the lead chosen. */
-async function developSend(text) {
+/** Sends the owner's message, with its images (`images`, each { name, data }): to the open
+ * session, or to a new one with the lead chosen. */
+async function developSend(text, images = []) {
   $("#develop-error").textContent = "";
   let session = developState.open;
   if (!session) {
@@ -1293,9 +1295,19 @@ async function developSend(text) {
     developShow(session);
   }
   const view = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages`, {
-    method: "POST", body: JSON.stringify({ text }),
+    method: "POST", body: JSON.stringify({ text, ...(images.length ? { images } : {}) }),
   });
   developShow(view);
+}
+
+/** What GET /api/images/takes is asked for Develop's next message (`query` makes it from its
+ * parameters): its open session's lead, or the lead a new session would have. */
+function developImagesQuery(query) {
+  if (developState.open) return query({ session: developState.open.id });
+  const where = $("#develop-where").value;
+  const target = !where || where === "local" ? "local" : (state.peers ?? []).find((p) => p.name === where)?.id;
+  const provider = $("#develop-provider").value;
+  return target && provider ? query({ target, provider, model: developState.picker?.selected().model }) : null;
 }
 
 /** Answers the lead's request: approves it (the change is made now) or rejects it, with the

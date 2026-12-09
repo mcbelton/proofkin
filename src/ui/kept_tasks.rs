@@ -63,6 +63,8 @@ struct StoredTask {
     card: StepCard,
     #[serde(default, skip_serializing_if = "PlanRunView::is_empty")]
     plan_run: PlanRunView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<crate::images::ShownImage>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -116,6 +118,7 @@ impl From<&TaskView> for StoredTask {
             shape: t.shape.clone(),
             card: t.card.clone(),
             plan_run: t.plan_run.clone(),
+            images: t.images.clone(),
         }
     }
 }
@@ -183,6 +186,7 @@ impl StoredTask {
             paused: StepPauses::default(),
             card,
             plan_run: self.plan_run,
+            images: self.images,
         }
     }
 }

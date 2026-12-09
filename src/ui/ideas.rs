@@ -3,6 +3,7 @@
 //! they show on the Tasks page, pause and resume, and resume after a restart; its approvals
 //! are the owner's approval requests.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,16 +12,19 @@ use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::plan_images::{PlanImages, StepImage};
 use super::{
-    ApiError, AppState, PlanProgress, Shared, bad_request, internal, pause_plan, start_plan,
+    ApiError, AppState, PlanProgress, Shared, bad_request, internal, pause_plan,
+    start_plan_with_images,
 };
 use crate::agent::{ApprovalAsk, Delivered};
 use crate::idea::{Flow, Host, Idea, NewFlow, RunEnd};
+use crate::images::NewImage;
 use crate::repo_new::{NewRepo, Starter};
 use crate::runs::RunRecord;
 
 /// The web UI's agent, as a flow sees it.
-struct IdeaHost(AppState);
+pub(super) struct IdeaHost(pub(super) AppState);
 
 #[async_trait::async_trait]
 impl Host for IdeaHost {
@@ -33,9 +37,20 @@ impl Host for IdeaHost {
             .is_some_and(|p| crate::plan::pull_request_refusal(p, folder).is_none())
     }
 
-    async fn start(&self, text: String) -> Result<(u64, String), String> {
+    async fn start(
+        &self,
+        text: String,
+        images: BTreeMap<String, Vec<NewImage>>,
+    ) -> Result<(u64, String), String> {
         self.0.agent.settle_peers().await;
-        let started = start_plan(&self.0, text, None).await?;
+        let images = PlanImages {
+            images: Vec::new(),
+            step_images: images
+                .into_iter()
+                .map(|(step, images)| (step, images.into_iter().map(StepImage::New).collect()))
+                .collect(),
+        };
+        let started = start_plan_with_images(&self.0, text, images).await?;
         Ok((started.plan, started.run))
     }
 
@@ -105,10 +120,18 @@ pub(super) fn resume(s: &AppState) {
     }
 }
 
-/// Flow `flow` as the page shows it, with the open approval request of its stage.
+/// Flow `flow` as the page shows it, with the open approval request of its stage, and the
+/// images sent with its problem, each with the link that serves it.
 fn view(s: &Shared, flow: &Flow) -> Value {
     let approvals = s.agent.approvals();
-    flow.view(|title| approvals.iter().find(|a| a.title == title).map(|a| a.id))
+    let mut view = flow.view(|title| approvals.iter().find(|a| a.title == title).map(|a| a.id));
+    if let Ok(told) = s.ideas.images().list(&flow.id)
+        && !told.is_empty()
+    {
+        let link = format!("/api/ideas/{}/images", flow.id);
+        view["images"] = json!(crate::images::shown(&told, &link));
+    }
+    view
 }
 
 fn refused(e: anyhow::Error) -> ApiError {
@@ -184,6 +207,11 @@ pub(super) struct NewBody {
     test: Option<String>,
     #[serde(default)]
     lint: Option<String>,
+    /// The images sent with the problem (#1401), each `{"name", "data"}` with the content in
+    /// base64: kept with the flow, and given to the turns that start its stages' plans from
+    /// the idea.
+    #[serde(default)]
+    images: Vec<NewImage>,
 }
 
 /// `POST /api/ideas`: a new flow. Its first plan starts now (a plan that can't start
@@ -217,6 +245,21 @@ pub(super) async fn create(
     };
     // Checked before anything is made.
     let checked = Flow::new("idea-0".to_owned(), new.clone()).map_err(refused)?;
+    // Its images too, and that the turns they go to take them (#1401).
+    let told = super::images::checked(&body.images)?;
+    let images = crate::images::as_told(&body.images, &told);
+    if !images.is_empty() {
+        let text = checked.plan_text(0, false).map_err(refused)?;
+        let plan = crate::plan::Plan::parse(&text).map_err(refused)?;
+        if let Some(why) = plan
+            .steps
+            .iter()
+            .filter(|step| step.after.is_empty() && step.runs_model())
+            .find_map(|step| super::plan_images::refusal(&s, &plan, step))
+        {
+            return Err(super::images::refused(why));
+        }
+    }
     let mut said = String::new();
     if new_repo {
         if !body.confirmed {
@@ -237,6 +280,10 @@ pub(super) async fn create(
         said = new_repository(&s, &checked, &repo).await.map_err(refused)?;
     }
     let flow = s.ideas.create(new).map_err(refused)?;
+    if let Err(e) = s.ideas.images().save(&flow.id, &images) {
+        let _ = s.ideas.remove(&flow.id);
+        return Err(internal(format!("{e:#}")));
+    }
     if !new_repo
         && let Err(error) = crate::idea::start_stage(&s.ideas, &flow.id, &IdeaHost(s.clone())).await
     {

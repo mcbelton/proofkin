@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "IMAGES-UI-1",
+      "area": "message images",
+      "claim": "Every message box a model answers (Chat's Ask an agent, Run task, Plan, Develop, From an idea, the stand-in's Try it) has Attach image, and takes images pasted in its text box or dropped on it, each shown as a thumbnail named by its file with its own Remove. The box states its limits (PNG, JPEG, GIF or WebP, up to 5 MB each, 5 per message) and, before anything is sent, refuses a file that isn't one of those images by its content, is over 5 MB or would be a sixth, saying why and the limits.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
+      ]
+    },
+    {
+      "id": "IMAGES-UI-2",
+      "area": "message images",
+      "claim": "Run task and Develop send a message's images with it, each as {name, data} in base64, in the requests the agent's turn tests send (POST /api/tasks and POST /api/develop/sessions/{id}/messages); Plan keeps them with the plan and gives each step a model runs all of them; a message without images sends none.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
+      ]
+    },
+    {
+      "id": "IMAGES-UI-3",
+      "area": "message images",
+      "claim": "When the chosen provider or model can't take images (GET /api/images/takes), the box says so before sending, in the agent's words, and Send doesn't send them: Send without images sends the message alone. A refusal of the agent's shows the same way, in its words, keeping what was typed.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
+      ]
+    },
+    {
+      "id": "IMAGES-UI-4",
+      "area": "message images",
+      "claim": "A sent image shows as a thumbnail, named by the image, in the task's or plan step's card and in Develop's conversation, read through the page's own sign-in; it opens full size with its name, type and size, and Escape or Close goes back to it. An image that can't be read says why.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
+      ]
+    }
+  ]
+}

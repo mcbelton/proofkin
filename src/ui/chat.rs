@@ -170,6 +170,10 @@ pub(super) struct AskBody {
     effort: Option<String>,
     lookup_context: Option<bool>,
     context_peers: Option<Vec<String>>,
+    /// The images sent with the question: only the responder's runner gets them, never a
+    /// context source (see [`super::images`]).
+    #[serde(default)]
+    images: Vec<crate::images::NewImage>,
 }
 
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
@@ -207,6 +211,9 @@ pub(super) async fn ask(
     } else {
         None
     };
+    if !body.images.is_empty() && responder.is_none() {
+        super::images::learn_models(&app, provider).await;
+    }
     let body = TaskBody {
         target: body.target,
         provider,
@@ -217,6 +224,7 @@ pub(super) async fn ask(
         mcp: Vec::new(),
         checks: Vec::new(),
         attempts: None,
+        images: body.images,
     };
     let task = start_task_with(&app, body, None, true)?;
     let hits = if lookup {

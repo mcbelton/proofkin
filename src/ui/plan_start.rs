@@ -3,6 +3,9 @@ use super::*;
 #[derive(Deserialize)]
 pub(super) struct PlanBody {
     pub(super) text: String,
+    /// The images sent with it in the Plan box, and those its steps carry (#1401).
+    #[serde(flatten)]
+    pub(super) images: plan_images::PlanImages,
 }
 
 #[derive(Deserialize)]
@@ -11,6 +14,9 @@ pub(super) struct CreatePlanBody {
     /// A lead session's request to run a plan, which running this edited plan approves.
     #[serde(default)]
     pub(super) develop_approval: Option<String>,
+    /// The images sent with it in the Plan box, and those its steps carry (#1401).
+    #[serde(flatten)]
+    pub(super) images: plan_images::PlanImages,
 }
 
 pub(super) async fn create_plan_route(
@@ -18,6 +24,11 @@ pub(super) async fn create_plan_route(
     Json(body): Json<CreatePlanBody>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(request) = body.develop_approval {
+        if !body.images.images.is_empty() || !body.images.step_images.is_empty() {
+            return Err(bad_request(
+                "a lead session's plan is run without images: send it without them",
+            ));
+        }
         let decided = develop::decide(&s, &request, develop::Answer::Edited(body.text)).await?;
         return Ok(Json(json!({
             "plan": decided["result"]["plan"],
@@ -25,20 +36,32 @@ pub(super) async fn create_plan_route(
             "develop": decided["session"]["id"],
         })));
     }
-    create_plan(State(s), Json(PlanBody { text: body.text })).await
+    create_plan(
+        State(s),
+        Json(PlanBody {
+            text: body.text,
+            images: body.images,
+        }),
+    )
+    .await
 }
 
 /// Runs a plan (see [`crate::plan`]); each step shows up as a task, updated live.
-/// When it ends, the run and its evidence report are saved in the profile.
+/// When it ends, the run and its evidence report are saved in the profile. With images
+/// (#1401), it answers with those kept with the plan too.
 pub(super) async fn create_plan(
     State(s): State<AppState>,
     Json(body): Json<PlanBody>,
 ) -> Result<Json<Value>, ApiError> {
     s.agent.settle_peers().await;
-    let started = start_plan(&s, body.text, None).await.map_err(bad_request)?;
-    Ok(Json(
-        json!({ "plan": started.plan, "steps": started.steps }),
-    ))
+    let started = start_plan_with_images(&s, body.text, body.images)
+        .await
+        .map_err(bad_request)?;
+    let mut answer = json!({ "plan": started.plan, "steps": started.steps });
+    if !started.images.is_empty() {
+        answer["images"] = json!(started.images);
+    }
+    Ok(Json(answer))
 }
 
 /// A plan started by [`start_plan`].
@@ -46,6 +69,8 @@ pub(super) struct StartedPlan {
     pub(super) plan: u64,
     pub(super) run: String,
     pub(super) steps: HashMap<String, u64>,
+    /// The images sent with it, kept with the plan (#1401).
+    pub(super) images: Vec<crate::images::ShownImage>,
     /// The saved run's verdict line and id, when the plan ends.
     pub(super) done: tokio::task::JoinHandle<crate::schedule::Outcome>,
 }
@@ -363,6 +388,7 @@ pub(super) fn step_view(
         paused: StepPauses::default(),
         card: StepCard::of(step, target),
         plan_run: PlanRunView::default(),
+        images: Vec::new(),
     }
 }
 
@@ -407,12 +433,29 @@ pub(super) async fn start_plan_for(
     via: Option<&'static str>,
     session: Option<&str>,
 ) -> Result<StartedPlan, String> {
-    if let Ok(plan) = Plan::parse(&text) {
+    bring_clones_up(s, &text).await;
+    start_plan_now(s, text, via, session)
+}
+
+/// [`start_plan`] with the images sent with it and those its steps carry (#1401): the Plan
+/// box's, and From an idea's (see [`plan_images`]).
+pub(super) async fn start_plan_with_images(
+    s: &AppState,
+    text: String,
+    images: plan_images::PlanImages,
+) -> Result<StartedPlan, String> {
+    bring_clones_up(s, &text).await;
+    start_plan_now_with(s, text, None, None, images)
+}
+
+/// Brings the clones of the linked repositories plan `text`'s folders use up to date (see
+/// [`start_plan_for`]).
+async fn bring_clones_up(s: &AppState, text: &str) {
+    if let Ok(plan) = Plan::parse(text) {
         let profile = s.profile_now();
         let squads = s.squads.lock().unwrap().clone();
         plan_clones(s, &profile, &plan, &s.agent.peers(), &squads).await;
     }
-    start_plan_now(s, text, via, session)
 }
 
 /// [`start_plan_for`] with the linked repositories' clones as they are: for the scheduler,
@@ -425,6 +468,17 @@ pub(super) fn start_plan_now(
     text: String,
     via: Option<&'static str>,
     session: Option<&str>,
+) -> Result<StartedPlan, String> {
+    start_plan_now_with(s, text, via, session, plan_images::PlanImages::default())
+}
+
+/// [`start_plan_now`] with `images`, kept with the plan and its steps' tasks once checked.
+fn start_plan_now_with(
+    s: &AppState,
+    text: String,
+    via: Option<&'static str>,
+    session: Option<&str>,
+    images: plan_images::PlanImages,
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
@@ -464,20 +518,30 @@ pub(super) fn start_plan_now(
     }
     let ready = plan.prepare(&kb, &skills).map_err(|e| format!("{e:#}"))?;
     let work = crate::plan::work_context(&profile, &plan).map_err(|e| format!("{e:#}"))?;
+    // Its images, checked before anything of it is kept or shown (#1401).
+    let images = plan_images::check(s, &ready, images)?;
     let plan_id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
-    let mut ids = HashMap::new();
+    let ids: HashMap<String, u64> = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+            (step.id.clone(), id)
+        })
+        .collect();
+    let mut kept = plan_images::keep(s, plan_id, &ids, &images)?;
     let repos = project_repos(s, &plan);
     let peers = s.agent.peers();
     let plan_run = PlanRunView::of(&plan, now_ms());
     for step in &plan.steps {
-        let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
-        ids.insert(step.id.clone(), id);
+        let id = ids[&step.id];
         let mut view = step_view(id, plan_id, step, via);
         view.shape = StepShape::in_plan(step, &plan, &repos);
         let prepared = ready.steps.iter().find(|r| r.id == step.id);
         let peer = plan_view::named_peer(step, &peers);
         view.card.choose(step, &plan, prepared, peer);
         view.plan_run = plan_run.clone();
+        view.images = kept.steps.remove(&step.id).unwrap_or_default();
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -525,6 +589,7 @@ pub(super) fn start_plan_now(
         plan: plan_id,
         run,
         steps: ids,
+        images: kept.plan,
         done,
     })
 }

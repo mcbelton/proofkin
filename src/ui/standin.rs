@@ -722,13 +722,15 @@ pub(super) async fn remove_never(
 /// release's), on the running agent's executor when it runs that provider (else one started
 /// for the question), keeping nothing and counting toward no limit. Answers the decision,
 /// why, and the reply as the asker would see it, as `proofkin standin ask --json` gives them,
-/// and as it prints them (`shown`).
+/// and as it prints them (`shown`). The question may carry `images` (see
+/// [`super::images`]), given to the model only, refused unless it takes them; the answer tells
+/// of them (`images`) but nothing keeps them.
 pub(super) async fn try_question(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("try", &body)?;
-    only("try", body, &["asker", "question"])?;
+    only("try", body, &["asker", "question", "images"])?;
     let asker = match body.get("asker") {
         Some(asker) => text("asker", asker)?,
         None => String::new(),
@@ -744,6 +746,18 @@ pub(super) async fn try_question(
             "give the question to ask, like \"When does the payments release ship?\"",
         ));
     }
+    let images: Vec<crate::images::NewImage> = match body.get("images") {
+        Some(images) => serde_json::from_value(images.clone())
+            .map_err(|e| refused("images", format!("the images: {e}")))?,
+        None => Vec::new(),
+    };
+    let told = crate::images::check(&images).map_err(|e| refused("images", format!("{e:#}")))?;
+    let images = crate::images::as_told(&images, &told);
+    if !images.is_empty() {
+        super::images::standin_takes(&s)
+            .await
+            .map_err(|e| refused("images", super::images::refusal(format!("{e:#}"))))?;
+    }
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let ours = match (standin.answerer(&profile), &s.executor) {
@@ -754,7 +768,8 @@ pub(super) async fn try_question(
     };
     let trial = match ours {
         Some((executor, answerer)) => {
-            let asking = answerer.asking(executor.as_ref());
+            let mut asking = answerer.asking(executor.as_ref());
+            asking.images = &images;
             standin.ask(&profile, asker, &question, &asking).await
         }
         None => {
@@ -762,12 +777,15 @@ pub(super) async fn try_question(
                 crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
             );
             standin
-                .ask_with_model(&profile, asker, &question, bridge)
+                .ask_with_model(&profile, asker, &question, bridge, &images)
                 .await
         }
     };
     let mut answer = serde_json::to_value(&trial).map_err(internal)?;
     answer["shown"] = json!(trial.describe());
+    if !told.is_empty() {
+        answer["images"] = json!(told);
+    }
     Ok(Json(answer))
 }
 

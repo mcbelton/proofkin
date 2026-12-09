@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "IMAGES-1",
+      "area": "message images",
+      "claim": "A message takes only PNG, JPEG, GIF and WebP images, known by their content whatever their name or stated type, of at most 5 MB each and 5 per message; anything else is refused with an error that states the limits, and a refused message keeps none of its images. Each image keeps its name (the last part, without control characters), its type, its size and its SHA-256.",
+      "tests": [
+        "lib::images::images_keep_to_their_kinds_size_and_number"
+      ]
+    },
+    {
+      "id": "IMAGES-2",
+      "area": "message images",
+      "claim": "A message's images are kept in the profile beside the message, owner-only, read back only as they were sent, and removed with it; a store removes the images of every message it let go.",
+      "tests": [
+        "lib::images::a_store_keeps_a_messages_images_privately_until_it_is_removed",
+        "lib::images::retain_removes_the_images_of_messages_let_go"
+      ]
+    },
+    {
+      "id": "IMAGES-3",
+      "area": "message images",
+      "claim": "Data retention removes a message's images when it removes the message, so none outlives it: a lead session's when it is purged after its undo time, a flow from an idea's when it is deleted, and the web UI's tasks', plans' and plan steps' when they are pruned, cleared or not kept across a restart.",
+      "tests": [
+        "lib::develop::purging_a_deleted_session_removes_its_messages_images",
+        "lib::idea::deleting_a_flow_removes_its_problems_images",
+        "lib::ui::tasks::tasks_let_go_take_their_images_with_them"
+      ]
+    },
+    {
+      "id": "IMAGES-4",
+      "area": "message images",
+      "claim": "The audit log names each image sent with a message by its name, type, size and SHA-256, never its content.",
+      "tests": [
+        "lib::audit::the_audit_names_a_messages_images_never_their_content"
+      ]
+    }
+  ]
+}

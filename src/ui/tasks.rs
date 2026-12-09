@@ -3,10 +3,11 @@ use super::*;
 /// Lets the oldest finished tasks go until at most `limit` are left (running ones always
 /// stay): first done and cancelled work, oldest first, then, only while that isn't enough,
 /// failed work (see [`failed_work`]), oldest first. A plan's steps go together, once every
-/// one of them has finished.
-pub(super) fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) {
+/// one of them has finished. Returns the keys of the images that go with them (see
+/// [`gone_images`]).
+pub(super) fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) -> Vec<String> {
     if tasks.len() <= limit {
-        return;
+        return Vec::new();
     }
     let running: HashSet<u64> = tasks
         .iter()
@@ -41,7 +42,57 @@ pub(super) fn prune_tasks(tasks: &mut Vec<TaskView>, limit: usize) {
             }
         }
     }
+    let images = gone_images(tasks, &gone);
     tasks.retain(|t| !gone.contains(&t.id));
+    images
+}
+
+/// The keys of the images that go with the tasks of `tasks` that `gone` names (see
+/// [`Profile::task_images`]): their ids, and their plans' once no step of the plan is left.
+pub(super) fn gone_images(tasks: &[TaskView], gone: &HashSet<u64>) -> Vec<String> {
+    let staying: HashSet<u64> = tasks
+        .iter()
+        .filter(|t| !gone.contains(&t.id))
+        .filter_map(|t| t.plan)
+        .collect();
+    let mut plans = HashSet::new();
+    let mut keys = Vec::new();
+    for task in tasks.iter().filter(|t| gone.contains(&t.id)) {
+        keys.push(task.id.to_string());
+        if let Some(plan) = task.plan
+            && !staying.contains(&plan)
+            && plans.insert(plan)
+        {
+            keys.push(plan.to_string());
+        }
+    }
+    keys
+}
+
+/// Removes the images of the tasks and plans `keys` names from `store` (a profile's
+/// [`Profile::task_images`], see [`gone_images`]), now that they are let go: none outlives
+/// its task.
+pub(super) fn forget_images(store: &crate::images::ImageStore, keys: &[String]) {
+    for key in keys {
+        if let Err(e) = store.remove(key) {
+            eprintln!("could not remove the images of task {key}: {e:#}");
+        }
+    }
+}
+
+/// Removes from `store` (a profile's [`Profile::task_images`]) the images of the tasks and
+/// plans that aren't among `tasks` (the tasks kept from before a restart): their tasks went
+/// with it.
+pub(super) fn forget_images_of_others(store: &crate::images::ImageStore, tasks: &[TaskView]) {
+    let kept: HashSet<String> = tasks
+        .iter()
+        .flat_map(|t| [Some(t.id), t.plan])
+        .flatten()
+        .map(|id| id.to_string())
+        .collect();
+    if let Err(e) = store.retain(|key| kept.contains(key)) {
+        eprintln!("could not remove the images of the tasks let go: {e:#}");
+    }
 }
 
 /// Each plan in `tasks` with the first run of its family: a plan and the runs that resume
@@ -127,12 +178,19 @@ pub(super) struct TaskBody {
     /// The reasoning effort it works at (default: the agent's or the peer's default).
     #[serde(default)]
     pub(super) effort: Option<String>,
+    /// The images sent with it: kept with the task, and given only to the runner that runs it
+    /// (see [`super::images`]).
+    #[serde(default)]
+    pub(super) images: Vec<crate::images::NewImage>,
 }
 
 pub(super) async fn create_task(
     State(s): State<AppState>,
     Json(body): Json<TaskBody>,
 ) -> Result<Json<Value>, ApiError> {
+    if !body.images.is_empty() && body.target == "local" {
+        super::images::learn_models(&s, body.provider).await;
+    }
     start_task(&s, body, None).map(|view| Json(json!(view)))
 }
 
@@ -204,6 +262,10 @@ pub(super) fn start_task_with(
     {
         task = task.in_share(share);
     }
+    // Its images go only to the runner that runs it, under the names they are told by.
+    let told = super::images::checked(&body.images)?;
+    task.images = crate::images::as_told(&body.images, &told);
+    let images = !task.images.is_empty();
     enum Route {
         Local(Arc<dyn Executor>),
         Peer(iroh::EndpointId, String),
@@ -223,6 +285,10 @@ pub(super) fn start_task_with(
                     )
                     .map_err(|error| bad_request(error.to_string()))?;
                 }
+                if images {
+                    super::images::here(s, task.provider, task.model.as_deref())
+                        .map_err(|e| super::images::refused(format!("{e:#}")))?;
+                }
                 Route::Local(e.clone())
             }
             _ => {
@@ -234,17 +300,24 @@ pub(super) fn start_task_with(
         },
         "auto" if !chat => {
             // A peer that allows the model and reasoning effort it asks for, if one does
-            // (their hello says); else the first, which says why it refuses.
+            // (their hello says), and takes its images if it has some; else the first, which
+            // says why it refuses.
             let admits = |p: &PeerInfo| {
                 crate::models::choice(&p.models, body.provider)
                     .admits(task.model.as_deref(), task.effort.as_deref())
+            };
+            let takes = |p: &PeerInfo| {
+                !images
+                    || s.agent
+                        .takes_images(p.id, task.provider, task.model.as_deref())
+                        .is_ok()
             };
             let peer = s
                 .agent
                 .peers()
                 .into_iter()
                 .filter(|p| p.capabilities.contains(&body.provider))
-                .min_by_key(|p| (p.pause().is_some(), !admits(p)))
+                .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
                 .ok_or_else(|| {
                     bad_request(format!("no connected peer serves {}", body.provider))
                 })?;
@@ -256,14 +329,19 @@ pub(super) fn start_task_with(
         squad if !chat && squad.starts_with('#') => {
             let squad = &squad[1..];
             let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
-            let choice = crate::plan::squad_choice(
-                &s.agent,
-                &squads,
-                squad,
-                &task,
-                &std::collections::HashSet::new(),
-            )
-            .map_err(|e| bad_request(format!("{e:#}")))?;
+            let none = std::collections::HashSet::new();
+            let choice = crate::plan::squad_choice(&s.agent, &squads, squad, &task, &none)
+                .map_err(|e| {
+                    // Refused for its images only: it can go without them.
+                    let without = crate::plan::squad_choice_with(
+                        &s.agent, &squads, squad, &task, &none, false,
+                    );
+                    if images && without.is_ok() {
+                        super::images::refused(format!("{e:#}"))
+                    } else {
+                        bad_request(format!("{e:#}"))
+                    }
+                })?;
             Route::Squad(squad.to_owned(), Box::new(choice))
         }
         id => {
@@ -309,6 +387,12 @@ pub(super) fn start_task_with(
             Route::Peer(peer.id, peer.name)
         }
     };
+    // The peer it goes to must take its images (a squad's member was chosen so).
+    if images && let Route::Peer(peer, _) = &route {
+        s.agent
+            .takes_images(*peer, task.provider, task.model.as_deref())
+            .map_err(|e| super::images::refused(format!("{e:#}")))?;
+    }
     let active = s.agent.try_work_in_progress().map_err(bad_request)?;
     let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = match &route {
@@ -317,6 +401,15 @@ pub(super) fn start_task_with(
         Route::Squad(_, choice) => choice.peer.name.clone(),
     };
     let mut view = standalone_task(id, body.provider, prompt, target, via);
+    if images {
+        let kept = s
+            .info
+            .profile
+            .task_images()
+            .save(&id.to_string(), &task.images)
+            .map_err(internal)?;
+        view.images = crate::images::shown(&kept, &format!("/api/tasks/{id}/images"));
+    }
     if let Route::Squad(squad, choice) = &route {
         view.squad = Some(squad.clone());
         // Why the squad picked this member (machine load), until the member reports.
@@ -438,6 +531,7 @@ pub(super) fn standalone_task(
         paused: StepPauses::default(),
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
+        images: Vec::new(),
     }
 }
 
@@ -737,16 +831,18 @@ pub(super) async fn clear_tasks(
                 .map_err(|e| bad_request(format!("the plans and tasks to clear: {e}")))?,
         )
     };
-    let (cleared, tasks) = {
+    let (cleared, tasks, images) = {
         let mut tasks = s.tasks.lock().unwrap();
         let gone = match &chosen {
             None => finished_tasks(&tasks),
             Some(chosen) => chosen_tasks(&tasks, chosen)?,
         };
+        let images = gone_images(&tasks, &gone);
         tasks.retain(|t| !gone.contains(&t.id));
         s.send(json!({ "type": "tasks", "tasks": tasks.as_slice() }));
-        (gone.len(), tasks.clone())
+        (gone.len(), tasks.clone(), images)
     };
+    forget_images(&s.info.profile.task_images(), &images);
     s.unsaved.notify_one();
     Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
 }
@@ -872,6 +968,46 @@ mod tests {
         prune_tasks(&mut tasks, 1);
         let ids: Vec<u64> = tasks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 5, 6], "running tasks and running plans stay");
+    }
+
+    /// The images sent with tasks, plans and plan steps go when their task is let go (a
+    /// plan's once its steps are), whether pruned, cleared or not kept across a restart;
+    /// those of the tasks that stay are kept.
+    #[test]
+    fn tasks_let_go_take_their_images_with_them() {
+        use crate::images::{ImageStore, NewImage, tests::png};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().join("task-images"));
+        let mut tasks = vec![
+            task(1, "running", None),
+            task(4, "done", None),
+            task(7, "cancelled", None),
+            task(8, "done", Some(30)),
+            task(9, "skipped", Some(30)),
+            task(11, "done", None),
+        ];
+        for key in ["1", "4", "7", "8", "30", "11"] {
+            store
+                .save(key, &[NewImage::new("shot.png", png(16))])
+                .unwrap();
+        }
+        let gone = prune_tasks(&mut tasks, 3);
+        assert_eq!(gone, ["4", "7", "8", "30", "9"]);
+        forget_images(&store, &gone);
+        assert_eq!(store.messages().unwrap(), ["1", "11"]);
+
+        // Cleared by the owner.
+        let gone = gone_images(&tasks, &HashSet::from([11]));
+        assert_eq!(gone, ["11"]);
+        forget_images(&store, &gone);
+        assert_eq!(store.messages().unwrap(), ["1"]);
+
+        // Not kept across a restart.
+        store
+            .save("12", &[NewImage::new("a.png", png(16))])
+            .unwrap();
+        forget_images_of_others(&store, &[task(12, "done", None)]);
+        assert_eq!(store.messages().unwrap(), ["12"]);
     }
 
     fn resume_step(

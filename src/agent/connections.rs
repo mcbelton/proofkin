@@ -889,6 +889,7 @@ async fn run_connection(
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
         repo_links: inner.repo_link_profile.is_some(),
+        images: inner.executor.is_some(),
         reviews: inner.reviews_for(&peer_id),
         recovery: inner.recovery,
     };
@@ -925,6 +926,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         repo_links,
+        images,
         reviews,
         recovery,
     } = serde_json::from_str(&first)?
@@ -981,6 +983,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         repo_links,
+        images,
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
@@ -1045,7 +1048,8 @@ async fn run_connection(
                 if (task.exact_effort && !exact_effort)
                     || (task.question_only && !chat_context)
                     || (task.lead.is_some() && !lead_turns)
-                    || (task.check_run.is_some() && !check_runs))
+                    || (task.check_run.is_some() && !check_runs)
+                    || (!task.images.is_empty() && !images))
             {
                 // Closing the reply fails the request rather than running it with
                 // different settings after a reconnect to an older version.
@@ -1712,6 +1716,7 @@ mod tests {
                 lead_turns: false,
                 check_runs: false,
                 repo_links: false,
+                images: false,
                 reviews: Vec::new(),
                 context_conn: None,
                 tx,

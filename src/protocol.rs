@@ -82,6 +82,10 @@ pub enum Message {
         /// (`repo_link_request`); older peers don't, and aren't asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repo_links: bool,
+        /// The sender's runners take the images sent with a turn or task (#1401), carried in
+        /// its `task_request` ([`LlmTask::images`]); older peers don't, and aren't sent any.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        images: bool,
         /// The repositories whose pull requests the sender reviews for the receiver, as
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1864,6 +1868,50 @@ mod tests {
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
     }
 
+    /// #1401: a task request carries its images in base64, a full message's (5 images of 5 MB)
+    /// whole, through the framing peers read; content that isn't base64 isn't read as an image.
+    #[tokio::test]
+    async fn a_task_request_carries_a_full_messages_images_to_the_peer_that_runs_it() {
+        use crate::images::{MAX_IMAGE_BYTES, MAX_IMAGES, NewImage};
+        use tokio::io::AsyncBufReadExt;
+
+        let mut task = LlmTask::new(Provider::Claude, "look");
+        task.images = (0..MAX_IMAGES)
+            .map(|n| {
+                let mut data = crate::images::tests::png(MAX_IMAGE_BYTES);
+                data[100] = n as u8;
+                NewImage::new(format!("shot-{n}.png"), data)
+            })
+            .collect();
+        let msg = Message::TaskRequest {
+            task_id: 9,
+            task: Box::new(task.clone()),
+            origin: None,
+        };
+        let (mut writer, reader) = tokio::io::duplex(1 << 16);
+        let sent = tokio::spawn(async move { write_message(&mut writer, &msg).await });
+        let line = tokio::io::BufReader::new(reader)
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        sent.await.unwrap().unwrap();
+        assert!(line.len() > MAX_IMAGES * MAX_IMAGE_BYTES * 4 / 3);
+        let start = format!(
+            r#""images":[{{"name":"shot-0.png","data":"{}"#,
+            data_encoding::BASE64.encode(&task.images[0].data[..30])
+        );
+        assert!(line.contains(&start));
+        let Message::TaskRequest { task: got, .. } = serde_json::from_str(&line).unwrap() else {
+            panic!("a task request");
+        };
+        assert_eq!(got.images, task.images);
+
+        let bad = r#"{"type":"task_request","task_id":1,"task":{"provider":"claude","prompt":"x","images":[{"name":"a.png","data":"not base64!"}]}}"#;
+        assert!(serde_json::from_str::<Message>(bad).is_err());
+    }
+
     /// The note of an installed upgrade is new: older peers read a report with one, and a
     /// report without one, as older peers send it, still reads.
     #[test]
@@ -2595,6 +2643,7 @@ mod tests {
             lead_turns: true,
             check_runs: true,
             repo_links: true,
+            images: true,
             reviews: Vec::new(),
             recovery: None,
         };
@@ -2616,6 +2665,7 @@ mod tests {
             .replace(r#","lead_turns":true"#, "")
             .replace(r#","check_runs":true"#, "")
             .replace(r#","repo_links":true"#, "")
+            .replace(r#","images":true"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -2633,6 +2683,7 @@ mod tests {
             lead_turns,
             check_runs,
             repo_links,
+            images,
             version,
             ..
         } = serde_json::from_str(&older).unwrap()
@@ -2651,6 +2702,7 @@ mod tests {
                 && !lead_turns
                 && !check_runs
                 && !repo_links
+                && !images
                 && version.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.

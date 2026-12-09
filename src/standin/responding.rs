@@ -105,6 +105,20 @@ impl StandIn {
         judged: Judgment,
         bridge: PathBuf,
     ) -> Judgment {
+        self.respond_with_model_given(profile, owner, question, judged, bridge, &[])
+            .await
+    }
+
+    /// [`StandIn::respond_with_model`], its model given the `images` sent with the question.
+    pub async fn respond_with_model_given(
+        &self,
+        profile: &Profile,
+        owner: &Owner,
+        question: &Question,
+        judged: Judgment,
+        bridge: PathBuf,
+        images: &[crate::images::NewImage],
+    ) -> Judgment {
         if judged.decision != Decision::AnswerCandidate {
             return judged;
         }
@@ -128,7 +142,8 @@ impl StandIn {
                 return self.taking_message(owner, judged, why);
             }
         };
-        let asking = answerer.asking(executor.as_ref());
+        let mut asking = answerer.asking(executor.as_ref());
+        asking.images = images;
         let judged = self
             .respond(profile, owner, question, judged, &asking)
             .await;
@@ -289,17 +304,19 @@ impl StandIn {
     }
 
     /// [`StandIn::ask`] with `profile`'s model, started for an answer candidate only, with the
-    /// Node bridge `bridge` for Claude and Codex (see [`StandIn::respond_with_model`]).
+    /// Node bridge `bridge` for Claude and Codex (see [`StandIn::respond_with_model`]), given
+    /// the `images` sent with the question.
     pub async fn ask_with_model(
         &self,
         profile: &Profile,
         asker: Asker,
         text: &str,
         bridge: PathBuf,
+        images: &[crate::images::NewImage],
     ) -> Trial {
         let (standin, owner, question, judged) = self.trying(profile, asker, text);
         let judgment = standin
-            .respond_with_model(profile, &owner, &question, judged, bridge)
+            .respond_with_model_given(profile, &owner, &question, judged, bridge, images)
             .await;
         let absence = away::Absence::now(self.away, profile);
         Trial::of(profile, question, standin.dated(&owner, judgment, &absence))
@@ -587,6 +604,7 @@ impl Answerer {
             },
             agent: self.agent.as_ref().map(AgentRelease::describe),
             timeout: MODEL_TIMEOUT,
+            images: &[],
         }
     }
 }
@@ -610,6 +628,9 @@ pub struct Asking<'a> {
     pub agent: Option<String>,
     /// How long each step may take (see [`MODEL_TIMEOUT`]).
     pub timeout: Duration,
+    /// The images sent with the question (only the web UI's Try it sends any): each step's
+    /// model is given them (see [`crate::llm::images`]).
+    pub images: &'a [crate::images::NewImage],
 }
 
 impl Asking<'_> {
@@ -645,6 +666,7 @@ impl Asking<'_> {
         task.effort.clone_from(&self.effort);
         task.question_only = true;
         task.mcp = mcp.keys().cloned().collect();
+        task.images = self.images.to_vec();
         let mut ctx = TaskContext::new(Access::ReadOnly, folder.path());
         ctx.mcp = mcp;
         match tokio::time::timeout(self.timeout, self.executor.execute(&task, &ctx)).await {
@@ -820,6 +842,7 @@ mod tests {
                 instructions: &INSTRUCTIONS,
                 agent: None,
                 timeout: MODEL_TIMEOUT,
+                images: &[],
             }
         }
 

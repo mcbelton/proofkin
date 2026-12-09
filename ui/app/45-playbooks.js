@@ -840,6 +840,35 @@ async function showPlanDescribe({ focus = true } = {}) {
   const issue = $("#plan-draft-issue");
   issue.disabled = !options.github_signed_in;
   showPlanDraftIssueHint();
+  syncPlanDraftImages();
+}
+
+/** The images that go to the model that drafts the plan (#1401): made the first time, in place
+ * of #plan-draft-images; null on a page without it. */
+function planDraftImages() {
+  if (planDraftImages.box) return planDraftImages.box;
+  const slot = $("#plan-draft-images");
+  if (!slot) return null;
+  const box = imageAttacher("plan-draft-images");
+  slot.replaceWith(box.node);
+  box.watch($("#plan-draft-goal"));
+  box.watch($("#plan-draft-note"));
+  box.dropOn($("#plan-describe"));
+  box.onSend(() => submitPlanDraft({ preventDefault() {} }), "Draft without images");
+  box.note("They go to the model that drafts the plan, on every try.");
+  // Another provider or model may not take them.
+  $("#plan-describe").addEventListener("change", syncPlanDraftImages);
+  planDraftImages.box = box;
+  return box;
+}
+
+/** Asks whether the drafting model (the profile's own, on this agent) takes images. */
+function syncPlanDraftImages() {
+  const box = planDraftImages();
+  if (!box) return;
+  const provider = $("#plan-draft-provider").value;
+  const { model } = draftModelPicker.selected();
+  box.ask(provider ? `target=local&provider=${encodeURIComponent(provider)}${model ? `&model=${encodeURIComponent(model)}` : ""}` : null);
 }
 
 /** The hint under Describe's issue field: where #N is, and what the model gets of it. */
@@ -894,11 +923,18 @@ async function submitPlanDraft(e) {
     confirm: "Replace it",
   }))) return;
   const { model, effort } = draftModelPicker.selected();
+  const images = planDraftImages();
+  if (images?.blocked()) {
+    images.point();
+    return;
+  }
+  const sent = images?.payload() ?? [];
   const body = {
     goal,
     provider: $("#plan-draft-provider").value,
     model: model ?? undefined,
     effort: effort ?? undefined,
+    ...(sent.length ? { images: sent } : {}),
   };
   if (reference) body.issue = planText.issueRef(reference);
   const tree = draftTreeFor(issue);
@@ -907,6 +943,7 @@ async function submitPlanDraft(e) {
   planDrafting = true;
   button.disabled = true;
   button.textContent = "Drafting…";
+  images?.disable(true);
   $("#plan-draft-status").textContent = "Your profile's model is writing the plan…";
   try {
     const drafted = await api("/api/plans/draft", { method: "POST", body: JSON.stringify(body) });
@@ -924,11 +961,15 @@ async function submitPlanDraft(e) {
       ? " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub."
       : "";
     toast(result + tracking, errors ? "error" : "");
+    images?.sent();
     planBuilder.setView(planBuilder.view());
   } catch (err) {
-    error.textContent = err.message;
+    // Images the agent refused: the box says so in its words, with Draft without images.
+    if (images?.failed(err)) images.point();
+    else error.textContent = err.message;
   } finally {
     planDrafting = false;
+    images?.disable(false);
     button.disabled = $("#plan-draft-provider").disabled;
     button.textContent = "Draft plan";
     $("#plan-draft-status").textContent = "";

@@ -117,7 +117,9 @@ approval, and `idle` otherwise.
 Deleting a session, at hand or archived, keeps it for ten minutes in case you undo it:
 `POST /api/develop/sessions/{id}/undelete` brings it back where it was. After that it is
 gone from the disk, whether you open Develop again or not: the agent removes it when its ten
-minutes end, or as soon as it starts if they ended while it was stopped.
+minutes end, or as soon as it starts if they ended while it was stopped. The
+[images](../README.md#images-in-a-message) sent with its messages, kept owner-only in the
+profile's `develop/images/<session>`, go with it.
 
 ## Search
 

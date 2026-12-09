@@ -157,8 +157,26 @@ function openIdeaNew() {
   $("#idea-new-error").textContent = "";
   ideaFillPeers();
   ideaSyncWhere();
+  ideaImages();
   $("#idea-new-dialog").showModal();
   $("#idea-problem").focus();
+}
+
+/** The images sent with the idea's problem (#1401): made the first time, in place of
+ * #idea-images; null on a page without it. The agent decides whether the turns that plan from
+ * the idea take them as the flow starts. */
+function ideaImages() {
+  if (ideaImages.box) return ideaImages.box;
+  const slot = $("#idea-images");
+  if (!slot) return null;
+  const box = imageAttacher("idea-images");
+  slot.replaceWith(box.node);
+  box.watch($("#idea-problem"));
+  box.dropOn($("#idea-new-form"));
+  box.onSend(() => submitIdeaNew({ preventDefault() {} }), "Start without images");
+  box.note("They are kept with the flow and go to the turns that plan from the idea, never to the tracker.");
+  ideaImages.box = box;
+  return box;
 }
 
 async function submitIdeaNew(e) {
@@ -192,8 +210,11 @@ async function submitIdeaNew(e) {
     return;
   }
   const submit = $("#idea-new-submit");
+  const images = ideaImages();
+  const sent = images?.payload() ?? [];
   ideaState.creating = true;
   submit.disabled = true;
+  images?.disable(true);
   try {
     const fields = fresh ? ideaNewRepo(repo) : null;
     if (fresh) {
@@ -231,18 +252,23 @@ async function submitIdeaNew(e) {
         reviewers: $("#idea-reviewers").value.trim() || null,
         test: $("#idea-test").value.trim() || null,
         lint: $("#idea-lint").value.trim() || null,
+        ...(sent.length ? { images: sent } : {}),
       }),
     });
     $("#idea-new-form").reset();
+    images?.sent();
     $("#idea-new-dialog").close();
     toast(answer.message);
     await loadIdeas();
     openIdea(answer.id, $("#idea-new-btn"));
   } catch (err) {
-    // What was typed stays; the server says what is wrong.
-    error.textContent = err.message;
+    // What was typed stays; the server says what is wrong. Images it refused: the box says
+    // so, with Start without images.
+    if (images?.failed(err)) images.point();
+    else error.textContent = err.message;
   } finally {
     ideaState.creating = false;
+    images?.disable(false);
     submit.disabled = false;
     submit.textContent = "Start";
   }
@@ -276,6 +302,11 @@ function renderIdeaPage() {
   $("#idea-problem-text").textContent = f.idea.problem;
   $("#idea-users-text").textContent = f.idea.users || "Not given";
   $("#idea-constraints-text").textContent = f.idea.constraints || "Not given";
+  // The images sent with its problem, each opening full size.
+  const images = f.images ?? [];
+  $("#idea-images-h").hidden = !images.length;
+  $("#idea-images-shown").hidden = !images.length;
+  $("#idea-images-shown").replaceChildren(...(images.length ? [imageShownList(images, "Images sent with the problem", "idea-image")] : []));
   const pause = $("#idea-pause");
   const paused = Boolean(f.paused);
   const pausing = ideaState.busy.has("pause");

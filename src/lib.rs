@@ -37,6 +37,7 @@ pub mod gh_auth;
 pub mod github;
 pub mod github_policy;
 pub mod idea;
+pub mod images;
 pub mod invite;
 pub mod join;
 pub mod keep_awake;

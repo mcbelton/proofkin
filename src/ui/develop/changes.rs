@@ -1109,6 +1109,7 @@ mod tests {
             State(s.clone()),
             Json(crate::ui::PlanBody {
                 text: text.to_owned(),
+                images: Default::default(),
             }),
         )
         .await
