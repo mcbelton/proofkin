@@ -477,7 +477,8 @@ them as it opens, so the two runs don't cancel each other and leave a cancelled 
 [.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
 a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
-open or update the issue **Windows CI is failing on main**. CI caches the compiled
+open or update the issue **Windows CI is failing on main**, and the next pass on `main`
+closes it with a comment linking that run and its commit. CI caches the compiled
 dependencies and runs the tests with cargo-nextest; see
 [How long CI takes](docs/troubleshooting.md#how-long-ci-takes).
 

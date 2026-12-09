@@ -369,7 +369,9 @@ label to the pull request (ci then runs the Windows tests on each push, see
 [`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
 pushes to `main` and nightly at 03:00 UTC. The
 **Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
-and lists their failing tests when an evidence report is available.
+and lists their failing tests when an evidence report is available. The next run that passes
+on `main` (a push, the nightly run or one by hand) comments with links to that run and its
+commit and closes the issue; runs for pull requests and on other branches leave it open.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
