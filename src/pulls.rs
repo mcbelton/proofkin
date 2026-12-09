@@ -698,6 +698,11 @@ pub(crate) const POLICIES_PENDING_WAIT: &str = "Azure DevOps' branch policies to
 /// What a step waits for once a blocking Azure DevOps branch policy rejected its pull request:
 /// a person, who fixes what it rejected or changes their vote.
 pub(crate) const POLICY_REJECTED_WAIT: &str = "a rejected Azure DevOps branch policy to pass";
+/// What a pull request whose checks failed waits for, as GitHub says.
+pub(crate) const CHECKS_FAILED_WAIT: &str = "failed GitHub checks to be fixed";
+/// What a pull request whose checks don't pass yet waits for, as GitHub says: some can still
+/// run while others failed.
+pub(crate) const CHECKS_TO_PASS_WAIT: &str = "GitHub checks to pass";
 
 /// What GitHub reports when polled. `UNKNOWN` mergeability is not a conflict.
 #[derive(Debug, Default)]
@@ -739,13 +744,13 @@ impl Status {
             Some("BEHIND") => Some("the branch to be brought up to date"),
             Some("BLOCKED") => Some("GitHub's required reviews or checks"),
             Some("DIRTY") => Some("merge conflicts to be resolved"),
-            Some("UNSTABLE") if self.checks_failed => Some("failed GitHub checks to be fixed"),
+            Some("UNSTABLE") if self.checks_failed => Some(CHECKS_FAILED_WAIT),
             // Only the step's own status keeps it from CLEAN: the step works that out itself.
             Some("UNSTABLE") if self.only_own_status_fails() && !self.ci_started => {
                 Some(CHECKS_TO_START)
             }
             Some("UNSTABLE") if self.only_own_status_fails() => None,
-            Some("UNSTABLE") => Some("GitHub checks to pass"),
+            Some("UNSTABLE") => Some(CHECKS_TO_PASS_WAIT),
             Some("HAS_HOOKS") => Some("GitHub's merge hooks"),
             Some(crate::azure_repos::POLICIES_PENDING) => Some(POLICIES_PENDING_WAIT),
             Some(crate::azure_repos::POLICY_REJECTED) => Some(POLICY_REJECTED_WAIT),

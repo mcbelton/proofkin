@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-RETRY-ROUNDS-USED-UP-1680",
+      "area": "plans",
+      "claim": "Once a pull request step's rounds are used up, failed checks on its head wait for a person, whatever made the head, a review round included. The card says so, with how its rounds were used, which check failed on which head, and that Retry starts one more CI fix; it doesn't only say it waits for failed checks to be fixed. Retry (POST /api/pr/retry) then starts one CI fix on that head. Once that fix failed, the card says a person must push a fix and no longer offers Retry, and another Retry on the same head starts no other CI fix. A Retry-started CI fix whose every try stopped for the machine or GitHub's connection doesn't use the head's Retry. Steps with rounds left wait for a person to fix CI as before, and each Retry starts another CI fix.",
+      "tests": [
+        "lib::pulls::reviews::once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head",
+        "lib::pulls::reviews::a_ci_fix_retry_started_whose_tries_all_stopped_leaves_the_head_its_retry",
+        "pull_reviews::without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why",
+        "pull_reviews::retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up",
+        "pull_reviews::a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other"
+      ]
+    }
+  ]
+}
