@@ -101,6 +101,28 @@ impl std::fmt::Display for FolderWait {
 
 impl std::error::Error for FolderWait {}
 
+/// A squad step that checks another step's work waits at the boss for a member other than the
+/// one that did that work (#1671): work is kept off the boss's machine, and the only others
+/// that can run it are there. It goes to the first that can take it, as a step waiting for a
+/// free folder does (#1286).
+#[derive(Debug)]
+pub(crate) struct IndependentWait(pub(super) String);
+
+impl std::fmt::Display for IndependentWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IndependentWait {}
+
+/// Whether `error` says a squad step waits at the boss for a member to take it: a free folder
+/// ([`FolderWait`]) or a member other than the one that did the work it checks
+/// ([`IndependentWait`]). It goes to the first that can.
+pub(crate) fn waits_for_member(error: &anyhow::Error) -> bool {
+    error.is::<FolderWait>() || error.is::<IndependentWait>()
+}
+
 /// How busy a member's folder is for a step that edits there (#1286): the editing tasks
 /// in it, running or waiting for it, and how many it runs at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +251,11 @@ pub(super) fn folder_queue_card(
     })
 }
 
+/// [`choose_peer`], knowing more, among it the boss's own machine (`own_machine`): a squad
+/// step goes to an agent there only while no member elsewhere can run it, and never with work
+/// kept off it (`work_off`). A check's independence (#402) comes first (#1671): it goes there
+/// rather than to the member that did the work it checks, and with work kept off it waits for
+/// a member elsewhere instead ([`IndependentWait`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choose_peer_with(
     step: &Step,
@@ -319,27 +346,49 @@ pub(super) fn choose_peer_with(
                 }
                 None => true,
             });
-            // Not on the boss's own machine, if a member elsewhere can run it; never, with
-            // work kept off it.
+            // Never on the boss's own machine, with work kept off it.
+            let elsewhere = |p: &&PeerInfo| {
+                own_machine.is_none_or(|own| p.machine.as_ref().is_none_or(|m| m.id != own))
+            };
             let mut kept_off: Vec<String> = Vec::new();
-            if let Some(own) = own_machine {
-                let elsewhere = |p: &&PeerInfo| p.machine.as_ref().is_none_or(|m| m.id != own);
-                if work_off {
-                    kept_off = pool
-                        .iter()
-                        .filter(|p| !elsewhere(p))
-                        .map(|p| p.name.clone())
-                        .collect();
-                    pool.retain(elsewhere);
-                } else if pool.iter().any(elsewhere) {
-                    pool.retain(elsewhere);
+            if work_off {
+                kept_off = pool
+                    .iter()
+                    .filter(|p| !elsewhere(p))
+                    .map(|p| p.name.clone())
+                    .collect();
+                pool.retain(elsewhere);
+            }
+            // Its check is independent: another member does it, if one can (#402), though only
+            // one on the boss's own machine can (#1671). With work kept off that machine, it
+            // waits for one elsewhere rather than go to the member that did the work.
+            if let Some(by) = checked_work_by {
+                let did = step.apply.as_deref().unwrap_or("the work it checks");
+                let other = |p: &&PeerInfo| p.name != by;
+                if pool.iter().any(other) {
+                    // Only the boss's machine is left for it: its card says why.
+                    if pool.iter().any(|p| !other(p) && elsewhere(p))
+                        && !pool.iter().any(|p| other(p) && elsewhere(p))
+                    {
+                        skipped.push(format!(
+                            "{by} skipped: it did {did}, which this step checks"
+                        ));
+                    }
+                    pool.retain(other);
+                } else if !kept_off.is_empty() && !pool.is_empty() {
+                    return Err(IndependentWait(format!(
+                        "waiting for a member other than {by}, which did {did}: work is kept off \
+                         this machine ({} {} on it) and no other member of #{name} elsewhere can \
+                         run it; proofkin machine work on lets it run here",
+                        kept_off.join(", "),
+                        if kept_off.len() == 1 { "is" } else { "are" }
+                    ))
+                    .into());
                 }
             }
-            // Its check is independent: another member does it, if one can.
-            if let Some(by) = checked_work_by
-                && pool.iter().any(|p| p.name != by)
-            {
-                pool.retain(|p| p.name != by);
+            // Not on the boss's own machine, if a member elsewhere can run it.
+            if pool.iter().any(elsewhere) {
+                pool.retain(elsewhere);
             }
             // Not on a machine its agent holds tasks back on, if another member can run it.
             let short: Vec<(String, String)> = pool
@@ -623,7 +672,7 @@ mod tests {
     use crate::llm::{Access, Provider};
     use crate::plan::pull_requests::{PullRequestRoutes, branch_holder};
     use crate::plan::routing::checked_work_maker;
-    use crate::plan::running::folder_wait_progress;
+    use crate::plan::running::{folder_wait_progress, independent_wait_progress};
     use crate::plan::testing::{
         any_peer, checked_peers, learned, machine_with, missing_pnpm, rust_toolchain,
         worktree_peers,
@@ -1286,6 +1335,195 @@ mod tests {
             )
         );
         assert_eq!(choose("work @w1:app check it", None).unwrap(), "w1");
+    }
+
+    /// Peers sharing folder "app" with worktrees, as `apply=` needs, each on the machine its
+    /// pair names ("boss" is the boss's own in [`review_placed`]).
+    fn on_machines(names: &[(&str, &str)]) -> Vec<PeerInfo> {
+        let mut peers = worktree_peers(&names.iter().map(|&(name, _)| name).collect::<Vec<_>>());
+        for (peer, &(_, machine)) in peers.iter_mut().zip(names) {
+            peer.machine = Some(machine_with(machine, (12, 16), (400, 500), 10));
+        }
+        peers
+    }
+
+    /// Where a review of the work of step docs, which `by` did, goes among `peers` (#1671), all
+    /// of them members of #devboxes with `busy` tasks each, when the boss runs on machine `own`
+    /// and keeps work off it if `work_off`.
+    fn review_placed(
+        peers: &[PeerInfo],
+        busy: &[(&str, usize)],
+        by: Option<&str>,
+        own: Option<&str>,
+        work_off: bool,
+    ) -> Result<Choice> {
+        let mut squads = SquadStore::default();
+        let members = peers.iter().map(|p| p.name.clone()).collect();
+        squads.set("devboxes", members).unwrap();
+        let plan = Plan::parse(REVIEWED_DOCS).unwrap();
+        let busy = busy.iter().map(|&(name, n)| (name.to_owned(), n)).collect();
+        choose_peer_with(
+            &plan.steps[1],
+            peers,
+            &squads,
+            &busy,
+            &HashMap::new(),
+            &[],
+            by,
+            &CheckHistory::default(),
+            own,
+            work_off,
+            &HashMap::new(),
+            None,
+            None,
+            |_| None,
+        )
+    }
+
+    /// A plan whose review checks the work of its docs step.
+    const REVIEWED_DOCS: &str = "docs #devboxes:app write the docs\n\
+                                 review after docs #devboxes:app apply=docs check them";
+
+    /// Issue #1671: a check's independence (#402) comes before sparing the boss's own machine.
+    /// A review of docs, which devbox did, goes to the less busy member on the boss's machine
+    /// when the only others are there, not back to devbox, and its card says why. A member
+    /// off that machine that didn't do the work still goes first, though it is busier.
+    #[test]
+    fn a_review_whose_only_independent_members_are_on_the_boss_machine_goes_there() {
+        let mut peers = on_machines(&[
+            ("devbox", "elsewhere"),
+            ("office", "boss"),
+            ("office2", "boss"),
+        ]);
+        let busy = [("office", 1)];
+        let choice = review_placed(&peers, &busy, Some("devbox"), Some("boss"), false).unwrap();
+        assert_eq!(
+            (
+                choice.peer.name.as_str(),
+                choice.note,
+                choice.why.as_deref()
+            ),
+            (
+                "office2",
+                None,
+                Some("on office2: devbox skipped: it did docs, which this step checks")
+            )
+        );
+
+        peers.extend(on_machines(&[("w3", "third")]));
+        let busy = [("w3", 2)];
+        let choice = review_placed(&peers, &busy, Some("devbox"), Some("boss"), false).unwrap();
+        assert_eq!((choice.peer.name.as_str(), choice.why), ("w3", None));
+    }
+
+    /// Issue #1671: with work kept off the boss's machine, a review whose only members besides
+    /// the one that did the work are on that machine waits at the boss, as for a free folder,
+    /// rather than go to the member that did the work, and its card says why. It goes to a
+    /// member elsewhere that didn't do the work as soon as one can take it, and to one on the
+    /// boss's machine once work may run there again.
+    #[test]
+    fn with_work_off_a_review_waits_instead_of_going_to_the_member_that_did_the_work() {
+        let peers = on_machines(&[
+            ("devbox", "elsewhere"),
+            ("office", "boss"),
+            ("office2", "boss"),
+        ]);
+        let error = review_placed(&peers, &[], Some("devbox"), Some("boss"), true).unwrap_err();
+        assert!(error.is::<IndependentWait>(), "{error:#}");
+        assert!(waits_for_member(&error));
+        assert_eq!(pause_wait(&error), None);
+        assert_eq!(
+            error.to_string(),
+            "waiting for a member other than devbox, which did docs: work is kept off this \
+             machine (office, office2 are on it) and no other member of #devboxes elsewhere can \
+             run it; proofkin machine work on lets it run here"
+        );
+        let card = independent_wait_progress(error.to_string());
+        assert_eq!(
+            (card.phase, card.waiting),
+            (Phase::Queued, Some(Waiting::Other))
+        );
+
+        let mut more = peers.clone();
+        more.extend(on_machines(&[("w3", "third")]));
+        let choice = review_placed(&more, &[], Some("devbox"), Some("boss"), true).unwrap();
+        assert_eq!(choice.peer.name, "w3");
+        let choice = review_placed(&peers, &[], Some("devbox"), Some("boss"), false).unwrap();
+        assert_eq!(choice.peer.name, "office");
+    }
+
+    /// Issue #1671: without the boss's machine involved (none known, or no member on it), a
+    /// check goes where it did before, work kept off or not: to the least busy member other
+    /// than the one that did the work, though that one is less busy, and to that one, saying
+    /// so, only when no other can run it.
+    #[test]
+    fn without_the_boss_machine_involved_a_checks_order_is_unchanged() {
+        let peers = on_machines(&[("w1", "m1"), ("w2", "m2"), ("w3", "m3")]);
+        let mut alone = peers.clone();
+        for peer in &mut alone[1..] {
+            peer.shares[0].worktrees = false;
+        }
+        let same = "checked by the same peer that made the work (w1): no other member could run it";
+        for own in [None, Some("boss")] {
+            for work_off in [false, true] {
+                let place = |peers: &[PeerInfo], busy: &[(&str, usize)], by: Option<&str>| {
+                    let choice = review_placed(peers, busy, by, own, work_off).unwrap();
+                    (choice.peer.name, choice.note, choice.why)
+                };
+                let with = format!("boss on {own:?}, work off: {work_off}");
+                let to = |peer: &str| (peer.to_owned(), None, None);
+                assert_eq!(place(&peers, &[], None), to("w1"), "{with}");
+                assert_eq!(place(&peers, &[], Some("w1")), to("w2"), "{with}");
+                let busy = [("w2", 2)];
+                assert_eq!(place(&peers, &busy, Some("w1")), to("w3"), "{with}");
+                let busy = [("w2", 1), ("w3", 1)];
+                assert_eq!(place(&peers, &busy, Some("w1")), to("w2"), "{with}");
+                assert_eq!(
+                    place(&alone, &[], Some("w1")),
+                    ("w1".to_owned(), Some(same.to_owned()), None),
+                    "{with}"
+                );
+            }
+        }
+    }
+
+    /// Issue #1671: a check that no member but the one that did the work can run isn't
+    /// independent: it runs there, work kept off the boss's machine or not (the member that
+    /// can't run it there doesn't count), and the run's record says so, as its card does.
+    #[test]
+    fn a_check_that_cant_be_independent_is_recorded_as_such() {
+        let mut peers = on_machines(&[("devbox", "elsewhere"), ("office", "boss")]);
+        peers[1].shares[0].worktrees = false;
+        let same =
+            "checked by the same peer that made the work (devbox): no other member could run it";
+        for work_off in [false, true] {
+            let choice =
+                review_placed(&peers, &[], Some("devbox"), Some("boss"), work_off).unwrap();
+            assert_eq!(
+                (choice.peer.name.as_str(), choice.note.as_deref()),
+                ("devbox", Some(same)),
+                "work off: {work_off}"
+            );
+        }
+
+        let choice = review_placed(&peers, &[], Some("devbox"), Some("boss"), true).unwrap();
+        let done = || StepState::Done {
+            peer: "devbox".into(),
+            output: String::new(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let states = BTreeMap::from([
+            ("docs".to_owned(), done()),
+            ("review".to_owned(), done().noted(choice.note)),
+        ]);
+        let plan = Plan::parse(REVIEWED_DOCS).unwrap();
+        let record = crate::runs::RunRecord::new("boss", "id", REVIEWED_DOCS, &plan, &states, 0);
+        let report = record.render_markdown();
+        assert!(report.contains(&format!("- Note: {same}\n")), "{report}");
     }
 
     /// A peer draining so it can upgrade gets no new squad, `#any` or fallback step, though

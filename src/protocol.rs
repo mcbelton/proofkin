@@ -1612,7 +1612,9 @@ pub enum Waiting {
     Peer,
     /// A free folder: the step's folder runs as many tasks as it may (#1286).
     Folder,
-    /// A wait from a newer version.
+    /// Something else: a check's member other than the one that did the work it checks, when
+    /// the only others are on the boss's machine, where work is kept off (#1671); or a wait
+    /// from a newer version.
     Other,
 }
 
