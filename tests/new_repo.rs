@@ -19,7 +19,8 @@ use proofkin::trust::GithubAccount;
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{self, WorkerSpec};
 use proofkin::{
-    Access, Agent, AgentConfig, EndpointAddr, Network, Profile, SecretKey, TrustedPeer,
+    Access, Agent, AgentConfig, EndpointAddr, Executor, LlmTask, Network, Profile, Provider, Ran,
+    SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -669,6 +670,21 @@ fn allowed(name: &str, id: proofkin::EndpointId, access: Access, control: bool) 
     }
 }
 
+/// A model that takes coding tasks and never finishes one: an agent with it runs coding tasks,
+/// as a flow's peer must (#1688), and a flow's step it is given waits until the agent stops.
+struct Held;
+
+#[async_trait::async_trait]
+impl Executor for Held {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        std::future::pending().await
+    }
+}
+
 /// From an idea's A new repository on a connected worker that isn't a digital worker of the
 /// owner's (#1398's new repository on any worker): the page first says what would be made,
 /// asking the worker whether it could link it, and makes nothing; once confirmed, the owner's
@@ -707,6 +723,8 @@ fn an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_wor
             config.serve_checks = true;
             config.repos_path = Some(office.repos_path());
             config.repo_link_profile = Some(office.clone());
+            // It runs coding tasks, as a flow's peer must.
+            config.executor = Some(Arc::new(Held));
             let (worker, _worker_events) = Agent::bind(config).await.unwrap();
 
             let mut config = AgentConfig::new("owner", owner_key);
