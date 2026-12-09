@@ -119,7 +119,7 @@ pub(super) fn run_audit(
         let access = e.access.map_or("-".to_owned(), |a| a.to_string());
         let outcome = serde_json::to_value(e.outcome)?;
         println!(
-            "{:<20} {:<14} {:>5} {:<8} {:<16} {:<8} {:>8.1}  {} chars, sha256 {}{}{}{}",
+            "{:<20} {:<14} {:>5} {:<8} {:<16} {:<8} {:>8.1}  {} chars, sha256 {}{}{}{}{}",
             timestamp(e.ts_ms),
             e.peer,
             e.task_id,
@@ -133,6 +133,10 @@ pub(super) fn run_audit(
             e.duration_ms as f64 / 1000.0,
             e.prompt_chars,
             &e.prompt_sha256[..12],
+            Some(&e.images)
+                .filter(|images| !images.is_empty())
+                .map(|images| format!("\n{:>22}{}", "images: ", proofkin::images::describe(images)))
+                .unwrap_or_default(),
             e.origin
                 .as_deref()
                 .map(|of| format!("\n{:>22}{of}", "part of: "))

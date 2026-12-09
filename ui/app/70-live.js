@@ -664,13 +664,15 @@ function init() {
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
-    "#standin-answer-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog"]) guardDialog($(id));
+    "#standin-answer-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
+    "#image-view-dialog"]) guardDialog($(id));
   initDevelop();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();
   if (typeof initRepoConnect === "function") initRepoConnect();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
+  $("#image-view-close").addEventListener("click", () => $("#image-view-dialog").close());
   initModelsDialog();
   initBranchReview();
   initResumeDialog();

@@ -754,6 +754,8 @@ struct PeerHandle {
     check_runs: bool,
     /// It links a new repository this agent made, when asked.
     repo_links: bool,
+    /// Its runners take the images sent with a turn or task (#1401).
+    images: bool,
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
@@ -1847,6 +1849,30 @@ impl Agent {
             .iter()
             .filter_map(|(id, p)| p.check_runs.then_some(*id))
             .collect()
+    }
+
+    /// Refuses images with a turn or task for `provider` on `model` (none: the peer's default
+    /// for the provider) unless `peer` takes them: it says it does (one too old to say so
+    /// can't), and its model does, as it lists it (see [`crate::llm::images::peer_takes`]).
+    /// So the boss and the boxes can tell before sending any.
+    pub fn takes_images(
+        &self,
+        peer: EndpointId,
+        provider: Provider,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let peers = self.inner.peers.lock().unwrap();
+        let handle = peers
+            .get(&peer)
+            .ok_or_else(|| anyhow!("not connected to {}", peer.fmt_short()))?;
+        crate::llm::images::peer_takes(
+            &handle.name,
+            handle.images,
+            &handle.models,
+            &handle.offers,
+            provider,
+            model,
+        )
     }
 
     /// A new id for a task or approval request (see [`Agent::request_approval_as`]).

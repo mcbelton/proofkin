@@ -211,6 +211,10 @@ pub(super) fn start_resumed(
     }
     let repos = project_repos(s, &resumed.plan);
     let peers = s.agent.peers();
+    // The images of the plan it resumes, and of its steps that run again, go with it (#1401).
+    let mut images = plan_images::carry(s, earlier_plan, plan_id, &ids, |step| {
+        !resumed.finished.contains_key(step)
+    });
     // It waits for nothing: the run it resumes did.
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
@@ -224,6 +228,7 @@ pub(super) fn start_resumed(
         view.card.choose(step, &resumed.plan, prepared, peer);
         view.plan_run = plan_run.clone();
         view.resumes = Some(earlier.clone());
+        view.images = images.remove(&step.id).unwrap_or_default();
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
         }
@@ -266,6 +271,7 @@ pub(super) fn start_resumed(
         plan: plan_id,
         run,
         steps: ids,
+        images: Vec::new(),
         done,
     })
 }
@@ -1047,6 +1053,14 @@ async fn run_plan_here(
         retro: crate::retro::Trace::new(&plan),
         owner_profile: Some(shared.info.profile.clone()),
         merge_checks: Default::default(),
+        // Each step's images are kept under its task's id (#1401).
+        images: crate::plan::StepImages::new(
+            shared.info.profile.task_images(),
+            step_ids
+                .iter()
+                .map(|(step, id)| (step.clone(), id.to_string()))
+                .collect(),
+        ),
     };
     let agent = shared.agent.clone();
     // Steps sent since the run (re)started: one its owner stops waits again, and isn't

@@ -180,6 +180,8 @@ pub(crate) struct DraftModel {
     pub(crate) provider: Provider,
     model: Option<String>,
     effort: Option<String>,
+    /// The images sent with the ask (#1401): they go with each of its tries.
+    images: Vec<crate::images::NewImage>,
 }
 
 impl DraftModel {
@@ -194,13 +196,26 @@ impl DraftModel {
             provider,
             model: choice.pick(model)?,
             effort: choice.pick_effort(effort)?,
+            images: Vec::new(),
         })
+    }
+
+    /// The model it runs (none: the provider's default).
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// It is asked with `images`, which keep to the limits (see [`crate::images::check`]).
+    pub(crate) fn with_images(mut self, images: Vec<crate::images::NewImage>) -> Self {
+        self.images = images;
+        self
     }
 
     pub(crate) fn task(self, prompt: String) -> LlmTask {
         let mut task = LlmTask::new(self.provider, prompt);
         task.model = self.model;
         task.effort = self.effort;
+        task.images = self.images;
         task
     }
 }

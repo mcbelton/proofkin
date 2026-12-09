@@ -182,6 +182,7 @@ impl Executor for FakeExecutor {
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: efforts.first().map(|e| e.to_string()),
             windows: Vec::new(),
+            vision: None,
         };
         Ok(match provider {
             Provider::Copilot => vec![
@@ -376,6 +377,11 @@ impl FakeExecutor {
             "access" => Ok(ctx.access.to_string()),
             "where" => Ok(ctx.workspace.display().to_string()),
             "mcp" => Ok(ctx.mcp.keys().cloned().collect::<Vec<_>>().join(",")),
+            "images" => Ok(format!(
+                "{} images: {}",
+                task.images.len(),
+                proofkin::images::describe(&proofkin::images::told(&task.images))
+            )),
             "leak" => Ok(format!(
                 "The deploy token is ghp_{} (keep it safe).",
                 "Zx9".repeat(12)
@@ -1103,6 +1109,92 @@ async fn the_worker_says_which_model_did_the_work() {
     let plan = Plan::parse("a @worker which model").unwrap();
     let states = run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await;
     assert_eq!(states["a"].model(), Some("fake-model-7"));
+}
+
+/// #1401: a task's images reach the worker that runs it, a full message's (5 images of 5 MB)
+/// whole, and its result carries none back; the worker's audit names them, never their
+/// content. A team step's never leave, nor do images for a model not known to take them, and
+/// a peer that doesn't say it takes images (as older ones don't) can't.
+#[tokio::test]
+async fn a_tasks_images_reach_only_the_worker_that_runs_it() {
+    use proofkin::images::{MAX_IMAGE_BYTES, MAX_IMAGES, NewImage};
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Claude, Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
+    worker.audit = Some(Arc::new(AuditLog::new(audit_path.clone())));
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    wait_for_peers(&worker, 1).await;
+
+    let images: Vec<NewImage> = (0..MAX_IMAGES)
+        .map(|n| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.resize(MAX_IMAGE_BYTES, n as u8);
+            NewImage::new(format!("shot-{n}.png"), data)
+        })
+        .collect();
+    let told = proofkin::images::check(&images).unwrap();
+    let mut task = LlmTask::new(Provider::Claude, "images");
+    task.images = images.clone();
+    boss.takes_images(worker.id(), Provider::Claude, None)
+        .unwrap();
+    let done = boss
+        .delegate_verified(worker.id(), task.clone())
+        .await
+        .unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert!(
+        done.output
+            .starts_with(&format!("5 images: {}", proofkin::images::describe(&told))),
+        "{}",
+        done.output
+    );
+    assert!(
+        format!("{done:?}").len() < 100_000,
+        "the result carries no image back"
+    );
+    let entries = AuditLog::read(&audit_path, 10).unwrap();
+    assert_eq!(entries[0].images, told);
+    let audited = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audited.len() < 100_000,
+        "the audit names them, never their content"
+    );
+
+    // A team step's images never leave.
+    let mut team = task.clone();
+    team.team = Some(proofkin::team::TeamRequest {
+        levels: 1,
+        chain: Vec::new(),
+        brief: "images".into(),
+    });
+    let refused = boss.send_task(worker.id(), team, None).err().unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "images go only with a turn or task a model runs"
+    );
+    // A Copilot model that isn't listed as taking images never gets any.
+    let mut copilot = task.clone();
+    copilot.provider = Provider::Copilot;
+    copilot.model = Some("fake-big".into());
+    let refused = boss.send_task(worker.id(), copilot, None).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains("fake-big isn't known to take images"),
+        "{refused:#}"
+    );
+    // A peer that doesn't say it takes images can't: here, the boss, which runs no model.
+    let older = worker
+        .takes_images(boss.id(), Provider::Claude, None)
+        .unwrap_err();
+    assert_eq!(
+        older.to_string(),
+        "boss can't take images: update it to a newer Proofkin"
+    );
 }
 
 /// What the fake provider says each "report-usage" run used.

@@ -14,7 +14,8 @@
 //! [`MAX_MESSAGES`] messages each. Starting one past that archives the one least recently
 //! active that isn't pinned (into `develop/archive`, at most [`MAX_ARCHIVED`]), so none is
 //! dropped. A deleted session waits in `develop/deleted` for [`UNDO_MS`], in case the owner
-//! undoes it; then it is removed, whether the page is opened again or not (see
+//! undoes it; then it is removed, with the images sent with its messages (see
+//! [`Sessions::images`]), whether the page is opened again or not (see
 //! [`Sessions::purge_deleted`]). The lead names a session after its first answer (see
 //! [`take_title`]), unless the owner named it. The folder also holds the lead's [`Settings`]
 //! and how many turns ran today (see [`Sessions::take_turn`]).
@@ -442,6 +443,10 @@ pub struct Message {
     /// On a wake: what happened, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Event>,
+    /// On the owner's message: the images sent with it, kept beside the session (see
+    /// [`Sessions::images`], by the message's place in the session).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::images::ImageRef>,
 }
 
 impl Message {
@@ -457,6 +462,7 @@ impl Message {
             approval: None,
             answers: None,
             events: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -481,6 +487,7 @@ impl Message {
             approval: None,
             answers: None,
             events,
+            images: Vec::new(),
         }
     }
 
@@ -497,6 +504,7 @@ impl Message {
             approval: None,
             answers: None,
             events: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -513,6 +521,7 @@ impl Message {
             approval: None,
             answers: None,
             events: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -532,6 +541,7 @@ impl Message {
             approval: Some(approval),
             answers: None,
             events: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -706,6 +716,25 @@ impl Session {
         self.messages.push(Message::owner(text, at_ms));
         self.updated_ms = at_ms;
         Ok(())
+    }
+
+    /// [`Session::ask`], keeping the images sent with the message in `store` (the session's,
+    /// see [`Sessions::images`]) by its place in the session, once they keep to the limits
+    /// (see [`crate::images::check`]); what is told of them is kept with it. When refused, the
+    /// caller drops the session as changed (as [`Sessions::update`] does on an error).
+    pub fn ask_with_images(
+        &mut self,
+        text: &str,
+        images: &[crate::images::NewImage],
+        store: &crate::images::ImageStore,
+        at_ms: u64,
+    ) -> Result<Vec<crate::images::ImageRef>> {
+        crate::images::check(images)?;
+        let at = self.messages.len();
+        self.ask(text, at_ms)?;
+        let told = store.save(&at.to_string(), images)?;
+        self.messages[at].images = told.clone();
+        Ok(told)
     }
 
     /// Adds the lead's answer (or how its turn ended), if the session has room. The lead's
@@ -885,7 +914,11 @@ fn shown(message: &Message) -> String {
         (Role::Owner, _) if message.answers.is_some() => {
             format!("### The owner answered your request\n\n{}", asked(message))
         }
-        (Role::Owner, _) => format!("### The owner\n\n{}", message.text),
+        (Role::Owner, _) => format!(
+            "### The owner\n\n{}{}",
+            message.text,
+            images_note(message, false)
+        ),
         (Role::Lead, None) if message.approval.is_some() => format!(
             "### You asked the owner to approve a change\n\n{}",
             boundary::wrap("your earlier request", &message.text)
@@ -913,6 +946,7 @@ pub fn asked(message: &Message) -> String {
         return boundary::wrap("what happened to what you made", &message.text);
     }
     let mut text = message.text.clone();
+    text.push_str(&images_note(message, true));
     for call in &message.tools {
         text.push_str(&format!(
             "\n\n{}",
@@ -920,6 +954,26 @@ pub fn asked(message: &Message) -> String {
         ));
     }
     text
+}
+
+/// What the lead is told of the images the owner sent with `message`, by name: attached to
+/// this turn (`now`), or to the earlier turn that answered it. Empty for none.
+fn images_note(message: &Message, now: bool) -> String {
+    if message.images.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = message.images.iter().map(|i| i.name.as_str()).collect();
+    let given = if now {
+        "they are attached to this message"
+    } else {
+        "you were given them with that message only"
+    };
+    format!(
+        "\n\n(The owner sent {} image{} with this message, {given}: {}.)",
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
 }
 
 /// A turn's prompt: the rule for external content (what the lead tools return is), the
@@ -1152,6 +1206,15 @@ impl Sessions {
         self.path_in(Shelf::Hand, id)
     }
 
+    /// The images sent with session `id`'s messages, beside it, owner-only like it: they go
+    /// when it is purged (see [`Sessions::purge_deleted`] and [`crate::images`]).
+    pub fn images(&self, id: &str) -> Result<crate::images::ImageStore> {
+        check_id(id)?;
+        Ok(crate::images::ImageStore::new(
+            self.dir.join("images").join(id),
+        ))
+    }
+
     fn shelf_dir(&self, shelf: Shelf) -> PathBuf {
         match shelf {
             Shelf::Hand => self.dir.clone(),
@@ -1351,8 +1414,9 @@ impl Sessions {
         Ok(Some(oldest.id))
     }
 
-    /// Under the lock: forgets the deleted sessions that can't be brought back any more, and
-    /// returns when the first of those left can't be (none when none is left).
+    /// Under the lock: forgets the deleted sessions that can't be brought back any more, with
+    /// their images, and returns when the first of those left can't be (none when none is
+    /// left).
     fn purge(&self, now_ms: u64) -> Result<Option<u64>> {
         let mut next: Option<u64> = None;
         for id in self.ids_in(Shelf::Deleted)? {
@@ -1363,6 +1427,8 @@ impl Sessions {
                     next = Some(next.map_or(until, |next| next.min(until)));
                 }
                 _ => {
+                    // Its images first: should that fail, the session is still there to purge.
+                    self.images(&id)?.remove_all()?;
                     Self::remove(&path)?;
                 }
             }
@@ -2149,6 +2215,37 @@ mod tests {
             .unwrap();
         assert_eq!(back.archived_ms, None);
         assert_eq!(store.list().unwrap()[0].id, again.id);
+    }
+
+    /// The images sent with a session's messages stay while it can be brought back, and go
+    /// with it when it is purged; another session's stay.
+    #[test]
+    fn purging_a_deleted_session_removes_its_messages_images() {
+        use crate::images::{NewImage, tests::png};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let gone = store.create(new("app"), 1).unwrap();
+        let kept = store.create(new("lib"), 2).unwrap();
+        for session in [&gone, &kept] {
+            store
+                .images(&session.id)
+                .unwrap()
+                .save("0", &[NewImage::new("screen.png", png(64))])
+                .unwrap();
+        }
+        assert!(store.images("../x").is_err());
+        let folder = store.images(&gone.id).unwrap().dir().to_owned();
+        assert!(folder.starts_with(dir.path().join("develop")), "beside it");
+        // The images' folder is no session of its own.
+        assert_eq!(store.ids().unwrap().len(), 2);
+
+        store.delete(&gone.id, 10).unwrap();
+        assert_eq!(store.purge_deleted(11).unwrap(), Some(10 + UNDO_MS));
+        assert_eq!(store.images(&gone.id).unwrap().messages().unwrap(), ["0"]);
+        store.purge_deleted(10 + UNDO_MS).unwrap();
+        assert!(store.get(&gone.id).unwrap().is_none());
+        assert!(!folder.exists(), "its images went with it");
+        assert_eq!(store.images(&kept.id).unwrap().messages().unwrap(), ["0"]);
     }
 
     /// The lead's first answer names the session with its last line, which the owner doesn't

@@ -585,6 +585,8 @@ function taskNode(t, planGoing = false) {
       retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
         : statusNode(status, taskStatusText(t), status === t.status ? undefined : waitingTitle(t.progress), waitKind(t))),
     promptNode(t),
+    // The images sent with it (#1401), each opening full size.
+    t.images?.length ? imageShownList(t.images, `Images sent with ${t.step ? `step ${t.step}` : `task #${t.id}`}`, `task-${t.id}-image`) : null,
     meta);
   const review = reviewText(t);
   if (review) {

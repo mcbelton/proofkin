@@ -140,7 +140,7 @@ fn lead_peers(s: &Shared, sessions: &[Session]) -> Vec<Value> {
     peers
 }
 
-pub(super) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
+pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
     if !develop::is_id(id) {
         return Err(not_found());
     }
@@ -164,6 +164,13 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
         for (message, cost) in messages.iter_mut().zip(costs) {
             if let Some(cost) = cost {
                 message["cost"] = cost;
+            }
+        }
+        // The owner's images, each with the link that serves it.
+        for (at, (message, kept)) in messages.iter_mut().zip(&session.messages).enumerate() {
+            if !kept.images.is_empty() {
+                let base = format!("/api/develop/sessions/{}/messages/{at}/images", session.id);
+                message["images"] = json!(crate::images::shown(&kept.images, &base));
             }
         }
     }
@@ -385,6 +392,9 @@ pub(in crate::ui) async fn cancel(
 #[derive(Deserialize)]
 pub(in crate::ui) struct MessageBody {
     pub(super) text: String,
+    /// The images sent with it (see [`crate::ui::images`]).
+    #[serde(default)]
+    pub(super) images: Vec<crate::images::NewImage>,
 }
 
 #[derive(Deserialize)]
@@ -615,14 +625,23 @@ pub(in crate::ui) async fn set_settings(
 }
 
 /// `POST /api/develop/sessions/{id}/messages`: the owner's message, and the lead's turn
-/// that answers it (one at a time).
+/// that answers it (one at a time). Images sent with it are kept with it and attached to that
+/// turn by the lead's runner, refused unless its model takes them (see
+/// [`crate::ui::images`]).
 pub(in crate::ui) async fn send(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<MessageBody>,
 ) -> Result<Json<Value>, ApiError> {
     let text = develop::check_message(&body.text).map_err(|e| bad_request(format!("{e:#}")))?;
-    let session = begin(&s, &id, Some(&text))?;
+    if !body.images.is_empty() {
+        super::super::images::checked(&body.images)?;
+        let session = find(&s, &id)?;
+        super::super::images::session_takes(&s, &session)
+            .await
+            .map_err(|e| super::super::images::refused(format!("{e:#}")))?;
+    }
+    let session = begin_with(&s, &id, Some(&text), &body.images)?;
     Ok(Json(view(&s, &session)))
 }
 
@@ -801,6 +820,7 @@ mod tests {
                 Json(super::super::super::CreatePlanBody {
                     text: edited.to_owned(),
                     develop_approval: Some(request.clone()),
+                    images: Default::default(),
                 }),
             )
         };

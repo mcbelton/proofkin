@@ -1,7 +1,7 @@
 // Stand-in for bridge/index.mjs speaking the same JSON-lines protocol, so the
 // Rust bridge client can be tested without Claude/Codex credentials.
 import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -28,6 +28,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (prompt === "hang") return;
   if (prompt === "mcp") {
     process.stdout.write(JSON.stringify({ id, ok: true, text: JSON.stringify(message.mcp ?? {}) }) + "\n");
+    return;
+  }
+  // The prompt it got and the images it was given, each with whether it is there to read.
+  if (prompt.startsWith("images")) {
+    const images = (message.images ?? []).map((path) => ({
+      path, exists: existsSync(path), size: existsSync(path) ? statSync(path).size : null,
+    }));
+    process.stdout.write(JSON.stringify({ id, ok: true, text: JSON.stringify({ prompt, images }) }) + "\n");
     return;
   }
   if (prompt === "spawn background sleep") {

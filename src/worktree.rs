@@ -1888,7 +1888,7 @@ impl Drop for Worktree {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -2157,7 +2157,8 @@ mod tests {
         assert!(!saved.exists(), "a tracked directory must not be saved");
     }
 
-    async fn repo() -> tempfile::TempDir {
+    /// A repository with one commit, of `a.txt`.
+    pub(crate) async fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let hooks = dir.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();

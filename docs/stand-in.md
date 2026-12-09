@@ -996,7 +996,9 @@ Kept, on the owner's machine only:
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
 beyond the question, anything from chats that didn't ask the owner something (except their
-checkpoint), and anything from `proofkin standin ask` or the try-it box.
+checkpoint), and anything from `proofkin standin ask` or the try-it box, including the
+[images](../README.md#images-in-a-message) attached to a try-it question, which go to the
+stand-in's model only.
 
 Nothing leaves the owner's machine except:
 

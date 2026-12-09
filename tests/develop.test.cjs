@@ -865,7 +865,7 @@ function wiringCases() {
   // plan editor's Run while it edits a lead's plan.
   assert.match(take("updateComposer"), /const developWhy = developComposer\(developing\);/);
   assert.match(take("updateComposer"), /Boolean\(developWhy\)/);
-  assert.match(take("submitComposer"), /else if \(developing\) \{\s*await developSend\(text\);/);
+  assert.match(take("submitComposer"), /else if \(developing\) \{\s*await developSend\(text, images\);/);
   assert.match(app, /msg\.type === "develop" && typeof onDevelopEvent === "function"\) onDevelopEvent\(msg\)/);
   assert.match(take("loadState"), /loadDevelop\(\)/);
   assert.match(take("loadState"), /loadDevelopAfter\(\)/, "Tasks shows the kept plans from the start");

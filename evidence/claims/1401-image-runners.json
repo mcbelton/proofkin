@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "IMAGES-RUN-1",
+      "area": "message images",
+      "claim": "A turn or task carries its images, in base64, only in the request to the peer that runs it: a full message's (5 images of 5 MB) gets through whole, and the worker's model gets them, while its result carries none back and the worker's audit names them by name, type, size and SHA-256, never their content. Content that isn't base64 isn't read as an image.",
+      "tests": [
+        "lib::protocol::a_task_request_carries_a_full_messages_images_to_the_peer_that_runs_it",
+        "agents::a_tasks_images_reach_only_the_worker_that_runs_it"
+      ]
+    },
+    {
+      "id": "IMAGES-RUN-2",
+      "area": "message images",
+      "claim": "Images go only with a turn or task a model runs, never with a team step's hand-off, and only within the limits. Whether a provider's model takes images is known before any are sent: Claude's and Codex's models do, a Copilot model only when Copilot lists it with vision, never its unknown default; a peer takes them only when its hello says it does, so one too old to say so can't, and its model must.",
+      "tests": [
+        "lib::llm::images::which_providers_models_and_peers_take_images",
+        "lib::protocol::hello_with_addresses_round_trips",
+        "agents::a_tasks_images_reach_only_the_worker_that_runs_it"
+      ]
+    },
+    {
+      "id": "IMAGES-RUN-3",
+      "area": "message images",
+      "claim": "The peer that runs a turn or task writes its images to the task's temp folder (.proofkin-tmp), owner-only, under file names it makes itself rather than a name or path from the message; they are there while the model runs and removed with its run, with the temp folder when writing them made it, and never in the task's commit.",
+      "tests": [
+        "lib::llm::images::a_tasks_images_are_written_to_its_temp_folder_under_names_of_its_own_and_go_with_its_run",
+        "lib::llm::copilot::a_fake_copilot_cli_gets_an_attachment_for_each_image_in_the_temp_folder_never_committed",
+        "bridge::a_tasks_images_reach_the_bridge_as_files_in_its_temp_folder_named_in_claudes_prompt"
+      ]
+    },
+    {
+      "id": "IMAGES-RUN-4",
+      "area": "message images",
+      "claim": "Each runner attaches a task's images through its provider's own option: Copilot gets a file attachment per image with its path; Claude's prompt names their readable paths, which it may read with Read, a chat question only those; Codex's CLI gets each with --image, from a question's command or through its SDK's local images. A bridge too old to take images, or a model not known to, never gets any.",
+      "tests": [
+        "lib::llm::copilot::a_fake_copilot_cli_gets_an_attachment_for_each_image_in_the_temp_folder_never_committed",
+        "bridge::a_tasks_images_reach_the_bridge_as_files_in_its_temp_folder_named_in_claudes_prompt",
+        "bridge::claude_reads_its_images_and_codex_gets_each_with_its_image_option"
+      ]
+    }
+  ]
+}

@@ -1883,6 +1883,9 @@ merge, not a task: the web UI's audit log and `proofkin audit` say what was merg
 its run, head and GitHub account. When the [stand-in](#stand-in) decides a question from
 Teams or a peer, the log notes only that it did, when, and the kind of decision (`skip`,
 `take-message` or `answer`): who asked, what, and the reply stay in the stand-in's own log.
+A task or turn sent with [images](#images-in-a-message) names each one in its entry
+(`images`) by name, type, size and SHA-256, never its content, and `proofkin audit` prints
+them under it (`images: screen.png (3145728 bytes, sha256 …)`).
 
 ```text
 > proofkin audit --profile worker
@@ -6551,7 +6554,9 @@ playbooks as plans, and waits for your approval before the next one starts:
    then [implement-spec.plan](playbooks/implement-spec.plan) once readiness passes.
 
 You write the idea (the problem it solves, its users and its constraints; its first sentence
-names the flow), then pick the peer that does the work and where the work goes:
+names the flow), with any [images](#images-in-a-message) of the problem (kept with the flow,
+given to the steps that plan from it, never posted to the tracker), then pick the peer that
+does the work and where the work goes:
 
 - **A folder the peer shares.** The flow's plans run there.
 - **A new repository.** A GitHub repository is made with your account, as
@@ -7632,7 +7637,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the ones the task may use (each shows what its owner says it is for). Where you have
   full access to the folder, tick the checks its runtime runs after the model
   (**Verify with**, and how many attempts it gets while they fail): the task is proven
-  only if they pass, and it is kept under **Evidence runs**.
+  only if they pass, and it is kept under **Evidence runs**. **Attach image**, a paste or a
+  drop sends [images](#images-in-a-message) with the task, to the peer that runs it only.
   The **Tasks** panel shows status and elapsed time, what the peer is doing right now
   ([live status](#live-status)), renders results as Markdown, can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
@@ -8008,6 +8014,90 @@ with `403 forbidden host` (DNS-rebinding defense). At an allowed host a tab sign
 GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
+
+### Images in a message
+
+Every message box a model answers takes images with your message: **Ask an agent** in
+**Chat**, **Run task**, **Plan**, **Develop**, **From an idea** and the stand-in's
+**Try it** ([#1401](https://github.com/mcbelton/proofkin/issues/1401)).
+
+- **Adding images.** Choose **Attach image**, paste an image into the text box (Ctrl+V, a
+  screenshot on the clipboard too), or drop image files on the box. Each shows as a
+  thumbnail named by its file, with its own **Remove**.
+- **What a message takes.** PNG, JPEG, GIF or WebP images, at most 5 MB each and 5 per
+  message, as the box says under **Attach image**. The kind comes from the file's content,
+  not its name or the type the browser gives it. Before sending, the box refuses any other
+  file and says why ("notes.pdf isn't a PNG, JPEG, GIF or WebP image: …"). The agent checks
+  again, and refuses a message outside the limits with an error that states them. A refused
+  message keeps nothing.
+- **When the model can't take them.** Claude's and Codex's models take images. A Copilot
+  model takes them only when Copilot lists it with vision. Copilot's default model isn't
+  known, so it counts as one that doesn't. Microsoft 365 responders take none. A peer must
+  also be on a release that takes images. Chat, Run task, Develop, the Plan box's draft and
+  Try it check before you send (`GET /api/images/takes`), and the box says why the images
+  can't go. **Send without images** then sends the message alone. Running a plan and From an
+  idea find out only when the agent refuses the message, and then offer the same. A refusal
+  gives the reason and says that the message can go without its images.
+- **Where they go.** Only to the runner of the turn or task the message asks for, never to
+  another peer:
+  - **Develop**: the lead's runner, on this agent or the peer its turns run on, with that
+    turn only. Later turns are told the images' names, not given them again.
+  - **Run task** and **Chat**: the agent that runs the task. A task for a squad or `#any`
+    goes to a member whose model takes images, and only that member gets them.
+  - **Plan**: the turn that drafts the plan gets them on every try. Running the plan keeps
+    them with it and gives them to each step a model runs. Through the API, `step_images`
+    picks each step's own images (see the table below). A step's images go only with its
+    own task: never to other steps, to later steps with its results, to the tracker or to
+    knowledge.
+  - **From an idea**: the flow keeps them with the problem, and each stage's first steps a
+    model runs get them (`spec`, and `arch` in design). They are never posted to the
+    tracker.
+  - **Try it**: the model that answers for the stand-in, on this agent.
+
+  Results, team hand-offs, chat messages and messages to other peers never carry them.
+- **How the runner gets them.** In the peer protocol, only the `task_request` to the peer
+  that runs the task carries images, in base64 (`"images": [{"name", "data"}]`). A full
+  message (5 images of 5 MB) fits. A peer's hello says whether it takes images, so an older
+  peer is never sent any. The peer writes them to the task's temp folder, `.proofkin-tmp`
+  (see [the shell sandbox](#the-shell-sandbox-full)), owner-only, under names it makes
+  itself (`images-<random>/image-1.png`), never a name or path from the message. Then it
+  attaches them with its provider's own option:
+  - **Copilot**: one file attachment, with its path, for each image on the message the SDK
+    sends: the SDK's form of the CLI's `--attachment`.
+  - **Claude**: their paths in the prompt, with leave to read them. A chat question may read
+    those files only.
+  - **Codex**: `--image` for each image.
+
+  The files go when the run ends, along with `.proofkin-tmp` if writing them made it. A
+  task's commit never has them.
+- **Where they are kept.** Privately in the profile, beside their message and owner-only
+  like it: `task-images/<id>` for Run task, Chat, plans and their steps,
+  `develop/images/<session>` for Develop, and `ideas/images/<id>` for an idea's problem. Try
+  it keeps nothing, so it keeps no image. Images are never put in a plan's text, an issue,
+  the activity feed or knowledge.
+- **Where they show.** As thumbnails under your message in Develop's conversation, on the
+  task's card, on a plan step's card and on the idea's page. Click one, or press Enter on
+  it, to open it full size with its name, type and size. Escape or **Close** goes back.
+  Each image's name is its alternative text. The page fetches them with its own sign-in.
+  The agent serves each one only to this profile's web UI, as the type its content was
+  checked to be.
+- **What the audit log records.** The [audit log](#audit-log) names each image of a turn
+  or task by its name, type, size and SHA-256, never its content.
+- **Retention.** Images go with their message: a lead session's when it is purged after
+  its ten minutes of undo, a flow from an idea's when it is deleted, and a task's, plan's or
+  plan step's when it is pruned, cleared (**Clear finished**, **Clear selected**) or not
+  kept across a restart.
+
+| Route | Images |
+| --- | --- |
+| `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | `images`: each `{"name", "data"}`, the content in base64. |
+| `POST /api/plans` | `images`, kept with the plan, and `step_images`: by step, each `{"request": n}` (the request's image `n`, from 0) or a new `{"name", "data"}`. |
+| `PUT /api/plans/{id}/steps/{step}/images` | Changes a step's images, `{"images": [...]}` as `step_images` gives them, until the step runs. |
+| `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Develop, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
+| `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a Develop message, or of an idea. |
+
+A task and a Develop message come back with their `images`: each one's `name`,
+`media_type`, `size`, `sha256` and `url`.
 
 ### Reach the web UI through a Dev Tunnel
 
@@ -8653,7 +8743,7 @@ the rest of it, with the same request checks as its other POST routes.
 | `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
 | `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](docs/develop-sessions.md). |
-| `POST /api/develop/sessions/{id}/messages` | Sends `{"text"}`; the lead's turn answers it, one turn at a time. |
+| `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?}`; the lead's turn answers it, one turn at a time. `images` go to the lead's runner with that turn only (see [Images in a message](#images-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
@@ -9054,7 +9144,8 @@ opens a dialog that changes everything the commands above change, in five tabs:
   contact (empty both fields to remove it) and the limits.
 - **Try it** (also **Try a question…** on the card): a name and a question, like `standin
   ask`. It shows the decision, the rule, why, the topic and sources, and the reply as the
-  asker would get it, and keeps nothing.
+  asker would get it, and keeps nothing. [Images](#images-in-a-message) attached to the
+  question go to the stand-in's model only, and aren't kept either.
 
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
 what you typed, and saves nothing.
@@ -10332,7 +10423,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   this setting in front, as if it had written it, so a full-access task's instructions tell
   it that the folder is Proofkin's: not to delete it, and not to report it as its change
   (issue #1533). A command that deletes it anyway doesn't break the next one, which makes
-  it again before the model's own part runs.
+  it again before the model's own part runs. A task's
+  [images](#images-in-a-message) are written there too, owner-only, and go with its run.
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
   `OK   model linking (Rust) a model step can link and run tests: its shell gets a
   developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
@@ -10591,7 +10683,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 
 ## Layout
 
-- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `private_chat`, `task_request`, `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
+- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `private_chat`, `task_request` (with a turn's or task's images, only to the peer that runs it), `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
 - [src/agent.rs](src/agent.rs): `Agent` node on an iroh endpoint: allowlist enforcement, dialing, gossip, auto-reconnect, broadcast, task delegation with permissions and hourly limits, task slots and queue, live progress and load reports, the task grace for dropped peers, shutdown (telling peers)
 - [src/awake.rs](src/awake.rs): waits that count only the time the machine is awake (the task grace, a model run's limit, `timeout=`)
 - [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again
@@ -10607,7 +10699,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
-- [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider
+- [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256
+- [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's Attach image, its thumbnails and the full-size view (see [Images in a message](#images-in-a-message))
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)

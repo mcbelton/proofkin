@@ -8,6 +8,18 @@ use super::*;
 /// session's last message, their answer to the lead's request or what happened to what the
 /// session made (see [`follow`]). It counts in the lead's turns today.
 pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiError> {
+    begin_with(s, id, text, &[])
+}
+
+/// [`begin`], with the images the owner sent with `text`: kept with their message (see
+/// [`develop::Sessions::images`]) and attached to this turn only, by the lead's runner (this
+/// agent's, or the peer's that runs its turns). The caller checked that runner takes them.
+pub(super) fn begin_with(
+    s: &Arc<Shared>,
+    id: &str,
+    text: Option<&str>,
+    images: &[crate::images::NewImage],
+) -> Result<Session, ApiError> {
     let session = find(s, id)?;
     if session.archived_ms.is_some() {
         return Err(bad_request(
@@ -66,15 +78,24 @@ pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Ses
         .settings()
         .and_then(|settings| store.take_turn(&settings, now()).map(|_| settings))
         .map_err(|e| refused(format!("{e:#}")))?;
+    let mut attached = Vec::new();
     let session = match text {
-        Some(text) => match store.update(id, |session| session.ask(text, now())) {
-            Ok(Some((session, ()))) => session,
-            Ok(None) => {
-                s.develop.forget(id, &turn);
-                return Err(not_found());
+        Some(text) => {
+            let kept = store.images(id).map_err(|e| refused(format!("{e:#}")))?;
+            match store.update(id, |session| {
+                session.ask_with_images(text, images, &kept, now())
+            }) {
+                Ok(Some((session, told))) => {
+                    attached = crate::images::as_told(images, &told);
+                    session
+                }
+                Ok(None) => {
+                    s.develop.forget(id, &turn);
+                    return Err(not_found());
+                }
+                Err(e) => return Err(refused(format!("{e:#}"))),
             }
-            Err(e) => return Err(refused(format!("{e:#}"))),
-        },
+        }
         None if session
             .messages
             .last()
@@ -110,12 +131,15 @@ pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Ses
         let (end, calls, pending) = match place {
             Place::Here(executor, share) => {
                 run_turn(
-                    &shared, &asked, &share, &turn_id, executor, &question, &settings,
+                    &shared, &asked, &share, &turn_id, executor, &question, &settings, attached,
                 )
                 .await
             }
             Place::Peer(peer) => {
-                run_peer_turn(&shared, &asked, &peer, &turn_id, &question, &settings).await
+                run_peer_turn(
+                    &shared, &asked, &peer, &turn_id, &question, &settings, attached,
+                )
+                .await
             }
         };
         finish(&shared, &asked.id, &turn_id, end, calls, pending);
@@ -163,9 +187,10 @@ enum TurnEnd {
     Asked,
 }
 
-/// Runs turn `turn` of `session` for the owner's `question` within `settings`: returns how it
-/// ended, the lead tool calls it made, and the change it asks the owner to approve, if it
-/// asks.
+/// Runs turn `turn` of `session` for the owner's `question` within `settings`, with the
+/// `images` sent with it attached: returns how it ended, the lead tool calls it made, and the
+/// change it asks the owner to approve, if it asks.
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     s: &Arc<Shared>,
     session: &Session,
@@ -174,6 +199,7 @@ async fn run_turn(
     executor: Arc<dyn Executor>,
     question: &str,
     settings: &Settings,
+    images: Vec<crate::images::NewImage>,
 ) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
     let mut closed = (Vec::new(), None);
     let limit = turn_limit(s, settings);
@@ -197,6 +223,7 @@ async fn run_turn(
         task.model = session.model.clone();
         task.effort = session.effort.clone();
         task.title = Some(format!("Lead session: {}", session.title));
+        task.images = images;
         set_status(s, &session.id, turn, "Thinking");
         let activity = ActivityReporter::default();
         let run = executor.execute_with_activity(&task, &ctx, Some(&activity));
@@ -259,9 +286,10 @@ enum PeerStop {
 const MAX_PEER_FAILURE: usize = 2_000;
 
 /// Runs turn `turn` of `session` on `peer`, as [`run_turn`] does here: the peer's model reads
-/// its copy of the folder read-only, and this agent runs the lead tool calls it makes under
-/// the session's rules (its approvals and the calls a turn may make). Returns how it ended,
-/// the calls it made, and the change it asks the owner to approve, if it asks.
+/// its copy of the folder read-only, with the `images` sent with the owner's message attached
+/// (only that peer gets them), and this agent runs the lead tool calls it makes under the
+/// session's rules (its approvals and the calls a turn may make). Returns how it ended, the
+/// calls it made, and the change it asks the owner to approve, if it asks.
 async fn run_peer_turn(
     s: &Arc<Shared>,
     session: &Session,
@@ -269,6 +297,7 @@ async fn run_peer_turn(
     turn: &str,
     question: &str,
     settings: &Settings,
+    images: Vec<crate::images::NewImage>,
 ) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
     let limit = turn_limit(s, settings);
     let sending = format!("Sending the turn to {}", peer.name);
@@ -289,6 +318,7 @@ async fn run_peer_turn(
     task.lead = Some(LeadTurn {
         session: session.title.clone(),
     });
+    task.images = images;
     let started = SystemTime::now();
     let (delegation, mut calls) = match s.agent.send_lead_turn(peer.id, task.clone(), None) {
         Ok(sent) => sent,

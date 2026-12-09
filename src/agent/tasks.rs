@@ -510,6 +510,9 @@ impl Inner {
         {
             bail!("Chat questions cannot use workspaces, tools, checks, or attached context.");
         }
+        // Images come only with a task a model runs, within the limits; the runner checks its
+        // model takes them.
+        crate::llm::images::check_task(task)?;
         if task.lead.is_some() {
             lead::check(task)?;
         }

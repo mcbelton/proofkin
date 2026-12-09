@@ -224,7 +224,71 @@ function updateComposer() {
     : "Enter to send · Shift+Enter for a new line";
   // Only keys: phones leave it out to keep the composer short.
   $("#composer-hint").classList.toggle("keys-only", !plan);
+  syncComposerImages();
   planTrack.sync();
+}
+
+/** The composer's images (#1401), for Run task, Plan, Develop and Chat's Ask an agent: made the
+ * first time, in place of #composer-images; null on a page without it. */
+function composerImages() {
+  if (composerImages.box) return composerImages.box;
+  const slot = $("#composer-images");
+  if (!slot) return null;
+  const box = imageAttacher("composer-images");
+  slot.replaceWith(box.node);
+  for (const id of ["#chat-input", "#develop-input", "#composer-input"]) box.watch($(id));
+  box.dropOn($("#composer"));
+  box.onSend(() => submitComposer());
+  // A change of provider, peer or model may change whether the images can go.
+  $("#composer").addEventListener("change", syncComposerImages);
+  composerImages.box = box;
+  return box;
+}
+
+/** Shows the composer's images where its message goes to a model, and asks whether the chosen
+ * provider and model take them. */
+function syncComposerImages() {
+  const box = composerImages();
+  if (!box) return;
+  const asking = state.mode === "chat" && chat.active === "ask";
+  const on = !authLost && (asking || ["task", "plan", "develop"].includes(state.mode));
+  box.show(on);
+  box.disable(composerBusy);
+  box.note(state.mode === "plan" ? "They are kept with the plan and go to each step a model runs." : "");
+  if (on) box.ask(composerImagesQuery());
+}
+
+/** What GET /api/images/takes is asked for the composer's choice now: where the task, the
+ * question or the lead's turn goes, with its provider and model; an answer known without
+ * asking; or null when the agent decides as the message is sent (a plan's steps). */
+function composerImagesQuery() {
+  const query = (params) => Object.entries(params).filter(([, v]) => v)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+  if (state.mode === "task") {
+    const target = $("#target").value;
+    const provider = $("#provider").value;
+    return target && provider ? query({ target, provider, model: taskModelPicker.selected().model }) : null;
+  }
+  if (state.mode === "chat") {
+    const chosen = chatAskTargets().get($("#chat-responder").value);
+    if (!chosen) return null;
+    if (chosen.workiq) return { takes: false, reason: "a Microsoft 365 responder takes no images" };
+    return query({ target: chosen.target, provider: chosen.provider, model: $("#chat-model").value });
+  }
+  if (state.mode === "develop") return developImagesQuery(query);
+  return null;
+}
+
+/** The images that go with the composer's message in `box` (its image box, if the page made
+ * one), or null when it mustn't be sent: the chosen provider or model doesn't take them (the box
+ * says so, with Send without images). */
+function composerImagesToSend(box) {
+  if (!box?.shown()) return [];
+  if (box.blocked()) {
+    box.point();
+    return null;
+  }
+  return box.payload();
 }
 
 async function submitComposer(e) {
@@ -245,11 +309,19 @@ async function submitComposer(e) {
   if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
   const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
   if (privateMessage && !privateMessage.canSend) return;
+  // Its images, with a message a model answers (in the box updateComposer shows): none when the
+  // chosen model can't take them.
+  const imageBox = composerImages.box;
+  const images = composerImagesToSend(imageBox);
+  if (!images) return;
+  const withImages = images.length ? { images } : {};
   if (chosen?.workiq) {
     // The question shows at once and the box clears; the ask runs as a task.
     askWorkiq(chosen, text, input);
+    imageBox?.sent();
     return;
   }
+  let refused = false;
   composerBusy = true;
   updateComposer();
   try {
@@ -264,6 +336,7 @@ async function submitComposer(e) {
           effort: $("#chat-effort").value || null,
           lookup_context: lookupContext,
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
+          ...withImages,
         };
         const { context, ...task } = await api("/api/chat/ask", {
           method: "POST", body: JSON.stringify(body),
@@ -287,13 +360,17 @@ async function submitComposer(e) {
         }
       }
     } else if (developing) {
-      await developSend(text);
+      await developSend(text, images);
     } else if (state.mode === "plan") {
       if (!(await checkPlan(text))) {
         toast("Fix the plan's errors first (listed under the plan)", "error");
         return;
       }
-      const res = await api("/api/plans", { method: "POST", body: JSON.stringify({ text }) });
+      // The images are kept with the plan, and each step a model runs carries them all.
+      const steps = images.length
+        ? { step_images: Object.fromEntries(planText.modelSteps(text).map((s) => [s.id, images.map((_, at) => ({ request: at }))])) }
+        : {};
+      const res = await api("/api/plans", { method: "POST", body: JSON.stringify({ text, ...withImages, ...steps }) });
       const n = Object.keys(res.steps).length;
       toast(`Plan started: ${n} step${n === 1 ? "" : "s"}`);
       $("#plan-problems").hidden = true;
@@ -311,6 +388,7 @@ async function submitComposer(e) {
           attempts: checks.length ? Number($("#attempts").value) : null,
           ...taskModelPicker.selected(),
           prompt: text,
+          ...withImages,
         }),
       });
       upsertTask(task);
@@ -319,14 +397,19 @@ async function submitComposer(e) {
         : `Task #${task.id} started on ${task.target}`);
     }
     input.value = "";
+    imageBox?.sent();
   } catch (err) {
+    // Images the agent refused: the box says so in its words, with Send without images.
+    refused = Boolean(imageBox?.failed(err));
+    if (refused) return;
     if (chatting) $("#chat-error").textContent = err.message;
     else if (developing) $("#develop-error").textContent = err.message;
     else toast(err.message, "error");
   } finally {
     composerBusy = false;
     updateComposer();
-    if (!authLost) input.focus();
+    if (refused) imageBox.point();
+    else if (!authLost) input.focus();
   }
 }
 

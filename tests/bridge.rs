@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use proofkin::images::NewImage;
 use proofkin::llm::Bridge;
-use proofkin::llm::bridge::{ARG_DENY_FEATURE, ARG_RULES_FEATURE};
+use proofkin::llm::bridge::{ARG_DENY_FEATURE, ARG_RULES_FEATURE, IMAGES_FEATURE};
 use proofkin::mcp::{ArgRule, McpServer};
 use proofkin::{Access, LlmTask, Provider};
 use serde_json::{Value, json};
@@ -225,6 +226,101 @@ fn claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// #1401: Claude may read a task's images, and a chat question only those, with Read; Codex's
+/// CLI gets each with its `--image` option, from a question's command or through its SDK.
+#[test]
+fn claude_reads_its_images_and_codex_gets_each_with_its_image_option() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_images.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #1401: the bridge gets a task's images as files in its temp folder, under names of their
+/// own, there while the model runs and gone after: Claude's prompt names their paths, Codex
+/// gets them for its `--image` option. A bridge from before images never gets any, nor does
+/// one past the limits.
+#[tokio::test]
+async fn a_tasks_images_reach_the_bridge_as_files_in_its_temp_folder_named_in_claudes_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let temp = std::path::absolute(cwd.join(".proofkin-tmp")).unwrap();
+    let png = |fill: u8| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(64, fill);
+        data
+    };
+    let mut task = LlmTask::new(Provider::Claude, "images");
+    task.images = vec![
+        NewImage::new("../../secret.png", png(1)),
+        NewImage::new("b.png", png(2)),
+    ];
+    let bridge = bridge_with(Some(IMAGES_FEATURE));
+    let seen = |output: &str| -> (String, Vec<PathBuf>) {
+        let seen: Value = serde_json::from_str(output).unwrap();
+        let images = seen["images"].as_array().unwrap();
+        for image in images {
+            assert_eq!(image["exists"], true, "there while it runs: {image}");
+            assert_eq!(image["size"], 64);
+        }
+        let paths = images
+            .iter()
+            .map(|i| PathBuf::from(i["path"].as_str().unwrap()))
+            .collect();
+        (seen["prompt"].as_str().unwrap().to_owned(), paths)
+    };
+
+    let out = bridge.run(&task, cwd, Access::ReadOnly).await.unwrap();
+    let (prompt, paths) = seen(&out.output);
+    assert_eq!(paths.len(), 2);
+    let names: Vec<_> = paths.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(names, ["image-1.png", "image-2.png"]);
+    for path in &paths {
+        assert!(path.is_absolute() && path.starts_with(&temp), "{path:?}");
+        assert!(prompt.contains(&path.display().to_string()), "{prompt}");
+    }
+    assert!(
+        prompt.starts_with("images\n\n## Images sent with this message"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("(secret.png, image/png)"), "{prompt}");
+    assert!(!temp.exists(), "they go with the run");
+
+    task.provider = Provider::Codex;
+    let out = bridge.run(&task, cwd, Access::ReadOnly).await.unwrap();
+    let (prompt, paths) = seen(&out.output);
+    assert_eq!((prompt.as_str(), paths.len()), ("images", 2));
+    assert!(!temp.exists());
+
+    // A bridge from before images says nothing of them: it gets none.
+    let old = bridge_with(Some(ARG_RULES_FEATURE));
+    let err = old
+        .run(&task, cwd, Access::ReadOnly)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("can't take images") && err.contains("proofkin setup"),
+        "{err}"
+    );
+    task.images
+        .push(NewImage::new("notes.txt", b"plain text".to_vec()));
+    let err = bridge
+        .run(&task, cwd, Access::ReadOnly)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(proofkin::images::LIMITS), "{err}");
+    assert!(!temp.exists());
 }
 
 /// The fake Dev Box and Data Explorer MCP server of tests/fixtures/args_mcp.mjs, recording

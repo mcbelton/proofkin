@@ -412,6 +412,7 @@ mod tests {
                 automatic_merge: false,
                 account: None,
                 mcp: Vec::new(),
+                images: Vec::new(),
             };
         let entries = [
             entry("a", 7, 1_000_000, "step old of run r0"),

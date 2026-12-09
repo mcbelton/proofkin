@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "IMAGES-BOX-1",
+      "area": "message images",
+      "claim": "Develop takes images with the owner's message, in the request its box sends (POST /api/develop/sessions/{id}/messages with {text, images}), past a request's default size limit: they are kept with the message in the profile and returned with it (name, type, size, SHA-256 and a link), and reach the lead's runner, this agent's Copilot, as a file attachment (the CLI's --attachment) for that turn; the lead's answer in the conversation refers to the image it was given. The link serves the image as the type its content was checked to be, never sniffed, to the profile's own web UI only. A second peer gets nothing of it.",
+      "tests": [
+        "lib::ui::images::an_image_sent_in_develop_reaches_the_leads_runner_and_its_answer_refers_to_it"
+      ]
+    },
+    {
+      "id": "IMAGES-BOX-2",
+      "area": "message images",
+      "claim": "Run task takes images with its task (POST /api/tasks with images): they are kept with the task and returned with it with a link, and a task for a squad or #any goes, with them, only to the member whose model takes them, whose Copilot gets each as a file attachment and whose answer refers to it, and whose audit names them; the other member gets nothing of them.",
+      "tests": [
+        "lib::ui::images::a_run_task_image_goes_only_to_the_peer_whose_model_takes_it"
+      ]
+    },
+    {
+      "id": "IMAGES-BOX-3",
+      "area": "message images",
+      "claim": "GET /api/images/takes tells a box whether images can go to its chosen provider and model (a lead session's, a task's target, or the stand-in's), and why not, with the limits. A message with images for a provider or model that can't take them is refused with that reason, keeping nothing, and goes once it is sent without them.",
+      "tests": [
+        "lib::ui::images::an_image_sent_in_develop_reaches_the_leads_runner_and_its_answer_refers_to_it",
+        "lib::ui::images::a_run_task_image_goes_only_to_the_peer_whose_model_takes_it"
+      ]
+    }
+  ]
+}

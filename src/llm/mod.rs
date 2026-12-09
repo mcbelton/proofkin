@@ -5,6 +5,7 @@ mod activity;
 pub mod bridge;
 pub mod changes;
 pub mod copilot;
+pub mod images;
 pub mod policy;
 
 use std::collections::BTreeMap;
@@ -220,6 +221,11 @@ pub struct LlmTask {
     /// (see [`crate::check_run`]). Older workers aren't sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_run: Option<CheckRun>,
+    /// The images sent with the turn or task (#1401), carried only in the request to the peer
+    /// that runs it, whose runner attaches them to its model's run (see [`images`]). Only a
+    /// task a model runs carries any, and only to a peer that takes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::images::NewImage>,
 }
 
 /// Where checks run on demand run: the folder's default branch, or a branch (a pull
@@ -309,6 +315,7 @@ impl LlmTask {
             skill_sections: Vec::new(),
             lead: None,
             check_run: None,
+            images: Vec::new(),
         }
     }
 
@@ -755,6 +762,20 @@ impl SdkExecutor {
             copilot.stop().await;
         }
     }
+
+    /// An executor that runs Copilot only, with `copilot` (a fake CLI's: see
+    /// [`copilot::fake_cli`]), with no role and any model.
+    #[cfg(test)]
+    pub(crate) fn with_copilot(copilot: CopilotBackend) -> Arc<Self> {
+        Arc::new(Self {
+            providers: vec![Provider::Copilot],
+            role: None,
+            models: std::sync::RwLock::new(crate::models::Models::new()),
+            copilot: Some(copilot),
+            bridge: None,
+            accounts: Vec::new(),
+        })
+    }
 }
 
 #[async_trait]
@@ -814,6 +835,14 @@ impl Executor for SdkExecutor {
         task.effort = choice.pick_effort(task.effort.as_deref())?;
         let (window, refused) = choice.pick_context(task.context_window.as_deref())?;
         task.context_window = Some(window);
+        // Images go only with a task a model runs, and only to a model that takes them (the
+        // bridge checks it gives them to Claude and Codex).
+        images::check_task(&task)?;
+        if !task.images.is_empty()
+            && let (Provider::Copilot, Some(copilot)) = (task.provider, &self.copilot)
+        {
+            copilot.takes_images(task.model.as_deref()).await?;
+        }
         if task.exact_effort
             && let Some(effort) = &task.effort
         {

@@ -227,6 +227,8 @@ async function openStandin(tab, opener) {
   renderStandinRead();
   selectStandinTab(tab);
   $("#standin-dialog").showModal();
+  // Whether the model that answers for the stand-in takes images, as it is set now.
+  standinTryImages()?.ask("standin=true", true);
   if (tab === "try") $("#standin-try-asker").focus();
   else $(`#standin-tab-${tab}`).focus();
 }
@@ -1120,6 +1122,10 @@ function renderStandinTry(trial) {
       el("li", { text: [s.title, s.section, s.link].filter(Boolean).join(" · ") }))) : null,
     el("h4", { text: "What the asker sees" }),
     el("p", { class: "muted small", text: `${asker} asked: ${trial.question}` }),
+    trial.images?.length ? el("p", {
+      class: "muted small",
+      text: `With ${trial.images.length === 1 ? "1 image" : `${trial.images.length} images`}, which only the model saw and nothing keeps: ${trial.images.map((i) => `${imageName(i)} (${imageSize(i.size)})`).join(", ")}.`,
+    }) : null,
     trial.reply
       ? el("p", { class: "standin-reply", text: trial.reply })
       : el("p", { class: "muted", text: "Nothing: the asker gets no reply." }),
@@ -1127,19 +1133,47 @@ function renderStandinTry(trial) {
   ].filter(Boolean));
 }
 
+/** The images Try it asks the model with (#1401): made the first time, in place of
+ * #standin-try-images; null on a page without it. Nothing keeps them. */
+function standinTryImages() {
+  if (standinTryImages.box) return standinTryImages.box;
+  const slot = $("#standin-try-images");
+  if (!slot) return null;
+  const box = imageAttacher("standin-try-images");
+  slot.replaceWith(box.node);
+  box.watch($("#standin-try-question"));
+  box.dropOn($("#standin-try-form"));
+  box.onSend(() => standinTry(), "Try without images");
+  box.note("Only the model that answers for you sees them; nothing keeps them.");
+  standinTryImages.box = box;
+  return box;
+}
+
 async function standinTry() {
   const form = $("#standin-try-form");
   standinClearErrors(form);
-  const body = { asker: $("#standin-try-asker").value, question: $("#standin-try-question").value };
+  const images = standinTryImages();
+  if (images?.blocked()) {
+    images.point();
+    return;
+  }
+  const sent = images?.payload() ?? [];
+  const body = { asker: $("#standin-try-asker").value, question: $("#standin-try-question").value, ...(sent.length ? { images: sent } : {}) };
   let trial;
   try {
+    images?.disable(true);
     trial = await standinBusy($("#standin-try-submit"), "Trying…", () =>
       api("/api/standin/try", { method: "POST", body: JSON.stringify(body) }));
   } catch (err) {
     $("#standin-try-result").replaceChildren();
-    standinShowError(form, err, "#standin-try-error");
+    // Images the agent refused: the box says so in its words, with Try without images.
+    if (images?.failed(err)) images.point();
+    else standinShowError(form, err, "#standin-try-error");
     return;
+  } finally {
+    images?.disable(false);
   }
+  images?.kept();
   renderStandinTry(trial);
 }
 

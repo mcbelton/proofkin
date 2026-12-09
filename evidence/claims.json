@@ -4912,6 +4912,63 @@
         "ui::the_plans_button_in_tasks_opens_the_plans_view_and_a_plans_card_opens_its_plan_view",
         "ui::the_plans_view_draws_a_card_per_plan_with_its_progress_strip_and_its_running_steps_peers"
       ]
+    },
+    {
+      "id": "IMAGES-DEVELOP-1401",
+      "area": "message images",
+      "claim": "An image pasted in Develop's text box (issue #1401) shows as a thumbnail and goes with the owner's message, as {name, data} in base64, in POST /api/develop/sessions/{id}/messages, past a request's default size limit. It reaches the lead's runner, a fake Copilot CLI, as a file attachment with its path in the task's .proofkin-tmp (the CLI's --attachment), for that turn only, and the lead's answer in the conversation refers to the image it was given. The file is gone after the run and never in its commit, and the message comes back with the image and a link that serves it to the profile's own web UI.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size",
+        "lib::ui::images::an_image_sent_in_develop_reaches_the_leads_runner_and_its_answer_refers_to_it",
+        "lib::llm::copilot::a_fake_copilot_cli_gets_an_attachment_for_each_image_in_the_temp_folder_never_committed"
+      ]
+    },
+    {
+      "id": "IMAGES-RUN-TASK-1401",
+      "area": "message images",
+      "claim": "An image pasted or dropped in Run task (issue #1401) goes with the prompt, as {name, data} in base64, in POST /api/tasks. A task for #any goes, with it, to the member whose model takes images, whose fake Copilot CLI gets it as a file attachment (the CLI's --attachment) and whose answer refers to it; the task comes back with the image and its link.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size",
+        "lib::ui::images::a_run_task_image_goes_only_to_the_peer_whose_model_takes_it",
+        "lib::llm::copilot::a_fake_copilot_cli_gets_an_attachment_for_each_image_in_the_temp_folder_never_committed"
+      ]
+    },
+    {
+      "id": "IMAGES-NOTICE-1401",
+      "area": "message images",
+      "claim": "When the chosen provider or model can't take images (issue #1401), the box says so before sending, with the agent's reason from GET /api/images/takes, and Send without images sends the message alone. Claude's and Codex's models take images; a Copilot model only when Copilot lists it with vision, never its unknown default; a peer only when its hello says it does. The agent refuses a message with images for a model or peer that can't take them, saying why and that it can go without them, keeping nothing, and the box shows that refusal the same way.",
+      "tests": [
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size",
+        "lib::llm::images::which_providers_models_and_peers_take_images",
+        "lib::ui::images::an_image_sent_in_develop_reaches_the_leads_runner_and_its_answer_refers_to_it",
+        "lib::ui::images::a_run_task_image_goes_only_to_the_peer_whose_model_takes_it"
+      ]
+    },
+    {
+      "id": "IMAGES-ONE-PEER-1401",
+      "area": "message images",
+      "claim": "A message's images (issue #1401) go only to the peer that runs its turn or task, in the task request to that peer: never to another peer, a squad's other members, a team's hand-off, other plan steps or later steps with its results, and never back in a result. A second peer gets nothing of a Develop turn's images, the other member of #any nothing of a Run task's, and another step's runner nothing of a plan step's.",
+      "tests": [
+        "lib::protocol::a_task_request_carries_a_full_messages_images_to_the_peer_that_runs_it",
+        "agents::a_tasks_images_reach_only_the_worker_that_runs_it",
+        "lib::ui::images::an_image_sent_in_develop_reaches_the_leads_runner_and_its_answer_refers_to_it",
+        "lib::ui::images::a_run_task_image_goes_only_to_the_peer_whose_model_takes_it",
+        "lib::ui::plan_images::a_plan_steps_images_reach_only_that_steps_runner",
+        "lib::plan::a_run_reads_each_steps_images_for_that_step_only"
+      ]
+    },
+    {
+      "id": "IMAGES-RETENTION-AUDIT-1401",
+      "area": "message images",
+      "claim": "Data retention removes a message's images with the message (issue #1401): a lead session's when it is purged, a flow from an idea's when it is deleted, and the web UI's tasks', plans' and plan steps' when they are pruned, cleared or not kept across a restart; a store removes the images of every message it lets go. The audit log names each image of a turn or task by its name, type, size and SHA-256, never its content, also in the worker's entry for a peer's task.",
+      "tests": [
+        "lib::images::retain_removes_the_images_of_messages_let_go",
+        "lib::develop::purging_a_deleted_session_removes_its_messages_images",
+        "lib::idea::deleting_a_flow_removes_its_problems_images",
+        "lib::ui::tasks::tasks_let_go_take_their_images_with_them",
+        "lib::audit::the_audit_names_a_messages_images_never_their_content",
+        "agents::a_tasks_images_reach_only_the_worker_that_runs_it"
+      ]
     }
   ]
 }

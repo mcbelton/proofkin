@@ -767,6 +767,8 @@ pub(crate) async fn run_plan_reporting(
         let pull = route
             .and_then(|route| route.pull.as_ref())
             .or_else(|| ctx.resume.pulls.get(&step.id));
+        // A step that carries images goes only to a peer whose model takes them (#1401).
+        let images = step.runs_model() && ctx.images.carries(&step.id);
         pick_peer(
             agent,
             step,
@@ -779,7 +781,7 @@ pub(crate) async fn run_plan_reporting(
             branch_holder(&pr_routes, pull, step, states),
             true,
             |peer| {
-                if let Some(pull) = pull {
+                let refusal = if let Some(pull) = pull {
                     (!pull.accepts_peer(step, peer)).then(|| {
                         format!(
                             "{} no longer shares a folder that can take over this pull request",
@@ -790,7 +792,17 @@ pub(crate) async fn run_plan_reporting(
                     None
                 } else {
                     pr_routes.refusal(step, peer, Some(states))
-                }
+                };
+                refusal.or_else(|| {
+                    images
+                        .then(|| {
+                            agent
+                                .takes_images(peer.id, step.provider, step.model.as_deref())
+                                .err()
+                        })
+                        .flatten()
+                        .map(|e| format!("{e:#}"))
+                })
             },
         )
     };
@@ -1733,6 +1745,20 @@ pub(crate) async fn run_plan_reporting(
                     // repository's skills take the place of those of the same name.
                     task.skills = step.skills.clone();
                     task.skill_sections = step.skill_sections.clone();
+                    // The images it carries (#1401): with its task only, to the peer that runs
+                    // it; never with other steps' tasks, nor with its results.
+                    if step.runs_model() {
+                        match ctx.images.read(&step.id) {
+                            Ok(images) => task.images = images,
+                            Err(e) => {
+                                let state = fail(format!("its images: {e:#}"));
+                                on_update(&step.id, &state, None);
+                                states.insert(step.id.clone(), state);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(share) = &step.share {
                         task = task.in_share(share.clone());
                     }

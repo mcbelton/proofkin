@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "IMAGES-PLAN-1",
+      "area": "message images",
+      "claim": "The images sent with the Plan box go to the turn that writes the plan: the drafting model gets them with each of its tries, as its runner attaches them, never in its prompt or in the plan it writes.",
+      "tests": [
+        "lib::plan_draft::the_plan_box_images_go_with_every_try_of_the_turn_that_writes_the_plan"
+      ]
+    },
+    {
+      "id": "IMAGES-PLAN-2",
+      "area": "message images",
+      "claim": "A plan step carries images, the request's or new ones (POST /api/plans with images and step_images), kept with the plan in the profile and shown on the step's task with a link, never in the plan's text. They go only with that step's task, to the peer that runs it, whose Copilot gets each as a file attachment and whose audit names them: never to other steps or other peers, nor to later steps with its results. A step's images change only before it runs (PUT /api/plans/{id}/steps/{step}/images); a step on a peer whose model doesn't take images is refused them, saying why, keeping nothing.",
+      "tests": [
+        "lib::ui::plan_images::a_plan_steps_images_reach_only_that_steps_runner"
+      ]
+    },
+    {
+      "id": "IMAGES-PLAN-3",
+      "area": "message images",
+      "claim": "A run reads each step's images, kept under its task's key, for that step only: a step without any, or a team run, carries none, and an image changed since it was given is refused rather than sent.",
+      "tests": [
+        "lib::plan::a_run_reads_each_steps_images_for_that_step_only"
+      ]
+    },
+    {
+      "id": "IMAGES-IDEA-1",
+      "area": "message images",
+      "claim": "An idea's problem keeps its images with its flow, never in the flow's file or its plans' text, so never posted to the tracker. Each stage's plan starts with them on the steps that plan from the idea, its first steps a model runs, and on no other; they reach that step's runner as file attachments.",
+      "tests": [
+        "lib::idea::an_ideas_images_go_with_the_turns_that_plan_from_it_only",
+        "lib::ui::plan_images::an_ideas_images_reach_the_turn_that_plans_from_it"
+      ]
+    }
+  ]
+}

@@ -1362,6 +1362,7 @@ mod tests {
             instructions: &INSTRUCTIONS,
             agent: None,
             timeout: MODEL_TIMEOUT,
+            images: &[],
         };
         let adele = || parse_asker("Adele Vance <adele@contoso.com>").unwrap();
         let release = "When does the payments release ship?";

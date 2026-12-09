@@ -6,6 +6,8 @@
 //            "context":"max"|"default" (optional: the context window, see claudeLarger),
 //            "mcp":{"name":{"type":"stdio","command":"...","args":[],"env":{},"tools":[],"argRules":[]}}}  (mcp optional;
 //            argRules: the owner's rules on tool arguments, checked before each call, see argRefusal)
+//            "images":["<absolute path>", ...] (optional: the task's images in its temp folder; Claude may
+//            read them, their paths being in its prompt, and Codex gets each with --image)
 //   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000}
 //           or {"id":1,"ok":false,"error":"..."}
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
@@ -27,7 +29,7 @@ import { fileURLToPath } from "node:url";
 console.log = console.info = console.debug = (...args) => console.error(...args);
 
 /** What this bridge can do beyond running tasks; proofkin asks before relying on it. */
-export const FEATURES = ["mcp-arg-rules", "mcp-arg-deny"];
+export const FEATURES = ["mcp-arg-rules", "mcp-arg-deny", "images"];
 
 const READ = ["Read", "Glob", "Grep"];
 const WRITE = ["Edit", "Write", "NotebookEdit"];
@@ -125,10 +127,23 @@ export function commandRefusal(cwd, text) {
   return null;
 }
 
-/** Why Claude may not run `tool` with `input` at `access`, or null. `mcp`: the task's MCP servers. */
-export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false) {
+/** Whether `path` (in workspace `cwd`) is one of the task's `images`. */
+function isImage(cwd, images, path) {
+  if (typeof path !== "string" || !path || !Array.isArray(images)) return false;
+  const target = real(resolve(cwd, path));
+  return images.some((image) => typeof image === "string" && real(resolve(image)) === target);
+}
+
+/**
+ * Why Claude may not run `tool` with `input` at `access`, or null. `mcp`: the task's MCP servers;
+ * `images`: the paths of its images, which even a chat question may read.
+ */
+export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false, images = []) {
   if (typeof tool === "string" && tool.startsWith("mcp__")) return mcpRefusal(mcp, tool, input);
-  if (questionOnly) return "Built-in tools are disabled for chat questions.";
+  if (questionOnly) {
+    if (tool === "Read" && isImage(cwd, images, input.file_path)) return null;
+    return "Built-in tools are disabled for chat questions.";
+  }
   if (!CLAUDE_TOOLS[access]?.includes(tool)) return `${tool} is not allowed with ${access} access`;
   switch (tool) {
     case "Read":
@@ -423,7 +438,7 @@ async function listClaudeModels(query, cwd) {
 }
 
 export async function runClaude(
-  { prompt, cwd, model, effort, context, access, mcp, question_only, review_files },
+  { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [] },
   abortController,
   { loadSdk = () => import("@anthropic-ai/claude-agent-sdk") } = {},
 ) {
@@ -433,8 +448,11 @@ export async function runClaude(
   const servers = claudeMcp(mcp);
   const checkTransportTimeout = mcp?.["proofkin-checks"]?.timeout;
   const level = claudeEffort(effort);
+  // Its prompt names its images' paths: it reads them with Read, which a chat question gets
+  // for them alone.
+  const readsImages = question_only && images.length > 0 ? ["Read"] : [];
   const guard = async (input) => {
-    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only);
+    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images);
     if (!reason) return {};
     if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {
@@ -466,8 +484,8 @@ export async function runClaude(
       effort: level,
       // Deny anything not pre-approved; no user/project settings can widen it.
       permissionMode: "dontAsk",
-      tools: question_only ? [] : review_files ? READ : undefined,
-      allowedTools: [...(question_only ? [] : CLAUDE_TOOLS[access]), ...servers.allowed],
+      tools: question_only ? readsImages : review_files ? READ : undefined,
+      allowedTools: [...(question_only ? readsImages : CLAUDE_TOOLS[access]), ...servers.allowed],
       disallowedTools: ["WebFetch", "WebSearch", "Task"],
       settingSources: [],
       // Only the owner's servers for this task; never a project's .mcp.json.
@@ -670,10 +688,12 @@ async function serveReviewFiles(cwd) {
   }
 }
 
-async function runCodexQuestion({ prompt, cwd, model, effort, review_files }, signal, launch) {
+async function runCodexQuestion({ prompt, cwd, model, effort, review_files, images = [] }, signal, launch) {
   // The SDK exposes configuration overrides, but --ignore-user-config is an exec
   // flag. Overrides alone merge with the user's MCP servers, hooks and other settings.
+  // Each image goes with Codex's own --image option, before a flag ends its values.
   const args = ["exec", "--json", "--ignore-user-config", "--cd", cwd, "--skip-git-repo-check",
+    ...images.flatMap((path) => ["--image", path]),
     "--sandbox", "read-only", "-c", 'approval_policy="never"',
     "-c", 'cli_auth_credentials_store="file"',
     "-c", 'web_search="disabled"', "-c", "sandbox_workspace_write.network_access=false",
@@ -744,7 +764,7 @@ export async function runCodex(request, abortController, {
   launch = spawnCodexQuestion,
   loadSdk = () => import("@openai/codex-sdk"),
 } = {}) {
-  const { prompt, cwd, model, effort, access, mcp, question_only } = request;
+  const { prompt, cwd, model, effort, access, mcp, question_only, images = [] } = request;
   if (Object.keys(mcp ?? {}).length > 0) throw new Error("Codex tasks can't use MCP servers here");
   if (request.review_files && (access !== "read-only" || !question_only)) {
     throw new Error("a Codex sign-off review requires a shell-free, read-only session");
@@ -767,7 +787,11 @@ export async function runCodex(request, abortController, {
     webSearchMode: "disabled",
     skipGitRepoCheck: true,
   });
-  const turn = await thread.run(prompt, { signal: abortController.signal });
+  // Its images go as the SDK's local images, which it gives the CLI with --image.
+  const input = images.length === 0
+    ? prompt
+    : [{ type: "text", text: prompt }, ...images.map((path) => ({ type: "local_image", path }))];
+  const turn = await thread.run(input, { signal: abortController.signal });
   return {
     text: turn.finalResponse,
     model: model ?? codexConfigModel(),

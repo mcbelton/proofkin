@@ -55,7 +55,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
@@ -110,7 +110,7 @@ pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
-pub use routing::{made_by, movable, squad_choice, squad_member};
+pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
 pub(crate) use running::run_plan_reporting;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
 pub use waits::{Overlap, Wait, WaitOn};
@@ -1453,6 +1453,64 @@ pub struct RunContext {
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,
+    /// The images its steps carry (#1401), kept with the plan in the profile (see
+    /// [`StepImages`]); none for a team run, which never gets any.
+    pub images: StepImages,
+}
+
+/// The images a run's steps carry (#1401): each step's are kept with the plan in the profile,
+/// in an [`ImageStore`] under the step's key (its task's id in the web UI), never in the
+/// plan's text. They are read as the step is sent, so images given to a step before it runs
+/// go with it, and only with its task, to the peer that runs it: never to other steps, nor to
+/// later steps with its results, nor to the tracker or to knowledge. A step that carries
+/// images goes only to a peer whose model takes them.
+///
+/// [`ImageStore`]: crate::images::ImageStore
+#[derive(Debug, Clone, Default)]
+pub struct StepImages {
+    store: Option<crate::images::ImageStore>,
+    /// The key of each step's images in the store, by step id.
+    keys: HashMap<String, String>,
+}
+
+impl StepImages {
+    /// The images kept in `store`, each step's under its key in `keys` (by step id).
+    pub fn new(store: crate::images::ImageStore, keys: HashMap<String, String>) -> Self {
+        Self {
+            store: Some(store),
+            keys,
+        }
+    }
+
+    /// What is told of step `step`'s images; none when it carries none.
+    pub fn told(&self, step: &str) -> Result<Vec<crate::images::ImageRef>> {
+        match (&self.store, self.keys.get(step)) {
+            (Some(store), Some(key)) => store.list(key),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether step `step` carries images (or its images can't be read: it goes nowhere that
+    /// couldn't take them).
+    pub fn carries(&self, step: &str) -> bool {
+        self.told(step).map_or(true, |told| !told.is_empty())
+    }
+
+    /// Step `step`'s images, as they were given to it: refused when one changed since.
+    pub fn read(&self, step: &str) -> Result<Vec<crate::images::NewImage>> {
+        let (Some(store), Some(key)) = (&self.store, self.keys.get(step)) else {
+            return Ok(Vec::new());
+        };
+        let told = store.list(key)?;
+        let mut images = Vec::with_capacity(told.len());
+        for at in 0..told.len() {
+            let (image, data) = store
+                .read(key, at)?
+                .ok_or_else(|| anyhow!("an image of step {step} is gone"))?;
+            images.push(crate::images::NewImage::new(image.name, data));
+        }
+        Ok(images)
+    }
 }
 
 /// A step's work as it was sent: a run keeps it to go on after its agent restarts,
@@ -2478,5 +2536,34 @@ mod tests {
         // Marked as another person's (#1211), even a peer that proved the owner's account.
         recipients.trust.set_other_person(laptop, true);
         assert_eq!(others(&recipients, "a @laptop do"), ["laptop"]);
+    }
+
+    /// #1401: a run reads each step's images, kept under its key, for that step only: a step
+    /// without any, or a run without a store (a team run), carries none; an image changed
+    /// since it was given isn't passed off as it.
+    #[test]
+    fn a_run_reads_each_steps_images_for_that_step_only() {
+        use crate::images::{ImageStore, NewImage, tests::png};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().join("task-images"));
+        let shot = NewImage::new("shot.png", png(32));
+        store.save("11", std::slice::from_ref(&shot)).unwrap();
+        store
+            .save("12", &[NewImage::new("other.png", png(40))])
+            .unwrap();
+        let keys =
+            [("look", "11"), ("fix", "13")].map(|(step, key)| (step.to_owned(), key.to_owned()));
+        let images = StepImages::new(store.clone(), keys.into_iter().collect());
+        assert!(images.carries("look"));
+        assert_eq!(images.read("look").unwrap(), [shot]);
+        assert_eq!(images.told("look").unwrap()[0].name, "shot.png");
+        for step in ["fix", "ghost"] {
+            assert!(!images.carries(step), "{step}");
+            assert!(images.read(step).unwrap().is_empty(), "{step}");
+        }
+        assert!(StepImages::default().read("look").unwrap().is_empty());
+        std::fs::write(store.dir().join("11").join("image-1"), png(33)).unwrap();
+        let error = images.read("look").unwrap_err().to_string();
+        assert_eq!(error, "shot.png changed since it was sent");
     }
 }

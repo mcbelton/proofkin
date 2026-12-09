@@ -898,6 +898,7 @@ pub fn record(
         automatic_merge: false,
         account: None,
         mcp: Vec::new(),
+        images: Vec::new(),
     });
 }
 

@@ -729,6 +729,7 @@ mod tests {
             instructions: &INSTRUCTIONS,
             agent: None,
             timeout: MODEL_TIMEOUT,
+            images: &[],
         };
         let judged = standin
             .respond(&profile, &owner, &question, judged, &asking)

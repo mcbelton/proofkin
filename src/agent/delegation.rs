@@ -406,6 +406,18 @@ impl Agent {
                 handle.name
             );
         }
+        // Images go only with a task a model runs, and only to a peer whose model takes them.
+        if !task.images.is_empty() {
+            crate::llm::images::check_task(&task)?;
+            crate::llm::images::peer_takes(
+                &handle.name,
+                handle.images,
+                &handle.models,
+                &handle.offers,
+                task.provider,
+                task.model.as_deref(),
+            )?;
+        }
         self.name_pull_retry_profile(&mut task);
         let request = Message::TaskRequest {
             task_id,

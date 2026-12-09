@@ -188,9 +188,11 @@ mod tests {
         };
 
         let text = "retro: off\nwork approve @me Do it".to_owned();
-        let Json(plan) = create_plan(State(s.clone()), Json(PlanBody { text }))
-            .await
-            .unwrap();
+        let body = PlanBody {
+            text,
+            images: Default::default(),
+        };
+        let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
         let first = cancel_at_signoff(&s, &plan["steps"]["work"]).await;
         let before = reads();
         assert_eq!(lists().await, (json!([]), json!([])));

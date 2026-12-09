@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use super::images::{ImageFiles, prompt_note};
 use super::{Access, LlmTask, Provider, Ran, Usage};
 use crate::mcp::{ArgRule, McpServer};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -40,6 +41,10 @@ struct Request<'a> {
     /// MCP servers by name, as `{type, command|url, ..., tools}`.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     mcp: serde_json::Map<String, serde_json::Value>,
+    /// The paths of the task's images in its temp folder (see [`super::images`]): Claude may
+    /// read them, Codex attaches them with its `--image` option.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    images: &'a [&'a Path],
 }
 
 #[derive(Deserialize)]
@@ -72,6 +77,10 @@ pub const ARG_RULES_FEATURE: &str = "mcp-arg-rules";
 
 /// The feature of a bridge that also checks `--deny-arg` rules ([`ArgRule::Deny`]).
 pub const ARG_DENY_FEATURE: &str = "mcp-arg-deny";
+
+/// The feature of a bridge that gives Claude and Codex a task's images (see
+/// [`super::images`]); an older bridge would leave them out.
+pub const IMAGES_FEATURE: &str = "images";
 
 /// Client for `bridge/index.mjs`, a long-lived Node process that runs tasks
 /// with the official Claude Agent SDK and OpenAI Codex SDK. Requests are
@@ -204,11 +213,22 @@ impl Bridge {
         review_files: bool,
     ) -> Result<Ran> {
         self.check_arg_rules(task.provider, mcp).await?;
+        if !task.images.is_empty() {
+            self.check_images(task.provider).await?;
+        }
+        // Its images, in its temp folder until its run ends. Claude reads them by the paths
+        // its prompt names; Codex attaches them.
+        let images = ImageFiles::write(cwd, &task.images)?;
+        let paths: Vec<&Path> = images.files().iter().map(|f| f.path.as_path()).collect();
+        let prompt = match task.provider {
+            Provider::Claude => format!("{}{}", task.prompt, prompt_note(images.files())),
+            Provider::Copilot | Provider::Codex => task.prompt.clone(),
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = Request {
             id,
             provider: task.provider,
-            prompt: &task.prompt,
+            prompt: &prompt,
             cwd,
             access,
             // An older bridge must still disable Codex's shell for a review.
@@ -221,6 +241,7 @@ impl Bridge {
                 .iter()
                 .map(|(name, server)| (name.clone(), server.to_json()))
                 .collect(),
+            images: &paths,
         };
         self.send(id, &request)
             .await?
@@ -242,6 +263,22 @@ impl Bridge {
             })
             .await?;
         Ok(features)
+    }
+
+    /// Fails unless this bridge gives `provider`'s model a task's images: a runner is never
+    /// given images it can't take.
+    pub async fn check_images(&self, provider: Provider) -> Result<()> {
+        if provider == Provider::Copilot {
+            bail!("the bridge doesn't run Copilot tasks");
+        }
+        let features = self.features().await?;
+        if !features.iter().any(|f| f == IMAGES_FEATURE) {
+            bail!(
+                "this agent's {provider} bridge can't take images; run `proofkin setup` to update \
+                 the bridge"
+            );
+        }
+        Ok(())
     }
 
     /// Fails unless the task's provider, through this bridge, checks the argument rules of
