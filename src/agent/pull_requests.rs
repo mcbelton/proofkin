@@ -1224,7 +1224,11 @@ impl Inner {
                 last_wait.clear();
             }
             let ci_stalled = rounds.ci_needs_person(&head);
-            let mut ci_needs_person = false;
+            // A person's Retry starts a CI fix on a head that waits for one; once the rounds
+            // are used up, one on each head, whatever made it (#1680).
+            let ci_asked = ci_stalled && retry_requested && rounds.can_ask_ci(&head);
+            // What failed checks wait for, when they wait for a person.
+            let mut ci_needs_person: Option<String> = None;
             // While the head conflicts, resolving that comes first: CI runs again on the result.
             if pushed.is_none()
                 && !ask.ci_off
@@ -1237,7 +1241,9 @@ impl Inner {
                     .await
                 {
                     // A particular failed check can need a person even while other checks run.
-                    Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
+                    Ok(Some(check)) if ci_stalled && !ci_asked => {
+                        ci_needs_person = Some(rounds.ci_person_wait(&head, &check.name));
+                    }
                     // GitHub hasn't reported the re-run yet: the wait for checks names it.
                     Ok(Some(check))
                         if rounds
@@ -1250,10 +1256,11 @@ impl Inner {
                         // Named before its retry record is borrowed from the rounds.
                         let round = rounds.ci_round();
                         let rerun = rounds.ci_rerun(&head, &check.name).cloned();
-                        let retry = rounds.ci_retries.entry(head.clone()).or_default();
-                        if ci_stalled {
-                            *retry = RetryRound::requested();
-                        }
+                        let retry = if ci_stalled {
+                            rounds.ask_ci(&head)
+                        } else {
+                            rounds.ci_retries.entry(head.clone()).or_default()
+                        };
                         retry_requested = false;
                         if let Some(wait) = retry.waiting() {
                             report_retry(wait, &mut last_wait, &mut poll_after);
@@ -1309,9 +1316,11 @@ impl Inner {
                             report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
                             continue;
                         }
-                        ci_needs_person = retry.needs_person;
-                        if !retry.stops_exhausted() {
-                            rounds.record_ci(&head);
+                        let needs_person = retry.needs_person;
+                        let stopped = retry.stops_exhausted();
+                        rounds.end_ci(&head, stopped);
+                        if needs_person {
+                            ci_needs_person = Some(rounds.ci_person_wait(&head, &check.name));
                         }
                         last_wait.clear();
                     }
@@ -1328,9 +1337,13 @@ impl Inner {
                     }
                 }
             }
-            if ci_needs_person {
-                can_retry = true;
-                waiting.push(("a person to fix CI".to_owned(), Waiting::Person));
+            // Once the rounds are used up, what it says of the failed check names who acts on
+            // it, and what Retry does (#1680).
+            let ci_used_up = ci_needs_person.is_some() && rounds.exhausted();
+            let ci_names_retry = ci_used_up && rounds.can_ask_ci(&head);
+            if let Some(why) = ci_needs_person {
+                can_retry |= rounds.can_ask_ci(&head);
+                waiting.push((why, Waiting::Person));
             }
             // A person's ask for another round no round above took.
             let retry_asked = retry_requested;
@@ -1645,6 +1658,15 @@ impl Inner {
             if let Some(why) = merge_wait {
                 if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
                     // What it says of CI that didn't start says what it waits for.
+                } else if ci_used_up
+                    && [
+                        crate::pulls::CHECKS_FAILED_WAIT,
+                        crate::pulls::CHECKS_TO_PASS_WAIT,
+                    ]
+                    .contains(&why)
+                {
+                    // What it says of the failed check says what it waits for, though other
+                    // checks can still run (#1680).
                 } else if why == crate::pulls::CHECKS_TO_START && stalling {
                     let short: String = tip.commit.chars().take(7).collect();
                     let waited = crate::pulls::duration_words(start_wait);
@@ -1693,7 +1715,8 @@ impl Inner {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
                 let mut note = notes.join("; ");
-                if can_retry {
+                // Once the rounds are used up, what it says of the failed check names Retry.
+                if can_retry && !ci_names_retry {
                     note.push_str("; you can ask for another round");
                 }
                 // The threads no round acts on, for a person to (#1213).

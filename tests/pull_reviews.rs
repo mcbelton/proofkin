@@ -8057,6 +8057,170 @@ fn retry_on_a_step_waiting_for_a_person_works_its_status_out_again() {
     );
 }
 
+/// Issue #1680: a step whose three rounds are used up, by two review rounds and a CI fix on an
+/// earlier head, follows a head no CI fix ran on, as a review round's push, whose check `JOB`
+/// failed. Its boss serves the web UI, for its Retry.
+async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, MergePlan, UiApi) {
+    let mut f = Fixture::new(gh, mode, Vec::new()).await;
+    f.rebind_boss_keeping_steps().await;
+    let profile = f.queue_profile(PlanMergeQueue::Off);
+    f.fail_ci_here();
+    f.state["mergeStateStatus"] = json!("UNSTABLE");
+    let mut conversation: Vec<Value> = (1..=2)
+        .map(|n| {
+            recorded_round(
+                &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                &format!("earlier-{n}"),
+            )
+        })
+        .collect();
+    conversation.push(json!({
+        "author": {"login": "Worker", "__typename": "User"},
+        "body": format!(
+            "Fixed CI: `{JOB}`.\n\n<!-- proofkin-ci-round: {} -->",
+            f.reviewer.initial
+        ),
+    }));
+    f.state["conversation"] = json!(conversation);
+    f.save();
+    let run = f.queue_plan(&profile, "update=off");
+    let api = UiApi::start(&mut f, &profile).await;
+    (f, run, api)
+}
+
+/// What the card of [`used_up_rounds_with_failed_checks`]'s step says before its Retry.
+fn used_up_wait(f: &Fixture) -> String {
+    format!(
+        "waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and \
+         `{JOB}` failed on `{}`; Retry starts one more CI fix",
+        &f.signed[..7]
+    )
+}
+
+/// Issue #1680: without Retry, a step whose rounds are used up starts no CI fix on a head a
+/// review round made, and its card says it waits for a person, how its rounds were used, which
+/// check failed on which head, and that Retry starts one more CI fix. It doesn't only say it
+/// waits for the failed checks to be fixed.
+#[test]
+fn without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why() {
+    with_fake_gh(
+        "without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
+            let wait = used_up_wait(&f);
+            run.says(&wait).await;
+            f.wait_polls(3).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            assert!(f.calls("FailedJobLog").is_empty());
+            {
+                let updates = run.updates.lock().unwrap();
+                let card = updates.iter().rfind(|p| p.text.contains(&wait)).unwrap();
+                assert_eq!(card.waiting, Some(Waiting::Person));
+                assert!(card.retry, "its card offers Retry");
+                assert!(
+                    !card.text.contains("failed GitHub checks to be fixed"),
+                    "{}",
+                    card.text
+                );
+            }
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1680: on a step whose rounds are used up, Retry (`POST /api/pr/retry`) starts one
+/// CI fix on the head whose checks failed, though a review round made it: one more than the
+/// rounds allow.
+#[test]
+fn retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up() {
+    with_fake_gh(
+        "retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
+            run.says(&used_up_wait(&f)).await;
+            let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
+            assert_eq!(status, 200, "{body}");
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            run.says(&format!("CI fix 2, asked for: fixing failed check `{JOB}`"))
+                .await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            assert!(
+                comments[0].ends_with(&format!("<!-- proofkin-ci-round: {} -->", f.signed)),
+                "{comments:?}"
+            );
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_ne!(f.head(), f.signed, "the CI fix pushed");
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1680: once the rounds are used up, a head gets one CI fix from Retry. After that CI
+/// fix failed, the card says a person must push a fix and no longer offers Retry, and a second
+/// Retry on the same head starts no other CI fix.
+#[test]
+fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
+    with_fake_gh(
+        "a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other",
+        async |gh| {
+            let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::FailingCheck).await;
+            f.reviewer
+                .ci_output
+                .set("Reason: This fix did not pass the checks.".to_owned())
+                .unwrap();
+            run.says(&used_up_wait(&f)).await;
+            let retry = || api.post("/api/pr/retry", json!({ "pr": "7" }));
+            let (status, body) = retry().await;
+            assert_eq!(status, 200, "{body}");
+            wait_for("the failed CI fix", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("CI needs a person: `{JOB}`")),
+                "{comments:?}"
+            );
+            let used = format!(
+                "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
+                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Retry started",
+                &f.signed[..7]
+            );
+            run.says(&used).await;
+            let model_calls = f.reviewer.calls.load(Ordering::SeqCst);
+
+            let (status, body) = retry().await;
+            assert_eq!(status, 200, "{body}");
+            f.wait_polls(3).await;
+            assert_eq!(f.ci_comments(), comments, "no other CI fix");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), model_calls);
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            assert_eq!(f.head(), f.signed);
+            {
+                let updates = run.updates.lock().unwrap();
+                let card = updates.iter().rfind(|p| p.text.contains(&used)).unwrap();
+                assert_eq!(card.waiting, Some(Waiting::Person));
+                assert!(!card.retry, "its card no longer offers Retry");
+            }
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A commit id that names no commit in the test's repositories.
 const NOT_ON_BRANCH: &str = "0123456789abcdef0123456789abcdef01234567";
 
