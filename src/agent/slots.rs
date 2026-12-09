@@ -89,6 +89,9 @@ pub(super) struct Slots {
     /// (`proofkin agent limits --tasks --queue`); none: the defaults.
     tasks: Option<u32>,
     queue_limit: Option<u32>,
+    /// What its work keeps on disk and its last cleanup, as it last measured them (#1614): its
+    /// load tells them with the machine's readings.
+    pub(super) housekeeping: Option<crate::housekeeping::Report>,
 }
 
 impl Slots {
@@ -253,6 +256,7 @@ impl Slots {
             room: None,
             machine_withheld: false,
             folders: None,
+            housekeeping: self.housekeeping,
         }
     }
 
@@ -301,19 +305,22 @@ impl Slots {
     }
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
-    /// withheld from it (#1214): its slots and whether there's room, without the machine.
+    /// withheld from it (#1214): its slots and whether there's room, without the machine or
+    /// what the agent's work keeps on it.
     fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
         let mut load = self.load_for(peer, serves, paused);
         if let Message::Load {
             machine,
             room,
             machine_withheld,
+            housekeeping,
             ..
         } = &mut load
         {
             *machine = None;
             *room = Some(self.has_room(serves, paused));
             *machine_withheld = true;
+            *housekeeping = None;
         }
         load
     }
@@ -912,6 +919,57 @@ mod tests {
         };
         assert!(sent.is_some_and(|m| m.under_floor().is_some()));
         assert_eq!((room, machine_withheld), (None, false));
+    }
+
+    /// Issue #1614: an agent's load tells what its work keeps on disk and its last cleanup to
+    /// the peers that get its machine's readings, and nothing of them to a peer they're
+    /// withheld from (#1214).
+    #[test]
+    fn a_load_tells_the_footprint_and_last_cleanup_only_to_peers_that_get_the_machines_readings() {
+        use crate::housekeeping::{Cleanup, Footprint, Removed, Report};
+        let peer = SecretKey::generate().public();
+        let mut slots = Slots::default();
+        let told = |load: Message| match load {
+            Message::Load {
+                housekeeping,
+                machine_withheld,
+                ..
+            } => (housekeeping, machine_withheld),
+            other => panic!("a load report: {other:?}"),
+        };
+        assert_eq!(
+            told(slots.load_for(&peer, true, false)),
+            (None, false),
+            "none measured yet"
+        );
+        let report = Report {
+            at: 1_796_000_000,
+            footprint: Footprint {
+                worktrees: 2,
+                worktree_bytes: 150 << 20,
+                build_cache_bytes: 8 << 30,
+                task_branches: 3,
+                session_logs: 12,
+                session_log_bytes: 1 << 30,
+            },
+            last_cleanup: Some(Cleanup {
+                at: 1_795_999_000,
+                session_logs: Removed {
+                    count: 2,
+                    bytes: 4096,
+                },
+                ..Cleanup::default()
+            }),
+        };
+        slots.housekeeping = Some(report);
+        assert_eq!(
+            told(slots.load_for(&peer, true, false)),
+            (Some(report), false)
+        );
+        assert_eq!(
+            told(slots.load_without_machine(&peer, true, false)),
+            (None, true)
+        );
     }
 
     #[test]

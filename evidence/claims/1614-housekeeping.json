@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "HOUSEKEEPING-1",
+      "area": "agents",
+      "claim": "Each agent's housekeeping removes the model's session logs (`<profile>/copilot/session-state/<id>/`) last written longer ago than its owner's retention (7 days by default), and keeps newer ones. It never removes the session of a running task, which is marked as running while its run lasts, in this process or another, nor of a task whose result waits for its requester, whatever its age: each Copilot run marks its session as running while its model works and tells its task the session's id, and the agent keeps the sessions of its running tasks and of its plan steps' results waiting for their requesters. A pass first lists what it would remove, then removes those, logs each removal with its size, and records when it ran and what it removed (#1614).",
+      "tests": [
+        "lib::housekeeping::session_logs_older_than_the_retention_go_and_newer_ones_and_a_running_tasks_stay",
+        "lib::llm::copilot::a_copilot_run_marks_its_session_as_running_and_tells_its_task_the_sessions_id",
+        "lib::agent::connections::housekeeping_keeps_what_running_tasks_and_waiting_plan_step_results_use"
+      ]
+    },
+    {
+      "id": "HOUSEKEEPING-2",
+      "area": "agents",
+      "claim": "Housekeeping deletes a local `p2p/*` task branch of a folder shared with worktrees once its commit is on the folder's base branch, and once its task failed, was stopped or was done again by a later task more than 14 days ago (its owner's retention). It keeps a branch a running task works on, one a running pull request step follows, one on the repository (an open pull request may use it), one a resumable step's result names until the step's retention ends, one whose task's work is done and not merged, and one holding unfinished work until its retention ends; what it would remove, and why it keeps each other branch, is listed before it removes anything (#1614).",
+      "tests": [
+        "lib::housekeeping::a_merged_branch_goes_and_one_an_open_pull_request_a_resumable_step_or_young_unfinished_work_needs_stays",
+        "lib::agent::connections::housekeeping_keeps_what_running_tasks_and_waiting_plan_step_results_use"
+      ]
+    },
+    {
+      "id": "HOUSEKEEPING-3",
+      "area": "agents",
+      "claim": "Housekeeping removes an idle worktree slot's build caches once no task used the slot for 48 hours (its owner's limit), and keeps them before that. When a slot's build caches pass their cap (40 GiB by default) while a task works in it, its largest build tree (Cargo's `target/`) is not touched while the task runs but cleared before the slot's next task, which starts without it and keeps the slot's other caches;       the next pass removes the cleared tree and logs its size. A checkout a stopped agent left behind keeps its build trees: they don't count against the cap, and no pass says it removed them. Removing idle worktrees' caches under the disk floor stays the last resort (#1614).",
+      "tests": [
+              "lib::housekeeping::an_idle_slots_caches_go_after_48_hours_and_one_over_its_cap_is_cleared_before_its_next_task_not_while_one_uses_it",
+              "lib::housekeeping::a_pass_leaves_the_build_trees_of_a_checkout_a_stopped_agent_left_behind"
+      ]
+    },
+    {
+      "id": "HOUSEKEEPING-4",
+      "area": "agents",
+      "claim": "How long an agent keeps the model's session logs (7 days), ended tasks' branches (14 days) and idle worktrees' build caches (48 hours), and the cap on a worktree's build caches (40 GiB), are its owner's settings (`proofkin agent limits --keep-session-logs --keep-task-branches --keep-idle-caches --cache-cap`), kept in its profile, checked, and reset with `--reset`. A boss that is another person's peer and may change the agent's limits changes its resource limits, reset included, but a limits request that names these leaves them as the owner set them (#1614).",
+      "tests": [
+        "lib::profile::housekeeping_limits_are_the_owners_and_a_bosss_limits_request_leaves_them",
+        "control::a_boss_cannot_change_the_housekeeping_limits_of_another_persons_peer"
+      ]
+    }
+  ]
+}

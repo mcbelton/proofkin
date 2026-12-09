@@ -11,12 +11,14 @@ folder the worker shares. Use your own names.
 - [What the messages mean](#what-the-messages-mean)
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
+- [A worker short of disk space](#a-worker-short-of-disk-space)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [When GitHub fails during a round](#when-github-fails-during-a-round)
 - [A peer's GitHub warning](#a-peers-github-warning)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
+- [A tracked run's step issues](#a-tracked-runs-step-issues)
 - [Slow work and overload](#slow-work-and-overload)
 - [Moving a step to another peer](#moving-a-step-to-another-peer)
 - [Plan check messages](#plan-check-messages)
@@ -32,10 +34,10 @@ Read what the boss already knows before you change anything.
 | The step's card under **Tasks** | Its status (**Running**, **Waiting**, done or failed) and its progress line, such as `attempt 2 of 3: running check test (3 of 4); fmt failed, clippy passed`. A waiting step says what it waits for; hover **Waiting** to see it. Once its task runs, a step with a `timeout=` says how much of its timeout it has used (`Timeout: ran 16 min of its 1 h`). A pull request step folds its last round's report under **Last maintenance round**. |
 | The feed's **Activity** view | What the agent did, in order, each line with its time: steps sent and ended, peers that came and went, resumes, merges, upgrades. The terminal prints the same lines. |
 | The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
-| `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
+| `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load`, `machine` and `housekeeping`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
-| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts. A record over GitHub's comment limit says what it left out; the run's folder has it all. |
+| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts, and `✅ Plan <N> (run <id>) passed and pull request #<PR> merged, so step <step> is done: …` if its run closes it once its pull requests merged ([more](#a-tracked-runs-step-issues)). A record over GitHub's comment limit says what it left out; the run's folder has it all. |
 
 The API answers at the web UI's own address, with the link's token as a bearer. Print the
 link with `proofkin open --print --profile boss`, and use the part after `#t=`:
@@ -60,6 +62,7 @@ On the terminal prompt and the command line:
 | `proofkin audit --profile boss` | The audit log |
 | `proofkin squad list --profile boss` | Squads and their members |
 | `proofkin doctor` | Sign-ins and tools on this machine; with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)) |
+| `proofkin worktrees --profile worker` | On the worker's machine: what its work keeps on disk (worktrees, build caches, task branches, model session logs), its footprint, its last cleanup with what that couldn't remove and why, and its housekeeping limits; `--clean --dry-run` lists what a cleanup would remove now, and `--clean` runs one ([Housekeeping](housekeeping.md#proofkin-worktrees)) |
 
 ## What the messages mean
 
@@ -276,6 +279,48 @@ Visual Studio developer prompt and the model's sandbox reads the folders they na
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
 
+## A worker short of disk space
+
+**Symptoms.** A worker's tasks and checks wait, saying
+`waiting for disk space: 8.2 GiB free, the floor is 10 GiB`; its machine line under
+**Connected peers** shows little disk free; or its **Details** show a large footprint
+(`Footprint: 120 GiB · …`), or a last cleanup that couldn't remove something, in amber.
+
+**Cause.** What the worker's tasks leave: its worktrees' build caches (a build tree such as
+Cargo's `target/` can take tens of GiB), its task branches and the model's session logs. Its
+housekeeping removes them by its owner's limits, hourly and when a task ends
+([Housekeeping](housekeeping.md)), but the limits may keep more than the disk holds, or a pass
+may have failed to remove something.
+
+**Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+proofkin worktrees --profile worker                     # what takes the space, and the last cleanup
+proofkin worktrees --clean --dry-run --profile worker   # what a cleanup would remove now, and why
+```
+
+The first lists, under its **Last cleanup** line, each thing the last pass couldn't remove or
+look at, with why. The second lists what a pass would remove now, and the task branches it
+keeps, each with why.
+
+**Fix.**
+
+- `proofkin worktrees --clean --profile worker` cleans up now, keeping what the running
+  agent's tasks use.
+- To keep less, lower the worker's limits, for example
+  `proofkin agent limits --keep-idle-caches 12 --cache-cap 20GiB --keep-session-logs 3 --profile worker`.
+  Only the worker's owner can: no boss changes them
+  ([the four limits](housekeeping.md#the-four-limits)).
+- For what a pass couldn't remove, fix what its reason says (a file another program holds
+  open, say): the next pass tries again.
+
+Under the disk floor, the worker doesn't wait for a pass: it removes its idle worktrees' build
+caches at once, the least recently used first, until it has the floor plus 5 GiB free.
+
+**Verify.** `proofkin worktrees --profile worker` shows the smaller footprint, and the boss's
+**Details** show it within 10 minutes. Tasks waiting for disk space start once free space is
+back over the floor.
+
 ## Faster builds on a Windows worker
 
 **Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same
@@ -288,6 +333,11 @@ runs fmt, clippy, the tests and the claims gate in about 10.
 - Microsoft Defender scans each file the compiler and the linker read and write.
 - Each task's worktree builds into a target folder of its own, so its first check compiles
   every dependency again.
+- Housekeeping removes the build caches a worktree keeps for its next task once no task used
+  it for 48 hours, and clears its largest build tree once its build caches pass 40 GiB, so the
+  next task there builds from scratch. If the disk has room, keep them longer or let them grow
+  (`proofkin agent limits --keep-idle-caches 168 --cache-cap 80GiB --profile worker`; see
+  [the four limits](housekeeping.md#the-four-limits)).
 - Linking: each file in `tests/` is a binary of its own, linked on every change.
 
 Proofkin's repository already makes links smaller: debug builds and tests keep only line
@@ -635,6 +685,53 @@ with **Merge queue** in Settings (GitHub and the tracker) or with
 queue to one pull request at a time, run
 `proofkin plans merge-queue strict --batch 1 --profile boss`.
 
+## A tracked run's step issues
+
+A [tracked run](../README.md#tracked-work) has an issue on GitHub, with a sub-issue for each
+step. Each step's task carries its issue: the worker's commit references it
+(`Refs: acme/app#15`), and the pull request with the step's work names it in a `Closes` line,
+so GitHub closes it when the pull request merges. A pull request step's task carries its own
+issue and those of the work it opens. Tracking never holds a run up: what goes wrong with its
+issues is in the feed (`Tracker: …`) and in the evidence run's tracking problems.
+
+| The feed says | Why | What to do |
+| --- | --- | --- |
+| `Tracker: GitHub's limit for creating issues was reached; 3 step issues will be created when it allows` | GitHub refuses content an account creates too fast, and the plans an agent runs with one GitHub account share one pacer, so the run started without some of its step issues. Its steps don't wait for them. The tracker makes them under the run's issue once GitHub allows it, and the run's tracking problems then say `… 3 step issues were created when it allowed`. Each is linked like the others and follows its step from where it is, even one that has ended. The tasks sent once it is made carry it, as they carry the others: their commits reference it, and the pull request step's task carries the issues of the work it opens, so the pull request's `Closes` lines name it even when its step's task went before it was made (#1695). | Nothing: the issues come once GitHub allows them. |
+| `Tracker: steps api and ui have no issue: GitHub's limit for creating issues didn't allow them before the run ended` | GitHub didn't allow them before the run ended, nor in the minute more the run gives them at most. The steps ran as usual, without an issue. | Nothing for the run: its evidence run has the steps' results. To keep under the limit, start fewer tracked plans at once with the same GitHub account. |
+
+**After a restart.** The web UI keeps a run's step issues with it as they are made, with the
+steps whose issues are still to make. A run that
+[goes on after its agent restarts](../README.md#plan-resume) uses the issues it had, those
+made late included, so none is made twice, and the tasks it sends carry them. It makes those
+still to make once GitHub allows it, looking first for any GitHub made meanwhile, and each
+follows its step from where it is, even one that ended before the restart. If the run ends
+first, its tracking problems name the steps left without one, as above.
+
+**A run that passed closes its step issues.** A pull request can miss a step issue: one made
+after the tasks that would have carried it were sent, or one the run's saved state lost. So
+when a run that passed ends and its pull request steps' pull requests all merged, it closes
+as completed its own step issues that are still open (#1695). It finds them among its issue's
+sub-issues: each has its step's marker and names its run (this one, or the run it resumes).
+Each gets a comment naming the pull request:
+
+```text
+✅ Plan 136 (run `20261205-235915-688d4`) passed and pull request #12 merged, so step `api` is done: this issue is closed as completed.
+```
+
+Then the run's issue closes too, unless another of its sub-issues is still open or you named
+it with `track: #N`: a run closes only an issue it made. These stay as they are:
+
+- the step issues of a run that failed, that has no pull request step, or whose pull requests
+  didn't all merge;
+- the issue of a step that didn't end done;
+- one whose step's work waits for a pull request the run didn't open;
+- one a person reopened after the run closed it.
+
+A run's issue left open for its sub-issues is closed once they all are, checked every 10
+minutes by a running agent: the **Tracker** card lists it under *Left open until their
+sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
+be closed at once.
+
 ## Slow work and overload
 
 Each peer in `GET /api/state` has:
@@ -645,6 +742,7 @@ Each peer in `GET /api/state` has:
 | `machine` | The machine's random `id` (never a host name), `tasks_running`, `checks_running` and `checks_waiting`, for every agent sharing that Proofkin home |
 | `check_costs` | What each check typically costs it, by folder: `millis`, and `peak_memory` and `cpu_millis` where its platform measured them (the median of its last 5 passing runs) |
 | `telemetry_note` | For a peer on an older release, what it leaves out and the release to upgrade to |
+| `housekeeping` | What its work keeps on disk (`footprint`: its worktrees, their build caches, its task branches and the model's session logs) and its `last_cleanup`, with when it measured them (`at`); `null` from an older peer, or one that doesn't share its machine's readings. The **Peers** list shows them under each peer's **Details** ([more](housekeeping.md#on-the-peers-list)) |
 
 The peers message also has `machine_history`: the last hour of each machine's samples, by
 machine `id`, oldest first, each dated by the boss's clock (`at_ms`).
@@ -749,8 +847,9 @@ The plan check runs as you type in the web UI and before a plan starts.
   signed in. Scripts that use the link's token get `missing or wrong access token`: print
   the new one with `proofkin open --print --profile boss`.
 - **Plan runs go on after a restart.** Running steps are asked for again once their peers
-  connect; a peer keeps a step's result for 24 hours. Don't resume a run that is still
-  going.
+  connect; a peer keeps a step's result for 24 hours. A tracked run goes on on the issues it
+  had, and makes the step issues GitHub's limit still held back
+  ([more](#a-tracked-runs-step-issues)). Don't resume a run that is still going.
 - **Check each agent's version.** `proofkin --version` on each machine; the **Peers** list,
   `/peers` and `version` in `GET /api/state` for connected peers (an older one is marked
   **older than this boss**, and `older_than_boss` is true). Upgrade one with **Upgrade to

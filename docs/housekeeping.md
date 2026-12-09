@@ -1,0 +1,278 @@
+# Housekeeping: what an agent's work keeps on disk
+
+An agent's tasks leave things on its machine: the build caches of their worktrees, their
+branches in the folders it shares, and the model's session logs. Each agent cleans them up by
+itself, keeping what its running and resumable work uses, by four limits that only its owner
+sets (issue #1614). `proofkin worktrees` shows what is there and cleans up now, and the
+**Peers** list shows each peer's footprint and last cleanup.
+
+- [What its work keeps on disk](#what-its-work-keeps-on-disk)
+- [When it cleans up](#when-it-cleans-up)
+- [What it removes](#what-it-removes)
+- [What it never removes](#what-it-never-removes)
+- [The four limits](#the-four-limits)
+- [`proofkin worktrees`](#proofkin-worktrees)
+- [On the Peers list](#on-the-peers-list)
+
+In the examples, `worker` is the agent's profile and `app` a folder it shares with worktrees
+(`proofkin share add app <path> --worktrees`).
+
+## What its work keeps on disk
+
+| What | Where | Why it is there |
+| --- | --- | --- |
+| Worktrees | `~/.proofkin-worktrees/<profile>/<folder>/<peer>/<n>`, numbered `1`, `2`, … for each folder and peer that asks | Each editing task in a folder shared with worktrees runs in one, which is removed when the task ends ([Worktrees](../README.md#worktrees)). |
+| Build caches | `~/.proofkin-worktrees/<profile>/<folder>/<peer>/.cache/<n>` | A removed worktree's untracked top-level cache folders, its build trees (`target/`, `node_modules/`, `.venv/` and the like), wait there for the next task at that number, so its builds start warm. |
+| Task branches | `p2p/<peer>/<task>-<time>` in the folder's repository | Each editing task commits its work on a branch of its own, which stays when its worktree goes. |
+| Model session logs | `~/.proofkin/profiles/<profile>/copilot/session-state/<id>/` | Each run of the Copilot CLI for the profile keeps its session's log in the profile's Copilot home. |
+
+With `PROOFKIN_HOME` set, they are under it: `$PROOFKIN_HOME/.proofkin-worktrees/<profile>`
+and `$PROOFKIN_HOME/profiles/<profile>`. Housekeeping cleans only the Copilot CLI's session
+logs: it leaves the profile's Claude and Codex homes as they are.
+
+All of it together is the agent's **footprint**: its worktrees' checkouts, their build trees
+left out; their build caches, which are those kept for the next task, the build trees in the
+checkouts tasks work in, and those cleared and waiting for the next pass; its task branches,
+counted but not sized, since a branch's commits may be its base branch's; and the session
+logs.
+
+## When it cleans up
+
+A running agent runs a housekeeping pass:
+
+- a minute after it starts, then an hour after each pass;
+- when one of its tasks ends, so that what the task left can go. Passes are at least a minute
+  apart: tasks that end within a minute of a pass share the next one.
+
+`proofkin worktrees --clean` runs a pass now, whether the agent runs or not
+([below](#proofkin-worktrees)). Two passes never run at once: one waits for the other.
+
+A pass first works out what goes, which is what `proofkin worktrees --clean --dry-run` lists,
+then removes it:
+
+- The agent's log has a line for each removal, with its size and why:
+  `housekeeping: removed the model session log 4f2c1d9e-… (2.1 MiB): last written 8 days ago; session logs are kept 7 days`.
+- When the pass removed something, or left a build tree for its worktree's next task, the log
+  and the web UI's feed say so in one line:
+  `Housekeeping removed 2 model session logs and 1 task branch (1.4 GiB freed)`.
+- The profile keeps its last pass in `housekeeping.json`: when it ran, what it removed, the
+  build trees it left for their worktrees' next task, and what it couldn't remove or look at,
+  with why. `proofkin worktrees` shows it as the last cleanup.
+
+What a pass couldn't remove stays, and the next pass tries again. Each pass reads the limits
+anew, so a change made with `proofkin agent limits` applies from the agent's next pass,
+without a restart.
+
+Housekeeping keeps the disk from filling up. Under the disk floor, the agent still removes
+idle worktrees' build caches at once, the least recently used first, until it has the floor
+plus 5 GiB free ([Disk hygiene](../README.md#disk-hygiene)): that stays the last resort.
+
+## What it removes
+
+A pass removes four kinds of things, each by one of [the four limits](#the-four-limits):
+
+| What | It goes when | Limit (default) |
+| --- | --- | --- |
+| A model session log | It was last written longer ago than the limit. | `--keep-session-logs` (7 days) |
+| A task branch | Its commit is on the folder's base branch; or its task failed or was stopped, or a later task did the same plan step again, longer ago than the limit ([the rules](#task-branches)). | `--keep-task-branches` (14 days) |
+| An idle worktree's build caches | No task took or left the worktree for the limit. They go whole. | `--keep-idle-caches` (48 hours) |
+| A worktree's largest build trees | Its build caches take more than the cap: the largest build tree goes first, then the next, until they take no more than the cap ([over its cap](#a-worktree-over-its-cap)). | `--cache-cap` (40 GiB) |
+
+### Task branches
+
+A pass looks at the local `p2p/` branches of each folder the agent shares with worktrees (a
+repository shared as more than one folder, once). The first of these rules that fits a branch
+decides:
+
+1. A task works on it (a worktree has it checked out): it stays.
+2. A running pull request step follows it, or the result of a plan step that waits for its
+   requester to resume names it: it stays.
+3. It holds a task's unfinished work (a commit whose subject ends with `(unfinished)`) made
+   less than the limit ago: it stays.
+4. Its commit is on the folder's base branch, as the clone last fetched it (`origin/<base>`)
+   or has it (`<base>`): it goes. The base branch is the linked repository's branch, else the
+   one the folder's checkout is on.
+5. It is on the repository (the clone has `origin/p2p/…` for it): it stays, since an open pull
+   request may use it.
+6. Its task's work is done, as the agent's audit log says, and no later task did the same plan
+   step again: it stays.
+7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
+   it goes once that was longer ago than the limit, and stays until then.
+8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
+   stays otherwise.
+
+A pass deletes a branch only while it is still on the commit the pass saw, so a commit made
+meanwhile keeps it. It deletes the local branch only: it never deletes a branch on the
+repository, pushes nothing, and leaves branches outside `p2p/` alone.
+`proofkin worktrees --clean --dry-run` lists the branches a pass keeps, each with why.
+
+### A worktree over its cap
+
+A worktree's build caches are its build trees: in its checkout while a task works in it, and
+in `.cache/<n>` between tasks. When they take more than the cap:
+
+- In an idle worktree, a pass removes the largest build trees from `.cache/<n>` at once.
+- In a worktree a task works in, a pass touches nothing while the task runs. It marks the
+  largest build trees to clear, and the worktree's next task starts without them, keeping its
+  other caches. The next pass removes them and logs their size. Meanwhile the pass says
+  `1 build tree past its cap is cleared before its worktree's next task`.
+
+## What it never removes
+
+Whatever their age or size, a pass keeps:
+
+- **A model session that runs now.** Each run marks its session as running while it lasts, so
+  no pass removes its log: neither the agent's own nor one `proofkin worktrees --clean` runs.
+- **The sessions of a running task, and of a plan step whose result waits for its
+  requester** to come back for it (an agent keeps a plan step's result for 24 hours).
+- **A task branch in use or still needed:** one a task works on, one a running pull request
+  step follows or a waiting plan step's result names, one on the repository, one whose task's
+  work is done and not on the base branch, one holding unfinished work younger than the limit,
+  and one nothing says is no longer needed ([the rules](#task-branches)).
+- **Branches outside `p2p/`, and branches on the repository.** It deletes local task branches
+  only, and pushes nothing.
+- **What a task works in.** A worktree in use keeps its checkout and its build trees while its
+  task runs: build trees past the cap are cleared before its next task, not during this one.
+- **Worktree checkouts.** A task removes its own worktree when it ends. One that a stopped
+  agent left behind stays, as before: Proofkin skips its number until you remove it with
+  `git worktree remove <path>`, once you've saved what you want from it.
+- **Your own files.** The checkouts you share, the branches of folders not shared with
+  worktrees, and the profile's runs, evidence and audit log stay as they are.
+
+## The four limits
+
+| What it limits | Option | Default | It may be |
+| --- | --- | --- | --- |
+| How long a model session log is kept after it was last written | `--keep-session-logs DAYS` | 7 days | 1 to 365 days |
+| How long a task branch whose work isn't needed is kept after its task ended, and unfinished work on its branch | `--keep-task-branches DAYS` | 14 days | 1 to 365 days |
+| How long an idle worktree keeps its build caches after a task last used it | `--keep-idle-caches HOURS` | 48 hours | 1 to 8,760 hours (a year) |
+| How much a worktree's build caches may take before its largest build tree is cleared | `--cache-cap SIZE` | 40 GiB | 1 GiB or more |
+
+Only the agent's owner sets them, on its machine, with `proofkin agent limits` beside its other
+limits ([Limits per agent](../README.md#limits-per-agent)):
+
+```sh
+proofkin agent limits --profile worker   # shows them, on its housekeeping: line
+proofkin agent limits --keep-session-logs 3 --keep-task-branches 30 --cache-cap 60GiB --profile worker
+proofkin agent limits --reset --profile worker   # back to the defaults, with its other limits
+```
+
+- They are kept in the agent's profile (`profile.json`) with its other limits. Options left
+  out keep their value. Sizes take `MiB`, `GiB` and `TiB` (or `M`, `G`, `T`), and `MB`, `GB`
+  and `TB` in powers of 1000. A value out of range is refused, and the command changes
+  nothing, the other limits on it included.
+- `proofkin agent limits` and `proofkin worktrees` say them in words:
+  `session logs kept 7 days; ended tasks' branches 14 days; idle worktrees' build caches 48 hours; build caches capped at 40 GiB a worktree`.
+- The running agent uses a change from its next pass; `proofkin worktrees --clean` uses it at
+  once.
+- **No peer changes them**, not even a boss the agent lets control its limits
+  ([What a controlling boss may change](../README.md#limit-ranges)): `proofkin peers limits`
+  and **Machine limits…** carry the machine limits only. A request that names these, or resets
+  the limits, leaves them as the owner set them.
+- The web UI doesn't show or set them: **This agent › Limits** in Settings has the machine
+  limits only.
+
+## `proofkin worktrees`
+
+On the agent's machine, `proofkin worktrees --profile worker` lists what its work keeps on
+disk: each worktree (whether a task works in it, the space it and its build caches take, and
+when a task last used it), each task branch (when it was committed, and whether it holds
+unfinished work or a task works on it), each model session log, the least recently written
+first (its size, when it was last written, and whether its session runs now), and what it
+couldn't look at, with why. Then the footprint, the last cleanup with what that couldn't
+remove or look at, each on a line of its own with why, and the limits:
+
+```text
+$ proofkin worktrees --profile worker
+  app/boss/1  in use    12.4 GiB  used 4 minutes ago
+  app/boss/2  idle       9.8 GiB  used 2 days ago
+2 worktrees, 22.2 GiB with their build caches
+  app: p2p/boss/41-1796030000  committed 9 days ago
+  app: p2p/boss/57-1796790000  committed 5 hours ago, holds unfinished work
+  app: p2p/boss/60-1796808000  committed 2 days ago, a task works on it
+3 task branches
+  4f2c1d9e-8a7b-4c3d-9e2f-1a2b3c4d5e6f     2.1 MiB  last written 2 days ago
+  9b0e7a61-2c4d-4f8e-a1b3-5d6c7e8f9a0b     6.4 MiB  last written 4 minutes ago, running
+2 model session logs, 8.5 MiB, in /home/me/.proofkin/profiles/worker/copilot/session-state
+Footprint: 22.2 GiB in all: worktrees 1.5 GiB, build caches 20.7 GiB, model session logs 8.5 MiB; 2 worktrees, 3 task branches, 2 model session logs
+Last cleanup 25 minutes ago: removed 3 model session logs (6 MiB freed)
+Housekeeping: session logs kept 7 days; ended tasks' branches 14 days; idle worktrees' build caches 48 hours; build caches capped at 40 GiB a worktree
+```
+
+Before the agent's first pass, it says
+`No cleanup yet: the agent cleans up hourly and when a task ends`.
+
+**`--clean`** runs a pass now, by the limits, and says what it removed:
+
+```text
+$ proofkin worktrees --clean --profile worker
+Housekeeping removed 1 task branch and 1 idle worktree's build caches (9.8 GiB freed)
+```
+
+It keeps what the running agent's work uses: before it removes anything, it asks the
+profile's running agent what its running tasks, and its plan steps whose results wait for
+their requesters, use. If the agent runs but doesn't answer within 8 seconds, it removes
+nothing and says why. When the agent doesn't run, none of its tasks runs either, and the rules
+above decide alone. The pass is recorded as the agent's own are, so the running agent tells
+its peers about it within 10 minutes.
+
+**`--clean --dry-run`** lists what a pass would remove now, each with its size and why, then
+the task branches it keeps, each with why. It removes nothing and records nothing:
+
+```text
+$ proofkin worktrees --clean --dry-run --profile worker
+Housekeeping would remove these, 9.8 GiB in all (a dry run: nothing is removed):
+  task branch app: p2p/boss/41-1796030000: its commit is on main
+  the build caches of idle worktree app/boss/2 (9.8 GiB): no task used it for 2 days; idle worktrees keep their build caches 48 hours
+It keeps these task branches:
+  app: p2p/boss/57-1796790000: it holds unfinished work from 5 hours ago, kept 14 days
+  app: p2p/boss/60-1796808000: a running task works on it
+```
+
+With nothing to remove, it says
+`Housekeeping would remove nothing now (a dry run: nothing is removed).` When the running
+agent doesn't answer, a dry run lists anyway, saying that what its resumable plan steps use
+may be listed too. `--dry-run` goes only with `--clean`.
+
+## On the Peers list
+
+Each agent tells its peers its footprint and its last pass, as numbers only: never paths,
+branch names or session ids. They go with its machine's readings, so your own peers get them,
+and another person's peer only once you share this machine's readings with it
+([Another person's peers](../README.md#another-persons-peers)). An agent measures its
+footprint after each pass and every 10 minutes between them, and tells its peers when it
+changed.
+
+On the boss, each peer's **Details** on the **Connected peers** card show them, under its
+machine line:
+
+```text
+Footprint: 35 GiB · 3 worktrees (2 GiB) · build caches (30 GiB) · 14 task branches · 40 model session logs (3 GiB)
+Last cleanup 10:15: removed 2 model session logs and 1 task branch (1 GiB freed)
+```
+
+- **Footprint** gives what the peer's work takes in all, then each part, in the units
+  `proofkin worktrees` uses. Its tooltip says what it counts and when the peer measured it.
+- **Last cleanup** says when the peer's last pass ran and what it removed, then the build
+  trees past their cap it left for their worktrees' next task
+  (`; 2 build trees past their cap are cleared before their worktrees' next task`). When the
+  pass couldn't remove or look at something, the line ends in amber with how many, and where
+  to read why:
+  `; 3 couldn't be removed or looked at. On its machine, proofkin worktrees --profile <its profile> says why.`
+- Before a peer's first pass, it says `No cleanup yet: it cleans up hourly and when a task ends`.
+- A peer on an older release, or one that doesn't share its machine's readings with this
+  agent, shows neither line.
+- The machine line's tooltip also says what the peer's model session logs take
+  (`model session logs take 3 GiB`), beside its worktrees, and `/peers` says it on its
+  `Resources:` line (`model session logs: 3 GiB`).
+
+The boss isn't on its own list: for its footprint, run `proofkin worktrees --profile boss` on
+its machine.
+
+`GET /api/state` gives the same for each peer, as `housekeeping`: `at`, when the peer measured
+its footprint (Unix seconds); `footprint`, with `worktrees`, `worktree_bytes`,
+`build_cache_bytes`, `task_branches`, `session_logs` and `session_log_bytes`; and
+`last_cleanup`, missing before its first pass, with its `at`, a `count` and `bytes` for each
+of `session_logs`, `task_branches` (whose bytes are 0), `idle_caches` and `build_trees`, then
+`deferred` (the build trees left for their worktrees' next task) and `failed`. It is `null`
+for a peer that reports none.

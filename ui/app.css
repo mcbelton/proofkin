@@ -778,6 +778,8 @@ textarea { resize: vertical; }
 .limit-proposal { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 /* A peer's folders whose Rust toolchain will fail their checks, then where the fix is. */
 .peer-toolchain, .peer-github { display: flex; flex-direction: column; gap: 2px; }
+/* What a peer's work keeps on disk, then its last cleanup (#1614): a line each. */
+.peer-housekeeping { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .peer .sub { margin-top: 3px; }
 .peer-desc { display: block; }

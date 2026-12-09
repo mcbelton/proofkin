@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "TRK-LATE-ISSUES-IN-TASKS-1695",
+      "area": "tracking",
+      "claim": "A step issue a tracked run makes after it started, because GitHub's limit for creating issues held it back, is in the tasks of the steps sent once it is made, as those made at the start are (issue #1695): the run's context (RunContext.issues) shares the issue references with its tracking, which puts each step issue it finds or makes late in them before anything else it does waits for the account's pacer. A step's task then carries its own issue, then those of the steps whose work it applies, so its commit references them. A pull request step's task carries its own issue, then those of the work it opens (each step in its folder whose commit its peer made), as they are when it is sent, so its description's Closes lines name a step issue made after that work's task was sent, which that work's commit doesn't reference, with those the commits reference. Work its peer didn't commit isn't the pull request's.",
+      "tests": [
+        "lib::tracker::run::step_issues_made_late_are_in_the_tasks_sent_after_and_the_pull_request_closes_them",
+        "lib::plan::running::a_pull_request_steps_task_carries_the_issues_of_the_work_it_opens",
+        "agents::a_pull_request_step_carries_the_step_issues_made_after_the_run_started"
+      ]
+    },
+    {
+      "id": "TRK-LATE-ISSUES-RESTART-1695",
+      "area": "tracking",
+      "claim": "What a tracked web UI plan run keeps for a restart (tracked in runs-in-progress/<plan>.json) is updated as the step issues GitHub's limit held back are made, with the steps whose issues are still to make (issue #1695). A run that goes on after its agent restarted takes the step issues made late up with the others: nothing is made again, the tasks it sends carry them, it follows and ends them like the others, and once it passed and its pull request merged it closes those the pull request left open, so its own issue closes too, and its problems say they were created when GitHub allowed it. A run restarted before they were all made makes the missing ones once GitHub's limit allows it: it looks first among its issue's sub-issues for those GitHub made meanwhile (their marker names the run), so none is made twice, each follows its step from where it is, even one that ended before the restart, and its problems then say how many were created when it allowed; the steps still without one when it ends are named in its problems.",
+      "tests": [
+        "lib::tracker::tracking::a_run_restarted_after_its_late_step_issues_were_made_takes_them_up",
+        "lib::tracker::tracking::a_run_restarted_before_its_late_step_issues_were_made_makes_them_once_after",
+        "lib::tracker::tracking::a_run_restarted_before_its_late_step_issues_were_made_names_those_left_without_one"
+      ]
+    }
+  ]
+}

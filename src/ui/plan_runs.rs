@@ -918,6 +918,19 @@ async fn run_plan_here(
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
+    // The step issues its tracking makes after the run started (GitHub's limit held them
+    // back) are kept for a restart as they are made, with those still to make (#1695): the
+    // run that goes on takes them up, and makes the others.
+    if let Some(t) = &tracking {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        t.set_keep(move |tracked: &crate::tracker::TrackedRun| {
+            let mut kept = kept.lock().unwrap();
+            if kept.tracked.as_ref() != Some(tracked) {
+                kept.tracked = Some(tracked.clone());
+                kept.save(&dir);
+            }
+        });
+    }
     // Each pause and resume is kept with the run, shown on its steps' cards and told to
     // its plan record (#1035).
     {
@@ -1170,6 +1183,11 @@ async fn run_plan_here(
     }
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
+    // Nor issues to keep for a restart: its record has them once it is saved, and its
+    // tracking may end after the file kept for a restart is gone.
+    if let Some(t) = &tracking {
+        t.set_keep(|_| {});
+    }
     shared.plans.lock().unwrap().remove(&plan_id);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);

@@ -15,17 +15,34 @@ use crate::models::Offered;
 /// (`attachment`), with the SHA-256 of what its file held while the model ran (`held`).
 pub(crate) type Sent = Arc<Mutex<Vec<Vec<Value>>>>;
 
+/// Each message's session, as the fake CLI got it, and whether the session was marked as
+/// running in the backend's Copilot home then (see [`crate::housekeeping::LiveSession`]).
+pub(crate) type Live = Arc<Mutex<Vec<(String, bool)>>>;
+
 /// A Copilot backend talking to a fake CLI, which stops once the backend is dropped.
 pub(crate) struct FakeCli {
     pub(crate) backend: CopilotBackend,
     /// What each message it got attached, in order.
     pub(crate) sent: Sent,
+    /// With a Copilot home, each message's session and whether it was marked as running.
+    pub(crate) live: Live,
 }
 
 impl FakeCli {
     /// A backend whose CLI works in `cwd` and lists the models `models` (none listed are known
     /// to it). With `notes`, its model writes `notes.md` in `cwd` before it answers.
     pub(crate) fn start(cwd: PathBuf, notes: bool, models: Vec<Offered>) -> Self {
+        Self::start_in(cwd, notes, models, None)
+    }
+
+    /// [`FakeCli::start`], with `home` the backend's Copilot home (none: it marks no session as
+    /// running): each message then records whether its session was marked as running.
+    pub(crate) fn start_in(
+        cwd: PathBuf,
+        notes: bool,
+        models: Vec<Offered>,
+        home: Option<PathBuf>,
+    ) -> Self {
         let (client_write, cli_read) = tokio::io::duplex(1 << 16);
         let (cli_write, client_read) = tokio::io::duplex(1 << 16);
         let client = Client::from_streams(
@@ -36,20 +53,27 @@ impl FakeCli {
         )
         .unwrap();
         let sent = Sent::default();
+        let live = Live::default();
         tokio::spawn(fake_copilot_cli(
             cli_read,
             cli_write,
             cwd,
             notes,
             sent.clone(),
+            home.clone().map(|home| (home, live.clone())),
         ));
         let backend = CopilotBackend {
             client,
             login: None,
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),
+            home,
         };
-        Self { backend, sent }
+        Self {
+            backend,
+            sent,
+            live,
+        }
     }
 
     /// An executor that runs Copilot, and no other provider, with this backend; and what each
@@ -64,6 +88,11 @@ impl FakeCli {
     /// What each message it got attached, so far.
     pub(crate) fn sent(&self) -> Vec<Vec<Value>> {
         self.sent.lock().unwrap().clone()
+    }
+
+    /// Each message's session and whether it was marked as running then, so far.
+    pub(crate) fn live(&self) -> Vec<(String, bool)> {
+        self.live.lock().unwrap().clone()
     }
 }
 
@@ -118,24 +147,35 @@ async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
 /// The fake CLI on the other end of a client's streams. It creates sessions and answers each
 /// message as its model would (see [`answer`]), after recording in `sent` the message's
 /// attachments, each with the SHA-256 of what its file held then; with `notes`, its model
-/// writes `notes.md` in `cwd` first. Anything else it doesn't know.
+/// writes `notes.md` in `cwd` first; with `live`, it records in it whether the message's
+/// session was marked as running in that Copilot home. Anything else it doesn't know.
 async fn fake_copilot_cli(
     mut read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
     cwd: PathBuf,
     notes: bool,
     sent: Sent,
+    live: Option<(PathBuf, Live)>,
 ) {
+    let mut created: Option<String> = None;
     while let Some(frame) = read_frame(&mut read).await {
         let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
             continue;
         };
         let reply = match method {
-            "session.create" => json!({"result": {
-                "sessionId": frame["params"]["sessionId"],
-                "workspacePath": cwd,
-            }}),
+            "session.create" => {
+                created = frame["params"]["sessionId"].as_str().map(str::to_owned);
+                json!({"result": {
+                    "sessionId": frame["params"]["sessionId"],
+                    "workspacePath": cwd,
+                }})
+            }
             "session.sendAndWait" => {
+                let session = frame["params"]["sessionId"].as_str().or(created.as_deref());
+                if let (Some((home, live)), Some(session)) = (&live, session) {
+                    let running = crate::housekeeping::is_live(home, session);
+                    live.lock().unwrap().push((session.to_owned(), running));
+                }
                 let attachments = frame["params"]["attachments"].as_array();
                 let held: Vec<Value> = attachments
                     .into_iter()

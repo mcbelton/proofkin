@@ -40,6 +40,13 @@ struct MachinesCommand {
     expires: u64,
 }
 
+/// A request for what the agent's running and resumable work uses, which housekeeping keeps
+/// (`proofkin worktrees --clean`), in an `.in-use` file.
+#[derive(Deserialize, Serialize)]
+struct InUseCommand {
+    expires: u64,
+}
+
 /// A request to check a peer's GitHub account now (`proofkin peers verify`), in a `.verify`
 /// file.
 #[derive(Deserialize, Serialize)]
@@ -168,6 +175,15 @@ impl Agent {
         ask_running(profile, "machines", &command, COMMAND_WAIT).await
     }
 
+    /// Asks the running profile what its running and resumable work uses, which housekeeping
+    /// keeps (`proofkin worktrees --clean`; see [`Agent::housekeeping_in_use`]).
+    pub async fn request_running_in_use(profile: &Profile) -> Result<crate::housekeeping::InUse> {
+        let command = InUseCommand {
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "in-use", &command, COMMAND_WAIT).await
+    }
+
     /// Asks the running profile to check `peer`'s GitHub account now (see
     /// [`Agent::verify_peer_account`]): what came of it, in words.
     pub async fn request_running_account_check(profile: &Profile, peer: &str) -> Result<String> {
@@ -207,7 +223,7 @@ impl Agent {
                     let kind = file.extension().and_then(|ext| ext.to_str());
                     if !matches!(
                         kind,
-                        Some("request" | "limits" | "machines" | "verify" | "revoke")
+                        Some("request" | "limits" | "machines" | "in-use" | "verify" | "revoke")
                     ) {
                         continue;
                     }
@@ -239,6 +255,14 @@ impl Agent {
                             .is_ok_and(|c| crate::runs::unix_now() <= c.expires);
                         if fresh {
                             answer(&file, &Ok::<_, String>(agent.machines_report()));
+                        }
+                        continue;
+                    }
+                    if kind == Some("in-use") {
+                        let fresh = serde_json::from_slice::<InUseCommand>(&bytes)
+                            .is_ok_and(|c| crate::runs::unix_now() <= c.expires);
+                        if fresh {
+                            answer(&file, &Ok::<_, String>(agent.housekeeping_in_use()));
                         }
                         continue;
                     }

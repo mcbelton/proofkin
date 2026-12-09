@@ -816,6 +816,7 @@ mod tests {
                     room: None,
                     machine_withheld: false,
                     folders: None,
+                    housekeeping: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {

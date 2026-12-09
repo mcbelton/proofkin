@@ -40,9 +40,9 @@ admin's steps and a first plan.
 
 **When something goes wrong.** [docs/troubleshooting.md](docs/troubleshooting.md) says
 where to look when a plan step fails, stalls or is slow, what each progress and failure
-message means, how to tell whether the boss resumed a run, why a worker can't build, how
-to review the commits the boss adds to a pull request, and how to reach the web UI
-remotely. The built-in [`diagnose` skill](#the-lifecycle-from-a-fresh-project-to-operations) gives a
+message means, how to tell whether the boss resumed a run, why a worker can't build, what to
+do when a worker runs short of disk space, how to review the commits the boss adds to a pull
+request, and how to reach the web UI remotely. The built-in [`diagnose` skill](#the-lifecycle-from-a-fresh-project-to-operations) gives a
 model the same steps.
 
 ## Install (no source code or Rust needed)
@@ -732,7 +732,7 @@ Proofkin home, as they share check slots. Without it, each worker runs as many t
 own slots allow. A task past the budget waits next in line saying **waiting for a free slot
 on this machine: 3 of 3 in use**, and starts when a task ends on any of the workers.
 
-**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
+<a id="limits-per-agent"></a>**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
 ceiling, task budget, task slots and queue; options set them in its profile:
 
 ```sh
@@ -750,6 +750,17 @@ keep their value. A running agent applies the change within a second, to its tas
 the checks it runs, and `--machine-tasks` takes the place of `PROOFKIN_MACHINE_TASKS` for
 that agent. In the web UI, **This agent > Limits** in Settings sets the same limits and the
 ranges below.
+
+**How long it keeps what its tasks leave.** The same command sets how long the agent keeps the
+model's session logs (`--keep-session-logs DAYS`, default 7) and the branches of ended tasks
+whose work isn't needed (`--keep-task-branches DAYS`, default 14), how long an idle worktree
+keeps its build caches (`--keep-idle-caches HOURS`, default 48), and how much a worktree's
+build caches may take before its largest build tree is cleared (`--cache-cap SIZE`, default
+40 GiB), for example
+`proofkin agent limits --keep-session-logs 3 --cache-cap 60GiB --profile worker`. `--reset`
+puts them back to their defaults with the rest. They are the owner's alone: no boss changes
+them, and **This agent > Limits** doesn't show them. The agent's housekeeping applies them
+from its next pass ([Housekeeping](docs/housekeeping.md#the-four-limits)).
 
 <a id="limit-ranges"></a>**What a controlling boss may change.** The machine's owner owns its capacity. From
 another agent, `proofkin peers limits worker --disk-floor 20GiB --profile boss` asks a
@@ -805,12 +816,22 @@ limit resets, for example **GitHub's rate limit for alice's token is low: 800 of
 on its GraphQL API until it resets in 25 minutes; this agent checks pull requests less
 often until then**, and again if it runs out.
 
-**Disk hygiene.** While free space on the volume of a worker's worktrees is under its disk
-floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its idle
-numbered worktrees, the least recently used first and never one a task works in, until it
+<a id="disk-hygiene"></a>**Disk hygiene.** Each agent cleans up what its tasks leave by itself: a minute after it
+starts, hourly and when one of its tasks ends, it removes the model's session logs, task
+branches and worktrees' build caches past the limits above, keeping what its running and
+resumable work uses ([Housekeeping](docs/housekeeping.md) says what it removes, when, and what
+it never removes). As a last resort, while free space on the volume of a worker's worktrees is
+under its disk floor, the worker removes the build caches (`<folder>/<peer>/.cache/N`) of its
+idle numbered worktrees, the least recently used first and never one a task works in, until it
 has the floor plus 5 GiB free. It looks at most every 30 seconds and says what it removed in
 its log and feed. `proofkin worktrees --profile P` lists the worktrees: whether a task works
-in each, the space it and its build caches take, and when a task last used it.
+in each, the space it and its build caches take, and when a task last used it. Beside them it
+lists the task branches of the folders shared with worktrees and the model's session logs,
+then the footprint they all make, the agent's last cleanup and how long it keeps each (see
+`proofkin agent limits`). `proofkin worktrees --clean --profile P` runs the agent's
+housekeeping now, keeping what the running agent's tasks use, and with `--dry-run` it lists
+what it would remove, and why, and removes nothing
+([more](docs/housekeeping.md#proofkin-worktrees)).
 
 **Updating Rust dependencies.** When a plan step adds or changes a crate in `Cargo.toml`,
 put `deps` first in `verify=`, for example `verify=deps,fmt,clippy`. After the model edits
@@ -2186,12 +2207,17 @@ report after api,tests @helper Write a one-paragraph status report
   The machine report also gives the machine's resources, as numbers only (never paths or
   host names): its logical processors and their use over the last minute, total and
   available memory, free and total space on the volume of the Proofkin home and on each
-  other volume holding the agent's worktrees, and how much its worktrees take with their
-  build caches (measured at most every 10 minutes). The **Peers** list shows them short on
+  other volume holding the agent's worktrees, how much its worktrees take with their
+  build caches, and how much the model's session logs of its profile take (each measured at
+  most every 10 minutes). The **Peers** list shows them short on
   the machine line, for example `8 processors, 35% busy · 6 GiB of 16 GiB memory available
   · 30 GiB of 100 GiB disk free` (the volume with the least free space), with every volume
   in its tooltip; `/peers` prints them on a `Resources:` line. An agent from before this
-  report shows **resources not reported**.
+  report shows **resources not reported**. Under the machine line, a peer's **Details** show
+  what its work keeps on disk and its last cleanup, as it last measured them, for example
+  `Footprint: 35 GiB · 3 worktrees (2 GiB) · build caches (30 GiB) · 14 task branches · 40
+  model session logs (3 GiB)` and `Last cleanup 10:15: removed 2 model session logs and 1
+  task branch (1 GiB freed)` ([Housekeeping](docs/housekeeping.md#on-the-peers-list)).
 - **Squads and `#any` place steps by machine headroom.** After the rules above (how busy,
   then check history), a squad or `#any` step prefers the member whose machine has clearly
   more room: the scarcest of its available memory, free disk and idle processors, as a share
@@ -2424,8 +2450,9 @@ again (it waits up to 30 seconds for them):
   member).
 - A sign-off is asked again under the same request, without duplicating an approval
   that's still open. Remote approval requests still use the ordinary task grace.
-- The steps after them run as usual, the run's issues on GitHub are the ones it had
-  (nothing is made again), and the run is saved once, when it ends.
+- The steps after them run as usual, the run's issues on GitHub are the ones it had, those
+  its steps got after it started included (nothing is made again; the step issues GitHub's
+  limit still held back are made once it allows), and the run is saved once, when it ends.
 
 So a web UI plan's remote steps aren't cancelled when the agent stops: its peers keep
 working for up to 24 hours without it, and keep their results for 24 hours after finishing.
@@ -5069,12 +5096,14 @@ review @alice:app verify=test Check the change:
   (the version it was made on isn't in the repository, say) fails the step, saying why. The
   result and the run's report say so: "Its earlier work was merged onto the current
   repository (1 file had conflicts, which it resolved)".
-- **Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
+- <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
   `~/.proofkin-worktrees/<profile>`, with git hooks disabled. The work is committed there and
   returned as a patch whose hash is signed. Your checkout is never touched and the tasks'
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
-  happy. Removed worktrees keep their branch. The commit's subject is the task's title (the
+  happy. Removed worktrees keep their branch, until the agent's housekeeping deletes it once
+  its work is merged or no longer needed ([Housekeeping](docs/housekeeping.md#task-branches)).
+  The commit's subject is the task's title (the
   first line of its own words, at most 100 characters), followed by who asked and who did it.
   A plan step that works on an issue (`issue=#N` or `issue=owner/repo#N`) is committed with the issue's title as the
   subject instead, its own title under it.
@@ -5085,7 +5114,9 @@ review @alice:app verify=test Check the change:
   Each takes the lowest free number. When a worktree is removed, only its untracked
   top-level cache folders, such as `target/`, `node_modules/` and `.venv/`, are moved to
   `.cache/<number>/` beside it. They move back into the next checkout at that number,
-  unless it tracks that name, in which case the saved cache is deleted. Different peers
+  unless it tracks that name, in which case the saved cache is deleted. Housekeeping removes
+  them once no task used that number for 48 hours, and clears the largest once they pass
+  40 GiB ([Housekeeping](docs/housekeeping.md#what-it-removes)). Different peers
   don't share caches. If a stopped agent left a worktree behind, Proofkin skips that
   number and leaves its files alone. After saving any work you want from it, run
   `git worktree remove <path>` from the shared repository to free the number.
@@ -6358,8 +6389,9 @@ When a run is tracked:
   record instead. A sign-off's note, its approver's own words, is posted as written. A plan
   imported from a Microsoft 365 document quotes it in its claims and steps, so it says
   `track: off` ([Spec Kit and OpenSpec](#spec-kit-and-openspec));
-- each step's task carries its issue (and those of the steps whose work it applies). The
-  worker's commit references them (`Refs: acme/shop#15` trailers), `repo branches` and the
+- each step's task carries its issue (and those of the steps whose work it applies; a pull
+  request step's carries those of the work it opens too). The worker's commit references
+  them (`Refs: acme/shop#15` trailers), `repo branches` and the
   web UI show them, and a pull request from the branch **closes** them (`Closes #15` in
   its own repository or `Closes acme/shop#15` in another). GitHub links the pull request
   to the issues and closes them when it merges. The run's
@@ -6367,7 +6399,12 @@ When a run is tracked:
   and is closed once all its sub-issues are (checked every 10 minutes by a running
   agent, or now with `tracker sync`), if a run made it: an issue you named with
   `track: #N` or `track: owner/repo#N` goes back where it was and stays open (from *Done*
-  it goes to *Todo* instead, as the board's workflow would close it). The
+  it goes to *Todo* instead, as the board's workflow would close it). When a run that
+  passed ends and its pull request steps' pull requests merged, it closes as completed its
+  own step issues they left open, each with a comment naming the pull request, so its issue
+  doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
+  which it finds by its step's marker among the run issue's sub-issues. A failed step's
+  issue, and one whose work waits for a pull request the run didn't open, stay as they are. The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
@@ -6587,7 +6624,13 @@ when it allows*. Once GitHub allows it, the tracker makes them in the background
 run's issue, using an open sub-issue that has the step's marker instead of making another
 when one turned up meanwhile, so none is made twice, and a batch GitHub refuses again waits
 again rather than going without its assignees. Each issue made late is linked like the
-others and follows its step from where it is, even when the step has ended. When the run
+others and follows its step from where it is, even when the step has ended. The tasks of the
+steps sent once it is made carry it, as they carry those made at the start, so their commits
+reference it. A pull request step's task carries its own issue and those of the work it opens,
+so the pull request closes it even when that work's task went before it was made (#1695). The
+web UI keeps it with the run for a restart as it is made, with the steps whose issues are
+still to make: a run that
+[goes on after a restart](#plan-resume) takes it up, and makes the others. When the run
 ends, what still waits gets a minute more at most; then the problems name the steps that
 have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
 allow them before the run ended*).
@@ -11298,7 +11341,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-timeline.md](docs/plan-timeline.md): the plan view's Timeline ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a row per step grouped by part, bars from start to end or now by status, waits apart from work, the line for now, and what the steps not started wait for
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
-- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
+- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
+- [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
 - [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; and that the model has no `gh` or GitHub credentials
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share

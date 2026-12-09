@@ -554,6 +554,101 @@ async fn a_boss_sets_limits_only_within_the_owners_ranges_and_the_owners_change_
     mesh.stop().await;
 }
 
+/// Issue #1614: how long a worker keeps its model session logs and its tasks' branches, and how
+/// large it lets a worktree's build caches grow, are its owner's settings. A boss that is another
+/// person's peer and may change the worker's limits changes them, reset included, but a request
+/// that names the housekeeping limits too leaves those as the owner set them.
+#[tokio::test]
+async fn a_boss_cannot_change_the_housekeeping_limits_of_another_persons_peer() {
+    use proofkin::housekeeping::Limits;
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let identity = SecretKey::generate();
+    let boss = iroh::EndpointAddr::new(identity.public());
+    profile
+        .update_trust(|trust| {
+            trust.allow(grant("boss", boss.clone(), true));
+            Ok(())
+        })
+        .unwrap();
+    let own = proofkin::trust::Own::of(&profile);
+    let trust = profile.trust().unwrap();
+    assert!(
+        trust.other_person(&own, &identity.public()).is_some(),
+        "the boss is another person's peer"
+    );
+    let owners = Limits {
+        session_days: Some(3),
+        branch_days: Some(30),
+        idle_cache_hours: Some(12),
+        cache_cap: Some(20 << 30),
+    };
+    assert_eq!(profile.update_housekeeping(&owners, false).unwrap(), owners);
+    let mut config = local("worker", SecretKey::generate());
+    config.pause_profile = Some(profile.clone());
+    config.trust = trust;
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(identity)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let answer = timeout(wait(), async {
+        let conn = endpoint.connect(worker.addr(), ALPN).await.unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        let hello = serde_json::from_value(serde_json::json!({
+            "type": "hello", "name": "boss", "addr": endpoint.addr(),
+        }))
+        .unwrap();
+        write_message(&mut send, &hello).await.unwrap();
+        // It resets the limits, and asks to keep session logs a year and to cap no cache.
+        let request = serde_json::json!({
+            "type": "limits_request",
+            "request_id": 7,
+            "reset": true,
+            "limits": {
+                "tasks": 1,
+                "session_days": 365,
+                "branch_days": 365,
+                "idle_cache_hours": 8760,
+                "cache_cap": 1,
+            },
+        });
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        send.write_all(&line).await.unwrap();
+        let mut lines = BufReader::new(recv).lines();
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Ok(Message::LimitsStatus {
+                request_id: 7,
+                limits,
+                refused,
+            }) = serde_json::from_str(&line)
+            {
+                break (limits, refused);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let tasks = ResourceLimits {
+        tasks: Some(1),
+        ..ResourceLimits::default()
+    };
+    assert_eq!(answer, (Some(tasks), None), "the boss changes the limits");
+    let config = profile.reload().unwrap().config;
+    assert_eq!(config.effective_limits(), tasks);
+    assert_eq!(
+        config.housekeeping, owners,
+        "but not how long the worker keeps what its tasks leave"
+    );
+    worker.shutdown().await;
+    endpoint.close().await;
+}
+
 /// Issue #1114: the boss's capacity proposal is applied by the boss only with automatic limits
 /// on and within the owner's ranges; out of range, or with automatic limits off, nothing is
 /// applied and the proposal, with its evidence, goes to the peer for its owner to apply.

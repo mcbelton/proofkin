@@ -27,14 +27,17 @@ impl PauseNotice {
 pub struct Tracking {
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     task: tokio::task::JoinHandle<TrackedRun>,
-    /// The issue references each step's task carries (see [`crate::plan::RunContext`]).
-    pub refs: HashMap<String, Vec<String>>,
+    /// The issue references each step's task carries (see [`crate::plan::RunContext`]), as
+    /// they are now: the step issues made after the run started are in them from then on.
+    pub refs: IssueRefs,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step:
     /// its title and body, redacted and cut, for its task (see
     /// [`crate::plan::RunContext::issue_texts`]).
     pub texts: HashMap<String, String>,
     /// The issues, as set up when the run started.
     pub tracked: TrackedRun,
+    /// The issues as they are now, and what keeps them for a restart.
+    kept: Kept,
 }
 
 impl Tracking {
@@ -51,10 +54,17 @@ impl Tracking {
         PauseNotice(self.tx.downgrade())
     }
 
+    /// Has `keep` keep the run's issues as they are now, then each time they change as the
+    /// step issues GitHub's limit held back are made (never two at once): a run that goes on
+    /// after a restart takes them up (see [`resume`]).
+    pub fn set_keep(&self, keep: impl Fn(&TrackedRun) + Send + Sync + 'static) {
+        self.kept.set_keep(Box::new(keep));
+    }
+
     /// Ends the run on its issues (waiting for the updates before it) and returns
     /// where it is tracked, with every problem.
     pub async fn finish(self, run: &RunRecord) -> TrackedRun {
-        let mut fallback = self.tracked.clone();
+        let mut fallback = self.kept.now();
         let _ = self.tx.send(Msg::Finish(Box::new(run.clone())));
         drop(self.tx);
         match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
@@ -66,6 +76,81 @@ impl Tracking {
                 fallback
             }
         }
+    }
+}
+
+/// The issue references each step's task carries, by step (`owner/repo#N`): its own issue,
+/// then those of the steps whose work it applies (see [`crate::plan::RunContext::issues`]).
+/// A run's tracking shares them with the run, so the step issues it makes after the run
+/// started (see [`Run::catch_up`]) are in the tasks sent from then on.
+#[derive(Debug, Clone, Default)]
+pub struct IssueRefs(Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>);
+
+impl IssueRefs {
+    /// Step `step`'s, as they are now: none while it has no issue.
+    pub fn get(&self, step: &str) -> Vec<String> {
+        self.lock().get(step).cloned().unwrap_or_default()
+    }
+
+    /// Puts `refs` in their place: the tasks sent from then on carry them.
+    pub fn set(&self, refs: HashMap<String, Vec<String>>) {
+        *self.lock() = refs;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<String>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl FromIterator<(String, Vec<String>)> for IssueRefs {
+    fn from_iter<I: IntoIterator<Item = (String, Vec<String>)>>(refs: I) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(refs.into_iter().collect())))
+    }
+}
+
+/// What keeps a tracked run's issues for a restart (see [`Tracking::set_keep`]).
+type KeepTracked = Box<dyn Fn(&TrackedRun) + Send + Sync>;
+
+#[derive(Default)]
+struct KeptNow {
+    tracked: TrackedRun,
+    keep: Option<KeepTracked>,
+}
+
+/// A tracked run's issues as they are now (see [`Run::tracked`]), and what keeps them for a
+/// restart: the run's tracking changes them, its [`Tracking`] sets what keeps them.
+#[derive(Clone, Default)]
+pub(super) struct Kept(Arc<std::sync::Mutex<KeptNow>>);
+
+impl Kept {
+    fn now(&self) -> TrackedRun {
+        self.lock().tracked.clone()
+    }
+
+    /// The run's issues are `tracked` now: kept if they changed.
+    pub(super) fn changed(&self, tracked: TrackedRun) {
+        let mut kept = self.lock();
+        if kept.tracked != tracked {
+            kept.tracked = tracked;
+            if let Some(keep) = &kept.keep {
+                keep(&kept.tracked);
+            }
+        }
+    }
+
+    /// Has `keep` keep them as they are now, then each change.
+    fn set_keep(&self, keep: KeepTracked) {
+        let mut kept = self.lock();
+        keep(&kept.tracked);
+        kept.keep = Some(keep);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeptNow> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -141,8 +226,9 @@ pub(super) async fn start_planned(
 
 /// Takes the tracking of `plan`'s run `run_id` up again after its agent restarted (see
 /// [`crate::plan::Resume`]), on the issues it had (`tracked`): nothing is made, linked or
-/// put on the board again, and the issues of the steps that finished stay as they are. Its
-/// plan record is edited from where it was (or posted, if it had none).
+/// put on the board again, and the issues of the steps that finished stay as they are. The
+/// step issues it still had to make (see [`TrackedRun::late`]) are made once GitHub's limit
+/// allows it. Its plan record is edited from where it was (or posted, if it had none).
 /// None if the run wasn't tracked.
 pub async fn resume(
     profile: &Profile,
@@ -283,7 +369,8 @@ pub(super) async fn take_up_with(
 }
 
 /// The [`Run`] of `plan`'s run `run_id` on the issues `tracked` names, as they are now:
-/// the step issues that are still there are claimed for it.
+/// the step issues that are still there are claimed for it, and those it still had to make
+/// are made later (see [`Run::take_up_late`]).
 #[allow(clippy::too_many_arguments)]
 async fn taken_up(
     api: Arc<dyn Api>,
@@ -353,8 +440,13 @@ async fn taken_up(
         claim,
         record: Record::new(plan, info, tracked.record.clone()),
         late: Late::default(),
+        refs: IssueRefs::default(),
+        kept: Kept::default(),
     };
     run.seed_record().await;
+    if let Some(late) = &tracked.late {
+        run.take_up_late(plan, late).await;
+    }
     Ok(run)
 }
 
@@ -364,7 +456,8 @@ async fn taken_up(
 /// [`Run::catch_up`]) is done once the account's pacer lets it, and given up on when the run
 /// ends if it doesn't let it soon enough (see [`Run::end_late`]).
 pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
-    let refs = issue_refs(plan, &run);
+    run.share(plan);
+    let (refs, kept) = (run.refs.clone(), run.kept.clone());
     let texts = run.texts.clone();
     let tracked = run.tracked();
     let plan = plan.clone();
@@ -426,6 +519,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
         refs,
         texts,
         tracked,
+        kept,
     }
 }
 
@@ -543,7 +637,7 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.tracked.issue, tracked.issue);
         assert_eq!(resumed.tracked.steps, tracked.steps);
-        assert_eq!(resumed.refs["docs"], ["acme/docs#10"]);
+        assert_eq!(resumed.refs.get("docs"), ["acme/docs#10"]);
         assert!(
             fake.calls("addComment")
                 .iter()
@@ -668,7 +762,7 @@ mod tests {
         let first = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
             .await
             .unwrap();
-        assert_eq!(first.refs["review"], ["acme/claims#11"]);
+        assert_eq!(first.refs.get("review"), ["acme/claims#11"]);
         let second = start_with(fake.clone(), config(), &plan, "r2", "boss", None)
             .await
             .unwrap();
@@ -677,14 +771,14 @@ mod tests {
             1,
             "the second makes its own"
         );
-        assert_ne!(second.refs["review"], first.refs["review"]);
+        assert_ne!(second.refs.get("review"), first.refs.get("review"));
         let Tracking { tx, task, .. } = first;
         drop(tx);
         task.await.unwrap();
         let third = start_with(fake.clone(), config(), &plan, "r3", "boss", None)
             .await
             .unwrap();
-        assert_eq!(third.refs["review"], ["acme/claims#11"]);
+        assert_eq!(third.refs.get("review"), ["acme/claims#11"]);
         assert_eq!(fake.calls("createIssue").len(), 1);
         drop((second, third));
     }
@@ -740,7 +834,7 @@ mod tests {
         );
         assert_eq!(resumed.tracked.issue, tracked.issue);
         assert_eq!(resumed.tracked.steps, tracked.steps);
-        assert_eq!(resumed.refs["ui"], ["acme/app#3", "acme/app#2"]);
+        assert_eq!(resumed.refs.get("ui"), ["acme/app#3", "acme/app#2"]);
         assert!(!fake.open(3) && fake.status(3).as_deref() == Some("Done"));
         // The run goes on on them.
         let api = done("worker", Some(evidence(Some("0123456789abcdef"))));
@@ -864,6 +958,397 @@ mod tests {
                 .contains("It resumed run `r1`: the steps that finished there were reused"),
             "{all:?}"
         );
+    }
+
+    /// What `tracking`'s runner keeps of its issues for a restart, as the web UI keeps them in
+    /// `runs-in-progress/<plan>.json` (see [`Tracking::set_keep`]).
+    fn kept_for_a_restart(tracking: &Tracking) -> Arc<std::sync::Mutex<Option<TrackedRun>>> {
+        let kept = Arc::new(std::sync::Mutex::new(None));
+        let keep = kept.clone();
+        tracking.set_keep(move |tracked| *keep.lock().unwrap() = Some(tracked.clone()));
+        kept
+    }
+
+    /// A fake GitHub that refuses the issues of `plan`'s steps as submitted too quickly the
+    /// first time, asking to wait a minute.
+    fn refusing_step_issues(plan: &Plan) -> Arc<Fake> {
+        let quick = plan.steps.iter().map(|s| (step_title(s, false), true));
+        Arc::new(Fake {
+            quick_titles: std::sync::Mutex::new(quick.collect()),
+            quick_wait: Some(Duration::from_secs(60)),
+            ..Fake::default()
+        })
+    }
+
+    /// Issue #1695: the step issues GitHub's limit held back when a run started are kept for
+    /// a restart as they are made, and its problems then say they were created. The run that
+    /// goes on after its agent restarted takes them up with the others: nothing is made again,
+    /// the tasks it sends carry them, and it follows and ends them like the others. Once it
+    /// passed and its pull request merged, it closes those the pull request left open, so its
+    /// own issue closes too.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_restarted_after_its_late_step_issues_were_made_takes_them_up() {
+        let text = "track: Ship the API\n\
+                    api @worker:app Add the API\n\
+                    ui after api @worker:app apply=api Show it\n\
+                    ship after ui pr @worker:app";
+        let plan = Plan::parse(text).unwrap();
+        let fake = refusing_step_issues(&plan);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/restarted".into(),
+            project: None,
+            ..config()
+        };
+        let tracking = start_with(fake.clone(), repo.clone(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let kept = kept_for_a_restart(&tracking);
+        let waiting = "GitHub's limit for creating issues was reached; 3 step issues will be \
+                       created when it allows";
+        let tracked = kept.lock().unwrap().clone().unwrap();
+        assert_eq!(tracked.problems, [waiting]);
+        assert_eq!(tracked.late.unwrap().steps, ["api", "ui", "ship"]);
+        tracking.update("api", &running("worker"));
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        // Kept as they were made.
+        let tracked = kept.lock().unwrap().clone().unwrap();
+        let made = "GitHub's limit for creating issues was reached; 3 step issues were created \
+                    when it allowed";
+        assert_eq!(tracked.problems, [made]);
+        assert_eq!(tracked.late, None);
+        let numbers: Vec<(&str, u64)> = tracked
+            .steps
+            .iter()
+            .map(|(step, issue)| (step.as_str(), issue.number))
+            .collect();
+        assert_eq!(numbers, [("api", 2), ("ship", 4), ("ui", 3)]);
+
+        // The agent restarts, and the run goes on on the issues it kept.
+        let Tracking { tx, task, .. } = tracking;
+        drop(tx);
+        task.await.unwrap();
+        let resumed = resume_with(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &tracked,
+            &PlanInfo::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.tracked.steps, tracked.steps);
+        assert_eq!(resumed.tracked.problems, [made]);
+        assert_eq!(
+            resumed.refs.get("ui"),
+            ["acme/restarted#3", "acme/restarted#2"]
+        );
+        assert_eq!(fake.calls("createIssue").len(), 4, "each made once");
+        // Their work waits for the pull request, which merges: GitHub's (the fake's) closes
+        // none of them.
+        let work = || done("worker", Some(evidence(Some("0123456789abcdef"))));
+        let url = "https://github.com/acme/restarted/pull/9";
+        let merged = StepState::Done {
+            peer: "worker".into(),
+            output: format!("Pull request #9 was merged: {url}"),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        resumed.update("api", &work());
+        resumed.update("ui", &running("worker"));
+        resumed.update("ui", &work());
+        resumed.update("ship", &merged);
+        let states = BTreeMap::from([
+            ("api".to_owned(), work()),
+            ("ui".to_owned(), work()),
+            ("ship".to_owned(), merged),
+        ]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let ended = resumed.finish(&record).await;
+        assert_eq!(ended.problems, [made]);
+        assert!(
+            !fake.open(2) && !fake.open(3) && !fake.open(4),
+            "its step issues are done"
+        );
+        let said = fake.calls("addComment");
+        for (id, step) in [("I2", "api"), ("I3", "ui")] {
+            let closed = format!(
+                "✅ Run `r1` passed and pull request [#9]({url}) merged, so step `{step}` is \
+                 done: this issue is closed as completed."
+            );
+            assert!(
+                said.iter()
+                    .any(|c| c["subjectId"] == id && c["body"] == closed.as_str()),
+                "{said:?}"
+            );
+        }
+        assert!(!fake.open(1), "its own issue closes once it passed");
+    }
+
+    /// Issue #1695: a run whose agent restarts before the step issues GitHub's limit held back
+    /// were made kept which steps still had none, and makes their issues once it goes on. It
+    /// looks first for those GitHub made meanwhile (their marker names the run), so none is
+    /// made twice, and each follows its step from where it is, even one that ended before the
+    /// restart. The tasks it sends then carry them, they are kept for another restart, and its
+    /// problems say they were created when GitHub allowed it.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_restarted_before_its_late_step_issues_were_made_makes_them_once_after() {
+        let text = "track: Document the API\n\
+                    api @worker:app Add the API\n\
+                    ui after api @worker:app apply=api Show it\n\
+                    docs after ui @worker:app Document it";
+        let plan = Plan::parse(text).unwrap();
+        let title = |i: usize| step_title(&plan.steps[i], false);
+        let fake = refusing_step_issues(&plan);
+        let repo = TrackerConfig {
+            repo: "acme/restarted-early".into(),
+            project: None,
+            ..config()
+        };
+        let tracking = start_with(fake.clone(), repo.clone(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let kept = kept_for_a_restart(&tracking);
+        // api ends while its issue waits, then the agent stops before GitHub allows them.
+        tracking.update("api", &done("worker", None));
+        let tracked = kept.lock().unwrap().clone().unwrap();
+        let waiting = "GitHub's limit for creating issues was reached; 3 step issues will be \
+                       created when it allows";
+        assert_eq!(tracked.problems, [waiting]);
+        assert!(tracked.steps.is_empty());
+        assert_eq!(tracked.late.as_ref().unwrap().steps, ["api", "ui", "docs"]);
+        let Tracking { tx, task, .. } = tracking;
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(fake.calls("createIssue").len(), 1, "only the run's issue");
+        // GitHub made ui's issue all the same: its marker and the run it names say so.
+        let ui = FakeIssue {
+            number: 2,
+            title: title(1),
+            open: true,
+            body: step_body(&plan.steps[1], "r1", "boss", None, false),
+            parent: Some(1),
+            ..FakeIssue::default()
+        };
+        fake.issues.lock().unwrap().insert(2, ui);
+
+        let info = PlanInfo {
+            ended: BTreeMap::from([("api".to_owned(), done("worker", None))]),
+            ..PlanInfo::default()
+        };
+        let resumed = resume_with(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &tracked,
+            &info,
+        )
+        .await
+        .unwrap();
+        let kept = kept_for_a_restart(&resumed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The run uses ui's, and makes api's and docs', once each.
+        let created: Vec<String> = fake
+            .calls("createIssue")
+            .iter()
+            .skip(1)
+            .map(|c| c["title"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(created, [title(0), title(2)]);
+        let tracked = kept.lock().unwrap().clone().unwrap();
+        let numbers: Vec<(&str, u64)> = tracked
+            .steps
+            .iter()
+            .map(|(step, issue)| (step.as_str(), issue.number))
+            .collect();
+        assert_eq!(numbers, [("api", 3), ("docs", 4), ("ui", 2)]);
+        let made = "GitHub's limit for creating issues was reached; 3 step issues were created \
+                    when it allowed";
+        assert_eq!(tracked.problems, [made]);
+        assert_eq!(tracked.late, None);
+        assert_eq!(
+            resumed.refs.get("ui"),
+            ["acme/restarted-early#2", "acme/restarted-early#3"]
+        );
+        // api's issue follows its step's end from before the restart; ui's waits for it.
+        assert!(!fake.open(3) && fake.open(2) && fake.open(4));
+        let said = fake.calls("addComment");
+        assert!(
+            said.iter().any(|c| c["subjectId"] == "I3"
+                && c["body"].as_str().unwrap().contains("did step `api`")),
+            "{said:?}"
+        );
+        let blocked: Vec<(Value, Value)> = fake
+            .calls("addBlockedBy")
+            .iter()
+            .map(|c| (c["issueId"].clone(), c["blockingIssueId"].clone()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [(json!("I2"), json!("I3")), (json!("I4"), json!("I2"))]
+        );
+    }
+
+    /// Issue #1695: a run whose agent restarts before the step issues GitHub's limit held back
+    /// were made, and that ends while GitHub still refuses them for longer than the minute it
+    /// gives them, names the steps left without one in its problems, as a run that wasn't
+    /// restarted does. None is made.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_restarted_before_its_late_step_issues_were_made_names_those_left_without_one() {
+        let text = "track: Document the API\n\
+                    api @worker:app Add the API\n\
+                    docs after api @worker:app Document it";
+        let plan = Plan::parse(text).unwrap();
+        let fake = refusing_step_issues(&plan);
+        let repo = TrackerConfig {
+            repo: "acme/restarted-refused".into(),
+            project: None,
+            ..config()
+        };
+        let tracking = start_with(fake.clone(), repo.clone(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let tracked = kept_for_a_restart(&tracking)
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(tracked.late.as_ref().unwrap().steps, ["api", "docs"]);
+        let Tracking { tx, task, .. } = tracking;
+        drop(tx);
+        task.await.unwrap();
+
+        // Once the agent restarted, GitHub refuses them again, asking to wait two minutes.
+        let wait = Some(Duration::from_secs(120));
+        fake.too_quick.lock().unwrap().push_back((0, wait));
+        let info = PlanInfo::default();
+        let resumed = resume_with(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &tracked,
+            &info,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(fake.too_quick.lock().unwrap().is_empty(), "it asked again");
+        let states = BTreeMap::from([
+            ("api".to_owned(), done("worker", None)),
+            ("docs".to_owned(), done("worker", None)),
+        ]);
+        for (step, state) in &states {
+            resumed.update(step, state);
+        }
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let ended = resumed.finish(&record).await;
+        assert!(ended.steps.is_empty());
+        let waiting = "GitHub's limit for creating issues was reached; 2 step issues will be \
+                       created when it allows";
+        let none = "steps api and docs have no issue: GitHub's limit for creating issues didn't \
+                    allow them before the run ended";
+        assert_eq!(ended.problems, [waiting, none]);
+        assert_eq!(fake.calls("createIssue").len(), 1, "only the run's issue");
+    }
+
+    /// Issue #1695: a run that passed once its pull request merged closes its own step issues
+    /// still open, even one its saved state lost, as that of a run that went on after its
+    /// agent upgraded may have: it finds it by its step's marker among its issue's sub-issues
+    /// (naming the run, or the stopped run it resumes), closes it as completed saying which
+    /// pull request merged, then closes its own issue. A run whose pull request didn't merge
+    /// leaves them open, as before.
+    #[tokio::test]
+    async fn a_passed_run_closes_a_step_issue_its_saved_state_lost_once_its_pull_request_merged() {
+        let text = "track: Ship the API\n\
+                    api @worker:app Add the API\n\
+                    ship after api pr @worker:app";
+        let plan = Plan::parse(text).unwrap();
+        let url = "https://github.com/acme/app/pull/9";
+        // A repository each: claims are per process, and tests run at once.
+        for (repo, run, ending) in [
+            ("acme/lost", "r1", "was merged"),
+            ("acme/lost-resumed", "r2", "was merged"),
+            ("acme/unmerged", "r1", "was closed without being merged"),
+        ] {
+            let fake = Fake::with(&[]);
+            let repo = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let tracking = start_with(fake.clone(), repo.clone(), &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            let mut tracked = tracking.tracked.clone();
+            let Tracking { tx, task, .. } = tracking;
+            drop(tx);
+            task.await.unwrap();
+            // Run r1 goes on after its agent restarted, or r2 resumes it once it stopped: either
+            // way, what r1 kept lost api's issue.
+            assert_eq!(tracked.steps.remove("api").unwrap().number, 2);
+            let api = fake.clone();
+            let resumed = if run == "r1" {
+                let info = PlanInfo::default();
+                resume_with(api, repo, &plan, run, "boss", None, &tracked, &info).await
+            } else {
+                let info = resuming("r1");
+                take_up_with(api, repo, &plan, run, "boss", None, &tracked, &info).await
+            }
+            .unwrap();
+            let work = done("worker", Some(evidence(Some("0123456789abcdef"))));
+            let pull = StepState::Done {
+                peer: "worker".into(),
+                output: format!("Pull request #9 {ending}: {url}"),
+                evidence: None,
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            };
+            resumed.update("api", &work);
+            resumed.update("ship", &pull);
+            let states = BTreeMap::from([("api".to_owned(), work), ("ship".to_owned(), pull)]);
+            let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            record.id = run.into();
+            record.resumes = (run != "r1").then(|| "r1".into());
+            let ended = resumed.finish(&record).await;
+            assert!(ended.problems.is_empty(), "{run}: {:?}", ended.problems);
+            let closed = fake.calls("closeIssue");
+            let ids: Vec<&Value> = closed.iter().map(|c| &c["issueId"]).collect();
+            if ending != "was merged" {
+                assert_eq!(ids, [&json!("I3")], "{run}: only ship's, as it ended");
+                assert!(fake.open(2) && fake.open(1), "{run}");
+                continue;
+            }
+            // api's issue (#2), then the run's (#1): ship's (#3) closed as it ended.
+            assert_eq!(ids, [&json!("I3"), &json!("I2"), &json!("I1")], "{run}");
+            assert_eq!(closed[1]["stateReason"], "COMPLETED");
+            let said = format!(
+                "✅ Run `{run}` passed and pull request [#9]({url}) merged, so step `api` is done: \
+                 this issue is closed as completed."
+            );
+            let comments = fake.calls("addComment");
+            assert!(
+                comments
+                    .iter()
+                    .any(|c| c["subjectId"] == "I2" && c["body"] == said.as_str()),
+                "{run}: {comments:?}"
+            );
+        }
     }
 
     /// The Microsoft 365 changes a step proposes, and how the step that makes them ended,

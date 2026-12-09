@@ -370,6 +370,10 @@ pub struct TaskContext {
     pub mcp: BTreeMap<String, McpServer>,
     /// Local sign-off review: only file tools in a temporary folder, even on Codex.
     pub review_files: bool,
+    /// Told the id of each model session the task's runs start, so its agent keeps their logs
+    /// while the task runs or its result waits for its requester (see
+    /// [`crate::housekeeping`]). None: nobody asks.
+    pub sessions: Option<crate::housekeeping::SessionIds>,
 }
 
 impl TaskContext {
@@ -379,6 +383,7 @@ impl TaskContext {
             workspace: workspace.into(),
             mcp: BTreeMap::new(),
             review_files: false,
+            sessions: None,
         }
     }
 
@@ -884,6 +889,7 @@ impl Executor for SdkExecutor {
                             &ctx.mcp,
                             &choice.allowed,
                             activity,
+                            ctx.sessions.as_ref(),
                         )
                         .await
                 }

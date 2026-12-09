@@ -907,6 +907,8 @@ impl Shared {
         let repo_links = self.agent.repo_link_peers();
         let upgrade_waits = self.agent.upgrade_waits();
         let reviewing = self.agent.review_peers();
+        // What each peer's work keeps on disk and its last cleanup (#1614).
+        let housekeeping = self.agent.peer_housekeeping();
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -1008,6 +1010,10 @@ impl Shared {
                     "control_scope": p.control_scope,
                     "availability": p.availability,
                     "machine": p.machine,
+                    // What its work keeps on disk (its worktrees, their build caches, its task
+                    // branches and the model's session logs) and its last cleanup: when, and
+                    // what it removed, in numbers (#1614). None from older agents.
+                    "housekeeping": housekeeping.get(&p.id),
                     "mine": self.agent.pending_to(p.id),
                     // Its providers' default models and the ones tasks may ask for, and
                     // the models its accounts offer that they may (with their efforts).

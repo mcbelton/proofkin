@@ -90,12 +90,16 @@ skills with them, and the step's folder must offer its MCP servers.")]
     /// Show or set when this agent's tasks and checks wait for the machine: its memory and
     /// disk floors, processor ceiling, the machine's task budget, the tasks it runs at once
     /// and the tasks that may wait for a slot; and how far a boss it grants control may
-    /// set each. A running agent applies them within a second.
+    /// set each. And how long it keeps what its tasks leave (the model's session logs, ended
+    /// tasks' branches, idle worktrees' build caches) and how large it lets a worktree's build
+    /// caches grow, which only you set. A running agent applies them within a second, and
+    /// those of what it keeps at its next cleanup (hourly, and when one of its tasks ends).
     #[command(after_help = "\
 examples:
   proofkin agent limits --profile boss
   proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile boss
   proofkin agent limits --tasks 3 --queue 10 --tasks-max 4 --queue-max 30 --profile worker
+  proofkin agent limits --keep-session-logs 3 --keep-task-branches 30 --cache-cap 60GiB --profile worker
   proofkin agent limits --reset-boss --profile worker
   proofkin agent limits --reset --profile boss")]
     Limits {
@@ -103,6 +107,8 @@ examples:
         limits: LimitsArgs,
         #[command(flatten)]
         ranges: LimitRangeArgs,
+        #[command(flatten)]
+        housekeeping: HousekeepingArgs,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -275,17 +281,24 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
         AgentCommand::Limits {
             limits,
             ranges,
+            housekeeping,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
             let change = limits.change();
             let range_change = ranges.change();
+            let keep = housekeeping.change();
+            // An invalid one changes nothing, the other limits included.
+            keep.validate()?;
             let audit = proofkin::audit::AuditLog::new(profile.audit_path());
             if !change.is_empty() || limits.reset {
                 profile.update_limits(&change, limits.reset)?;
             }
             if !range_change.is_empty() || ranges.reset_ranges {
                 profile.update_limit_ranges(&range_change, ranges.reset_ranges)?;
+            }
+            if !keep.is_empty() || limits.reset {
+                profile.update_housekeeping(&keep, limits.reset)?;
             }
             if ranges.reset_boss && profile.reset_boss_limits()? {
                 println!("Undid the controlling boss's changes: your own limits are in effect.");
@@ -314,6 +327,7 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
                     boss.limits.changed().join(", ")
                 );
             }
+            println!("  housekeeping: {}", config.housekeeping.summary());
         }
     }
     Ok(())

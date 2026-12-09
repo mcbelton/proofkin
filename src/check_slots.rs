@@ -57,6 +57,8 @@ pub(crate) struct Machine {
     home: PathBuf,
     /// The agent's worktrees folder, with a folder of worktrees for each shared folder.
     worktrees: Option<PathBuf>,
+    /// The model's session logs of the agent's profile, whose size its report gives too.
+    session_logs: Option<PathBuf>,
     gauge: Arc<Gauge>,
     /// Holds tasks back while the machine is short of resources; none starts them at once.
     admission: Option<Arc<Gauge>>,
@@ -105,6 +107,7 @@ impl Machine {
             id,
             home,
             worktrees: None,
+            session_logs: None,
             gauge: crate::resources::system(),
             admission: crate::resources::admission(),
             limits: Mutex::default(),
@@ -126,6 +129,14 @@ impl Machine {
     pub fn with_worktrees(self, dir: PathBuf) -> Self {
         Self {
             worktrees: Some(dir),
+            ..self
+        }
+    }
+
+    /// Reports the size of the model's session logs in `dir` too, beside its worktrees' (#1614).
+    pub fn with_session_logs(self, dir: PathBuf) -> Self {
+        Self {
+            session_logs: Some(dir),
             ..self
         }
     }
@@ -326,7 +337,11 @@ impl Machine {
             }
         }
         drop(queue);
-        let resources = self.gauge.read(&self.home, self.worktrees.as_deref());
+        let mut resources = self.gauge.read(&self.home, self.worktrees.as_deref());
+        resources.session_logs_size = self
+            .session_logs
+            .as_deref()
+            .and_then(|dir| self.gauge.measured_size(dir));
         load.owner = self
             .owner
             .lock()
@@ -903,6 +918,48 @@ mod tests {
             machine.hold_task().as_deref(),
             Some("waiting for disk space: 9.5 GiB free, the floor is 10 GiB")
         );
+    }
+
+    /// Issue #1614: the disk use an agent's machine report gives counts the model's session
+    /// logs of its profile beside its worktrees, each measured on a thread of its own; told no
+    /// session logs, it gives none.
+    #[test]
+    fn the_machine_reports_disk_use_counts_the_model_session_logs_beside_the_worktrees() {
+        use crate::resources::fake::{Fake, GIB, tenths};
+        let root = tempfile::tempdir().unwrap();
+        let worktrees = root.path().join("worktrees");
+        let sessions = root.path().join("worker/copilot/session-state");
+        let (fake, gauge) = Fake::gauge();
+        fake.set(|r| {
+            r.size = 7 * GIB;
+            r.sizes = vec![(sessions.clone(), tenths(15))];
+        });
+        let open = || {
+            Machine::open(&root.path().join("home"))
+                .unwrap()
+                .with_worktrees(worktrees.clone())
+                .with_gauge(gauge.clone())
+        };
+        let report = |machine: &Machine| machine.load().unwrap().unwrap().resources.unwrap();
+        let machine = open().with_session_logs(sessions.clone());
+        let mut resources = report(&machine);
+        for _ in 0..500 {
+            if resources.worktrees_size.is_some() && resources.session_logs_size.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            resources = report(&machine);
+        }
+        assert_eq!(
+            (resources.worktrees_size, resources.session_logs_size),
+            (Some(7 * GIB), Some(tenths(15)))
+        );
+        let summary = resources.summary();
+        assert!(
+            summary.ends_with("; worktrees: 7 GiB; model session logs: 1.5 GiB"),
+            "{summary}"
+        );
+        assert_eq!(report(&open()).session_logs_size, None);
     }
 
     #[test]

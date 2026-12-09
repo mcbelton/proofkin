@@ -17546,6 +17546,28 @@ fn peer_cards_show_machine_resources_or_that_none_are_reported() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// #1614: a connected peer's details show, under its machine line, what its work keeps on disk
+/// (its footprint: its worktrees, their build caches, its task branches and the model's session
+/// logs, with their sizes) and its last cleanup, when and what it removed, with what it left for
+/// later and, in amber, how many it couldn't remove; one that hasn't cleaned up yet says so, and
+/// a peer that reports no footprint (an older one, or one that withholds its machine's
+/// readings) shows none. Its machine line's tooltip says what the model's session logs take
+/// (tests/peer-housekeeping.test.cjs, run in node on ui/index.html's peers card).
+#[test]
+fn a_peer_card_shows_its_footprint_and_last_cleanup_in_its_details() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-housekeeping.test.cjs"))
+        .output()
+        .expect("node must be installed to run the peer footprint tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The connected peers list groups peers by machine, older agents last: each machine shows
 /// its CPU, memory available out of total, disk free, tasks out of its budget (the one its
 /// agents report, or the sum of their slots), checks out of its check slots, and a warning
