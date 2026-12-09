@@ -3,10 +3,13 @@ squad: devboxes
 checks: ci
 verify: fmt, clippy
 wait: overlapping
+pr_labels: windows
 ---
 - Steps run on `#devboxes:proofkin`.
 - Checks run in CI: each step runs `verify=fmt,clippy`; the pull request's CI runs the
   whole suite and the claims gate (`python scripts/evidence.py`).
+- Every pull request gets the `windows` label (`pr_labels:`), so the Windows tests run on
+  it and pass before the boss merges it.
 - A plan waits (`wait:`) for the running plans and open pull requests that change the same
   files.
 - Each step runs only the tests it adds or changes, by name, never the whole suite.
