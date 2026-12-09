@@ -13,11 +13,13 @@ use crate::evidence::{
     CheckComparison, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind,
     GitCommit, retry_prompt_with_ci, run_check_baseline,
 };
-use crate::github::{GithubCredentials, Repo};
+use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::CiRerun;
-use crate::pulls::maintenance::{MachineStop, RetryRound, failed_checks};
+use crate::pulls::maintenance::{
+    KeptRound, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
+};
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
 use crate::pulls::{
     CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests, Updated,
@@ -989,23 +991,41 @@ impl Inner {
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
-            // Read the log before taking a model slot: it can wait up to 10 minutes for it.
-            let log = check.log(&repo, &creds).await?;
-            report(&format!("{round}: {} for failed check `{job}`", log.source));
-            // No change fixes a failure of GitHub's: its jobs run again once instead.
-            if rerun.is_none()
-                && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+            // A try that a failure stopped after the model's checked fix of this check goes on
+            // with that fix, without reading the job's log or running the model again (#1588).
+            if retry
+                .kept
+                .as_mut()
+                .is_some_and(|kept| !kept.fixes(job, &tip.commit))
             {
-                match check.rerun(&repo, &creds, why.clone()).await? {
-                    Some(rerun) => return Ok(CiWork::Reran(rerun)),
-                    None => {
-                        reran = Some(format!(
-                            "It failed for GitHub's reasons ({why}), but its run was re-run \
-                             before, so it wasn't re-run again."
-                        ));
+                retry.kept = None;
+            }
+            let log = if retry.kept.is_some() {
+                report(&format!(
+                    "{round}: going on with its last try's checked fix of failed check `{job}`, \
+                     without running the model again"
+                ));
+                None
+            } else {
+                // Read the log before taking a model slot: it can wait up to 10 minutes for it.
+                let log = check.log(&repo, &creds).await?;
+                report(&format!("{round}: {} for failed check `{job}`", log.source));
+                // No change fixes a failure of GitHub's: its jobs run again once instead.
+                if rerun.is_none()
+                    && let Some(why) = crate::pulls::ci::github_failure(&log.text)
+                {
+                    match check.rerun(&repo, &creds, why.clone()).await? {
+                        Some(rerun) => return Ok(CiWork::Reran(rerun)),
+                        None => {
+                            reran = Some(format!(
+                                "It failed for GitHub's reasons ({why}), but its run was re-run \
+                                 before, so it wasn't re-run again."
+                            ));
+                        }
                     }
                 }
-            }
+                Some(log)
+            };
             let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
@@ -1017,76 +1037,100 @@ impl Inner {
             .await?;
             wt.commit_as_owner(self.commit_author.as_deref()).await;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-            let (merged, base_commit) =
-                Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
-            let caused = match &base_commit {
-                Some(commit) => Self::ci_failure_caused(&wt, commit, &log.text).await,
-                None => None,
-            };
-            let fixed = self
-                .run_pull_task(
-                    id,
-                    task_id,
-                    access,
-                    &active,
-                    &wt,
-                    PullTask::Ci(check, &log.text, caused.as_deref(), &tip.commit),
-                    round,
-                    signed,
-                    retry,
-                    pulls.maintenance_check_timeout(),
-                )
-                .await?;
-            let current = pulls.status(&share.name, opened.number).await?;
-            if current.head.as_ref() != Some(tip) {
-                bail!("the pull request closed or its head changed while fixing CI");
-            }
-            if self.pull_update_access(id, share)?.0 < access {
-                bail!("the requester's access changed while fixing CI");
-            }
-            let message = authorship::with_trailers(&format!("Fix CI: {job}"), &fixed.ai);
-            let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
-            let paths = wt
-                .pull_changed_files(&commit)
-                .await
-                .context("listing the files changed by the CI fix")?;
-            const MAX_FILES: usize = 30;
-            let listed = paths.len().min(MAX_FILES);
-            let mut files = conflicts_named(&paths[..listed]);
-            if paths.len() > listed {
-                files += &format!(", and {} more", paths.len() - listed);
-            }
-            creds
-                .push_pr_commit(&repo, &tip.branch, &tip.commit, merged.as_deref(), &commit)
-                .await?;
-            let reason = fixed.ci_reason.map_or_else(
-                || "The model gave no reason.".to_owned(),
-                |reason| format!("Reason: {reason}"),
-            );
-            let mut source = log.source;
-            source[..1].make_ascii_uppercase();
-            let mut details = format!("{source}. ");
-            if let Some(reran) = &reran {
-                details += &format!("{reran} ");
-            }
-            details += &fixed.details;
-            if let Some(merge) = &merged {
-                details += &merged_base_note(base, merge);
-            }
-            if let Err(error) =
-                Self::record_pull_update(&wt, opened.number, original, &commit).await
-            {
-                details += &format!(" Couldn't advance the local branch: {error:#}");
-            }
-            let summary = format!(
-                "{}
+            if let Some(log) = log {
+                let (merged, base_commit) =
+                    Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
+                let caused = match &base_commit {
+                    Some(commit) => Self::ci_failure_caused(&wt, commit, &log.text).await,
+                    None => None,
+                };
+                let fixed = self
+                    .run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Ci(check, &log.text, caused.as_deref(), &tip.commit),
+                        round,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                    )
+                    .await
+                    .map_err(WorkFailed::hold)?;
+                let message = authorship::with_trailers(&format!("Fix CI: {job}"), &fixed.ai);
+                let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+                let paths = wt
+                    .pull_changed_files(&commit)
+                    .await
+                    .context("listing the files changed by the CI fix")?;
+                const MAX_FILES: usize = 30;
+                let listed = paths.len().min(MAX_FILES);
+                let mut files = conflicts_named(&paths[..listed]);
+                if paths.len() > listed {
+                    files += &format!(", and {} more", paths.len() - listed);
+                }
+                let reason = fixed.ci_reason.map_or_else(
+                    || "The model gave no reason.".to_owned(),
+                    |reason| format!("Reason: {reason}"),
+                );
+                let mut source = log.source;
+                source[..1].make_ascii_uppercase();
+                let mut details = format!("{source}. ");
+                if let Some(reran) = &reran {
+                    details += &format!("{reran} ");
+                }
+                details += &fixed.details;
+                if let Some(merge) = &merged {
+                    details += &merged_base_note(base, merge);
+                }
+                let summary = format!(
+                    "{}
 
 {reason}
 
 {}",
-                redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
-                redact(&details),
-            );
+                    redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
+                    redact(&details),
+                );
+                retry.kept = Some(KeptRound {
+                    head: tip.commit.clone(),
+                    check: Some(job.clone()),
+                    merged,
+                    commit: Some(commit),
+                    pushed: false,
+                    access,
+                    status: format!("Fixed CI: {job}"),
+                    report: summary,
+                    replies: Vec::new(),
+                });
+            }
+            let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
+            // The fix is checked: a call to GitHub that fails for a moment is made again, and a
+            // later try goes on with the fix (#1588).
+            let current =
+                retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
+            if current.head.as_ref() != Some(tip) {
+                bail!("the pull request closed or its head changed while fixing CI");
+            }
+            if self.pull_update_access(id, share)?.0 < kept.access {
+                bail!("the requester's access changed while fixing CI");
+            }
+            let commit = kept.commit.clone().expect("a CI fix has a commit");
+            if !kept.pushed {
+                let merged = kept.merged.as_deref();
+                creds
+                    .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit)
+                    .await?;
+                kept.pushed = true;
+            }
+            let mut summary = kept.report.clone();
+            if let Err(error) =
+                Self::record_pull_update(&wt, opened.number, original, &commit).await
+            {
+                summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
+            }
             Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary))
         }
         .await;
@@ -1106,13 +1150,22 @@ impl Inner {
             Ok(CiWork::Fixed(commit, summary)) => Ok((commit, summary)),
             Err(error) => Err(error),
         };
+        // A try the machine or GitHub's connection stopped waits for a later one, which goes on
+        // with the model's checked fix if the try kept it (#1588).
         if result
             .as_ref()
-            .is_err_and(|error| retry.defer(error, pulls))
+            .is_err_and(|error| retry.defer_transient(error, pulls))
         {
             return CiRound::Fixed(None);
         }
         retry.done = true;
+        retry.kept = None;
+        // A fix whose last try GitHub's connection stopped says so on the step's card.
+        let gave_up = result
+            .as_ref()
+            .err()
+            .and_then(Stop::of)
+            .and_then(Stop::gave_up);
         let (head, summary) = match result {
             Ok((commit, summary)) => {
                 statuses
@@ -1121,7 +1174,10 @@ impl Inner {
                 (Some(commit), summary)
             }
             Err(error) => {
-                let mut summary = redact(&format!("CI needs a person: `{job}`. {error:#}"));
+                let mut summary = redact(&format!(
+                    "CI needs a person: `{job}`. {}",
+                    why_failed(&error)
+                ));
                 if let Some(reran) = &reran {
                     summary += &format!("\n\n{}", redact(reran));
                 }
@@ -1138,12 +1194,16 @@ impl Inner {
         let basis = pull_work_basis(original, &tip.commit, head.as_deref(), merger);
         let summary = format!("{summary}\n\n{basis}");
         let body = format!("{summary}\n\n{marker}");
-        let comment = if retry.machine_exhausted() {
+        let comment = if retry.stops_exhausted() {
             &summary
         } else {
             &body
         };
-        let posted = match pulls.comment(&share.name, &tip.id, comment).await {
+        let posted = match retry_transient(Repeat::IfUnsent, || {
+            pulls.comment(&share.name, &tip.id, comment)
+        })
+        .await
+        {
             Ok(()) => summary.clone(),
             Err(error) => {
                 let why = redact(&format!("{error:#}"));
@@ -1156,7 +1216,13 @@ impl Inner {
                 pushed_wait(commit, &format!("Fix CI: `{job}`")),
                 Waiting::Github,
             ),
-            None => (format!("CI needs a person: `{job}`"), Waiting::Person),
+            None => {
+                let mut note = format!("CI needs a person: `{job}`");
+                if let Some(gave_up) = &gave_up {
+                    note += &format!(": {gave_up}");
+                }
+                (note, Waiting::Person)
+            }
         };
         let round = crate::retro::PullRound::ci(job, head.is_some());
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round);

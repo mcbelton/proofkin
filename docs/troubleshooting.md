@@ -14,6 +14,7 @@ folder the worker shares. Use your own names.
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
+- [When GitHub fails during a round](#when-github-fails-during-a-round)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [Slow work and overload](#slow-work-and-overload)
 - [Plan check messages](#plan-check-messages)
@@ -79,11 +80,16 @@ name or number that changes.
 | `the model changed nothing` | The attempt left no change, and a later step builds on this step's work. | Make the task clearer, or resume with `--send-back`. |
 | `CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `test`` | A pull request's GitHub check failed, and the boss asked the folder's agent to fix it. A pull request gets at most 2 CI fixes and 3 rounds in all, review rounds included. Past that, a fix someone asks for says `CI fix 3, asked for`. | Wait, then [review the fix](#commits-the-boss-adds-to-a-pull-request). |
 | `waiting for GitHub checks on `abc1234` (Fix CI: `test`)` | The fix was pushed; the boss waits for CI on that commit. | Wait. |
-| `CI needs a person: `test`` | The fix failed, or the rounds are used up. The boss also commented on the pull request. | Fix it yourself, or **Try again** on the card (`POST /api/pr/retry`). |
+| `CI needs a person: `test`` | The fix failed, or the rounds are used up. A sign-in or permission GitHub refused fails it at once; a failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). The boss also commented on the pull request. | Fix it yourself, or **Try another round** on the card (`POST /api/pr/retry`). |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
 | `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
+| `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
+| `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
+| `waiting for GitHub: trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...` | The call above, or a push, still failed after its own tries. The review round or CI fix waits as after a machine stop: it is tried again after 10 minutes, then after 30. It keeps its model's work once that passed its checks, and comments only when it ends, so its review threads aren't marked as tried meanwhile. | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
+| `review round 1 of 3: going on with its last try's checked work, without running the model again`, ``CI fix 1 of 2: going on with its last try's checked fix of failed check `test`, without running the model again`` | An earlier try's call to GitHub kept failing after the model's work passed its checks. This try pushes that work unless GitHub has it, then replies to and resolves the review threads it hasn't. A head that moved before the round pushed or replied drops that work: the model works again on the new head. Once a review round pushed or replied, it goes on only while the head still has what it pushed or replied about ([more](#when-github-fails-during-a-round)). | Wait. |
+| `review comments need a person: GitHub's connection kept failing (TLS handshake timeout): ...`, ``CI needs a person: `test`: GitHub's connection kept failing (TLS handshake timeout)`` | GitHub failed the round's last try too, and the round has no tries left. Unless it pushed its fix or replied to a thread first, it doesn't count as one of the pull request's rounds, and doesn't mark its review threads as tried. | Once GitHub answers again, **Try another round** on the card (`POST /api/pr/retry`): the round starts over, its model too. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
 | `CI didn't start on abc1234: the ci workflow's run ended in startup_failure (<url>)` | GitHub didn't start the head's CI, often during a GitHub Actions incident. The step pushes an empty commit to start it again once GitHub reports Actions operational, twice at most ([more](ci-start.md)). | Wait, or **Run CI again** now. |
 | `pull request #12 is open: waiting for it to be merged (<url>)`, `waiting for it to be merged` | The pull request is open, green or waiting for its CI, and nothing needs a person. | Merge it, or turn on automatic merges. |
@@ -389,8 +395,9 @@ each job does to stay short (issue #1120):
   **Slowest tests**, so a
   new slow test shows in its own pull request. A test that waits should wait on paused time
   (`tokio::time::pause`) or a shorter wait the test injects, checking as much. The pull
-  request tests make a refused push wait 10 ms per second it reports
-  (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and 45 s, and the test of a worker run by
+  request tests make a refused push, and a round's call to GitHub that failed for a moment,
+  wait 10 ms per second they report (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and
+  45 s (40 s for a call), and the test of a worker run by
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
@@ -449,7 +456,10 @@ gh pr view <number> --json commits --jq ".commits[] | .oid[0:7] + \" \" + .messa
 ```
 
 Each round also comments on the pull request: `Fixed CI: `test`. Changed files: ...`,
-with the model's `Reason:`, or `CI needs a person: ...`.
+with the model's `Reason:`, or `CI needs a person: ...`. A round that waits for GitHub
+comments only once it ends, and its later try pushes the commit an earlier try made and
+checked, unless the head moved meanwhile (see
+[When GitHub fails during a round](#when-github-fails-during-a-round)).
 
 ### What a CI fix may change
 
@@ -493,6 +503,66 @@ Also look for semantic conflicts, which merge without a textual conflict but bre
 - a function one side renamed or removed, still called by new code from the other.
 
 CI catches most of these; a review catches the rest.
+
+## When GitHub fails during a round
+
+Once its model's work passed its checks, a review round or CI fix calls GitHub: it reads the
+pull request and its review threads again, pushes the work, replies to and resolves the
+threads, and comments on the pull request. When GitHub, or the network to it, fails for a
+moment, the round tries again by itself instead of asking a person (#1588).
+
+- **Failures that pass in a moment.** A TLS handshake timeout, a connection reset or refused,
+  another timeout, a host name that doesn't resolve, HTTP 502, 503 or 504, or a secondary rate
+  limit, in the words of git or the GitHub CLI.
+- **Again within a minute.** The round makes the call again up to three more times, after 5,
+  15 and 40 seconds, and its card says so (`a call to GitHub failed (TLS handshake timeout);
+  trying again in 5 s`). A push tries again by itself, after 5, 15 and 45 seconds (`GitHub
+  refused the push (TLS handshake timeout); trying again in 5 s`). A reply or comment is sent
+  again only when GitHub surely didn't get it: the TLS handshake timed out, the connection was
+  refused, the host name didn't resolve, or a secondary rate limit refused it. After a server
+  error, a reset or another timeout, GitHub may have posted it, so a reply waits for the
+  round's next try instead. A comment the round still couldn't post is noted in its report on
+  the card (`couldn't comment on GitHub: ...`).
+- **Then it waits for GitHub.** If the call or the push still fails, or another of the round's
+  calls to GitHub fails for a moment (a fetch, say), the round's try stops. The round is tried
+  again after 10 minutes, then after 30 more, as after a machine stop (`waiting for GitHub:
+  trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...`); it has three
+  tries in all, shared with machine stops. A try that stops so doesn't comment on the pull
+  request or use one of its rounds, so its review threads aren't marked as tried: the next try
+  takes them up.
+- **Checked work is kept.** A try that stops after its model's work passed its checks keeps
+  that work: its commit, and its reply to each thread. The next try goes on with it without
+  running the model again (`review round 1 of 3: going on with its last try's checked work,
+  without running the model again`): it pushes the commit unless GitHub has it, then replies to
+  and resolves only the threads it hasn't. It reads each thread first, so a reply GitHub took,
+  though its answer was lost, isn't posted twice, and a thread it replied to but couldn't
+  resolve stays open if someone answered the reply meanwhile. The agent keeps the work in
+  memory: if it restarts while the round waits, the round starts over with its model.
+- **If the head moved meanwhile.** A review round that hadn't pushed or replied drops its kept
+  work, and its model works again on the new head. One that had goes on only while the head
+  still has the commit it pushed (without one, the head it read), and otherwise asks a person
+  (`the pull request's head no longer has ...`). A head that is the round's own commit shows
+  that GitHub took the push, though its answer was lost: the round goes on. A CI fix drops its
+  kept fix: a check that fails on the new head gets a new fix. So does a CI fix whose next try
+  finds GitHub reporting another failed check first: the model fixes that one.
+- **When the tries run out.** If GitHub fails the third try too, the step asks a person and says
+  it was GitHub's connection, on the card and in the round's comment (`review comments need a
+  person: GitHub's connection kept failing (TLS handshake timeout): ...`, or ``CI needs a
+  person: `test`: GitHub's connection kept failing (TLS handshake timeout)``). The round doesn't
+  count as one of the pull request's rounds or mark its threads as tried, unless it pushed its
+  fix or replied to a thread first: then it counts, and its comment names any commit it pushed.
+  Its kept work is dropped. Once GitHub answers again, **Try another round** on the card (or
+  `proofkin pr retry <PR> --profile boss`) starts the round over, its model too.
+- **A person at once.** The round doesn't wait on what waiting doesn't mend: a sign-in or
+  permission GitHub refused, an enterprise policy, review threads Proofkin can't read, or a
+  person's thread it declined when it fixed none. Nor on HTTP 500, or a push GitHub refuses
+  without a reason (`(failed)`): the push tries again after them, but only within its own
+  tries. As before, a model that failed or whose work failed its checks, or a head or threads
+  that changed while the round worked, end it too: the model and its checks don't call GitHub,
+  so their failure doesn't wait for GitHub, even in the words of a connection that failed. The
+  step then asks a person. The round counts as one of the pull request's rounds, and a review
+  round's comment marks its threads as tried, so no later round takes them up by itself: fix
+  what it names, then **Try another round**.
 
 ## Why is my pull request waiting in the merge queue?
 
@@ -566,7 +636,8 @@ What usually makes a pull request slow:
   check slot for its checks. A busy worker queues it.
 - `main` moving often: each move can mean another conflict update.
 - Waits for people: review threads, sign-offs, or a merge with automatic merges off.
-- A round stopped for the machine, tried again after 10 and then 30 minutes.
+- A round stopped for the machine or by GitHub's connection, tried again after 10 and then
+  30 minutes.
 
 ## Plan check messages
 
