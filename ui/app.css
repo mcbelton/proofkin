@@ -1104,6 +1104,16 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .idea-approval details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .idea-approval textarea, .idea-redo textarea { width: 100%; resize: vertical; }
 .idea-approval .form-error:empty, .idea-redo .form-error:empty { display: none; }
+.idea-preview { display: flex; flex-direction: column; gap: 10px; }
+.idea-preview h3 { margin: 0; font-size: 14px; }
+.idea-preview p { margin: 0; }
+.idea-preview .idea-stages { margin: 0; }
+.idea-preview .idea-stage h4 { margin: 0; font-size: 13.5px; }
+.idea-preview-plan { display: flex; flex-direction: column; gap: 4px; }
+.idea-preview-steps { margin: 0; padding-left: 18px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
+.idea-preview-steps li { overflow-wrap: anywhere; }
+.idea-preview textarea { width: 100%; resize: vertical; }
+.idea-preview .plan-problems { margin: 0; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
 /* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the

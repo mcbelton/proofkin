@@ -13,7 +13,7 @@ use proofkin::idea::{Idea, Ideas, NewFlow};
 use proofkin::profile::GithubAuth;
 use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::repo_new::{
-    self, CI_WORKFLOW, LinkAsk, LinkOnPeer, Linked, NewRepo, STARTERS, Starter,
+    self, CI_WORKFLOW, LinkAsk, LinkOnPeer, Linked, NewRepo, STARTERS, Starter, anywhere,
 };
 use proofkin::trust::GithubAccount;
 use proofkin::ui::{self, UiInfo};
@@ -819,6 +819,207 @@ fn an_ideas_new_repository_is_made_on_a_connected_worker_that_isnt_a_digital_wor
             );
             agent.shutdown().await;
             worker.shutdown().await;
+        },
+    );
+}
+
+/// The owner's agent with fake peers: each connected peer, and, for one whose agent links
+/// repositories, its own profile, which links one as its agent would for the owner (see
+/// [`repo_new::check_link`] and [`repo_new::link_for_peer`]).
+struct FakePeers {
+    owner: proofkin::EndpointId,
+    peers: Vec<(anywhere::Peer, Option<Profile>)>,
+}
+
+#[async_trait::async_trait]
+impl anywhere::Peers for FakePeers {
+    fn connected(&self) -> Vec<anywhere::Peer> {
+        self.peers.iter().map(|(peer, _)| peer.clone()).collect()
+    }
+
+    async fn link(&self, id: proofkin::EndpointId, ask: LinkAsk) -> anyhow::Result<Option<Linked>> {
+        let (peer, profile) = self.peers.iter().find(|(p, _)| p.id == id).unwrap();
+        let profile = profile.as_ref().unwrap();
+        let refused = |e: anyhow::Error| anyhow::anyhow!("{} refused: {e:#}", peer.name);
+        if ask.check {
+            repo_new::check_link(profile, None, &self.owner, &ask)
+                .await
+                .map_err(refused)?;
+            return Ok(None);
+        }
+        let (linked, _) = repo_new::link_for_peer(profile, None, &self.owner, &ask)
+            .await
+            .map_err(refused)?;
+        Ok(Some(linked))
+    }
+}
+
+/// #1688: a new repository can be made on any worker, not only a digital worker, and on a
+/// squad (fake peers and a fake GitHub). The check says why a worker can't have one, in
+/// words, before anything is made: it isn't connected, its agent is too old, it isn't signed
+/// in to GitHub, the name is taken. On a connected peer that isn't a digital worker, the
+/// owner's account makes it and the peer's own agent links it as its folder, with pull
+/// request steps, giving it to the owner. On a squad, it is made once and linked on each
+/// member that can have it (a digital worker and a peer here), the others left out saying
+/// why, so the squad's steps run where it is.
+#[test]
+fn a_new_repository_is_made_on_any_worker_or_squad_and_says_why_one_cant_have_it() {
+    with_fake_github(
+        "a_new_repository_is_made_on_any_worker_or_squad_and_says_why_one_cant_have_it",
+        async |dir| {
+            let owner = owner(dir);
+            let owner_id = owner.identity().unwrap().public();
+            let builder = worker(&owner, "builder");
+            // Machines of their own profiles: office signed in to GitHub, kiosk not.
+            let peer_profile = |name: &str, signed_in: bool| {
+                let mut profile = Profile::open_in(&dir.join("profiles"), name).unwrap();
+                if signed_in {
+                    profile.config.github = Some(GithubAuth::Gh {
+                        user: "octo".into(),
+                        host: "github.com".into(),
+                    });
+                }
+                profile.save().unwrap();
+                profile
+                    .update_trust(|trust| {
+                        trust.allow(allowed("owner", owner_id, Access::WorkspaceWrite, true));
+                        Ok(())
+                    })
+                    .unwrap();
+                profile
+            };
+            let office = peer_profile("office", true);
+            let kiosk = peer_profile("kiosk", false);
+            let peer = |name: &str, links_repos: bool| anywhere::Peer {
+                id: SecretKey::generate().public(),
+                name: name.into(),
+                links_repos,
+                can_control: true,
+                folders: vec!["data".into()],
+            };
+            let peers = FakePeers {
+                owner: owner_id,
+                peers: vec![
+                    (peer("office", true), Some(office.clone())),
+                    (peer("kiosk", true), Some(kiosk)),
+                    // An older release, which doesn't link new repositories.
+                    (peer("laptop", false), None),
+                ],
+            };
+            let mut squads = proofkin::plan::SquadStore::default();
+            let members = ["builder", "office", "kiosk", "laptop", "desk"];
+            squads
+                .set("devboxes", members.map(str::to_owned).to_vec())
+                .unwrap();
+            let me = anywhere::Owner {
+                profile: &owner,
+                id: owner_id,
+                squads: &squads,
+                peers: &peers,
+            };
+
+            // Why a worker can't have one, at once and then with the repository's name.
+            assert_eq!(
+                anywhere::check(&me, "desk", None).await.as_deref(),
+                Some(
+                    "'desk' isn't a digital worker of yours, and isn't connected: connect it, \
+                     or link the repository on its agent"
+                )
+            );
+            assert_eq!(
+                anywhere::check(&me, "laptop", None).await.as_deref(),
+                Some(
+                    "laptop runs a Proofkin release that doesn't link a new repository for \
+                     you: upgrade it, or link the repository on its agent"
+                )
+            );
+            assert_eq!(anywhere::check(&me, "office", None).await, None);
+            assert_eq!(anywhere::check(&me, "kiosk", None).await, None);
+            let wishlist = new_repo("wishlist", Starter::Python);
+            let why = anywhere::check(&me, "kiosk", Some(&wishlist))
+                .await
+                .unwrap();
+            assert!(
+                why.starts_with(
+                    "kiosk refused: kiosk isn't signed in to GitHub, so it can't clone \
+                     octo/wishlist"
+                ),
+                "{why}"
+            );
+            made_elsewhere(dir, "octo/taken");
+            let taken = new_repo("taken", Starter::Empty);
+            assert_eq!(
+                anywhere::check(&me, "office", Some(&taken))
+                    .await
+                    .as_deref(),
+                Some("octo/taken already exists on github.com: pick another name")
+            );
+            assert_eq!(anywhere::check(&me, "office", Some(&wishlist)).await, None);
+            assert!(!calls(dir).contains("--method POST"), "{}", calls(dir));
+
+            // On office, a connected peer that isn't a digital worker.
+            assert!(workers::worker_of(&owner, "office").is_err());
+            let on = anywhere::make(&me, "office", &wishlist).await.unwrap();
+            assert_eq!(on.made.slug, "octo/wishlist");
+            assert_eq!(on.names(), "office");
+            assert!(on.linked[0].worker.is_none() && on.skipped.is_empty());
+            assert_eq!(requests(dir).as_array().unwrap().len(), 1);
+            let repos = RepoStore::load(&office.repos_path()).unwrap();
+            assert_eq!(repos.get("wishlist").unwrap().slug, "octo/wishlist");
+            let share = office.shares().unwrap().get("wishlist").cloned().unwrap();
+            assert_eq!(share.checks, Starter::Python.checks());
+            assert!(share.pull_requests);
+            let trust = office.trust().unwrap();
+            assert_eq!(trust.get(&owner_id).unwrap().shares, ["data", "wishlist"]);
+
+            // On squad #devboxes: made once, linked on builder and office, the others left
+            // out saying why.
+            let shop = new_repo("shop", Starter::Node);
+            let planned = anywhere::plan(&me, "#devboxes", &shop).await.unwrap();
+            assert!(
+                planned
+                    .planned
+                    .summary
+                    .contains("link it as folder shop on builder, office (#devboxes)"),
+                "{}",
+                planned.planned.summary
+            );
+            let on = anywhere::make(&me, "#devboxes", &shop).await.unwrap();
+            assert_eq!(on.names(), "builder, office");
+            assert_eq!(
+                on.linked[0].worker.as_ref().map(|w| w.name.as_str()),
+                Some("builder")
+            );
+            let skipped: Vec<&str> = on
+                .skipped
+                .iter()
+                .map(|s| s.split(':').next().unwrap())
+                .collect();
+            assert_eq!(
+                skipped,
+                [
+                    "'desk' isn't a digital worker of yours, and isn't connected",
+                    "laptop runs a Proofkin release that doesn't link a new repository for you",
+                    "kiosk"
+                ]
+            );
+            assert_eq!(requests(dir).as_array().unwrap().len(), 2);
+            for linked in [&builder, &office] {
+                let repos = RepoStore::load(&linked.repos_path()).unwrap();
+                assert_eq!(
+                    repos.get("shop").unwrap().slug,
+                    "octo/shop",
+                    "{}",
+                    linked.name
+                );
+                let share = linked.shares().unwrap().get("shop").cloned().unwrap();
+                assert!(share.pull_requests, "{}", linked.name);
+                let trust = linked.trust().unwrap();
+                let me = trust.get(&owner_id).unwrap();
+                assert!(me.shares.iter().any(|s| s == "shop"), "{}", linked.name);
+            }
+            let trust = builder.trust().unwrap();
+            assert_eq!(trust.get(&owner_id).unwrap().access, Access::Full);
         },
     );
 }

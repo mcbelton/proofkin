@@ -9,7 +9,10 @@
 //!
 //! A new repository can also go to a worker: a digital worker of the owner's
 //! ([`create_for_worker`]), or a connected worker that isn't one ([`create_on_peer`]), which
-//! its own agent links when the owner's agent asks it ([`link_for_peer`]).
+//! its own agent links when the owner's agent asks it ([`link_for_peer`]). [`anywhere`] picks
+//! between them for any worker or squad, and says why one can't have it.
+
+pub mod anywhere;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -629,27 +632,7 @@ async fn plan_on(
         files.push("design/, review/ and ready/ (the design starter)".to_owned());
     }
     let visibility = if new.private { "private" } else { "public" };
-    let mut summary = format!(
-        "Create the {visibility} repository {slug} on {host}, owned by {owner}, from the {} \
-         starter",
-        new.starter.label()
-    );
-    if let Some(key) = &license {
-        summary.push_str(&format!(" with the {key} license"));
-    }
-    if new.spec {
-        summary.push_str(", with the spec and design starters");
-    }
-    summary.push_str(&format!(", and link it as folder {folder} on {on}"));
-    if checks.is_empty() {
-        summary.push_str(" (no checks).");
-    } else {
-        summary.push_str(&format!(
-            " with checks {}.",
-            checks.keys().cloned().collect::<Vec<_>>().join(" and ")
-        ));
-    }
-    Ok(Planned {
+    let mut planned = Planned {
         slug,
         owner,
         name,
@@ -664,10 +647,42 @@ async fn plan_on(
         folder,
         checks,
         files,
-        summary,
+        summary: String::new(),
         license_text,
         login,
-    })
+    };
+    planned.summary = planned.summary_on(on);
+    Ok(planned)
+}
+
+impl Planned {
+    /// All of it in a sentence, linked on `on` (a worker's name, or several).
+    pub fn summary_on(&self, on: &str) -> String {
+        let mut summary = format!(
+            "Create the {} repository {} on {}, owned by {}, from the {} starter",
+            self.visibility, self.slug, self.host, self.owner, self.starter_label
+        );
+        if let Some(key) = &self.license {
+            summary.push_str(&format!(" with the {key} license"));
+        }
+        if self.spec {
+            summary.push_str(", with the spec and design starters");
+        }
+        summary.push_str(&format!(", and link it as folder {} on {on}", self.folder));
+        if self.checks.is_empty() {
+            summary.push_str(" (no checks).");
+        } else {
+            summary.push_str(&format!(
+                " with checks {}.",
+                self.checks
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ));
+        }
+        summary
+    }
 }
 
 /// GitHub's license text with its year and holder filled in.
@@ -846,6 +861,39 @@ pub async fn create_for_worker(
     }
     let made = create(&profile, new, Access::Full, Some(owner_id)).await?;
     Ok((profile, made))
+}
+
+/// Links `made`, a repository already made on GitHub on `host` for another worker, on
+/// `owner_id`'s digital worker `worker` too, as [`create_for_worker`] links one: as folder
+/// `made.folder` with its starter's checks, taking pull request steps, with full access for
+/// the owner.
+pub async fn link_for_worker(
+    worker: &Profile,
+    owner_id: EndpointId,
+    host: &str,
+    made: &Made,
+) -> Result<()> {
+    if crate::workers::folders(worker).contains(&made.folder) {
+        bail!(
+            "{} already shares a folder '{}': pick another name",
+            worker.name,
+            made.folder
+        );
+    }
+    let creds = worker.github()?;
+    let (repo, _) = crate::github::link_url(
+        worker,
+        &creds,
+        &creds.url(&made.slug),
+        host,
+        &made.slug,
+        Some(&made.folder),
+        Access::Full,
+        made.starter.checks(),
+    )
+    .await
+    .with_context(|| format!("{} couldn't clone {}", worker.name, made.slug))?;
+    hand_to_owner(worker, &repo.name, owner_id)
 }
 
 /// What the owner's agent asks a connected worker that isn't a digital worker of theirs to

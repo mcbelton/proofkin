@@ -26875,6 +26875,65 @@ fn an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// New from an idea's Peer or squad offers the connected peers that run coding tasks and the
+/// squads with such a member, marking paused and offline ones and never picking one of them by
+/// default; it leaves out Microsoft 365 workers (m365-reader, ux-m365), peers that run no tasks
+/// or share nothing they may edit, and squads of only those. Reviewers come only from the
+/// existing squads that can review (qa only when it exists), and with none, the field says how
+/// to make one and Start refuses inline (tests/idea_peers.test.cjs, run in node).
+#[test]
+fn an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_peers.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1688: New from an idea says why a choice can't work next to its field as soon as it is
+/// made, in the agent's words (`POST /api/ideas/check`): a folder you may only read, a squad
+/// with no connected member that can do the work, a reviewers squad that no longer exists, a
+/// worker that can't have the new repository, and checks the place doesn't offer. Start runs
+/// the same check and stops on what blocks before asking for anything; checks don't block. A
+/// check's answer that comes after a later one is dropped (tests/idea_check.test.cjs, run in
+/// node).
+#[test]
+fn an_ideas_impossible_choice_is_flagged_before_start() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_check.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1688: New from an idea's Next previews the three stages before anything runs: each stage's
+/// plans and their steps, where each step runs and its checks, its model runs and about how
+/// long it takes where recent runs show it (`POST /api/ideas/preview` only: no flow, run or
+/// repository is asked for). The first stage's plan is edited there and checked like any other
+/// plan; Start stops on its errors, sends it as edited, and Back keeps the edit while the
+/// choices give the same plan (tests/idea_preview.test.cjs, run in node).
+#[test]
+fn an_ideas_stages_and_plans_are_previewed_before_anything_runs() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_preview.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// #1401: every message box a model answers takes images with its message. Attach image, a
 /// paste and a drop each add a thumbnail, Remove takes it out, and a file the agent would refuse
 /// (not a PNG, JPEG, GIF or WebP image by its content, over 5 MB, or a sixth) is refused before

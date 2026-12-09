@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-PREVIEW-BEFORE-START",
+      "area": "from an idea",
+      "claim": "Next in New from an idea previews the three stages before Start: each stage's plans as Start builds them and their steps, where each step runs and its checks, each stage's model runs and, where recent flows' runs show it, about how long it takes. Building the preview starts nothing: no plan, no flow, no approval, no file, so no run, repository or issue.",
+      "tests": [
+        "lib::idea::preview::building_an_ideas_preview_lists_its_stages_and_plans_and_starts_nothing",
+        "ui::an_ideas_stages_and_plans_are_previewed_before_anything_runs"
+      ]
+    },
+    {
+      "id": "IDEA-PREVIEW-FIRST-PLAN-EDITED",
+      "area": "from an idea",
+      "claim": "The first stage's plan can be edited in New from an idea's preview: it is checked like any other plan, Start stops on its errors, and Start runs it as edited on the stage's first attempt; doing the stage again plans it from the playbook with the owner's note. Back keeps the edit while the choices give the same plan.",
+      "tests": [
+        "lib::idea::preview::start_runs_the_first_stages_plan_as_edited_in_the_preview",
+        "ui::an_ideas_stages_and_plans_are_previewed_before_anything_runs"
+      ]
+    }
+  ]
+}

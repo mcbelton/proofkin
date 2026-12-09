@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-IMPOSSIBLE-CHOICE-FLAGGED",
+      "area": "from an idea",
+      "claim": "New from an idea says why a choice can't work next to its field as soon as it is made, in the agent's words: a peer that isn't connected (unless its steps wait for it) or runs no coding tasks, a squad that doesn't exist or has no connected member that can do the work, a folder no connected member may work in, a worker that can't have the new repository (the new repository's check), a reviewers squad that no longer exists, and the implementation's checks the folder or starter doesn't offer.",
+      "tests": [
+        "ui::an_ideas_impossible_choice_is_flagged_before_start",
+        "lib::ui::idea_check::an_impossible_choice_is_flagged_with_why_before_start"
+      ]
+    },
+    {
+      "id": "IDEA-START-RUNS-THE-SAME-CHECK",
+      "area": "from an idea",
+      "claim": "Start in New from an idea runs the same check as each choice, and stops on a choice that can't work before it asks for anything, saying why inline and focusing the field; the agent's POST /api/ideas refuses for the same reasons before it makes anything. Checks the place doesn't offer are said but don't stop Start, since they can be added before the implementation runs them.",
+      "tests": [
+        "ui::an_ideas_impossible_choice_is_flagged_before_start",
+        "lib::ui::idea_check::an_impossible_choice_is_flagged_with_why_before_start"
+      ]
+    }
+  ]
+}

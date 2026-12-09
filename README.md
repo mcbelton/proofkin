@@ -6553,10 +6553,16 @@ playbooks as plans, and waits for your approval before the next one starts:
 3. **Readiness and the implementation plan**: [readiness.plan](playbooks/readiness.plan),
    then [implement-spec.plan](playbooks/implement-spec.plan) once readiness passes.
 
+[docs/from-an-idea.md](docs/from-an-idea.md) walks through it in order, from the problem to
+the last stage's approval.
+
 You write the idea (the problem it solves, its users and its constraints; its first sentence
 names the flow), with any [images](#images-in-a-message) of the problem (kept with the flow,
-given to the steps that plan from it, never posted to the tracker), then pick the peer that
-does the work and where the work goes:
+given to the steps that plan from it, never posted to the tracker), then pick the peer or
+squad that does the work and where the work goes. The dialog offers the connected peers that
+run coding tasks and the squads (such as `#devboxes`) with one, marking paused and offline
+ones and never picking one of them for you; Microsoft 365 workers, which don't run coding
+steps, aren't offered. A squad's members that share the folder do its steps:
 
 - **A folder the peer shares.** The flow's plans run there.
 - **A new repository.** A GitHub repository is made with your account, as
@@ -6579,17 +6585,61 @@ does the work and where the work goes:
     access its allowlist gives you (no more, and read-only if your account can only read
     it), and the spec starts. If the worker can't clone it, the repository stays on GitHub
     and you're told how to link it on the worker's agent.
+  - On a squad, such as `#devboxes` (`proofkin idea new --peer '#devboxes' --new-repo
+    NAME`, or the squad in the dialog): it is made once and linked on each member that
+    can have it, as above, so the squad's steps run there. You're told why each other member
+    doesn't get it. The spec starts once one of them shares the folder.
 
+  `proofkin idea new --new-repo` asks the running web UI what it would make, so it works for
+  any of these.
   If the starter has no `test` or `lint` check the flow needs (the empty starter has none),
-  you're told to add it before the implementation runs. Under the repository's name, the
-  dialog says when the peer you picked doesn't link a new repository for you.
+  you're told to add it before the implementation runs.
 
-Under **Reviewers and checks** you can name the squad that reviews the implementation
-(default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
-asked to build the idea, and you are the approver of their approval steps.
+As soon as you pick a peer or squad, a folder, a new repository's worker, name, starter or
+owner, the reviewers or the checks, the dialog asks the agent whether the choice can work,
+and says why not next to its field, in the agent's words:
+
+- a peer that isn't connected (unless it is paused by you or one of your digital workers,
+  whose steps wait for it), or runs no coding tasks;
+- a squad that doesn't exist, or has no connected member that runs coding tasks;
+- a folder the peer doesn't share with you, or that you may only read (for a squad: no
+  connected member may work in it);
+- a worker or squad that can't have the new repository: not connected, its agent too old,
+  it doesn't let you control it, it isn't signed in to GitHub, or the name is taken (the
+  name is checked once you've typed it);
+- a reviewers squad that no longer exists;
+- the implementation's checks the folder or starter doesn't offer, or that need more access
+  than you have there. These don't stop Start: add them before the implementation runs.
+
+**Start** runs the same check first, and stops at the first field that can't work, saying
+why; `POST /api/ideas` (and so `proofkin idea new`) refuses for the same reasons before it
+makes anything. `POST /api/ideas/check` takes the dialog's choices and answers `problems`,
+the reason for each field (`peer`, `folder`, `repo`, `reviewers`, `checks`), and
+`blocking`, the first that stops Start.
+
+Under **Reviewers and checks** you pick the squad that reviews the implementation, one of
+yours that can (when none can, the dialog says how to make one; `proofkin idea new` without
+`--reviewers` takes `qa` if you have it, else `#any`), and name the folder's checks it runs
+(defaults `test` and `lint`). The plans are asked to build the idea, and you are the approver
+of their approval steps.
+
+**Next** previews what Start runs before anything does: the three stages, each stage's plans
+(built as Start builds them) and their steps, where each step runs (`@peer:folder`,
+`#squad:folder`, or who signs it off) and its checks, how many model runs each stage makes
+(and at most, when steps try again while their checks fail), and, once recent flows' runs
+show it, about how long each stage takes (the middle of each playbook's last five passed
+runs). Building the preview makes no flow, run, repository or issue. The first stage's plan
+can be edited there: it is checked like any other plan (the plan editor's check; with a new
+repository, its folder isn't missing yet), the stages show it, and Start runs it as you left
+it on the stage's first attempt (doing the stage again plans it from the playbook, with your
+note). Start stops on its errors, and `POST /api/ideas` refuses them too. **Back** goes to
+the choices, keeping your edit while they give the same plan. `POST /api/ideas/preview`
+takes the dialog's choices, with `plan` for an edited first plan, and answers `preview` (its
+`stages`, each with `plans`, `model_runs`, `most_model_runs` and `took`) and `check`.
 
 **In Git.** When the folder takes pull request steps, each stage's plans end with a pull
-request step that lands the stage's work in the folder, so its history is in Git. If the
+request step that lands the stage's work in the folder, so its history is in Git. The stage
+waits while its pull request is open, and asks for your approval once it is merged. If the
 folder doesn't take them, the work stays on the plans' branches and the approval request
 says so.
 
@@ -6619,7 +6669,7 @@ started again, and an open approval is asked again as the same request.
 
 ```powershell
 proofkin idea new --problem "Shoppers can't find their past orders." --users "Web shoppers" `
-  --peer alice --folder app --profile boss          # or --new-repo orders for a digital worker
+  --peer alice --folder app --profile boss          # or --new-repo orders, on any worker or squad
 proofkin idea new --problem "Shoppers can't find their past orders." --peer builder `
   --new-repo orders --starter node --public --owner acme --profile boss   # asks first; --yes skips
 proofkin idea list --profile boss
@@ -10764,6 +10814,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))
+- [docs/from-an-idea.md](docs/from-an-idea.md): New from an idea, step by step: the peer or squad and where the work goes, a new repository on any worker, reviewers from your squads, choices flagged as they're made, the preview and stage 1's plan, then each stage's pull request and approval
 - [scripts/p2p.ps1](scripts/p2p.ps1): doctor / build / test / demo / live-test helper
 - [scripts/live_test.py](scripts/live_test.py): live internet test: 4 agents found by key, allowlist, 2 accounts, real Copilot
 - [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)
