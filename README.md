@@ -6436,6 +6436,30 @@ ends, what still waits gets a minute more at most; then the problems name the st
 have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
 allow them before the run ended*).
 
+When GitHub answers and refuses the issues a tracked run makes for their assignee, label or
+type, they are made at once without it: without your account as assignee, or without their
+label and type (GitHub refusing either one drops both). A refused label and type are in the
+run's problems, with GitHub's reason (*the issues have no label `task` or type: GitHub
+refused them: …*); an issue GitHub won't assign to your account is made unassigned, and the
+problems don't say so. A step issue GitHub refuses for anything else is left out (*step ui
+has no issue: GitHub refused it: …*).
+
+A request GitHub doesn't answer isn't a refusal (#1658): the GitHub CLI can't reach GitHub
+(a TLS handshake timeout), no answer comes within a minute, or GitHub fails the whole
+request (an HTTP 502, *Something went wrong while executing your query*) without saying
+what it made, or answers an issue with no more than that. GitHub may have made some of the
+issues all the same, so they aren't asked for again without their assignee, label or type.
+The run looks for the step issues it made (each has the step's marker and names the run)
+among the sub-issues of the issues it asked for them under: its issue, and the one
+continuing it once it was full. It takes them as those steps' issues and makes only the
+missing ones, with the assignee, label and type they would have had, so no step gets two
+issues. When GitHub doesn't answer that look or those issues either, or the pacer holds them
+back, they wait like the ones above: once the pacer lets them, and at least a minute later
+when GitHub didn't answer, the run looks for them again before it makes them. Only then do
+the run's problems mention it (*GitHub didn't answer while making the steps' issues (the
+GitHub CLI failed: …); 2 step issues will be created later*, then *were created later*),
+and they name the steps still without an issue when the run ends, as above.
+
 Without the `project` scope tracking keeps to the issues (the `repo` scope is enough) and
 says how to grant it. Tracking never fails or holds up a plan: it runs beside it, and what
 goes wrong is reported with the run. The issues get the steps' own words and results

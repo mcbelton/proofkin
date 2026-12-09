@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "TRK-STEP-ISSUES-ONCE-1658",
+      "area": "tracking",
+      "claim": "A step never gets two issues when GitHub fails a request for issues it carried out in part (issue #1658). The tracker makes issues without the account as assignee, or without their label and type, only for those GitHub answered and refused with an error of their own: a refused assignee still makes the run's issue and its step issues at once, unassigned, with their label and type, once each, and nothing waits; and when GitHub then doesn't answer the request for them unassigned, they are made unassigned with their label and type, and the run's problems don't say they have none. A transport error (the GitHub CLI's TLS handshake timeout), no answer in time, an error for the whole request, or an issue's own error saying only that GitHub failed (Something went wrong while executing your query) is no refusal: the request isn't sent again blind, with or without the assignee, labels or type. Before the run makes any of those step issues again, it looks for those it made (the step's marker and the run named in their text) among the sub-issues of every issue it asked for them under (its issue, and the one continuing it once it was full), tracks them from the start where they are, and makes only the missing ones at once, with the assignee, label and type they would have had. When GitHub doesn't answer that look, or the missing ones again, they wait like those GitHub's limit held back, and a minute later the run looks again, under those issues too, before it makes the missing ones, once each; when the account's pacer holds the missing ones back, they are made once its turn comes, after the run looks again. The run's problems then say \"GitHub didn't answer while making the steps' issues (why); N step issues will be created later\", then \"... were created later\", never that GitHub's limit was reached or that a label or type was refused. Each issue found or made late is blocked by the issues of the steps it runs after.",
+      "tests": [
+        "lib::tracker::issues::a_request_that_made_some_step_issues_then_failed_doesnt_make_them_twice",
+        "lib::tracker::issues::step_issues_github_didnt_answer_for_are_made_once_later_as_they_would_have_been",
+        "lib::tracker::issues::step_issues_the_pacer_holds_back_after_github_didnt_answer_say_it_didnt_answer",
+        "lib::tracker::issues::issues_github_refuses_the_assignee_of_are_made_unassigned_at_once",
+        "lib::tracker::issues::step_issues_github_made_but_said_it_failed_for_are_found_not_made_again",
+        "lib::tracker::issues::step_issues_github_didnt_answer_for_are_looked_for_under_every_parent"
+      ]
+    }
+  ]
+}

@@ -110,6 +110,12 @@ impl Reply {
             .unwrap_or_else(|| "GitHub didn't say why".to_owned())
     }
 
+    /// Whether GitHub answered the field with alias `alias` with an error of its own (one whose
+    /// path names it), rather than errors for the whole request or none.
+    pub(super) fn own_error(&self, alias: &str) -> bool {
+        self.errors.iter().any(|e| e.names(alias))
+    }
+
     /// The secondary rate limit GitHub refused the field with alias `alias` for, and how
     /// long it asked to wait: the field's error says so, or it has no error and no data
     /// while another error (another field's, or the request's) says so. In a batch GitHub
