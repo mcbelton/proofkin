@@ -14,6 +14,9 @@
 //! once a step has a commit or a pull request, what they change replaces that guess (#1171).
 //! A wait for one of a running plan's open pull requests settles the files it changes, and an
 //! overlap only through such pull requests offers to wait for them before the plan (#1582).
+//! Plan conventions with `wait: overlapping` add those `wait:` lines themselves, but for an
+//! overlap only in their shared docs, or with a plan that hasn't started (#1593: see
+//! [`super::conventions::Linked::overlap_waits`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -645,6 +648,23 @@ impl PlanFiles {
         for file in files {
             self.files.insert(file.clone());
             self.sure.insert(file.clone());
+        }
+    }
+
+    /// These files but those `left_out` says, such as the shared docs of plan conventions,
+    /// which hold no plan (#1593).
+    pub fn without_files(&self, left_out: impl Fn(&str) -> bool) -> Self {
+        let kept = |files: &BTreeSet<String>| -> BTreeSet<String> {
+            files
+                .iter()
+                .filter(|file| !left_out(file))
+                .cloned()
+                .collect()
+        };
+        Self {
+            files: kept(&self.files),
+            sure: kept(&self.sure),
+            named: kept(&self.named),
         }
     }
 

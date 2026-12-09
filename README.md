@@ -2461,7 +2461,9 @@ after it**:
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
   or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
   it has already).
-- It is a warning only: plans that overlap both run side by side.
+- It is a warning only: plans that overlap both run side by side, unless one waits for the
+  other. A repository's [plan conventions](#drafting-a-plan-with-a-model) can add those
+  waits (`wait: overlapping`).
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
 `blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
@@ -2985,6 +2987,17 @@ them from your linked repositories' clones and applies them to every plan for th
 so a goal needs no conventions note. The plan check warns, without refusing it, where a plan
 you write by hand departs from them, naming the convention
 ([docs/plan-conventions.md](docs/plan-conventions.md)).
+
+With `wait: overlapping`, a drafted plan waits for the plans running here that have started
+and the open pull requests that change the same files. An overlap only in the repository's
+shared docs makes no plan wait: README.md and CHANGELOG.md, or those the conventions'
+`shared:` line names as `CODEOWNERS` patterns, such as `shared: README.md, docs/**`. If the
+pull requests then conflict there, the later one's
+[pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) updates its
+branch and resolves the conflict. Nor does a plan that hasn't started make another wait:
+when it is about to start, the same check makes it wait for the overlapping plans that
+started before it, so whichever starts first goes first. The plan check shows both kinds of
+overlap as notes, with no fix to wait for them.
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
