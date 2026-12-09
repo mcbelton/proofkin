@@ -311,7 +311,8 @@ mod tests {
             minutes(10) + OFF,
             minutes(120),
         ));
-        let work = unless_stopped(work, stopped);
+        // Not a pull request step: no round in progress to hand on (#1600).
+        let work = unless_stopped(work, stopped, None);
         let pauses = RunPauses::default();
         let on_w1 = tokio::spawn(within_pauses(
             first.clone(),
