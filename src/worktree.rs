@@ -11,6 +11,7 @@ use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use anyhow::{Context, Result, bail};
@@ -70,9 +71,38 @@ pub struct Worktree {
     /// What to commit what is left with if the worktree goes before its work was committed
     /// (see [`Worktree::keep_unfinished`]).
     unfinished: Option<String>,
+    /// Where it hands on what is left, as a patch, if asked before it goes (see
+    /// [`Worktree::hand_on`]).
+    handover: Option<Arc<Handover>>,
     /// Who its commits are by (see [`Worktree::commit_as_owner`]); None: the owner's git
     /// identity, read when it commits.
     identity: Option<CommitIdentity>,
+}
+
+/// What a worktree hands on as it goes, when asked to before (see [`Worktree::hand_on`]):
+/// what is left in it, as a patch from its base. A pull request step's review or CI-fix round
+/// hands its work on so when its requester moves the step to another peer (#1600).
+#[derive(Debug, Default)]
+pub struct Handover {
+    asked: AtomicBool,
+    left: StdMutex<Option<String>>,
+}
+
+impl Handover {
+    /// Asks the worktree for what is left in it once it goes.
+    pub fn ask(&self) {
+        self.asked.store(true, Ordering::SeqCst);
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// What the worktree left, once it went: none if it wasn't asked, changed nothing, or
+    /// left more than [`MAX_PATCH_BYTES`].
+    pub fn take(&self) -> Option<String> {
+        self.left.lock().unwrap().take()
+    }
 }
 
 /// How [`Worktree::apply`] applied a patch: as it was, or, when the repository had moved on
@@ -611,6 +641,7 @@ impl Worktree {
             slot,
             keep_caches: true,
             unfinished: None,
+            handover: None,
             identity: None,
         };
         wt.restore_caches().await?;
@@ -731,6 +762,7 @@ impl Worktree {
             slot,
             keep_caches,
             unfinished: None,
+            handover: None,
             identity: None,
         })
     }
@@ -1301,6 +1333,14 @@ impl Worktree {
         self.unfinished = Some(message);
     }
 
+    /// Has the worktree hand on what is left in it to `to`, as a patch from its base, if `to`
+    /// was asked for it ([`Handover::ask`]) by the time the worktree goes: a pull request
+    /// round's work, when its step moves to another peer while the round runs (#1600). Build
+    /// and tool caches stay out, as in [`Worktree::commit`].
+    pub(crate) fn hand_on(&mut self, to: Arc<Handover>) {
+        self.handover = Some(to);
+    }
+
     /// Applies `patch` to the worktree's files. Refused if it would create a symlink
     /// or write any file a task's model may not write (credentials, git hooks and
     /// config, editor tasks, agent settings), so a peer can't plant them by patch.
@@ -1725,6 +1765,20 @@ impl Worktree {
         Ok(Some(commit.trim().to_owned()))
     }
 
+    /// What is left in the worktree but build and tool caches, as a binary patch from its base
+    /// (see [`Worktree::hand_on`]): None if nothing is, or it is larger than
+    /// [`MAX_PATCH_BYTES`]. It blocks.
+    fn left_patch(&self) -> Result<Option<String>> {
+        git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
+        unstage_caches(&self.path, &self.hooks, None)?;
+        let patch = git_blocking(
+            &self.path,
+            &self.hooks,
+            &["diff", "--cached", "--binary", &self.base],
+        )?;
+        Ok((!patch.is_empty() && patch.len() <= MAX_PATCH_BYTES).then_some(patch))
+    }
+
     /// Attaches `text` to `commit` as a note under [`NOTES_REF`].
     pub async fn note(&self, commit: &str, text: &str) -> Result<()> {
         self.note_under(NOTES_REF, commit, text).await
@@ -1863,8 +1917,18 @@ pub(crate) async fn read_note_under(
 }
 
 impl Drop for Worktree {
-    /// Commits what is left if asked, puts the slot's caches aside, then removes the worktree.
+    /// Hands on or commits what is left if asked, puts the slot's caches aside, then removes
+    /// the worktree.
     fn drop(&mut self) {
+        if let Some(to) = self.handover.take().filter(|to| to.asked()) {
+            match self.left_patch() {
+                Ok(left) => *to.left.lock().unwrap() = left,
+                Err(error) => eprintln!(
+                    "could not hand on what is left in {}: {error:#}",
+                    self.path.display()
+                ),
+            }
+        }
         if let Some(message) = self.unfinished.take() {
             let _ = self.commit_left(&message);
         }
@@ -2724,6 +2788,7 @@ pub(crate) mod tests {
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         };
         let mut run = crate::runs::RunRecord::for_task(
             "boss",

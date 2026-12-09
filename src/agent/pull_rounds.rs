@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 
+use super::moved_rounds::{Answer, Handed};
 use super::tasks::with_task_notes;
 use super::{Inner, workspace};
 use crate::authorship;
@@ -14,7 +15,7 @@ use crate::evidence::{
     GitCommit, retry_prompt_with_ci, run_check_baseline,
 };
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
-use crate::llm::{Access, ActivityReporter, LlmTask, Provider, TaskContext};
+use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::CiRerun;
 use crate::pulls::maintenance::{
@@ -1045,6 +1046,20 @@ impl Inner {
                     Some(commit) => Self::ci_failure_caused(&wt, commit, &log.text).await,
                     None => None,
                 };
+                // It hands on its work if the step moves while it runs, and goes on with the
+                // work the peer it moved from handed on for it (#1600).
+                let handed = self
+                    .carry_round(
+                        id,
+                        task_id,
+                        opened,
+                        round,
+                        &mut wt,
+                        &tip.commit,
+                        Some(job.as_str()),
+                        Vec::new(),
+                    )
+                    .await;
                 let fixed = self
                     .run_pull_task(
                         id,
@@ -1057,6 +1072,7 @@ impl Inner {
                         signed,
                         retry,
                         pulls.maintenance_check_timeout(),
+                        handed,
                     )
                     .await
                     .map_err(WorkFailed::hold)?;
@@ -1557,6 +1573,7 @@ impl Inner {
                         signed,
                         retry,
                         pulls.maintenance_check_timeout(),
+                        None,
                     )
                     .await?;
                 merge_message = authorship::with_trailers(&subject, &resolution.ai);
@@ -1593,6 +1610,7 @@ impl Inner {
                             signed,
                             retry,
                             pulls.maintenance_check_timeout(),
+                            None,
                         )
                         .await;
                     let fixed = match fix {
@@ -2083,6 +2101,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         Ok((access, active))
     }
 
+    /// Runs a pull request round's model and checks in `wt` (see [`PullTask`]): its checked
+    /// work, or why it has none. A review or CI-fix round goes on with what `handed` says the
+    /// peer its step moved from handed on for it (#1600), applied in `wt` already: its checks
+    /// run on that model's answer first, without running the model, or, when that model hadn't
+    /// finished, this round's model goes on from what it changed. The round records its own
+    /// model's answer while its checks run, for a move meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_pull_task(
         &self,
@@ -2096,6 +2120,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         signed: &Evidence,
         retry: &mut RetryRound,
         check_timeout: Duration,
+        handed: Option<Handed>,
     ) -> Result<VerifiedPullTask> {
         let executor = self
             .executor
@@ -2274,8 +2299,32 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
         }
+        // The work the peer the step moved from handed on for this round (#1600): without its
+        // model's answer, this round's model goes on from what it changed.
+        let mut handed = handed;
+        let handed_from = handed.as_ref().map(|handed| handed.from.clone());
+        if let Some(Handed {
+            from,
+            answer: None,
+            changes,
+        }) = &handed
+        {
+            let why = format!(
+                "the step moved here from {from}, which stopped this round while its model \
+                 worked; what it had changed is applied in your folder"
+            );
+            task.prompt =
+                crate::evidence::resume_prompt(&asked, &why, changes.as_deref(), &[], &[]);
+        }
+        // Where a review round or CI fix records its model's answer, for a move (#1600).
+        let here = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_))
+            .then(|| self.pull_asks(id, task_id))
+            .flatten();
         let work = async {
             for used in first..=attempts {
+                if let Some(here) = &here {
+                    here.round_answered(None);
+                }
                 let progress = Progress {
                     attempt: Some(used),
                     attempts: Some(attempts),
@@ -2284,69 +2333,93 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         format!("{round} · attempt {used} of {attempts}: the model is {action}"),
                     )
                 };
-                self.send_progress(id, task_id, progress.clone());
-                let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
-                let ran = if let Some(activity) = &activity {
-                    activity
-                        .during(
-                            executor.execute_with_activity(&task, &ctx, Some(activity)),
-                            |activity| {
-                                self.send_progress(
-                                    id,
-                                    task_id,
-                                    Progress {
-                                        activity: Some(activity),
-                                        ..progress.clone()
-                                    },
-                                );
-                            },
-                        )
-                        .await
+                let answered = handed.as_mut().and_then(|handed| {
+                    let answer = handed.answer.take()?;
+                    Some((handed.from.clone(), answer))
+                });
+                let (ran, by) = if let Some((from, answer)) = answered {
+                    // Its checks run again on the work handed on, without the model.
+                    self.send_progress(
+                        id,
+                        task_id,
+                        Progress {
+                            text: format!(
+                                "{round} · attempt {used} of {attempts}: checking the work {from} \
+                                 handed on, without running the model again"
+                            ),
+                            ..progress.clone()
+                        },
+                    );
+                    let by = answer.provider.unwrap_or(provider);
+                    (Ran::new(answer.output, answer.model), by)
                 } else {
-                    executor.execute(&task, &ctx).await
-                };
-                let ran = match ran {
-                    Ok(ran) => ran,
-                    Err(error)
-                        if error.is::<crate::llm::ModelTimeout>()
-                            || error.is::<tokio::time::error::Elapsed>() =>
-                    {
-                        return Err(MachineStop(format!("the model timed out: {error:#}")).into());
-                    }
-                    Err(error) if used < attempts => {
-                        retry.failures.push(MODEL_UNFINISHED.to_owned());
-                        let changes = if activity.is_some() {
-                            match wt.diff_stat().await {
-                                Ok(stat) => Some(stat),
-                                Err(error) => {
-                                    eprintln!(
-                                        "{}: could not summarize the worktree for task {task_id}: {error:#}",
-                                        self.name
+                    self.send_progress(id, task_id, progress.clone());
+                    let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
+                    let ran = if let Some(activity) = &activity {
+                        activity
+                            .during(
+                                executor.execute_with_activity(&task, &ctx, Some(activity)),
+                                |activity| {
+                                    self.send_progress(
+                                        id,
+                                        task_id,
+                                        Progress {
+                                            activity: Some(activity),
+                                            ..progress.clone()
+                                        },
                                     );
-                                    None
+                                },
+                            )
+                            .await
+                    } else {
+                        executor.execute(&task, &ctx).await
+                    };
+                    let ran = match ran {
+                        Ok(ran) => ran,
+                        Err(error)
+                            if error.is::<crate::llm::ModelTimeout>()
+                                || error.is::<tokio::time::error::Elapsed>() =>
+                        {
+                            return Err(
+                                MachineStop(format!("the model timed out: {error:#}")).into()
+                            );
+                        }
+                        Err(error) if used < attempts => {
+                            retry.failures.push(MODEL_UNFINISHED.to_owned());
+                            let changes = if activity.is_some() {
+                                match wt.diff_stat().await {
+                                    Ok(stat) => Some(stat),
+                                    Err(error) => {
+                                        eprintln!(
+                                            "{}: could not summarize the worktree for task {task_id}: {error:#}",
+                                            self.name
+                                        );
+                                        None
+                                    }
                                 }
-                            }
-                        } else {
-                            None
-                        };
-                        let (checks, notes) = activity
-                            .as_ref()
-                            .map_or_else(Default::default, ActivityReporter::handoff);
-                        task.prompt = crate::evidence::resume_prompt(
-                            &asked,
-                            &format!("{error:#}"),
-                            changes.as_deref(),
-                            &checks,
-                            &notes,
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        retry.failures.push(MODEL_UNFINISHED.to_owned());
-                        return Err(error);
-                    }
+                            } else {
+                                None
+                            };
+                            let (checks, notes) = activity
+                                .as_ref()
+                                .map_or_else(Default::default, ActivityReporter::handoff);
+                            task.prompt = crate::evidence::resume_prompt(
+                                &asked,
+                                &format!("{error:#}"),
+                                changes.as_deref(),
+                                &checks,
+                                &notes,
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            retry.failures.push(MODEL_UNFINISHED.to_owned());
+                            return Err(error);
+                        }
+                    };
+                    (ran, provider)
                 };
-                let ai = authorship::ai_trailers(provider, ran.model.as_deref());
+                let ai = authorship::ai_trailers(by, ran.model.as_deref());
                 let staged = work.stage(wt, &workspace).await?;
                 let changed = staged.changed;
                 if !staged.markers.is_empty() {
@@ -2405,6 +2478,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         return Err(error);
                     }
                 };
+                // Its checks run on this answer: a move meanwhile hands it on (#1600).
+                if let Some(here) = &here {
+                    here.round_answered(Some(Answer {
+                        output: ran.output.clone(),
+                        model: ran.model.clone(),
+                        provider: Some(by),
+                    }));
+                }
                 let mut tree = wt.resolution_tree().await?;
                 let mut results = Vec::new();
                 if let Some(deps) = &deps {
@@ -2553,10 +2634,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     bail!("the checks changed the {label}");
                 }
                 let model = ran.model.map_or_else(
-                    || format!("{provider} (model not reported)"),
-                    |model| format!("{} ({provider})", conflicts_named(&[model])),
+                    || format!("{by} (model not reported)"),
+                    |model| format!("{} ({by})", conflicts_named(&[model])),
                 );
                 let mut details = format!("Model: {model}.");
+                if let Some(from) = &handed_from {
+                    details += &format!(
+                        " It went on with the work {from} handed on when the step moved here."
+                    );
+                }
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
                     .iter()
@@ -2618,10 +2704,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use iroh::SecretKey;
 
+    use crate::agent::PullAsks;
     use crate::evidence::CHECK_TIMEOUT;
 
     fn ci_share(ci_checks: &[&str]) -> Share {
@@ -2965,5 +3053,463 @@ mod tests {
         assert_eq!(run, ["fmt", "claims", "clippy"]);
         task.for_pull_request = false;
         assert!(checks_to_run(&task, &share, true).0.is_empty());
+    }
+
+    /// A model that records each task's prompt and what `a.txt` held when it ran, then
+    /// finishes the fix there.
+    #[derive(Default)]
+    struct Finisher {
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Finisher {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let held = std::fs::read_to_string(ctx.workspace.join("a.txt"))?;
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((task.prompt.clone(), held.clone()));
+            std::fs::write(ctx.workspace.join("a.txt"), format!("{held}finished\n"))?;
+            Ok(Ran::new("Reason: finished the fix", None))
+        }
+    }
+
+    /// Issue #1600: a CI fix whose step moved here goes on with what the round on the peer it
+    /// moved from changed and hadn't committed (a file it changed and one it added, not its
+    /// caches), applied in its worktree before its checks run. With that round's model answer,
+    /// its checks run on the work without running the model, and its commit names that model;
+    /// moved again while they run, it hands on that work and answer. Without an answer, its
+    /// model goes on from the applied work, told so. A CI fix of another check leaves it.
+    #[tokio::test]
+    async fn a_ci_fix_moved_here_applies_the_work_handed_on_before_its_checks_run() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let worktree = || Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head);
+        // What the round there changed and hadn't committed, left as its worktree went.
+        let left = Arc::new(crate::worktree::Handover::default());
+        let mut there = worktree().await.unwrap();
+        there.hand_on(Arc::clone(&left));
+        std::fs::write(there.path.join("a.txt"), "one\nhanded\n").unwrap();
+        std::fs::write(there.path.join("b.txt"), "added\n").unwrap();
+        std::fs::create_dir(there.path.join("__pycache__")).unwrap();
+        std::fs::write(there.path.join("__pycache__/a.pyc"), "\0").unwrap();
+        left.ask();
+        drop(there);
+        let patch = left.take().expect("what the round changed");
+        assert!(!patch.contains("__pycache__"), "{patch}");
+        let moved = |check: &str, answer: Option<&str>| crate::pulls::MovedRound {
+            head: head.clone(),
+            check: Some(check.to_owned()),
+            threads: Vec::new(),
+            patch: patch.clone(),
+            answer: answer.map(str::to_owned),
+            model: Some("claude-opus".to_owned()),
+            provider: Some(Provider::Claude),
+        };
+
+        let model = Arc::new(Finisher::default());
+        let mut config = crate::agent::tests::local_peer("w2");
+        config.executor = Some(model.clone());
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let inner = &agent.inner;
+        let requester = SecretKey::generate().public();
+        let asks = Arc::new(PullAsks::default());
+        let url = "https://github.com/acme/app/pull/7";
+        let pull = crate::pulls::retry::PullRef {
+            number: 7,
+            url: url.to_owned(),
+        };
+        let notify = Arc::new(tokio::sync::Notify::new());
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .pulls
+            .insert((requester, 7), (pull, notify, Arc::clone(&asks)));
+        let opened = Opened {
+            number: 7,
+            url: url.to_owned(),
+            state: "OPEN".to_owned(),
+            existed: true,
+            proof: false,
+        };
+        let command = "git grep -q handed -- a.txt";
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        share.checks = [("fixed".to_owned(), command.to_owned())].into();
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        signed.checks = vec![CheckResult {
+            name: "fixed".into(),
+            command: command.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        }];
+        let failed = FailedCheck::named("CI / build");
+        let round = "CI fix 1 of 2";
+        let build = Some("CI / build");
+
+        // A CI fix of another check leaves it for the fix it was handed on for.
+        let handed = moved("CI / build", Some("Reason: fixed the build"));
+        *asks.handed.lock().unwrap() = Some(("w1".to_owned(), handed));
+        let mut wt = worktree().await.unwrap();
+        let lint = Some("CI / lint");
+        let carried = inner
+            .carry_round(&requester, 7, &opened, round, &mut wt, &head, lint, vec![])
+            .await;
+        assert!(carried.is_none());
+        assert!(asks.handed.lock().unwrap().is_some(), "left for its round");
+        drop(wt);
+
+        // With its model's answer: its checks run on the work handed on, without the model.
+        let mut wt = worktree().await.unwrap();
+        let carried = inner
+            .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
+            .await;
+        let work = PullTask::Ci(&failed, "fake CI failure", None, &head);
+        let mut retry = RetryRound::default();
+        let fixed = inner
+            .run_pull_task(
+                &requester,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                work,
+                round,
+                &signed,
+                &mut retry,
+                CHECK_TIMEOUT,
+                carried,
+            )
+            .await
+            .unwrap();
+        assert!(
+            model.seen.lock().unwrap().is_empty(),
+            "the model didn't run"
+        );
+        assert!(
+            fixed.details.contains(
+                "It went on with the work w1 handed on when the step moved here. Checks \
+                 passed: `fixed`."
+            ),
+            "{}",
+            fixed.details
+        );
+        assert_eq!(fixed.ci_reason.as_deref(), Some("fixed the build"));
+        let claude = crate::authorship::ai_trailers(Provider::Claude, Some("claude-opus"));
+        assert_eq!(fixed.ai, claude);
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("b.txt")).unwrap(),
+            "added\n"
+        );
+        // Moved again while its checks run, it hands on that work and the answer.
+        asks.hand_on_round();
+        drop(wt);
+        let again = asks.moved_round().expect("handed on again");
+        assert_eq!(again.answer.as_deref(), Some("Reason: fixed the build"));
+        assert_eq!(
+            (again.head.as_str(), again.check.as_deref(), again.provider),
+            (head.as_str(), build, Some(Provider::Claude))
+        );
+        assert!(
+            again.patch.contains("+handed") && again.patch.contains("+added"),
+            "{}",
+            again.patch
+        );
+
+        // Without an answer: its model goes on from the work handed on, applied before it ran.
+        *asks.handed.lock().unwrap() = Some(("w1".to_owned(), moved("CI / build", None)));
+        let mut wt = worktree().await.unwrap();
+        let carried = inner
+            .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
+            .await;
+        let work = PullTask::Ci(&failed, "fake CI failure", None, &head);
+        let mut retry = RetryRound::default();
+        let fixed = inner
+            .run_pull_task(
+                &requester,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                work,
+                round,
+                &signed,
+                &mut retry,
+                CHECK_TIMEOUT,
+                carried,
+            )
+            .await
+            .unwrap();
+        let seen = model.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].0.contains("the step moved here from w1"),
+            "{}",
+            seen[0].0
+        );
+        assert_eq!(seen[0].1, "one\nhanded\n", "applied before the model ran");
+        assert_eq!(fixed.ci_reason.as_deref(), Some("finished the fix"));
+        drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// What [`Reviser`] answers.
+    const REVISED: &str = r#"[{"thread_id":"PRRT_1","answer":"fixed","reply":"Added the word."}]"#;
+
+    /// A model that does what review thread `PRRT_1` asks, adding "handed" to `a.txt`, and
+    /// answers that it fixed it. It counts its runs.
+    #[derive(Default)]
+    struct Reviser {
+        runs: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Reviser {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(ctx.workspace.join("a.txt"), "one\nhanded\n")?;
+            Ok(Ran::new(REVISED, Some("claude-opus".to_owned())))
+        }
+    }
+
+    /// Issue #1600: a review round its requester stops to move the step while it runs hands
+    /// what it changed and hadn't committed to the peer the step moves to, which applies it
+    /// and runs the round's checks on it rather than starting the round over. On w1, the
+    /// round's model fixed the thread and its slow check runs when the step moves: as a
+    /// `TaskCancel` does, the round is asked to hand on its work, then stopped. w2's round on
+    /// the same head applies that work before its checks run (they pass only with it), and
+    /// answers the thread as w1's model did, without running its own model.
+    #[tokio::test]
+    async fn a_moved_review_round_hands_its_changes_to_the_new_peer_which_checks_them_applied() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let worktree = || Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head);
+        let thread = reviews::HostThread {
+            id: "PRRT_1".to_owned(),
+            path: "a.txt".to_owned(),
+            line: Some(1),
+            comments: vec![reviews::HostComment {
+                id: "C_1".to_owned(),
+                author: Some("alice".to_owned()),
+                body: "Say that it was handed on.".to_owned(),
+            }],
+        };
+        let found = reviews::ReviewThreads::from_host("w", vec![thread], None);
+        let threads: Vec<&ReviewThread> = found.candidates.iter().collect();
+        let key = reviews::review_key(&threads);
+        let requester = SecretKey::generate().public();
+        let url = "https://github.com/acme/app/pull/7";
+        let opened = Opened {
+            number: 7,
+            url: url.to_owned(),
+            state: "OPEN".to_owned(),
+            existed: true,
+            proof: false,
+        };
+        let check = "git grep -q handed -- a.txt";
+        let signer = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
+        signed.checks = vec![CheckResult {
+            name: "handed".into(),
+            command: check.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        }];
+        let round = "review round 1 of 3";
+        // Each peer follows the step's pull request with its own model, and its own command
+        // for the check.
+        let peer = |name: &str| {
+            let model = Arc::new(Reviser::default());
+            let mut config = crate::agent::tests::local_peer(name);
+            config.executor = Some(model.clone());
+            (config, model)
+        };
+        let serve = |agent: &crate::agent::Agent| {
+            let asks = Arc::new(PullAsks::default());
+            let pull = crate::pulls::retry::PullRef {
+                number: 7,
+                url: url.to_owned(),
+            };
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let mut served = agent.inner.served.lock().unwrap();
+            served
+                .pulls
+                .insert((requester, 7), (pull, notify, Arc::clone(&asks)));
+            asks
+        };
+        let share = |command: String| {
+            let mut share = ci_share(&[]);
+            share.path = repo.path().to_owned();
+            share.checks = [("handed".to_owned(), command)].into();
+            share
+        };
+
+        // On w1, the round's model fixed the thread, and its check, slow there, runs.
+        let (config, model1) = peer("w1");
+        let (w1, _events1) = crate::agent::Agent::bind(config).await.unwrap();
+        let asks1 = serve(&w1);
+        let slow = if cfg!(windows) {
+            "powershell -NoProfile -Command Start-Sleep 120"
+        } else {
+            "sleep 120"
+        };
+        let share1 = share(format!("{check} && {slow}"));
+        let mut wt = worktree().await.unwrap();
+        let carried = w1
+            .inner
+            .carry_round(
+                &requester,
+                7,
+                &opened,
+                round,
+                &mut wt,
+                &head,
+                None,
+                key.clone(),
+            )
+            .await;
+        assert!(carried.is_none(), "nothing was handed on to w1");
+        let (inner1, share1, on, signed1) = (&w1.inner, &share1, &threads[..], &signed);
+        // The round's worktree goes when it stops, as a stopped task's does.
+        let running = async move {
+            let mut retry = RetryRound::default();
+            let work = PullTask::Reviews(on);
+            let done = inner1
+                .run_pull_task(
+                    &requester,
+                    7,
+                    Access::Full,
+                    share1,
+                    &wt,
+                    work,
+                    round,
+                    signed1,
+                    &mut retry,
+                    CHECK_TIMEOUT,
+                    None,
+                )
+                .await;
+            done.map(|done| done.details)
+        };
+        let checking = async {
+            while w1
+                .inner
+                .last_progress
+                .lock()
+                .unwrap()
+                .get(&(requester, 7))
+                .is_none_or(|progress| progress.phase != Phase::Checking)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            asks1.hand_on_round();
+        };
+        tokio::select! {
+            ended = running => panic!("w1's round ended before the step moved: {ended:?}"),
+            () = checking => {}
+        }
+        let moved = asks1.moved_round().expect("w1's round hands on its work");
+        assert_eq!(model1.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (moved.head.as_str(), moved.check.as_deref(), &moved.threads),
+            (head.as_str(), None, &key)
+        );
+        assert_eq!(moved.answer.as_deref(), Some(REVISED));
+        assert!(moved.patch.contains("+handed"), "{}", moved.patch);
+
+        // w2 takes the step over with it: its round on the same head applies w1's work, and
+        // its checks pass on that, without its model.
+        let (config, model2) = peer("w2");
+        let (w2, _events2) = crate::agent::Agent::bind(config).await.unwrap();
+        let asks2 = serve(&w2);
+        *asks2.handed.lock().unwrap() = Some(("w1".to_owned(), moved));
+        let mut wt = worktree().await.unwrap();
+        let carried = w2
+            .inner
+            .carry_round(
+                &requester,
+                7,
+                &opened,
+                round,
+                &mut wt,
+                &head,
+                None,
+                key.clone(),
+            )
+            .await;
+        assert!(carried.is_some(), "w2's round goes on with w1's work");
+        let mut retry = RetryRound::default();
+        let done = w2
+            .inner
+            .run_pull_task(
+                &requester,
+                7,
+                Access::Full,
+                &share(check.to_owned()),
+                &wt,
+                PullTask::Reviews(&threads),
+                round,
+                &signed,
+                &mut retry,
+                CHECK_TIMEOUT,
+                carried,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            model2.runs.load(Ordering::SeqCst),
+            0,
+            "w2's model didn't run"
+        );
+        assert!(
+            done.details.contains(
+                "It went on with the work w1 handed on when the step moved here. Checks \
+                 passed: `handed`."
+            ),
+            "{}",
+            done.details
+        );
+        assert!(done.answers.len() == 1 && done.answers[0].answer == Decision::Fixed);
+        assert_eq!(done.answers[0].reply, "Added the word.");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "one\nhanded\n"
+        );
+        drop(wt);
+        w1.shutdown().await;
+        w2.shutdown().await;
     }
 }

@@ -1002,6 +1002,9 @@ async fn run_connection(
     inner.send_held(peer_id, &tx);
     // It proves its GitHub account again on every connection.
     inner.challenge_account(peer_id, conn_id, &tx, None);
+    // And asks GitHub again about its folders whose check failed for a moment: the network
+    // may be back (#1600).
+    inner.peer_connected.send_replace(Some(Instant::now()));
     // A shutdown that raced with this handshake missed our close handle.
     if *inner.shutdown.borrow() {
         close.notify_one();
@@ -1184,6 +1187,7 @@ async fn run_connection(
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
                             usage: None,
+                            round: None,
                         });
                         continue;
                     };
@@ -1195,7 +1199,7 @@ async fn run_connection(
                     let original = task.clone();
                     tokio::spawn(async move {
                         let _work = work;
-                        let (result, refused, machine_stop) = inner
+                        let (result, refused, machine_stop, moved) = inner
                             .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
                             .await;
                         let msg = match result {
@@ -1209,6 +1213,7 @@ async fn run_connection(
                                 stopped: served.stopped,
                                 model: served.model,
                                 usage: served.usage,
+                                round: None,
                             },
                             Err(e) => Message::TaskResult {
                                 task_id,
@@ -1222,6 +1227,9 @@ async fn run_connection(
                                 })),
                                 model: None,
                                 usage: None,
+                                // A round in progress its requester stopped to move the step
+                                // goes with it (#1600).
+                                round: moved.map(Box::new),
                             },
                         };
                         let sent = {
@@ -1282,19 +1290,21 @@ async fn run_connection(
                             stopped: None,
                             model: None,
                             usage: None,
+                            round: None,
                         };
                         let _ = tx.send(msg);
                     }
                 }
                 Message::TaskCancel { task_id } => {
                     inner.withdraw_approval(&peer_id, task_id);
-                    if let Some(task) = inner
-                        .served
-                        .lock()
-                        .unwrap()
-                        .running
-                        .get_mut(&(peer_id, task_id))
-                    {
+                    let key = (peer_id, task_id);
+                    let mut served = inner.served.lock().unwrap();
+                    // A pull request step's review or CI-fix round in progress hands on what
+                    // it changed and hadn't committed, for where its requester moves it (#1600).
+                    if let Some((_, _, asks)) = served.pulls.get(&key) {
+                        asks.hand_on_round();
+                    }
+                    if let Some(task) = served.running.get_mut(&key) {
                         task.stop(TaskStop::Requested);
                     }
                 }
@@ -1350,6 +1360,7 @@ async fn run_connection(
                     stopped,
                     model,
                     usage,
+                    round,
                 } => {
                     let verified = evidence.as_ref().is_some_and(|e| {
                         e.verify(&peer_id, &output).is_ok()
@@ -1399,6 +1410,8 @@ async fn run_connection(
                                 .map(|m| crate::llm::clean_model(&m))
                                 .filter(|m| !m.is_empty()),
                             usage: usage.and_then(Usage::checked),
+                            // Only a stopped task hands on a round in progress (#1600).
+                            round: round.filter(|_| !ok),
                         }),
                     );
                 }
@@ -1664,6 +1677,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         stopped: None,
         model: None,
         usage: None,
+        round: None,
     }
 }
 
@@ -1930,6 +1944,7 @@ mod tests {
                     stopped: None,
                     model: None,
                     usage: None,
+                    round: None,
                 },
             );
         }

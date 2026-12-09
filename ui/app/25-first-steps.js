@@ -1212,7 +1212,11 @@ function moveChoices(t) {
   return [...peers, ...squads].filter(([value]) => value !== now);
 }
 
-const moveDialog = { task: null, opener: null, busy: false, group: null };
+/** The Move dialog's state: the step it moves (`task`) or a plan's or a peer's steps
+ * (`group`); the `when` its move request sends while it runs (`busy`); for a running step, how
+ * far it got as the boss said (`soFar`, #1600) and whether it is asking (`loading`); `asked`
+ * counts what it asked, so an answer for a dialog opened since is dropped. */
+const moveDialog = { task: null, opener: null, busy: false, group: null, soFar: null, loading: false, asked: 0 };
 
 /** The steps of a plan running here that are on peer `name` (#1309): they run there, or wait
  * to go there, and haven't ended. */
@@ -1254,7 +1258,7 @@ function groupMoveIntro(group) {
     ? `the ${steps} of plans running here on ${group.peer.name}`
     : `the ${steps} of plan ${group.plan} that haven't ended`;
   const stop = running
-    ? ` ${running} running stop${running === 1 ? "s" : ""} first, dropping what ${running === 1 ? "it hasn't" : "they haven't"} committed; a pull request step takes its open pull request over there.`
+    ? ` ${running} running stop${running === 1 ? "s" : ""} first, dropping what ${running === 1 ? "it hasn't" : "they haven't"} committed; a pull request step takes its open pull request over there, keeping a review or CI-fix round's uncommitted changes.`
     : "";
   return `Send ${whose} to another peer or squad. Each keeps its folder.${stop} Steps that can't move stay where they are, and Proofkin says why.`;
 }
@@ -1262,7 +1266,7 @@ function groupMoveIntro(group) {
 /** Opens the Move dialog for a plan's steps (`{ plan, steps }`) or a peer's
  * (`{ peer, steps }`), #1309. */
 function openGroupMoveDialog(group, opener) {
-  Object.assign(moveDialog, { task: null, group, opener, busy: false });
+  Object.assign(moveDialog, { task: null, group, opener, busy: false, soFar: null, loading: false, asked: moveDialog.asked + 1 });
   $("#move-h").textContent = group.peer ? `Move ${group.peer.name}'s steps` : `Move plan ${group.plan}'s steps`;
   $("#move-intro").textContent = groupMoveIntro(group);
   const peers = state.peers.filter((p) => p.capabilities.length && p.name !== group.peer?.name)
@@ -1275,6 +1279,7 @@ function openGroupMoveDialog(group, opener) {
     : [el("option", { value: "" }, "No other peer or squad is connected")]));
   $("#move-why").value = "";
   $("#move-error").textContent = "";
+  renderMoveSoFar();
   renderMoveSubmit();
   $("#move-dialog").showModal();
   select.focus();
@@ -1295,31 +1300,167 @@ function moveStepButton(t, chip = false) {
   }, chip ? "Move…" : "Move to…");
 }
 
-function renderMoveSubmit() {
-  const submit = $("#move-submit");
-  submit.disabled = moveDialog.busy || !$("#move-to").value;
-  const started = moveDialog.task && stepStarted(moveDialog.task);
-  submit.textContent = moveDialog.busy ? "Moving…"
-    : moveDialog.group ? "Move steps" : started ? "Stop and move" : "Move step";
+/** Whether the Move dialog's step runs on its peer: as the boss says how far it got (#1600),
+ * else as its card says (#1309). */
+function moveRunning() {
+  const { task: t, soFar } = moveDialog;
+  if (!t) return false;
+  return soFar ? Boolean(soFar.running) : stepStarted(t);
 }
 
-/** What the Move dialog says it does to plan step `t`: a running one stops on its peer first,
- * and a pull request step takes its pull request over where it goes (#1309). */
-function moveIntro(t) {
-  if (!stepStarted(t)) {
+/** Whether the Move dialog offers to move its running step once the attempt its model is on, or
+ * a pull request step's round in progress, ends (#1600): as the boss says, or, while the dialog
+ * asks it, as the step's card suggests. A step's last attempt ends the step, so it only moves
+ * now. */
+function moveWaitOffered() {
+  const { task: t, soFar, loading } = moveDialog;
+  if (!moveRunning()) return false;
+  if (soFar) return Boolean(soFar.when?.includes("attempt_end"));
+  return loading && (t.pull_request ? pullRoundRunning(t) : moveAttemptsLeft(t));
+}
+
+/** Whether running plan step `t`'s card says another attempt may follow the one its model is on
+ * (#1600): most steps make one. */
+function moveAttemptsLeft(t) {
+  const attempt = t.progress?.attempt ?? 1;
+  return attempt < (t.progress?.attempts ?? t.card?.attempts ?? 1);
+}
+
+/** The Move dialog's button that moves running plan step `t` once what it is in the middle of
+ * ends (#1600): a pull request step's round, or the attempt its model is on. */
+function moveWaitLabel(t) {
+  return t.pull_request ? "Move when this round ends" : "Move when this attempt ends";
+}
+
+/** The Move dialog's buttons: for a running step in an attempt or a round, Move when this
+ * attempt (or round) ends, the primary one, with Move now beside it (#1600); else one that
+ * moves now. While the dialog asks how far the step got, or a move request runs, both are
+ * disabled, and the one pressed says "Moving…". */
+function renderMoveSubmit() {
+  const { task: t, group, busy, loading } = moveDialog;
+  const wait = moveWaitOffered();
+  const blocked = Boolean(busy) || loading || !$("#move-to").value;
+  const now = $("#move-now");
+  now.hidden = !wait;
+  now.disabled = blocked;
+  now.textContent = wait && busy === "now" ? "Moving…" : "Move now";
+  const submit = $("#move-submit");
+  submit.disabled = blocked;
+  submit.textContent = busy && !(wait && busy === "now") ? "Moving…"
+    : group ? "Move steps" : wait ? moveWaitLabel(t) : moveRunning() ? "Move now" : "Move step";
+}
+
+/** What the Move dialog says it does to plan step `t` (`running`: it runs on its peer): a
+ * running one stops on its peer to move (#1309), now or once its attempt or round ends (#1600),
+ * and a pull request step takes its pull request over where it goes, a review or CI-fix round
+ * in progress going on there. */
+function moveIntro(t, running = stepStarted(t)) {
+  if (!running) {
     return "Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.";
   }
   const peer = stepPeer(t);
   if (t.pull_request) {
-    return `${peer} stops the step now: a round in progress stops, and what it changed and hasn't committed is dropped. `
-      + `The peer or squad you pick takes over pull request #${t.pull.number} and goes on with the next round.`;
+    return `Send this step, which follows pull request #${t.pull.number} on ${peer}, to another peer or squad, which takes the pull request over. `
+      + "A review or CI-fix round in progress goes on there from what it changed and hasn't committed; a conflict round's changes are dropped.";
   }
-  return `${peer} stops the step now, its model and checks, and what it hasn't committed is dropped. `
-    + "It then runs on the peer or squad you pick, in the same folder.";
+  return `Send this step, which runs on ${peer}, to another peer or squad. ${peer} stops it, and it starts over there, in the same folder.`;
+}
+
+/** What moving running plan step `t` now drops, as far as the boss says it got (`so`, #1600):
+ * a step's attempt and what it hasn't committed; a pull request step's round, whose changes go
+ * with it unless it is a conflict round. */
+function moveNowWords(t, so) {
+  const peer = so.peer || stepPeer(t);
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const check = so.check ? ` and its check ${so.check}` : "";
+  if (!t.pull_request) {
+    const attempt = so.attempt == null ? "its attempt"
+      : so.attempts == null ? `attempt ${so.attempt}` : `attempt ${so.attempt} of ${so.attempts}`;
+    const lost = so.edits === 0 ? `${attempt}, which has made no edits yet`
+      : so.edits ? `what ${attempt} hasn't committed: ${count(so.edits, "edit")} to ${count(so.files ?? 0, "file")}`
+        : `what ${attempt} hasn't committed`;
+    // Its last attempt ends the step, so it can't wait for it (#1600).
+    const last = so.when?.includes("attempt_end") ? "" : " It can only move now: this attempt, its last, ends the step.";
+    return `${peer} stops it${check} now, dropping ${lost}. It starts over where you move it.${last}`;
+  }
+  const pull = `pull request #${t.pull?.number}`;
+  if (!so.when?.includes("attempt_end")) {
+    return `No round runs, so nothing is dropped: where you move it, ${pull} is taken over and goes on with its next round.`;
+  }
+  if (!so.round) {
+    return `${peer} stops its round in progress${check} now. A review or CI-fix round goes on where you move it from what it changed and hasn't committed; a conflict round's changes are dropped.`;
+  }
+  if (/^(review round|CI fix) /.test(so.round)) {
+    return `${peer} stops ${so.round}${check} now. What it changed and hasn't committed goes with the step: where you move it, the round goes on from those changes and runs its checks again.`;
+  }
+  return `${peer} stops ${so.round}${check} now, dropping what it changed and hasn't committed. Where you move it, ${pull} is taken over and goes on with its next round.`;
+}
+
+/** What moving running plan step `t` once its attempt or round ends does (#1600), as far as the
+ * boss says it got (`so`). */
+function moveWaitWords(t, so) {
+  const peer = so.peer || stepPeer(t);
+  if (t.pull_request) {
+    return `${peer} finishes ${so.round ?? "its round in progress"} first, and the step moves before its next round, with nothing dropped.`;
+  }
+  const attempt = so.attempt == null ? "its attempt"
+    : so.attempts == null ? `attempt ${so.attempt}` : `attempt ${so.attempt} of ${so.attempts}`;
+  return `${peer} finishes ${attempt} first, and the step moves as its next attempt begins. It doesn't move if that attempt ends the step.`;
+}
+
+/** What the Move dialog says of its running step `t` from how far the boss says it got (`so`,
+ * GET /api/plans/ID/steps/STEP/move, #1600): its attempt or round so far, a move asked for once
+ * that ends, and what each button does; [term, words, the id its button names] each. */
+function moveFacts(t, so) {
+  const peer = so.peer || stepPeer(t);
+  const wait = so.when?.includes("attempt_end");
+  const facts = [["How far it got", so.progress ?? (t.pull_request ? `No round runs on ${peer} now.` : `It runs on ${peer}.`), null]];
+  if (so.moving_to) {
+    const ends = t.pull_request ? "this round ends" : "this attempt ends";
+    facts.push(["Moving already", `It moves to ${so.moving_to} when ${ends}, as asked. A new move takes its place.`, null]);
+  }
+  facts.push(["Move now", moveNowWords(t, so), wait ? "move-now-does" : "move-submit-does"]);
+  if (wait) facts.push([moveWaitLabel(t), moveWaitWords(t, so), "move-submit-does"]);
+  return facts;
+}
+
+/** Shows in the Move dialog how far its running step got and what each way of moving it does
+ * (#1600), and that it asks while it does; nothing for a step that hasn't started, or for a
+ * plan's or a peer's steps. */
+function renderMoveSoFar() {
+  const box = $("#move-so-far");
+  const { task: t, soFar, loading } = moveDialog;
+  const facts = !moveRunning() ? []
+    : soFar ? moveFacts(t, soFar)
+      : loading ? [["How far it got", "Loading…", null]] : [];
+  box.hidden = !facts.length;
+  box.replaceChildren(...facts.flatMap(([term, words, id]) => [el("dt", { text: term }), el("dd", { id, text: words })]));
+}
+
+/** Asks the boss how far running plan step `t` got, for the Move dialog to say what moving it
+ * now drops and to offer moving it once its attempt or round ends (#1600). A refusal shows in
+ * the dialog in the server's words, and the step can still move now; an answer for a dialog
+ * opened or closed since is dropped. */
+async function loadMoveSoFar(t) {
+  const asked = moveDialog.asked;
+  let soFar = null;
+  let error = "";
+  try {
+    soFar = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`);
+  } catch (err) {
+    error = err.message;
+  }
+  if (moveDialog.asked !== asked) return;
+  Object.assign(moveDialog, { soFar, loading: false });
+  if (error) $("#move-error").textContent = error;
+  if (soFar && !soFar.running) $("#move-intro").textContent = moveIntro(t, false);
+  renderMoveSoFar();
+  renderMoveSubmit();
 }
 
 function openMoveDialog(t, opener) {
-  Object.assign(moveDialog, { task: t, group: null, opener, busy: false });
+  const started = stepStarted(t);
+  Object.assign(moveDialog, { task: t, group: null, opener, busy: false, soFar: null, loading: started, asked: moveDialog.asked + 1 });
   $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
   $("#move-intro").textContent = moveIntro(t);
   const choices = moveChoices(t);
@@ -1329,28 +1470,32 @@ function openMoveDialog(t, opener) {
     : [el("option", { value: "" }, "No other peer or squad is connected")]));
   $("#move-why").value = "";
   $("#move-error").textContent = "";
+  renderMoveSoFar();
   renderMoveSubmit();
   $("#move-dialog").showModal();
   select.focus();
+  if (started) loadMoveSoFar(t);
 }
 
-async function submitMove(e) {
+/** Sends the Move dialog's move: a running step's once its attempt or round ends when the
+ * dialog offers it (#1600), unless `now` (Move now); else now. */
+async function submitMove(e, now = false) {
   e.preventDefault();
   const { task: t, group } = moveDialog;
   const to = $("#move-to").value;
-  if ((!t && !group) || !to || moveDialog.busy) return;
+  if ((!t && !group) || !to || moveDialog.busy || moveDialog.loading) return;
   const why = $("#move-why").value.trim();
+  const wait = !now && moveWaitOffered();
   // One step, or a plan's or a peer's steps (#1309).
   const route = group?.peer ? `/api/peers/${encodeURIComponent(group.peer.id)}/steps/move`
     : group ? `/api/plans/${group.plan}/move`
     : `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`;
-  moveDialog.busy = true;
+  moveDialog.busy = wait ? "attempt_end" : "now";
   $("#move-error").textContent = "";
   renderMoveSubmit();
   try {
-    const result = await api(route, {
-      method: "POST", body: JSON.stringify(why ? { to, why } : { to }),
-    });
+    const body = { to, ...(why ? { why } : {}), ...(wait ? { when: "attempt_end" } : {}) };
+    const result = await api(route, { method: "POST", body: JSON.stringify(body) });
     moveDialog.busy = false;
     $("#move-dialog").close();
     if (result.message) toast(result.message);
@@ -1363,11 +1508,14 @@ async function submitMove(e) {
 }
 
 function initMoveDialog() {
-  $("#move-form").addEventListener("submit", submitMove);
+  $("#move-form").addEventListener("submit", (event) => submitMove(event));
+  $("#move-now").addEventListener("click", (event) => submitMove(event, true));
   $("#move-cancel").addEventListener("click", () => $("#move-dialog").close());
   $("#move-to").addEventListener("change", renderMoveSubmit);
-  // Back to the button that opened it, or the same button drawn again since.
+  // Back to the button that opened it, or the same button drawn again since; an answer still
+  // to come for it is dropped.
   $("#move-dialog").addEventListener("close", () => {
+    moveDialog.asked += 1;
     const opener = moveDialog.opener;
     const key = opener?.getAttribute("data-move") ?? "";
     const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);

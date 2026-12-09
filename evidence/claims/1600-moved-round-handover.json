@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PR-MOVED-ROUND-HANDOVER-1600",
+      "area": "pull-requests",
+      "claim": "A pull request step moved while a review or CI-fix round runs hands that round's uncommitted changes to the peer it moves to, as a stopped step's are (issue #1309), rather than dropping them (issue #1600). Asked to stop the step to move it, its peer hands on what the round changed and hadn't committed, as a binary patch from the commit it worked on (build and tool caches left out), with the head, the failed check or the review threads it addressed, and its model's answer once the model had finished; the boss, told to move the step, waits for that answer and hands it on with the takeover. The peer it moves to applies the patch in its round of the same kind on the same head, before the round's checks run, and runs them on it again without running a model when the answer came with it, else its model goes on from the applied changes, told so; its card and the round's report say so. A round of another kind or on another head starts over, as does one whose changes don't apply.",
+      "tests": [
+        "lib::agent::pull_rounds::a_moved_review_round_hands_its_changes_to_the_new_peer_which_checks_them_applied",
+        "lib::agent::pull_rounds::a_ci_fix_moved_here_applies_the_work_handed_on_before_its_checks_run",
+        "lib::plan::controls::a_moved_pull_request_step_waits_for_its_peer_to_hand_on_its_round"
+      ]
+    }
+  ]
+}

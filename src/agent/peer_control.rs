@@ -1312,6 +1312,7 @@ impl Inner {
                 stopped: Some(STANDBY.into()),
                 model: None,
                 usage: None,
+                round: None,
             }));
         }
         drop(kept);
@@ -1330,6 +1331,7 @@ impl Inner {
                     stopped: Some(why),
                     model: None,
                     usage: None,
+                    round: None,
                 });
             }
             let _ = self.events.send(Event::ApprovalClosed { id });

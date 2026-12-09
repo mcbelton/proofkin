@@ -1420,7 +1420,12 @@ do:
 
 - **Peers.** A serving agent asks GitHub the same about its shared folders' linked
   repositories, at start and every hour, and tells its peers. The boss's **Peers** list
-  shows a warning chip for each refused folder in those words.
+  shows a warning chip for each refused folder in those words. A check that failed for a
+  moment (GitHub, or the network to it: a TLS handshake timeout, a connection reset, no
+  answer, HTTP 502, 503 or 504) is made again by itself, three minutes later or as soon as a
+  peer connects, so its chip says when (*app: GitHub answered: … TLS handshake timeout;
+  checking again at 9:30 PM*) instead of asking for `proofkin doctor`, which a refusal for
+  signing in, a permission or a policy still asks for.
 - **Pushes, pull requests and merges.** When GitHub refuses one for any of these policies,
   the error says the same words instead of GitHub's raw answer. A push isn't retried, since
   waiting doesn't help.
@@ -1435,7 +1440,9 @@ The tests:
 - `lib::github_policy::git_graphql_and_merge_refusals_are_said_in_words` checks merges and
   API answers.
 - `ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip` checks
-  the Peers list.
+  the Peers list, and
+  `ui::a_peers_github_check_that_failed_for_a_moment_says_when_its_agent_checks_again` its
+  chips for a check that failed for a moment.
 
 The enterprise-boundary and conditional-access refusals are recognized by their wording
 ("Enterprise Managed User", "outside … enterprise", "conditional access"). GitHub doesn't
@@ -2523,9 +2530,14 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
 <a id="plan-move-running"></a>
 
 **A running step can move too: it stops on its peer first.** **Move to…** on a running
-step's card (or **Move…** on its chip) opens **Move step**, which says its peer stops it
-and drops what it hasn't committed. Add a reason under **Why** if you like, and **Stop and
-move**:
+step's card (or **Move…** on its chip) opens **Move step**. It says how far the step got
+(*attempt 2 of 3: 14 tool calls, 3 edits to 2 files; running check test*, or a pull request
+step's round), what **Move now** drops (*worker stops it and its check test now, dropping
+what attempt 2 of 3 hasn't committed: 3 edits to 2 files*), and that a review or CI-fix
+round's uncommitted changes go with it. Add a reason under **Why** if you like, then **Move
+now**, or **Move when this attempt ends** (**Move when this round ends** for a pull request
+step's round), the main button while a round runs or an attempt another may follow, as
+below:
 
 - Its peer stops the step at once, its model and its checks, and it runs on the peer or
   squad you picked, from the start, in the same folder. A step that makes Microsoft 365
@@ -2533,18 +2545,48 @@ move**:
 - **A pull request step moves once its pull request is open**, to a peer, or a squad with
   a member, whose folder of the step takes over pull requests (pull requests, worktrees
   and edit access) and is linked to the pull request's repository. Its peer stops: a
-  round in progress (a conflict, review or CI round) stops, and what it changed and hadn't
-  committed is dropped. The peer it goes to takes the pull request over, as after a
-  [resume](#run-resume), and goes on with the next round. This holds however the step came
+  conflict round in progress stops, and what it changed and hadn't committed is dropped.
+  The peer it goes to takes the pull request over, as after a [resume](#run-resume), and
+  goes on with the next round. This holds however the step came
   to follow it: it opened it, or took it over from another peer, through any number of
   moves, after the boss restarts, and while the boss waits for a peer that dropped to come
   back. When it can't be taken over where you move it, **Move to…** refuses, saying why,
   before anything stops the step, which runs on where it was: the place can't take it over
   (*folder 'app' on w2 isn't linked to the repository of pull request #7*), or the boss
   can't hand it on (*step ship can't move: …*).
+- **A review or CI-fix round in progress goes with it.** Its peer stops the round and hands
+  on what it changed and hadn't committed, as a patch, with its model's answer once the
+  model had finished. The peer it goes to applies the changes in that round, on the same
+  head, and runs the round's checks on them again rather than starting the round over:
+  without running a model when the answer came with them (the move came while the round's
+  checks ran), else its model goes on from them. Its card says so (*review round 1 of 3:
+  applied what w1's round changed and hadn't committed before the step moved here; its
+  checks run on them again*), and so does the round's report on the pull request. If the
+  changes don't apply there, or the pull request's head moved, the round starts over. The
+  boss waits up to a minute for the peer it stops to answer. A peer on an older release
+  doesn't hand its round on, or starts it over.
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
   (`note` of the step's state in its `run.json`).
+- **Or it moves once its attempt ends**, so the attempt isn't lost. Moved with **Move when
+  this attempt ends** (`"when": "attempt_end"`), the step goes on on its peer until the
+  attempt its model is on ends (for a pull request step, its review, CI or conflict round in
+  progress), its card saying where it goes (*moves to @w2 once attempt 1 of 2 ends (moved by
+  you)*). It then moves as above, as its next attempt begins or the pull request step waits
+  again. It doesn't move if that attempt or round finishes the step. A move now takes its
+  place. Such a move isn't kept if the boss restarts: the step then stays where it runs.
+  A step on its last attempt only moves now, as that attempt ends it, done or failed. Most
+  steps make one attempt (`attempts=` gives more): for them the dialog offers only **Move
+  now** and says why, and a move asked for once their attempt ends is refused (409).
+  Between a pull request step's rounds nothing is dropped, and the dialog only offers **Move
+  now**.
+- `GET /api/plans/{id}/steps/{step}/move` says how far a running step got, for the Move
+  dialog to say what moving it now drops: its `peer`, the `attempt` and `attempts` its
+  model is on (of the round, for a pull request step), a pull request step's `round` in
+  progress, the model's `tool_calls`, `edits` and `files` in that attempt, the `check` it
+  runs, all of it in words (`progress`), `when` it may move (`now`, and `attempt_end`
+  while a round runs or an attempt another may follow) and `moving_to`, where a move asked
+  for once it ends takes it. A step that hasn't started answers `"running": false`.
 
 <a id="plan-move-all"></a>
 
@@ -10812,7 +10854,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
 - [src/team.rs](src/team.rs): team steps: team plans, handing work down a level, and the lead's team run with its progress reported upward
 - [src/evidence.rs](src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
-- [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
+- [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, the unfinished work a stopped task keeps, and the work a pull request round hands on when its step moves
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
