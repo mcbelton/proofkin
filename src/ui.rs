@@ -117,7 +117,7 @@ use plan_runs::{
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
-    show_tracked, start_plan, start_plan_for, step_view, wait_problems,
+    show_tracked, start_plan, start_plan_for, start_plan_now, step_view, wait_problems,
 };
 use plan_view::{PlanRunView, StepCard};
 use playbooks::{
@@ -126,7 +126,8 @@ use playbooks::{
 };
 use repo_links::{
     add_ci_offer, add_ci_open, branch_changes, branch_proof, delete_task_branch, github_sign_in,
-    link_repo, linked, new_repo, open_pr, repo_branches, sync_repo, unlink_repo, yes,
+    keep_clones_current, link_repo, linked, linked_clones, new_repo, open_pr, plan_clones,
+    repo_branches, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
     approvals_in_running_ui, check_health, freeze_merges_in_running_ui, hold_pull_in_running_ui,
@@ -646,6 +647,9 @@ struct Shared {
     /// The boss's capacity reviews and its latest proposal for each peer (#1114, see
     /// [`capacity`]).
     capacity: capacity::Reviews,
+    /// The linked repositories' clones the feed was told this boss reads as they are (#1576,
+    /// see [`tell_kept_clones`]).
+    kept_clones: crate::github::clones::Notices,
 }
 
 #[derive(Clone)]
@@ -1488,6 +1492,7 @@ async fn start_inner(
         tunnel: tunnel::Tunnel::new(),
         ideas,
         capacity: capacity::Reviews::default(),
+        kept_clones: crate::github::clones::Notices::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1525,6 +1530,7 @@ async fn start_inner(
     develop::kept::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
+    keep_clones_current(&shared);
     releases::start(&shared);
 
     let pump = shared.clone();

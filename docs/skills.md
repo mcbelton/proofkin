@@ -34,9 +34,17 @@ A step in a linked repository's folder may still name one of the repository's sk
 built-in, profile or plugin skill has (`skill=proofkin-dev`). For the plan check and when the
 plan starts, the boss finds it in `.proofkin/skills/` of its clone of the repository (the
 repository linked as the step's folder); the step sends its name with no text, and the peer
-that runs it puts the repository's skill in the prompt. A repository's skills are named only in
-its own folder. A name that no source has fails the plan check, and the error names each source
-checked:
+that runs it puts the repository's skill in the prompt. Before it looks, the boss brings that
+clone up to the repository's latest commit, as a task's agent does before a task starts, so a
+skill the repository added since the clone was made is found with no `repo sync`. It never
+moves a clone whose update would overwrite local changes, that has another branch checked
+out, or whose branch has commits the repository's hasn't, nor one a task works in. It looks
+in such a clone as it is, and the plan check warns once that it reads an old copy, with the
+clone's commit, how long ago that was made, and why; the feed says so once
+([the boss's linked clones](../README.md#linked-clones)). That warning alone doesn't stop the
+plan, but a skill the old copy lacks still fails the check. A repository's skills are named
+only in its own folder. A name that no source has fails the plan check, and the error names
+each source checked:
 
 ```text
 there is no skill 'nope': no built-in, profile or plugin skill has that name (see proofkin skill list), and the clone of acme/app, the repository linked as folder 'app', has none in .proofkin/skills/
@@ -174,7 +182,7 @@ split is a plain move, and the release gates (`changed_tests::SINCE`). It used t
 one owner's profile; a profile skill named `proofkin-dev` now gives way to it, so remove that
 copy (`proofkin skill remove proofkin-dev`). Plans may keep naming the skill
 (`skill=proofkin-dev`) in this repository's folders: with no profile copy, the boss finds it
-in its clone of the repository. The test
+in its clone of the repository, which it brings up to date first. The test
 `the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_what_exists` in
 `tests/agents.rs` checks that it loads and goes with a step here, and that every path it names
 exists; `a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it`

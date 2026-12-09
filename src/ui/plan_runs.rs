@@ -1308,7 +1308,8 @@ pub(super) fn start_scheduler(shared: &AppState) {
     let weak = Arc::downgrade(shared);
     let launch: Launch = Arc::new(move |schedule: Schedule| {
         let s = weak.upgrade().context("the agent stopped")?;
-        let started = start_plan(&s, schedule.plan.clone(), None).map_err(|e| anyhow!(e))?;
+        let started =
+            start_plan_now(&s, schedule.plan.clone(), None, None).map_err(|e| anyhow!(e))?;
         s.system(
             "task",
             format!(

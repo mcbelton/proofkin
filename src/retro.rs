@@ -1733,6 +1733,7 @@ mod tests {
             tasks_tracker: None,
             projects: Default::default(),
             conventions: Default::default(),
+            clones: Default::default(),
             profile: None,
         };
         let prompt = prompt(

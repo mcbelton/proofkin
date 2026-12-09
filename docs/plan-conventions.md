@@ -44,11 +44,32 @@ draft's problems then show a warning that says why. The file is at most 16 KB, a
 
 ## Where the drafter finds them
 
-The drafter reads the file from the clone of each repository linked to the profile
+The drafter reads the file from the boss's clone of each repository linked to the profile
 (`repo link`). It reads them in the web UI, in `plan draft` and in the `draft_plan` MCP
 tool. A step follows the conventions of the repository its folder is linked to. That is the
 repository its peer (or each connected member of its squad) reports for the folder, or else
 the linked repository with the folder's name.
+
+The boss brings each of these clones up to its repository's latest commit before it reads
+them, as a task's agent does before a task starts, so a draft follows the conventions the
+repository has now, with no `repo sync`. Before a draft it updates the clone of every linked
+repository; before the plan check, the clone of each repository the plan's folders use; and
+while it runs, every linked clone every 10 minutes. An update reuses a fetch from the last
+minute, so a plan checked as you type doesn't fetch each time. A clone on Azure Repos is
+updated with the account its repository was connected with, as a task's is.
+
+It never moves a clone whose update would overwrite local changes, that has another branch
+checked out, or whose branch has commits the repository's hasn't, nor one a task works in.
+Such a clone, or one it can't fetch, is read as it is. The draft's problems and the plan
+check then warn once for the clone, naming it, its commit, how long ago that was made, and
+why, and the feed says so once:
+
+```text
+Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 3 days ago, not brought up to date with its repository: it has branch fix-login checked out, not main
+```
+
+It is a warning: the plan still runs, with the conventions of the clone as it is. See
+[the boss's linked clones](../README.md#linked-clones).
 
 ## How the drafter applies them
 
@@ -88,11 +109,12 @@ pull requests, whatever the plan's own `checks:` line says.
 ## How the plan check warns
 
 A plan you write by hand, or change after drafting, is checked against the conventions of
-its steps' folders too. The plan check warns where it departs from them, and never refuses
-to run it. Each warning ends with the convention it is about, as the file writes it, and
-offers a fix where there is one. Warnings show where the plan check's other warnings do:
-under the plan in the web UI (the composer and the plan editor), and in the console's
-`/plan`.
+its steps' folders too, read from the boss's clones once it has brought them up to date (see
+[Where the drafter finds them](#where-the-drafter-finds-them)). The plan check warns where it
+departs from them, and never refuses to run it. Each warning ends with the convention it is
+about, as the file writes it, and offers a fix where there is one. Warnings show where the
+plan check's other warnings do: under the plan in the web UI (the composer and the plan
+editor), and in the console's `/plan`.
 
 | Departure | Warning ends with | Fix |
 |---|---|---|

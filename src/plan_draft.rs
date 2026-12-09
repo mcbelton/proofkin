@@ -20,6 +20,7 @@ use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap, wrap_limited};
 use crate::factory::draft::{DraftModel, Reading, ask_until};
 use crate::github::RepoStore;
+use crate::github::clones::{Clones, Updated};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
 use crate::plan::conventions::Linked;
@@ -236,25 +237,32 @@ pub struct Available {
     pub projects: ProjectStore,
     /// The plan conventions of the profile's linked repositories, which drafts follow.
     pub conventions: Linked,
+    /// What bringing the clones of the profile's linked repositories up to date did before
+    /// their plan conventions and skills were read (#1576): each clone read as it is is a
+    /// warning of the draft.
+    pub clones: Updated,
     pub(crate) profile: Option<Profile>,
 }
 
 impl Available {
     /// What `profile` may use with `peers` connected, its `squads`, and `recipients` (see
-    /// [`Recipients::of`]).
+    /// [`Recipients::of`]), once `clones` brought the clones of its linked repositories up
+    /// to date.
     pub async fn of(
         profile: &Profile,
         peers: Vec<PeerInfo>,
         squads: SquadStore,
         recipients: Recipients,
+        clones: &Clones,
     ) -> Self {
         async fn destination(profile: &Profile, slot: Slot) -> Option<Destination> {
             let config = TrackerConfig::load(&slot.path(profile)).ok().flatten()?;
             Some(config.destination(profile).await)
         }
-        let (tracker, tasks_tracker) = tokio::join!(
+        let (tracker, tasks_tracker, updated) = tokio::join!(
             destination(profile, Slot::Main),
             destination(profile, Slot::Tasks),
+            clones.update_all(),
         );
         let conventions = match RepoStore::load(&profile.repos_path()) {
             Ok(store) => Linked::load(&store),
@@ -273,6 +281,7 @@ impl Available {
             tasks_tracker,
             projects: ProjectStore::load(&profile.projects_path()).unwrap_or_default(),
             conventions,
+            clones: updated,
             profile: Some(profile.clone()),
         }
     }
@@ -904,6 +913,7 @@ pub(crate) async fn write(
     let mut problems = available.problems(parsed);
     problems.extend(warning);
     problems.extend(available.with_conventions(without_header(&plan), request).1);
+    problems.extend(available.clones.problems());
     Ok(Drafted {
         problems,
         plan,
@@ -1081,7 +1091,8 @@ pub async fn draft_offline(
     };
     let (peers, recipients) = connected(profile, wait, network).await?;
     let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
-    let mut available = Available::of(profile, peers, squads, recipients).await;
+    let clones = Clones::of(profile);
+    let mut available = Available::of(profile, peers, squads, recipients, &clones).await;
     // This agent isn't running, so no plan runs here to overlap with.
     available.read_overlaps(Vec::new()).await;
     let executor = SdkExecutor::start(ExecutorConfig {
@@ -1180,6 +1191,7 @@ mod tests {
             tasks_tracker: None,
             projects: ProjectStore::default(),
             conventions: Linked::default(),
+            clones: Updated::default(),
             profile: None,
         };
         Fixture { dir, available }

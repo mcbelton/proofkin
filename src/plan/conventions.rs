@@ -22,7 +22,8 @@
 //! `M-N`: M to N). The text after the front matter is the rest, in the repository's words.
 //!
 //! The plan drafter ([`crate::plan_draft`]) reads them from the clones of the profile's
-//! linked repositories ([`Linked::load`]), tells the model them, and applies them to every
+//! linked repositories ([`Linked::load`]), brought up to date first (see
+//! [`crate::github::clones`]), tells the model them, and applies them to every
 //! plan it drafts ([`Linked::apply`]): steps in a folder of a repository with conventions
 //! get its squad (unless the owner's words name the peer or squad they are on), its
 //! `verify=` checks, and the plan its `checks:` and `wait:` lines. The plan check warns

@@ -529,7 +529,8 @@ pub(super) async fn carry_out(
         }
         Change::RunPlan(text) => {
             s.agent.settle_peers().await;
-            match super::start_plan_for(s, text.clone(), Some(VIA), Some(&origin.session)) {
+            let session = Some(origin.session.as_str());
+            match super::start_plan_for(s, text.clone(), Some(VIA), session).await {
                 Ok(started) => {
                     let done = Done {
                         text: format!("ran plan {}", started.plan),

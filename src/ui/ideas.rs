@@ -35,7 +35,7 @@ impl Host for IdeaHost {
 
     async fn start(&self, text: String) -> Result<(u64, String), String> {
         self.0.agent.settle_peers().await;
-        let started = start_plan(&self.0, text, None)?;
+        let started = start_plan(&self.0, text, None).await?;
         Ok((started.plan, started.run))
     }
 
