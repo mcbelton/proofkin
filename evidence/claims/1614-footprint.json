@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "WORKTREES-VIEW-1",
+      "area": "agents",
+      "claim": "`proofkin worktrees --clean --dry-run` lists what the agent's housekeeping would remove now, each with its size and why (a model session log older than its retention, a task branch whose commit is on its base branch, an idle worktree's build caches), with the space they take in all, and the task branches it keeps with why, and removes nothing: every session log, branch and build cache stays, and no pass is recorded (#1614).",
+      "tests": [
+        "worktrees::proofkin_worktrees_clean_dry_run_lists_what_it_would_remove_and_removes_nothing"
+      ]
+    },
+    {
+      "id": "WORKTREES-VIEW-2",
+      "area": "agents",
+      "claim": "`proofkin worktrees` lists, beside the worktrees, the task branches of the folders shared with worktrees (when each was committed, and whether it holds unfinished work or a task works on it) and the model's session logs, the least recently written first (each with its size and when it was last written), then the footprint they make, the agent's last cleanup and its owner's housekeeping limits. `proofkin worktrees --clean` runs the housekeeping now: it removes what goes, keeps the rest and records the pass, which the listing then shows as the last cleanup (#1614).",
+      "tests": [
+        "worktrees::proofkin_worktrees_shows_task_branches_and_session_logs_and_clean_runs_the_housekeeping_now"
+      ]
+    },
+    {
+      "id": "FOOTPRINT-REPORT-1",
+      "area": "agents",
+      "claim": "An agent's footprint counts its worktrees' checkouts, their build caches (those kept for the next task, the build trees in a checkout a task works in, and the cleared ones waiting for the next pass), its folders' task branches and the model's session logs, and the disk use it gives counts the session logs with the rest. What it tells its peers gives its last pass in numbers: when it ran, and how many of each kind it removed with the bytes they took (#1614).",
+      "tests": [
+        "lib::housekeeping::the_footprint_counts_worktrees_build_caches_task_branches_and_session_logs"
+      ]
+    },
+    {
+      "id": "FOOTPRINT-REPORT-3",
+      "area": "agents",
+      "claim": "The disk use an agent's machine report gives counts the model's session logs of its profile (`<profile>/copilot/session-state`) beside its worktrees with their build caches, each measured on a thread of its own at most every 10 minutes, and its summary says both (`worktrees: 7 GiB; model session logs: 1.5 GiB`); an agent that cleans no profile's session logs, like an older agent, leaves their size out (#1614).",
+      "tests": [
+        "lib::check_slots::the_machine_reports_disk_use_counts_the_model_session_logs_beside_the_worktrees"
+      ]
+    },
+    {
+      "id": "FOOTPRINT-REPORT-2",
+      "area": "agents",
+      "claim": "An agent tells its footprint and its last cleanup, in numbers only, in its load to the peers that get its machine's readings, and the boss keeps them for each peer, which its peers data gives for the peers page; a peer the machine's readings are withheld from (#1214) gets neither (#1614).",
+      "tests": [
+        "lib::agent::slots::a_load_tells_the_footprint_and_last_cleanup_only_to_peers_that_get_the_machines_readings",
+        "lib::agent::housekeeping::an_agents_footprint_and_last_cleanup_reach_the_boss"
+      ]
+    }
+  ]
+}

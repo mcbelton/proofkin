@@ -554,6 +554,8 @@ impl Inner {
                     .and_then(Origin::describe)
                     .map(|label| peer_control::clean_label(&label)),
                 awaiting_replay: None,
+                branch: task.pull_request.as_ref().map(|ask| ask.branch.clone()),
+                sessions: crate::housekeeping::SessionIds::default(),
             },
         );
         Some(stop)
@@ -572,6 +574,7 @@ impl Inner {
                 message: result,
                 at: tokio::time::Instant::now(),
                 plan_step: running.plan_step,
+                sessions: running.sessions,
             },
         );
         served.pulls.remove(&key);
@@ -977,6 +980,7 @@ async fn run_connection(
         agent: agent.filter(|a| a.len() <= 140 && !a.chars().any(char::is_control)),
         load: None,
         machine: None,
+        housekeeping: None,
         models: clean_models(models),
         private_chat,
         exact_effort,
@@ -1448,6 +1452,7 @@ async fn run_connection(
                     room,
                     machine_withheld,
                     folders,
+                    housekeeping,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -1457,6 +1462,8 @@ async fn run_connection(
                             handle.folders = folders;
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
+                        let reported = handle.housekeeping != housekeeping;
+                        handle.housekeeping = housekeeping;
                         let load = Some(PeerLoad {
                             running,
                             queued,
@@ -1486,6 +1493,8 @@ async fn run_connection(
                             handle.load = load;
                             handle.machine = machine;
                             inner.notice_owner_pause(peer_id, handle, was);
+                            let _ = inner.events.send(Event::PeerBusy { id: peer_id });
+                        } else if reported {
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
                     }
@@ -1723,6 +1732,7 @@ mod tests {
                 agent: None,
                 load: None,
                 machine: None,
+                housekeeping: None,
                 models: Default::default(),
                 offers: Default::default(),
                 private_chat: false,
@@ -1971,6 +1981,110 @@ mod tests {
             inner
                 .begin_serving(2, (peer, 2), &task, Some(&origin))
                 .is_some()
+        );
+    }
+
+    /// #1614: housekeeping keeps what this agent's running and resumable work uses: the model
+    /// sessions of its running tasks and the branch a running pull request step follows; once
+    /// they end, the sessions of a plan step's result waiting for its requester and the
+    /// branches it names, until the step's retention ends. An ordinary task's result keeps
+    /// nothing.
+    #[tokio::test]
+    async fn housekeeping_keeps_what_running_tasks_and_waiting_plan_step_results_use() {
+        use crate::evidence::{Evidence, EvidenceKind, GitCommit};
+        use crate::housekeeping::InUse;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let peer = SecretKey::generate().public();
+        let (_, _answers) = register_task_peer(&worker, peer, 1);
+        let step = Origin {
+            step: Some("docs".into()),
+            ..Origin::default()
+        };
+        let (followed, made) = ("p2p/boss/1-1796000000", "p2p/boss/2-1796000100");
+        let mut pull = LlmTask::new(Provider::Copilot, "follow the pull request");
+        pull.pull_request = Some(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "branch": followed, "commit": "c0ffee", "title": "Add the page",
+            }))
+            .unwrap(),
+        ));
+        let edit = LlmTask::new(Provider::Copilot, "write the docs");
+        let ask = LlmTask::new(Provider::Copilot, "what changed?");
+        tokio::time::pause();
+        for (task_id, task, origin) in [
+            (1, &pull, Some(&step)),
+            (2, &edit, Some(&step)),
+            (3, &ask, None),
+        ] {
+            let _stop = inner
+                .begin_serving(1, (peer, task_id), task, origin)
+                .unwrap();
+            let session = format!("session-{task_id}");
+            inner.task_sessions(&peer, task_id).unwrap().add(&session);
+        }
+        let sessions = |ids: &[u64]| -> BTreeSet<String> {
+            ids.iter().map(|id| format!("session-{id}")).collect()
+        };
+        assert_eq!(
+            inner.in_use(),
+            InUse {
+                sessions: sessions(&[1, 2, 3]),
+                branches: BTreeMap::from([(
+                    followed.to_owned(),
+                    "a running pull request step follows it".to_owned(),
+                )]),
+            }
+        );
+
+        let key = SecretKey::generate();
+        let result = |task_id: u64, branch: &str| {
+            let mut evidence =
+                Evidence::new(EvidenceKind::Task, "worker", key.public(), peer, task_id);
+            evidence.git = Some(GitCommit {
+                branch: branch.to_owned(),
+                base: "main".into(),
+                commit: Some("c0ffee".into()),
+                files: vec!["docs/page.md".into()],
+                patch_sha256: None,
+                merged: None,
+                left_out: Vec::new(),
+            });
+            Message::TaskResult {
+                task_id,
+                ok: true,
+                output: "done".into(),
+                evidence: Some(Box::new(evidence)),
+                patch: None,
+                refused: false,
+                stopped: None,
+                model: None,
+                usage: None,
+                round: None,
+            }
+        };
+        inner.finish_serving((peer, 1), pull.clone(), result(1, followed));
+        inner.finish_serving((peer, 2), edit.clone(), result(2, made));
+        inner.finish_serving((peer, 3), ask.clone(), result(3, "p2p/boss/3-1796000200"));
+        let waits = "a plan step's result names it, waiting for its requester to resume";
+        assert_eq!(
+            inner.in_use(),
+            InUse {
+                sessions: sessions(&[1, 2]),
+                branches: BTreeMap::from([
+                    (followed.to_owned(), waits.to_owned()),
+                    (made.to_owned(), waits.to_owned()),
+                ]),
+            }
+        );
+
+        tokio::time::advance(STEP_RETENTION).await;
+        assert_eq!(
+            inner.in_use(),
+            InUse::default(),
+            "not once the step's retention ends"
         );
     }
 }

@@ -177,6 +177,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.role = profile.config.role.clone();
         config.models = profile.models();
         config.worktrees_dir = profile.worktrees_dir();
+        // It cleans what its tasks leave by itself, by its owner's limits (#1614).
+        config.housekeeping = Some(profile.clone());
         // Task ids go on after a restart (a plan run resumed waits for its old ones).
         config.task_ids = Some(profile.task_ids_path());
         config.pull_retries = Some(profile.clone());

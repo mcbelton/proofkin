@@ -13,7 +13,8 @@ use crate::protocol::{DiskSpace, MachineResources, MachineSample, ResourceLimits
 
 /// Readings older than this are taken again; younger ones are used as they are.
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
-/// How often the agent's worktrees are measured at most: walking them takes a while.
+/// How often the agent's worktrees, and the model's session logs, are measured at most: walking
+/// them takes a while.
 const SIZE_EVERY: Duration = Duration::from_secs(600);
 /// Processor use is averaged over this.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -173,7 +174,15 @@ impl Gauge {
             home_disk: home_volume.as_ref().map(disk_space),
             worktree_disks,
             worktrees_size,
+            session_logs_size: None,
         }
+    }
+
+    /// The last size measured of folder `dir`, measured as [`Gauge::read`] measures the
+    /// worktrees: on a thread of its own, at most every 10 minutes.
+    pub(crate) fn measured_size(self: &Arc<Self>, dir: &Path) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        self.size(&mut state, dir, Instant::now())
     }
 
     /// Why `work` can't start now, if it can't, with the default floors and ceiling (see
@@ -737,7 +746,10 @@ pub(crate) mod fake {
         pub memory: (u64, u64),
         /// (folder, free, total) of the volumes holding these folders, the innermost first.
         pub volumes: Vec<(PathBuf, u64, u64)>,
+        /// The bytes in any folder `sizes` doesn't name.
         pub size: u64,
+        /// (folder, bytes) of folders of other sizes.
+        pub sizes: Vec<(PathBuf, u64)>,
         /// A volume whose free space shrinks as files are written under its folder.
         pub disk: Option<FakeDisk>,
     }
@@ -760,6 +772,7 @@ pub(crate) mod fake {
                 memory: (16 * GIB, 12 * GIB),
                 volumes: Vec::new(),
                 size: 0,
+                sizes: Vec::new(),
                 disk: None,
             }
         }
@@ -821,8 +834,13 @@ pub(crate) mod fake {
             Some(Volume { id, free, total })
         }
 
-        fn size(&self, _path: &Path) -> u64 {
-            self.readings.lock().unwrap().size
+        fn size(&self, path: &Path) -> u64 {
+            let readings = self.readings.lock().unwrap();
+            readings
+                .sizes
+                .iter()
+                .find(|(folder, _)| folder == path)
+                .map_or(readings.size, |(_, bytes)| *bytes)
         }
     }
 }

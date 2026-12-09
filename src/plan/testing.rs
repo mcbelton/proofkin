@@ -102,6 +102,7 @@ pub(super) fn machine_with(
             }),
             worktree_disks: Vec::new(),
             worktrees_size: None,
+            session_logs_size: None,
         }),
         task_budget: None,
         check_slots: None,

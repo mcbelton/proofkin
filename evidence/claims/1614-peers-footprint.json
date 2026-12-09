@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FOOTPRINT-PAGE-1",
+      "area": "ui",
+      "claim": "The Peers list shows, in each connected peer's Details under its machine line, what its work keeps on disk as its agent last reported it: its footprint in all, then its worktrees, their build caches, its task branches and the model's session logs, with their sizes in the words `proofkin worktrees` uses (`Footprint: 35 GiB · 3 worktrees (2 GiB) · build caches (30 GiB) · 14 task branches · 40 model session logs (3 GiB)`), with when it was measured in its tooltip; and its last cleanup, when and what it removed (`Last cleanup 10:15: removed 2 model session logs and 1 task branch (1 GiB freed)`), with the build trees it left for their worktrees' next task and, in amber, how many it couldn't remove with where its owner reads why, or `No cleanup yet` before its first pass. A peer that reports no footprint, an older one or one that withholds its machine's readings, shows none. Its machine line's tooltip says what the model's session logs take beside its worktrees (#1614).",
+      "tests": [
+        "ui::a_peer_card_shows_its_footprint_and_last_cleanup_in_its_details"
+      ]
+    }
+  ]
+}
