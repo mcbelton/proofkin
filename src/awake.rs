@@ -71,13 +71,16 @@ pub async fn timeout<T>(limit: Duration, work: impl Future<Output = T>) -> Optio
 }
 
 /// What `work` gives, or None (and `work` is dropped) if `limit` of awake time passes first,
-/// not counting the time `paused()` holds (see [`sleep_except`]).
-pub async fn timeout_except<T>(
+/// not counting the time `paused()` holds (see [`sleep_except`]). It is [`timeout_tallied`]'s
+/// future itself, not an `async fn` that awaits it: a layer of its own would copy `work` into
+/// one more frame when polled, and a debug build's frames for a large `work` (an owner's
+/// sign-off of a Microsoft 365 change) overflow a 2 MiB runtime thread's stack.
+pub fn timeout_except<T>(
     limit: Duration,
     paused: impl Fn() -> bool,
     work: impl Future<Output = T>,
-) -> Option<T> {
-    timeout_tallied(limit, paused, |_, _| {}, work).await
+) -> impl Future<Output = Option<T>> {
+    timeout_tallied(limit, paused, |_, _| {}, work)
 }
 
 /// [`timeout_except`], telling `tally` each tick of its wait (see [`sleep_tallied`]).
