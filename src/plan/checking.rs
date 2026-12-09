@@ -494,33 +494,7 @@ fn receivers_of(
         return Vec::new();
     }
     match &step.target {
-        Target::Squad(name) if squads.is_any(name) => {
-            let mut all: Vec<(String, EndpointId)> =
-                peers.iter().map(|p| (p.name.clone(), p.id)).collect();
-            for peer in &recipients.trust.peers {
-                if !all.iter().any(|(name, _)| name == &peer.name) {
-                    all.push((peer.name.clone(), peer.id));
-                }
-            }
-            all
-        }
-        Target::Squad(name) => squads
-            .get(name)
-            .map(|squad| {
-                squad
-                    .members
-                    .iter()
-                    .filter_map(|member| {
-                        let id = peers
-                            .iter()
-                            .find(|p| &p.name == member)
-                            .map(|p| p.id)
-                            .or_else(|| recipients.trust.get_by_name(member).map(|p| p.id))?;
-                        Some((member.clone(), id))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        Target::Squad(name) => squad_receivers(name, peers, squads, recipients),
         Target::Workiq => Vec::new(),
         Target::Peer(name) => peers
             .iter()
@@ -528,6 +502,65 @@ fn receivers_of(
             .map(|p| (p.name.clone(), p.id))
             .collect(),
     }
+}
+
+/// The members of squad `name`, by name, those that are offline too.
+fn squad_receivers(
+    name: &str,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> Vec<(String, EndpointId)> {
+    if squads.is_any(name) {
+        let mut all: Vec<(String, EndpointId)> =
+            peers.iter().map(|p| (p.name.clone(), p.id)).collect();
+        for peer in &recipients.trust.peers {
+            if !all.iter().any(|(name, _)| name == &peer.name) {
+                all.push((peer.name.clone(), peer.id));
+            }
+        }
+        return all;
+    }
+    squads
+        .get(name)
+        .map(|squad| {
+            squad
+                .members
+                .iter()
+                .filter_map(|member| {
+                    let id = peers
+                        .iter()
+                        .find(|p| &p.name == member)
+                        .map(|p| p.id)
+                        .or_else(|| recipients.trust.get_by_name(member).map(|p| p.id))?;
+                    Some((member.clone(), id))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every peer `step` may run on, by name, for what its sharing scopes warn of (#1551): those
+/// it goes to (see [`receivers_of`]), and the members of a pinned step's fallback squad.
+fn may_run_on(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> Vec<(String, EndpointId)> {
+    let mut all = receivers_of(step, peers, squads, recipients);
+    if let Some(fallback) = step
+        .fallback
+        .as_ref()
+        .filter(|_| step.availability.is_none())
+    {
+        for member in squad_receivers(&fallback.squad, peers, squads, recipients) {
+            if !all.iter().any(|(name, _)| name == &member.0) {
+                all.push(member);
+            }
+        }
+    }
+    all
 }
 
 /// Checks `plan` against what is known now (connected peers, their folders, checks
@@ -769,6 +802,16 @@ pub fn preflight(
                             fallback.squad
                         ),
                     );
+                    // The owner's knowledge it would take to a member outside its sharing
+                    // scope (#1551).
+                    if !step.approve {
+                        let receivers = may_run_on(step, peers, squads, recipients);
+                        for message in super::sharing::scope_warnings(
+                            step, kb, skills, &receivers, recipients, squads,
+                        ) {
+                            report(Some(step), false, message);
+                        }
+                    }
                     continue;
                 }
                 if found.is_empty() {
@@ -886,6 +929,13 @@ pub fn preflight(
         }
         if step.approve {
             continue;
+        }
+        // The owner's knowledge it would take to a peer outside its sharing scope (#1551).
+        let receivers = may_run_on(step, peers, squads, recipients);
+        for message in
+            super::sharing::scope_warnings(step, kb, skills, &receivers, recipients, squads)
+        {
+            report(Some(step), false, message);
         }
         let (mut able, mut reasons) = (Vec::new(), Vec::new());
         for &peer in &candidates {
@@ -2705,5 +2755,70 @@ ship after build pr #any:app",
         let found = errors("a #mixed context=hr do");
         assert_eq!(found.len(), 1, "any member the squad may pick: {found:?}");
         assert!(found[0].contains("wide may not receive"), "{}", found[0]);
+    }
+
+    /// The plan check warns of the owner's knowledge a step would take to a peer outside its
+    /// sharing scope (#1551), for any peer the step may run on: a member of its squad, or of a
+    /// pinned step's fallback squad, its peer connected or not; never for the owner's own. It
+    /// names the topic by its name, scope, size and hash, never its text.
+    #[test]
+    fn the_plan_check_warns_of_knowledge_outside_its_scope_for_any_peer_a_step_may_run_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        kb.write("notes", "Own notes.", "").unwrap();
+        let peers: Vec<PeerInfo> = ["mine", "theirs", "other"]
+            .into_iter()
+            .map(|name| any_peer(name, vec![Provider::Copilot], &[crate::shares::DATA_SHARE]))
+            .collect();
+        let recipients = Recipients::new(TrustStore::default(), vec![peers[0].id]);
+        let mut squads = SquadStore::default();
+        squads.set("ours", vec!["mine".into()]).unwrap();
+        squads
+            .set("mixed", vec!["mine".into(), "theirs".into()])
+            .unwrap();
+        squads
+            .set("others", vec!["theirs".into(), "other".into()])
+            .unwrap();
+        let warned = |text: &str| -> Vec<String> {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
+                .into_iter()
+                .filter(|p| p.message.contains("outside its sharing scope"))
+                .inspect(|p| assert!(!p.error && p.step.as_deref() == Some("a"), "{p:?}"))
+                .map(|p| p.message)
+                .collect()
+        };
+
+        assert!(warned("a @mine context=notes do").is_empty());
+        assert!(warned("a #ours context=notes do").is_empty());
+        let hash = crate::evidence::sha256_hex(b"Own notes.");
+        let topic = format!("topic notes (own, 10 characters, SHA-256 {}…)", &hash[..12]);
+        let waits = "the step waits for your approval to share it, and runs without it if you \
+                     refuse";
+        assert_eq!(
+            warned("a #mixed context=notes do"),
+            [format!(
+                "{topic} is outside its sharing scope for theirs: when it goes to theirs, {waits}"
+            )]
+        );
+        assert_eq!(
+            warned("a #others context=notes do"),
+            [format!(
+                "{topic} is outside its sharing scope for other, theirs: when it goes to one of \
+                 them, {waits}"
+            )]
+        );
+        for pinned in ["mine", "gone"] {
+            let found = warned(&format!("a @{pinned} or #mixed context=notes do"));
+            assert_eq!(found.len(), 1, "{pinned}: {found:?}");
+            assert!(
+                found[0].starts_with(&format!("{topic} is outside its sharing scope for theirs:")),
+                "{pinned}: {}",
+                found[0]
+            );
+        }
+        let text = format!("{:?}", warned("a #others context=notes do"));
+        assert!(!text.contains("Own notes."), "{text}");
     }
 }

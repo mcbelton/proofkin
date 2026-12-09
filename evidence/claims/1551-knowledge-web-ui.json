@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-SCOPE-WEB-UI-1551",
+      "area": "knowledge",
+      "claim": "The web UI's Knowledge page shows each topic's and each own skill's sharing scope (Private, Own peers, Named peers or Any peer) in its line and its button's name, with why it has it, and says once that topics and skills from before scopes keep Any peer and that Microsoft 365 labels still apply on top. Opened, a topic or own skill shows who it goes to now and changes it: one of the four scopes, the peers on the allowlist and the squads for Named peers, and a topic's personal mark, which makes it private; it sends only what changed, says Saving… while it saves, shows a refusal inline in the agent's words keeping the choice, and Cancel puts back what is saved; a built-in or plugin skill has no scope. Only the owner changes a scope: without the page's token, or with another, the agent refuses and nothing changes (issue #1551).",
+      "tests": [
+        "ui::the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_owner_can_change_it"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-APPROVAL-WEB-UI-1551",
+      "area": "knowledge",
+      "claim": "Under Waiting for your approval, a plan step's approval to take a topic or skill beyond its sharing scope names it by its name, scope, size and SHA-256, the peer, the step and why, never its text, and takes each of the owner's answers: share it once; share it and widen its scope for good to the peer or a squad of the owner's that the peer is in; refuse and run the step without it; or refuse and stop the step, asked first. While an answer is sent its button says so, and a refusal of the answer shows inline in the agent's words; other approvals keep their card (issue #1551).",
+      "tests": [
+        "ui::a_knowledge_approval_names_what_it_shares_never_its_text_and_takes_each_answer"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-DELEGATE-WEB-UI-1551",
+      "area": "knowledge",
+      "claim": "Settings › This agent › Delegated knowledge approvals sits beside Delegated sign-offs, off by default, says it covers only a topic that holds no Microsoft 365 content and isn't marked personal and never a topic from Microsoft 365, with labels or without, a topic marked personal or a skill, and turns on and off through its own API, saying Saving… and showing a refusal inline (issue #1551).",
+      "tests": [
+        "ui::the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_topics"
+      ]
+    },
+    {
+      "id": "KNOWLEDGE-RECEIVED-WEB-UI-1551",
+      "area": "knowledge",
+      "claim": "On an agent that ran another person's task, the knowledge their agent sent waits under Knowledge › Shared with this agent, each topic and skill by its name, size and hash, never its text: its owner keeps the topics they check under the names they give, asked first before one of theirs is replaced, and the lesson the agent's memory held back, or keeps nothing; a bad or repeated name, nothing checked and the agent's refusals show inline, keeping what was checked and typed, also while the section loads again, and a new share is announced (issue #1551).",
+      "tests": [
+        "ui::shared_knowledge_waits_under_knowledge_until_its_owner_keeps_it_or_not"
+      ]
+    }
+  ]
+}

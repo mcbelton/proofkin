@@ -1026,7 +1026,11 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
   A task whose checks passed adds a lesson to the `--lessons` topic, once, marked with the
   labels of what the task was given (what its plan says the task holds, and `unknown` if
   its model read Work IQ itself, so no peer gets it); lessons older than `--retention-days`
-  (90) are removed. With no options it shows the memory; `--off` clears it. It takes
+  (90) are removed. A task from another person's agent that carried their topics or skills
+  adds no lesson until the worker's owner lets its memory learn from it
+  ([what a peer keeps](docs/knowledge-sharing.md#6-on-the-peer-that-gets-it)). The topics you
+  copy here aren't held to their [sharing scopes](docs/knowledge-sharing.md), which govern
+  what plan steps send. With no options it shows the memory; `--off` clears it. It takes
   effect when the worker next starts.
 
 **Stand-in** (designed, not built yet): a personal AI assistant that answers for you in
@@ -1576,8 +1580,9 @@ work, remove the boss from the worker's allowlist.
 ### Your own peers
 
 One rule says whether a peer is **your own** or another person's (#1325). Linked
-repositories' folders, MCP servers, Microsoft 365 content, automatic approvals and the plans
-your model writes all follow it. A peer is your own when:
+repositories' folders, MCP servers, Microsoft 365 content, automatic approvals, the plans
+your model writes and the [sharing scopes](docs/knowledge-sharing.md) of your knowledge all
+follow it. A peer is your own when:
 
 - it is one of your digital workers, or, on a digital worker, the agent it works for;
 - you marked it as yours: `proofkin peers own <peer> on --profile P`, `peers allow ... --own`,
@@ -1900,6 +1905,18 @@ usage by peer and provider, as providers reported it:
 
 `--limit N` shows more entries and `--json` prints the raw lines.
 
+The boss also writes a line in the profile's `audit.jsonl` for each knowledge topic or skill of
+yours that a plan step's prompt takes to a peer, once the step's task is sent (#1551): within
+its [sharing scope](docs/knowledge-sharing.md), or approved beyond it. The line names the topic
+or skill by name, size and SHA-256, never its text, with the peer and its key, the step and
+run, its scope, and who approved it beyond its scope (`you`, or `boss (delegated)`) with the
+scope an approval widened it to. Each one a sign-off shows a peer approver gets a line too.
+`proofkin audit` and the web UI's audit log say it in words:
+
+```text
+2026-12-08 10:15:02  Shared topic glossary (812 characters, SHA-256 0a1b2c3d4e5f…, scope own) with bob for step build of run 20261208-101500-48213: approved by you
+```
+
 #### Sending the audit log to one place
 
 Each agent keeps its audit log on its own machine. For incident response, it can also send
@@ -1951,9 +1968,9 @@ requester's (#1204):
   `github`. An old key a [key rotation](#rotating-and-revoking-keys) replaced goes as its
   successor while it still works. A peer's GitHub account check (the account it proved, or
   its pause until it proves it again) goes with that peer. For what the owner did on this
-  machine (a pause, a merge hold, their own limits, a merge the boss made for them), the
-  owner, with `"owner": true` and the profile's GitHub account. A stand-in decision has
-  `null`: who asked stays in the stand-in's own log.
+  machine (a pause, a merge hold, their own limits, a merge the boss made for them, a share
+  of their knowledge with a peer), the owner, with `"owner": true` and the profile's GitHub
+  account. A stand-in decision has `null`: who asked stays in the stand-in's own log.
 - `seq`: where the record starts in the agent's `audit.jsonl`. With the agent's key it names
   the record.
 
@@ -2697,7 +2714,10 @@ happened, or is still to come: [Did it resume?](docs/troubleshooting.md#did-it-r
 
 The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
-This is off by default.
+This is off by default. With **Delegated knowledge approvals** on (**Settings › This agent**,
+also off by default), it approves for you a step's share of a topic beyond its
+[sharing scope](docs/knowledge-sharing.md#5-delegated-knowledge-approvals), only of a topic
+that holds no Microsoft 365 content and isn't marked personal.
 
 Pull request merges wait for you by default. Settings › GitHub and the tracker has one
 **Merging** card (#1198): three switches that each show whether they are on, with what they
@@ -4786,12 +4806,12 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
-| `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt. See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
+| `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt; a skill of your own only within its [sharing scope](docs/knowledge-sharing.md). See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
 | `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
 | `effort=level` | The reasoning effort its model works at: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (otherwise the plan's effort or the peer's default; a model that supports fewer takes the nearest below, see [Models](#models)). The peer refuses an effort its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it. Not on sign-offs, team steps or `@workiq` steps. |
 | `context=max` / `context=default` | The context window its model runs on: `max`, the largest the model it runs on offers on its provider (after a fallback, that model's), or `default`, the provider's normal one (otherwise the plan's `context:`, else the peer's default, else `max`; see [Models](#models)). A peer whose owner doesn't allow the window runs the step on the largest it allows, and the result says so. One window per step. Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
-| `context=a,b` / `save=topic` | Puts knowledge base topics in the prompt / saves the step's verified result as a topic. Among `context=`'s items, `max` and `default` (any case) name the context window and every other item is a topic, so `context=max,arch` does both; a topic named `max` or `default` is put in only by `context=all`. |
+| `context=a,b` / `save=topic` | Puts knowledge base topics in the prompt / saves the step's verified result as a topic. Among `context=`'s items, `max` and `default` (any case) name the context window and every other item is a topic, so `context=max,arch` does both; a topic named `max` or `default` is put in only by `context=all`. Each topic goes to the step's peer only within its [sharing scope](docs/knowledge-sharing.md), and a new topic `save=` makes starts as `own`. |
 | `mcp=a,b` | Lets the model use those MCP servers the folder's owner offers you (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)) |
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
@@ -5021,6 +5041,20 @@ review @alice:app verify=test Check the change:
   Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
+- **Knowledge approvals** (#1551): a step that would take a knowledge topic or skill of yours
+  to a peer outside its [sharing scope](docs/knowledge-sharing.md) waits for your approval
+  under **Waiting for your approval** (terminal: `/approvals`), which names it by its name,
+  scope, size and hash, the peer and why, never its text. The plan check warns of it for the
+  peers the step may run on. Answer **Share once** (`/approve <n>`); share it and widen its
+  scope for good to the peer or a squad of yours it is in; **Refuse and run without it**
+  (`/reject <n> <why>`); or **Refuse and stop step**.
+- **Delegated knowledge approvals**: turn this on in the web UI's **Settings › This agent ›
+  Delegated knowledge approvals** (beside **Delegated sign-offs**; off by default) to let the
+  boss approve those for you, but only for a topic that holds no Microsoft 365 content (no
+  Microsoft 365 mark, with labels or without) and isn't marked personal. It never covers a
+  skill, a topic with a Microsoft 365 mark or a topic marked personal: those always wait for
+  you, and the peer a topic would go to can never approve it. `delegate=off` and
+  `delegate: off` don't change it.
 - **Asking for changes**: an approver can also answer **Ask for changes** (terminal:
   `/changes <n> <what>`) with what to change. The steps a model did that the sign-off waits
   for directly are then done again: each starts from its own earlier work (its commit,
@@ -5273,7 +5307,10 @@ In the web UI, **Plugins & tools › Skills** adds a skill (pasted, or loaded fr
 in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together). A linked
 repository's folder can have a skill of its own, drafted from its docs and build files and
 reviewed by you, that its tasks follow unless their step names skills: see
-[Learn this repository](#learn-this-repository).
+[Learn this repository](#learn-this-repository). Each skill of your own has a
+[sharing scope](docs/knowledge-sharing.md), as knowledge topics do, which says which peers
+plan steps may give it to; it keeps **Any peer** until you change it, under **Sharing** when
+you open it. Built-in and plugin skills have no scope and go with every step that names them.
 
 **Repository skills.** A repository can keep skills with its code, in `.proofkin/skills/`
 (tracked by git): they go with every step in its folder, whichever peer runs it, and take
@@ -6487,6 +6524,15 @@ proofkin release publish v1.3.0 --notes notes.md --repo acme/shop --sha 1a2b3c4 
 - A step with `context=a,b` (or `context=all`) gets those topics in its prompt. `max` and
   `default` among them name the step's [context window](#models) instead, so a topic with
   either name is put in only by `context=all`.
+- Each topic, and each skill of your own, has a **sharing scope**, which says which peers plan
+  steps may give it to: `private`, `own` (your [own peers](#your-own-peers)), `peers` (your own
+  and the peers and squads it names) or `any` (#1551). Topics and skills from before scopes
+  keep `any`, and a new topic starts as `own`, one `save=` makes included. A topic you mark
+  personal, and one made from Microsoft 365 content without label information, is `private`
+  until you give it a scope. Beyond its scope a topic or skill goes to a peer only once you
+  approve it, every share is an [audit line](#audit-log), and a peer that gets it keeps none of
+  it until its owner says so. Microsoft 365 labels still apply on top. See
+  [Sharing your knowledge with peers](docs/knowledge-sharing.md).
 
 So reverse-engineered architecture, risks, designs and insights build up across runs.
 
@@ -6508,8 +6554,10 @@ proofkin kb import workiq invoice-retention --query "invoice retention decisions
   without connectors.
 - The topic is marked as Microsoft 365 content with the labels of the results kept (`unknown`
   for a result without label information), so a peer only gets it if its `--m365` grant
-  includes those labels: a topic with people results goes to no peer. Its front matter also
-  has `query:` and `retrieved:` (the date), and it has the source note `Work IQ retrieve`.
+  includes those labels: a topic with people results goes to no peer. A topic with `unknown`
+  among its labels is also `private` until you give it a
+  [sharing scope](docs/knowledge-sharing.md); another new one starts as `own`. Its front matter
+  also has `query:` and `retrieved:` (the date), and it has the source note `Work IQ retrieve`.
 - An existing topic is only overwritten with `--replace`. If every result was withheld
   (blocked, or without a protection status), nothing is written and the error says how many
   were withheld and why.
@@ -6832,9 +6880,12 @@ document with none is one claim, `DOC-1`, signed off, with a warning. The spec i
 knowledge topic `spec-<document>` (from its file name; its text redacted and marked as
 external content), marked as Microsoft 365 content
 (`origin: workiq`) with the document's sensitivity label, or `unknown` when Work IQ gives
-no label information, so only your own agents and digital workers get it. A peer gets the
-plan's steps only with a Microsoft 365 grant that includes that label
-(`proofkin peers allow <peer> --m365 General`), as the import's summary says. Prompts name
+no label information. A peer gets the plan's steps only with a Microsoft 365 grant that
+includes that label (`proofkin peers allow <peer> --m365 General`), as the import's summary
+says, and no grant includes `unknown`. A topic marked `unknown` is also `private` until you
+give it a [sharing scope](docs/knowledge-sharing.md): until then the plan's steps run without
+it, even on your own agents and digital workers, and their cards say so. Give it **Own peers**
+under **Knowledge** for them to get it. Prompts name
 the document by its file name; its link is only in the plan's comment. Its claims and
 prompts still quote the document, and a [tracked run](#tracked-work) would post them on
 GitHub (the run's issue lists the claims and is titled after the first; each step's
@@ -7896,7 +7947,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   both themes. The topic keeps where it came from, so it goes only to peers whose Microsoft
   365 grant covers its labels: its line in the list shows them (*Microsoft 365 · General*),
   and says so when hovered. The page says *no label information* where the label is
-  `unknown`; such a topic goes to no peer. Open a topic and choose **Delete topic** to do
+  `unknown`: such a topic is **Private** until you give it a sharing scope, and no peer's
+  grant includes `unknown`. Open a topic and choose **Delete topic** to do
   what `proofkin kb remove <topic>` does (`DELETE /api/kb/{topic}`, with the page's access
   token). The confirmation names the topic and its size, and the
   [stand-in](#stand-in) topics that answer from it: one with no other knowledge and no MCP
@@ -7905,6 +7957,20 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     **Useful**, **Not useful**, **Pin** and **Delete lesson**, and **Add lesson** for your own
     (see [Plans learn from their runs](#plans-learn-from-their-runs)); it also has
     **Delete topic**, which deletes them all.
+  Each topic's line, and each skill of your own under **Skills** (and in **Plugins &
+  tools**), shows its sharing scope, who plan steps may give it to (#1551): **Private**,
+  **Own peers**, **Named peers** or **Any peer**. The section says once that topics and
+  skills from before scopes keep **Any peer** (a new topic starts as **Own peers**) and that
+  Microsoft 365 labels still apply on top. Open a topic or skill to change its scope under
+  **Sharing** (`PUT /api/scopes/topics/{topic}` or `/api/scopes/skills/{name}`, only with
+  the page's access token): **Named peers** picks from the peers on your allowlist and your
+  squads, and **Personal** marks a topic personal, which makes it private until you give it
+  another scope. On an agent that runs other people's tasks, the knowledge their agents sent
+  waits under **Shared with this agent**, each topic and skill by its name, size and hash:
+  **Keep selected** keeps the topics you check, under the names you give (asking first
+  before it replaces one of yours), and the lesson this agent's memory held back from the
+  task if you check it; **Keep nothing** drops it all. Until then this agent keeps none of it.
+  [Sharing your knowledge with peers](docs/knowledge-sharing.md) has the details.
 - **Schedules**: each schedule in plain words, its next run, its last run's result (with
   a link to the evidence run), and Run now, Pause/Resume, Edit and Delete.
 - **Plugins & tools**: import [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together)
@@ -7939,6 +8005,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Waiting for your approval**: approval requests from plans (yours or teammates'), with
   what you're approving and Approve / Reject (a rejection needs a reason), and **Ask for
   changes** where the sign-off allows another round (it needs a note saying what to change).
+  A plan step that would take a topic or skill of yours to a peer outside its sharing scope
+  waits here too (#1551), named by its name, scope, size and hash, the peer, the step and why,
+  never its text: **Share once**, or choose under *Its scope after sharing* to widen its scope
+  for good to the peer or a squad of yours it is in (**Share and widen scope**); or **Refuse
+  and run without it**, or **Refuse and stop step**, which asks first
+  ([more](docs/knowledge-sharing.md#4-approval-beyond-the-scope)).
 - **Evidence runs**: every plan run, and every task kept as evidence, with what it was
   about and its verdict. Open one to read its report (claims, checks, commits, signatures)
   and a fresh signature check, or **Download** its `run.json` for anyone to verify
@@ -7992,8 +8064,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
   merged*). A team run you led for a peer's team step is that peer's to resume, with the
   plan the step is in.
-- **Audit log**: peer tasks on agents with `--serve` and the boss's delegated sign-offs,
-  updated live.
+- **Audit log**: peer tasks on agents with `--serve`, the boss's delegated sign-offs, and
+  each topic or skill of yours a plan step shared with a peer (by its name, size and hash,
+  with who approved it beyond its scope, never its text), updated live.
 - **Get started**: a new agent (nobody on its allowlist yet) shows its first steps in
   place of the empty conversation: share your ticket, add a teammate's, create a
   digital worker, start an app with **New repository**, or make an app of several
@@ -9811,6 +9884,16 @@ nothing of the log goes to peers.
   `peers allow ... --m365` command that grants them. The check is made again before each task
   is sent, and the step fails with the same message if the grant changed. Your own digital
   workers are never refused.
+- Your knowledge goes to peers only within its sharing scope (#1551,
+  [Sharing your knowledge with peers](docs/knowledge-sharing.md)). Each topic, and each skill
+  of your own, is `private`, `own`, `peers` or `any`; a plan step's prompt takes it to the peer
+  that gets the step only within that scope, decided when the step is sent, and a private one
+  to nobody. Beyond its scope it waits for your approval, which only you give, on your own
+  agent (or the boss for you, if you turn that on, for a topic that holds no Microsoft 365
+  content and isn't marked personal); the peer it would go to never can. Every share is an
+  audit line with the topic's or skill's hash, never its text. A peer that gets it has a topic
+  only inside the external-content envelope, and keeps nothing of it, as a topic or a lesson,
+  until its owner says so. Microsoft 365 label grants still apply on top.
 - Results are signed by the agent that produced them, and checks a peer asks for run only
   with `full` access ([EDD with agents](#evidence-driven-development-with-agents)).
   Approval requests need only the allowlist, and each peer may have at most 20 open.
@@ -10792,7 +10875,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
-- [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256
+- [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's Attach image, its thumbnails and the full-size view (see [Images in a message](#images-in-a-message))
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
@@ -10814,7 +10897,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/evidence.rs](src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
-- [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
+- [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides); [src/knowledge/scope.rs](src/knowledge/scope.rs): the sharing scopes of topics and profile skills; [src/plan/sharing.rs](src/plan/sharing.rs): what a step's prompt takes of them to the peer that gets it, its approvals and audit lines; [src/agent/knowledge_shares.rs](src/agent/knowledge_shares.rs): those approvals, and what a peer holds of other people's knowledge for its owner (see [docs/knowledge-sharing.md](docs/knowledge-sharing.md))
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
 - [src/design.rs](src/design.rs) and [design-starter/](design-starter): the design and review checks (`design:arch`, `design:data`, `design:threats`, `design:tests`, `design:ops`, `review:decks`, `review:rehearsal`) and the `design init` starter
@@ -10853,6 +10936,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows
+- [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

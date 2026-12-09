@@ -57,6 +57,7 @@ mod ideas;
 mod images;
 mod invites;
 mod kept_tasks;
+mod knowledge_shares;
 mod live;
 mod models;
 mod ops;
@@ -76,6 +77,7 @@ mod retro;
 mod running_ui;
 mod runs;
 mod schedules;
+mod scopes;
 mod sessions;
 mod settings;
 mod sharing;
@@ -183,6 +185,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/40-schedules.js"),
     include_str!("../ui/app/45-playbooks.js"),
     include_str!("../ui/app/50-health.js"),
+    include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/60-workiq.js"),
     include_str!("../ui/app/62-images.js"),
@@ -2007,6 +2010,31 @@ async fn start_inner(
         .route(
             "/api/kb/plan-lessons/{id}",
             put(retro::change_lesson).delete(retro::delete_lesson),
+        )
+        // What each topic and skill of the owner's may go to in a step's prompt (#1551).
+        .route(
+            "/api/scopes/topics/{topic}",
+            get(scopes::topic_scope).put(scopes::change_topic_scope),
+        )
+        .route(
+            "/api/scopes/skills/{name}",
+            get(scopes::skill_scope).put(scopes::change_skill_scope),
+        )
+        // Sharing it beyond its scope, which plan steps wait for, and what this agent keeps of
+        // other people's knowledge shared with it (#1551).
+        .route("/api/knowledge/approvals", get(knowledge_shares::approvals))
+        .route(
+            "/api/knowledge/approvals/{id}",
+            post(knowledge_shares::answer),
+        )
+        .route(
+            "/api/plans/delegate-knowledge",
+            get(knowledge_shares::delegate_setting).put(knowledge_shares::change_delegate_setting),
+        )
+        .route("/api/knowledge/received", get(knowledge_shares::received))
+        .route(
+            "/api/knowledge/received/{id}",
+            post(knowledge_shares::keep).delete(knowledge_shares::drop_received),
         )
         .route("/api/plans/check", post(check_plan))
         .route(

@@ -75,16 +75,20 @@ async function loadOps() {
     return el("li", {},
       el("button", {
         type: "button", class: "run-open", onclick: () => openTopic(k.name),
-        "aria-label": `Open knowledge topic ${k.name}${origin ? ` (${origin.text})` : ""}${cut ? ", cut to fit the size kept" : ""}`,
+        "aria-label": `Open knowledge topic ${k.name}${origin ? ` (${origin.text})` : ""}, ${sharingSummary(k.sharing)}${cut ? ", cut to fit the size kept" : ""}`,
       },
       el("span", { class: "task-title", text: k.name }),
       el("span", { class: "kb-facts" },
         origin ? el("span", { class: "muted small kb-origin", title: origin.title, text: origin.text }) : null,
+        // Who plan steps may give it to (#1551).
+        sharingBadge(k.sharing, "topic"),
         k.tsg ? el("span", { class: `badge ${k.tsg.status === "active" ? "ok" : "neutral"}`, text: `TSG · ${k.tsg.status}` })
           : el("span", { class: "muted small", text: `${k.chars} chars` }),
         cut ? el("span", { class: "badge cut", title: "Cut at import to stay within the size kept: the topic ends with a line saying where and about how much wasn't kept.", text: "cut" }) : null)));
   }) :
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
+  // What other people's agents shared with their tasks here, waiting for you (#1551).
+  await loadReceivedKnowledge();
 }
 
 /** How often a monitor runs its check ("every minute", "every 5 min"). */
@@ -334,10 +338,16 @@ async function loadSkills() {
   state.skills = res.skills;
   state.agents = res.agents ?? [];
   $("#skills-summary").textContent = `Skills (${res.skills.length})`;
+  // Your own skills show who plan steps may give them to (#1551); others go wherever named.
   $("#skill-list").replaceChildren(...res.skills.map((s) => el("li", {},
-    el("button", { type: "button", class: "run-open", onclick: () => openSkill(s.name), "aria-label": `Open skill ${s.name}` },
-      el("span", { class: "task-title", text: s.name }),
-      el("span", { class: `badge ${s.source === "profile" ? "ok" : "neutral"}`, text: s.source })),
+    el("button", {
+      type: "button", class: "run-open", onclick: () => openSkill(s.name),
+      "aria-label": `Open skill ${s.name}${s.source === "profile" ? `, ${sharingSummary(s.sharing)}` : ""}`,
+    },
+    el("span", { class: "task-title", text: s.name }),
+    el("span", { class: "kb-facts" },
+      el("span", { class: `badge ${s.source === "profile" ? "ok" : "neutral"}`, text: s.source }),
+      s.source === "profile" ? sharingBadge(s.sharing, "skill") : null)),
     el("div", { class: "muted small", text: s.description }))));
 }
 
@@ -365,6 +375,7 @@ async function openSkill(name) {
     const res = await api(`/api/skills/${encodeURIComponent(name)}`);
     runDialogFor(`Skill: ${name}`);
     $("#run-report").replaceChildren(markdownShown.skill(res.text));
+    showSharing("skill", name, res);
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
@@ -553,6 +564,7 @@ async function openTopic(topic) {
     if (res.lessons) showPlanLessons($("#run-report"), res.lessons);
     else $("#run-report").replaceChildren(markdownShown.topic(res.text));
     shownTopic = topic;
+    showSharing("topic", topic, res);
     const remove = $("#run-delete-topic");
     remove.hidden = false;
     remove.onclick = () => deleteTopic(topic, res, remove);
@@ -566,7 +578,8 @@ async function openTopic(topic) {
 // The knowledge topic the run dialog shows, which its Delete topic deletes (null: none).
 let shownTopic = null;
 
-/** Hides Delete topic and its error: the run dialog shows no knowledge topic now. */
+/** Hides Delete topic, its error and the Sharing box: the run dialog shows no knowledge topic
+ * (or skill) now. */
 function hideTopicDelete() {
   shownTopic = null;
   const remove = $("#run-delete-topic");
@@ -575,6 +588,7 @@ function hideTopicDelete() {
   remove.textContent = "Delete topic";
   remove.onclick = null;
   $("#run-delete-error").textContent = "";
+  hideSharing();
 }
 
 /** What deleting the knowledge topic `topic` loses, for its confirmation (`res`: what

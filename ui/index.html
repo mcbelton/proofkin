@@ -519,6 +519,13 @@
           </span>
         </div>
         <p class="muted small">What agents learned about your systems: saved by plan steps (<span class="mono">save=</span>), used by them (<span class="mono">context=</span>). TSGs fix incidents automatically.</p>
+        <p class="muted small" id="kb-scopes-note">Each topic, and each skill of your own, has a sharing scope: who plan steps may give it to (Private, Own peers, Named peers or Any peer). Open one to change it. Topics and skills from before sharing scopes keep Any peer, and a new topic starts as Own peers. Microsoft 365 labels still apply on top of every scope.</p>
+        <section class="kb-received" id="kb-received" aria-labelledby="kb-received-h" hidden>
+          <h3 id="kb-received-h">Shared with this agent</h3>
+          <p class="muted small">Knowledge other people's agents sent with their tasks here, named by its size and hash. This agent keeps none of it, as a topic or in what its memory learns, until you say so.</p>
+          <p class="form-error" id="kb-received-error" role="alert"></p>
+          <ul class="kb-received-list" id="kb-received-list"></ul>
+        </section>
         <ul class="kb-list" id="kb-list"></ul>
         <details class="skills-box">
           <summary id="skills-summary">Skills</summary>
@@ -547,7 +554,7 @@
           <h2 id="audit-h">Audit log</h2>
           <span class="count" id="audit-count"></span>
         </div>
-        <p class="muted small">Peer tasks, delegated sign-offs and automatic merges. The log keeps prompt fingerprints, not prompts.</p>
+        <p class="muted small">Peer tasks, delegated sign-offs, automatic merges and the knowledge your plan steps shared. The log keeps fingerprints of prompts and knowledge, not their text.</p>
         <ol class="task-list" id="audit-list"></ol>
       </section>
     </section>
@@ -728,6 +735,13 @@
             <button type="button" class="btn small" id="plan-delegate" aria-describedby="plan-delegate-hint" disabled>Loading...</button>
             <p class="muted small setting-what" id="plan-delegate-hint">Let the boss's model review and answer your plan sign-offs. You can still answer first. Microsoft 365 changes always need you.</p>
             <p class="form-error" id="plan-delegate-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-delegate-knowledge-h" data-setting="delegate-knowledge">
+            <div class="card-head"><h3 id="setting-delegate-knowledge-h">Delegated knowledge approvals</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-delegate-knowledge" aria-describedby="plan-delegate-knowledge-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-delegate-knowledge-hint">Off by default. When on, the boss approves for you a plan step that would share a knowledge topic beyond its sharing scope, but only a topic that holds no Microsoft 365 content and isn't marked personal. It never covers a topic from Microsoft 365, with labels or without, a topic marked personal or a skill: those always wait for you. The peer a topic would go to can never approve it.</p>
+            <p class="form-error" id="plan-delegate-knowledge-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-pull-request-reviews-h" data-setting="pull-request-reviews">
             <div class="card-head"><h3 id="setting-pull-request-reviews-h">Pull request reviews</h3></div>
@@ -2142,6 +2156,10 @@
       <section id="run-perf" class="run-e2e run-perf" tabindex="0" aria-labelledby="run-perf-h" hidden>
         <h3 id="run-perf-h">Performance</h3>
         <div id="run-perf-view"></div>
+      </section>
+      <section id="run-sharing" class="run-sharing" aria-labelledby="run-sharing-h" hidden>
+        <h3 id="run-sharing-h">Sharing</h3>
+        <div id="run-sharing-body"></div>
       </section>
       <div id="run-report" class="result" tabindex="0"></div>
     </div>

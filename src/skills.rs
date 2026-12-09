@@ -23,6 +23,11 @@
 //! ...
 //! ```
 //!
+//! A profile's own skills have a sharing scope (see [`crate::knowledge::scope`]): a step's
+//! `skill=` puts one in the prompt of the peer that runs the step only within it, and a private
+//! one never ([`Skills::step_sections`]). Built-in, plugin and repository skills go wherever a
+//! step names them.
+//!
 //! An agent is a role a plan step can take (`agent=name`): Markdown instructions with
 //! front matter naming the skills it follows and the MCP servers it uses, the layout
 //! of GitHub Copilot and Claude Code agents (`tools` and `model` are left out: what a
@@ -48,6 +53,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::knowledge::scope::{self, Kind, Part, Scope, ScopeStore, Sharing, Span};
 use crate::profile::validate_name;
 
 /// The longest skill read from a file (it goes into prompts).
@@ -196,6 +202,19 @@ pub struct PluginSkillRef {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+}
+
+/// The skills [`Skills::step_sections`] puts in a plan step's prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepSkills {
+    /// Their sections, as [`Skills::sections_in`] gives them but for the private profile
+    /// skills.
+    pub text: String,
+    /// Where each skill in `text` is, for the worker.
+    pub sections: Vec<SkillSection>,
+    /// Each profile skill named, with its scope and where its section is in `text`: none for
+    /// a private one, which no step's prompt has.
+    pub parts: Vec<Part>,
 }
 
 /// Reads a skill to import: a `SKILL.md`, a folder with one, or a Markdown file.
@@ -520,6 +539,43 @@ impl Skills {
         &self.dir
     }
 
+    /// Where its owner's sharing of the profile's skills is kept (see
+    /// [`crate::knowledge::scope`]).
+    fn scope_path(&self) -> PathBuf {
+        self.dir.join(scope::FILE)
+    }
+
+    /// What its owner set for the profile's skills' sharing.
+    pub fn scopes(&self) -> Result<ScopeStore> {
+        ScopeStore::load(&self.scope_path())
+            .context("what the profile's skills may be shared with can't be read")
+    }
+
+    /// Profile skill `name`'s sharing now; none for a built-in or plugin skill, which goes
+    /// wherever a step names it.
+    pub fn sharing(&self, name: &str) -> Result<Option<Sharing>> {
+        if self.own(name).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(scope::skill_sharing(self.scopes()?.get(name))))
+    }
+
+    /// Gives profile skill `name` the scope `scope`, as its owner says; returns its sharing
+    /// now. Only the profile's own skills have scopes.
+    pub fn set_scope(&self, name: &str, scope: Scope) -> Result<Sharing> {
+        if self.own(name).is_none() {
+            bail!(
+                "'{name}' isn't a skill of your own: only your own skills have a scope; built-in \
+                 and plugin skills go with every step that names them"
+            );
+        }
+        ScopeStore::update(&self.scope_path(), |store| {
+            let record = store.records.entry(name.to_owned()).or_default();
+            record.scope = Some(scope);
+            Ok(scope::skill_sharing(Some(record)))
+        })
+    }
+
     fn own(&self, name: &str) -> Option<String> {
         validate_name(name).ok()?;
         std::fs::read_to_string(self.dir.join(format!("{name}.md"))).ok()
@@ -723,8 +779,28 @@ impl Skills {
         names: &[String],
         folder: Option<&str>,
     ) -> Result<(String, Vec<SkillSection>)> {
-        let mut text = String::new();
-        let mut sections = Vec::new();
+        let found = self.gather(names, folder, None)?;
+        Ok((found.text, found.sections))
+    }
+
+    /// [`Skills::sections_in`] for a plan step's prompt: a private profile skill is left out,
+    /// and each profile skill is named with its scope and where its section is, so the step's
+    /// send leaves it out of the prompt of a peer outside its scope (see
+    /// [`crate::knowledge::scope`]). Sharing that can't be read is an error.
+    pub fn step_sections(&self, names: &[String], folder: Option<&str>) -> Result<StepSkills> {
+        let scopes = self.scopes()?;
+        self.gather(names, folder, Some(&scopes))
+    }
+
+    /// The sections of the skills `names`, for a step in `folder`; with `scopes`, its profile
+    /// skills named as parts, the private ones left out.
+    fn gather(
+        &self,
+        names: &[String],
+        folder: Option<&str>,
+        scopes: Option<&ScopeStore>,
+    ) -> Result<StepSkills> {
+        let mut found = StepSkills::default();
         // The folder's repository skills, read once a name needs them.
         let mut in_folder: Option<FolderSkills> = None;
         for name in names {
@@ -745,15 +821,31 @@ impl Skills {
                 },
             };
             let body = parse(&full).1.trim();
-            text += &format!("\n### Skill: {name}\n{body}\n");
-            sections.push(SkillSection {
+            let section = format!("\n### Skill: {name}\n{body}\n");
+            if let (Some(_), Some(scopes)) = (&own, scopes) {
+                let sharing = scope::skill_sharing(scopes.get(name));
+                let mut part = Part::of(Kind::Skill, name, sharing.scope, body);
+                let private = part.scope == Scope::Private;
+                if !private {
+                    part.at = Some(Span {
+                        start: found.text.len(),
+                        len: section.len(),
+                    });
+                }
+                found.parts.push(part);
+                if private {
+                    continue;
+                }
+            }
+            found.text += &section;
+            found.sections.push(SkillSection {
                 name: name.clone(),
                 len: body.len(),
                 sha256: crate::evidence::sha256_hex(body.as_bytes()),
                 overrides_repository: own.as_deref().is_some_and(overrides_repository),
             });
         }
-        Ok((text, sections))
+        Ok(found)
     }
 
     /// A file that goes into prompts, at most 64 KB.
@@ -996,6 +1088,50 @@ impl Skills {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The profile's own skills read as `any` until their owner gives one a scope (#1551), and
+    /// only they take one: built-in and plugin skills go wherever a step names them. A private
+    /// skill stays out of a step's sections, and the step's other profile skills are named with
+    /// their scopes and where they are.
+    #[test]
+    fn existing_skills_read_as_any_and_a_private_one_stays_out_of_a_steps_sections() {
+        use crate::knowledge::scope::Why;
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        skills.add("house-style", "Use tabs.").unwrap();
+        skills.add("pricing", "Quote our margins.").unwrap();
+        let sharing = skills.sharing("house-style").unwrap().unwrap();
+        assert_eq!((sharing.scope, sharing.why), (Scope::Any, Why::Default));
+        assert_eq!(skills.sharing("code-review").unwrap(), None, "built in");
+        assert!(skills.set_scope("code-review", Scope::Own).is_err());
+        let private = skills.set_scope("pricing", Scope::Private).unwrap();
+        assert_eq!((private.scope, private.why), (Scope::Private, Why::Chosen));
+
+        let names: Vec<String> = ["house-style", "pricing", "code-review"]
+            .map(str::to_owned)
+            .to_vec();
+        let found = skills.step_sections(&names, None).unwrap();
+        assert!(!found.text.contains("margins"), "{}", found.text);
+        let sent: Vec<&str> = found.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(sent, ["house-style", "code-review"]);
+        let parts: Vec<(&str, &Scope, bool)> = found
+            .parts
+            .iter()
+            .map(|p| (p.name.as_str(), &p.scope, p.at.is_some()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("house-style", &Scope::Any, true),
+                ("pricing", &Scope::Private, false)
+            ]
+        );
+        let at = found.parts[0].at.unwrap();
+        assert_eq!(
+            &found.text[at.start..at.start + at.len],
+            "\n### Skill: house-style\nUse tabs.\n"
+        );
+    }
 
     #[test]
     fn built_in_skills_are_listed_and_profile_skills_replace_them() {

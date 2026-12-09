@@ -17515,6 +17515,15 @@ fn the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_ap
     settings_cases("proposals");
 }
 
+/// This agent › Delegated knowledge approvals (#1551) sits beside Delegated sign-offs: off by
+/// default, it says it covers only a topic without labels that isn't marked personal, never a
+/// topic with labels, one marked personal or a skill, and turns on and off through its own API,
+/// saying "Saving…" and showing a refusal inline.
+#[test]
+fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_topics() {
+    settings_cases("knowledge");
+}
+
 /// Runs one part of the peer review cases (tests/peer-reviews.test.cjs) in node, on
 /// ui/app.js's own functions.
 fn peer_review_ui_cases(part: &str) {
@@ -20129,6 +20138,199 @@ async fn the_workiq_import_route_writes_nothing_when_every_result_was_withheld()
         "{error}"
     );
     assert!(profile.knowledge().list().is_empty());
+    agent.shutdown().await;
+}
+
+/// The web UI's API for the owner's knowledge beyond its scope (#1551) answers only with the
+/// web UI's token: the delegated knowledge approvals setting, off by default, turns on and off;
+/// the approvals plan steps wait for are listed, and an answer that can't be is refused in
+/// plain words; the knowledge other people's agents shared here is listed, and what isn't there
+/// can't be kept.
+#[tokio::test]
+async fn the_knowledge_approvals_api_answers_only_with_the_token_and_turns_delegation_on_and_off() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let host = format!("127.0.0.1:{port}");
+    let call = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let (host, token) = (host.clone(), token.clone());
+        let body = body.map(|body| body.to_string());
+        async move { request(port, method, path, &host, Some(&token), body.as_deref()).await }
+    };
+    let setting = "/api/plans/delegate-knowledge";
+    assert_eq!(
+        call("GET", setting, None).await.json(),
+        json!({ "enabled": false })
+    );
+    let on = r#"{"enabled":true}"#;
+    let anonymous = request(port, "PUT", setting, &host, None, Some(on)).await;
+    assert_eq!(anonymous.status, 401, "only with the token");
+    let turned = call("PUT", setting, Some(json!({ "enabled": true }))).await;
+    assert_eq!(turned.status, 200, "{}", turned.body);
+    assert_eq!(turned.json(), json!({ "enabled": true }));
+    assert!(profile.reload().unwrap().config.delegate_knowledge);
+    call("PUT", setting, Some(json!({ "enabled": false }))).await;
+    assert!(!profile.reload().unwrap().config.delegate_knowledge);
+
+    let approvals = call("GET", "/api/knowledge/approvals", None).await;
+    assert_eq!(approvals.json(), json!({ "approvals": [] }));
+    let answer = "/api/knowledge/approvals/7";
+    let anonymous = request(port, "POST", answer, &host, None, Some(r#"{"share":true}"#)).await;
+    assert_eq!(anonymous.status, 401, "only with the token");
+    for (body, status, said) in [
+        (json!({ "share": true, "stop": true }), 400, "not both"),
+        (
+            json!({ "share": false, "widen": "#devboxes" }),
+            400,
+            "Only sharing it widens its scope",
+        ),
+        (json!({ "share": true }), 404, "There is no approval 7"),
+    ] {
+        let answered = call("POST", answer, Some(body)).await;
+        assert_eq!(answered.status, status, "{}", answered.body);
+        let error = answered.json()["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(error.contains(said), "{error}");
+    }
+
+    let received = call("GET", "/api/knowledge/received", None).await;
+    assert_eq!(received.json(), json!({ "received": [] }));
+    let kept = call(
+        "POST",
+        "/api/knowledge/received/7",
+        Some(json!({ "learn": true })),
+    )
+    .await;
+    assert_eq!(kept.status, 400, "{}", kept.body);
+    assert!(
+        kept.body.contains("there is no received knowledge 7"),
+        "{}",
+        kept.body
+    );
+    let dropped = call("DELETE", "/api/knowledge/received/7", None).await;
+    assert_eq!(dropped.status, 404, "{}", dropped.body);
+    agent.shutdown().await;
+}
+
+/// The Knowledge page's API shows each topic's and each own skill's sharing scope with why it
+/// has it (#1551), and changes it, and a topic's personal mark, only with the web UI's token:
+/// a peers scope names its peers and squads, a topic marked personal is private until it gets
+/// another scope, only the profile's own skills take a scope, and what can't be is refused in
+/// plain words.
+#[tokio::test]
+async fn the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let host = format!("127.0.0.1:{port}");
+    let kb = profile.knowledge();
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    profile.skills().add("house-style", "Use tabs.").unwrap();
+    let call = |method: &'static str, path: &'static str, body: Value| {
+        let (host, token, body) = (host.clone(), token.clone(), body.to_string());
+        async move { request(port, method, path, &host, Some(&token), Some(&body)).await }
+    };
+    let get = |path: &'static str| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            request(port, "GET", path, &host, Some(&token), None)
+                .await
+                .json()
+        }
+    };
+
+    let ops = get("/api/ops").await;
+    assert_eq!(
+        ops["knowledge"][0]["sharing"],
+        json!({ "scope": "own", "why": "default" })
+    );
+    assert_eq!(get("/api/kb/notes").await["sharing"]["scope"], "own");
+
+    let path = "/api/scopes/topics/notes";
+    let peers = json!({ "scope": "peers", "peers": ["@alice"], "squads": ["#devboxes"] });
+    let body = peers.to_string();
+    let anonymous = request(port, "PUT", path, &host, None, Some(&body)).await;
+    assert_eq!(anonymous.status, 401, "only with the token");
+    let changed = call("PUT", path, peers).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let shared = json!({
+        "scope": "peers", "peers": ["alice"], "squads": ["devboxes"], "why": "chosen",
+    });
+    assert_eq!(changed.json()["sharing"], shared);
+    assert_eq!(get(path).await["sharing"], shared);
+    let personal = call("PUT", path, json!({ "personal": true })).await.json();
+    assert_eq!(
+        personal["sharing"],
+        json!({ "scope": "private", "why": "personal", "personal": true })
+    );
+    let own = call("PUT", path, json!({ "scope": "own" })).await.json();
+    assert_eq!(
+        own["sharing"],
+        json!({ "scope": "own", "why": "chosen", "personal": true })
+    );
+    for (body, said) in [
+        (json!({ "scope": "peers" }), "name the peers or squads"),
+        (
+            json!({ "scope": "everyone" }),
+            "a scope is private, own, peers or any",
+        ),
+        (json!({ "squads": ["devboxes"] }), "go with the scope peers"),
+        (json!({}), "Give the topic a scope"),
+    ] {
+        let refused = call("PUT", path, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(
+            refused.json()["error"].as_str().unwrap().contains(said),
+            "{}",
+            refused.body
+        );
+    }
+    let missing = call(
+        "PUT",
+        "/api/scopes/topics/missing",
+        json!({ "scope": "own" }),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+
+    let listed = get("/api/skills").await;
+    let skill = |name: &str| {
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        skill("house-style")["sharing"],
+        json!({ "scope": "any", "why": "default" })
+    );
+    assert!(skill("code-review").get("sharing").is_none(), "built in");
+    let path = "/api/scopes/skills/house-style";
+    let private = call("PUT", path, json!({ "scope": "private" })).await;
+    assert_eq!(private.status, 200, "{}", private.body);
+    assert_eq!(
+        get(path).await["sharing"],
+        json!({ "scope": "private", "why": "chosen" })
+    );
+    let refused = call("PUT", path, json!({ "personal": true })).await;
+    assert_eq!(refused.status, 400);
+    let built_in = call(
+        "PUT",
+        "/api/scopes/skills/code-review",
+        json!({ "scope": "own" }),
+    )
+    .await;
+    assert_eq!(built_in.status, 400);
+    assert!(
+        built_in.body.contains("isn't a skill of your own"),
+        "{}",
+        built_in.body
+    );
+    let missing = call("PUT", "/api/scopes/skills/nope", json!({ "scope": "own" })).await;
+    assert_eq!(missing.status, 404);
     agent.shutdown().await;
 }
 
@@ -23728,6 +23930,91 @@ async fn delete_topic_confirms_with_the_stand_in_topics_and_redraws_the_knowledg
     assert!(stdout.starts_with("ok: "), "{stdout}");
     assert!(profile.knowledge().names().is_empty());
     agent.shutdown().await;
+}
+
+/// The Knowledge page shows each topic's sharing scope (#1551) and changes it, and only the
+/// owner can (tests/kb_scope.test.cjs, on the page's own scripts against the owner's web UI):
+/// each topic's and own skill's line shows its scope and why, and the page says once that topics
+/// and skills from before scopes keep any and that Microsoft 365 labels still apply on top; a
+/// topic's dialog shows who it goes to now and changes it (private, own, named peers or squads,
+/// any) and its personal mark, which makes it private, saying "Saving…" and showing a refusal
+/// inline in the agent's words; a change without the page's token, or with another, is refused
+/// and changes nothing.
+#[tokio::test]
+async fn the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_owner_can_change_it() {
+    use proofkin::knowledge::scope::{Scope, Why};
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let kb = profile.knowledge();
+    // Written before topics had scopes: nothing records it.
+    std::fs::create_dir_all(kb.dir()).unwrap();
+    std::fs::write(kb.dir().join("architecture.md"), "Three services.\n").unwrap();
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    profile.skills().add("house-style", "Use tabs.").unwrap();
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kb_scope.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the Knowledge page's sharing tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    // What the page changed is the profile's; what it didn't touch keeps its default.
+    let skill = profile.skills().sharing("house-style").unwrap().unwrap();
+    assert_eq!((skill.scope, skill.why), (Scope::Own, Why::Chosen));
+    let old = kb.sharing("architecture").unwrap();
+    assert_eq!((old.scope, old.why), (Scope::Any, Why::Default));
+    assert!(kb.read_if_exists("notes").unwrap().is_none());
+    agent.shutdown().await;
+}
+
+/// Runs one part of the knowledge sharing cases (tests/knowledge_shares.test.cjs) in node, on
+/// ui/index.html and ui/app.js's own functions.
+fn knowledge_share_ui_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("knowledge_shares.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the knowledge sharing tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A plan step's approval to share a topic beyond its scope (#1551) names it by its name, scope,
+/// size and hash, the peer, the step and why, never its text, and takes each answer: share it
+/// once, share it and widen its scope for good to the peer or a squad of yours it is in, refuse
+/// and run the step without it, or refuse and stop the step (asked first), saying so while it is
+/// sent and showing a refusal inline in the agent's words.
+#[test]
+fn a_knowledge_approval_names_what_it_shares_never_its_text_and_takes_each_answer() {
+    knowledge_share_ui_cases("approval");
+}
+
+/// On an agent that ran another person's task (#1551), what their agent shared waits under
+/// Knowledge, each topic and skill by its name, size and hash: its owner keeps the topics they
+/// check under the names they give (asked first before one of theirs is replaced) and the lesson
+/// its memory held back, or keeps nothing; what is wrong shows inline, keeping what was checked
+/// and typed while the section loads again.
+#[test]
+fn shared_knowledge_waits_under_knowledge_until_its_owner_keeps_it_or_not() {
+    knowledge_share_ui_cases("received");
+}
+
+/// The web UI's audit log says each share of the owner's knowledge in words (#1551): the topic
+/// or skill, its size and hash, the peer, the step and who approved it, never its text.
+#[test]
+fn the_audit_log_says_each_share_of_your_knowledge_in_words() {
+    knowledge_share_ui_cases("audit");
 }
 
 /// The lesson in `answer`'s lessons with `text`.

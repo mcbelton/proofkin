@@ -35,6 +35,9 @@
 //!
 //! See [`parse_mark`] and [`with_mark`]; plans use the mark to keep the content from peers
 //! that may not have it (docs/work-iq.md, section 4).
+//!
+//! Each topic has a sharing scope (see [`scope`]): a step's `context=` puts it in the prompt
+//! of the peer that runs the step only within it ([`KnowledgeBase::step_context`]).
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -43,6 +46,10 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::profile::validate_name;
+
+pub mod scope;
+
+use scope::{Kind, Part, Record, Scope, ScopeStore, Sharing, Span};
 
 /// Most knowledge put into one prompt.
 pub const MAX_CONTEXT_CHARS: usize = 24_000;
@@ -62,6 +69,23 @@ pub struct Topic {
     /// the size it kept (the topic ends with a line saying so).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// Who it may go to in a step's prompt, and why (see [`scope`]); none if what its owner
+    /// set can't be read, and then no step gets it (see [`KnowledgeBase::step_context`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<Sharing>,
+}
+
+/// The knowledge [`KnowledgeBase::step_context`] puts in a plan step's prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepKnowledge {
+    /// The topics' sections, as [`KnowledgeBase::context`] gives them but for the private
+    /// topics.
+    pub text: String,
+    /// Each topic in `text`, with its scope and where its section is, then each private topic
+    /// the step names (not those `all` takes in), which no step's prompt has.
+    pub parts: Vec<Part>,
+    /// How many private topics were left out.
+    pub private: usize,
 }
 
 /// A troubleshooting guide's machine-readable part.
@@ -233,6 +257,77 @@ impl KnowledgeBase {
         Ok(self.dir.join(format!("{topic}.md")))
     }
 
+    /// Where its owner's sharing of its topics is kept (see [`scope`]).
+    fn scope_path(&self) -> PathBuf {
+        self.dir.join(scope::FILE)
+    }
+
+    /// What its owner set for its topics' sharing (see [`scope`]).
+    pub fn scopes(&self) -> Result<ScopeStore> {
+        ScopeStore::load(&self.scope_path())
+            .context("what the knowledge base's topics may be shared with can't be read")
+    }
+
+    /// `topic`'s sharing now (see [`scope`]).
+    pub fn sharing(&self, topic: &str) -> Result<Sharing> {
+        let text = self.read(topic)?;
+        let store = self.scopes()?;
+        Ok(scope::topic_sharing(
+            store.get(topic),
+            parse_mark(&text).as_deref(),
+        ))
+    }
+
+    /// Marks `topic` personal or not (`personal`), then gives it `scope`, as its owner says;
+    /// returns its sharing now (see [`scope`]). Marking it personal makes it private until it
+    /// gets another scope.
+    pub fn set_sharing(
+        &self,
+        topic: &str,
+        scope: Option<Scope>,
+        personal: Option<bool>,
+    ) -> Result<Sharing> {
+        let text = self.read(topic)?;
+        let mark = parse_mark(&text);
+        let unlabeled = mark
+            .as_deref()
+            .is_some_and(scope::without_label_information);
+        ScopeStore::update(&self.scope_path(), |store| {
+            let record = store.records.entry(topic.to_owned()).or_default();
+            match personal {
+                Some(true) if !record.personal => {
+                    record.personal = true;
+                    record.scope = Some(Scope::Private);
+                }
+                Some(personal) => record.personal = personal,
+                None => {}
+            }
+            if let Some(scope) = scope {
+                record.scope = Some(scope);
+                record.over_unlabeled = unlabeled;
+            }
+            Ok(scope::topic_sharing(Some(record), mark.as_deref()))
+        })
+    }
+
+    /// Records `topic`, whose file is at `path`, as new unless that file exists: a topic made
+    /// now starts as `own` (see [`scope`]), and doesn't keep what was set for a topic of its
+    /// name removed before. Called under the topic's lock, before its file is made.
+    fn made(&self, path: &Path, topic: &str) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        ScopeStore::update(&self.scope_path(), |store| {
+            let new = Record {
+                new: true,
+                ..Record::default()
+            };
+            store.records.insert(topic.to_owned(), new);
+            Ok(())
+        })
+        .with_context(|| format!("recording the new topic '{topic}' as the owner's own"))
+    }
+
     pub fn read(&self, topic: &str) -> Result<String> {
         let path = self.path(topic)?;
         std::fs::read_to_string(&path).with_context(|| format!("there is no topic '{topic}'"))
@@ -249,7 +344,8 @@ impl KnowledgeBase {
     }
 
     /// Writes `topic`, with a note of where the knowledge came from. Secrets are
-    /// redacted: knowledge goes into prompts that other peers' models read.
+    /// redacted: knowledge goes into prompts that other peers' models read. A new topic
+    /// starts as the owner's own (see [`scope`]).
     pub fn write(&self, topic: &str, text: &str, source: &str) -> Result<()> {
         let path = self.path(topic)?;
         let _lock = crate::store::FileLock::acquire(&path)?;
@@ -264,6 +360,7 @@ impl KnowledgeBase {
                 None => format!("{note}\n{}", text.trim()),
             }
         };
+        self.made(&path, topic)?;
         crate::store::write_atomic(&path, (text + "\n").as_bytes())
     }
 
@@ -284,6 +381,7 @@ impl KnowledgeBase {
         let (new, result) = edit(text.as_deref())?;
         if let Some(text) = new {
             let (text, _) = crate::redact::redact(&text);
+            self.made(&path, topic)?;
             crate::store::write_atomic(&path, text.as_bytes())?;
         }
         Ok(result)
@@ -305,6 +403,7 @@ impl KnowledgeBase {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return topics;
         };
+        let scopes = self.scopes().ok();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = topic_name(&path) else {
@@ -320,6 +419,9 @@ impl KnowledgeBase {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             let workiq = parse_mark(&text);
+            let sharing = scopes
+                .as_ref()
+                .map(|store| scope::topic_sharing(store.get(name), workiq.as_deref()));
             topics.push(Topic {
                 name: name.to_owned(),
                 chars: text.chars().count(),
@@ -327,6 +429,7 @@ impl KnowledgeBase {
                 tsg: parse_tsg(name, &text),
                 cut: workiq.is_some() && crate::workiq::content::is_cut(&text),
                 workiq,
+                sharing,
             });
         }
         topics.sort_by(|a, b| a.name.cmp(&b.name));
@@ -382,13 +485,7 @@ impl KnowledgeBase {
     /// The knowledge for a prompt: the named topics (`all`: every topic, TSGs last),
     /// up to [`MAX_CONTEXT_CHARS`]. Unknown topics are an error.
     pub fn context(&self, topics: &[String]) -> Result<String> {
-        let names: Vec<String> = if topics.iter().any(|t| t == "all") {
-            let mut all = self.list();
-            all.sort_by_key(|t| t.tsg.is_some());
-            all.into_iter().map(|t| t.name).collect()
-        } else {
-            topics.to_vec()
-        };
+        let names = self.context_names(topics);
         let mut text = String::new();
         for name in &names {
             let body = self.read(name)?;
@@ -403,6 +500,63 @@ impl KnowledgeBase {
             text += &section;
         }
         Ok(text)
+    }
+
+    /// The topics `topics` names: `all` is every topic, TSGs last.
+    fn context_names(&self, topics: &[String]) -> Vec<String> {
+        if topics.iter().any(|t| t == "all") {
+            let mut all = self.list();
+            all.sort_by_key(|t| t.tsg.is_some());
+            all.into_iter().map(|t| t.name).collect()
+        } else {
+            topics.to_vec()
+        }
+    }
+
+    /// The knowledge for a plan step's prompt, as [`Self::context`] gives it but without the
+    /// private topics, which no step's prompt has, and with each topic's scope and where its
+    /// section is, so the step's send leaves it out of the prompt of a peer outside its scope
+    /// (see [`scope`]). Unknown topics are an error, and so is sharing that can't be read.
+    pub fn step_context(&self, topics: &[String]) -> Result<StepKnowledge> {
+        let store = self.scopes()?;
+        let all = topics.iter().any(|t| t == "all");
+        let mut found = StepKnowledge::default();
+        for name in &self.context_names(topics) {
+            let body = self.read(name)?;
+            let sharing = scope::topic_sharing(store.get(name), parse_mark(&body).as_deref());
+            let content = body.trim();
+            let mut part = Part::of(Kind::Topic, name, sharing.scope, content);
+            part.personal = sharing.personal;
+            part.marked = parse_mark(&body).is_some();
+            if part.scope == Scope::Private {
+                found.private += 1;
+                if !all {
+                    found.parts.push(part);
+                }
+                continue;
+            }
+            let section = format!(
+                "\n### Knowledge: {name}\n{}\n",
+                crate::boundary::wrap(&format!("knowledge:{name}"), content)
+            );
+            if found.text.chars().count() + section.chars().count() > MAX_CONTEXT_CHARS {
+                found.text += &match part.scope {
+                    Scope::Any => {
+                        format!("\n[... knowledge from '{name}' on left out: too long]\n")
+                    }
+                    // Its name goes no further than the topic would.
+                    _ => "\n[... more knowledge left out: too long]\n".to_owned(),
+                };
+                break;
+            }
+            part.at = Some(Span {
+                start: found.text.len(),
+                len: section.len(),
+            });
+            found.text += &section;
+            found.parts.push(part);
+        }
+        Ok(found)
     }
 }
 
@@ -582,5 +736,128 @@ mod tests {
                 .unwrap()
                 .starts_with(&format!("<!-- source: {source} -->\nThree services."))
         );
+    }
+
+    /// The sharing of `topic` in `kb`: its scope and why it has it.
+    fn scope_of(kb: &KnowledgeBase, topic: &str) -> (Scope, scope::Why) {
+        let sharing = kb.sharing(topic).unwrap();
+        (sharing.scope, sharing.why)
+    }
+
+    /// A topic made before scopes (#1551) keeps `any`; one made since starts as the owner's
+    /// own, and so does one made again after it was removed, whatever was set for the one
+    /// before. The owner's choice holds, and the list says each topic's scope.
+    #[test]
+    fn existing_topics_read_as_any_and_a_new_topic_as_own() {
+        use scope::Why;
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path());
+        // Written before topics had scopes: nothing records it.
+        std::fs::write(dir.path().join("architecture.md"), "Three services.\n").unwrap();
+        assert_eq!(scope_of(&kb, "architecture"), (Scope::Any, Why::Default));
+
+        kb.write("glossary", "SKU: stock keeping unit", "").unwrap();
+        assert_eq!(scope_of(&kb, "glossary"), (Scope::Own, Why::Default));
+        kb.write("glossary", "SKU: a stock keeping unit", "")
+            .unwrap();
+        assert_eq!(scope_of(&kb, "glossary"), (Scope::Own, Why::Default));
+        let listed: Vec<(String, Scope)> = kb
+            .list()
+            .into_iter()
+            .map(|t| (t.name, t.sharing.unwrap().scope))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("architecture".to_owned(), Scope::Any),
+                ("glossary".to_owned(), Scope::Own)
+            ]
+        );
+
+        let any = kb.set_sharing("glossary", Some(Scope::Any), None).unwrap();
+        assert_eq!((any.scope, any.why), (Scope::Any, Why::Chosen));
+        kb.set_sharing("architecture", Some(Scope::Own), None)
+            .unwrap();
+        assert_eq!(scope_of(&kb, "architecture"), (Scope::Own, Why::Chosen));
+        assert!(kb.set_sharing("missing", Some(Scope::Own), None).is_err());
+
+        // Removed and made again, by a step's save= say: a new topic.
+        assert!(kb.remove("glossary").unwrap());
+        kb.edit("glossary", |_| Ok((Some("Its new text".to_owned()), ())))
+            .unwrap();
+        assert_eq!(scope_of(&kb, "glossary"), (Scope::Own, Why::Default));
+    }
+
+    /// A topic its owner marks personal is private until they give it another scope (unmarked,
+    /// it stays private), an old topic too. A topic made from Microsoft 365 content without
+    /// label information (no labels, or `unknown`) is private until its owner gives it a scope
+    /// while it is so, one made before scopes too; one that becomes so after its owner gave it
+    /// a scope is private again: privacy wins. No step's prompt gets a private topic.
+    #[test]
+    fn a_personal_topic_or_a_microsoft_365_topic_without_label_information_is_private() {
+        use scope::Why;
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path());
+        let labels =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+
+        std::fs::write(dir.path().join("diary.md"), "My week.\n").unwrap();
+        let marked = kb.set_sharing("diary", None, Some(true)).unwrap();
+        assert_eq!(
+            (marked.scope, marked.why, marked.personal),
+            (Scope::Private, Why::Personal, true)
+        );
+        let unmarked = kb.set_sharing("diary", None, Some(false)).unwrap();
+        assert_eq!((unmarked.scope, unmarked.personal), (Scope::Private, false));
+        kb.set_sharing("diary", None, Some(true)).unwrap();
+        let changed = kb.set_sharing("diary", Some(Scope::Own), None).unwrap();
+        assert_eq!(
+            (changed.scope, changed.why, changed.personal),
+            (Scope::Own, Why::Chosen, true)
+        );
+
+        // Imported before scopes, with no labels; imported since, with some unknown.
+        std::fs::write(dir.path().join("old-import.md"), with_mark("Notes", &[])).unwrap();
+        assert_eq!(
+            scope_of(&kb, "old-import"),
+            (Scope::Private, Why::Unlabeled)
+        );
+        let launch = with_mark("Launch in May", &labels(&["General", "unknown"]));
+        kb.write("launch", &launch, "").unwrap();
+        assert_eq!(scope_of(&kb, "launch"), (Scope::Private, Why::Unlabeled));
+        kb.write(
+            "board",
+            &with_mark("Revenue", &labels(&["Confidential"])),
+            "",
+        )
+        .unwrap();
+        assert_eq!(scope_of(&kb, "board"), (Scope::Own, Why::Default));
+        kb.set_sharing("launch", Some(Scope::Own), None).unwrap();
+        kb.write("launch", &launch, "").unwrap();
+        assert_eq!(scope_of(&kb, "launch"), (Scope::Own, Why::Chosen));
+        kb.set_sharing("board", Some(Scope::Any), None).unwrap();
+        kb.write("board", &with_mark("Revenue", &[]), "").unwrap();
+        assert_eq!(scope_of(&kb, "board"), (Scope::Private, Why::Unlabeled));
+
+        let found = kb
+            .step_context(&["old-import".into(), "board".into(), "launch".into()])
+            .unwrap();
+        assert!(!found.text.contains("Notes") && !found.text.contains("Revenue"));
+        assert!(
+            found.text.contains("### Knowledge: launch"),
+            "{}",
+            found.text
+        );
+        assert_eq!(found.private, 2);
+        let private: Vec<&str> = found
+            .parts
+            .iter()
+            .filter(|p| p.at.is_none())
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(private, ["old-import", "board"]);
+        let all = kb.step_context(&["all".into()]).unwrap();
+        assert_eq!(all.private, 2);
+        assert!(all.parts.iter().all(|p| p.at.is_some()), "{:?}", all.parts);
     }
 }

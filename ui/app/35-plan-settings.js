@@ -487,10 +487,14 @@ const workOffSetting = upgradeToggle("work-off", (enabled) =>
 // Automatic limits (#1114): the boss applies its capacity proposals within the owners' ranges.
 const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
   enabled ? "Only propose limits" : "Apply limits within the owners' ranges");
+// Delegated knowledge approvals (#1551): the boss approves sharing a topic beyond its scope for
+// you, only a topic without labels that isn't marked personal.
+const delegateKnowledgeSetting = upgradeToggle("delegate-knowledge", (enabled) =>
+  `Turn ${enabled ? "off" : "on"} delegated knowledge approvals`);
 
 function loadUpgradeSettings() {
   return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
-    autoLimitsSetting.load()]);
+    autoLimitsSetting.load(), delegateKnowledgeSetting.load()]);
 }
 
 let keepAwake;

@@ -9968,6 +9968,8 @@ async fn plans_save_verified_results_as_knowledge_and_use_it_later() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
     let mut boss = Node::new("boss");
     mutual(&mut worker, &mut boss);
+    // The owner's own worker: a topic a step saves starts as the owner's own (#1551).
+    boss.trust.peers[0].own = true;
     let (worker, _we) = worker.start().await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
@@ -9993,6 +9995,10 @@ async fn plans_save_verified_results_as_knowledge_and_use_it_later() {
             .unwrap()
             .contains("copilot did: map the services")
     );
+    assert_eq!(
+        kb.sharing("architecture").unwrap().scope,
+        proofkin::knowledge::scope::Scope::Own
+    );
 
     // A later run gets that knowledge in its prompt.
     let second = Plan::parse("design @worker context=architecture design the change").unwrap();
@@ -10012,6 +10018,656 @@ async fn plans_save_verified_results_as_knowledge_and_use_it_later() {
         other => panic!("{other:?}"),
     }
     let _ = worker;
+}
+
+/// A step's prompt as `peer`'s agent echoed it, and the note its result has, if any.
+fn echoed(
+    states: &std::collections::BTreeMap<String, StepState>,
+    id: &str,
+) -> (String, Option<String>) {
+    match &states[id] {
+        StepState::Done { output, note, .. } => (output.clone(), note.clone()),
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// A private topic, or a private skill, is never in a peer's prompt (#1551): not even the
+/// owner's own peer's, which gets the owner's own topics, whether the step names it or takes
+/// every topic (`context=all`). The step runs without it, and its result names what wasn't
+/// sent by its name, size and hash, never its text.
+#[tokio::test]
+async fn a_private_topic_is_never_in_a_peers_prompt() {
+    use proofkin::knowledge::scope::Scope;
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    kb.write("diary", "My week was long.", "").unwrap();
+    kb.set_sharing("diary", None, Some(true)).unwrap();
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    skills.add("pricing", "Quote our secret margins.").unwrap();
+    skills.set_scope("pricing", Scope::Private).unwrap();
+
+    let mut mine = Node::new("mine").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut mine, &mut boss);
+    boss.trust.peers[0].own = true;
+    let (mine, _me) = mine.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(mine.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = Plan::parse(
+        "named @mine skill=pricing context=diary,notes Plan the week\n\
+         every @mine context=all Sum it up",
+    )
+    .unwrap()
+    .prepare(&kb, &skills)
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    for id in ["named", "every"] {
+        let (output, _) = echoed(&states, id);
+        for private in [
+            "My week was long.",
+            "### Knowledge: diary",
+            "secret margins",
+            "pricing",
+        ] {
+            assert!(!output.contains(private), "{private:?} is in:\n{output}");
+        }
+        assert!(
+            output.contains("### Knowledge: notes") && output.contains("talks to Postgres"),
+            "the owner's own topics go to the owner's own peer:\n{output}"
+        );
+    }
+    let (_, note) = echoed(&states, "named");
+    let note = note.expect("the step says what wasn't sent");
+    let hash = proofkin::evidence::sha256_hex(b"My week was long.");
+    assert!(
+        note.contains(&format!(
+            "not sent to mine, outside their sharing scope: topic diary (private, 17 characters, \
+             SHA-256 {}…)",
+            &hash[..12]
+        )) && note.contains("skill pricing (private, 25 characters"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("My week") && !note.contains("margins"),
+        "{note}"
+    );
+    let _ = mine;
+}
+
+/// A topic or skill scoped `any` goes into another person's peer's prompt just as every
+/// topic and skill did before scopes (#1551): a topic made before scopes keeps `any`, and so
+/// does a skill; the owner can give a topic made since `any` too.
+#[tokio::test]
+async fn an_any_topic_behaves_as_today() {
+    use proofkin::knowledge::scope::Scope;
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    std::fs::create_dir_all(kb.dir()).unwrap();
+    std::fs::write(kb.dir().join("architecture.md"), "Three services.\n").unwrap();
+    kb.write("glossary", "SKU: stock keeping unit", "").unwrap();
+    kb.set_sharing("glossary", Some(Scope::Any), None).unwrap();
+    skills.add("house-style", "Use tabs.").unwrap();
+
+    let mut theirs = Node::new("theirs").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut theirs, &mut boss);
+    let (theirs, _te) = theirs.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(theirs.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("design @theirs skill=house-style context=architecture,glossary Design it")
+            .unwrap()
+            .prepare(&kb, &skills)
+            .unwrap();
+    let knowledge = kb
+        .context(&["architecture".into(), "glossary".into()])
+        .unwrap();
+    let before = format!(
+        "Follow these instructions:\n\n### Skill: house-style\nUse tabs.\n\n---\n\
+         Knowledge about this system (from earlier, verified work):\n{knowledge}\n---\nDesign it"
+    );
+    assert_eq!(plan.steps[0].prompt, before);
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+
+    let (output, note) = echoed(&states, "design");
+    assert!(
+        output.contains(&format!("{}{before}", proofkin::boundary::DIRECTIVE)),
+        "{output}"
+    );
+    assert_eq!(note, None, "nothing was left out");
+    let _ = theirs;
+}
+
+/// An own topic or skill goes only into the prompt of the owner's own peer (#1551), decided
+/// when the step is sent for the peer that gets it, here a squad's member: one plan, prepared
+/// once, sends it to the member of #ours, the owner's, and not to the member of #others,
+/// another person's, unless the owner approves that: refused, the step runs without them and
+/// names them by name, size and hash.
+#[tokio::test]
+async fn an_own_topic_goes_only_to_the_owners_own_peer_that_gets_the_step() {
+    use proofkin::knowledge::scope::Scope;
+    use proofkin::plan::Squad;
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    skills.add("style", "Use tabs.").unwrap();
+    skills.set_scope("style", Scope::Own).unwrap();
+
+    let mut mine = Node::new("mine").serving(vec![Provider::Copilot]);
+    let mut theirs = Node::new("theirs").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut mine, &mut boss);
+    mutual(&mut theirs, &mut boss);
+    let entry = boss.trust.peers.iter_mut().find(|p| p.name == "mine");
+    entry.unwrap().own = true;
+    let (mine, _me) = mine.start().await;
+    let (theirs, _te) = theirs.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(mine.addr()).await.unwrap();
+    boss.connect(theirs.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let squad = |name: &str, member: &str| Squad {
+        name: name.into(),
+        members: vec![member.into()],
+    };
+    let squads = SquadStore {
+        squads: vec![squad("ours", "mine"), squad("others", "theirs")],
+    };
+    let plan = Plan::parse(
+        "a #ours skill=style context=notes Write it up\n\
+         b #others skill=style context=notes Write it up",
+    )
+    .unwrap()
+    .prepare(&kb, &skills)
+    .unwrap();
+    assert!(plan.steps[1].prompt.contains("talks to Postgres"));
+    let run = run_plan(&boss, &squads, &plan, |_, _| {});
+    // Step b waits for the owner to approve the topic and the skill for theirs: refused.
+    let refuse = async {
+        let asks = loop {
+            let asks = boss.knowledge_asks();
+            if asks.len() == 2 {
+                break asks;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        for (id, ask) in asks {
+            assert_eq!((ask.step.as_str(), ask.peer.as_str()), ("b", "theirs"));
+            boss.answer_knowledge(id, owner_answer(false)).unwrap();
+        }
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, refuse) })
+        .await
+        .expect("the plan finished");
+
+    let (ours, note) = echoed(&states, "a");
+    assert!(
+        ours.contains("### Skill: style\nUse tabs.") && ours.contains("talks to Postgres"),
+        "{ours}"
+    );
+    assert!(
+        note.is_none_or(|note| !note.contains("not sent")),
+        "it got all of it"
+    );
+    let (others, note) = echoed(&states, "b");
+    for kept in [
+        "Postgres",
+        "Use tabs.",
+        "### Knowledge",
+        "### Skill",
+        "Follow these",
+    ] {
+        assert!(!others.contains(kept), "{kept:?} is in:\n{others}");
+    }
+    assert!(others.contains("copilot did: Write it up"), "{others}");
+    let note = note.expect("the step says what wasn't sent");
+    assert!(
+        note.contains(
+            "not sent to theirs, outside their sharing scope: topic notes (own, 26 characters"
+        ) && note.contains("skill style (own, 9 characters, SHA-256 "),
+        "{note}"
+    );
+    assert!(
+        !note.contains("Postgres") && !note.contains("Use tabs."),
+        "{note}"
+    );
+    let _ = (mine, theirs);
+}
+
+/// The first approval to share knowledge beyond its scope that `agent`'s plans wait for, once
+/// one does.
+async fn knowledge_asked(agent: &Agent) -> (u64, proofkin::agent::KnowledgeAsk) {
+    loop {
+        if let Some(found) = agent.knowledge_asks().into_iter().next() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The owner's answer to a knowledge approval: share it this once, or refuse it.
+fn owner_answer(share: bool) -> proofkin::agent::KnowledgeAnswer {
+    proofkin::agent::KnowledgeAnswer {
+        share,
+        by: proofkin::agent::KNOWLEDGE_OWNER.to_owned(),
+        widened: None,
+        stop: false,
+    }
+}
+
+/// Another person's peer with a fake model, connected to a boss that allowlists it: (theirs,
+/// the boss).
+async fn boss_and_their_peer(configure: impl FnOnce(&mut Node)) -> (Agent, Agent) {
+    let mut theirs = Node::new("theirs").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut theirs, &mut boss);
+    configure(&mut boss);
+    let (theirs, _te) = theirs.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(theirs.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    (theirs, boss)
+}
+
+/// An own topic in `context=` of a step on another owner's peer (#1551): the plan check warns
+/// of it by its name, scope, size and hash; when the step runs, it waits for an approval that
+/// names the topic, its size and hash, the peer and why, and the topic goes out only once the
+/// owner approves it. Refused (here as any approval is answered), the step runs without it,
+/// and its card says it was refused.
+#[tokio::test]
+async fn an_own_topic_for_another_owners_peer_is_warned_of_waits_for_approval_and_a_refusal_runs_without_it()
+ {
+    use proofkin::agent::Answer;
+    use proofkin::plan::{Recipients, preflight};
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    let (theirs, boss) = boss_and_their_peer(|_| {}).await;
+    let hash = proofkin::evidence::sha256_hex(b"The API talks to Postgres.");
+
+    let parsed = Plan::parse("a @theirs context=notes Write it up").unwrap();
+    let recipients = Recipients::new(boss.trusted(), Vec::new());
+    let squads = SquadStore::default();
+    let problems = preflight(&parsed, &boss.peers(), &squads, &kb, &skills, &recipients);
+    let warned = problems
+        .iter()
+        .find(|p| p.message.contains("outside its sharing scope"))
+        .expect("the plan check warns");
+    assert_eq!((warned.step.as_deref(), warned.error), (Some("a"), false));
+    assert!(
+        warned.message.starts_with(&format!(
+            "topic notes (own, 26 characters, SHA-256 {}…) is outside its sharing scope for \
+             theirs: when it goes to theirs, the step waits for your approval",
+            &hash[..12]
+        )) && !warned.message.contains("Postgres"),
+        "{}",
+        warned.message
+    );
+
+    let plan = parsed.prepare(&kb, &skills).unwrap();
+    let reported = Mutex::new(Vec::<StepState>::new());
+    let run = run_plan(&boss, &squads, &plan, |_, state| {
+        reported.lock().unwrap().push(state.clone())
+    });
+    let approve = async {
+        let (id, ask) = knowledge_asked(&boss).await;
+        assert_eq!(
+            (ask.kind, ask.name.as_str(), ask.scope.as_str(), ask.chars),
+            (proofkin::knowledge::scope::Kind::Topic, "notes", "own", 26)
+        );
+        assert_eq!(
+            (ask.sha256.as_str(), ask.peer.as_str()),
+            (hash.as_str(), "theirs")
+        );
+        assert_eq!(ask.peer_id, theirs.id().to_string());
+        assert!(
+            ask.why.contains("theirs isn't one of your own peers"),
+            "{}",
+            ask.why
+        );
+        // Not sent yet: it waits for the owner.
+        let last = reported.lock().unwrap().last().cloned();
+        assert!(
+            matches!(&last, Some(StepState::WaitingForPeer { progress })
+                if progress.text.contains("waits for your approval to share topic notes")),
+            "{last:?}"
+        );
+        boss.answer_knowledge(id, owner_answer(true)).unwrap();
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, approve) })
+        .await
+        .expect("the plan finished");
+    let (output, note) = echoed(&states, "a");
+    assert!(
+        output.contains("### Knowledge: notes") && output.contains("talks to Postgres"),
+        "approved, it goes:\n{output}"
+    );
+    assert!(
+        !note
+            .as_deref()
+            .is_some_and(|note| note.contains("not sent")),
+        "{note:?}"
+    );
+
+    let plan = Plan::parse("b @theirs context=notes Write it up")
+        .unwrap()
+        .prepare(&kb, &skills)
+        .unwrap();
+    let run = run_plan(&boss, &squads, &plan, |_, _| {});
+    let refuse = async {
+        let (id, _) = knowledge_asked(&boss).await;
+        // In the approvals list, answered as any approval is.
+        assert!(
+            boss.approvals()
+                .iter()
+                .any(|a| a.id == id && a.knowledge.is_some())
+        );
+        boss.answer(id, Answer::Reject, "not for theirs")
+            .await
+            .unwrap();
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, refuse) })
+        .await
+        .expect("the plan finished");
+    let (output, note) = echoed(&states, "b");
+    assert!(
+        !output.contains("Postgres") && !output.contains("### Knowledge"),
+        "refused, it stays out:\n{output}"
+    );
+    assert!(output.contains("copilot did: Write it up"), "{output}");
+    let note = note.expect("the step says what wasn't sent");
+    assert!(
+        note.contains("not sent to theirs, outside their sharing scope: topic notes (own")
+            && note.contains("(refused: notes by you)"),
+        "{note}"
+    );
+    assert!(boss.knowledge_asks().is_empty(), "nothing still waits");
+    let _ = theirs;
+}
+
+/// With delegated knowledge approvals on (#1551), the boss approves sharing an unlabeled topic
+/// that isn't marked personal beyond its scope for its owner, and nobody is asked; a topic with
+/// Microsoft 365 labels (the peer's grant has them: only its scope keeps it) and one marked
+/// personal still wait for the owner, who refuses both here. The audit says who approved what.
+#[tokio::test]
+async fn with_delegated_knowledge_approvals_the_boss_approves_only_an_unlabeled_topic_not_marked_personal()
+ {
+    use proofkin::audit::AuditRecord;
+    use proofkin::knowledge::scope::Scope;
+    use proofkin::knowledge::with_mark;
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.set_delegate_knowledge(true).unwrap();
+    let (kb, skills) = (profile.knowledge(), profile.skills());
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    let general = ["General".to_owned()];
+    kb.write("board", &with_mark("Revenue is up.", &general), "")
+        .unwrap();
+    kb.write("diary", "My week was long.", "").unwrap();
+    kb.set_sharing("diary", None, Some(true)).unwrap();
+    kb.set_sharing("diary", Some(Scope::Own), None).unwrap();
+    let (theirs, boss) = boss_and_their_peer(|boss| {
+        boss.trust.peers[0].m365 = Some(proofkin::M365Grant {
+            labels: general.to_vec(),
+            tools: false,
+        });
+    })
+    .await;
+
+    let plan = Plan::parse("a @theirs context=notes,board,diary Sum it up")
+        .unwrap()
+        .prepare(&kb, &skills)
+        .unwrap();
+    let ctx = RunContext {
+        owner_profile: Some(profile.clone()),
+        ..RunContext::default()
+    };
+    let squads = SquadStore::default();
+    let run = run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {});
+    let refuse = async {
+        let asks = loop {
+            let asks = boss.knowledge_asks();
+            if asks.len() == 2 {
+                break asks;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let names: BTreeSet<&str> = asks.iter().map(|(_, ask)| ask.name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["board", "diary"]));
+        for (id, _) in &asks {
+            boss.answer_knowledge(*id, owner_answer(false)).unwrap();
+        }
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, refuse) })
+        .await
+        .expect("the plan finished");
+    let (output, _) = echoed(&states, "a");
+    assert!(output.contains("talks to Postgres"), "{output}");
+    for kept in ["Revenue", "My week"] {
+        assert!(!output.contains(kept), "{kept:?} is in:\n{output}");
+    }
+    let shared: Vec<(String, Option<String>)> = AuditLog::read_records(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::KnowledgeShare(share) => Some((share.name, share.approved_by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shared,
+        [("notes".to_owned(), Some("boss (delegated)".to_owned()))]
+    );
+
+    // Turned off, the owner is asked for that topic too.
+    profile.set_delegate_knowledge(false).unwrap();
+    let plan = Plan::parse("b @theirs context=notes Sum it up")
+        .unwrap()
+        .prepare(&kb, &skills)
+        .unwrap();
+    let run = run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {});
+    let refuse = async {
+        let (id, ask) = knowledge_asked(&boss).await;
+        assert_eq!(ask.name, "notes");
+        boss.answer_knowledge(id, owner_answer(false)).unwrap();
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, refuse) })
+        .await
+        .expect("the plan finished");
+    let (output, _) = echoed(&states, "b");
+    assert!(!output.contains("Postgres"), "{output}");
+    let _ = theirs;
+}
+
+/// Each topic a step's prompt takes to a peer writes one audit line (#1551), within its scope
+/// or approved beyond it: the topic, its size and hash, the peer, its scope and who approved it
+/// (none within its scope), never its text.
+#[tokio::test]
+async fn each_share_writes_one_audit_line_with_the_topics_hash_the_peer_and_who_approved_it() {
+    use proofkin::audit::AuditRecord;
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    // Made before scopes: any peer may have it.
+    std::fs::create_dir_all(kb.dir()).unwrap();
+    std::fs::write(kb.dir().join("glossary.md"), "SKU: stock keeping unit\n").unwrap();
+    kb.write("notes", "The API talks to Postgres.", "").unwrap();
+    let audit = profile.path().join("audit.jsonl");
+    let (theirs, boss) = boss_and_their_peer(|boss| {
+        boss.audit = Some(Arc::new(AuditLog::new(audit.clone())));
+    })
+    .await;
+
+    let plan = Plan::parse("a @theirs context=glossary,notes Write it up")
+        .unwrap()
+        .prepare(&kb, &skills)
+        .unwrap();
+    let squads = SquadStore::default();
+    let run = run_plan(&boss, &squads, &plan, |_, _| {});
+    let approve = async {
+        let (id, _) = knowledge_asked(&boss).await;
+        assert!(
+            AuditLog::read_records(&audit, 10).unwrap().is_empty(),
+            "nothing is shared before it is sent"
+        );
+        boss.answer_knowledge(id, owner_answer(true)).unwrap();
+    };
+    let (states, ()) = timeout(wait(), async { tokio::join!(run, approve) })
+        .await
+        .expect("the plan finished");
+    echoed(&states, "a");
+
+    let shares: Vec<_> = AuditLog::read_records(&audit, 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::KnowledgeShare(share) => Some(*share),
+            _ => None,
+        })
+        .collect();
+    let seen: Vec<_> = shares
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.sha256.as_str(),
+                s.chars,
+                s.peer.as_str(),
+                s.scope.as_str(),
+                s.approved_by.as_deref(),
+                s.step.as_str(),
+            )
+        })
+        .collect();
+    let glossary = proofkin::evidence::sha256_hex(b"SKU: stock keeping unit");
+    let notes = proofkin::evidence::sha256_hex(b"The API talks to Postgres.");
+    assert_eq!(
+        seen,
+        [
+            (
+                "glossary",
+                glossary.as_str(),
+                23,
+                "theirs",
+                "any",
+                None,
+                "a"
+            ),
+            (
+                "notes",
+                notes.as_str(),
+                26,
+                "theirs",
+                "own",
+                Some("you"),
+                "a"
+            ),
+        ]
+    );
+    assert!(shares.iter().all(|s| s.peer_id == theirs.id().to_string()));
+    assert!(
+        shares[1]
+            .describe()
+            .ends_with("with theirs for step a: approved by you"),
+        "{}",
+        shares[1].describe()
+    );
+    let text = std::fs::read_to_string(&audit).unwrap();
+    assert!(
+        !text.contains("Postgres") && !text.contains("stock keeping"),
+        "{text}"
+    );
+    let _ = theirs;
+}
+
+/// A peer keeps knowledge another person's agent shared in a task (#1551) only once its owner
+/// approves that on the peer: the task names each topic by its name, size and hash; the peer
+/// notes it, keeps none of it as its own topic until its owner says, then keeps the topic its
+/// owner names, as it was in the task.
+#[tokio::test]
+async fn a_peer_keeps_shared_knowledge_only_once_its_owner_approves_it_there() {
+    let profile = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(profile.path().join("skills"));
+    std::fs::create_dir_all(kb.dir()).unwrap();
+    std::fs::write(kb.dir().join("glossary.md"), "SKU: stock keeping unit\n").unwrap();
+    let (theirs, boss) = boss_and_their_peer(|_| {}).await;
+    let plan = Plan::parse("a @theirs context=glossary Write it up")
+        .unwrap()
+        .prepare(&kb, &skills)
+        .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+    echoed(&states, "a");
+
+    let received = theirs.received_knowledge();
+    assert_eq!(received.len(), 1, "{received:?}");
+    let entry = &received[0];
+    assert_eq!(entry.from, "boss");
+    let hash = proofkin::evidence::sha256_hex(b"SKU: stock keeping unit");
+    let parts: Vec<_> = entry
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.part.name.as_str(),
+                p.part.chars,
+                p.part.sha256.as_str(),
+                p.keepable,
+            )
+        })
+        .collect();
+    assert_eq!(parts, [("glossary", 23, hash.as_str(), true)]);
+    assert!(
+        !serde_json::to_string(&received)
+            .unwrap()
+            .contains("stock keeping"),
+        "named, never shown"
+    );
+
+    let theirs_kb = proofkin::knowledge::KnowledgeBase::new(profile.path().join("theirs-kb"));
+    assert!(
+        theirs_kb.list().is_empty(),
+        "nothing kept before its owner says"
+    );
+    let kept = theirs
+        .keep_received(
+            entry.id,
+            &theirs_kb,
+            &[("glossary".to_owned(), "their-glossary".to_owned())],
+            false,
+        )
+        .unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        theirs_kb
+            .read("their-glossary")
+            .unwrap()
+            .contains("SKU: stock keeping unit")
+    );
+    assert!(theirs.received_knowledge().is_empty(), "it waits no more");
+    let _ = boss;
 }
 
 #[tokio::test]
@@ -10039,6 +10695,13 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
     let kb = KnowledgeBase::new(home.path());
     kb.write("hr-notes", &with_mark("Pay bands", &["HR".into()]), "")
         .unwrap();
+    // Any peer may have it as far as its scope goes (#1551): only its labels decide here.
+    kb.set_sharing(
+        "hr-notes",
+        Some(proofkin::knowledge::scope::Scope::Any),
+        None,
+    )
+    .unwrap();
     let plan = Plan::parse("a @worker context=hr-notes Summarize\nb after a @worker Review it")
         .unwrap()
         .with_knowledge(&kb)
@@ -12257,7 +12920,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::Limits(_)
             | AuditRecord::PeerReview(_)
             | AuditRecord::PeerApproval(_)
-            | AuditRecord::PeerAccount(_) => None,
+            | AuditRecord::PeerAccount(_)
+            | AuditRecord::KnowledgeShare(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);
@@ -15255,6 +15919,15 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
     lead_profile
         .knowledge()
         .write("hr-notes", &with_mark("Pay bands", &["HR".into()]), "")
+        .unwrap();
+    // Any peer may have it as far as its scope goes (#1551): only its labels decide here.
+    lead_profile
+        .knowledge()
+        .set_sharing(
+            "hr-notes",
+            Some(proofkin::knowledge::scope::Scope::Any),
+            None,
+        )
         .unwrap();
     let app = tempfile::tempdir().unwrap();
     let (_knowledge, memory) = worker_memory(

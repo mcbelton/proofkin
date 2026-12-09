@@ -293,6 +293,7 @@ impl Inner {
                         changes: false,
                         delegation_error: None,
                         pull_request: Some(ask.url.clone()),
+                        knowledge: None,
                     },
                     requester: name.to_owned(),
                     host: ask.host.clone(),

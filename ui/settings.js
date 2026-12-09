@@ -84,6 +84,12 @@ const SETTINGS = [
     value: ({ delegate }) => settingsOnOff(delegate),
   },
   {
+    id: "delegate-knowledge", section: "agent", name: "Delegated knowledge approvals",
+    what: "Lets the boss approve for you a plan step that would share a knowledge topic beyond its sharing scope, only a topic that holds no Microsoft 365 content and isn't marked personal. Never a topic from Microsoft 365, with labels or without, a personal one or a skill. Off by default.",
+    words: "plans approve approval boss knowledge topic share sharing scope personal labels delegate 1551",
+    value: ({ delegateKnowledge }) => settingsOnOff(delegateKnowledge),
+  },
+  {
     id: "pull-request-reviews", section: "agent", name: "Pull request reviews",
     what: "The repositories whose pull requests this agent reviews for the peers you choose, with a skill and model, an agent role or Copilot code review, posting with its own GitHub account; and whether it approves them, by asking you or automatically on your conditions. Off by default.",
     words: "review reviewer pull request pr peer code-review skill agent role copilot github opt in 1127 approve approval approver automatic 1128",
@@ -321,6 +327,7 @@ function settingsSnapshot() {
     workOff: read(() => workOffSetting.enabled()),
     autoLimits: read(() => autoLimitsSetting.enabled()),
     delegate: read(() => delegateSetting),
+    delegateKnowledge: read(() => delegateKnowledgeSetting.enabled()),
     peerReviews: read(() => peerReviews),
     merge: read(() => mergeMode),
     mergeQueue: read(() => mergeQueueMode),

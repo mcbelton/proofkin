@@ -51,7 +51,7 @@ On the terminal prompt and the command line:
 | `/peers` | Connected peers and their versions, and which share a machine: `Machine 1a2b3c4d (shared with ...): 2 tasks running, 1 check running, 0 checks waiting for a slot` |
 | `/tasks` | Tasks and their progress |
 | `/runs` | Saved runs |
-| `/approvals` | Sign-offs waiting for you |
+| `/approvals` | Sign-offs, and approvals to share your knowledge beyond its scope, waiting for you |
 | `proofkin runs list --profile boss` | Saved runs, newest first |
 | `proofkin runs show <id> --profile boss` | A run's evidence report, which names the run it resumes |
 | `proofkin runs verify <id> --profile boss` | Checks every signature in a run |
@@ -99,6 +99,9 @@ name or number that changes.
 | ``no check run from `windows.yml` (label `windows`) appeared on `abc1234` in 5 minutes: the boss merges without it`` | The step labeled its pull request (`labels=`, or its repository's `pr_labels:`), and the label starts a workflow, but no check run from it appeared on the ready head in the 5 minutes the boss waits for one. A check run GitHub skipped, as for another label, doesn't count. The boss merges once the head's other checks passed (#1646, [the checks a label starts](../README.md#labeled-checks)). | If the workflow should have run, look for its run in Actions, and check that the default branch's copy runs on `pull_request` events of type `labeled` for that label. Then run it on the merged commit, by hand if it doesn't run on main by itself. |
 | `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or move the step to a less busy peer. See [Slow work](#slow-work-and-overload). |
 | `waiting for folder app: another task works there (next in line)` | The folder allows fewer editing tasks at once (`share tasks app 1`) and one is running. | Wait, or raise the folder's limit. |
+| `waits for your approval to share topic <name> (<scope>, <n> characters, SHA-256 <hash>…) with <peer>, outside its sharing scope` | The step would take a topic or skill of yours to a peer its [sharing scope](knowledge-sharing.md) doesn't take, so nothing of it is sent until you answer. | Answer it under **Waiting for your approval** (or `/approvals`): share it once, widen its scope for good, or refuse ([more](knowledge-sharing.md#4-approval-beyond-the-scope)). |
+| `not sent to <peer>, outside their sharing scope: topic <name> (<scope>, <n> characters, SHA-256 <hash>…)` | The step ran without a topic or skill of yours: a private one, which never goes, one you refused (the line ends with `(refused: <name> by you)`), or one a sign-off's peer approver may not see. | Nothing, if that's what you meant. Otherwise give it a scope that takes the peer, and run the plan again. |
+| `you refused to share topic <name> (…) with <peer>, and stopped the step` | You answered **Refuse and stop step**. The steps that need it don't run. | Resume the run once you've decided what the step may have. |
 | `timed out after 1800s` (a check's output) | The check ran for 30 minutes. A squad avoids a member whose last run of that check timed out. | See [A worker that can't build](#a-worker-that-cant-build). |
 
 ## Did it resume?

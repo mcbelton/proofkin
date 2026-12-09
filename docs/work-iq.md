@@ -233,6 +233,15 @@ a local model, a peer or its shared-notes lookup.
 - **Checked twice**: the plan check fails a step that would send marked content to a peer
   without a grant, or above its labels, naming the step, the peer and the grant to add. The
   runner checks again when it sends each task, and filters by labels then.
+- **Sharing scopes on top** (#1551): every knowledge topic also has a sharing scope, which says
+  which peers a plan step may give it to (`private`, `own`, `peers` or `any`; see
+  [Sharing your knowledge with peers](knowledge-sharing.md)). A topic whose mark has no label
+  information, because it names no labels or names `unknown`, is `private` until its owner
+  gives it a scope while it is so, one from before scopes too: no step's prompt has it, not even
+  for the owner's own agent and digital workers. A topic whose mark names labels starts as
+  `own`, as every new topic does. Both rules hold: a topic goes to a peer only within its scope
+  (or once its owner approves it beyond it) and only within the peer's grant. Delegated
+  knowledge approvals never cover a topic with a mark, labeled or not.
 - **Results that hold it**: a worker's own memory can put a marked topic in a task (see
   [Digital workers](../README.md#digital-workers)). Its signed evidence then names the
   labels, and the runner marks that step's result with them: later steps go only to peers
@@ -284,7 +293,10 @@ a local model, a peer or its shared-notes lookup.
 - **Knowledge import**: `proofkin kb import workiq <topic> --query "..." [--from
   meetings,files]` keeps cited work context as a topic (with its origin, labels, query and
   date) for `context=`. It uses the same fallback and reports it. The fallback doesn't apply
-  to the gateway, where the model chooses the strategy and sees Work IQ's error.
+  to the gateway, where the model chooses the strategy and sees Work IQ's error. A new topic
+  starts with the sharing scope `own`; one with a result without label information (`unknown`
+  among its labels) is `private` until its owner gives it a scope
+  ([Sharing your knowledge with peers](knowledge-sharing.md)).
 - **Evidence**: the local run record keeps each call's sources, withheld counts and ids. The
   signed evidence, which can be shared, keeps only a hash of the context, the number of
   results and their labels.
@@ -299,8 +311,10 @@ a local model, a peer or its shared-notes lookup.
   the document becomes knowledge topic `spec-<document>`
   (its text redacted, in an external-content envelope `workiq:document:<file name>`),
   marked `origin: workiq` with its label (`unknown` without one), so only peers granted that
-  label get the steps that use it. Its plan says `track: off` (see **Never on GitHub**). The
-  implement-speckit playbook takes the link in Plan mode too.
+  label get the steps that use it. Without a label it is also `private` until its owner gives
+  it a sharing scope, so until then the plan's steps run without it, and their cards say so
+  ([Sharing your knowledge with peers](knowledge-sharing.md)). Its plan says `track: off` (see
+  **Never on GitHub**). The implement-speckit playbook takes the link in Plan mode too.
 
 ### 6. Work IQ as a tool for tasks (gateway)
 
@@ -549,7 +563,7 @@ editor, an import in Knowledge, and the sources a step used in its run.
 | Threat | Mitigation |
 | --- | --- |
 | Instructions hidden in mail, chats or documents (prompt injection) | Work IQ's own sanitization (preview), plus Proofkin's external-content envelope and standing rule. Content never approves a tool. Changes need a person's sign-off. |
-| Work data leaking to peers | Grants per peer, off by default; label allowlists; origin follows outputs and knowledge; checked at the plan check and again when sending; audited |
+| Work data leaking to peers | Grants per peer, off by default; label allowlists; origin follows outputs and knowledge; knowledge topics' sharing scopes on top, with topics without label information private until their owner chooses; checked at the plan check and again when sending; audited |
 | A peer using my agent to read my Microsoft 365 data | `--m365-tools` per peer, read only, budgets, audit |
 | Token theft | Secret store and memory only; JWTs redacted from output; per-task gateway bearers on 127.0.0.1, revoked when the task ends |
 | Runaway cost | Budgets per day and per run; every call counted |

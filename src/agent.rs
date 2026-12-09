@@ -28,6 +28,7 @@ mod check_run;
 mod ci_start;
 mod connections;
 mod delegation;
+mod knowledge_shares;
 mod lead;
 mod offers;
 mod pause;
@@ -49,6 +50,9 @@ pub use catalogs::Published;
 pub use chat::PrivateChat;
 use connections::{accept_loop, dial, dial_with, refused_task};
 pub use delegation::Delegation;
+pub use knowledge_shares::{
+    KnowledgeAnswer, KnowledgeAsk, OWNER as KNOWLEDGE_OWNER, ReceivedKnowledge, ReceivedPart,
+};
 pub use lead::LeadCall;
 use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
@@ -1034,6 +1038,11 @@ struct Inner {
     repo_link_waits: Mutex<HashMap<u64, repo_links::LinkWait>>,
     /// Approvals peers asked of this agent that wait for its owner, by approval id.
     pull_approvals: Mutex<BTreeMap<u64, peer_approvals::PendingPull>>,
+    /// Approvals its plans wait for to share the owner's knowledge beyond its scope (#1551).
+    knowledge_asks: Mutex<knowledge_shares::KnowledgeAsks>,
+    /// Knowledge of other people's that tasks from their agents carried, waiting for its
+    /// owner to keep it or not (#1551).
+    received: Mutex<knowledge_shares::ReceivedStore>,
     /// When it approved a pull request for a peer: (requester, repository, Unix ms), for
     /// the hourly limit.
     approved_at: Mutex<Vec<(String, String, u64)>>,
@@ -1241,6 +1250,8 @@ impl Agent {
             repo_link_profile: config.repo_link_profile,
             repo_link_waits: Mutex::new(HashMap::new()),
             pull_approvals: Mutex::new(BTreeMap::new()),
+            knowledge_asks: Mutex::default(),
+            received: Mutex::default(),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
             peer_usage: config.peer_usage,

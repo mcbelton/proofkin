@@ -1457,6 +1457,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         save,
         skills,
         skill_sections: Vec::new(),
+        shared: Vec::new(),
         mcp,
         agent,
         team: team.then(|| levels.unwrap_or(1)),

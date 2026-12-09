@@ -974,7 +974,9 @@ mod tests {
         let mark = "---\norigin: workiq\nlabels: unknown\n---\n";
         assert!(knowledge.starts_with(mark), "{knowledge}");
         let summary = &rendered.notes[0];
-        let unknown = "so it is marked unknown: only your own agents and digital workers get it";
+        let unknown = "so it is marked unknown, and private: the plan's steps run without it \
+                       until you give it a sharing scope under Knowledge, and then only your own \
+                       agents and digital workers get it";
         assert!(summary.contains(unknown), "{summary}");
     }
 

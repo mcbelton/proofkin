@@ -35,6 +35,10 @@
 //   waiting, and turning it off asks first.
 // held:     the same card's held pull requests: each with its link, plan, step, who held it and
 //   when; Release… asks first, then releases only that one; the empty list says how to hold one.
+// knowledge: This agent › Delegated knowledge approvals (#1551), beside Delegated sign-offs: off by
+//   default, it says it covers only a topic without labels that isn't marked personal, never a
+//   topic with labels, one marked personal or a skill, and turns on and off through its own API,
+//   saying "Saving…" and showing a refusal inline.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -43,7 +47,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -170,6 +174,8 @@ const workiqInfo = {
 answer("GET /api/plans/auto-resume", { enabled: false });
 answer("PUT /api/plans/auto-resume", (body) => body);
 answer("GET /api/plans/delegate", { enabled: false });
+answer("GET /api/plans/delegate-knowledge", { enabled: false });
+answer("PUT /api/plans/delegate-knowledge", (body) => body);
 answer("GET /api/plans/merge", { mode: "owner" });
 answer("PUT /api/plans/merge", (body) => body);
 answer("GET /api/plans/merge-queue", { mode: "strict" });
@@ -367,7 +373,7 @@ async function sectionsCases() {
   const expected = {
     identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
     "install-releases": "Off",
-    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "pull-request-reviews": "ada/site for alice",
+    "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "delegate-knowledge": "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
     "without-ci": "No shared repository without CI", models: "Copilot",
@@ -676,7 +682,7 @@ async function mainCases() {
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
-    "plan-auto-limits",
+    "plan-auto-limits", "plan-delegate-knowledge",
     "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);
@@ -1434,10 +1440,55 @@ async function heldCases() {
   assert.equal(rows().length, 1);
 }
 
+// ---------- delegated knowledge approvals ----------
+async function knowledgeCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/agent");
+  // Beside Delegated sign-offs, in This agent: off by default, and it says what it never covers.
+  const box = $('[data-setting="delegate-knowledge"]');
+  assert.ok($("#settings-agent").contains(box));
+  assert.equal(box.previousElementSibling, $('[data-setting="delegate"]'), "beside delegated sign-offs");
+  assert.equal(words($("#setting-delegate-knowledge-h")), "Delegated knowledge approvals");
+  const button = $("#plan-delegate-knowledge");
+  const hint = words($("#plan-delegate-knowledge-hint"));
+  assert.ok(hint.startsWith("Off by default."), hint);
+  assert.ok(hint.includes("only a topic that holds no Microsoft 365 content and isn't marked personal"), hint);
+  assert.ok(hint.includes("It never covers a topic from Microsoft 365, with labels or without, a topic marked personal or a skill: those always wait for you."), hint);
+  assert.ok(hint.endsWith("The peer a topic would go to can never approve it."), hint);
+  assert.equal(button.getAttribute("aria-describedby"), "plan-delegate-knowledge-hint");
+  assert.equal($("#plan-delegate-knowledge-error").getAttribute("role"), "alert");
+  assert.equal(nowValue("delegate-knowledge"), "Off");
+  assert.equal(button.textContent, "Turn on delegated knowledge approvals");
+  assert.deepEqual(plain(S.settingsFind("knowledge approvals")), ["delegate-knowledge"]);
+
+  // It turns on and off through its own API, saying so while it saves; a refusal shows inline.
+  answer("PUT /api/plans/delegate-knowledge", (body) => body);
+  const on = writes(() => fire(button, "click"));
+  assert.ok(button.disabled && button.textContent === "Saving…", "it says so while it saves");
+  assert.deepEqual(await on, [{ method: "PUT", path: "/api/plans/delegate-knowledge", body: { enabled: true } }]);
+  assert.equal(button.textContent, "Turn off delegated knowledge approvals");
+  S.settingsRefresh();
+  assert.equal(nowValue("delegate-knowledge"), "On");
+  assert.equal(nowValue("delegate"), "Off", "delegated sign-offs stay as they were");
+  answer("PUT /api/plans/delegate-knowledge", () => {
+    throw new Error("profile.json can't be written");
+  });
+  await fire(button, "click");
+  assert.equal(words($("#plan-delegate-knowledge-error")), "profile.json can't be written");
+  assert.equal(button.textContent, "Turn off delegated knowledge approvals", "still on");
+  answer("PUT /api/plans/delegate-knowledge", (body) => body);
+  assert.deepEqual(await writes(() => fire(button, "click")),
+    [{ method: "PUT", path: "/api/plans/delegate-knowledge", body: { enabled: false } }]);
+  assert.equal(words($("#plan-delegate-knowledge-error")), "");
+  S.settingsRefresh();
+  assert.equal(nowValue("delegate-knowledge"), "Off");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases,
+  held: heldCases, knowledge: knowledgeCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

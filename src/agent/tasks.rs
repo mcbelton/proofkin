@@ -1288,6 +1288,8 @@ impl Inner {
     ) -> Result<Served> {
         let use_worktree = share.worktrees && ctx.access >= Access::WorkspaceWrite;
         let _folder = (!use_worktree).then(|| self.workspaces.folder(&ctx.workspace, leftovers));
+        // Another person's knowledge in the task waits for this agent's owner to keep it.
+        self.note_received(id, from, task_id, task);
         // A linked repository's clone first gets the repository's latest commit.
         let kept = if task.question_only {
             None
@@ -1984,7 +1986,11 @@ Your task:
                 output: crate::redact::redact(reports.last().map_or("", String::as_str)).0,
                 labels,
             };
-            if let Err(e) = memory.learn(&lesson) {
+            // A task that carried another person's knowledge teaches nothing until this
+            // agent's owner lets its memory learn from it (#1551).
+            if !self.hold_lesson(id, task_id, task, &lesson)
+                && let Err(e) = memory.learn(&lesson)
+            {
                 eprintln!("{}: {e:#}", self.name);
             }
         }
