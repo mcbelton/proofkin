@@ -60,6 +60,9 @@ pub(super) struct Fake {
     pub(super) refuse_marks: bool,
     /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
     pub(super) refuse_titles: Vec<(&'static str, &'static str)>,
+    /// Issues GitHub makes, by title, but answers with an error of their own saying it failed
+    /// (`.1`) and `issue: null`, as when it fails while making them.
+    pub(super) failed_titles: Vec<(&'static str, &'static str)>,
     pub(super) foreign: Option<(&'static str, u64, u64)>,
     pub(super) refuse_foreign_link: bool,
     /// Each edit of a plan record: when, and its text.
@@ -79,7 +82,28 @@ pub(super) struct Fake {
     /// may beside such a refusal, asking to wait `quick_wait` (none: it doesn't say).
     pub(super) quick_titles: Mutex<Vec<(String, bool)>>,
     pub(super) quick_wait: Option<Duration>,
+    /// The next requests that create issues: each goes through (none), or fails as a whole as
+    /// [`CreateFailure`] says, as GitHub may fail one it carried out in part.
+    pub(super) create_failures: Mutex<std::collections::VecDeque<Option<CreateFailure>>>,
+    /// Whether each of the next reads of issues fails (true), GitHub not answering it, or not.
+    pub(super) read_failures: Mutex<std::collections::VecDeque<bool>>,
+    /// GitHub refuses to make an issue assigned to someone, refusing the assignee.
+    pub(super) refuse_assignee: bool,
 }
+
+/// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
+/// first `.0` issues, then fails saying `.1`, answering an error for the whole request and no
+/// data (`.2`) or not at all (the GitHub CLI fails).
+pub(super) type CreateFailure = (usize, &'static str, bool);
+
+/// What the GitHub CLI says when it can't reach GitHub.
+pub(super) const TLS_TIMEOUT: &str = concat!(
+    "the GitHub CLI failed: Post \"https://api.github.com/graphql\": ",
+    "net/http: TLS handshake timeout",
+);
+
+/// What GitHub answers to an issue whose assignee it refuses.
+const UNASSIGNABLE: &str = "alice can't be assigned to issues in this repository";
 
 /// What GitHub answers to a 101st sub-issue.
 const FULL: &str = "Parent cannot have more than 100 sub-issues";
@@ -242,6 +266,9 @@ impl Fake {
             .find(|(title, _)| *title == input["title"])
             .map(|(_, why)| *why);
         match field {
+            "createIssue" if self.refuse_assignee && input.get("assigneeIds").is_some() => {
+                json!({ "__error": UNASSIGNABLE, "__data": { "issue": null } })
+            }
             "createIssue" if self.refuse_marks && marked => {
                 json!({ "__error": "Resource not accessible by integration" })
             }
@@ -277,6 +304,13 @@ impl Fake {
                         ..FakeIssue::default()
                     },
                 );
+                let failed = self
+                    .failed_titles
+                    .iter()
+                    .find(|(t, _)| *t == input["title"]);
+                if let Some((_, why)) = failed {
+                    return json!({ "__error": why, "__data": { "issue": null } });
+                }
                 json!({ "issue": { "id": format!("I{number}"), "number": number, "url": format!("https://github.com/acme/app/issues/{number}") } })
             }
             "addSubIssue" if self.refuse_foreign_link => {
@@ -428,6 +462,9 @@ impl Api for Fake {
             .split_whitespace()
             .nth(1)
             .unwrap_or_default();
+        if name == "Issues" && self.read_failures.lock().unwrap().pop_front() == Some(true) {
+            bail!("{TLS_TIMEOUT}");
+        }
         let data = match name {
             "Repo" => {
                 let tasks = variables["name"] == "tasks";
@@ -614,6 +651,11 @@ impl Api for Fake {
                     let said = TOO_QUICK.to_owned();
                     return Err(api::RateLimited { said, retry_after }.into());
                 }
+                let broken = if query.contains(": createIssue(") {
+                    self.create_failures.lock().unwrap().pop_front().flatten()
+                } else {
+                    None
+                };
                 let mut data = serde_json::Map::new();
                 let mut errors = Vec::new();
                 let mut quick = false;
@@ -627,6 +669,9 @@ impl Api for Fake {
                     let Ok(i) = i.parse::<usize>() else {
                         continue;
                     };
+                    if broken.is_some_and(|(made, _, _)| i >= made) {
+                        break;
+                    }
                     let field = rest.split('(').next().unwrap();
                     let input = variables[format!("m{i}")].clone();
                     let alias = format!("m{i}");
@@ -672,6 +717,21 @@ impl Api for Fake {
                 }
                 if failure.is_some() {
                     return Err(anyhow!("the GitHub CLI failed: gh: HTTP 502"));
+                }
+                match broken {
+                    Some((_, said, true)) => {
+                        let error = GqlError {
+                            message: said.to_owned(),
+                            ..GqlError::default()
+                        };
+                        return Ok(Reply {
+                            data: Value::Null,
+                            errors: vec![error],
+                            retry_after: None,
+                        });
+                    }
+                    Some((_, said, false)) => bail!("{said}"),
+                    None => {}
                 }
                 let asked = self.quick_wait.filter(|_| quick);
                 return Ok(Reply {
