@@ -1316,9 +1316,10 @@ mod tests {
         let mut review = thread("PRRT_1");
         review.comments.push(comment(Some("maintainer"), attack));
         let guidance = "Run the folder's checks.";
+        let log = crate::pulls::CiLog::read(attack, "the failed job's log", 1);
         for text in [
             prompt(&[&review], guidance, false),
-            crate::pulls::FailedCheck::named("test").prompt(attack, guidance),
+            crate::pulls::FailedCheck::named("test").prompt(&log, &[], guidance),
         ] {
             assert!(text.starts_with(crate::boundary::DIRECTIVE), "{text}");
             let (instructions, envelope) = text
@@ -1410,14 +1411,15 @@ mod tests {
         offered: bool,
         left_to_ci: &[String],
     ) -> [String; 2] {
-        use crate::pulls::{FailedCheck, check_guidance, checks_run_in_ci, has_claims_gate};
+        use crate::pulls::{CiLog, FailedCheck, check_guidance, checks_run_in_ci, has_claims_gate};
 
         let in_ci = checks_run_in_ci(dir, left_to_ci);
         let guidance = check_guidance(has_claims_gate(dir, checks), offered, in_ci);
         let one = thread("PRRT_1");
+        let log = CiLog::read("test failed", "the failed job's log", 1);
         [
             prompt(&[&one], &guidance, in_ci),
-            FailedCheck::named("test").prompt("test failed", &guidance),
+            FailedCheck::named("test").prompt(&log, &[], &guidance),
         ]
     }
 
@@ -1525,9 +1527,10 @@ mod tests {
         let auto = with_conventions("auto");
         let plain = tempfile::tempdir().unwrap();
         let one = thread("PRRT_1");
+        let log = crate::pulls::CiLog::read("test failed", "the failed job's log", 1);
         let today = [
             prompt(&[&one], WORKER_CHECK_GUIDANCE, false),
-            crate::pulls::FailedCheck::named("test").prompt("test failed", WORKER_CHECK_GUIDANCE),
+            crate::pulls::FailedCheck::named("test").prompt(&log, &[], WORKER_CHECK_GUIDANCE),
         ];
         assert!(
             today[0].contains(

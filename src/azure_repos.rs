@@ -445,9 +445,10 @@ impl AzureRepos {
 
     /// The log a CI-fix round reads of failed build validation `check`: the logs of its Azure
     /// Pipelines build's failed tasks, as the build's timeline lists them (through
-    /// `az devops invoke`: az pipelines has no command for a build's logs), redacted and cut
-    /// to their last 200 lines. Like a GitHub Actions job's log, it is asked for again on an
-    /// error or while the timeline names no failed task's log yet ([`LOG_TRIES`] times over
+    /// `az devops invoke`: az pipelines has no command for a build's logs), redacted, whole or
+    /// as an excerpt of their first failures and their last lines, as a GitHub Actions job's
+    /// log is (see [`CiLog::read`]). Like a GitHub Actions job's log, it is asked for again on
+    /// an error or while the timeline names no failed task's log yet ([`LOG_TRIES`] times over
     /// 10 minutes).
     pub async fn build_log(&self, check: &FailedCheck) -> Result<CiLog> {
         let build = check.build.with_context(|| {
@@ -2168,7 +2169,9 @@ mod tests {
     /// command for it) lists the failed tasks, in the order they ran, and each one's log lines
     /// follow its name, redacted. A task that passed, and the job and stage around a failed
     /// task, add nothing; a build whose job failed without a failed task gives the job's log.
-    /// The round's prompt names the Azure Pipelines build, with that log.
+    /// The round saves that whole log, redacted, in its checkout (#1657), and its prompt names
+    /// the Azure Pipelines build, with that log and the file it saved, and says that `az` and
+    /// Azure DevOps credentials aren't available to the model.
     #[tokio::test]
     async fn a_failed_azure_pipelines_builds_failed_task_logs_feed_its_ci_fix_round() {
         let head = "a".repeat(40);
@@ -2218,6 +2221,7 @@ mod tests {
         assert_eq!(check.build, NonZeroU64::new(41));
         let log = azure.build_log(&check).await.unwrap();
         assert_eq!(log.source, "read the failed build's log");
+        assert_eq!(log.holds, "Log (all 4 lines)");
         assert_eq!(
             log.text,
             "cargo test\t2026-12-08T10:01:30Z test tests::adds ... FAILED\n\
@@ -2245,11 +2249,26 @@ mod tests {
                 json!(["build", "logs", "41", "6"]),
             ]
         );
-        let prompt = check.prompt(&log.text, "");
+        let checkout = tempfile::tempdir().unwrap();
+        let saved = log.save(checkout.path(), &check.name).await.unwrap();
+        let path = ".proofkin-tmp/ci/Build-CI.log";
+        let file = crate::pulls::ci::SavedFile {
+            path: path.to_owned(),
+            lines: 4,
+            artifact: None,
+        };
+        assert_eq!(saved, [file]);
+        let whole = std::fs::read_to_string(checkout.path().join(path)).unwrap();
+        assert_eq!(whole, log.text);
+        let prompt = check.prompt(&log, &saved, "");
         assert!(
             prompt.contains("source=\"Azure Pipelines failed build\"")
-                && prompt.contains("Failed build: Build (CI)")
+                && prompt.contains(&format!(
+                    "Failed build: Build (CI)\nSaved: `{path}`, the build's whole log, redacted \
+                     (4 lines)\n\nLog (all 4 lines):\n"
+                ))
                 && prompt.contains("test tests::adds ... FAILED")
+                && prompt.contains("`az` and Azure DevOps credentials aren't available to you")
                 && !prompt.contains("GitHub"),
             "{prompt}"
         );

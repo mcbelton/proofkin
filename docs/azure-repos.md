@@ -66,11 +66,14 @@ queue, are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull re
   its policy gives it), as it fixes a failed GitHub Actions job. The round reads the logs of the
   build's failed tasks, as its timeline lists them (through `az devops invoke`, since
   `az pipelines` has no command for a build's logs; a job that failed without a failed task
-  gives its own log), each line after its task's name, redacted, and shows the model their last
-  200 lines. It asks again on an error, or while the timeline names no failed task's log, up to
-  5 times over 10 minutes, and says which it read
-  ("read the failed build's log"). Unlike a GitHub Actions job, a build isn't re-run for its
-  host's reasons: a failure goes to the model.
+  gives its own log), each line after its task's name, redacted. As of a GitHub Actions job's
+  log, it shows the model the whole log or the same excerpt of it, and saves the whole log in
+  its worktree for the model to search ([what the model sees of the log](ci-fix-logs.md)); it
+  reads no artifacts of the build. The model has no `az` and no Azure DevOps credentials, and
+  its prompt says so. The round asks again on an error, or while the timeline names no failed
+  task's log, up to 5 times over 10 minutes, and says which it read ("read the failed build's
+  log"). Unlike a GitHub Actions job, a build isn't re-run for its host's reasons: a failure
+  goes to the model.
 - A build validation that didn't run on the head is CI that didn't start, as on GitHub
   ([When a pull request's CI doesn't start](ci-start.md)): at once when Azure DevOps couldn't
   queue its build (`broken`), when its last build's result expired, or when it is queued only

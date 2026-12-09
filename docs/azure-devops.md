@@ -186,10 +186,18 @@ job, and pushes its fix with the repository's account.
   the run's failed tasks, in the order they ran, as its timeline lists them. A job that failed
   without a failed task gives its own log. `az pipelines` has no command for a run's logs, so
   it asks through `az devops invoke`.
-- The model sees each line after its task's name, redacted, and cut to the last 200 lines.
-  Tasks that passed add nothing.
-- It asks again on an error, or while the timeline names no failed task's log yet, up to 5
-  times over 10 minutes. The round's report says it read the failed build's log.
+- The model sees each line after its task's name, redacted: the whole log up to 400 lines,
+  else the same excerpt as of a GitHub Actions job's log, its first errors and its last 200
+  lines ([a long log](ci-fix-logs.md#a-long-log)). Tasks that passed add nothing.
+- The round saves the whole log, redacted, in its worktree as `.proofkin-tmp/ci/<check>.log`
+  for the model to search, as it saves a GitHub Actions job's
+  ([the saved log](ci-fix-logs.md#the-whole-log-saved-for-the-model)). It reads no artifacts
+  of the build.
+- The model has no `az` and no Azure DevOps credentials, and its prompt says so: the log and
+  the saved file are everything Proofkin read from CI
+  ([what the model is told](ci-fix-logs.md#what-the-model-is-told-about-ci)).
+- The round asks again on an error, or while the timeline names no failed task's log yet, up to
+  5 times over 10 minutes. The round's report says it read the failed build's log.
 - Unlike a GitHub Actions job, a run isn't re-run for the host's reasons: every failure goes to
   the model.
 

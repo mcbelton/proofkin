@@ -3,7 +3,7 @@
     {
       "id": "AZURE-PIPELINES-FAILED-BUILD-LOG-FEEDS-CI-FIX",
       "area": "azure repos",
-      "claim": "A failed Azure Pipelines build validation on an Azure Repos pull request starts a CI-fix round with the failed build's log, read through the pull requests' seam as a GitHub Actions job's is: the logs of the build's failed tasks, in the order they ran, as its timeline lists them through az devops invoke (a job that failed without a failed task gives its own log), each line after its task's name, redacted and cut to the last 200 lines. Tasks that passed add nothing. The round's prompt names the Azure Pipelines build with that log; its fix is pushed with the account, and the boss completes the pull request once the build passes on the new head.",
+      "claim": "A failed Azure Pipelines build validation on an Azure Repos pull request starts a CI-fix round with the failed build's log, read through the pull requests' seam as a GitHub Actions job's is: the logs of the build's failed tasks, in the order they ran, as its timeline lists them through az devops invoke (a job that failed without a failed task gives its own log), each line after its task's name, redacted, and whole or as an excerpt like a GitHub Actions job's log (CI-LOG-EXCERPT-1657). Tasks that passed add nothing. The round's prompt names the Azure Pipelines build with that log; its fix is pushed with the account, and the boss completes the pull request once the build passes on the new head.",
       "tests": [
         "lib::azure_repos::a_failed_azure_pipelines_builds_failed_task_logs_feed_its_ci_fix_round",
         "azure_repos::on_azure_repos_a_failed_azure_pipelines_build_starts_a_ci_fix_round_with_its_log"

@@ -338,6 +338,19 @@ if (stuckEndpoint) {
   }
   process.exit(0);
 }
+// The artifacts of the failed job's run 42, which a CI fix reads with its log (#1657): those
+// `state.artifacts` lists, or none.
+const artifactsEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]runs[/]\d+[/]artifacts/.test(arg));
+if (artifactsEndpoint) {
+  assert.ok(!boss, "the step's agent reads its failed job's artifacts");
+  assert.equal(artifactsEndpoint, "repos/acme/app/actions/runs/42/artifacts?per_page=100");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  record({ op: "ListArtifacts", variables: { run: 42 } });
+  const artifacts = state.artifacts ?? [];
+  console.log(JSON.stringify({ total_count: artifacts.length, artifacts }));
+  process.exit(0);
+}
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 // The boss lists them too, to tell which workflow each check run on a head is from (#1646).

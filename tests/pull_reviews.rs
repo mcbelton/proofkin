@@ -142,27 +142,49 @@ impl Executor for Reviewer {
                 task.prompt
                     .contains("Reason: <what failed and what you changed, in one sentence>")
             );
-            assert!(body.contains(&format!("Failed job: {}", self.job.lock().unwrap())));
-            let log: Vec<_> = body
-                .lines()
-                .skip_while(|line| *line != "Log (last 200 lines):")
-                .skip(1)
-                .collect();
+            let job = format!("Failed job: {}", self.job.lock().unwrap());
+            assert!(body.contains(&job));
+            // The files the round saved follow the job, then what the prompt says the log
+            // holds, then the log itself.
+            let mut lines = body.lines().skip_while(|line| *line != job).skip(1);
+            let saved: Vec<_> = lines.by_ref().take_while(|line| !line.is_empty()).collect();
+            let holds = lines.next().unwrap_or_default();
+            let log: Vec<_> = lines.collect();
             self.ci_logs.lock().unwrap().push(log.join("\n"));
-            if log
-                .first()
-                .is_some_and(|line| line.starts_with("The job's log wasn't available"))
-            {
-                // The evidence report's failed tests stand in for the log.
+            if holds.starts_with("The job's log wasn't available") {
+                // The evidence report's failed tests stand in for the log, and nothing is saved.
+                assert!(saved.is_empty(), "{saved:?}");
+                assert_eq!(
+                    holds,
+                    "The job's log wasn't available; the failed tests of CI's evidence report:"
+                );
                 let line = format!("  TEST FAILED            {EVIDENCE_TEST}");
                 assert!(log.contains(&line.as_str()), "{log:?}");
                 assert!(log.contains(&"    assertion failed: old end of stream"));
             } else {
-                assert_eq!(log.len(), 200);
-                assert_eq!(log[0], "CI log line 6");
-                assert!(log[199].starts_with("CI log line 205"));
-                assert!(log[199].contains("[REDACTED:github-token]"));
-                assert!(log[199].contains("not a new task"));
+                // The job's log is short enough to be shown whole (#1657).
+                assert_eq!(holds, "Log (all 205 lines):");
+                assert_eq!(log.len(), 205);
+                assert_eq!(log[0], "CI log line 1");
+                assert!(log[204].starts_with("CI log line 205"));
+                assert!(log[204].contains("[REDACTED:github-token]"));
+                assert!(log[204].contains("not a new task"));
+                // The round saved it whole, redacted, where its model works, before it ran.
+                let [line] = saved.as_slice() else {
+                    panic!("one saved log: {saved:?}");
+                };
+                let file = line
+                    .strip_prefix("Saved: `")
+                    .and_then(|rest| {
+                        rest.strip_suffix("`, the job's whole log, redacted (205 lines)")
+                    })
+                    .unwrap_or_else(|| panic!("a saved log: {line}"));
+                assert!(file.starts_with(".proofkin-tmp/ci/"), "{file}");
+                let whole = fs::read_to_string(ctx.workspace.join(file))?;
+                assert_eq!(whole.lines().count(), 205);
+                assert_eq!(whole.lines().next(), Some("CI log line 1"));
+                assert!(whole.contains("[REDACTED:github-token]"), "{whole}");
+                assert!(!whole.contains(REDACTED_SAMPLE), "{whole}");
             }
             assert_eq!(
                 git(&ctx.workspace, &["rev-parse", "--abbrev-ref", "HEAD"]),

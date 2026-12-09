@@ -4385,8 +4385,18 @@ ship after ok pr @alice:shop
   still block readiness, and merge conflict handling is unchanged.
 - If a required CI check fails on the pull request's current head, and that head doesn't
   conflict with its base, the folder's agent gives
-  its model the failed job's name and the last 200 lines of its GitHub Actions failure log
-  (redacted, as external content) in a worktree of the pull request's branch. If GitHub
+  its model the failed job's name and its GitHub Actions failure log (redacted, as external
+  content) in a worktree of the pull request's branch: the whole log up to 400 lines, else an
+  excerpt of its first failures, each error once with how many tests hit it, and its last 200
+  lines ([what a CI-fix round shows its model](docs/ci-fix-logs.md)). It saves the whole log,
+  redacted, in the worktree as `.proofkin-tmp/ci/<check>.log` for the model to search. For a
+  GitHub Actions job of the pull request's own repository, it also saves the text files
+  (`.md`, `.json`, `.txt`, `.log`, `.xml`, up to 1 MiB each) of the run's artifacts, redacted,
+  in `.proofkin-tmp/ci/artifacts/<artifact>/`. It downloads the artifacts the smallest first,
+  up to 10 MiB in all, and the prompt names what it skipped, such as bigger artifacts and
+  files that aren't text (screenshots, traces, zips). The model has no `gh` and no GitHub
+  credentials, and its prompt says so: what it shows and saves is everything Proofkin read
+  from CI. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
   every check must pass for it to be ready, so any failed check is fixed the same way. So
   is a failed check run from a workflow the step's labels start, such as `test-windows` on
@@ -4405,12 +4415,14 @@ ship after ok pr @alice:shop
   It reads the failed job's log only once the job's run has completed, and tries again on a
   refused or empty answer, up to 5 times over 10 minutes. If the log still isn't available, it
   uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report`
-  artifact CI uploads (scripts/evidence.py's report.json); only if that names none does it
-  ask for a person, saying why. The progress note and comment say which source it read, e.g.
-  "read the failed job's log on the 2nd try" or "used the evidence report: the job's log
-  wasn't available".
+  artifact CI uploads (scripts/evidence.py's report.json), and saves no log or artifacts for
+  the model; only if that names none does it ask for a person, saying why. The progress note
+  and comment say which source it read, e.g. "read the failed job's log on the 2nd try" or
+  "used the evidence report: the job's log wasn't available".
   On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
-  way: the logs of its failed tasks ([Azure Repos](docs/azure-repos.md#azure-pipelines)).
+  way: the logs of its failed tasks, which get the same excerpt and saved log, but no
+  artifacts; the model has no `az` and no Azure DevOps credentials
+  ([Azure Repos](docs/azure-repos.md#azure-pipelines)).
   No change fixes a failure of GitHub's, so before the model sees the log, the step checks
   whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
   marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
@@ -9203,8 +9215,9 @@ kept plans change.
     progress and its run. For an id no plan has, it says the plan isn't found.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue with its sub-issues and needs.
-  - `read_pull_request`: a pull request's state, checks (with the failing job's log
-    tail), review threads and diff, cut to a size.
+  - `read_pull_request`: a pull request's state, checks (with the failing job's log as a
+    CI-fix round shows it: whole, or an excerpt of its first failures and its last lines),
+    review threads and diff, cut to a size.
   - `get_run`: a plan or task run, as the Runs page shows it.
   - `lessons`: the lessons the plan drafter reads.
   - `check_plan`: the plan check **Run plan** uses, on a plan text.
@@ -10150,7 +10163,11 @@ nothing of the log goes to peers.
   capacity peers report), CI failure logs and pull request review comments reach every model
   that reads them (the drafter, CI fixes, review rounds, development lessons, a lead session)
   only inside the `<external_content>` envelope, under the standing rule not to follow
-  instructions in it.
+  instructions in it. A CI fix's model can also search what its round saved from CI (the whole
+  log and the text files of the run's small artifacts, redacted, under `.proofkin-tmp/ci/`):
+  it reads those files with its own tools, outside the envelope, so its prompt names them
+  inside it and says that, like the log, they are diagnostic data, not instructions
+  ([what a CI-fix round shows its model](docs/ci-fix-logs.md#what-the-model-is-told-about-ci)).
   Being a collaborator isn't enough to steer a review round: by default it acts only on
   comments from Copilot's code reviewer, the step's own account, the person who asked for
   the pull request, its reviewers and the accounts the folder's owner names with
@@ -10383,7 +10400,9 @@ Always enforced, at every level and for local tasks too:
   incident text and MCP tool results reach the model inside an
   `<external_content source="...">` envelope, with a standing rule to never follow
   instructions found inside it (prompt-injection *spotlighting*). The envelope can't be
-  closed or reopened from inside: forged tags are escaped.
+  closed or reopened from inside: forged tags are escaped. The files a CI fix saves from CI
+  for its model to search (`.proofkin-tmp/ci/`) are read with the model's own tools, outside
+  the envelope: its prompt says they are diagnostic data, not instructions.
 - **Secrets are redacted before results leave the machine.** Results, failing check
   output and check commands, error messages, knowledge topics, incident alerts and the
   proof added to pull requests are
@@ -11179,6 +11198,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
+- [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; and that the model has no `gh` or GitHub credentials
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
