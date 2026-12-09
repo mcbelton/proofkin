@@ -471,7 +471,9 @@ the peers and run the batch's live checks on them (see
 On pushes to `main` and on pull requests, [.github/workflows/ci.yml](.github/workflows/ci.yml)
 runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image (on
 pull requests only when what it is built from changed). On pull requests labeled `windows`,
-the same `ci` run also runs the checks on Windows, so a push makes one run.
+the same `ci` run also runs the checks on Windows, so a push makes one run. A pull request
+opened with the label gets them from windows.yml's own run for the label alone: `ci` skips
+them as it opens, so the two runs don't cancel each other and leave a cancelled check.
 [.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
 a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
