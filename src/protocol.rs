@@ -143,6 +143,11 @@ pub enum Message {
         /// or cost where it says (none if it reported none; older peers don't say).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// A pull request step's review or CI-fix round in progress, stopped because its
+        /// requester moved the step (#1600): what it changed and hadn't committed, for the peer
+        /// the step moves to. Older peers don't hand it on, and older requesters ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<Box<crate::pulls::MovedRound>>,
     },
     /// Where a task the receiver delegated is now (sent while it runs, when it moves on).
     TaskProgress {
@@ -2426,6 +2431,7 @@ mod tests {
                 cost_usd: Some(0.0123),
                 ..Usage::default()
             }),
+            round: None,
         };
         let json = serde_json::to_string(&with_model).unwrap();
         assert!(json.contains(r#""model":"claude-sonnet-5.5""#), "{json}");
@@ -2523,6 +2529,7 @@ mod tests {
             stopped: Some(output.into()),
             model: None,
             usage: None,
+            round: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["stopped"], output);

@@ -682,6 +682,12 @@ impl Inner {
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
         // and by Run CI again (#1367).
         let asks = Arc::new(PullAsks::default());
+        // The round in progress where the step moved from, which goes on here (#1600).
+        if let Some(takeover) = &ask.takeover
+            && let Some(round) = &takeover.round
+        {
+            *asks.handed.lock().unwrap() = Some((takeover.from.clone(), (**round).clone()));
+        }
         self.served.lock().unwrap().pulls.insert(
             (*id, task_id),
             (opened.into(), Arc::clone(&retry_signal), Arc::clone(&asks)),
@@ -2173,6 +2179,21 @@ impl Inner {
             self.pull_progress(id, task_id, opened, &note);
         } else {
             let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
+            // It hands on its work if the step moves while it runs, and goes on with the work
+            // the peer it moved from handed on for it (#1600).
+            let threads_key = reviews::review_key(threads);
+            let handed = self
+                .carry_round(
+                    id,
+                    task_id,
+                    opened,
+                    round,
+                    &mut wt,
+                    &tip.commit,
+                    None,
+                    threads_key,
+                )
+                .await;
             let result = self
                 .run_pull_task(
                     id,
@@ -2185,6 +2206,7 @@ impl Inner {
                     signed,
                     retry,
                     pulls.maintenance_check_timeout(),
+                    handed,
                 )
                 .await
                 .map_err(WorkFailed::hold)?;

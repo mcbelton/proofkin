@@ -86,7 +86,8 @@ const submit = () => page.submitMove({ preventDefault() {} });
   assert.equal(part("#move-intro").textContent,
     "Send the 2 steps of plan 3 that haven't ended to another peer or squad. Each keeps its folder. "
     + "1 running stops first, dropping what it hasn't committed; a pull request step takes its open pull "
-    + "request over there. Steps that can't move stay where they are, and Proofkin says why.");
+    + "request over there, keeping a review or CI-fix round's uncommitted changes. Steps that can't move "
+    + "stay where they are, and Proofkin says why.");
   assert.deepEqual(values(), ["@worker", "@worker2", "#devboxes"]);
   assert.equal(part("#move-submit").textContent, "Move steps");
   part("#move-to").value = "@worker2";

@@ -61,6 +61,85 @@ pub(super) struct StepCard {
     /// For a failed step: why, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failure: Option<String>,
+    /// How far its attempt, or a pull request step's round, got while it runs (#1600): what
+    /// Move to… says moving it now drops. Not part of the plan view.
+    #[serde(skip)]
+    pub(super) so_far: SoFar,
+}
+
+/// How far a running step's attempt, or a pull request step's round in progress, got as its
+/// peer said (#1600). Its progress no longer says what the model did once the attempt's
+/// checks run, so that is kept here until the next attempt or round.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SoFar {
+    /// For a pull request step: the round in progress, as its peer names it ("review round 1
+    /// of 3", "CI fix 2 of 2", "conflict update with main at `abc1234`"); none between rounds
+    /// or before its peer named it.
+    pub(super) round: Option<String>,
+    /// The attempt its model is on (of the round, for a pull request step), and how many it
+    /// may make.
+    pub(super) attempt: Option<u32>,
+    pub(super) attempts: Option<u32>,
+    /// What the model did in that attempt, as its peer last said (peers that say).
+    pub(super) activity: Option<crate::protocol::Activity>,
+}
+
+impl SoFar {
+    /// Takes in `progress`, which its peer just sent for the running step (`pull`: a pull
+    /// request step): a new round or attempt starts over, and a pull request step that waits
+    /// for something is in no round.
+    fn saw(&mut self, progress: &Progress, pull: bool) {
+        if pull && progress.waiting.is_some() {
+            *self = Self::default();
+            return;
+        }
+        if let Some(round) = pull.then(|| pull_round_named(&progress.text)).flatten()
+            && self.round.as_deref() != Some(round)
+        {
+            *self = Self {
+                round: Some(round.to_owned()),
+                ..Self::default()
+            };
+        }
+        if progress.attempt.is_some() && progress.attempt != self.attempt {
+            self.attempt = progress.attempt;
+            self.activity = None;
+        }
+        if progress.attempts.is_some() {
+            self.attempts = progress.attempts;
+        }
+        if let Some(activity) = &progress.activity {
+            self.activity = Some(activity.clone());
+        }
+    }
+}
+
+/// The round a pull request step's progress `text` names, as its peer words it (#1600): a
+/// review round or CI fix ("review round 1 of 3", "CI fix 3, asked for"), or an update of its
+/// branch with its base ("conflict update with main at `abc1234`").
+fn pull_round_named(text: &str) -> Option<&str> {
+    const ROUNDS: [&str; 4] = [
+        "review round ",
+        "CI fix ",
+        "conflict update with ",
+        "update with ",
+    ];
+    text.split("; ").find_map(|part| {
+        let part = part
+            .strip_prefix("pull request #")
+            .and_then(|rest| rest.split_once(": "))
+            .map_or(part, |(_, rest)| rest);
+        let end = [": ", " · "]
+            .iter()
+            .filter_map(|sep| part.find(sep))
+            .min()
+            .unwrap_or(part.len());
+        let round = &part[..end];
+        ROUNDS
+            .iter()
+            .any(|kind| round.starts_with(kind))
+            .then_some(round)
+    })
 }
 
 /// A step's model or reasoning effort, and where it comes from.
@@ -260,19 +339,26 @@ impl StepCard {
 
     /// Takes in `state`, the step's state from `at` (milliseconds, this agent's clock) on: the
     /// peer it runs on, when it started, its attempts, what it waits for, its checks, its pull
-    /// request (`pull`: its task knows its pull request) and why it failed. True when its peer
-    /// changed.
+    /// request (`pull`: its task knows its pull request), why it failed and how far its
+    /// attempt or round got. True when its peer changed.
     fn saw(&mut self, state: &StepState, pull: bool, at: u128) -> bool {
         let before = self.peer.clone();
         let wait = match state {
             StepState::Waiting | StepState::Skipped { .. } => None,
             StepState::WaitingForPeer { progress } => wait_kind(progress),
             StepState::Running { peer, progress } => {
+                // An attempt or round on another peer is another one (#1600).
+                if self.peer.as_ref() != Some(peer) {
+                    self.so_far = SoFar::default();
+                }
                 self.peer = Some(peer.clone());
                 self.started_ms.get_or_insert(at);
                 if let Some(progress) = progress.as_ref().filter(|_| self.runs_model()) {
                     self.attempt = progress.attempt.or(self.attempt);
                     self.attempts = progress.attempts.or(self.attempts);
+                }
+                if let Some(progress) = progress {
+                    self.so_far.saw(progress, self.kind == "pr");
                 }
                 if self.kind == "approval" {
                     Some("approval")
@@ -299,6 +385,9 @@ impl StepCard {
                 None
             }
         };
+        if !matches!(state, StepState::Running { .. }) {
+            self.so_far = SoFar::default();
+        }
         self.waiting(wait, at);
         self.failure = failure(state, self.kind == "pr");
         if let Some(seen) = &mut self.pull {

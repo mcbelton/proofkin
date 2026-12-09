@@ -1624,6 +1624,12 @@ dialog form > .dialog-footer {
 .resume-timeout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 400; }
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }
+/* Move step (#1600): how far a running step got, then what each of its buttons does. */
+.move-so-far { margin: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.move-so-far dt { font-weight: 600; }
+.move-so-far dd { margin: 0 0 6px; overflow-wrap: anywhere; }
+.move-so-far dd:last-child { margin-bottom: 0; }
+#move-dialog .dialog-actions { flex-wrap: wrap; }
 
 /* Toasts, away from the composer where you type: the bottom left on wide screens, over the
    sidebar; the top on phones, where a bottom toast would sit on the message box. */

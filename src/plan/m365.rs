@@ -245,6 +245,7 @@ pub(super) fn ask_workiq(
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         })
     }
 }
@@ -394,6 +395,7 @@ pub(super) fn apply_changes(
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         })
     }
 }

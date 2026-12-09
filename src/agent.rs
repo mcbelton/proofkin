@@ -29,6 +29,7 @@ mod ci_start;
 mod connections;
 mod delegation;
 mod lead;
+mod moved_rounds;
 mod offers;
 mod pause;
 mod peer_accounts;
@@ -78,6 +79,9 @@ const HOUR: Duration = Duration::from_secs(3600);
 const TOOLCHAIN_POLL: Duration = Duration::from_secs(60);
 /// How often the agent asks GitHub again about a shared folder's linked repository.
 const GITHUB_CHECK_EVERY: Duration = HOUR;
+/// How soon it asks again after a check that failed for a moment: a TLS handshake that timed
+/// out, a lost connection, GitHub's server error (#1600).
+const GITHUB_RECHECK: Duration = Duration::from_secs(3 * 60);
 /// How long a dropped peer may take to reconnect before `PeerDisconnected` is reported.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 /// The longest wait for a peer that is reconnecting (see [`Agent::settle_peers`]), and
@@ -131,6 +135,10 @@ pub struct AgentConfig {
     /// Asks GitHub about its folders' linked repositories (access, single sign-on, IP allow
     /// list, enterprise boundary), so its peers see what to fix; None: it doesn't.
     pub github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
+    /// How soon it asks GitHub again about a folder's linked repository after a check that
+    /// failed for a moment (a TLS handshake that timed out, a lost connection): three minutes,
+    /// unless tests make it shorter (#1600).
+    pub github_recheck: Duration,
     /// UDP socket to bind (default: any port on all interfaces).
     pub bind: Option<SocketAddr>,
     /// Peers this agent accepts connections from and dials.
@@ -268,6 +276,7 @@ impl AgentConfig {
             services: Default::default(),
             dns_resolver: None,
             github_policy: None,
+            github_recheck: GITHUB_RECHECK,
             bind: None,
             trust: TrustStore::default(),
             private_chat: false,
@@ -547,6 +556,9 @@ pub struct Delivered {
     pub model: Option<String>,
     /// What the work used, as the peer's provider reported it (older peers don't say).
     pub usage: Option<Usage>,
+    /// A pull request step's review or CI-fix round in progress when its requester stopped it
+    /// to move the step (#1600): what the round changed and hadn't committed, handed on.
+    pub round: Option<Box<crate::pulls::MovedRound>>,
 }
 
 /// The first id for the tasks an agent gives peers: the one kept at `path` (see
@@ -872,6 +884,12 @@ struct PullAsks {
     /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
     /// the retry signal is.
     wake: Notify,
+    /// The review or CI-fix round it runs now, which hands on its work if its requester stops
+    /// the step to move it meanwhile (#1600).
+    round: Mutex<Option<moved_rounds::RoundHere>>,
+    /// The round the peer the step moved from was in, handed on with the takeover, and that
+    /// peer's name (#1600): this step's round on the same head goes on with it.
+    handed: Mutex<Option<(String, crate::pulls::MovedRound)>>,
 }
 
 struct TaskRun {
@@ -956,8 +974,14 @@ struct Inner {
     share_tools: Mutex<BTreeMap<String, Vec<crate::protocol::ShareTool>>>,
     /// Asks GitHub about its linked repositories (see [`Inner::watch_github_policy`]).
     github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
-    /// What GitHub last answered, by folder: the repository checked, when, and the answer.
+    /// What GitHub last answered, by folder: the repository checked, when it was asked, and
+    /// the answer.
     repo_checks: Mutex<BTreeMap<String, (String, Instant, crate::github_policy::RepoCheck)>>,
+    /// See [`AgentConfig::github_recheck`].
+    github_recheck: Duration,
+    /// When a connection to a peer was last made: a GitHub check that failed for a moment is
+    /// made again then, as the network may be back (see [`Inner::watch_github_policy`]).
+    peer_connected: watch::Sender<Option<Instant>>,
     /// Wakes [`Inner::watch_toolchains`] when the shared folders change.
     shares_changed: Notify,
     owner: Option<String>,
@@ -1194,6 +1218,8 @@ impl Agent {
             share_tools: Mutex::default(),
             github_policy: config.github_policy,
             repo_checks: Mutex::default(),
+            github_recheck: config.github_recheck,
+            peer_connected: watch::Sender::new(None),
             shares_changed: Notify::new(),
             owner: config.owner,
             role: config.role,
@@ -2250,50 +2276,94 @@ impl Inner {
     /// (access, SAML single sign-on, IP allow list or conditional access, enterprise
     /// boundary): at start, within [`TOOLCHAIN_POLL`] of a folder being linked or shared,
     /// and again every [`GITHUB_CHECK_EVERY`]. Peers learn what changed with their shares,
-    /// so they see what to fix before sending it work (#1205).
+    /// so they see what to fix before sending it work (#1205). A check that failed for a
+    /// moment ([`crate::github_policy::RepoCheck::passing`]) is made again by itself until it
+    /// passes: [`Inner::github_recheck`] later, as the check says, and as soon as a peer
+    /// connects, as the network may be back. One that failed for signing in, a permission or
+    /// a policy waits for a person (#1600).
     async fn watch_github_policy(self: Arc<Self>) {
         let (Some(policy), Some(path)) = (self.github_policy.clone(), self.repos_path.clone())
         else {
             return;
         };
         let mut shutdown = self.shutdown.subscribe();
+        let mut connections = self.peer_connected.subscribe();
         loop {
+            let connected = *connections.borrow_and_update();
             let repos = crate::github::RepoStore::load(&path)
                 .map(|store| store.repos)
                 .unwrap_or_default();
             let shares = self.shares.lock().unwrap().shares.clone();
+            let linked: Vec<(String, crate::github::Repo)> = shares
+                .iter()
+                .filter_map(|share| {
+                    let repo = repos
+                        .iter()
+                        .find(|r| r.name == share.name && r.path == share.path)?;
+                    Some((share.name.clone(), repo.clone()))
+                })
+                .collect();
+            self.repo_checks
+                .lock()
+                .unwrap()
+                .retain(|name, _| shares.iter().any(|s| &s.name == name));
             let now = Instant::now();
-            let due: Vec<(String, crate::github::Repo)> = {
-                let mut checks = self.repo_checks.lock().unwrap();
-                checks.retain(|name, _| shares.iter().any(|s| &s.name == name));
-                shares
-                    .iter()
-                    .filter_map(|share| {
-                        let repo = repos
-                            .iter()
-                            .find(|r| r.name == share.name && r.path == share.path)?;
-                        let fresh = checks.get(&share.name).is_some_and(|(slug, at, _)| {
-                            *slug == repo.slug && now.duration_since(*at) < GITHUB_CHECK_EVERY
-                        });
-                        (!fresh).then(|| (share.name.clone(), repo.clone()))
-                    })
-                    .collect()
-            };
             let mut changed = false;
-            for (name, repo) in due {
-                let check = policy.check(&repo).await;
-                let entry = (repo.slug.clone(), Instant::now(), check.clone());
-                let before = self.repo_checks.lock().unwrap().insert(name, entry);
+            for (name, repo) in &linked {
+                if self
+                    .github_check_due(name, repo, connected)
+                    .is_some_and(|due| now < due)
+                {
+                    continue;
+                }
+                let asked = Instant::now();
+                let mut check = policy.check(repo).await;
+                check.again_at_ms = check.passing().map(|_| {
+                    let wait =
+                        (asked + self.github_recheck).saturating_duration_since(Instant::now());
+                    crate::check_history::now_ms() + wait.as_millis() as u64
+                });
+                let entry = (repo.slug.clone(), asked, check.clone());
+                let before = self.repo_checks.lock().unwrap().insert(name.clone(), entry);
                 changed |= before.is_none_or(|(slug, _, old)| slug != repo.slug || old != check);
             }
             if changed {
                 self.send_shares();
             }
+            // It looks again within a minute for folders linked or shared meanwhile, and when
+            // a check is due if that is sooner.
+            let wake = linked
+                .iter()
+                .filter_map(|(name, repo)| self.github_check_due(name, repo, connected))
+                .fold(Instant::now() + TOOLCHAIN_POLL, Instant::min);
             tokio::select! {
-                _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
+                _ = tokio::time::sleep_until(wake.into()) => {}
+                _ = connections.changed() => {}
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }
+    }
+
+    /// When folder `name`'s GitHub check of `repo` is due again: [`GITHUB_CHECK_EVERY`] after
+    /// it was asked, or, after a failure that passes in a moment, [`Inner::github_recheck`]
+    /// after it or as soon as a peer connected since (`connected`), whichever is first
+    /// (#1600). None when it hasn't asked about `repo` for the folder.
+    fn github_check_due(
+        &self,
+        name: &str,
+        repo: &crate::github::Repo,
+        connected: Option<Instant>,
+    ) -> Option<Instant> {
+        let checks = self.repo_checks.lock().unwrap();
+        let (_, at, check) = checks.get(name).filter(|(slug, ..)| *slug == repo.slug)?;
+        if check.again_at_ms.is_none() {
+            return Some(*at + GITHUB_CHECK_EVERY);
+        }
+        let again = *at + self.github_recheck;
+        Some(match connected {
+            Some(connected) if connected > *at => connected.min(again),
+            _ => again,
+        })
     }
 
     /// Tells the owner once a week who used how much of its model accounts (see

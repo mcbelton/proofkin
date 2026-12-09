@@ -1833,6 +1833,7 @@ impl StepPeer {
             stopped: stopped.map(Into::into),
             model: None,
             usage: None,
+            round: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }

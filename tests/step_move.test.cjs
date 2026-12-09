@@ -1,8 +1,8 @@
-// A running plan step's card offers Move to… (#1309): the Move dialog says its peer stops it
-// first, and for a pull request step that its open pull request is taken over where it goes;
-// it sends the reason given with the move. Pause step on a pull request step whose round runs
-// asks first, saying the round stops and what it hasn't committed is dropped. tests/ui.rs runs
-// this with node.
+// A running plan step's card offers Move to… (#1309): the Move dialog says its peer stops it,
+// and for a pull request step that its open pull request is taken over where it goes, a review
+// or CI-fix round going on there with what it changed (#1600); Move now sends the reason given
+// with the move. Pause step on a pull request step whose round runs asks first, saying the round
+// stops and what it hasn't committed is dropped. tests/ui.rs runs this with node.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
@@ -71,9 +71,14 @@ const shared = Object.assign(loadApp({}), {
   asked: [], confirms: true,
   toasts: [],
   renderTasks: () => {},
+  // How far a running step got, as the boss says (#1600), and the move.
+  soFar: {
+    running: true, peer: "worker", attempt: 1, attempts: 3, progress: "attempt 1 of 3",
+    when: ["now", "attempt_end"], moving_to: null,
+  },
   api: async (url, options) => {
     calls.push({ url, options });
-    return { message: "Moving step" };
+    return options?.method === "POST" ? { message: "Moving step" } : shared.soFar;
   },
 });
 shared.toast = (text, kind) => shared.toasts.push({ text, kind });
@@ -97,25 +102,27 @@ const ship = (progress, more = {}) => ({
   pull_request: true, status: "running", pull: { number: 7, url },
   progress: { pull: { number: 7, url }, ...progress }, ...more,
 });
-const submit = () => card.submitMove({ preventDefault() {} });
+const moveNow = () => card.submitMove({ preventDefault() {} }, true);
+const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 (async () => {
-  // A running model step offers Move to…: its dialog says worker stops it first.
+  // A running model step offers Move to…: its dialog says worker stops it.
   const moving = button(card.taskNode(model(), true), "Move to…");
   assert.ok(moving, "a running step offers Move to…");
   assert.equal(moving.attrs.title, "Stop this step on worker and run it on another peer or squad");
   moving.listeners.click({ currentTarget: moving });
+  await settled();
   assert.equal(part("#move-dialog").open, true);
   assert.equal(part("#move-h").textContent, "Move step build of plan 3");
   assert.equal(part("#move-intro").textContent,
-    "worker stops the step now, its model and checks, and what it hasn't committed is dropped. "
-    + "It then runs on the peer or squad you pick, in the same folder.");
+    "Send this step, which runs on worker, to another peer or squad. worker stops it, and it starts over there, "
+    + "in the same folder.");
   assert.deepEqual(part("#move-to").children.map((o) => o.attrs.value), ["@worker2", "#devboxes"],
     "not the peer it runs on");
-  assert.equal(part("#move-submit").textContent, "Stop and move");
-  // It sends the reason, and closes once moved.
+  assert.equal(part("#move-now").textContent, "Move now");
+  // Move now sends the reason, and closes once moved.
   part("#move-why").value = "  worker is overloaded  ";
-  await submit();
+  await moveNow();
   assert.equal(calls.at(-1).url, "/api/plans/3/steps/build/move");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { to: "@worker2", why: "worker is overloaded" });
   assert.equal(part("#move-dialog").open, false);
@@ -123,8 +130,9 @@ const submit = () => card.submitMove({ preventDefault() {} });
 
   // Without a reason, only where it goes.
   button(card.taskNode(model(), true), "Move to…").listeners.click({ currentTarget: null });
+  await settled();
   assert.equal(part("#move-why").value, "", "the reason starts empty");
-  await submit();
+  await moveNow();
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { to: "@worker2" });
 
   // A step that hasn't started moves as before.
@@ -135,13 +143,15 @@ const submit = () => card.submitMove({ preventDefault() {} });
   assert.equal(part("#move-submit").textContent, "Move step");
   assert.match(part("#move-intro").textContent, /^Send a step that hasn't started/);
 
-  // A pull request step moves once its pull request is open: it is taken over there.
+  // A pull request step moves once its pull request is open: it is taken over there, and a review
+  // or CI-fix round in progress goes on there (#1600).
   const round = { phase: "running", text: "conflict update with main at `abc1234` · attempt 1 of 2: the model is resolving conflicts" };
   const open = card.taskNode(ship(round), true);
   button(open, "Move to…").listeners.click({ currentTarget: null });
   assert.equal(part("#move-intro").textContent,
-    "worker stops the step now: a round in progress stops, and what it changed and hasn't committed is dropped. "
-    + "The peer or squad you pick takes over pull request #7 and goes on with the next round.");
+    "Send this step, which follows pull request #7 on worker, to another peer or squad, which takes the pull "
+    + "request over. A review or CI-fix round in progress goes on there from what it changed and hasn't "
+    + "committed; a conflict round's changes are dropped.");
   const unopened = ship({ phase: "pull_request", text: "opening the pull request" }, { pull: undefined });
   assert.equal(button(card.taskNode(unopened, true), "Move to…"), undefined, "not before it is open");
   assert.equal(button(card.taskNode(model(), false), "Move to…"), undefined, "not in a plan that ended");
