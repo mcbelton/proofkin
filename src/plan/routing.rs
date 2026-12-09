@@ -10,7 +10,8 @@ use super::checking::{admits_step, checked_step, unable};
 use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
 use super::placement::{
-    Choice, FolderUse, FolderWait, choose_peer_with, folder_use, origin_name, round_folder_use,
+    Choice, FolderUse, choose_peer_with, folder_use, origin_name, round_folder_use,
+    waits_for_member,
 };
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
@@ -240,7 +241,7 @@ pub(super) fn shift_reason(
 ) -> Option<String> {
     match next {
         Ok(_) if !member => Some(format!("it left #{squad}")),
-        Err(error) if !member && error.is::<FolderWait>() => Some(format!("it left #{squad}")),
+        Err(error) if !member && waits_for_member(error) => Some(format!("it left #{squad}")),
         Ok(choice) if starts_now(&choice.peer) => queued.map(|text| {
             format!(
                 "{}; {} can start it now",

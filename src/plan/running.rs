@@ -21,7 +21,9 @@ use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
-use super::placement::{FolderWait, folder_queue_card, pause_wait, queued_folder};
+use super::placement::{
+    FolderWait, IndependentWait, folder_queue_card, pause_wait, queued_folder, waits_for_member,
+};
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
@@ -647,6 +649,32 @@ fn wait_for_approval(
 pub(super) fn folder_wait_progress(text: String) -> Progress {
     Progress {
         waiting: Some(Waiting::Folder),
+        ..Progress::new(Phase::Queued, text)
+    }
+}
+
+/// A squad step that checks another step's work waits here for a member other than the one
+/// that did that work (#1671): queued, as for a free folder, its card saying for what.
+fn wait_for_independent(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let waiting = StepState::WaitingForPeer {
+        progress: independent_wait_progress(text),
+    };
+    if states[id] != waiting {
+        on_update(id, &waiting, None);
+        states.insert(id.to_owned(), waiting);
+    }
+}
+
+/// What a check waiting for a member other than the one that did its work says (#1671):
+/// queued, for something other than a slot or a folder.
+pub(super) fn independent_wait_progress(text: String) -> Progress {
+    Progress {
+        waiting: Some(Waiting::Other),
         ..Progress::new(Phase::Queued, text)
     }
 }
@@ -1690,6 +1718,13 @@ pub(crate) async fn run_plan_reporting(
                             wait_for_folder(&step.id, &mut states, text, &mut on_update);
                             continue;
                         }
+                        // A check whose only members besides the one that did its work are kept
+                        // off this machine waits here for one elsewhere (#1671).
+                        Err(error) if error.is::<IndependentWait>() => {
+                            let text = error.to_string();
+                            wait_for_independent(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
                         // A pinned step whose peer isn't connected goes to its fallback.
                         Err(error)
                             if error.is::<PeerGone>()
@@ -2702,8 +2737,9 @@ pub(crate) async fn run_plan_reporting(
                         });
                     }
                     let next = pick_for_step(step, &states, Some(route), &history);
-                    // Every other member's folder is busy: it waits here for one (#1286).
-                    if next.is_ok() || next.as_ref().is_err_and(|e| e.is::<FolderWait>()) {
+                    // Every other member's folder is busy, or a check's only other members are
+                    // kept off this machine: it waits here for one (#1286, #1671).
+                    if next.is_ok() || next.as_ref().is_err_and(waits_for_member) {
                         match movement {
                             StepMove::Unstarted(why) => {
                                 route.moved = Some(format!("{peer}: {why}"))

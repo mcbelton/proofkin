@@ -1817,7 +1817,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin project create <name> --repo OWNER/REPO --repo OWNER/REPO… [--order OWNER/REPO,…] [--tracker OWNER/REPO] --profile P` | Link an app's repositories in a [project](#projects-an-app-of-several-repositories), in the order their changes land; a plan with `project: <name>` is tracked in its tracker and its pull requests merge in that order. `proofkin project list` lists them, `proofkin project remove <name>` removes one |
-| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it) |
+| `proofkin machine work off\|on --profile P` | [Keep work off this machine](#work-off): no squad, `#any` or fallback step goes to an agent on the boss's machine (`on`, the default, lets it while no other member can run it, and a step that checks another's work while only the member that did that work can) |
 | `proofkin machines --profile P` | The connected peers' machines from the running agent: what each has now, its [last hour](#machine-telemetry) of CPU, memory and disk as charts, its work, what each check typically costs there, and peers on older releases with the release to upgrade to |
 | `proofkin kb remove plan-lessons --lesson ID --profile P` | Delete one planning lesson, keeping the others; omit `--lesson` to delete the topic |
 | `proofkin kb lesson list --profile P` | List the [planning lessons](#plans-learn-from-their-runs) with their ids, how often later runs confirmed and contradicted each, your marks, and whether the drafter reads it |
@@ -2199,15 +2199,19 @@ report after api,tests @helper Write a one-paragraph status report
   another member can run it, and says
   why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It never
   picks an agent on the boss's own machine (the same machine ID) while another member can
-  run it, so the boss's machine keeps its room for the boss.
+  run it, so the boss's machine keeps its room for the boss; a step that checks another
+  step's work goes there rather than to the member that did that work (below).
 - <a id="work-off"></a>**Keep work off this machine.** `proofkin machine work off --profile
   boss` (or **Keep work off this machine** in the web UI's **Settings**, under the agent's
   settings) makes it strict: no squad, `#any` or fallback step goes to an agent on the
   boss's own machine, even when no other member can run it. Such a step waits, and its
   progress says why: *waiting: work is kept off this machine (w1 is on it) and no member
   of #any elsewhere can run it; proofkin machine work on lets it run here*. A step that
-  names a peer on that machine (`@w1`) still runs there. `proofkin machine work on` (the
-  default) lets work run there again, and waiting steps go on at once.
+  checks another step's work waits too, instead of going back to the member that did that
+  work, when the only other members that can run it are on that machine; its card says
+  whom it waits for (below). A step that names a peer on that machine (`@w1`) still runs
+  there. `proofkin machine work on` (the default) lets work run there again, and waiting
+  steps go on at once.
 - **A step held back by its machine moves.** A squad or `#any` step that has waited 30
   minutes on its worker for memory, disk space, the processors or a free task slot on that
   machine moves to another member that can run it now, as a turned-down step moves (its
@@ -2293,15 +2297,25 @@ report after api,tests @helper Write a one-paragraph status report
   as usual, so the peer that did X can continue the work.
 
   A check on a squad (`#any` included) goes to a member other than the peer that did X
-  when another member can run it, even a busier one, so the check is independent. When it
-  moves after a refusal, the next member isn't that peer either. When only that peer can run
-  it, it runs there, and its card and result (`runs show`, the run's report and, on a
-  tracked run, its issue's comment) say *checked by the same peer that made the work
-  (worker): no other member could run it*. The plan check warns when a step checks
-  its own work: when both steps name the same `@peer` (*step review checks the work of impl
-  on the same peer (worker): name another peer, or use a squad*), or when only one member
-  of the squad can run the step and it can make that work too (*… only worker in #dev can
-  run it*). It's a warning, not an error: a plan may mean it.
+  when another member can run it, even a busier one, so the check is independent. That
+  comes before sparing the boss's own machine: the check goes first to such a member off
+  that machine, and when the only such members are on it, to one of them rather than back
+  to that peer, its card saying why (*on w1: worker skipped: it did impl, which this step
+  checks*). With [work kept off that machine](#work-off) (`proofkin machine work off`), it
+  never goes there: it waits at the boss for another member elsewhere, as a step waits for
+  a [free folder](#squad-folders), its card saying whom it waits for (*waiting for a member
+  other than worker, which did impl: work is kept off this machine (w1 is on it) and no
+  other member of #dev elsewhere can run it; proofkin machine work on lets it run here*),
+  and goes to the first that can take it. When it moves after a refusal, the next member
+  isn't that peer either. When no member but that peer can run it at all, on the boss's
+  machine or elsewhere, the check can't be independent: it runs on that peer, and its card
+  and the run's record say so (*checked by the same peer that made the work (worker): no
+  other member could run it*), as do the run's report (`runs show`) and, on a tracked run,
+  its issue's comment. The plan check warns when a step checks its own work: when both
+  steps name the same `@peer` (*step review checks the work of impl on the same peer
+  (worker): name another peer, or use a squad*), or when only one member of the squad can
+  run the step and it can make that work too (*… only worker in #dev can run it*). It's a
+  warning, not an error: a plan may mean it.
 - **Squads learn who finishes, with nothing to set up.** When a plan's squad step (`#any`
   included) has checks (`verify=`), the squad looks at the evidence runs you saved in the
   last 14 days (`runs\<id>\run.json`, failed steps included): for each member that can run

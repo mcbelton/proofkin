@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "INDEPENDENT-1671",
+      "area": "squads",
+      "claim": "A squad step that checks another step's work (apply=) goes to a member other than the one that did that work before it spares the boss's own machine (issue #1671): it prefers a member off that machine, and when the only others are on it, it goes there rather than back to the member that did the work, its card saying why (on w1: worker skipped: it did impl, which this step checks). With work kept off the boss's machine (proofkin machine work off) it never goes there: while no member elsewhere but the one that did the work can run it, it waits at the boss, as a step waits for a free folder, its card saying so (waiting for a member other than worker, which did impl: work is kept off this machine (w1 is on it) and no other member of #dev elsewhere can run it; proofkin machine work on lets it run here), and goes to the first other member that can take it. A check that no member but the one that did the work can run isn't independent: it runs there, and its card and the run's record say checked by the same peer that made the work (worker): no other member could run it. Without the boss's machine involved, a check goes where it did before.",
+      "tests": [
+        "lib::plan::placement::a_review_whose_only_independent_members_are_on_the_boss_machine_goes_there",
+        "lib::plan::placement::with_work_off_a_review_waits_instead_of_going_to_the_member_that_did_the_work",
+        "lib::plan::placement::without_the_boss_machine_involved_a_checks_order_is_unchanged",
+        "lib::plan::placement::a_check_that_cant_be_independent_is_recorded_as_such"
+      ]
+    }
+  ]
+}
