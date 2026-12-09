@@ -1927,7 +1927,11 @@ pub(crate) async fn run_plan_reporting(
                         .get(&step.id)
                         .and_then(|text| crate::tracker::issue_title(text))
                         .map(crate::llm::title_of);
-                    task.issues = ctx.issues.get(&step.id).cloned().unwrap_or_default();
+                    task.issues = if step.pr {
+                        pr_task_issues(plan, original, &states, &peer.name, &ctx.issues)
+                    } else {
+                        ctx.issues.get(&step.id)
+                    };
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
                     // With skills of its own, the worker leaves out its folder's; its
@@ -3087,6 +3091,43 @@ pub(crate) async fn run_plan_reporting(
     *states
 }
 
+/// The issues the task of pull request step `step` carries (see [`RunContext::issues`]), as
+/// they are when it is sent: its own, then those of the work it opens, each step in its folder
+/// whose commit `peer` made (see [`pr_ask`]). That work's commits reference the step issues
+/// made before its tasks were sent; its pull request closes those made after too (#1695).
+fn pr_task_issues(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    peer: &str,
+    issues: &crate::tracker::IssueRefs,
+) -> Vec<String> {
+    let mut carried = issues.get(&step.id);
+    for source in pr_sources(plan, step) {
+        let Some(StepState::Done {
+            peer: by,
+            evidence: Some(evidence),
+            ..
+        }) = states.get(&source.id)
+        else {
+            continue;
+        };
+        let committed = evidence
+            .git
+            .as_ref()
+            .is_some_and(|git| git.commit.is_some());
+        if by != peer || !committed {
+            continue;
+        }
+        for issue in issues.get(&source.id) {
+            if !carried.contains(&issue) {
+                carried.push(issue);
+            }
+        }
+    }
+    carried
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3323,6 +3364,83 @@ mod tests {
         assert_eq!(folder_queue_card(&slot, "worker3", &own), None);
         let running = Progress::new(Phase::Running, "the model is working");
         assert_eq!(folder_queue_card(&running, "worker3", &own), None);
+    }
+
+    /// Issue #1695: a pull request step's task carries its own issue, then those of the work it
+    /// opens, each once and as they are when it is sent: a step issue made after that work's
+    /// task was sent isn't in its commits, and its pull request closes it all the same. Work
+    /// its peer didn't commit (done elsewhere, or with nothing to commit) isn't the pull
+    /// request's.
+    #[test]
+    fn a_pull_request_steps_task_carries_the_issues_of_the_work_it_opens() {
+        let plan = Plan::parse(
+            "api @bob:app Add the API\n\
+             ui after api @bob:app apply=api Show it\n\
+             ship after ui pr @bob:app",
+        )
+        .unwrap();
+        let key = iroh::SecretKey::generate();
+        let done = |peer: &str, commit: Option<&str>| {
+            let mut evidence = Evidence::new(
+                crate::evidence::EvidenceKind::Task,
+                peer,
+                key.public(),
+                key.public(),
+                1,
+            );
+            evidence.git = Some(crate::evidence::GitCommit {
+                branch: "p2p/boss/1-1".into(),
+                base: "base".into(),
+                commit: commit.map(Into::into),
+                files: vec!["api.rs".into()],
+                patch_sha256: None,
+                merged: None,
+                left_out: Vec::new(),
+            });
+            StepState::Done {
+                peer: peer.into(),
+                output: "did it".into(),
+                evidence: Some(evidence),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+            }
+        };
+        let mut states = BTreeMap::from([
+            ("api".to_owned(), done("bob", Some("c1"))),
+            ("ui".to_owned(), done("bob", Some("c2"))),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let refs = |steps: &[(&str, Vec<&str>)]| -> HashMap<String, Vec<String>> {
+            steps
+                .iter()
+                .map(|(step, refs)| {
+                    (
+                        step.to_string(),
+                        refs.iter().map(|r| r.to_string()).collect(),
+                    )
+                })
+                .collect()
+        };
+        let issues = crate::tracker::IssueRefs::default();
+        let carried = |states: &BTreeMap<String, StepState>| {
+            pr_task_issues(&plan, &plan.steps[2], states, "bob", &issues)
+        };
+        // The work's issues are still to make: it carries its own.
+        issues.set(refs(&[("ship", vec!["acme/app#4"])]));
+        assert_eq!(carried(&states), ["acme/app#4"]);
+        // Made after the work's tasks were sent, they are in its task.
+        issues.set(refs(&[
+            ("api", vec!["acme/app#2"]),
+            ("ui", vec!["acme/app#3", "acme/app#2"]),
+            ("ship", vec!["acme/app#4"]),
+        ]));
+        assert_eq!(carried(&states), ["acme/app#4", "acme/app#2", "acme/app#3"]);
+        states.insert("ui".into(), done("alice", Some("c2")));
+        assert_eq!(carried(&states), ["acme/app#4", "acme/app#2"]);
+        states.insert("api".into(), done("bob", None));
+        assert_eq!(carried(&states), ["acme/app#4"]);
     }
 
     /// The most bytes [`run_plan_with`]'s future may take (#1532). It took 7,208 before the run

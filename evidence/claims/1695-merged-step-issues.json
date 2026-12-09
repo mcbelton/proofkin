@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "TRK-MERGED-RUN-CLOSES-STEP-ISSUES-1695",
+      "area": "tracking",
+      "claim": "When a tracked run that passed ends and the pull requests of its pull request steps merged, it closes as completed its own step issues that are still open, then its own issue, rather than leaving it open for them (issue #1695): those it left open in review for the pull request, and those its saved state lost, which it finds among its issue's sub-issues by their step's marker naming the run, or the stopped run it resumes. It comments on each with the pull request that merged. A run whose pull request was closed without being merged leaves them, and its own issue, open as before.",
+      "tests": [
+        "lib::tracker::tracking::a_passed_run_closes_a_step_issue_its_saved_state_lost_once_its_pull_request_merged",
+        "lib::tracker::tracking::a_run_restarted_after_its_late_step_issues_were_made_takes_them_up"
+      ]
+    }
+  ]
+}

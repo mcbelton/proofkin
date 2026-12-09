@@ -7146,6 +7146,95 @@ async fn a_paused_agent_keeps_following_its_pull_request() {
     assert_eq!(pulls.calls.lock().unwrap().len(), 1);
 }
 
+/// Issue #1695: each task a plan run sends carries the step issues as they are when it is
+/// sent. One the run's tracking makes after the run started (GitHub's limit for creating
+/// issues held it back) goes with the steps sent after: the pull request step's task carries
+/// its own issue, then that of the work it opens, even when that work's task went before the
+/// issue was made (its commit references none), so its description closes both.
+#[tokio::test]
+async fn a_pull_request_step_carries_the_step_issues_made_after_the_run_started() {
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    // The run starts without its step issues: its tracking makes them while impl runs.
+    let ctx = RunContext {
+        run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let made = std::collections::HashMap::from([
+        ("impl".to_owned(), vec!["acme/app#11".to_owned()]),
+        ("ship".to_owned(), vec!["acme/app#12".to_owned()]),
+    ]);
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |id, state| {
+            if id == "impl" && matches!(state, StepState::Running { .. }) {
+                ctx.issues.set(made.clone());
+            }
+            if let (
+                "ship",
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                },
+            ) = (id, state)
+            {
+                pulls.finish_when_waiting(1, "MERGED", progress);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(states["ship"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["ship"]
+    );
+    // impl's task went before its issue was made: its commit references no issue.
+    let StepState::Done {
+        evidence: Some(work),
+        ..
+    } = &states["impl"]
+    else {
+        panic!("{:?}", states["impl"]);
+    };
+    let git = work.git.as_ref().unwrap();
+    let log = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["log", "-1", "--format=%B", &git.branch])
+        .output()
+        .unwrap();
+    assert!(log.status.success());
+    let message = String::from_utf8_lossy(&log.stdout);
+    assert!(!message.contains("Refs:"), "{message}");
+    let (_, ask, issues, asked) = pulls.calls.lock().unwrap()[0].clone();
+    assert_eq!(issues, ["acme/app#12", "acme/app#11"]);
+    let body = proofkin::pulls::description(&issues, "acme/app", &asked, &ask.signoffs);
+    assert!(body.starts_with("Closes #12\nCloses #11\n\n"), "{body}");
+}
+
 #[tokio::test]
 async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged() {
     let repo = git_repo();
