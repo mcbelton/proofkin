@@ -1613,7 +1613,7 @@ impl Worktree {
             worktree: self,
             path: std::path::absolute(self.path.with_extension("index-copy"))?,
         };
-        std::fs::copy(self.path.join(own.trim()), &index.path)
+        copy_keeping_mtime(&self.path.join(own.trim()), &index.path)
             .context("copying the worktree's index")?;
         Ok(index)
     }
@@ -1976,6 +1976,19 @@ impl Drop for IndexCopy<'_> {
     }
 }
 
+/// Copies the index `from` to `to` with `from`'s mtime. Git trusts an entry's stat data
+/// unless the file changed no earlier than the index file's own mtime (a "racy" entry, which
+/// it rehashes), so a copy with a fresh mtime would hide a same-size edit made in the tick
+/// the index was written. The mtime is read from the handle the content is copied from, so
+/// an index Git replaces meanwhile can't pair old content with a newer mtime.
+fn copy_keeping_mtime(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let modified = source.metadata()?.modified()?;
+    let mut copy = File::create(to)?;
+    std::io::copy(&mut source, &mut copy)?;
+    copy.set_modified(modified)
+}
+
 /// Takes the new files of build and tool caches out of `worktree`'s index (they stay in the
 /// worktree, untracked); the cache folders and files it took out. It blocks: it runs where
 /// nothing can be awaited too (a worktree that is dropped).
@@ -2158,6 +2171,48 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(staged.trim(), "b.txt");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_right_after_checkout_holds_a_same_size_edit_made_in_the_same_tick() {
+        let repo = repo().await;
+        let trees = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), trees.path(), "test/racy")
+            .await
+            .unwrap();
+        // Only the mtime and size may give the edit away, as when it lands in the tick the
+        // index was written in.
+        git(&wt.path, &wt.hooks, &["config", "core.trustctime", "false"])
+            .await
+            .unwrap();
+        let own = git(&wt.path, &wt.hooks, &["rev-parse", "--git-path", "index"])
+            .await
+            .unwrap();
+        let own_index = wt.path.join(own.trim());
+        let file = wt.path.join("a.txt");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now.as_secs() - 10);
+        let set_mtime = |path: &Path| {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(tick).unwrap();
+        };
+        // The index records the file's mtime as `tick`, and is written later, so it trusts it.
+        set_mtime(&file);
+        git(&wt.path, &wt.hooks, &["update-index", "--refresh"])
+            .await
+            .unwrap();
+        // A same-size edit in the tick the index was written in: git must not trust its stat.
+        std::fs::write(&file, "two\n").unwrap();
+        set_mtime(&file);
+        set_mtime(&own_index);
+
+        let tree = wt.snapshot().await.unwrap();
+        let held = git(&wt.path, &wt.hooks, &["show", &format!("{tree}:a.txt")])
+            .await
+            .unwrap();
+        assert_eq!(held, "two\n");
     }
 
     #[tokio::test]

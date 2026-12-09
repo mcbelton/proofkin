@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "WORKTREE-SNAPSHOT-RACY-EDIT",
+      "area": "worktree",
+      "claim": "A worktree's snapshot, and everything else that stages into a copy of its index (diff_stat, conflict_markers, has_changes, moving to a new base), sees a same-size edit made in the tick the index was written: the copy keeps the index's mtime, so Git still treats such entries as racy and rehashes them instead of trusting their stat data. The snapshot taken right after the edit holds the new content.",
+      "tests": [
+        "lib::worktree::a_snapshot_right_after_checkout_holds_a_same_size_edit_made_in_the_same_tick"
+      ]
+    }
+  ]
+}
