@@ -388,7 +388,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(tracking.tracked.repo.as_deref(), Some(repo.as_str()));
-            assert_eq!(tracking.refs["do"], [format!("{repo}#2")]);
+            assert_eq!(tracking.refs.get("do"), [format!("{repo}#2")]);
             let created = fake.calls("createIssue");
             assert_eq!(created.len(), 2);
             assert!(created.iter().all(|input| input["repositoryId"] == repo_id));
@@ -429,7 +429,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(tracking.tracked.repo.as_deref(), Some("acme/tasks"));
-            assert_eq!(tracking.refs["do"], ["acme/tasks#2"]);
+            assert_eq!(tracking.refs.get("do"), ["acme/tasks#2"]);
             assert_eq!(tracking.tracked.board.is_some(), linked);
             let created = fake.calls("createIssue");
             assert_eq!(created.len(), 2);

@@ -17,14 +17,16 @@
 //!   skipped one goes back to Todo. Results, failures and the run's verdict are
 //!   commented on the issues;
 //! - each step's task carries its issue and those of the steps whose work it applies
-//!   ([`crate::plan::RunContext::issues`]): the worker's commit references them
-//!   (`Refs: owner/repo#N`) and a pull request from its branch closes them, so the
-//!   issues show the pull request. The issue of a run that passed stays open while some
-//!   of its sub-issues are (waiting for pull requests, or other work) and is closed by
-//!   [`Tracker::settle`] once all of them are. Only an issue a run made is closed so
-//!   (`track: <title>`, or no `track:`): one a person named with `track: #N` may hold
-//!   other work, so it goes back where it was on the board (Todo if that was Done, which
-//!   would have the board close it) and stays open;
+//!   ([`crate::plan::RunContext::issues`], as they are when it is sent): the worker's
+//!   commit references them (`Refs: owner/repo#N`) and a pull request from its branch closes
+//!   them, so the issues show the pull request. A run that passed once its pull request
+//!   steps' pull requests merged closes its own step issues they left open, even those its
+//!   saved state lost, which it finds by their step markers (see [`Run::close_merged`]). The
+//!   issue of a run that passed stays open while some of its sub-issues are (waiting for pull
+//!   requests, or other work) and is closed by [`Tracker::settle`] once all of them are. Only
+//!   an issue a run made is closed so (`track: <title>`, or no `track:`): one a person named
+//!   with `track: #N` may hold other work, so it goes back where it was on the board (Todo if
+//!   that was Done, which would have the board close it) and stays open;
 //! - the issues a run makes say what kind of work its plan is (`kind:`): they get the
 //!   kind's label (made if the repository has none) and, where the repository has issue
 //!   types, a type: the run's issue the kind's (Bug, Feature or Task), each step's issue
@@ -63,13 +65,16 @@
 //! for a secondary rate limit, and what else the pacer would hold back (the plan record,
 //! links), are left for later, and the run's problems say so once. The tracker does them in
 //! the background once GitHub's limit allows it (see [`Run::catch_up`]), and the issues it
-//! makes then follow their steps from where they are; what still waits when the run ends
-//! is given up after a minute at most, naming the steps that have no issue. GitHub may have
-//! made some of the step issues it didn't answer for (see [`Unanswered`]), so the run looks
-//! among the sub-issues of the issues it asked for them under (its issue, and those continuing
-//! it) for those it made before it makes any again, and makes only the missing ones; when
-//! GitHub still doesn't answer, or the pacer holds them back, they are left for later too, and
-//! looked for again first. None is made twice, or again without its assignee, labels or type.
+//! makes then follow their steps from where they are. The tasks sent from then on carry them,
+//! and the run keeps them for a restart with the steps whose issues are still to make, which
+//! a run that goes on after one makes then (see [`Tracking::set_keep`]). What still waits
+//! when the run ends is given up after a minute at most, naming the steps that have no issue.
+//! GitHub may have made some of the step issues it didn't answer for (see [`Unanswered`]), so
+//! the run looks among the sub-issues of the issues it asked for them under (its issue, and
+//! those continuing it) for those it made before it makes any again, and makes only the
+//! missing ones; when GitHub still doesn't answer, or the pacer holds them back, they are left
+//! for later too, and looked for again first. None is made twice, or again without its
+//! assignee, labels or type.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -140,8 +145,8 @@ pub use settling::{
     RepositoryRuns, SyncResult, Synced, WaitingRun, WaitingSub, settle, settle_other, sync,
     waiting_other,
 };
-use tracking::holds_m365;
-pub use tracking::{PauseNotice, Tracking, resume, start, take_up};
+pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
+use tracking::{Kept, holds_m365};
 
 // Development lessons go on GitHub too, in a lessons pull request.
 pub(crate) use comments::scrub;
@@ -628,6 +633,30 @@ pub struct TrackedRun {
     /// The run's plan record: the comment on its issue that Proofkin keeps up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<CommentRef>,
+    /// The step issues it still had to make when its issues were last kept (see
+    /// [`Run::catch_up`]): a run that goes on after a restart makes them then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<LateIssues>,
+}
+
+/// The step issues a tracked run still has to make once GitHub's limit for creating content
+/// allows it (see [`Late`]), kept with its issues so it makes them after a restart (#1695).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateIssues {
+    /// Their steps, in the plan's order.
+    pub steps: Vec<String>,
+    /// What the run's problems said of them when it started, and how many were made since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub made: usize,
+    /// Why GitHub didn't answer while making them when the run started, which the note says
+    /// (none: GitHub's limit held them back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<String>,
+    /// The issues besides the run's that they were asked for under (see [`Late::under`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under: Vec<u64>,
 }
 
 /// A comment on GitHub: its node id and its URL.
@@ -762,6 +791,10 @@ struct Run {
     record: Record,
     /// What it does once GitHub's limit for creating content allows it.
     late: Late,
+    /// The issue references its steps' tasks carry, and its issues as kept for a restart:
+    /// both change as the step issues it makes late are made (see [`Run::share`]).
+    refs: IssueRefs,
+    kept: Kept,
 }
 
 /// What a run's tracking does once GitHub's limit for creating content allows it (see
@@ -802,6 +835,18 @@ struct Late {
 impl Late {
     fn is_empty(&self) -> bool {
         !self.record && self.ops.is_empty() && self.issues.is_empty() && self.links.is_empty()
+    }
+
+    /// What the run keeps of its step issues still to make for a restart (see
+    /// [`TrackedRun::late`]): none once there are none.
+    fn kept(&self) -> Option<LateIssues> {
+        (!self.issues.is_empty()).then(|| LateIssues {
+            steps: self.issues.iter().map(|(step, _)| step.clone()).collect(),
+            note: self.note.clone(),
+            made: self.made,
+            unanswered: self.unanswered.clone(),
+            under: self.under.clone(),
+        })
     }
 }
 

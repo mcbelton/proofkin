@@ -1478,8 +1478,10 @@ pub struct RunContext {
     /// For team runs, whether the requester understands signed pull request check evidence.
     pub record_pull_request_checks: bool,
     /// The issues each step's task carries, by step (`owner/repo#N`, see
-    /// [`crate::tracker`]): its commit references them, a pull request closes them.
-    pub issues: HashMap<String, Vec<String>>,
+    /// [`crate::tracker`]), as they are when it is sent: its commit references them, a pull
+    /// request closes them. The run's tracking adds the step issues it makes after the run
+    /// started (see [`crate::tracker::Tracking::refs`]).
+    pub issues: crate::tracker::IssueRefs,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step
     /// (see [`crate::tracker::Tracking::texts`]): put in front of its task as external
     /// content, so the plan needn't repeat it and the model needn't look it up.

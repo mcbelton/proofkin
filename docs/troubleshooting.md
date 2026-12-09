@@ -18,6 +18,7 @@ folder the worker shares. Use your own names.
 - [When GitHub fails during a round](#when-github-fails-during-a-round)
 - [A peer's GitHub warning](#a-peers-github-warning)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
+- [A tracked run's step issues](#a-tracked-runs-step-issues)
 - [Slow work and overload](#slow-work-and-overload)
 - [Moving a step to another peer](#moving-a-step-to-another-peer)
 - [Plan check messages](#plan-check-messages)
@@ -36,7 +37,7 @@ Read what the boss already knows before you change anything.
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load`, `machine` and `housekeeping`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
-| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts. A record over GitHub's comment limit says what it left out; the run's folder has it all. |
+| The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts, and `✅ Plan <N> (run <id>) passed and pull request #<PR> merged, so step <step> is done: …` if its run closes it once its pull requests merged ([more](#a-tracked-runs-step-issues)). A record over GitHub's comment limit says what it left out; the run's folder has it all. |
 
 The API answers at the web UI's own address, with the link's token as a bearer. Print the
 link with `proofkin open --print --profile boss`, and use the part after `#t=`:
@@ -684,6 +685,53 @@ with **Merge queue** in Settings (GitHub and the tracker) or with
 queue to one pull request at a time, run
 `proofkin plans merge-queue strict --batch 1 --profile boss`.
 
+## A tracked run's step issues
+
+A [tracked run](../README.md#tracked-work) has an issue on GitHub, with a sub-issue for each
+step. Each step's task carries its issue: the worker's commit references it
+(`Refs: acme/app#15`), and the pull request with the step's work names it in a `Closes` line,
+so GitHub closes it when the pull request merges. A pull request step's task carries its own
+issue and those of the work it opens. Tracking never holds a run up: what goes wrong with its
+issues is in the feed (`Tracker: …`) and in the evidence run's tracking problems.
+
+| The feed says | Why | What to do |
+| --- | --- | --- |
+| `Tracker: GitHub's limit for creating issues was reached; 3 step issues will be created when it allows` | GitHub refuses content an account creates too fast, and the plans an agent runs with one GitHub account share one pacer, so the run started without some of its step issues. Its steps don't wait for them. The tracker makes them under the run's issue once GitHub allows it, and the run's tracking problems then say `… 3 step issues were created when it allowed`. Each is linked like the others and follows its step from where it is, even one that has ended. The tasks sent once it is made carry it, as they carry the others: their commits reference it, and the pull request step's task carries the issues of the work it opens, so the pull request's `Closes` lines name it even when its step's task went before it was made (#1695). | Nothing: the issues come once GitHub allows them. |
+| `Tracker: steps api and ui have no issue: GitHub's limit for creating issues didn't allow them before the run ended` | GitHub didn't allow them before the run ended, nor in the minute more the run gives them at most. The steps ran as usual, without an issue. | Nothing for the run: its evidence run has the steps' results. To keep under the limit, start fewer tracked plans at once with the same GitHub account. |
+
+**After a restart.** The web UI keeps a run's step issues with it as they are made, with the
+steps whose issues are still to make. A run that
+[goes on after its agent restarts](../README.md#plan-resume) uses the issues it had, those
+made late included, so none is made twice, and the tasks it sends carry them. It makes those
+still to make once GitHub allows it, looking first for any GitHub made meanwhile, and each
+follows its step from where it is, even one that ended before the restart. If the run ends
+first, its tracking problems name the steps left without one, as above.
+
+**A run that passed closes its step issues.** A pull request can miss a step issue: one made
+after the tasks that would have carried it were sent, or one the run's saved state lost. So
+when a run that passed ends and its pull request steps' pull requests all merged, it closes
+as completed its own step issues that are still open (#1695). It finds them among its issue's
+sub-issues: each has its step's marker and names its run (this one, or the run it resumes).
+Each gets a comment naming the pull request:
+
+```text
+✅ Plan 136 (run `20261205-235915-688d4`) passed and pull request #12 merged, so step `api` is done: this issue is closed as completed.
+```
+
+Then the run's issue closes too, unless another of its sub-issues is still open or you named
+it with `track: #N`: a run closes only an issue it made. These stay as they are:
+
+- the step issues of a run that failed, that has no pull request step, or whose pull requests
+  didn't all merge;
+- the issue of a step that didn't end done;
+- one whose step's work waits for a pull request the run didn't open;
+- one a person reopened after the run closed it.
+
+A run's issue left open for its sub-issues is closed once they all are, checked every 10
+minutes by a running agent: the **Tracker** card lists it under *Left open until their
+sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
+be closed at once.
+
 ## Slow work and overload
 
 Each peer in `GET /api/state` has:
@@ -799,8 +847,9 @@ The plan check runs as you type in the web UI and before a plan starts.
   signed in. Scripts that use the link's token get `missing or wrong access token`: print
   the new one with `proofkin open --print --profile boss`.
 - **Plan runs go on after a restart.** Running steps are asked for again once their peers
-  connect; a peer keeps a step's result for 24 hours. Don't resume a run that is still
-  going.
+  connect; a peer keeps a step's result for 24 hours. A tracked run goes on on the issues it
+  had, and makes the step issues GitHub's limit still held back
+  ([more](#a-tracked-runs-step-issues)). Don't resume a run that is still going.
 - **Check each agent's version.** `proofkin --version` on each machine; the **Peers** list,
   `/peers` and `version` in `GET /api/state` for connected peers (an older one is marked
   **older than this boss**, and `older_than_boss` is true). Upgrade one with **Upgrade to

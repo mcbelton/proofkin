@@ -2450,8 +2450,9 @@ again (it waits up to 30 seconds for them):
   member).
 - A sign-off is asked again under the same request, without duplicating an approval
   that's still open. Remote approval requests still use the ordinary task grace.
-- The steps after them run as usual, the run's issues on GitHub are the ones it had
-  (nothing is made again), and the run is saved once, when it ends.
+- The steps after them run as usual, the run's issues on GitHub are the ones it had, those
+  its steps got after it started included (nothing is made again; the step issues GitHub's
+  limit still held back are made once it allows), and the run is saved once, when it ends.
 
 So a web UI plan's remote steps aren't cancelled when the agent stops: its peers keep
 working for up to 24 hours without it, and keep their results for 24 hours after finishing.
@@ -6386,8 +6387,9 @@ When a run is tracked:
   record instead. A sign-off's note, its approver's own words, is posted as written. A plan
   imported from a Microsoft 365 document quotes it in its claims and steps, so it says
   `track: off` ([Spec Kit and OpenSpec](#spec-kit-and-openspec));
-- each step's task carries its issue (and those of the steps whose work it applies). The
-  worker's commit references them (`Refs: acme/shop#15` trailers), `repo branches` and the
+- each step's task carries its issue (and those of the steps whose work it applies; a pull
+  request step's carries those of the work it opens too). The worker's commit references
+  them (`Refs: acme/shop#15` trailers), `repo branches` and the
   web UI show them, and a pull request from the branch **closes** them (`Closes #15` in
   its own repository or `Closes acme/shop#15` in another). GitHub links the pull request
   to the issues and closes them when it merges. The run's
@@ -6395,7 +6397,12 @@ When a run is tracked:
   and is closed once all its sub-issues are (checked every 10 minutes by a running
   agent, or now with `tracker sync`), if a run made it: an issue you named with
   `track: #N` or `track: owner/repo#N` goes back where it was and stays open (from *Done*
-  it goes to *Todo* instead, as the board's workflow would close it). The
+  it goes to *Todo* instead, as the board's workflow would close it). When a run that
+  passed ends and its pull request steps' pull requests merged, it closes as completed its
+  own step issues they left open, each with a comment naming the pull request, so its issue
+  doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
+  which it finds by its step's marker among the run issue's sub-issues. A failed step's
+  issue, and one whose work waits for a pull request the run didn't open, stay as they are. The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
@@ -6614,7 +6621,13 @@ when it allows*. Once GitHub allows it, the tracker makes them in the background
 run's issue, using an open sub-issue that has the step's marker instead of making another
 when one turned up meanwhile, so none is made twice, and a batch GitHub refuses again waits
 again rather than going without its assignees. Each issue made late is linked like the
-others and follows its step from where it is, even when the step has ended. When the run
+others and follows its step from where it is, even when the step has ended. The tasks of the
+steps sent once it is made carry it, as they carry those made at the start, so their commits
+reference it. A pull request step's task carries its own issue and those of the work it opens,
+so the pull request closes it even when that work's task went before it was made (#1695). The
+web UI keeps it with the run for a restart as it is made, with the steps whose issues are
+still to make: a run that
+[goes on after a restart](#plan-resume) takes it up, and makes the others. When the run
 ends, what still waits gets a minute more at most; then the problems name the steps that
 have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
 allow them before the run ended*).
