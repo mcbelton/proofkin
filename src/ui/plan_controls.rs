@@ -946,7 +946,17 @@ pub(super) async fn stop_waiting_route(
     Path(id): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
     let control = running_plan_control(&s, id)?;
-    if !control.pauses.stop_waiting() {
+    // It has started, under the lock of the checks at plans' starts: one running now doesn't
+    // hold it again (#1593).
+    let stopped = {
+        let mut starting = s.starting.lock().unwrap();
+        let stopped = control.pauses.stop_waiting();
+        if stopped {
+            starting.remove(&id);
+        }
+        stopped
+    };
+    if !stopped {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("plan {id} doesn't wait") })),

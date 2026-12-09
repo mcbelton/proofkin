@@ -8,6 +8,7 @@
 //! checks: ci
 //! verify: fmt, clippy
 //! wait: overlapping
+//! shared: README.md, docs/**
 //! steps: 3-5
 //! ---
 //! - Each step runs only the tests it adds or changes.
@@ -17,9 +18,17 @@
 //!
 //! `squad:` is the squad the folder's steps run on, `checks:` where checks run (as a plan's
 //! `checks:` line), `verify:` the checks each model step there runs (`verify=`), `wait:
-//! overlapping` makes a plan wait for the running plans and open pull requests that change
-//! the same files (`wait:` lines), and `steps:` how many steps a change gets (`N`: at most N,
-//! `M-N`: M to N). The text after the front matter is the rest, in the repository's words.
+//! overlapping` makes a plan wait for the plans running here that have started and the open
+//! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
+//! CODEOWNERS patterns (README.md and CHANGELOG.md without it), and `steps:` how many steps a
+//! change gets (`N`: at most N, `M-N`: M to N). The text after the front matter is the rest,
+//! in the repository's words.
+//!
+//! An overlap only in shared docs holds no plan: every plan's docs change README.md, and
+//! updating a pull request's branch resolves conflicts there. Nor does a plan that hasn't
+//! started hold another (#1593): whichever of two overlapping plans starts first goes first,
+//! as the same check ([`Linked::overlap_waits`]) gives a plan that reaches its start a wait
+//! for each overlapping plan that started before it.
 //!
 //! The plan drafter ([`crate::plan_draft`]) reads them from the clones of the profile's
 //! linked repositories ([`Linked::load`]), brought up to date first (see
@@ -42,9 +51,12 @@ use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::profile::{PlanChecks, Profile, validate_name};
+use crate::pulls::approvals::path_matches;
 
 /// Where a repository keeps its plan conventions, from its top.
 pub const FILE: &str = ".proofkin/plan-conventions.md";
+/// The shared docs of conventions without a `shared:` line.
+const SHARED_DOCS: &[&str] = &["README.md", "CHANGELOG.md"];
 /// The longest conventions file: they go into the drafting prompt.
 const MAX_BYTES: u64 = 16 * 1024;
 /// How long the drafter waits for a repository's open pull requests.
@@ -118,6 +130,9 @@ pub struct Conventions {
     pub verify: Vec<String>,
     /// Plans wait for overlapping work (`wait: overlapping`).
     pub wait_on_overlap: bool,
+    /// The shared docs (`shared:`), as CODEOWNERS patterns; none for README.md and
+    /// CHANGELOG.md (see [`Self::shares`]).
+    pub shared: Option<Vec<String>>,
     /// How many steps a change gets (`steps:`).
     pub steps: Option<StepsPerChange>,
     /// The rest, after the front matter.
@@ -165,6 +180,13 @@ impl Conventions {
                         other => bail!("wait: takes overlapping or off, got {other:?}"),
                     };
                 }
+                "shared" => {
+                    let bad = |pattern: &&String| pattern.contains(char::is_whitespace);
+                    if let Some(pattern) = values.iter().find(bad) {
+                        bail!("shared: {pattern:?} isn't a path pattern");
+                    }
+                    conventions.shared = Some(values);
+                }
                 "steps" => {
                     let value = one(&key, &values)?;
                     let Some(steps) = StepsPerChange::parse(value) else {
@@ -172,12 +194,30 @@ impl Conventions {
                     };
                     conventions.steps = Some(steps);
                 }
-                other => {
-                    bail!("{other}: isn't a plan convention (squad, checks, verify, wait, steps)")
-                }
+                other => bail!(
+                    "{other}: isn't a plan convention (squad, checks, verify, wait, shared, steps)"
+                ),
             }
         }
         Ok(conventions)
+    }
+
+    /// The patterns of the shared docs: those `shared:` names, else README.md and
+    /// CHANGELOG.md.
+    pub fn shared_docs(&self) -> Vec<&str> {
+        match &self.shared {
+            Some(named) => named.iter().map(String::as_str).collect(),
+            None => SHARED_DOCS.to_vec(),
+        }
+    }
+
+    /// Whether `file` is one of the shared docs, which a pattern matches as CODEOWNERS
+    /// does. An overlap only in them holds no plan: every plan's docs change README.md, and
+    /// updating a pull request's branch resolves conflicts there (#1593).
+    pub fn shares(&self, file: &str) -> bool {
+        self.shared_docs()
+            .iter()
+            .any(|pattern| path_matches(pattern, file))
     }
 
     /// The conventions of the repository checked out at `root`, if it has them. Links
@@ -228,14 +268,18 @@ pub struct RepoConventions {
 }
 
 /// The plan conventions of a profile's linked repositories, and what drafting needs to
-/// apply their waits: the plans running here and the open pull requests of the
-/// repositories whose plans wait on overlapping work.
+/// apply their waits: the plans running here, those of them that haven't started, and the
+/// open pull requests of the repositories whose plans wait on overlapping work.
 #[derive(Debug, Clone, Default)]
 pub struct Linked {
     pub repos: Vec<RepoConventions>,
     /// The conventions files that couldn't be used, with why.
     pub left_out: Vec<String>,
     pub running: Vec<Running>,
+    /// The plans of [`Self::running`] that haven't started: their waits hold them, and they
+    /// haven't passed the check at their start ([`Self::overlap_waits`]). They hold no other
+    /// plan. One that passes it counts as started from then on, before its first step does.
+    pub unstarted: BTreeSet<u64>,
     /// Open pull requests by repository (`owner/repo`, in lower case).
     pub pulls: BTreeMap<String, Vec<OpenPull>>,
 }
@@ -361,8 +405,16 @@ impl Linked {
                 text += &format!("- Each model step has `verify={}`.\n", c.verify.join(","));
             }
             if c.wait_on_overlap {
-                text += "- The plan waits (`wait:`) for the running plans and open pull \
-                         requests that change the same files.\n";
+                let shared = c.shared_docs();
+                text += "- The plan waits (`wait:`) for the plans running here that have started \
+                         and the open pull requests that change the same files";
+                if !shared.is_empty() {
+                    text += &format!(
+                        ", but not for overlaps only in shared docs (`shared: {}`)",
+                        shared.join(", ")
+                    );
+                }
+                text += ".\n";
             }
             if let Some(steps) = c.steps {
                 text += &format!("- A change gets {} (`steps: {steps}`).\n", steps.words());
@@ -381,12 +433,9 @@ impl Linked {
     /// isn't a sign-off, a team or `@workiq` step and has no fallback runs on the
     /// conventions' squad, unless `owner_words` name the peer or squad it is on; its model
     /// steps get the conventions' `verify=` checks; the plan gets their `checks:` line if
-    /// it has none and they agree on one, and for each running plan and open pull request
-    /// that changes the same files, the `wait:` lines that settle it waiting least: for a
-    /// running plan's open pull requests when the files come only from them, else for the
-    /// plan or pull request ([`Overlap::narrowest_waits`]). `tracker` is the plans' tracker
-    /// repository, which a plan can wait for a pull request of. A plan that doesn't parse
-    /// is left as it is.
+    /// it has none and they agree on one, and the `wait:` lines of their `wait: overlapping`
+    /// ([`Self::overlap_waits`]). `tracker` is the plans' tracker repository, which a plan
+    /// can wait for a pull request of. A plan that doesn't parse is left as it is.
     pub fn apply(
         &self,
         text: &str,
@@ -466,32 +515,9 @@ impl Linked {
                 changed_by.insert(&repo.repo);
             }
         }
-        let files = waits::plan_files(&plan, &Default::default());
-        let mut added: Vec<Wait> = Vec::new();
-        for &repo in used.iter().filter(|r| r.conventions.wait_on_overlap) {
-            let theirs = |running: &&Running| {
-                running
-                    .repo
-                    .as_ref()
-                    .is_none_or(|named| named.eq_ignore_ascii_case(&repo.repo))
-            };
-            let running: Vec<Running> = self.running.iter().filter(theirs).cloned().collect();
-            let pulls = self
-                .pulls
-                .get(&repo.repo.to_ascii_lowercase())
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let waitable = tracker.is_some_and(|t| t.eq_ignore_ascii_case(&repo.repo));
-            let waited = [plan.waits.as_slice(), added.as_slice()].concat();
-            for overlap in waits::overlaps(&files, &waited, &running, pulls, waitable) {
-                for wait in overlap.narrowest_waits() {
-                    if !added.contains(&wait) {
-                        headers.push(format!("wait: {wait}"));
-                        added.push(wait);
-                        changed_by.insert(&repo.repo);
-                    }
-                }
-            }
+        for (wait, repo) in self.waits_of(&plan, None, &used, tracker) {
+            headers.push(format!("wait: {wait}"));
+            changed_by.insert(&repo.repo);
         }
         if edits.is_empty() && headers.is_empty() {
             return applied;
@@ -524,6 +550,107 @@ impl Linked {
         }
         applied.text = out.join("\n");
         applied
+    }
+
+    /// The `wait:` lines that the `wait: overlapping` of the conventions of `plan`'s steps'
+    /// folders gives it, for the plans running here that have started (not `this`, the plan
+    /// itself once it runs here, nor one of [`Self::unstarted`]) and the open pull requests
+    /// that change the same files: for each, those that settle it waiting least, for a
+    /// running plan's open pull requests when the files come only from them, else for the
+    /// plan or pull request ([`Overlap::narrowest_waits`]). What it waits for already isn't
+    /// waited for again, and an overlap only in the conventions' shared docs
+    /// ([`Conventions::shares`]) holds nothing. `tracker` is the plans' tracker repository,
+    /// which a plan can wait for a pull request of.
+    ///
+    /// Drafting adds them ([`Self::apply`]). It is also the check the boss runs for a plan as
+    /// it reaches its start (#1593), before its first step is sent, with `this` its number,
+    /// whether its waits were just met or it has none: it waits for the overlapping plans that
+    /// started before it, so that whichever of two starts first goes first. For the two never
+    /// to run at once, these checks run one at a time, and a plan that passes one leaves
+    /// [`Self::unstarted`] before the next: checked together, each would see the other as not
+    /// started, and both would start.
+    pub fn overlap_waits(
+        &self,
+        plan: &Plan,
+        this: Option<u64>,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        tracker: Option<&str>,
+    ) -> Vec<Wait> {
+        let used = self.used(plan, peers, squads);
+        self.waits_of(plan, this, &used, tracker)
+            .into_iter()
+            .map(|(wait, _)| wait)
+            .collect()
+    }
+
+    /// [`Self::overlap_waits`], with `used` the conventions of `plan`'s steps' folders, each
+    /// wait with the conventions that give it.
+    fn waits_of<'a>(
+        &self,
+        plan: &Plan,
+        this: Option<u64>,
+        used: &[&'a RepoConventions],
+        tracker: Option<&str>,
+    ) -> Vec<(Wait, &'a RepoConventions)> {
+        let files = waits::plan_files(plan, &Default::default());
+        // Its own pull requests, once it runs, are what it changes.
+        let own: BTreeSet<u64> = self
+            .running
+            .iter()
+            .filter(|r| Some(r.plan) == this)
+            .flat_map(|r| r.pulls.iter().copied())
+            .collect();
+        let mut added: Vec<(Wait, &RepoConventions)> = Vec::new();
+        for &repo in used.iter().filter(|r| r.conventions.wait_on_overlap) {
+            let shared = |file: &str| repo.conventions.shares(file);
+            let started = |running: &&Running| {
+                Some(running.plan) != this
+                    && !self.unstarted.contains(&running.plan)
+                    && running
+                        .repo
+                        .as_ref()
+                        .is_none_or(|named| named.eq_ignore_ascii_case(&repo.repo))
+            };
+            let running: Vec<Running> = self.running.iter().filter(started).cloned().collect();
+            let pulls: Vec<OpenPull> = self
+                .pulls
+                .get(&repo.repo.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .filter(|pull| !own.contains(&pull.number))
+                .cloned()
+                .collect();
+            let waitable = tracker.is_some_and(|t| t.eq_ignore_ascii_case(&repo.repo));
+            let waited: Vec<Wait> = plan
+                .waits
+                .iter()
+                .chain(added.iter().map(|(wait, _)| wait))
+                .cloned()
+                .collect();
+            // Without the shared docs, so that they settle no wait either.
+            let mine = files.without_files(shared);
+            for overlap in waits::overlaps(&mine, &waited, &running, &pulls, waitable) {
+                // A file named alone (`guide.md`) may be a shared one in a folder.
+                if overlap.files.iter().all(|file| shared(file)) {
+                    continue;
+                }
+                for wait in overlap.narrowest_waits() {
+                    if !added.iter().any(|(w, _)| *w == wait) {
+                        added.push((wait, repo));
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Whether the conventions of `plan`'s steps' folders make it wait on overlapping work
+    /// (`wait: overlapping`): only then has the check at its start anything to look at.
+    pub fn waits_on_overlap(&self, plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> bool {
+        self.used(plan, peers, squads)
+            .iter()
+            .any(|r| r.conventions.wait_on_overlap)
     }
 
     /// The conventions `plan`'s steps follow, each once, in the order of its steps.
@@ -696,7 +823,10 @@ impl Linked {
     /// The plan check's warnings about `overlaps`, the running plans and open pull requests
     /// that change the files `plan` does ([`Overlap::problem`]). Where the conventions of its
     /// steps' folders make a plan wait for them, one it can wait for says so
-    /// (`(wait: overlapping)`).
+    /// (`(wait: overlapping)`), but for one that holds no plan ([`Self::overlap_waits`]),
+    /// which is a note, without a fix to wait for it: an overlap only in the shared docs of
+    /// each of those conventions (`(shared: ...)`), and one with a plan that hasn't started
+    /// ([`Self::unstarted`]).
     pub fn overlap_problems(
         &self,
         plan: &Plan,
@@ -709,18 +839,46 @@ impl Linked {
             .into_iter()
             .filter(|r| r.conventions.wait_on_overlap)
             .collect();
+        let conventions = of_all(&waiting);
         overlaps
             .iter()
             .map(|overlap| {
                 let mut problem = overlap.problem();
-                if overlap.wait.is_some() && !waiting.is_empty() {
-                    problem.message = format!(
-                        "{}: {} make a plan wait for the running plans and open pull requests \
-                         that change the same files (wait: overlapping)",
-                        problem.message,
-                        of_all(&waiting)
-                    );
+                if overlap.wait.is_none() || waiting.is_empty() {
+                    return problem;
                 }
+                let shared = !overlap.files.is_empty()
+                    && overlap
+                        .files
+                        .iter()
+                        .all(|file| waiting.iter().all(|r| r.conventions.shares(file)));
+                // A plan's open pull requests are started work.
+                let unstarted = overlap
+                    .plan
+                    .filter(|n| overlap.pull.is_none() && self.unstarted.contains(n));
+                let why = if shared {
+                    format!(
+                        "{conventions} count {} as shared docs, which make no plan wait: updating \
+                         a pull request's branch resolves conflicts there ({})",
+                        overlap.files.join(", "),
+                        shared_lines(&waiting)
+                    )
+                } else if let Some(n) = unstarted {
+                    format!(
+                        "plan {n} hasn't started, so it makes no plan wait: whichever of the two \
+                         starts first goes first, and the other waits for it when it starts, as \
+                         {conventions} say (wait: overlapping)"
+                    )
+                } else {
+                    format!(
+                        "{conventions} make a plan wait for the running plans and open pull \
+                         requests that change the same files (wait: overlapping)"
+                    )
+                };
+                if shared || unstarted.is_some() {
+                    problem.fixes.clear();
+                }
+                problem.message = format!("{}: {why}", problem.message);
                 problem
             })
             .collect()
@@ -734,6 +892,16 @@ fn of_all(repos: &[&RepoConventions]) -> String {
         .map(|r| format!("{} ({})", r.folder, r.repo))
         .collect();
     format!("the plan conventions of {}", named.join(" and "))
+}
+
+/// "shared: README.md, CHANGELOG.md", the shared docs of each of `repos` (README.md and
+/// CHANGELOG.md where they don't say), each once.
+fn shared_lines(repos: &[&RepoConventions]) -> String {
+    let lines: BTreeSet<String> = repos
+        .iter()
+        .map(|r| format!("shared: {}", r.conventions.shared_docs().join(", ")))
+        .collect();
+    lines.into_iter().collect::<Vec<_>>().join("; ")
 }
 
 /// Where checks run with `checks:` `mode`, in words.
@@ -872,6 +1040,7 @@ mod tests {
                 checks: Some(PlanChecks::Ci),
                 verify: vec!["fmt".into(), "clippy".into()],
                 wait_on_overlap: true,
+                shared: None,
                 steps: Some(StepsPerChange { min: 2, max: 5 }),
                 text: "- Each step runs only the tests it adds or changes.".into(),
             }
@@ -1108,6 +1277,265 @@ mod tests {
         assert_eq!(
             apply(&linked, waiting),
             format!("wait: #7\n{applied}\nwait: plan 698\nfix @w1:app Change src/x.rs")
+        );
+    }
+
+    /// The comment a plan gets when the conventions of folder app (acme/app) change it.
+    const APPLIED: &str =
+        "// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied";
+
+    /// Folder app's repository, acme/app, with plan conventions `text`, and the plans
+    /// `running` here, all started.
+    fn linked_app(text: &str, running: Vec<Running>) -> Linked {
+        Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(text).unwrap(),
+            }],
+            running,
+            ..Linked::default()
+        }
+    }
+
+    /// Plan `plan` (`title`) running here in acme/app, as plan `text` says.
+    fn running_in_app(plan: u64, title: &str, text: &str) -> Running {
+        Running {
+            plan,
+            title: title.into(),
+            repo: Some("acme/app".into()),
+            files: waits::plan_files(&Plan::parse(text).unwrap(), &Default::default()),
+            ..Running::default()
+        }
+    }
+
+    /// Plan `text` drafted with `linked`'s conventions applied, acme/app the plans' tracker
+    /// repository.
+    fn drafted(linked: &Linked, text: &str) -> String {
+        let squads = SquadStore::default();
+        linked.apply(text, "", &[], &squads, Some("acme/app")).text
+    }
+
+    /// The plan check's warnings about where plan `text` overlaps with `linked`'s running
+    /// plans and open pull requests.
+    fn checked(linked: &Linked, text: &str) -> Vec<Problem> {
+        let plan = Plan::parse(text).unwrap();
+        let files = waits::plan_files(&plan, &Default::default());
+        let pulls = linked.pulls.get("acme/app").cloned().unwrap_or_default();
+        let found = waits::overlaps(&files, &plan.waits, &linked.running, &pulls, true);
+        linked.overlap_problems(&plan, &[], &SquadStore::default(), &found)
+    }
+
+    /// Plan 659 runs here and has started: its docs step changes README.md, as nearly every
+    /// plan's does, and open pull request #1570 changes CHANGELOG.md (#1593). With `wait:
+    /// overlapping`, a plan of folder app whose only overlaps with them are in those shared
+    /// docs gets no `wait:` line, and the plan check shows each overlap as a note, without a
+    /// fix to wait for it: updating the branch resolves the conflict.
+    #[test]
+    fn a_plan_overlapping_a_running_plan_only_in_readme_gets_no_wait_and_the_check_notes_it() {
+        let mut linked = linked_app(
+            "---\nwait: overlapping\n---\n",
+            vec![running_in_app(
+                659,
+                "Plan graph",
+                "graph @w1:app Change ui/plan-graph.js\n\
+                 docs after graph @w1:app Document it in README.md",
+            )],
+        );
+        let pull = OpenPull {
+            number: 1570,
+            title: "Release notes".into(),
+            files: BTreeSet::from(["CHANGELOG.md".to_owned()]),
+        };
+        linked.pulls.insert("acme/app".into(), vec![pull]);
+        let text = "fix @w1:app Change src/pulls.rs\n\
+                    docs after fix @w1:app Document it in README.md and CHANGELOG.md";
+
+        assert_eq!(drafted(&linked, text), text);
+
+        let problems = checked(&linked, text);
+        let said: Vec<(&str, bool)> = problems
+            .iter()
+            .map(|p| (p.message.as_str(), p.error))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "This plan changes CHANGELOG.md, like open pull request #1570 (Release \
+                     notes): the plan conventions of app (acme/app) count CHANGELOG.md as shared \
+                     docs, which make no plan wait: updating a pull request's branch resolves \
+                     conflicts there (shared: README.md, CHANGELOG.md)",
+                    false
+                ),
+                (
+                    "This plan changes README.md, like plan 659 (Plan graph): the plan \
+                     conventions of app (acme/app) count README.md as shared docs, which make no \
+                     plan wait: updating a pull request's branch resolves conflicts there \
+                     (shared: README.md, CHANGELOG.md)",
+                    false
+                ),
+            ]
+        );
+        assert!(problems.iter().all(|p| p.fixes.is_empty()), "{problems:#?}");
+    }
+
+    /// Plan 668 runs here but hasn't started: its waits hold it (#1593). With `wait:
+    /// overlapping`, a plan of folder app that changes src/x.rs, as plan 668's steps do, gets
+    /// no `wait: plan 668`, so it doesn't wait for all that plan 668 waits for, and the plan
+    /// check notes the overlap without a fix. Run as plan 900, it has started when plan 668
+    /// reaches its start: the same check makes plan 668 wait for plan 900, not for itself.
+    /// Whichever starts first goes first.
+    #[test]
+    fn a_plan_that_hasnt_started_holds_no_other_and_waits_for_the_one_running_when_it_starts() {
+        let images = "images @w1:app Change src/x.rs to attach images\n\
+                      ship after images pr @w1:app";
+        let mut linked = linked_app(
+            "---\nwait: overlapping\n---\n",
+            vec![running_in_app(668, "Attach images", images)],
+        );
+        linked.unstarted.insert(668);
+        let fix = "fix @w1:app Change src/x.rs";
+
+        assert_eq!(drafted(&linked, fix), fix);
+        let problems = checked(&linked, fix);
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(
+            problems[0].message,
+            "This plan changes src/x.rs, like plan 668 (Attach images): plan 668 hasn't started, \
+             so it makes no plan wait: whichever of the two starts first goes first, and the \
+             other waits for it when it starts, as the plan conventions of app (acme/app) say \
+             (wait: overlapping)"
+        );
+        assert!(problems[0].fixes.is_empty(), "{problems:#?}");
+
+        linked.running.push(running_in_app(900, "Fix it", fix));
+        linked.unstarted.clear();
+        let squads = SquadStore::default();
+        let starting = Plan::parse(images).unwrap();
+        assert_eq!(
+            linked.overlap_waits(&starting, Some(668), &[], &squads, Some("acme/app")),
+            [Wait::Plan(900)]
+        );
+    }
+
+    /// Plans 668 and 669 run here and haven't started: both change src/x.rs, and their waits
+    /// are met at once, so both reach their start together (#1593). Their checks run one at a
+    /// time: plan 669's, first, gives it no wait for plan 668, which hasn't started, so
+    /// neither holds the other for good. Plan 669 then counts as started, and plan 668's
+    /// check makes it wait for plan 669: the two never run at once.
+    #[test]
+    fn two_overlapping_plans_reaching_their_start_together_start_one_after_the_other() {
+        let images = "images @w1:app Change src/x.rs to attach images";
+        let fix = "fix @w1:app Change src/x.rs";
+        let mut linked = linked_app(
+            "---\nwait: overlapping\n---\n",
+            vec![
+                running_in_app(668, "Attach images", images),
+                running_in_app(669, "Fix it", fix),
+            ],
+        );
+        linked.unstarted = BTreeSet::from([668, 669]);
+        let squads = SquadStore::default();
+        let check = |linked: &Linked, text: &str, this: u64| {
+            let plan = Plan::parse(text).unwrap();
+            linked.overlap_waits(&plan, Some(this), &[], &squads, Some("acme/app"))
+        };
+
+        assert_eq!(check(&linked, fix, 669), Vec::new());
+        linked.unstarted.remove(&669);
+        assert_eq!(check(&linked, images, 668), [Wait::Plan(669)]);
+    }
+
+    /// Plan 698 runs here and has started: its steps change src/x.rs and README.md (#1593).
+    /// With `wait: overlapping`, a plan of folder app that changes them too still gets `wait:
+    /// plan 698`, as before: a shared doc beside src/x.rs doesn't settle the overlap, and the
+    /// plan check says the conventions make the plan wait, with its fix.
+    #[test]
+    fn an_overlap_in_source_with_a_started_plan_still_waits_for_that_plan() {
+        let linked = linked_app(
+            "---\nwait: overlapping\n---\n",
+            vec![running_in_app(
+                698,
+                "Repository links",
+                "links @w1:app Change src/x.rs\ndocs after links @w1:app Change README.md",
+            )],
+        );
+        let text = "fix @w1:app Change src/x.rs and README.md";
+
+        assert_eq!(
+            drafted(&linked, text),
+            format!("{APPLIED}\nwait: plan 698\n{text}")
+        );
+        let problems = checked(&linked, text);
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(
+            problems[0].message,
+            "This plan changes README.md, src/x.rs, like plan 698 (Repository links): the plan \
+             conventions of app (acme/app) make a plan wait for the running plans and open pull \
+             requests that change the same files (wait: overlapping)"
+        );
+        assert_eq!(
+            problems[0].fixes,
+            [Fix {
+                label: "Run after it".into(),
+                edits: vec![Edit::AddHeader {
+                    header: "wait",
+                    value: "plan 698".into(),
+                }],
+            }]
+        );
+    }
+
+    /// The plan conventions of folder app name its shared docs, `shared: README.md, docs/**`,
+    /// as CODEOWNERS patterns (#1593). Plans 844 and 845 run here and have started: an
+    /// overlap with plan 844 only in docs/guide.md holds no plan, but CHANGELOG.md, shared
+    /// without the line, isn't now, so an overlap with plan 845 there makes the plan wait.
+    /// Without a `shared:` line the shared docs are README.md and CHANGELOG.md; `shared: []`
+    /// names none, and a pattern with a space is refused.
+    #[test]
+    fn a_shared_line_names_the_docs_whose_overlaps_hold_no_plan() {
+        let text = "---\nwait: overlapping\nshared: README.md, docs/**\n---\n";
+        let named = Conventions::parse(text).unwrap();
+        assert_eq!(named.shared_docs(), ["README.md", "docs/**"]);
+        assert!(named.shares("docs/guide.md") && named.shares("docs/plans/waits.md"));
+        assert!(!named.shares("CHANGELOG.md") && !named.shares("src/docs.rs"));
+        let default = Conventions::parse("---\nwait: overlapping\n---\n").unwrap();
+        assert_eq!(default.shared_docs(), ["README.md", "CHANGELOG.md"]);
+        assert!(default.shares("CHANGELOG.md") && !default.shares("docs/guide.md"));
+        let none = Conventions::parse("---\nshared: []\n---\n").unwrap();
+        assert!(!none.shares("README.md"));
+        let refused = Conventions::parse("---\nshared: docs/my guide.md\n---\n").unwrap_err();
+        let error = format!("{refused:#}");
+        assert!(
+            error.contains("shared: \"docs/my guide.md\" isn't a path pattern"),
+            "{error}"
+        );
+
+        let linked = linked_app(
+            text,
+            vec![
+                running_in_app(844, "Knowledge", "docs @w1:app Change docs/guide.md"),
+                running_in_app(845, "Release", "notes @w1:app Change CHANGELOG.md"),
+            ],
+        );
+        let guide = "docs @w1:app Change docs/guide.md";
+        assert_eq!(drafted(&linked, guide), guide);
+        let problems = checked(&linked, guide);
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert!(
+            problems[0].message.ends_with(
+                "count docs/guide.md as shared docs, which make no plan wait: \
+                            updating a pull request's branch resolves conflicts there \
+                            (shared: README.md, docs/**)"
+            ),
+            "{problems:#?}"
+        );
+        let notes = "notes @w1:app Change CHANGELOG.md";
+        assert_eq!(
+            drafted(&linked, notes),
+            format!("{APPLIED}\nwait: plan 845\n{notes}")
         );
     }
 }

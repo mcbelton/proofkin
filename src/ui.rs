@@ -3,7 +3,7 @@
 //! proxy), guarded by a random access token and a Host check, with live
 //! updates over Server-Sent Events.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -592,6 +592,10 @@ struct Shared {
     running: Mutex<HashMap<u64, TaskControl>>,
     /// How to pause and resume each running plan and its steps, by plan ID (#1035).
     plans: Mutex<HashMap<u64, PlanControl>>,
+    /// The plans of `plans` that haven't started (#1593): until they pass the check at their
+    /// start (see [`plan_runs::check_start`]), they hold no other plan. Held while that check
+    /// runs, so that the checks run one at a time.
+    starting: Mutex<BTreeSet<u64>>,
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
@@ -1465,6 +1469,7 @@ async fn start_inner(
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
+        starting: Mutex::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
         event_seq: Mutex::new(0),

@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-SHARED-DOCS-1593",
+      "area": "plans",
+      "claim": "With wait: overlapping, an overlap only in a repository's shared docs adds no wait: line to a drafted plan: README.md and CHANGELOG.md, or the files a shared: line in its plan conventions names as CODEOWNERS patterns (shared: README.md, docs/** makes docs/guide.md shared and CHANGELOG.md not; shared: [] names none; a pattern with a space is refused). The plan check still shows such an overlap, as a note without a fix to wait for it. An overlap in other files with a plan that has started still adds wait: plan N, as before, even with a shared doc beside them.",
+      "tests": [
+        "lib::plan::conventions::a_plan_overlapping_a_running_plan_only_in_readme_gets_no_wait_and_the_check_notes_it",
+        "lib::plan::conventions::a_shared_line_names_the_docs_whose_overlaps_hold_no_plan",
+        "lib::plan::conventions::an_overlap_in_source_with_a_started_plan_still_waits_for_that_plan"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-UNSTARTED-1593",
+      "area": "plans",
+      "claim": "With wait: overlapping, a plan running here that hasn't started holds no other plan: a drafted plan that overlaps it gets no wait: line for it, and the plan check notes the overlap without a fix. The check for a plan that reaches its start (Linked::overlap_waits) gives it a wait for each overlapping plan that has started, and none for itself, so whichever starts first goes first. Two overlapping plans that reach their start together, checked one at a time, start one after the other: the first checked gets no wait for the other, which hasn't started, and once it counts as started, the other's check makes it wait for it.",
+      "tests": [
+        "lib::plan::conventions::a_plan_that_hasnt_started_holds_no_other_and_waits_for_the_one_running_when_it_starts",
+        "lib::plan::conventions::two_overlapping_plans_reaching_their_start_together_start_one_after_the_other"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-START-1593",
+      "area": "plans",
+      "claim": "With wait: overlapping, the boss runs the check at a plan's start (Linked::overlap_waits) before its first step is sent, once its wait: lines are met or when it has none: it adds a wait for each overlapping plan running here that started before it, which holds the plan as its wait: lines do (its card says \"Waiting for plan N (...) to finish and merge its pull requests\"), and the plan starts once that plan is done. A plan held by its wait: lines hasn't started: a plan that overlaps it starts at once, and the plan check notes the overlap with it without a fix.",
+      "tests": [
+        "ui::a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_before_it"
+      ]
+    }
+  ]
+}
