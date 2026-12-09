@@ -1486,6 +1486,17 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .repo-skill-changes h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 #repo-skill-form > .repo-skill-sub { margin: -8px 0 0 28px; }
 #repo-skill-dialog .dialog-actions { flex-wrap: wrap; }
+/* Development lessons (#1550): the switch as the Merging card's, then the lessons by state in a
+   box that scrolls under it, each its text over its evidence. */
+#repo-lessons-dialog .dialog-body > p { margin: 0; }
+.repo-lessons-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 12px; }
+.repo-lessons-body > p, .repo-lessons-group > p { margin: 0; overflow-wrap: anywhere; }
+.repo-lessons-group h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.repo-lessons-items { list-style: none; margin: 4px 0 0; padding: 0; }
+.repo-lesson { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.repo-lesson:last-child { border-bottom: 0; }
+.repo-lesson p { margin: 0; overflow-wrap: anywhere; }
+.repo-lesson p + p { margin-top: 2px; }
 /* Connect a repository: each account with its hint and, once picked, its fields; then the
    stages, the shown one marked, each with what it changed. */
 .repo-connect-choice { display: flex; flex-direction: column; gap: 4px; }
@@ -1642,6 +1653,10 @@ dialog form > .dialog-footer {
 .resume-step { display: flex; flex-direction: column; gap: 6px; }
 .resume-step .check { font-weight: 400; }
 .resume-step p { margin: 0; }
+/* A step its timeout cancelled (#1629): how long it ran and had waited, and its new timeout
+   with the one it ran with beside it. */
+.resume-step .resume-timed-out { font-weight: 400; }
+.resume-timeout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 400; }
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }
 /* Move step (#1600): how far a running step got, then what each of its buttons does. */

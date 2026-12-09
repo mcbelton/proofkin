@@ -70,6 +70,7 @@ mod playbooks;
 mod proxy;
 mod releases;
 mod repo_connect;
+mod repo_lessons;
 mod repo_links;
 mod repo_skill;
 mod retro;
@@ -1556,6 +1557,7 @@ async fn start_inner(
     // After the plans resumed: a flow's running plan is one of them.
     ideas::resume(&shared);
     settle_tracked_runs(&shared);
+    repo_lessons::watch(&shared);
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
@@ -2075,6 +2077,10 @@ async fn start_inner(
         .route(
             "/api/repos/{name}/skill/pull-request",
             post(repo_skill::propose_skill),
+        )
+        .route(
+            "/api/repos/{name}/lessons",
+            get(repo_lessons::get_lessons).put(repo_lessons::set_lessons),
         )
         .route(
             "/api/tracker",

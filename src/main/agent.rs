@@ -1147,6 +1147,15 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     |line| eprintln!("{line}"),
                                 )
                                 .await;
+                                proofkin::repo_lessons::finish(
+                                    agent.local_executor(),
+                                    &profile,
+                                    &ready,
+                                    &ctx.lessons,
+                                    &run,
+                                    |line| eprintln!("{line}"),
+                                )
+                                .await;
                             },
                         );
                         println!("running plan {file} as task {n} (/cancel {n} to stop it)");

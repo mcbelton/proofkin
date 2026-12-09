@@ -604,6 +604,14 @@ function taskNode(t, planGoing = false) {
   if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
       progressTimeNode(t.progress)));
+    // How much of its timeout it has used, as the boss says it once its task runs (#1629).
+    if (t.progress.timeout?.text) {
+      node.append(el("p", {
+        class: "task-activity step-timeout",
+        title: "Only the time its task runs counts toward its timeout, not the time it waits on its peer",
+        text: `Timeout: ${t.progress.timeout.text}`,
+      }));
+    }
     // What the model is doing, only while one works: while the step waits, since when.
     if (status !== t.status) {
       if (t.waiting_since_ms) node.append(el("p", { class: "task-activity", text: `waiting since ${stamp(t.waiting_since_ms)}` }));

@@ -64,7 +64,12 @@
 //! links), are left for later, and the run's problems say so once. The tracker does them in
 //! the background once GitHub's limit allows it (see [`Run::catch_up`]), and the issues it
 //! makes then follow their steps from where they are; what still waits when the run ends
-//! is given up after a minute at most, naming the steps that have no issue.
+//! is given up after a minute at most, naming the steps that have no issue. GitHub may have
+//! made some of the step issues it didn't answer for (see [`Unanswered`]), so the run looks
+//! among the sub-issues of the issues it asked for them under (its issue, and those continuing
+//! it) for those it made before it makes any again, and makes only the missing ones; when
+//! GitHub still doesn't answer, or the pacer holds them back, they are left for later too, and
+//! looked for again first. None is made twice, or again without its assignee, labels or type.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -138,8 +143,8 @@ pub use settling::{
 use tracking::holds_m365;
 pub use tracking::{PauseNotice, Tracking, resume, start, take_up};
 
-#[cfg(doc)]
-use comments::scrub;
+// Development lessons go on GitHub too, in a lessons pull request.
+pub(crate) use comments::scrub;
 #[cfg(doc)]
 use tracking::follow;
 
@@ -165,8 +170,9 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(180);
 /// follows has the rest of [`FINISH_TIMEOUT`].
 const LATE_WAIT: Duration = Duration::from_secs(60);
 /// How long a run's tracking waits to make its step issues again when it couldn't read the
-/// run's issue to look for them first, or GitHub refused them for a secondary rate limit
-/// without saying how long and there is no pacer to wait for.
+/// run's issue to look for them first, GitHub didn't answer while making them (see
+/// [`Unanswered`]), or GitHub refused them for a secondary rate limit without saying how long
+/// and there is no pacer to wait for.
 const LATE_RETRY: Duration = Duration::from_secs(60);
 /// The most problems a run keeps.
 const MAX_PROBLEMS: usize = 50;
@@ -393,9 +399,13 @@ fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
 struct Answer {
     data: Value,
     error: String,
+    /// Whether the error is the mutation's own (its path names it): GitHub answered that
+    /// mutation with it, rather than failing the whole request or saying nothing of it.
+    own: bool,
 }
 
-/// GitHub refused to make an issue, in its words: it answered no issue.
+/// GitHub refused to make an issue, in its words: it answered no issue, with an error of the
+/// issue's own.
 #[derive(Debug)]
 struct Refused(String);
 
@@ -406,6 +416,38 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// GitHub didn't answer whether it made an issue, and why (#1658): the request failed as a
+/// whole (a transport error such as a TLS handshake timeout, a timeout, or an error for the
+/// whole request), GitHub answered nothing for the issue, or only that it failed (see
+/// [`github_failed`]). It may have made it all the same, so it is looked for before it is
+/// made again, and never made again without its assignee, labels or type (see
+/// [`Tracker::create_by`]).
+#[derive(Debug)]
+struct Unanswered(String);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+/// Whether GitHub didn't answer whether it made the issue `e` failed to make (see
+/// [`Unanswered`]).
+fn unanswered(e: &anyhow::Error) -> bool {
+    e.is::<Unanswered>()
+}
+
+/// Whether GitHub's error for one change (`said`) says GitHub failed while making it rather
+/// than refused it: its "Something went wrong while executing your query", or a timeout or a
+/// server error (see [`crate::github::Transient`]). It may have made the change all the same.
+fn github_failed(said: &str) -> bool {
+    use crate::github::Transient;
+    said.to_lowercase().contains("something went wrong")
+        || Transient::of(said).is_some_and(|t| t != Transient::SecondaryRateLimit)
+}
 
 /// Why `e` failed, in GitHub's words when it refused an issue.
 fn refusal(e: &anyhow::Error) -> String {
@@ -724,7 +766,9 @@ struct Run {
 
 /// What a run's tracking does once GitHub's limit for creating content allows it (see
 /// [`Run::catch_up`]): what the account's pacer held back when the run started, which its
-/// steps don't wait for, and the step issues GitHub refused then for a secondary rate limit.
+/// steps don't wait for, the step issues GitHub refused then for a secondary rate limit, and
+/// those GitHub didn't answer for (see [`Unanswered`]), which are looked for before they are
+/// made again.
 #[derive(Default)]
 struct Late {
     /// The plan record, to post.
@@ -738,14 +782,21 @@ struct Late {
     /// The last state of each step whose issue is still to make, and whether what it ended
     /// with may hold Microsoft 365 content: its issue follows it from there once made.
     states: HashMap<String, (StepState, bool)>,
-    /// Not before then: the run's issue couldn't be read to look for them, or GitHub
-    /// refused them with no pacer to wait for.
+    /// Not before then: the run's issue couldn't be read to look for them, GitHub didn't
+    /// answer while making them, or GitHub refused them with no pacer to wait for.
     at: Option<tokio::time::Instant>,
     /// Why they weren't made the last time, when it wasn't GitHub's limit.
     why: Option<String>,
     /// What the run's problems said of them when it started, and how many were made since.
     note: Option<String>,
     made: usize,
+    /// Why GitHub didn't answer while making them when the run started, which the note says
+    /// (none: GitHub's limit held them back).
+    unanswered: Option<String>,
+    /// The issues besides the run's issue that they were asked for under: those continuing an
+    /// issue that was full (see [`Tracker::continue_chain`]). GitHub may have made some there,
+    /// so they are looked for there too.
+    under: Vec<u64>,
 }
 
 impl Late {
@@ -850,6 +901,12 @@ pub fn issue_title(text: &str) -> Option<&str> {
 /// The marker in a step issue's body, so a later run on the same issue finds it.
 fn step_marker(step: &str) -> String {
     format!("<!-- proofkin:step={step} -->")
+}
+
+/// Whether `issue` is the one run `run_id` made (or took over) for step `step`: its body has
+/// the step's marker and names the run, as each step issue's body does (see [`step_body`]).
+fn made_for_step(issue: &Issue, run_id: &str, step: &str) -> bool {
+    issue.body.contains(&step_marker(step)) && issue.body.contains(&format!("run `{run_id}`"))
 }
 
 /// The start of the marker in the body of a run's issue that a run made (see [`run_body`]).

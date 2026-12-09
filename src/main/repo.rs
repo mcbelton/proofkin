@@ -184,6 +184,32 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Development lessons from verified work: turn them on or off for a linked repository,
+    /// or, without on or off, show whether they are on and the repository's lessons.
+    #[command(after_help = "\
+When a plan's pull request merges in a linked repository that keeps skills in
+.proofkin/skills/, the boss's model draws development lessons from its CI-fix rounds, its
+review rounds and the checks its plan's steps fixed between attempts. Once 5 lessons wait, or
+the oldest has waited a week, one pull request adds them to the repository's development
+skill, a line each with its evidence in its ## Lessons section, for you to review: edit a line
+to keep its lesson, remove it to reject the lesson. A rejected lesson, and each lesson of a
+lessons pull request closed without merging, is never proposed again. Lessons are on by
+default; while they are off, the repository's merged pull requests aren't gathered, sent to a
+model or proposed.
+
+examples:
+  proofkin repo lessons --repo shop --profile alice
+  proofkin repo lessons off --repo acme/shop --profile alice")]
+    Lessons {
+        /// on or off; without it, shows whether they are on and the lessons.
+        #[arg(value_enum)]
+        setting: Option<Switch>,
+        /// The linked repository: its folder name, or owner/name.
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// `proofkin repo connect`'s arguments.
@@ -798,6 +824,111 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             unlink(&profile, &name, delete)?;
             println!("profile '{}': unlinked {name}", profile.name);
         }
+        RepoCommand::Lessons {
+            setting,
+            repo,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let repo = linked_repo(&profile, &repo)?;
+            match setting {
+                Some(setting) => switch_lessons(&profile, &repo, setting == Switch::On)?,
+                None => print_lessons(&profile, &repo)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The repository linked to `profile` that `input` names: its folder name, or its owner/name
+/// (or host/owner/name, or its URL).
+fn linked_repo(profile: &Profile, input: &str) -> Result<proofkin::github::Repo> {
+    let repos = proofkin::github::RepoStore::load(&profile.repos_path())?;
+    if let Ok(repo) = repos.get(input) {
+        return Ok(repo.clone());
+    }
+    let host = profile
+        .github_host()
+        .unwrap_or_else(|| proofkin::profile::DEFAULT_GITHUB_HOST.to_owned());
+    proofkin::github::parse_repo(input, &host)
+        .ok()
+        .and_then(|(host, slug)| {
+            repos.repos.into_iter().find(|repo| {
+                repo.host.eq_ignore_ascii_case(&host) && repo.slug.eq_ignore_ascii_case(&slug)
+            })
+        })
+        .with_context(|| {
+            format!(
+                "profile '{}' has no linked repository '{input}' (see repo list)",
+                profile.name
+            )
+        })
+}
+
+/// Turns development lessons of linked repository `repo` on or off, as its owner asked from
+/// the command line: audited.
+fn switch_lessons(profile: &Profile, repo: &proofkin::github::Repo, on: bool) -> Result<()> {
+    use proofkin::repo_lessons::{By, listing, set_on};
+    let by = By {
+        name: profile.name.clone(),
+        id: profile.identity()?.public().to_string(),
+    };
+    let changed = set_on(profile, repo, on, &by, "the command line")?;
+    let what = match (on, changed) {
+        (true, true) => {
+            "are on: when a plan's pull request merges there, the boss's model draws \
+                         lessons from its rounds, to propose by pull request"
+        }
+        (false, true) => {
+            "are off: its merged pull requests aren't gathered, sent to a model or \
+                          proposed"
+        }
+        (true, false) => "were on already",
+        (false, false) => "were off already",
+    };
+    println!(
+        "profile '{}': development lessons of {} {what}",
+        profile.name, repo.slug
+    );
+    if on && !listing(profile, repo)?.skills {
+        println!(
+            "its clone keeps no skills in .proofkin/skills/ yet: lessons start once the \
+             repository has a development skill there"
+        );
+    }
+    Ok(())
+}
+
+/// Says whether development lessons are on for linked repository `repo`, and lists its lessons
+/// with their evidence and state.
+fn print_lessons(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()> {
+    use proofkin::repo_lessons::{LessonState, listing};
+    let listed = listing(profile, repo)?;
+    let on = if listed.on { "on" } else { "off" };
+    println!("development lessons of {}: {on}", listed.repository);
+    if !listed.skills {
+        println!(
+            "its clone keeps no skills in .proofkin/skills/: lessons need a development skill \
+             there"
+        );
+    }
+    if let Some(pull) = &listed.pull_request {
+        println!("lessons pull request open: {} ({})", pull.url, pull.file);
+    }
+    if listed.lessons.is_empty() {
+        println!("no lessons yet");
+    }
+    for lesson in &listed.lessons {
+        let pull = lesson.pull_request.as_deref().unwrap_or("its pull request");
+        let state = match lesson.state {
+            LessonState::Waiting => "waiting".to_owned(),
+            LessonState::InPullRequest => format!("in {pull}"),
+            LessonState::Rejected => format!(
+                "rejected: {} ({pull})",
+                lesson.why.as_deref().unwrap_or("its owner rejected it")
+            ),
+        };
+        println!("  {}\n      {state}", lesson.line);
     }
     Ok(())
 }

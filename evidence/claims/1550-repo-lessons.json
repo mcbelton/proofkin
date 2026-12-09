@@ -1,0 +1,62 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-1550-1",
+      "area": "pull-requests",
+      "claim": "Development lessons come from verified work only. When a plan run ends, each of its pull request steps whose signed result says its pull request merged, in a repository linked to the boss whose merged commit keeps skills in .proofkin/skills/, is a gathering: GitHub must confirm the pull request merged and say the commit it merged as, else nothing is gathered and the boss's model isn't asked, as when the step ended with it closed. The boss's model, read-only in an empty folder, gets the development facts of its rounds: each CI-fix round that pushed a fix, with the failing check, the failing test and the error line its job's log gives, the fix commit and the files it changed, and the repository's development skill as the merged commit has it (the skill named dev or ending in -dev, else its only one). A lesson it proposes that cites the round and the fix commit is kept on the boss for that repository, with that evidence in full, and a pull request is gathered once (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::only_a_merged_pull_requests_ci_fix_round_yields_a_lesson_citing_the_round_and_fix"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-2",
+      "area": "pull-requests",
+      "claim": "A review round's thread text reaches the boss's model only inside the external-content envelope, one per round, whose closing tag it can't forge, with nobody's login or email; the facts outside name only where each thread is. A lesson that only repeats an instruction from a review thread is refused in code, whatever evidence it cites, and the others are kept (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::review_thread_text_reaches_the_model_only_in_its_envelope_and_a_repeat_is_refused"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-3",
+      "area": "pull-requests",
+      "claim": "Every development fact is redacted with the existing redaction before the boss's model sees it: an error line is redacted first, then cut to 300 characters, both where the round records it from its job's log and again on the boss, whatever a peer sent; a check that failed in one of a step's attempts and passed in a later one gives its error line, the step and its signed commit. As from what the tracker posts on GitHub, local paths are taken out of every fact too, an error line's and a review comment's alike (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::secrets_in_an_error_line_are_redacted_and_it_is_cut_to_300_characters_first",
+        "lib::repo_lessons::local_paths_are_taken_out_of_a_fact_as_for_github"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-4",
+      "area": "pull-requests",
+      "claim": "Each gathering is audited: the pull request and its repository, the run, the rounds it used with their commits, and each lesson kept or refused with why (it cites evidence that isn't in the facts, it only repeats an instruction from a review thread), named by its id. The audit entry holds no secret, no thread text and no lesson's text (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::a_gatherings_audit_names_its_rounds_commits_and_verdicts_but_no_secret_or_thread"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-5",
+      "area": "checks",
+      "claim": "A worker records a check that failed in one of a step's attempts because of the work and passed in a later one, once, as a development fact for its plan's boss: the check, the failing test, its error line (redacted first, then cut) and the files changed between the attempts, from snapshots of the worktree that leave its own index as it is. A check that fails without the change too isn't the work's failure (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::a_check_a_later_attempt_fixes_gives_its_error_line_and_the_files_changed_between"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-12",
+      "area": "pull-requests",
+      "claim": "A pull request step's CI-fix round and review round that push a fix send its development fact to the requester with the round's report: the failed check and the error line of its job's log, redacted, or the threads it fixed, with the fix commit and the files it changed. A round that goes on with the checked work an earlier try kept (#1588) sends the fact that try recorded, and a round that pushed its fix before it needed a person still sends it (issue #1550).",
+      "tests": [
+        "pull_reviews::a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the_model",
+        "pull_reviews::a_round_that_pushed_before_github_failed_every_try_counts_and_marks_its_threads_tried"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1550-13",
+      "area": "pull-requests",
+      "claim": "A step whose work may hold Microsoft 365 content gives no development facts from its checks, nor does a step after it, as the plan is prepared for its run: one whose model may read some through Work IQ (mcp=workiq, also from its agent), and one that proposes the Microsoft 365 changes a later @workiq apply= step makes, as well as one that brings some (workiq=, @workiq), is marked with some or whose peer's signed evidence names labels. A step without any gives its facts (issue #1550).",
+      "tests": [
+        "lib::repo_lessons::a_step_whose_work_may_hold_microsoft_365_content_gives_no_check_facts"
+      ]
+    }
+  ]
+}

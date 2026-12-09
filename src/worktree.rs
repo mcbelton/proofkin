@@ -1585,6 +1585,37 @@ impl Worktree {
         Ok(!files.trim().is_empty())
     }
 
+    /// The work in the worktree as it is now, new files too and caches left out, as a tree,
+    /// without changing the worktree's own index: two of them say which files changed in
+    /// between (see [`Worktree::changed_between`]).
+    pub(crate) async fn snapshot(&self) -> Result<String> {
+        let index = self.copy_index().await?;
+        self.stage_without_caches(Some(&index)).await?;
+        Ok(index.git(&["write-tree"]).await?.trim().to_owned())
+    }
+
+    /// The files that differ between two of the worktree's [`Worktree::snapshot`]s.
+    pub(crate) async fn changed_between(&self, before: &str, after: &str) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                before,
+                after,
+                "--",
+            ],
+        )
+        .await?;
+        Ok(paths
+            .split_terminator(char::from(0u8))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Whether the worktree's work starts from a commit that contains `commit`.
     pub(crate) async fn contains(&self, commit: &str) -> Result<bool> {
         let common = git(&self.path, &self.hooks, &["merge-base", &self.base, commit]).await?;

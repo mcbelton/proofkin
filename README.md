@@ -1818,6 +1818,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
 | `proofkin kb lesson useful\|not-useful\|unmark ID --profile P` | Mark a planning lesson useful (read even when contradicted) or not useful (no longer read), or take that back |
 | `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
+| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on and its lessons, with their evidence and state |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -2307,8 +2308,19 @@ report after api,tests @helper Write a one-paragraph status report
   forecast only orders the members those rules and the owner's limits leave, and the
   worker's own admission still decides when the step starts. When one member has no
   telemetry (an older agent, or no run in that folder yet), members are ordered as above.
-- `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that takes longer, on
-  every peer working on it; it fails with the reason. Time the machine sleeps doesn't count.
+- `timeout=30m` (`s`, `m`, `h` or `d`, up to 7 days) cancels a step that runs longer, on
+  every peer working on it; it fails with the reason, saying how long it ran and how long it
+  had waited (*cancelled: it took longer than its timeout=1h: it ran 1 h and had waited
+  50 min*). Only the time its task runs counts: the clock starts when its member starts the
+  task. Like paused time and time the machine sleeps, the time the step waits at a member
+  before its task starts doesn't count: for a free slot, its machine or a folder, or for its
+  peer to upgrade or come back. The clock stops again if the step goes back to waiting
+  (moved, or queued again after a refusal), and a step moved while it runs starts its clock
+  again on the new member, counting only the time it runs there. Once its task runs, its
+  card says how much of its timeout it has used (*Timeout: ran 16 min of its 1 h*). Work
+  the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
+  from its start. To give a step its timeout cancelled more time, resume it with a new
+  timeout ([resuming a run](#run-resume)).
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
   Steps without dependencies run at once.
@@ -2661,6 +2673,11 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `#any:folder` for the least busy peer that can run it), for example a faster worker for
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
+- **A new timeout**: a step that runs again can run with another timeout than the plan
+  gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step its
+  timeout cancelled that needs more time. [**Resume…**](#web-ui-resume) offers one for such
+  a step, and the API takes one (below); `proofkin runs resume` doesn't. The step keeps it
+  after a restart, and a later resume of its run keeps it too.
 - **An open pull request** goes on without opening a new one. **Resume…** lists other
   connected peers whose folder is linked to the step folder's GitHub repository, takes
   pull request steps and gives the boss edit access: for example, **go on from
@@ -2692,11 +2709,14 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   asks you for your sign-offs on the terminal. In the web UI, [**Resume…**](#web-ui-resume) on
   the run's plan card or in its evidence run does it. The web UI resumes a run with
   `POST /api/runs/{id}/resume` and `{"steps": {"review": {"how": "send_back"}}, "note": "…"}`
-  (or `{"how": "again", "on": "@fast:app"}` for a step), answering as `POST /api/plans`
-  does. A run's details (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse
-  and run, how each step ended and the steps it runs after, and for each failed step the
-  steps its work could be sent back to, what would run then and the other peers and
-  folders the plan check accepts for it; or why it can't be resumed (`refused`).
+  (or `{"how": "again", "on": "@fast:app"}` for a step, and `{"how": "again", "timeout": "2h"}`
+  to run it with a new timeout), answering as `POST /api/plans` does. A run's details
+  (`GET /api/runs/{id}`, `resume`) say what resuming it would reuse and run, how each step
+  ended and the steps it runs after, and for each failed step the steps its work could be
+  sent back to, what would run then, the other peers and folders the plan check accepts for
+  it, and its timeout as it ran (`timeout_secs`) and, when its timeout cancelled it, how long
+  it ran and had waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run
+  didn't say); or why it can't be resumed (`refused`).
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.
@@ -3007,6 +3027,15 @@ find its id after `lesson:` in
 `proofkin kb show plan-lessons --profile P` and run
 `proofkin kb remove plan-lessons --lesson ID --profile P`. Removing a lesson doesn't
 rewrite the report of the run that added it.
+
+Planning lessons are about plans. **Development lessons** are about one repository's code:
+what its merged plan pull requests had to learn by failing (their CI-fix and review rounds,
+and the checks a step failed and then passed), proposed to the repository's development skill
+by a pull request a person reviews and merges. They are on by default and turned on or off per
+repository with `proofkin repo lessons on|off --repo R`; `retro: off` and
+`proofkin plans retro off` don't change them. How they are gathered, redacted and proposed,
+and how they differ from planning lessons:
+[Development lessons](docs/skills.md#development-lessons).
 
 #### Drafting a plan with a model
 
@@ -3500,6 +3529,10 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   usual: 31 min, usually 14 min on w1" (in the warning color in the web UI). A check with no
   history there shows only how long it has run. The CLI's live progress says the same, and
   so does `proofkin runs show` for a running run's running steps.
+- **Its timeout**: once its task runs, a plan step with a `timeout=` also says how much of
+  its timeout it has used, as the boss counts it: "Timeout: ran 16 min of its 1 h" on its
+  card in the web UI (`progress.timeout`). Only the time its task runs counts, not the time
+  it waited at its peer before it started ([squads and plans](#squads-and-plans)).
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -4847,7 +4880,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
-| `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, or time the machine sleeps. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 
@@ -4985,7 +5018,7 @@ review @alice:app verify=test Check the change:
 - **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
   counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
   doesn't count either; Claude and Codex runs have no limit of their own; a step's
-  `timeout=`, which counts all of the step's time, stops any sooner). A run that stops
+  `timeout=`, which counts all the time its task runs, stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped. After a Copilot run, the next attempt also sees the worktree's changes since
@@ -5022,7 +5055,8 @@ review @alice:app verify=test Check the change:
   dependencies**). These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
-  this machine (3 checks running)**. A step's own `timeout=` still covers the whole step.
+  this machine (3 checks running)**. A step's own `timeout=` still counts that wait, as it
+  counts all the time the step's task runs.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
@@ -5327,6 +5361,9 @@ folder may also name one that no built-in, profile or plugin skill has
 to date before it checks the plan or starts the run
 ([the boss's linked clones](#linked-clones)). Where skills live
 (built in, profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
+The repository's development skill (named `dev` or ending in `-dev`, else its only one) also
+gets [development lessons](docs/skills.md#development-lessons) from its merged plan pull
+requests, proposed by a pull request a person merges.
 
 #### Agents
 
@@ -5766,6 +5803,7 @@ proofkin peers allow <boss-ticket> --profile alice --delegate --access full --sh
 proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
 proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile alice
+proofkin repo lessons off --repo shop --profile alice  # no development lessons for it (on by default)
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it
@@ -5836,8 +5874,9 @@ the repository's default branch with the profile's account. In the web UI the **
 card does the same: **Sign in to GitHub** (pick a GitHub CLI account), **Link repo**
 (with checks, and which peers to share it with; then the **Checks** dialog opens with the
 checks the repository's files propose, to keep and try:
-[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**, and
-**Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
+[Proposed checks and Try checks](#proposed-checks-and-try-checks)), **Sync**,
+**Lessons** (the repository's [development lessons](docs/skills.md#development-lessons) and
+their switch), and **Open PR** on each task branch. Digital workers use their owner's GitHub account. A plan can also open pull
 requests itself: see
 [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan).
 
@@ -6436,6 +6475,30 @@ others and follows its step from where it is, even when the step has ended. When
 ends, what still waits gets a minute more at most; then the problems name the steps that
 have no issue (*steps api and ui have no issue: GitHub's limit for creating issues didn't
 allow them before the run ended*).
+
+When GitHub answers and refuses the issues a tracked run makes for their assignee, label or
+type, they are made at once without it: without your account as assignee, or without their
+label and type (GitHub refusing either one drops both). A refused label and type are in the
+run's problems, with GitHub's reason (*the issues have no label `task` or type: GitHub
+refused them: …*); an issue GitHub won't assign to your account is made unassigned, and the
+problems don't say so. A step issue GitHub refuses for anything else is left out (*step ui
+has no issue: GitHub refused it: …*).
+
+A request GitHub doesn't answer isn't a refusal (#1658): the GitHub CLI can't reach GitHub
+(a TLS handshake timeout), no answer comes within a minute, or GitHub fails the whole
+request (an HTTP 502, *Something went wrong while executing your query*) without saying
+what it made, or answers an issue with no more than that. GitHub may have made some of the
+issues all the same, so they aren't asked for again without their assignee, label or type.
+The run looks for the step issues it made (each has the step's marker and names the run)
+among the sub-issues of the issues it asked for them under: its issue, and the one
+continuing it once it was full. It takes them as those steps' issues and makes only the
+missing ones, with the assignee, label and type they would have had, so no step gets two
+issues. When GitHub doesn't answer that look or those issues either, or the pacer holds them
+back, they wait like the ones above: once the pacer lets them, and at least a minute later
+when GitHub didn't answer, the run looks for them again before it makes them. Only then do
+the run's problems mention it (*GitHub didn't answer while making the steps' issues (the
+GitHub CLI failed: …); 2 step issues will be created later*, then *were created later*),
+and they name the steps still without an issue when the run ends, as above.
 
 Without the `project` scope tracking keeps to the issues (the `repo` scope is enough) and
 says how to grant it. Tracking never fails or holds up a plan: it runs beside it, and what
@@ -7447,7 +7510,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8030,9 +8093,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   work back with its result**, offered only when the step builds on a model step's work.
   Then the steps that made that work are done again first, and the steps after them run
   too; the lists follow your choice. While work is sent back, an optional note goes with
-  it. **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
-  refused (the run is being resumed already, say, or a record it would reuse doesn't check
-  out), the dialog says why in the agent's words, naming the step. A run and the runs that
+  it. A step its timeout cancelled says how long it ran and had waited (*Its timeout=1h
+  cancelled it: it ran 1 h and had waited 44 min.*), and under **Run it again** offers an
+  optional **New timeout**, written as in the plan (such as `90m`, `2h` or `1d`; at most
+  7d), beside the one it ran with (*instead of 1h*); left empty, the step keeps that one.
+  **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
+  refused (the run is being resumed already, say, a record it would reuse doesn't check
+  out, or a new timeout is over 7 days), the dialog says why in the agent's words,
+  naming the step. A run and the runs that
   resume it are one card in **Tasks**: each resuming run shows inside the card of the run it
   resumes (a second resume inside the first), titled with how it started, such as
   *Resumed automatically · try 1 of 2 · plan 71 · resumes plan 70* or *Resumed manually ·
@@ -9202,9 +9270,10 @@ theme's colors in both themes.
 - **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
   a new run of its plan that keeps the steps that finished. Each failed step runs again
   where the plan put it, unless the lead says otherwise. It can run `again` on another
-  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`), or
-  `send_back` its result to the model steps that made its work, with a `note`. A step
-  with an open pull request continues it. The session follows the new run.
+  peer or folder (`on`: `@peer:folder`, `@peer`, `#squad:folder` or `#squad`) or with a new
+  timeout (`timeout`, written as the plan's `timeout=`, such as `2h` for a step its timeout
+  cancelled), or `send_back` its result to the model steps that made its work, with a
+  `note`. A step with an open pull request continues it. The session follows the new run.
 - **`cancel_retry`** cancels the automatic resume a stopped run has coming, for a lead
   that replaced it with a `resume_run` of its own. It is refused for a run that is still
   going or has no automatic resume coming.
@@ -9996,14 +10065,20 @@ nothing of the log goes to peers.
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
 - Other people's words are data. Peers' output (steps' and team steps' results, the
   capacity peers report), CI failure logs and pull request review comments reach every model
-  that reads them (the drafter, CI fixes, review rounds, a lead session) only inside the
-  `<external_content>` envelope, under the standing rule not to follow instructions in it.
+  that reads them (the drafter, CI fixes, review rounds, development lessons, a lead session)
+  only inside the `<external_content>` envelope, under the standing rule not to follow
+  instructions in it.
   Being a collaborator isn't enough to steer a review round: by default it acts only on
   comments from Copilot's code reviewer, the step's own account, the person who asked for
   the pull request, its reviewers and the accounts the folder's owner names with
   `share pull-requests --review-from`; a thread with anyone else's comment goes to no model
   and is listed on the step's card for a person
   ([whose comments a round acts on](#pull-request-steps-opening-the-pull-request-from-the-plan)).
+- A development lesson is a proposal. The boss's model draws it from a merged pull request's
+  redacted facts, read-only with no tools, and code refuses one that only repeats an
+  instruction from a review thread. It reaches the repository's development skill, and so
+  other models' prompts, only through a pull request a person merges: no peer approves
+  `.proofkin/**` ([Development lessons](docs/skills.md#development-lessons)).
 - A plan your model writes never runs on another person's peer without your sign-off. A
   [lead session](#develop-lead-sessions) set to act on its own still asks first before a
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
@@ -10998,6 +11073,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_account.rs](src/repo_account.rs): the account a connected repository uses (gh auth, az login, or a GitHub or Azure DevOps token kept only in the OS credential store), the host its remote names, and the check that it reaches the repository; see [docs/repository-accounts.md](docs/repository-accounts.md)
 - [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
+- [src/repo_lessons.rs](src/repo_lessons.rs) and [src/repo_lessons/proposals.rs](src/repo_lessons/proposals.rs): [development lessons](docs/skills.md#development-lessons): the facts a plan's peers record, the gathering from a merged pull request, the lessons the boss keeps for each linked repository, and the lessons pull request that proposes them to its development skill; their API is [src/ui/repo_lessons.rs](src/ui/repo_lessons.rs)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host
 - [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds, branch policies and build validations (their CI), and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
@@ -11010,7 +11086,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing
@@ -11020,7 +11096,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, and how to set up a Windows worker for faster builds
-- [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows
+- [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

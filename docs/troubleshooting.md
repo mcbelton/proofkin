@@ -29,7 +29,7 @@ Read what the boss already knows before you change anything.
 
 | Where | What it tells you |
 | --- | --- |
-| The step's card under **Tasks** | Its status (**Running**, **Waiting**, done or failed) and its progress line, such as `attempt 2 of 3: running check test (3 of 4); fmt failed, clippy passed`. A waiting step says what it waits for; hover **Waiting** to see it. A pull request step folds its last round's report under **Last maintenance round**. |
+| The step's card under **Tasks** | Its status (**Running**, **Waiting**, done or failed) and its progress line, such as `attempt 2 of 3: running check test (3 of 4); fmt failed, clippy passed`. A waiting step says what it waits for; hover **Waiting** to see it. Once its task runs, a step with a `timeout=` says how much of its timeout it has used (`Timeout: ran 16 min of its 1 h`). A pull request step folds its last round's report under **Last maintenance round**. |
 | The feed's **Activity** view | What the agent did, in order, each line with its time: steps sent and ended, peers that came and went, resumes, merges, upgrades. The terminal prints the same lines. |
 | The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load` and `machine`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
@@ -73,6 +73,7 @@ name or number that changes.
 | `stopped: <boss> was gone for 60 s` | The requester dropped for longer than the task grace, so the worker stopped an ordinary task. | Reconnect; run the task again. `PROOFKIN_TASK_GRACE_SECS` changes the grace. |
 | `stopped: <boss> no longer waits for it` | The requester came back but didn't ask for its running plan step again within two minutes. | Resume the run. |
 | `cancelled by <name>` | Someone cancelled it. | Nothing; cancelled runs are never resumed by the boss. |
+| `cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 50 min` | The step's task ran longer than its `timeout=`. Only the time its task ran counts: not the time it waited at its peer before it started (for a free slot, its machine, a folder or its peer), nor paused time. The steps after it are skipped. | The boss doesn't resume it. If it needs more time, resume it with a new timeout: **New timeout** in **Resume…**, or `{"how": "again", "timeout": "2h"}` ([Resuming by hand](#resuming-by-hand)). Or split the step. |
 | `the model ran out of time` | The model's run hit its time limit (for Copilot, an hour of awake time) before it finished. Its next attempt goes on from its work. | If it happens on every attempt, split the step, give it more `attempts=`, or resume it on a faster peer (`--on STEP=@peer:folder`). |
 | `the model stopped before it finished` | The model's run ended early (its provider failed or stopped). | As above. If the last attempt stops, the step fails with `the model's run stopped: ...`, and the boss resumes it as a machine stop. |
 | `attempt 1 of 3: the model is working` | The first of the step's model attempts (`attempts=`, at most 5). | Wait. |
@@ -160,7 +161,9 @@ It never resumes on its own:
 Use **Resume…** on the run's card or evidence run, `POST /api/runs/{id}/resume`, or
 `proofkin runs resume <id> --profile boss` while the agent isn't running. You can run a
 failed step on another peer or folder (`--on STEP=@peer:folder`) or send its work back
-(`--send-back STEP --note "..."`).
+(`--send-back STEP --note "..."`). In **Resume…** or the API, a step its timeout cancelled
+can also run again with a new timeout (**New timeout**, or
+`{"how": "again", "timeout": "2h"}` for the step).
 
 A resume by hand takes over a pending automatic one: the boss's retry is dropped
 (`automatic resume of run <id> was turned off or taken over`).

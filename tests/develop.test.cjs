@@ -693,12 +693,16 @@ async function newToolCases() {
   await tick();
   assert.equal(card().querySelector("p").textContent, "Starts once issue #5 closes as completed.");
 
-  show(ask("a3", "resume_run", { run: "r7", steps: { build: { how: "again", on: "@zed" }, test: { how: "send_back" }, lint: { how: "again" } }, note: "Use the new fixture" }));
+  show(ask("a3", "resume_run", { run: "r7", steps: {
+    build: { how: "again", on: "@zed" }, test: { how: "send_back" }, lint: { how: "again" }, docs: { how: "again", timeout: "2h" },
+  }, note: "Use the new fixture" }));
   assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Resume a run");
   assert.deepEqual(card().querySelectorAll(".develop-resume-steps li").map((li) => li.textContent), [
     "build: run again on @zed",
     "test: its result goes back to the model steps that made its work, then it runs again",
     "lint: run again where the plan put it",
+    // A step its timeout cancelled may get more time (#1629).
+    "docs: run again where the plan put it, with timeout=2h",
   ]);
   assert.match(card().textContent, /Its note for the work sent back: Use the new fixture/);
 

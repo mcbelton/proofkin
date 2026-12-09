@@ -778,7 +778,9 @@ fn retrospective_prompt(facts: &Value, lessons: &[(String, String)]) -> String {
     ))
 }
 
-async fn pick_model(
+/// The boss's model for a question without tools: the provider's default model, at medium
+/// reasoning effort when it allows that, else at its default effort.
+pub(crate) async fn pick_model(
     executor: &dyn Executor,
     models: &Models,
     provider: Provider,
