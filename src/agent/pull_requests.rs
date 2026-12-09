@@ -303,6 +303,8 @@ impl Inner {
             let mut checked = ask.clone();
             checked.signoffs.retain(|s| s.checks_out(&id.to_string()));
             let left_out = ask.signoffs.len() - checked.signoffs.len();
+            // The labels it adds once it opens it, and those it can't add.
+            let (labels, mut unlabeled) = crate::pulls::labels_to_add(&checked);
             // Who asked, by the GitHub account they proved (#1204), and who did the work (#1208).
             let github = {
                 let live = self.trust.lock().unwrap();
@@ -362,6 +364,9 @@ impl Inner {
                 }
                 if !checked.reviewers.is_empty() {
                     text += &format!("- Asked to review: {}\n", checked.reviewers.join(", "));
+                }
+                if !labels.is_empty() {
+                    text += &format!("- Labels it adds: {}\n", labels.join(", "));
                 }
                 if !task.issues.is_empty() {
                     text += &format!("- It closes: {}\n", task.issues.join(", "));
@@ -442,6 +447,32 @@ impl Inner {
                         ..pull_request_progress(&opened, "is open")
                     },
                 );
+            }
+            // Its labels go on once, when it is opened, so that the workflows that run on them
+            // run before the merge; one an earlier try opened isn't labeled again.
+            let mut labeled = Vec::new();
+            if opened.existed {
+                unlabeled.clear();
+            } else if !labels.is_empty() {
+                self.send_progress(
+                    id,
+                    task_id,
+                    Progress::new(
+                        Phase::PullRequest,
+                        format!(
+                            "labeling pull request #{} with {}",
+                            opened.number,
+                            labels.join(", ")
+                        ),
+                    ),
+                );
+                match pulls.add_labels(&share.name, opened.number, &labels).await {
+                    Ok(()) => labeled = labels,
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        unlabeled.extend(labels.into_iter().map(|label| (label, why.clone())));
+                    }
+                }
             }
             // Reviewers are asked once, when it is opened: asking again would ask those who
             // reviewed it already to review it again.
@@ -544,6 +575,7 @@ impl Inner {
                 notes.iter().map(|n| format!("; {n}")).collect::<String>(),
                 crate::pulls::reviews_text(&reviews)
             );
+            output += &crate::pulls::labels_text(&labeled, &unlabeled);
             if let Some(record) = without_ci.as_ref().filter(|_| merged) {
                 output += &format!(
                     "\n\nThis repository has no CI: it merged on {}.",
@@ -650,6 +682,12 @@ impl Inner {
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
         // and by Run CI again (#1367).
         let asks = Arc::new(PullAsks::default());
+        // The round in progress where the step moved from, which goes on here (#1600).
+        if let Some(takeover) = &ask.takeover
+            && let Some(round) = &takeover.round
+        {
+            *asks.handed.lock().unwrap() = Some((takeover.from.clone(), (**round).clone()));
+        }
         self.served.lock().unwrap().pulls.insert(
             (*id, task_id),
             (opened.into(), Arc::clone(&retry_signal), Arc::clone(&asks)),
@@ -1162,7 +1200,10 @@ impl Inner {
                 && now.checks_pending_or_failed
                 && (rounds.can_fix_ci(&head) || ci_stalled)
             {
-                match pulls.failed_check(&share.name, opened.number, &head).await {
+                match pulls
+                    .failed_check(&share.name, opened.number, &head, &ask.labels)
+                    .await
+                {
                     // A particular failed check can need a person even while other checks run.
                     Ok(Some(_)) if ci_stalled && !retry_requested => ci_needs_person = true,
                     // GitHub hasn't reported the re-run yet: the wait for checks names it.
@@ -2138,6 +2179,21 @@ impl Inner {
             self.pull_progress(id, task_id, opened, &note);
         } else {
             let merged = Self::merge_pull_base(&repo, &creds, &mut wt, base).await?;
+            // It hands on its work if the step moves while it runs, and goes on with the work
+            // the peer it moved from handed on for it (#1600).
+            let threads_key = reviews::review_key(threads);
+            let handed = self
+                .carry_round(
+                    id,
+                    task_id,
+                    opened,
+                    round,
+                    &mut wt,
+                    &tip.commit,
+                    None,
+                    threads_key,
+                )
+                .await;
             let result = self
                 .run_pull_task(
                     id,
@@ -2150,6 +2206,7 @@ impl Inner {
                     signed,
                     retry,
                     pulls.maintenance_check_timeout(),
+                    handed,
                 )
                 .await
                 .map_err(WorkFailed::hold)?;

@@ -494,6 +494,7 @@ impl ReleasePeer {
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         })
         .await;
     }
@@ -5427,6 +5428,204 @@ async fn a_running_step_moves_to_another_peer_and_says_who_moved_it_from_where_a
     boss.agent.shutdown().await;
 }
 
+/// Holds each model run until its gate lets one through, noting each run as it starts and
+/// each one stopped before it ended: a step's attempts, one at a time (#1600).
+struct HeldRuns {
+    gate: Semaphore,
+    started: Mutex<Vec<String>>,
+    stopped: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for HeldRuns {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.started.lock().unwrap().push(task.prompt.clone());
+        let mut stop = NoteStop(&self.stopped, Some(task.prompt.clone()));
+        self.gate.acquire().await.unwrap().forget();
+        stop.1 = None;
+        Ok(Ran::new(format!("echo: {}", task.prompt), None))
+    }
+}
+
+/// A worker named `name` serving `profile`'s boss with folder `app`, whose check `gate` runs
+/// `command`, and `executor` its model.
+async fn gate_worker(
+    profile: &Profile,
+    name: &str,
+    executor: Arc<dyn Executor>,
+    command: &str,
+) -> (Agent, tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>) {
+    let mut config = AgentConfig::new(name, SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer_with(
+        "boss",
+        profile.identity().unwrap().public(),
+        Access::Full,
+    ));
+    config.executor = Some(executor);
+    let folder = profile.dir.join(format!("app-{name}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    config
+        .shares
+        .add_with(
+            "app",
+            &folder,
+            Access::Full,
+            [("gate".into(), command.into())].into(),
+            false,
+        )
+        .unwrap();
+    Agent::bind(config).await.unwrap()
+}
+
+/// Waits until plan step `step`, as `page`'s state has it, is as `done` says (`what`): it then.
+async fn until_step(
+    page: &ChatPage,
+    step: &str,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let waited = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let task = state["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().rfind(|t| t["step"] == step))
+                .cloned();
+            if let Some(task) = task.filter(|task| done(task)) {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    waited.unwrap_or_else(|_| panic!("timed out waiting until {what}"))
+}
+
+/// Issue #1600: Move to… on a running step once its attempt ends (`"when": "attempt_end"`)
+/// leaves it on its peer while that attempt runs, its card saying where it goes then. Once the
+/// attempt has ended (its check failed, and its next attempt began), its peer stops it and it
+/// runs on the peer picked, its card saying who moved it, from where and why. Move to… gets
+/// how far it got (`GET`), and the move asked for.
+#[tokio::test]
+async fn a_step_moved_once_its_attempt_ends_runs_on_until_then_and_moves_after() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let held = Arc::new(HeldRuns {
+        gate: Semaphore::new(0),
+        started: Mutex::default(),
+        stopped: Mutex::default(),
+    });
+    let (worker, _worker_events) = gate_worker(&profile, "worker", held.clone(), "exit 1").await;
+    let second = Arc::new(Gated {
+        gates: Default::default(),
+        started: Default::default(),
+        ended: Default::default(),
+        stopped: Default::default(),
+    });
+    let (worker2, _second_events) =
+        gate_worker(&profile, "worker2", second.clone(), "exit 0").await;
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &worker).await;
+    connect_resume_worker(&page, "worker2", &worker2).await;
+    let text = "retro: off\nbuild @worker:app verify=gate attempts=2 build it";
+    let started = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    until_step(
+        &page,
+        "build",
+        "its first attempt runs on worker",
+        |build| build["progress"]["phase"] == "running" && build["progress"]["attempt"] == 1,
+    )
+    .await;
+    let path = format!("/api/plans/{plan}/steps/build/move");
+    let so_far = page.call("GET", &path, None).await;
+    assert_eq!(so_far.status, 200, "{}", so_far.body);
+    let so_far = so_far.json();
+    assert_eq!(
+        (&so_far["peer"], &so_far["progress"], &so_far["when"]),
+        (
+            &json!("worker"),
+            &json!("attempt 1 of 2"),
+            &json!(["now", "attempt_end"])
+        )
+    );
+
+    let why = "worker is overloaded";
+    let ask = json!({ "to": "@worker2", "why": why, "when": "attempt_end" });
+    let moved = page.call("POST", &path, Some(ask)).await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    assert_eq!(
+        moved.json()["message"],
+        format!(
+            "Moving step build of plan {plan} from worker to @worker2 once attempt 1 of 2 ends: \
+             worker goes on with it until then, and it doesn't move if that finishes the step."
+        )
+    );
+    // It goes on on worker while that attempt runs, its card saying where it goes then.
+    let note = "moves to @worker2 once attempt 1 of 2 ends (moved by you)";
+    let build = until_step(&page, "build", "its card says where it goes", |build| {
+        build["progress"]["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with(note))
+    })
+    .await;
+    assert_eq!(
+        (&build["status"], &build["target"]),
+        (&json!("running"), &json!("worker:app"))
+    );
+    let so_far = page.call("GET", &path, None).await.json();
+    assert_eq!(so_far["moving_to"], "@worker2");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        held.stopped.lock().unwrap().is_empty(),
+        "its attempt goes on"
+    );
+    assert!(
+        second.started.lock().unwrap().is_empty(),
+        "not on worker2 yet"
+    );
+
+    // Its attempt ends, its check failing: worker stops the step as its next attempt begins,
+    // and it runs on worker2.
+    held.gate.add_permits(1);
+    let build = until_step(&page, "build", "it is done on worker2", |build| {
+        build["status"] == "done"
+    })
+    .await;
+    assert!(
+        build["target"].as_str().unwrap().starts_with("worker2"),
+        "{build:#}"
+    );
+    let said = format!("moved by you from worker: {why}");
+    assert!(
+        build["note"].as_str().unwrap_or_default().contains(&said),
+        "{build:#}"
+    );
+    wait_until("worker stopped its second attempt", || {
+        held.stopped.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(
+        held.started.lock().unwrap().len(),
+        2,
+        "two attempts on worker"
+    );
+    assert_eq!(last_lines(&second.ended), ["build it"]);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+    worker2.shutdown().await;
+}
+
 impl PauseRig {
     /// Waits until worker stopped the model of each step whose prompt is in `prompts`.
     async fn until_stopped(&self, prompts: &[&str]) {
@@ -7190,6 +7389,28 @@ fn a_plans_and_a_peers_cards_move_their_steps() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the group move card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1600: the Move dialog for a running step asks the boss how far it got and says so
+/// (its attempt or a pull request step's round, the model's tool calls and edits, the check it
+/// runs), what moving it now drops (a review or CI-fix round's uncommitted changes go with it,
+/// a conflict round's don't) and what waiting does; its primary button moves it when its
+/// attempt (or round) ends, beside Move now, and between rounds it only moves now. A refusal
+/// shows in the server's words, and an answer for a dialog opened since is dropped
+/// (tests/move_so_far.test.cjs, run in node).
+#[test]
+fn the_move_dialog_says_how_far_a_running_step_got_and_moves_it_now_or_when_its_attempt_ends() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/move_so_far.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Move dialog tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -17374,6 +17595,25 @@ fn a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// #1600: a peer's GitHub check that failed for a moment (a TLS handshake timeout, no answer)
+/// says on its warning chip when its agent checks again by itself, and asks for no proofkin
+/// doctor, which a sign-in or permission refusal beside it still asks for, for that folder only;
+/// a time gone by says it checks again now (tests/peer-github-again.test.cjs, run in node).
+#[test]
+fn a_peers_github_check_that_failed_for_a_moment_says_when_its_agent_checks_again() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-github-again.test.cjs"))
+        .output()
+        .expect("node must be installed to run the peer GitHub tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Machine limits dialog shows the limits a controlled peer reports exactly, sends them
 /// back with each empty field at its default, and names a field that is wrong (a ceiling
 /// outside 1 to 100%, a budget under one task) without sending anything
@@ -27033,6 +27273,65 @@ fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_sta
 fn an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it() {
     let cases =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_new_repo.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// New from an idea's Peer or squad offers the connected peers that run coding tasks and the
+/// squads with such a member, marking paused and offline ones and never picking one of them by
+/// default; it leaves out Microsoft 365 workers (m365-reader, ux-m365), peers that run no tasks
+/// or share nothing they may edit, and squads of only those. Reviewers come only from the
+/// existing squads that can review (qa only when it exists), and with none, the field says how
+/// to make one and Start refuses inline (tests/idea_peers.test.cjs, run in node).
+#[test]
+fn an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_peers.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1688: New from an idea says why a choice can't work next to its field as soon as it is
+/// made, in the agent's words (`POST /api/ideas/check`): a folder you may only read, a squad
+/// with no connected member that can do the work, a reviewers squad that no longer exists, a
+/// worker that can't have the new repository, and checks the place doesn't offer. Start runs
+/// the same check and stops on what blocks before asking for anything; checks don't block. A
+/// check's answer that comes after a later one is dropped (tests/idea_check.test.cjs, run in
+/// node).
+#[test]
+fn an_ideas_impossible_choice_is_flagged_before_start() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_check.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1688: New from an idea's Next previews the three stages before anything runs: each stage's
+/// plans and their steps, where each step runs and its checks, its model runs and about how
+/// long it takes where recent runs show it (`POST /api/ideas/preview` only: no flow, run or
+/// repository is asked for). The first stage's plan is edited there and checked like any other
+/// plan; Start stops on its errors, sends it as edited, and Back keeps the edit while the
+/// choices give the same plan (tests/idea_preview.test.cjs, run in node).
+#[test]
+fn an_ideas_stages_and_plans_are_previewed_before_anything_runs() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_preview.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()

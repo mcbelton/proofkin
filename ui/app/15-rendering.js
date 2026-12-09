@@ -1031,15 +1031,28 @@ function peerToolchainWarnings(p) {
 
 /** A warning chip for each of a peer's folders whose GitHub repository refuses its account,
  * as its agent last asked GitHub: SAML single sign-on, an IP allow list or conditional access,
- * the enterprise boundary or no write access, each saying what to do. Null when there is none. */
+ * the enterprise boundary or no write access, each saying what to do. A check that failed for a
+ * moment (GitHub, or the network to it) says when its agent checks again by itself instead of
+ * asking for proofkin doctor (#1600). Null when there is none. */
 function peerGithubWarnings(p) {
   const warnings = p.github_warnings ?? [];
   if (!warnings.length) return null;
+  const refused = warnings.filter((w) => w.again_at_ms == null);
+  const where = refused.length === warnings.length ? "there" : `in ${refused.map((w) => w.share).join(", ")}`;
   return el("span", { class: "peer-github" },
     el("span", { class: "machine-warnings" },
-      warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
-    el("span", { class: "muted small",
-      text: "Its pushes and pull requests there fail until this is fixed. On its machine, proofkin doctor --profile <its profile> checks again." }));
+      warnings.map((w) => el("span", { class: "badge warn", text: githubWarningText(w) }))),
+    el("span", { class: "muted small", text: refused.length
+      ? `Its pushes and pull requests ${where} fail until this is fixed. On its machine, proofkin doctor --profile <its profile> checks again.`
+      : "GitHub, or the network to it, failed for a moment: its agent checks again by itself. If it keeps failing, check that machine's network and GitHub's status." }));
+}
+
+/** A peer's GitHub warning `w` in words: its folder and what GitHub said, and, after a failure
+ * that passes in a moment, when its agent checks again (`again_at_ms`, by its clock), #1600. */
+function githubWarningText(w) {
+  const text = `${w.share}: ${w.text}`;
+  if (w.again_at_ms == null) return text;
+  return w.again_at_ms > Date.now() ? `${text}; checking again at ${stamp(w.again_at_ms)}` : `${text}; checking again now`;
 }
 
 /** The peer whose machine limits the dialog edits, and the button that opened it. */

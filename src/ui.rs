@@ -51,6 +51,8 @@ mod factory;
 mod github;
 mod github_sign_in;
 pub mod hosts;
+mod idea_check;
+mod idea_preview;
 mod ideas;
 mod images;
 mod invites;
@@ -110,7 +112,7 @@ use plan_controls::{
     merge_freeze_setting, merge_pull_request, move_peer_steps_route, move_plan_steps_route,
     move_step_route, moved_target, pause_plan, pause_plan_route, pause_step_route,
     pull_request_approvals, release_pull_request, release_step_route, resume_plan_route,
-    resume_step_route, show_moves, show_pauses, stop_waiting_route,
+    resume_step_route, show_moves, show_pauses, step_so_far_route, stop_waiting_route,
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
@@ -936,7 +938,8 @@ impl Shared {
                     })
                     .collect();
                 // Its folders whose repository GitHub refuses its account (SSO, IP allow
-                // list, enterprise boundary, no write access), in its words (#1205).
+                // list, enterprise boundary, no write access), in its words (#1205); after a
+                // failure that passes in a moment, when its agent asks GitHub again (#1600).
                 let github_warnings: Vec<Value> = p
                     .shares
                     .iter()
@@ -946,6 +949,7 @@ impl Shared {
                             "share": s.name,
                             "text": check.warning()?,
                             "policy": check.policy,
+                            "again_at_ms": check.again_at_ms,
                         }))
                     })
                     .collect();
@@ -1883,6 +1887,11 @@ async fn start_inner(
             "/api/ideas",
             get(ideas::list).post(ideas::create).layer(message_limit()),
         )
+        .route("/api/ideas/check", post(idea_check::route))
+        .route(
+            "/api/ideas/preview",
+            post(idea_preview::route).layer(message_limit()),
+        )
         .route("/api/ideas/{id}", get(ideas::get))
         .route("/api/ideas/{id}/images/{at}", get(plan_images::idea_image))
         .route("/api/ideas/{id}/pause", post(ideas::pause))
@@ -1963,7 +1972,10 @@ async fn start_inner(
             post(add_wait_route).delete(stop_waiting_route),
         )
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
-        .route("/api/plans/{id}/steps/{step}/move", post(move_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/move",
+            get(step_so_far_route).post(move_step_route),
+        )
         .route(
             "/api/plans/{id}/steps/{step}/resume",
             post(resume_step_route),

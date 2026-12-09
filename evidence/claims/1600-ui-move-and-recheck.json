@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "UI-MOVE-DIALOG-SO-FAR-1600",
+      "area": "ui",
+      "claim": "The web UI's Move dialog for a running plan step says how far it got and what moving it now costs (issue #1600). It asks the boss (GET /api/plans/ID/steps/STEP/move) and shows, in the boss's words, the attempt its model is on or a pull request step's round, the model's tool calls and edits in it and the check it runs; then what Move now drops: a step's attempt and the edits it hasn't committed (it starts over where it moves), a review or CI-fix round going on where it moves from what it changed and hadn't committed, a conflict round's changes dropped, and nothing between rounds; and what waiting does. While a round runs, or an attempt another may follow, its primary button is Move when this attempt ends (Move when this round ends for a pull request step), which sends \"when\": \"attempt_end\", beside Move now; on a step's last attempt, which ends it (saying so), and between rounds it only moves now. It says it asks while it does and moves nothing until it knows, shows a refusal in the server's words keeping what was typed (the step can still move now), and drops an answer for a dialog opened or closed since. Its intro for a pull request step, and for a plan's or a peer's steps, says a review or CI-fix round's uncommitted changes go with the step.",
+      "tests": [
+        "ui::the_move_dialog_says_how_far_a_running_step_got_and_moves_it_now_or_when_its_attempt_ends",
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first",
+        "ui::a_plans_and_a_peers_cards_move_their_steps"
+      ]
+    },
+    {
+      "id": "UI-PEER-GITHUB-CHECK-AGAIN-1600",
+      "area": "ui",
+      "claim": "On the boss's Peers list, a peer's GitHub check that failed for a moment (GitHub, or the network to it: a TLS handshake timeout, no answer), which its agent makes again by itself, says on its folder's warning chip when it checks again (checking again at <time>, from again_at_ms; checking again now once that time has gone by) instead of asking for proofkin doctor (issue #1600). A check GitHub refused for signing in or a permission still asks for proofkin doctor, naming only those folders when both kinds show.",
+      "tests": [
+        "ui::a_peers_github_check_that_failed_for_a_moment_says_when_its_agent_checks_again",
+        "ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip"
+      ]
+    }
+  ]
+}

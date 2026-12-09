@@ -212,9 +212,23 @@ confirm.
     which must be able to read it. The worker shares the folder with you at once, at the
     access its allowlist gives you, and the spec starts. If the worker can't clone it, the
     repository stays on GitHub, and you're told how to link it on the worker's agent.
+  - **A squad** (picked in the dialog, or with `proofkin idea new --peer '#devboxes'
+    --new-repo NAME`) gets it on each member that can have it, so the squad's steps run
+    there.
 
-  In a terminal, `proofkin idea new --new-repo NAME --peer builder` makes it on a digital
-  worker only. See [From an idea](../README.md#from-an-idea).
+  As soon as you pick something that can't work, such as a worker that can't have the new
+  repository or a reviewers squad that no longer exists, the dialog says why next to it,
+  and Next and Start stop there.
+
+  **Next** previews the three stages before anything runs: each stage's plans and their
+  steps, where each runs and its checks, its model runs and, once recent flows show it,
+  about how long it takes. You can edit the first stage's plan there; it is checked like any
+  other plan, and **Start** runs it as you left it.
+
+  In a terminal, `proofkin idea new --new-repo NAME --peer builder` does the same on any
+  worker or squad. [From an idea](from-an-idea.md) walks through the whole flow, from the
+  problem to each stage's pull request and approval; see also
+  [From an idea](../README.md#from-an-idea) in the README.
 
 ## Other ways to start
 

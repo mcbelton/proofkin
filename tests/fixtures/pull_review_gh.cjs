@@ -242,6 +242,19 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
 }
+// The labels a pull request step adds to the pull request it opened (#1646), with the account
+// of the step's agent: GitHub answers with the labels the pull request has.
+if (args.includes("repos/acme/app/issues/7/labels")) {
+  assert.ok(!boss, "the step's agent labels the pull request it opened");
+  assert.ok(prior.some((call) => call.op === "OpenPullRequest"));
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const { labels, ...rest } = JSON.parse(fs.readFileSync(0, "utf8"));
+  assert.deepEqual(rest, {});
+  record({ op: "AddLabels", variables: { number: 7, labels } });
+  console.log(JSON.stringify(labels.map((name, i) => ({ id: i + 1, name, color: "ededed" }))));
+  process.exit(0);
+}
 if (args.at(-1) === "repos/acme/app/pulls/7") {
   assert.ok(boss, "only the boss reads the diff for a delegated review");
   assert.deepEqual(args, ["api", "--hostname", "github.com", "--header",
@@ -327,11 +340,15 @@ if (stuckEndpoint) {
 }
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
+// The boss lists them too, to tell which workflow each check run on a head is from (#1646).
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
 const runsMatch = runsEndpoint.match(
   /^repos[/]acme[/]app[/]actions[/]runs(?:[?](.*)|[/](\d+)(?:[/](cancel|rerun-failed-jobs))?)$/);
 if (runsMatch) {
-  assert.equal(process.env.GH_TOKEN, "fake-token", "the worker cancels with its own credentials");
+  const listing = Boolean(runsMatch[1]);
+  if (!listing) {
+    assert.equal(process.env.GH_TOKEN, "fake-token", "the worker cancels with its own credentials");
+  }
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const cancelled = (id) => prior.some((c) => c.op === "CancelRun" && c.variables.id === id);
@@ -362,7 +379,7 @@ if (runsMatch) {
   const query = new URLSearchParams(runsMatch[1]);
   assert.equal(query.get("event"), "pull_request");
   const sha = query.get("head_sha");
-  record({ op: "ListRuns", variables: { head: sha } });
+  record({ op: boss ? "BossListRuns" : "ListRuns", variables: { head: sha } });
   const runs = (state.runs ?? []).filter((r) => r.head_sha === sha && r.event === query.get("event"))
     .map((r) => cancelled(r.id) ? { ...r, status: "completed", conclusion: "cancelled" } : r);
   console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
@@ -371,11 +388,13 @@ if (runsMatch) {
 // The merge queue's batches (#1174): the boss reads a branch's head, creates
 // `proofkin/queue/<n>` from main, merges ready heads into it, and deletes it once done; it
 // reads the workflows `state.workflows` gives (file name -> YAML) to see whether CI runs on it.
-// The step's agent lists them too, to see whether the repository has CI at all (#1153).
+// The step's agent lists them too, to see whether the repository has CI at all (#1153), and
+// reads them for the workflows its labels start (#1646).
 const repoEndpoint = args.find((arg) => /^repos[/]acme[/]app[/](git[/]|merges$|contents[/])/.test(arg));
 if (repoEndpoint) {
   const listing = repoEndpoint === "repos/acme/app/contents/.github/workflows";
-  assert.ok(boss || listing, "only the boss builds batches");
+  const workflow = repoEndpoint.startsWith("repos/acme/app/contents/.github/workflows/");
+  assert.ok(boss || listing || workflow, "only the boss builds batches");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   const method = args[args.indexOf("--method") + 1];
   const reply = (body) => {
@@ -678,6 +697,15 @@ switch (op) {
     const conclusion = rollup === "PENDING" ? null : rollup;
     data({ repository: { object: { statusCheckRollup: { state: rollup,
       contexts: { nodes: [{ name: "ci", conclusion }] } } } } });
+    break;
+  }
+  // The labels pull request #7 has (#1646): those its step added, and `state.labels`.
+  case "PullRequestLabels": {
+    assert.equal(variables.number, 7);
+    assert.ok(query.includes("labels(first: 100) { nodes { name } }"));
+    const added = prior.filter((c) => c.op === "AddLabels").flatMap((c) => c.variables.labels);
+    const labels = [...new Set([...added, ...(state.labels ?? [])])];
+    data({ repository: { pullRequest: { labels: { nodes: labels.map((name) => ({ name })) } } } });
     break;
   }
   default:

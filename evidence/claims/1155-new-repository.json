@@ -16,7 +16,7 @@
     {
       "id": "NEW-REPO-IDEA-1155",
       "area": "plans",
-      "claim": "New from an idea (#1047) can choose a repository made by New repository: the owner picks its starter, visibility and owner, confirms them, and the repository is made from the starter and linked with its checks (and the flow's test and lint checks) as a folder of the digital worker that runs the flow, which the owner may then use with full access. A folder the worker already shares, a peer that isn't a digital worker of the profile, and a new repository the owner didn't confirm are refused (issue #1155).",
+      "claim": "New from an idea (#1047) can choose a repository made by New repository: the owner picks its starter, visibility and owner, confirms them, and the repository is made from the starter and linked with its checks (and the flow's test and lint checks) as a folder of the digital worker that runs the flow, which the owner may then use with full access. A folder the worker already shares and a new repository the owner didn't confirm are refused, and making one for a digital worker refuses a name that isn't one of the profile's (other workers and squads get theirs as NEW-REPO-ON-ANY-WORKER-OR-SQUAD says) (issue #1155).",
       "tests": [
         "new_repo::the_idea_flow_can_choose_a_repository_made_for_a_digital_worker",
         "new_repo::nothing_is_made_through_the_web_ui_before_the_owner_confirms"

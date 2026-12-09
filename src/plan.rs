@@ -47,8 +47,9 @@
 //! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
 //!
 //! A repository keeps its plan conventions with its code (see [`conventions`]): the plan
-//! drafter applies them to the plans it drafts for the repository's folders, and the plan
-//! check warns where a plan departs from them.
+//! drafter applies them to the plans it drafts for the repository's folders, the plan check
+//! warns where a plan departs from them, and the boss gives its folders' pull request steps
+//! the labels they name (`pr_labels:`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -94,8 +95,8 @@ pub mod waits;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_repo};
 pub use controls::{
-    HoldTold, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses, StepMoved,
-    StepStopped, freeze_merges, move_refusal, parse_move_target,
+    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses,
+    StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
 };
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
@@ -390,6 +391,11 @@ pub struct Step {
     /// Open the pull request as a draft (`draft=on`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
+    /// The labels a pull request step adds to the pull request it opens (`labels=windows`), so
+    /// that a workflow that runs on a label runs before the merge. The plan conventions of its
+    /// folder's repository add theirs (`pr_labels:`, see [`conventions::Linked::pr_labels`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// Leave merging this pull request to the owner (`merge=owner`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
@@ -464,6 +470,22 @@ pub const MAX_CHANGE_ROUNDS: u32 = 5;
 
 /// The most reviewers a pull request step names.
 pub const MAX_REVIEWERS: usize = 10;
+
+/// The most labels a pull request step adds, and plan conventions give (`pr_labels:`).
+pub const MAX_LABELS: usize = 10;
+
+/// The longest label name GitHub takes.
+const MAX_LABEL_CHARS: usize = 50;
+
+/// Whether `name` can be a label a pull request step adds (see [`Step::labels`]): at most 50
+/// characters, as GitHub takes them, with no comma (a list separates names with them), no
+/// control character, and no space at either end.
+pub fn label_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_LABEL_CHARS
+        && name.trim() == name
+        && !name.chars().any(|c| c == ',' || c.is_control())
+}
 
 pub use crate::workiq::context::WORKIQ_SOURCES;
 
@@ -2447,6 +2469,7 @@ mod tests {
             stopped: None,
             model: None,
             usage: None,
+            round: None,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::wait;
 use proofkin::audit::{AuditLog, Outcome};
+use proofkin::github_policy::{GhAnswer, GithubPolicy, RepoCheck, RepoProbe, check_repo};
 use proofkin::keys::{self, KeySuccessor, Revocation};
 use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
@@ -3631,6 +3632,211 @@ async fn peers_learn_a_cargo_folders_toolchain_without_its_paths() {
     wait_until(|| share("app").toolchain.is_none()).await;
 }
 
+/// A GitHub the network to a worker dropped on (#1600): until it is back, the GitHub CLI's
+/// call for `acme/app` fails with a TLS handshake timeout, as it did then; once back, the
+/// worker's account can push there. It refuses the account's token for `acme/lib`, which
+/// only a person signing in again mends. It counts the checks of each.
+#[derive(Default)]
+struct FlakyGithub {
+    back: AtomicBool,
+    asked: Mutex<std::collections::BTreeMap<String, usize>>,
+}
+
+impl FlakyGithub {
+    fn asked(&self, slug: &str) -> usize {
+        self.asked.lock().unwrap().get(slug).copied().unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl RepoProbe for FlakyGithub {
+    async fn get_repo(&self, _host: &str, slug: &str) -> anyhow::Result<GhAnswer> {
+        let answered = |status: &str, body: serde_json::Value, said: &str| GhAnswer {
+            success: said.is_empty(),
+            stdout: format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{body}"),
+            stderr: said.to_owned(),
+        };
+        let answer = if slug == "acme/lib" {
+            answered(
+                "401 Unauthorized",
+                serde_json::json!({ "message": "Bad credentials" }),
+                "gh: Bad credentials (HTTP 401)\n",
+            )
+        } else if self.back.load(Ordering::SeqCst) {
+            answered(
+                "200 OK",
+                serde_json::json!({ "private": true, "permissions": { "push": true } }),
+                "",
+            )
+        } else {
+            GhAnswer {
+                success: false,
+                stdout: String::new(),
+                stderr: format!(
+                    "Get \"https://api.github.com/repos/{slug}\": net/http: TLS handshake timeout\n"
+                ),
+            }
+        };
+        // Counted once its answer is settled: what a test changes after it sees the count
+        // changes only later answers.
+        *self
+            .asked
+            .lock()
+            .unwrap()
+            .entry(slug.to_owned())
+            .or_default() += 1;
+        Ok(answer)
+    }
+}
+
+#[async_trait]
+impl GithubPolicy for FlakyGithub {
+    async fn check(&self, repo: &proofkin::github::Repo) -> RepoCheck {
+        check_repo(self, "mona", repo).await
+    }
+}
+
+/// A worker sharing folders `app` and `lib` in `dir`, its clones of `acme/app` and
+/// `acme/lib`, with a boss, both started and not connected. It asks `github` about them, and
+/// again `recheck` after a check that failed for a moment.
+async fn github_checked(
+    dir: &Path,
+    github: Arc<FlakyGithub>,
+    recheck: Duration,
+) -> [(Agent, UnboundedReceiver<Event>); 2] {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let mut repos = Vec::new();
+    for name in ["app", "lib"] {
+        std::fs::create_dir(dir.join(name)).unwrap();
+        let share = worker
+            .shares
+            .add(name, &dir.join(name), Access::Full)
+            .unwrap();
+        repos.push(proofkin::github::Repo {
+            name: name.into(),
+            slug: format!("acme/{name}"),
+            host: "github.com".into(),
+            path: share.path.clone(),
+            branch: "main".into(),
+        });
+    }
+    let repos_path = dir.join("repos.json");
+    proofkin::github::RepoStore { repos }
+        .save(&repos_path)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app", "lib"]);
+    let worker = worker
+        .start_with(|config| {
+            config.repos_path = Some(repos_path);
+            config.github_policy = Some(github);
+            config.github_recheck = recheck;
+        })
+        .await;
+    [worker, boss.start().await]
+}
+
+/// What `boss` last heard from its peer of folder `name`'s GitHub check.
+fn github_check(boss: &Agent, name: &str) -> Option<RepoCheck> {
+    let peer = boss.peers().into_iter().next()?;
+    peer.shares
+        .into_iter()
+        .find(|s| s.name == name)?
+        .github_check
+}
+
+/// #1600: a folder's GitHub check that failed with a TLS handshake timeout, as the network to
+/// GitHub dropped, says when its agent checks again, and the agent checks again by itself
+/// until GitHub answers, with no `proofkin doctor`: its peers then see the check pass, and it
+/// stops checking every few minutes. A check GitHub refused for signing in isn't made again
+/// by itself: it waits for a person.
+#[tokio::test]
+async fn a_github_check_that_failed_with_a_tls_handshake_timeout_checks_again_by_itself_and_passes()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let github = Arc::new(FlakyGithub::default());
+    let recheck = Duration::from_millis(200);
+    let started_ms = proofkin::check_history::now_ms();
+    let [(worker, _we), (boss, _be)] = github_checked(dir.path(), github.clone(), recheck).await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&worker, 1).await;
+    wait_until(|| {
+        github_check(&boss, "app").is_some_and(|check| !check.ok)
+            && github_check(&boss, "lib").is_some()
+    })
+    .await;
+
+    let app = github_check(&boss, "app").unwrap();
+    assert_eq!(
+        app.said,
+        "GitHub answered: Get \"https://api.github.com/repos/acme/app\": net/http: TLS \
+         handshake timeout"
+    );
+    let again = app.again_at_ms.expect("it says when it checks again");
+    let soon = proofkin::check_history::now_ms() + recheck.as_millis() as u64;
+    assert!(started_ms < again && again <= soon, "{app:?}");
+    let lib = github_check(&boss, "lib").unwrap();
+    assert!(!lib.ok && lib.said.contains("sign in again"), "{lib:?}");
+    assert_eq!(lib.again_at_ms, None, "{lib:?}");
+
+    // While GitHub doesn't answer, it checks app again by itself: twice more, so the check
+    // the boss's connection brought forward is done too.
+    let failed = github.asked("acme/app");
+    wait_until(|| github.asked("acme/app") >= failed + 2).await;
+    // Then GitHub answers again: its next check passes, and the boss sees it pass.
+    github.back.store(true, Ordering::SeqCst);
+    wait_until(|| github_check(&boss, "app").is_some_and(|check| check.ok)).await;
+    assert_eq!(github_check(&boss, "app").unwrap().again_at_ms, None);
+
+    // Passed, app isn't checked every few minutes any more; lib was never checked again.
+    let passed = github.asked("acme/app");
+    tokio::time::sleep(recheck * 5).await;
+    assert_eq!(github.asked("acme/app"), passed);
+    assert_eq!(github.asked("acme/lib"), 1);
+    assert_eq!(github_check(&boss, "lib"), Some(lib));
+}
+
+/// #1600: a folder's GitHub check that failed for a moment is made again as soon as its agent
+/// connects to a peer again, as the network may be back, long before its few minutes are up.
+/// A check GitHub refused for signing in isn't.
+#[tokio::test]
+async fn a_github_check_that_failed_for_a_moment_checks_again_when_its_agent_reconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let github = Arc::new(FlakyGithub::default());
+    let hour = Duration::from_secs(3600);
+    let [(worker, _we), (boss, _be)] = github_checked(dir.path(), github.clone(), hour).await;
+    wait_until(|| github.asked("acme/app") >= 1 && github.asked("acme/lib") >= 1).await;
+
+    // A peer connects while GitHub is still out of reach: the worker checks app again, in
+    // vain, and says it checks again in an hour.
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| github.asked("acme/app") >= 2).await;
+    wait_until(|| github_check(&boss, "app").is_some()).await;
+    let app = github_check(&boss, "app").unwrap();
+    let half_an_hour = proofkin::check_history::now_ms() + 30 * 60 * 1000;
+    assert!(
+        !app.ok && app.again_at_ms.is_some_and(|again| again > half_an_hour),
+        "{app:?}"
+    );
+
+    // GitHub is back, and the peers leave and rejoin: the worker checks app again at once.
+    github.back.store(true, Ordering::SeqCst);
+    assert!(boss.disconnect(worker.id()));
+    wait_for_peers(&boss, 0).await;
+    wait_for_peers(&worker, 0).await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_until(|| github_check(&boss, "app").is_some_and(|check| check.ok)).await;
+    assert_eq!(github.asked("acme/app"), 3);
+    assert_eq!(
+        github.asked("acme/lib"),
+        1,
+        "a sign-in failure waits for a person"
+    );
+    let lib = github_check(&boss, "lib").unwrap();
+    assert!(!lib.ok && lib.again_at_ms.is_none(), "{lib:?}");
+}
+
 #[tokio::test]
 async fn peers_see_a_digital_workers_owner_and_role() {
     let mut helper = Node::new("helper").serving(vec![Provider::Copilot]);
@@ -4796,6 +5002,7 @@ async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_
         ci_off: false,
         ci_cancel_off: false,
         draft: false,
+        labels: Vec::new(),
         retry_profile: None,
         takeover: None,
         boss_merges: false,
@@ -6300,6 +6507,434 @@ impl FakePulls {
     }
 }
 
+/// The title of the spec package [`SpecModel`] writes.
+const SPEC_TITLE: &str = "Wishlist";
+
+/// The model steps of the spec and design playbooks, by the words their own task starts with.
+const IDEA_STEPS: [(&str, &str); 5] = [
+    ("spec", "Write the spec for this feature"),
+    ("api", "Design the REST API contract"),
+    ("ux", "Build the clickable UX prototype"),
+    ("trace", "Add a claim for every acceptance criterion"),
+    ("arch", "Design the architecture of this feature"),
+];
+
+/// A fake model for a flow from an idea (#1688): each step of the spec playbook writes its
+/// part of a starter spec package (see [`proofkin::spec::starter`]), so the step's built-in
+/// checks pass; the design playbook's first step is noted, then held. It notes each step it
+/// is asked to do.
+#[derive(Default)]
+struct SpecModel {
+    asked: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl Executor for SpecModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        // A step's own task comes last in its prompt, after its skills and earlier results.
+        let Some(step) = IDEA_STEPS
+            .iter()
+            .filter_map(|(id, words)| task.prompt.rfind(*words).map(|at| (at, *id)))
+            .max()
+            .map(|(_, id)| id)
+        else {
+            anyhow::bail!("the fake model has no answer for: {}", task.prompt);
+        };
+        self.asked.lock().unwrap().push(step);
+        let file = match step {
+            "spec" => "spec/SPEC.md",
+            "api" => "spec/openapi.json",
+            "ux" => "prototype/index.html",
+            "trace" => {
+                proofkin::spec::init(&ctx.workspace, SPEC_TITLE, true)?;
+                return Ok(Ran::new(
+                    "added a claim for each acceptance criterion",
+                    None,
+                ));
+            }
+            _ => return std::future::pending().await,
+        };
+        let (_, text) = proofkin::spec::starter(SPEC_TITLE)
+            .into_iter()
+            .find(|(path, _)| *path == file)
+            .expect("the starter has the file");
+        let path = ctx.workspace.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+        Ok(Ran::new(format!("wrote {file}"), None))
+    }
+}
+
+/// The owner's web UI, for a test to call its API as the page does.
+struct Page {
+    port: u16,
+    token: String,
+}
+
+impl Page {
+    /// The page at `url`, as `proofkin ui` gives it (`http://127.0.0.1:PORT/#t=TOKEN`).
+    fn at(url: &str) -> Self {
+        let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        Self {
+            port: port.parse().unwrap(),
+            token: token.to_owned(),
+        }
+    }
+
+    /// `method path` with `body`: its status and answer.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let port = self.port;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+             Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            self.token,
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("an HTTP response");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Flow `id` as its page shows it. A stage that failed or was rejected fails the test.
+    async fn idea(&self, id: &str) -> serde_json::Value {
+        let (status, answer) = self.call("GET", &format!("/api/ideas/{id}"), None).await;
+        assert_eq!(status, 200, "{answer}");
+        let idea = answer["idea"].clone();
+        if idea["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["status"] == "failed" || s["status"] == "rejected")
+        {
+            panic!("{}", self.stuck(id, "a stage failed").await);
+        }
+        idea
+    }
+
+    /// Why the test fails: `what`. Says where flow `id` and its plans' steps are.
+    async fn stuck(&self, id: &str, what: &str) -> String {
+        let (_, idea) = self.call("GET", &format!("/api/ideas/{id}"), None).await;
+        let (_, state) = self.call("GET", "/api/state", None).await;
+        let steps: Vec<String> = state["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| !t["plan"].is_null())
+            .map(|t| {
+                format!(
+                    "plan {} step {}: {} {} {}",
+                    t["plan"], t["step"], t["status"], t["progress"]["text"], t["output"]
+                )
+            })
+            .collect();
+        format!(
+            "{what}: {id} is {:#}\nits plans' steps:\n{}",
+            idea["idea"],
+            steps.join("\n")
+        )
+    }
+}
+
+/// #1688: New from an idea end to end, with fake peers and a fake GitHub. An idea whose work
+/// goes to squad #devboxes (office, which shares folder app and takes pull request steps
+/// there, and laptop, which runs coding tasks but doesn't share it) starts as the dialog's
+/// Start starts it: its choices checked and its stages previewed, which starts nothing, then
+/// `POST /api/ideas`. Stage 1 runs the spec playbook on office (the squad's member that can
+/// do it), its sign-offs answered as the page answers them, and opens its pull request on the
+/// fake GitHub from the branch holding the whole spec package. The flow waits for that pull
+/// request, then asks the owner to approve the stage; stage 2 starts only on Approve, its plan
+/// going to the squad too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idea_on_a_squad_runs_stage_one_to_its_pull_request_and_stage_two_on_approve() {
+    use proofkin::ui::{self, UiInfo};
+    use serde_json::json;
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let model = Arc::new(SpecModel::default());
+    let idle = Arc::new(SpecModel::default());
+    let mut office = Node::new("office");
+    office.executor = Some(model.clone());
+    let mut laptop = Node::new("laptop");
+    laptop.executor = Some(idle.clone());
+    let mut owner = Node::new("owner");
+    mutual(&mut office, &mut owner);
+    mutual(&mut laptop, &mut owner);
+    let check = exists_check("README.md");
+    let checks = [("test", check.clone()), ("lint", check)]
+        .map(|(name, command)| (name.to_owned(), command))
+        .into();
+    office
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    office.shares.set_pull_requests("app", true, false).unwrap();
+    office.grant("owner", Access::Full, &["app"]);
+    office.pulls = Some(pulls.clone());
+    let (office, _oe) = office.start().await;
+    let (laptop, _le) = laptop.start().await;
+    let (owner, owner_events) = owner.start().await;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let mut squads = SquadStore::default();
+    squads
+        .set("devboxes", vec!["office".into(), "laptop".into()])
+        .unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    let server = ui::start(
+        owner.clone(),
+        owner_events,
+        UiInfo {
+            workspace: profile.dir.clone(),
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        },
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let page = Page::at(&server.url);
+    owner.connect(office.addr()).await.unwrap();
+    owner.connect(laptop.addr()).await.unwrap();
+    wait_for_peers(&owner, 2).await;
+    timeout(wait(), async {
+        while !owner.peers().iter().any(|p| {
+            p.name == "office" && p.shares.iter().any(|s| s.name == "app" && s.pull_requests)
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the owner sees office's folder app, which takes pull request steps");
+
+    // The dialog's choices: the squad, its folder, the reviewers. Each one can work.
+    let flow = json!({
+        "problem": "Shoppers forget what they wanted to buy. Keep a list of it for them.",
+        "users": "Shoppers of the web shop",
+        "constraints": "",
+        "peer": "#devboxes",
+        "folder": "app",
+        "new_repo": null,
+        "reviewers": "devboxes",
+        "test": null,
+        "lint": null,
+    });
+    let (status, checked) = page
+        .call("POST", "/api/ideas/check", Some(flow.clone()))
+        .await;
+    assert_eq!(status, 200, "{checked}");
+    assert!(checked["blocking"].is_null(), "{checked}");
+    assert_eq!(checked["problems"], json!({}), "{checked}");
+
+    // Next: the stages Start runs, the first stage's plan checked; nothing starts.
+    let mut next = flow.clone();
+    next["plan"] = json!(null);
+    let (status, previewed) = page.call("POST", "/api/ideas/preview", Some(next)).await;
+    assert_eq!(status, 200, "{previewed}");
+    let preview = &previewed["preview"];
+    assert_eq!(
+        (&preview["target"], &preview["folder"], &preview["lands"]),
+        (&json!("#devboxes"), &json!("app"), &json!(true)),
+        "{preview:#}"
+    );
+    assert_eq!(preview["stages"].as_array().unwrap().len(), 3);
+    let first = &preview["stages"][0]["plans"][0];
+    assert_eq!(first["playbook"], "spec");
+    let steps = first["steps"].as_array().unwrap();
+    let land = steps.last().unwrap();
+    assert_eq!(
+        (&land["id"], &land["kind"], &land["runs"]),
+        (
+            &json!("land"),
+            &json!("pull request"),
+            &json!("#devboxes:app")
+        ),
+        "{first:#}"
+    );
+    assert!(
+        steps
+            .iter()
+            .filter(|s| s["kind"] == "model")
+            .all(|s| s["runs"] == "#devboxes:app"),
+        "{first:#}"
+    );
+    assert_eq!(previewed["check"]["ok"], true, "{:#}", previewed["check"]);
+    let (_, ideas) = page.call("GET", "/api/ideas", None).await;
+    assert_eq!(ideas["ideas"], json!([]), "the preview kept no flow");
+    assert!(model.asked.lock().unwrap().is_empty() && owner.approvals().is_empty());
+
+    // Start: the flow, its first stage's plan running.
+    let (status, started) = page.call("POST", "/api/ideas", Some(flow)).await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["id"], "idea-1");
+    let idea = &started["idea"];
+    assert_eq!(idea["peer"], "#devboxes");
+    assert_eq!(idea["stages"][0]["status"], "running", "{idea:#}");
+    assert_eq!(idea["stages"][0]["runs"][0]["playbook"], "spec");
+    assert_eq!(idea["stages"][0]["runs"][0]["lands"], true);
+    let title = idea["title"].as_str().unwrap().to_owned();
+    let stage_title = format!("Spec and prototype of idea-1: {title}");
+
+    // Its sign-offs are answered as the page answers them, until its pull request opens.
+    let mut signed = Vec::new();
+    let opened = timeout(wait(), async {
+        while pulls.opened.lock().unwrap().is_empty() {
+            for signoff in owner.approvals() {
+                if signoff.title == stage_title || signed.contains(&signoff.id) {
+                    continue;
+                }
+                let path = format!("/api/approvals/{}", signoff.id);
+                let yes = json!({ "approved": true, "changes": false, "note": "" });
+                let (status, answer) = page.call("POST", &path, Some(yes)).await;
+                assert_eq!(status, 200, "{answer}");
+                signed.push(signoff.id);
+            }
+            page.idea("idea-1").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if opened.is_err() {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "stage 1 opened no pull request").await
+        );
+    }
+    assert_eq!(*model.asked.lock().unwrap(), ["spec", "api", "ux", "trace"]);
+    let (share, ask, _, by) = pulls.calls.lock().unwrap()[0].clone();
+    assert_eq!(share, "app");
+    assert_eq!(by.step.as_deref(), Some("land"));
+    assert!(
+        ask.title.starts_with("Spec and prototype: Shoppers forget"),
+        "{}",
+        ask.title
+    );
+    let mut signoffs: Vec<&str> = ask.signoffs.iter().map(|s| s.step.as_str()).collect();
+    signoffs.sort_unstable();
+    assert_eq!(signoffs, ["product-ok", "tech-ok"]);
+    assert_eq!(signed.len(), 2);
+    // Its branch holds the whole spec package.
+    for file in ["spec/SPEC.md", "spec/openapi.json", "prototype/index.html"] {
+        assert!(!shown(repo.path(), &ask.branch, file).is_empty(), "{file}");
+    }
+    let claims = shown(repo.path(), &ask.branch, "evidence/claims.json");
+    assert!(claims.contains("\"AC-1\""), "{claims}");
+
+    // While the pull request is open, the stage waits: the owner isn't asked yet.
+    let idea = page.idea("idea-1").await;
+    assert_eq!(idea["stages"][0]["status"], "running", "{idea:#}");
+    assert!(owner.approvals().iter().all(|a| a.title != stage_title));
+
+    // Merged on GitHub: the stage's plan passes, and the owner is asked to approve it.
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let approving = timeout(wait(), async {
+        loop {
+            let idea = page.idea("idea-1").await;
+            if let Some(request) = idea["stages"][0]["approval_request"].as_u64() {
+                return (idea, request);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok((idea, request)) = approving else {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "the owner wasn't asked to approve stage 1")
+                .await
+        );
+    };
+    let stage = &idea["stages"][0];
+    assert_eq!(stage["status"], "approving", "{idea:#}");
+    assert_eq!(stage["runs"][0]["passed"], true, "{idea:#}");
+    assert_eq!(idea["stages"][1]["status"], "waiting", "{idea:#}");
+    assert_eq!(idea["stages"][1]["runs"], json!([]), "{idea:#}");
+    let open = owner
+        .approvals()
+        .into_iter()
+        .find(|a| a.id == request)
+        .expect("the stage's approval request is open");
+    assert_eq!(open.title, stage_title);
+    assert!(
+        open.text
+            .contains("Approve to start Architecture and design."),
+        "{}",
+        open.text
+    );
+    assert!(!model.asked.lock().unwrap().contains(&"arch"));
+
+    // Approve: stage 2's plan starts, its first step on the squad's member.
+    let path = format!("/api/approvals/{request}");
+    let yes = json!({ "approved": true, "changes": false, "note": "" });
+    let (status, answer) = page.call("POST", &path, Some(yes)).await;
+    assert_eq!(status, 200, "{answer}");
+    let second = timeout(wait(), async {
+        loop {
+            let idea = page.idea("idea-1").await;
+            if idea["stages"][1]["status"] == "running"
+                && model.asked.lock().unwrap().contains(&"arch")
+            {
+                return idea;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok(idea) = second else {
+        panic!(
+            "{}",
+            page.stuck("idea-1", "stage 2 didn't start on Approve")
+                .await
+        );
+    };
+    assert_eq!(idea["stages"][0]["status"], "approved", "{idea:#}");
+    assert!(
+        idea["stages"][0]["answer"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("Approved by owner")),
+        "{idea:#}"
+    );
+    assert_eq!(idea["stages"][1]["runs"][0]["playbook"], "design");
+    assert_eq!(pulls.opened.lock().unwrap().len(), 1);
+    assert!(
+        idle.asked.lock().unwrap().is_empty(),
+        "laptop doesn't share app"
+    );
+    office.shutdown().await;
+    laptop.shutdown().await;
+    owner.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
     let seed = git_repo();
@@ -6402,6 +7037,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         ci_off: false,
         ci_cancel_off: false,
         draft: false,
+        labels: Vec::new(),
         retry_profile: None,
         takeover: None,
         boss_merges: false,

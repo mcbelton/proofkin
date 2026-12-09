@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-PEERS-THAT-CAN-WORK",
+      "area": "from an idea",
+      "claim": "New from an idea's Peer or squad offers only the connected peers that run coding tasks (sharing a folder they may edit, or linking a new repository for you) and the squads with such a member. Microsoft 365 workers such as m365-reader and ux-m365, peers that run no tasks or share nothing they may edit, and squads of only those are left out. Paused and offline peers and squads are marked and never picked by default, not even when picked before; with none to pick, the field says so and Start asks for one.",
+      "tests": [
+        "ui::an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work"
+      ]
+    },
+    {
+      "id": "IDEA-REVIEWERS-FROM-SQUADS",
+      "area": "from an idea",
+      "claim": "New from an idea's Reviewers is one of the owner's existing squads with a member that can review the work, qa only when it exists. With none, the field says how to make one and Start refuses inline. The server takes reviewers only from existing squads, saying how to make the one named; with none named, qa reviews when it exists, else the built-in #any.",
+      "tests": [
+        "ui::an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work",
+        "lib::ui::ideas::a_flows_reviewers_and_squad_are_one_of_the_owners_squads"
+      ]
+    },
+    {
+      "id": "IDEA-FLOW-ON-A-SQUAD",
+      "area": "from an idea",
+      "claim": "A flow from an idea can run on a squad (#devboxes): each step its playbooks give the peer goes to the squad's members in the folder, and each stage's work lands through a pull request step of the squad's. A squad that doesn't exist is refused before the flow starts.",
+      "tests": [
+        "lib::idea::a_flow_for_a_squad_sends_its_steps_to_the_squads_members",
+        "lib::ui::ideas::a_flows_reviewers_and_squad_are_one_of_the_owners_squads"
+      ]
+    }
+  ]
+}

@@ -1119,6 +1119,16 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .idea-approval details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .idea-approval textarea, .idea-redo textarea { width: 100%; resize: vertical; }
 .idea-approval .form-error:empty, .idea-redo .form-error:empty { display: none; }
+.idea-preview { display: flex; flex-direction: column; gap: 10px; }
+.idea-preview h3 { margin: 0; font-size: 14px; }
+.idea-preview p { margin: 0; }
+.idea-preview .idea-stages { margin: 0; }
+.idea-preview .idea-stage h4 { margin: 0; font-size: 13.5px; }
+.idea-preview-plan { display: flex; flex-direction: column; gap: 4px; }
+.idea-preview-steps { margin: 0; padding-left: 18px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
+.idea-preview-steps li { overflow-wrap: anywhere; }
+.idea-preview textarea { width: 100%; resize: vertical; }
+.idea-preview .plan-problems { margin: 0; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
 /* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the
@@ -1634,6 +1644,12 @@ dialog form > .dialog-footer {
 .resume-step p { margin: 0; }
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }
+/* Move step (#1600): how far a running step got, then what each of its buttons does. */
+.move-so-far { margin: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.move-so-far dt { font-weight: 600; }
+.move-so-far dd { margin: 0 0 6px; overflow-wrap: anywhere; }
+.move-so-far dd:last-child { margin-bottom: 0; }
+#move-dialog .dialog-actions { flex-wrap: wrap; }
 
 /* Toasts, away from the composer where you type: the bottom left on wide screens, over the
    sidebar; the top on phones, where a bottom toast would sit on the message box. */

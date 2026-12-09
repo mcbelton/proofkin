@@ -1421,7 +1421,12 @@ do:
 
 - **Peers.** A serving agent asks GitHub the same about its shared folders' linked
   repositories, at start and every hour, and tells its peers. The boss's **Peers** list
-  shows a warning chip for each refused folder in those words.
+  shows a warning chip for each refused folder in those words. A check that failed for a
+  moment (GitHub, or the network to it: a TLS handshake timeout, a connection reset, no
+  answer, HTTP 502, 503 or 504) is made again by itself, three minutes later or as soon as a
+  peer connects, so its chip says when (*app: GitHub answered: … TLS handshake timeout;
+  checking again at 9:30 PM*) instead of asking for `proofkin doctor`, which a refusal for
+  signing in, a permission or a policy still asks for.
 - **Pushes, pull requests and merges.** When GitHub refuses one for any of these policies,
   the error says the same words instead of GitHub's raw answer. A push isn't retried, since
   waiting doesn't help.
@@ -1436,7 +1441,9 @@ The tests:
 - `lib::github_policy::git_graphql_and_merge_refusals_are_said_in_words` checks merges and
   API answers.
 - `ui::a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip` checks
-  the Peers list.
+  the Peers list, and
+  `ui::a_peers_github_check_that_failed_for_a_moment_says_when_its_agent_checks_again` its
+  chips for a check that failed for a moment.
 
 The enterprise-boundary and conditional-access refusals are recognized by their wording
 ("Enterprise Managed User", "outside … enterprise", "conditional access"). GitHub doesn't
@@ -2524,9 +2531,14 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
 <a id="plan-move-running"></a>
 
 **A running step can move too: it stops on its peer first.** **Move to…** on a running
-step's card (or **Move…** on its chip) opens **Move step**, which says its peer stops it
-and drops what it hasn't committed. Add a reason under **Why** if you like, and **Stop and
-move**:
+step's card (or **Move…** on its chip) opens **Move step**. It says how far the step got
+(*attempt 2 of 3: 14 tool calls, 3 edits to 2 files; running check test*, or a pull request
+step's round), what **Move now** drops (*worker stops it and its check test now, dropping
+what attempt 2 of 3 hasn't committed: 3 edits to 2 files*), and that a review or CI-fix
+round's uncommitted changes go with it. Add a reason under **Why** if you like, then **Move
+now**, or **Move when this attempt ends** (**Move when this round ends** for a pull request
+step's round), the main button while a round runs or an attempt another may follow, as
+below:
 
 - Its peer stops the step at once, its model and its checks, and it runs on the peer or
   squad you picked, from the start, in the same folder. A step that makes Microsoft 365
@@ -2534,18 +2546,48 @@ move**:
 - **A pull request step moves once its pull request is open**, to a peer, or a squad with
   a member, whose folder of the step takes over pull requests (pull requests, worktrees
   and edit access) and is linked to the pull request's repository. Its peer stops: a
-  round in progress (a conflict, review or CI round) stops, and what it changed and hadn't
-  committed is dropped. The peer it goes to takes the pull request over, as after a
-  [resume](#run-resume), and goes on with the next round. This holds however the step came
+  conflict round in progress stops, and what it changed and hadn't committed is dropped.
+  The peer it goes to takes the pull request over, as after a [resume](#run-resume), and
+  goes on with the next round. This holds however the step came
   to follow it: it opened it, or took it over from another peer, through any number of
   moves, after the boss restarts, and while the boss waits for a peer that dropped to come
   back. When it can't be taken over where you move it, **Move to…** refuses, saying why,
   before anything stops the step, which runs on where it was: the place can't take it over
   (*folder 'app' on w2 isn't linked to the repository of pull request #7*), or the boss
   can't hand it on (*step ship can't move: …*).
+- **A review or CI-fix round in progress goes with it.** Its peer stops the round and hands
+  on what it changed and hadn't committed, as a patch, with its model's answer once the
+  model had finished. The peer it goes to applies the changes in that round, on the same
+  head, and runs the round's checks on them again rather than starting the round over:
+  without running a model when the answer came with them (the move came while the round's
+  checks ran), else its model goes on from them. Its card says so (*review round 1 of 3:
+  applied what w1's round changed and hadn't committed before the step moved here; its
+  checks run on them again*), and so does the round's report on the pull request. If the
+  changes don't apply there, or the pull request's head moved, the round starts over. The
+  boss waits up to a minute for the peer it stops to answer. A peer on an older release
+  doesn't hand its round on, or starts it over.
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
   (`note` of the step's state in its `run.json`).
+- **Or it moves once its attempt ends**, so the attempt isn't lost. Moved with **Move when
+  this attempt ends** (`"when": "attempt_end"`), the step goes on on its peer until the
+  attempt its model is on ends (for a pull request step, its review, CI or conflict round in
+  progress), its card saying where it goes (*moves to @w2 once attempt 1 of 2 ends (moved by
+  you)*). It then moves as above, as its next attempt begins or the pull request step waits
+  again. It doesn't move if that attempt or round finishes the step. A move now takes its
+  place. Such a move isn't kept if the boss restarts: the step then stays where it runs.
+  A step on its last attempt only moves now, as that attempt ends it, done or failed. Most
+  steps make one attempt (`attempts=` gives more): for them the dialog offers only **Move
+  now** and says why, and a move asked for once their attempt ends is refused (409).
+  Between a pull request step's rounds nothing is dropped, and the dialog only offers **Move
+  now**.
+- `GET /api/plans/{id}/steps/{step}/move` says how far a running step got, for the Move
+  dialog to say what moving it now drops: its `peer`, the `attempt` and `attempts` its
+  model is on (of the round, for a pull request step), a pull request step's `round` in
+  progress, the model's `tool_calls`, `edits` and `files` in that attempt, the `check` it
+  runs, all of it in words (`progress`), `when` it may move (`now`, and `attempt_end`
+  while a round runs or an attempt another may follow) and `moving_to`, where a move asked
+  for once it ends takes it. A step that hasn't started answers `"running": false`.
 
 <a id="plan-move-all"></a>
 
@@ -2986,12 +3028,15 @@ makes the next feature wait for that pull request to merge.
 
 A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
 skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
-whether plans wait for overlapping work, and how many steps a change gets. The drafter reads
-them from your linked repositories' clones, which the boss brings up to date first
+whether plans wait for overlapping work, how many steps a change gets, and the labels its
+pull requests get (`pr_labels: windows`). The drafter reads them from your linked
+repositories' clones, which the boss brings up to date first
 ([the boss's linked clones](#linked-clones)), and applies them to every plan for their
 folders, so a goal needs no conventions note. The plan check warns, without refusing it,
 where a plan you write by hand departs from them, naming the convention
-([docs/plan-conventions.md](docs/plan-conventions.md)).
+([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
+request steps of their folders in plans you write by hand too: the boss adds them when it
+sends the step ([labels](#pull-request-labels)).
 
 With `wait: overlapping`, a drafted plan waits for the plans running here that have started
 and the open pull requests that change the same files. An overlap only in the repository's
@@ -3866,6 +3911,40 @@ ship after ok pr @alice:shop
   before); GitHub only asks the repository's collaborators, and never the pull request's
   author (the agent's owner). The step's result says who was asked, and who wasn't and
   why.
+- <a id="pull-request-labels"></a>**Labels** (#1646). `labels=windows,ci` names labels the
+  folder's agent adds to the pull request with its owner's GitHub account as soon as it
+  opens it, so that the workflows that run when a label is added run before the merge, as
+  this repository's Windows tests do for `windows`. Repeat `labels=` to add more: at most
+  10, each at most 50 characters, with no comma. A repository's
+  [plan conventions](docs/plan-conventions.md#labels-for-pull-requests) can label the pull
+  requests of every pull request step in its folders with a `pr_labels:` line, such as
+  `pr_labels: windows`: the boss adds them after the step's own when it sends the step,
+  each once whatever its case. A pull request an earlier try opened isn't labeled again,
+  and pull requests on Azure Repos aren't labeled. If GitHub refuses the labels, the step
+  goes on: its result says which labels it added, and which it didn't and why. A peer on a
+  release before 0.56.6 opens the pull request without them: the plan check warns about
+  such peers for a step with `labels=`, and the step's card says so when the boss sends it
+  to one, for example **old (v0.56.5) would open its pull request without the label
+  windows: peers before v0.56.6 don't add labels**.
+- <a id="labeled-checks"></a>**The checks a label starts** (#1646). With automatic merges
+  on, the boss waits for a check run from each workflow the step's labels start to pass on
+  the ready head before it merges the pull request, even where GitHub doesn't require it.
+  Such a workflow runs on `pull_request` events of type `labeled`, as the repository's
+  default branch has it; one that reads the label's name counts only for the labels it
+  names. The check runs of jobs in other workflows that call it count too, such as `ci`'s
+  `windows / test-windows` on later pushes, but a skipped one, as for another label,
+  doesn't. Only the labels the pull request has count, so a label the agent didn't add
+  holds nothing.
+  - **Up to 5 minutes for a check run to appear.** While one is missing or in progress on
+    the ready head, the boss doesn't merge. It waits up to 5 minutes for one to appear,
+    then for it to finish, as for any other check. If none has appeared by then, the
+    step's card says so, for example **no check run from `windows.yml` (label `windows`)
+    appeared on `abc1234` in 5 minutes: the boss merges without it**, and the boss merges
+    once the head's other checks passed.
+  - **A failed one gets a CI-fix round.** It stops the merge of that head, and the folder's
+    agent fixes it with its job's log, like any failed check (see the CI fixes below).
+  - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
+    for a check run that hasn't appeared yet; one in progress or failed still holds it.
 - The step then waits until the pull request is merged (done) or closed without being
   merged (failed), asking GitHub every minute. Its card links the pull request while it
   waits, and on a tracked run its issue is **In review**. Branch protection still
@@ -4256,7 +4335,10 @@ ship after ok pr @alice:shop
   its model the failed job's name and the last 200 lines of its GitHub Actions failure log
   (redacted, as external content) in a worktree of the pull request's branch. If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
-  every check must pass for it to be ready, so any failed check is fixed the same way.
+  every check must pass for it to be ready, so any failed check is fixed the same way. So
+  is a failed check run from a workflow the step's labels start, such as `test-windows` on
+  a pull request labeled `windows`, even when GitHub requires only other checks
+  ([the checks a label starts](#labeled-checks)).
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
@@ -4480,13 +4562,14 @@ ship after ok pr @alice:shop
   automatic merges are on, the boss checks that the pull request is still open, clean and
   mergeable at that head, the head is green (at least one check other than `proofkin` ran
   on it, and all required checks, or all checks when none are required, passed), and no
-  unresolved review thread from someone with write access is open. Earlier versions of the
-  folder's agent report a head ready as soon as GitHub reports `CLEAN`, so while the ready
-  head's checks haven't started or finished, the boss checks it again every 30 seconds for
-  up to 30 minutes and merges once they pass. It stops waiting when the step stops, the
-  plan is cancelled or the head changes. If a check fails, it leaves the merge to you and
-  says why. It does the same if after 30 minutes no check has started, the checks are
-  still running or GitHub still doesn't call the pull request clean and mergeable, for
+  unresolved review thread from someone with write access is open. It also waits for the
+  checks its step's labels start ([the checks a label starts](#labeled-checks)). Earlier
+  versions of the folder's agent report a head ready as soon as GitHub reports `CLEAN`, so
+  while the ready head's checks haven't started or finished, the boss checks it again every
+  30 seconds for up to 30 minutes and merges once they pass. It stops waiting when the step
+  stops, the plan is cancelled or the head changes. If a check fails, it leaves the merge to
+  you and says why. It does the same if after 30 minutes no check has started, the checks
+  are still running or GitHub still doesn't call the pull request clean and mergeable, for
   example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
@@ -4536,9 +4619,10 @@ ship after ok pr @alice:shop
   attention and waits for a peer or a person. To move it to a peer that comes online later,
   stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
   boss only tells you when it is ready to merge.
-- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`,
-  `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. It needs edit access
-  (`workspace-write` or `full`) in the folder, and the folder must take pull request steps.
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
+  `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or
+  `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
+  folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
@@ -4755,13 +4839,14 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `approve @person` / `approve @me` | Instead of a model, a team member (or you) approves or rejects, seeing the earlier steps' results, or asks for changes: the steps it waits for are done again with their note, then they are asked again. |
 | `changes=N` | On a sign-off: how many times its approver may ask for changes (0 to 5, default 2). |
 | `team @lead:folder`, `levels=N` | Instead of a model, the lead's team does it, with the folder's team plan ([team steps](#team-steps-handing-work-down-a-level)). `levels=` (1 to 3, default 1) is how many levels down it may go. |
-| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `approvers=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
+| `pr @peer:folder` | The folder's agent opens the pull request with the work of the steps before it there, then waits until it is merged ([pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan)). Takes `timeout=`, `issue=`, `reviewers=`, `approvers=`, `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or `merge=hold` and `delegate=off`. |
 | `comments=off` | On a `pr` step: leave review threads for people to address. Merge conflict handling is unchanged. |
 | `delegate=off` | On a `pr` step: leave review comments the worker declined for a person to decide. |
 | `ci=off` | On a `pr` step: leave failing checks for people to fix. |
 | `draft=on` | On a `pr` step: open a draft and mark it ready for review once its checks and reviews allow it. |
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
+| `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
 | `timeout=30m` | Cancels the step if it takes longer (`s`, `m`, `h` or `d`, up to 7 days; time the machine sleeps doesn't count), on every peer working on it. |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
@@ -6554,10 +6639,16 @@ playbooks as plans, and waits for your approval before the next one starts:
 3. **Readiness and the implementation plan**: [readiness.plan](playbooks/readiness.plan),
    then [implement-spec.plan](playbooks/implement-spec.plan) once readiness passes.
 
+[docs/from-an-idea.md](docs/from-an-idea.md) walks through it in order, from the problem to
+the last stage's approval.
+
 You write the idea (the problem it solves, its users and its constraints; its first sentence
 names the flow), with any [images](#images-in-a-message) of the problem (kept with the flow,
-given to the steps that plan from it, never posted to the tracker), then pick the peer that
-does the work and where the work goes:
+given to the steps that plan from it, never posted to the tracker), then pick the peer or
+squad that does the work and where the work goes. The dialog offers the connected peers that
+run coding tasks and the squads (such as `#devboxes`) with one, marking paused and offline
+ones and never picking one of them for you; Microsoft 365 workers, which don't run coding
+steps, aren't offered. A squad's members that share the folder do its steps:
 
 - **A folder the peer shares.** The flow's plans run there.
 - **A new repository.** A GitHub repository is made with your account, as
@@ -6580,17 +6671,61 @@ does the work and where the work goes:
     access its allowlist gives you (no more, and read-only if your account can only read
     it), and the spec starts. If the worker can't clone it, the repository stays on GitHub
     and you're told how to link it on the worker's agent.
+  - On a squad, such as `#devboxes` (`proofkin idea new --peer '#devboxes' --new-repo
+    NAME`, or the squad in the dialog): it is made once and linked on each member that
+    can have it, as above, so the squad's steps run there. You're told why each other member
+    doesn't get it. The spec starts once one of them shares the folder.
 
+  `proofkin idea new --new-repo` asks the running web UI what it would make, so it works for
+  any of these.
   If the starter has no `test` or `lint` check the flow needs (the empty starter has none),
-  you're told to add it before the implementation runs. Under the repository's name, the
-  dialog says when the peer you picked doesn't link a new repository for you.
+  you're told to add it before the implementation runs.
 
-Under **Reviewers and checks** you can name the squad that reviews the implementation
-(default `qa`) and the folder's checks it runs (defaults `test` and `lint`). The plans are
-asked to build the idea, and you are the approver of their approval steps.
+As soon as you pick a peer or squad, a folder, a new repository's worker, name, starter or
+owner, the reviewers or the checks, the dialog asks the agent whether the choice can work,
+and says why not next to its field, in the agent's words:
+
+- a peer that isn't connected (unless it is paused by you or one of your digital workers,
+  whose steps wait for it), or runs no coding tasks;
+- a squad that doesn't exist, or has no connected member that runs coding tasks;
+- a folder the peer doesn't share with you, or that you may only read (for a squad: no
+  connected member may work in it);
+- a worker or squad that can't have the new repository: not connected, its agent too old,
+  it doesn't let you control it, it isn't signed in to GitHub, or the name is taken (the
+  name is checked once you've typed it);
+- a reviewers squad that no longer exists;
+- the implementation's checks the folder or starter doesn't offer, or that need more access
+  than you have there. These don't stop Start: add them before the implementation runs.
+
+**Start** runs the same check first, and stops at the first field that can't work, saying
+why; `POST /api/ideas` (and so `proofkin idea new`) refuses for the same reasons before it
+makes anything. `POST /api/ideas/check` takes the dialog's choices and answers `problems`,
+the reason for each field (`peer`, `folder`, `repo`, `reviewers`, `checks`), and
+`blocking`, the first that stops Start.
+
+Under **Reviewers and checks** you pick the squad that reviews the implementation, one of
+yours that can (when none can, the dialog says how to make one; `proofkin idea new` without
+`--reviewers` takes `qa` if you have it, else `#any`), and name the folder's checks it runs
+(defaults `test` and `lint`). The plans are asked to build the idea, and you are the approver
+of their approval steps.
+
+**Next** previews what Start runs before anything does: the three stages, each stage's plans
+(built as Start builds them) and their steps, where each step runs (`@peer:folder`,
+`#squad:folder`, or who signs it off) and its checks, how many model runs each stage makes
+(and at most, when steps try again while their checks fail), and, once recent flows' runs
+show it, about how long each stage takes (the middle of each playbook's last five passed
+runs). Building the preview makes no flow, run, repository or issue. The first stage's plan
+can be edited there: it is checked like any other plan (the plan editor's check; with a new
+repository, its folder isn't missing yet), the stages show it, and Start runs it as you left
+it on the stage's first attempt (doing the stage again plans it from the playbook, with your
+note). Start stops on its errors, and `POST /api/ideas` refuses them too. **Back** goes to
+the choices, keeping your edit while they give the same plan. `POST /api/ideas/preview`
+takes the dialog's choices, with `plan` for an edited first plan, and answers `preview` (its
+`stages`, each with `plans`, `model_runs`, `most_model_runs` and `took`) and `check`.
 
 **In Git.** When the folder takes pull request steps, each stage's plans end with a pull
-request step that lands the stage's work in the folder, so its history is in Git. If the
+request step that lands the stage's work in the folder, so its history is in Git. The stage
+waits while its pull request is open, and asks for your approval once it is merged. If the
 folder doesn't take them, the work stays on the plans' branches and the approval request
 says so.
 
@@ -6620,7 +6755,7 @@ started again, and an open approval is asked again as the same request.
 
 ```powershell
 proofkin idea new --problem "Shoppers can't find their past orders." --users "Web shoppers" `
-  --peer alice --folder app --profile boss          # or --new-repo orders for a digital worker
+  --peer alice --folder app --profile boss          # or --new-repo orders, on any worker or squad
 proofkin idea new --problem "Shoppers can't find their past orders." --peer builder `
   --new-repo orders --starter node --public --owner acme --profile boss   # asks first; --yes skips
 proofkin idea list --profile boss
@@ -10841,7 +10976,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)
 - [src/team.rs](src/team.rs): team steps: team plans, handing work down a level, and the lead's team run with its progress reported upward
 - [src/evidence.rs](src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
-- [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, and the unfinished work a stopped task keeps
+- [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, the unfinished work a stopped task keeps, and the work a pull request round hands on when its step moves
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides)
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
@@ -10887,6 +11022,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))
+- [docs/from-an-idea.md](docs/from-an-idea.md): New from an idea, step by step: the peer or squad and where the work goes, a new repository on any worker, reviewers from your squads, choices flagged as they're made, the preview and stage 1's plan, then each stage's pull request and approval
 - [scripts/p2p.ps1](scripts/p2p.ps1): doctor / build / test / demo / live-test helper
 - [scripts/live_test.py](scripts/live_test.py): live internet test: 4 agents found by key, allowlist, 2 accounts, real Copilot
 - [scripts/live_workiq.py](scripts/live_workiq.py): live Work IQ check against your tenant (`PROOFKIN_LIVE_WORKIQ=cli|hosted`): sign-in, doctor, the agents list, a `workiq=` step on real Copilot and an `@workiq` step, evidence and read-only audit; with `PROOFKIN_LIVE_WORKIQ_WRITES=1`, also a mail to your own address, a message in a Teams chat you name and your Teams status message, each read back and cleaned up (`--writes-only` for just those)

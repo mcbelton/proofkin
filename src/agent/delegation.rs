@@ -169,11 +169,16 @@ pub struct Delegation {
     pub(super) reply: oneshot::Receiver<Result<Delivered, String>>,
     pub(super) progress: mpsc::UnboundedReceiver<Progress>,
     pause: Option<watch::Receiver<bool>>,
+    hand_over: Option<oneshot::Receiver<()>>,
 }
 
 /// How often a paused pull request step tells its peer again that it is paused (or, once
 /// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
 const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
+
+/// How long a pull request step stopped to move waits for its peer's answer, which hands on a
+/// review or CI-fix round in progress (#1600), before it moves without it.
+const HANDOVER_WAIT: Duration = Duration::from_secs(60);
 
 impl Delegation {
     /// The task's id on the wire (what the peer's log calls it).
@@ -186,6 +191,15 @@ impl Delegation {
     #[must_use]
     pub fn pause_with(mut self, paused: watch::Receiver<bool>) -> Self {
         self.pause = Some(paused);
+        self
+    }
+
+    /// A pull request step its requester may stop to move (#1600): once `stop` fires, its peer
+    /// is told to stop it, and [`Delegation::finish`] waits up to a minute for its answer,
+    /// which hands on a review or CI-fix round in progress ([`Delivered::round`]).
+    #[must_use]
+    pub fn handing_over(mut self, stop: oneshot::Receiver<()>) -> Self {
+        self.hand_over = Some(stop);
         self
     }
 
@@ -217,6 +231,8 @@ impl Delegation {
         let mut pause = self.pause.take();
         let mut paused_ever = false;
         let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
+        let mut hand_over = self.hand_over.take();
+        let mut handing: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
@@ -260,6 +276,28 @@ impl Delegation {
                     if paused_ever {
                         self.guard.send_pull_pause(paused);
                     }
+                }
+                stop = async { hand_over.as_mut().unwrap().await }, if hand_over.is_some() => {
+                    hand_over = None;
+                    if stop.is_err() {
+                        continue;
+                    }
+                    // Its peer stops the step and answers with what a round in progress hands
+                    // on (#1600), unless it isn't connected to.
+                    let cancel = Message::TaskCancel {
+                        task_id: self.guard.task_id,
+                    };
+                    if !self.guard.send_to_peer(cancel) {
+                        break Ok(Err("its peer isn't connected".to_owned()));
+                    }
+                    pause = None;
+                    handing = Some(Box::pin(tokio::time::sleep(HANDOVER_WAIT)));
+                }
+                () = async { handing.as_mut().unwrap().await }, if handing.is_some() => {
+                    break Ok(Err(format!(
+                        "its peer didn't stop it within {} s",
+                        HANDOVER_WAIT.as_secs()
+                    )));
                 }
             }
         };
@@ -453,6 +491,7 @@ impl Agent {
             reply: rx,
             progress,
             pause: None,
+            hand_over: None,
         })
     }
 
@@ -509,6 +548,7 @@ impl Agent {
             reply: rx,
             progress,
             pause: None,
+            hand_over: None,
         };
         let work = match self.try_work_in_progress() {
             Ok(work) => work,

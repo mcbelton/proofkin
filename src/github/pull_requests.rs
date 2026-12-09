@@ -386,7 +386,11 @@ impl GithubCredentials {
     /// reports unfinished past its limit while its workflow run says the job is done is stuck
     /// (#1623): the boss re-runs that job once and answers [`PlanMergeCheck::Reran`], and
     /// fails once it is stuck again. It waits for such a check while it runs within its
-    /// limit, even past `wait.up_to`.
+    /// limit, even past `wait.up_to`. The check runs of the workflows started by those labels
+    /// of its pull request step (`labeled`) that the pull request has count as required ones
+    /// (#1646): until one from each is on the head, it waits up to [`LABELED_CHECKS_WAIT`] (at
+    /// most `wait.up_to`) and then answers [`PlanMergeCheck::LabeledMissing`], unless it
+    /// waited for them on this head already.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_plan_merge(
         &self,
@@ -397,6 +401,7 @@ impl GithubCredentials {
         wait: ChecksWait,
         strict: bool,
         stuck: Option<&ci::CheckLimits>,
+        labeled: &LabeledChecks,
     ) -> Result<PlanMergeCheck> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
@@ -411,8 +416,16 @@ impl GithubCredentials {
         }
         let api = GhApi::new(self.clone());
         let short = &ready.head[..7];
+        // The workflows started by those of its step's labels that the pull request has.
+        let workflows = if labeled.labels.is_empty() {
+            Vec::new()
+        } else {
+            let labels = self.labels_on(slug, ready.number, &labeled.labels).await?;
+            self.labeled_workflows(slug, &labels).await?
+        };
         let started = tokio::time::Instant::now();
         let deadline = started + wait.up_to;
+        let labeled_wait = LABELED_CHECKS_WAIT.min(wait.up_to);
         let mut extended = false;
         loop {
             let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
@@ -430,8 +443,28 @@ impl GithubCredentials {
             {
                 bail!("GitHub didn't report the pull request as clean and mergeable");
             }
-            let checked = ci::ready_head(&api, host, slug, ready.number, &ready.head).await?;
-            let verdict = checked.verdict;
+            let ci::ReadyHead {
+                mut verdict,
+                mut running,
+                check_runs,
+            } = ci::ready_head(&api, host, slug, ready.number, &ready.head).await?;
+            // The check runs of the workflows its step's labels start count too (#1646).
+            let mut missing = Vec::new();
+            if !workflows.is_empty() {
+                let runs = self
+                    .labeled_runs(host, slug, &ready.head, &workflows)
+                    .await?;
+                let found = runs.state(&check_runs);
+                verdict = found.verdict(verdict);
+                for job in found.running {
+                    if !running.contains(&job) {
+                        running.push(job);
+                    }
+                }
+                if !labeled.waited {
+                    missing = found.missing;
+                }
+            }
             if let ChecksVerdict::Failed(name) = &verdict {
                 bail!("not all GitHub checks passed: `{name}` failed on `{short}`");
             }
@@ -450,7 +483,15 @@ impl GithubCredentials {
                 && verdict == ChecksVerdict::NotStarted
                 && ready.without_ci.is_some()
                 && self.workflow_files(slug).await?.is_empty();
-            if settled && (verdict == ChecksVerdict::Passed || without_ci) {
+            let passed = settled && (verdict == ChecksVerdict::Passed || without_ci);
+            // Its checks passed, but a workflow its step's labels start ran none on the head:
+            // after a while, the boss goes on without it.
+            let labeled_out = passed && !missing.is_empty();
+            if labeled_out && started.elapsed() >= labeled_wait {
+                let words = labeled::missing_words(&missing, short, labeled_wait);
+                return Ok(PlanMergeCheck::LabeledMissing(words));
+            }
+            if passed && missing.is_empty() {
                 check_plan_pull_clean(pr)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
                 if strict {
@@ -475,7 +516,7 @@ impl GithubCredentials {
             let mut within = false;
             if let Some(limits) = stuck.filter(|_| verdict == ChecksVerdict::Pending) {
                 let now = chrono::Utc::now();
-                for job in &checked.running {
+                for job in &running {
                     if !job.past(limits, now) {
                         within = true;
                         continue;
@@ -495,6 +536,10 @@ impl GithubCredentials {
             let now = tokio::time::Instant::now();
             extended |= within && now >= deadline;
             if now >= deadline && !within {
+                if labeled_out {
+                    let words = labeled::missing_words(&missing, short, labeled_wait);
+                    return Ok(PlanMergeCheck::LabeledMissing(words));
+                }
                 let waited = if extended {
                     now.duration_since(started)
                 } else {
@@ -792,6 +837,10 @@ pub(crate) enum PlanMergeCheck {
     /// A check of its head was stuck in progress (#1623): the boss re-ran its job once, and
     /// checks the head again. The check's name, as plain text.
     Reran(String),
+    /// Its CI passed, but no check run from a workflow its step's labels start appeared on the
+    /// head in [`LABELED_CHECKS_WAIT`] (#1646): what its card says of it. The boss checks the
+    /// head again without waiting for them.
+    LabeledMissing(String),
 }
 
 /// What GitHub did when the boss asked it to merge a pull request's base branch into its

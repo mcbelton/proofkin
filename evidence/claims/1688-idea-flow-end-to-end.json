@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-FLOW-END-TO-END",
+      "area": "from an idea",
+      "claim": "A flow from an idea whose work goes to a squad runs end to end, with fake peers and a fake GitHub: started as New from an idea's Start starts it (its choices checked and its stages previewed, which starts nothing, then POST /api/ideas), its first stage's spec plan runs on the squad's member that shares the folder, and its pull request opens from the branch holding the whole spec package with its sign-offs. The stage waits for that pull request, then asks the owner to approve it; the second stage's plan starts on the squad only on Approve.",
+      "tests": [
+        "agents::an_idea_on_a_squad_runs_stage_one_to_its_pull_request_and_stage_two_on_approve"
+      ]
+    }
+  ]
+}

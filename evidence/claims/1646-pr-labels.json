@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PR-LABELS-1",
+      "area": "plans",
+      "claim": "A pull request step names the labels it adds to the pull request it opens with labels=a,b: a list that adds up when repeated, at most 10, each a name GitHub takes (at most 50 characters, with no comma or control character). The plan check refuses labels= on any other step and a list it can't use, and warns of the peers that could open the pull request from before v0.56.6, which would open it without them. A repository's plan conventions give each pull request step of its folders more with pr_labels: a, b, checked the same way: the boss adds them after the step's own when it sends the step, each once whatever its case, as its clone of the repository has them; a step in another folder, and a step that opens no pull request, get none. The plan editor offers labels= on pull request steps only.",
+      "tests": [
+        "lib::plan::parsing::a_pull_request_step_names_the_labels_it_adds_and_other_steps_take_none",
+        "lib::plan::parsing::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
+        "lib::plan::conventions::plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use",
+        "lib::plan::conventions::a_repositorys_pr_labels_go_on_its_folders_pull_request_steps_after_their_own",
+        "pull_reviews::a_conventions_pr_labels_windows_adds_the_label_when_a_pull_request_step_opens_its_pull_request",
+        "lib::plan::checking::the_plan_check_warns_when_a_peer_before_labels_could_open_a_labeled_pull_request",
+        "ui::typing_in_a_plan_suggests_option_keys_header_lines_and_step_kinds_with_their_meaning"
+      ]
+    },
+    {
+      "id": "PR-LABELS-2",
+      "area": "github",
+      "claim": "The agent that opens a pull request step's pull request adds the step's labels (its labels= and its repository's pr_labels:) when it opens it, through GitHub's API with its own account, so that the workflows that run on a label run before the merge. It adds each label once whatever its case, at most 10, and leaves off a name GitHub wouldn't take; its result says which labels it added, and which it didn't and why.",
+      "tests": [
+        "pull_reviews::a_pull_request_step_with_labels_windows_adds_the_label_when_it_opens_its_pull_request",
+        "pull_reviews::a_conventions_pr_labels_windows_adds_the_label_when_a_pull_request_step_opens_its_pull_request",
+        "lib::pulls::labels_are_added_once_each_and_the_output_says_which_were_not"
+      ]
+    }
+  ]
+}

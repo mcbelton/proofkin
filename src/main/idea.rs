@@ -15,7 +15,7 @@ pub(super) enum IdeaCommand {
         /// What it must respect: platforms, deadlines, policies.
         #[arg(long, default_value = "")]
         constraints: String,
-        /// The peer whose folder holds the work.
+        /// The peer whose folder holds the work, or `#squad`.
         #[arg(long)]
         peer: String,
         /// A folder the peer shares with you; its work lands there through pull requests
@@ -27,7 +27,9 @@ pub(super) enum IdeaCommand {
         )]
         folder: Option<String>,
         /// Or a new GitHub repository by this name, made with your account and linked as a
-        /// folder of your digital worker --peer. It says what it will make and asks first.
+        /// folder of --peer: your digital worker, a connected peer that links it for you, or
+        /// each member of the squad that can have it. It says what it will make and asks
+        /// first.
         #[arg(long, value_name = "NAME")]
         new_repo: Option<String>,
         /// The new repository's starter (see `proofkin repo create --help`).
@@ -48,7 +50,8 @@ pub(super) enum IdeaCommand {
         /// Don't ask: you confirm the new repository's name, visibility and owner.
         #[arg(long, requires = "new_repo")]
         yes: bool,
-        /// The squad that reviews the implementation (default: qa).
+        /// The squad that reviews the implementation: one of yours (default: qa if you have
+        /// it, else #any).
         #[arg(long)]
         reviewers: Option<String>,
         /// The folder's test check the implementation runs (default: test).
@@ -126,23 +129,31 @@ pub(super) async fn run_idea_command(command: IdeaCommand) -> Result<()> {
         } => {
             let starter = starter.unwrap_or_default();
             if let Some(name) = &new_repo {
-                // Nothing is made before the owner confirms what would be.
+                // Nothing is made before the owner confirms what would be. The running web UI
+                // says, as it can ask the peers it is connected to (a worker, or a squad's).
                 let me = Profile::open(&profile.name)?;
-                let worker = proofkin::workers::worker_of(&me, &peer)?;
-                let planned = proofkin::repo_new::plan(
-                    &worker,
-                    &proofkin::repo_new::NewRepo {
-                        name: name.clone(),
-                        owner: owner.clone(),
-                        private: !public,
-                        starter,
-                        license: license.clone(),
-                        spec,
-                        folder: Some(name.clone()),
-                    },
-                )
-                .await?;
-                println!("{}", planned.summary);
+                let wanted = serde_json::json!({
+                    "name": name,
+                    "owner": owner,
+                    "private": !public,
+                    "starter": starter,
+                    "license": license,
+                    "spec": spec,
+                    "folder": name,
+                    "peer": peer,
+                });
+                let Some(planned) =
+                    proofkin::ui::idea_in_running_ui(&me, Method::POST, "/api/new-repo", &wanted)
+                        .await?
+                else {
+                    bail!(
+                        "the web UI of '{}' isn't running: flows from an idea run there (start \
+                         the agent with `--ui --profile {}`)",
+                        me.name,
+                        me.name
+                    );
+                };
+                println!("{planned}");
                 if !confirmed(yes, "Create it and start the flow?")? {
                     println!("Nothing was created.");
                     return Ok(());
