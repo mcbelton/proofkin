@@ -457,15 +457,69 @@ function agentKind(id) {
   if (peer) return peer.owner ? "worker" : "agent";
   return workers?.list?.some((w) => w.id === id) ? "worker" : "agent";
 }
-/** The picture of an agent (`id`, its endpoint id), or of a squad or factory agent (`key`):
- * drawn from its key (ui/avatars.js), with its presence when `online` is given. Its `kind`
- * gives its shape: agents are circles, digital workers and factory agents hexagons, squads
- * rounded squares. It's decorative: its name is always beside it. */
-function avatar({ id, key = id, kind = agentKind(id) }, online, size) {
+/** The words of an avatar of `kind` (#1816), its tooltip and what screen readers read: none
+ * for your own peers ("agent") and machines, which have no corner mark. */
+function kindWords(kind) {
+  return {
+    boss: "boss", other: "another person's peer", worker: "digital worker", factory: "custom agent", squad: "squad",
+  }[kind] ?? null;
+}
+/** What the agent with endpoint id `id` is, for its avatar (#1816): its `kind`, which gives its
+ * shape and corner mark, and that kind in words (`text`). Only from what this agent knows,
+ * never from a name a peer gives itself:
+ * - the boss: this agent, when it isn't a digital worker and has digital workers of its own or
+ *   a connected peer that lets it control or upgrade it; or a peer this agent names its boss:
+ *   its owner's agent (a digital worker's), or one its allowlist lets control or upgrade it;
+ * - another person's peer: one the allowlist marks so, or that isn't the owner's own by the one
+ *   rule (#1325), named by the GitHub account it proved, else the one typed for it;
+ * - a digital worker: this agent, as its own profile says; a connected peer that names its
+ *   owner; or one of this agent's own;
+ * - else one of your own: a plain circle, with no words. */
+function agentMark(id) {
+  const me = state.me;
+  const workers = typeof workerState === "undefined" ? null : workerState;
+  const plain = { kind: "agent", text: null };
+  const boss = { kind: "boss", text: kindWords("boss") };
+  const worker = (owner) => ({ kind: "worker", text: owner ? `digital worker of ${owner}` : kindWords("worker") });
+  if (!id) return plain;
+  if (id === me?.id) {
+    if (me.boss || workers?.owner) return worker(workers?.owner ?? state.trusted?.find((t) => t.id === me.boss)?.name);
+    const bossing = (workers?.list?.length ?? 0) > 0 || (state.peers ?? []).some((p) => p.can_control || p.can_upgrade);
+    return bossing ? boss : plain;
+  }
+  const entry = state.trusted?.find((t) => t.id === id);
+  if (id === me?.boss || entry?.can_control || entry?.can_upgrade) return boss;
+  if (entry?.other_person || entry?.own_peer === false) {
+    const typed = String(entry.github ?? "").trim().replace(/^@/, "").split("/").pop();
+    const account = entry.proven?.login || typed;
+    return { kind: "other", text: account ? `${account}'s peer` : kindWords("other") };
+  }
+  const peer = state.peers?.find((p) => p.id === id);
+  if (peer) return peer.owner ? worker(peer.owner) : plain;
+  return workers?.list?.some((w) => w.id === id) ? worker(workers.profile) : plain;
+}
+/** The picture of an agent (`id`, its endpoint id), or of a squad, factory agent or machine
+ * (`key`): drawn from its key (ui/avatars.js), with its presence when `online` is given. Its
+ * `kind` gives its shape: agents are circles, digital workers and factory agents hexagons,
+ * squads rounded squares, machines screens. A corner badge marks the boss (a crown), another
+ * person's peer (a person), a digital worker (a robot), a custom agent (a spark) and a squad (a
+ * group); your own peers have none (#1816). Left out, the kind is agentMark's for `id`. The
+ * picture is decorative: the kind's words (`text`) are its tooltip (`title` replaces it) and
+ * what screen readers read, and the name is always beside it. */
+function avatar({ id, key = id, kind, text, title }, online, size) {
+  const mark = kind ? { kind, text: text === undefined ? kindWords(kind) : text } : agentMark(id);
   const design = avatars.design(key ?? "");
-  const node = el("span", { class: size ? `avatar ${size}` : "avatar", "data-kind": kind, "aria-hidden": "true" },
-    el("span", { class: "avatar-face" },
+  // The 18 px small avatar leaves the badge out, where it wouldn't be legible: its words keep it.
+  const badge = size === "small" ? null : avatars.marks[mark.kind];
+  const node = el("span", {
+    class: size ? `avatar ${size}` : "avatar", "data-kind": mark.kind,
+    "aria-hidden": mark.text ? null : "true", title: title ?? mark.text,
+  },
+    el("span", { class: "avatar-face", "aria-hidden": mark.text ? "true" : null },
       svgNode("svg", { viewBox: "0 0 8 8" }, svgNode("path", { d: avatars.glyph(design.cells) }))),
+    badge ? el("span", { class: "avatar-mark", "aria-hidden": "true" },
+      svgNode("svg", { viewBox: "0 0 12 12" }, svgNode("path", { d: badge, "fill-rule": "evenodd" }))) : null,
+    mark.text ? el("span", { class: "visually-hidden", text: mark.text }) : null,
     online === undefined ? null : el("span", { class: `presence${online ? " on" : ""}` }));
   // CSSOM, not a style attribute: the page's CSP forbids inline style attributes.
   for (const [n, [hue, light]] of [["1", design.from], ["2", design.to]]) {
@@ -474,26 +528,58 @@ function avatar({ id, key = id, kind = agentKind(id) }, online, size) {
   }
   return node;
 }
+/** The mark of the machine with id `id` (#1816), beside an agent's name: drawn from the id its
+ * agent reports, as avatars are from keys, so the agents on one machine show the same mark and
+ * no name changes it. Its tooltip names the machine, then `more`. Decorative where the words
+ * beside it say who shares the machine; `spoken` where none do (the header), so screen readers
+ * read its tooltip's words. None without an id. */
+function machineMark(id, more, spoken = false) {
+  if (typeof id !== "string" || !id) return null;
+  const words = [`Machine ${id.slice(0, 8)}`, more].filter(Boolean).join(" · ");
+  return avatar({ key: `machine:${id}`, kind: "machine", title: words, text: spoken ? words : null });
+}
+/** Who else reports machine `machine` (#1816) than the agent with endpoint id `id`: this agent,
+ * by its own record, then the connected peers, each by the name the allowlist gives it, as
+ * "same machine as boss (this agent), worker1"; null when none does. */
+function sameMachineAs(machine, id) {
+  if (!machine) return null;
+  const names = (state.peers ?? []).filter((p) => p.id !== id && p.machine?.id === machine).map((p) => p.name);
+  if (state.me?.machine === machine && state.me.id !== id) names.unshift(`${state.me.name} (this agent)`);
+  return names.length ? `same machine as ${names.join(", ")}` : null;
+}
 let shownFavicon = null;
-/** This agent's avatar beside its name, and as the tab's icon: tabs of different agents
- * (a boss, its workers, a devbox) stand apart. */
+/** This agent's avatar beside its name with its machine's mark after it, and its avatar as the
+ * tab's icon, with its kind's mark: tabs of different agents (a boss, its workers, a devbox)
+ * stand apart. */
 function renderMeAvatar() {
   const me = state.me;
-  if (!me) return;
-  const kind = agentKind(me.id);
-  $("#me-avatar").replaceChildren(avatar({ id: me.id, kind }));
-  if (shownFavicon === `${kind} ${me.id}`) return;
-  shownFavicon = `${kind} ${me.id}`;
+  if (!me?.id) return;
+  const mark = agentMark(me.id);
+  $("#me-avatar").replaceChildren(avatar({ id: me.id, ...mark }));
+  const machine = machineMark(me.machine, sameMachineAs(me.machine, me.id), true);
+  $("#me-machine").replaceChildren(...(machine ? [machine] : []));
+  $("#me-machine").hidden = !machine;
+  if (shownFavicon === `${mark.kind} ${me.id}`) return;
+  shownFavicon = `${mark.kind} ${me.id}`;
   const design = avatars.design(me.id);
   const color = ([hue, light]) => `hsl(${hue} 70% ${light}%)`;
+  const glyph = avatars.marks[mark.kind];
+  // The light theme's colors of the marks: an icon has no theme.
+  const glyphColor = { boss: "#9a5b00", other: "#0e7490", worker: "#4f46e5", factory: "#4f46e5", squad: "#586070" };
   const icon = svgNode("svg", { xmlns: "http://www.w3.org/2000/svg", viewBox: "0 0 8 8" },
     svgNode("defs", {}, svgNode("linearGradient", { id: "g", x2: "1", y2: "1" },
       svgNode("stop", { offset: "0", "stop-color": color(design.from) }),
       svgNode("stop", { offset: "1", "stop-color": color(design.to) }))),
-    kind === "worker"
+    mark.kind === "worker"
       ? svgNode("polygon", { points: "4,0 7.46,2 7.46,6 4,8 0.54,6 0.54,2", fill: "url(#g)" })
       : svgNode("circle", { cx: "4", cy: "4", r: "4", fill: "url(#g)" }),
-    svgNode("path", { d: avatars.glyph(design.cells), fill: "#fff" }));
+    svgNode("path", { d: avatars.glyph(design.cells), fill: "#fff" }),
+    // Its kind's mark in the corner, on white with a dark edge: legible on light and dark tab strips.
+    ...(glyph ? [
+      svgNode("circle", { cx: "5.85", cy: "2.15", r: "2", fill: "#fff", stroke: "#15181e", "stroke-width": "0.3" }),
+      svgNode("svg", { x: "4.3", y: "0.6", width: "3.1", height: "3.1", viewBox: "0 0 12 12" },
+        svgNode("path", { d: glyph, fill: glyphColor[mark.kind], "fill-rule": "evenodd" })),
+    ] : []));
   $("#favicon").href = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(icon))}`;
 }
 function providerLabel(p) {

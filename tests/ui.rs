@@ -16775,6 +16775,73 @@ fn avatars_are_unique_per_key_and_shaped_by_kind() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The state says which machine this agent runs on, the id its peers on the same machine report
+/// too, so the page marks every agent on that machine alike, this one included (#1816).
+#[tokio::test]
+async fn the_state_says_this_agents_machine_as_its_peers_on_it_report_theirs() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice] = chat_pages(home.path(), ["boss", "alice"], None).await;
+    connect_chat(&boss, &alice).await;
+    wait_until("the peer announces its machine", || {
+        boss.agent.peers().iter().any(|p| p.machine.is_some())
+    })
+    .await;
+    let state = boss.call("GET", "/api/state", None).await.json();
+    let machine = &state["me"]["machine"];
+    assert!(
+        machine.as_str().is_some_and(|id| id.len() == 36),
+        "{machine}"
+    );
+    assert_eq!(machine, &state["peers"][0]["machine"]["id"]);
+    boss.agent.shutdown().await;
+    alice.agent.shutdown().await;
+}
+
+/// Each allowlisted peer says whether it is the owner's own by the one rule (#1325), which its
+/// avatar's mark goes by (#1816): one marked as the owner's own is; one marked as another
+/// person's isn't; and one with neither mark and no account of the owner's proven isn't either,
+/// though no mark says so.
+#[tokio::test]
+async fn the_allowlist_says_which_peers_are_the_owners_own_by_the_one_rule() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    for (name, mark) in [
+        ("laptop", Some("own")),
+        ("carol", Some("other_person")),
+        ("stranger", None),
+    ] {
+        let id = SecretKey::generate().public().to_string();
+        let mut body = json!({ "ticket": id, "name": name, "shares": [] });
+        if let Some(mark) = mark {
+            body[mark] = json!(true);
+        }
+        let added = call_ui(port, Some(&token), "POST", "/api/trust", body).await;
+        assert_eq!(added.status, 200, "{}", added.body);
+    }
+    let state = call_ui(port, Some(&token), "GET", "/api/state", Value::Null)
+        .await
+        .json();
+    let mut listed: Vec<(String, bool, bool)> = state["trusted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let name = t["name"].as_str().unwrap().to_owned();
+            (name, t["own_peer"] == true, t["other_person"] == true)
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("carol".to_owned(), false, true),
+            ("laptop".to_owned(), true, false),
+            ("stranger".to_owned(), false, false),
+        ]
+    );
+    agent.shutdown().await;
+}
+
 /// Buttons that do a common action show its icon (#1874): every data-icon the web UI uses names
 /// an icon ui/app.css draws as a 24 × 24 SVG mask in the text's color, every icon is used, the
 /// header's, the Documents dialog's and every dialog's Close carry theirs, and Cancel, OK, Done

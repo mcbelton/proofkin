@@ -2,8 +2,9 @@
 // of its own: a mirrored 5×5 pattern on a two-color gradient, worked out from its key (an
 // agent's endpoint id, which a peer can't choose; a squad's name; a factory agent's publisher
 // and name). The same key gives the same picture in every agent's web UI, and a name another
-// peer gives itself can't copy it. app.js draws it (avatar()), its shape from what it is. This
-// part is pure: tests/avatars.test.cjs runs it in node.
+// peer gives itself can't copy it. A machine's mark is drawn the same way from the machine id
+// its agents report. app.js draws them (avatar()), the shape and the corner mark from what it
+// is (marks). This part is pure: tests/avatars.test.cjs runs it in node.
 const avatars = (() => {
   // Hues that keep a white pattern legible, each with the lightness that does it (greens and
   // teals are bright, so they're darker). No yellows (from 41° to 139°): white doesn't show on them.
@@ -76,5 +77,20 @@ const avatars = (() => {
       .join("");
   }
 
-  return { design, glyph };
+  // The glyph of each kind's corner mark (#1816), one SVG path in a 12 × 12 view, filled with
+  // the even-odd rule (the robot's eyes and mouth are holes): the boss's crown, another
+  // person's peer's person, a digital worker's robot, a custom (factory) agent's spark and a
+  // squad's group. Your own peers (agents) and machines have none.
+  const marks = {
+    boss: "M1 3.5 3.9 6.6 6 2l2.1 4.6L11 3.5l-1 5.8H2zM2 10.1h8v1.2H2z",
+    other: "M6 1.2a2.4 2.4 0 1 1 0 4.8 2.4 2.4 0 0 1 0-4.8zM1.6 11.4c0-2.9 2-4.7 4.4-4.7s4.4 1.8 4.4 4.7z",
+    worker: "M5.4 0.6h1.2v1.9H5.4zM2.8 2.9h6.4a1.6 1.6 0 0 1 1.6 1.6v4.9a1.6 1.6 0 0 1-1.6 1.6H2.8"
+      + "a1.6 1.6 0 0 1-1.6-1.6V4.5a1.6 1.6 0 0 1 1.6-1.6zM3.6 5.4h1.7v1.7H3.6zM6.7 5.4h1.7v1.7H6.7z"
+      + "M4.3 8.4h3.4v0.9H4.3z",
+    factory: "M6 0.6C6.5 3.9 8.1 5.5 11.4 6 8.1 6.5 6.5 8.1 6 11.4 5.5 8.1 3.9 6.5 0.6 6 3.9 5.5 5.5 3.9 6 0.6z",
+    squad: "M3.1 1.8a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8zM8.9 1.8a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8z"
+      + "M0.5 11c0-2.6 1.1-4.3 2.6-4.3s2.6 1.7 2.6 4.3zM6.3 11c0-2.6 1.1-4.3 2.6-4.3s2.6 1.7 2.6 4.3z",
+  };
+
+  return { design, glyph, marks };
 })();
