@@ -4,7 +4,9 @@
 //! chats, when it wasn't running, and whether it runs as a sign-in service; changes to every
 //! setting the
 //! `proofkin standin` commands change, checked as they check them, saying which field is
-//! wrong; trying a question as `proofkin standin ask` does, keeping nothing; and the queue and
+//! wrong, the owner's name among them (see [`super::profile_name`]); trying a question as
+//! `proofkin standin ask` does, keeping nothing, and saying what is missing for an answer; and
+//! the queue and
 //! the log, as `proofkin standin queue` and `log` give them, with marking a taken message done
 //! and answering it, as `proofkin standin queue answer` does.
 //! Each handler reads the profile as it is now, and each change holds the configuration's (or
@@ -29,8 +31,8 @@ use crate::standin::listening::{Listed, Place};
 use crate::standin::log::{self, Entry};
 use crate::standin::polls::{self, Polls};
 use crate::standin::{
-    Away, Inactive, StandIn, Topic, TopicMode, hosting_warning, parse_asker, parse_cooldown,
-    parse_mcp, parse_retention,
+    Away, Inactive, MAX_AWAY_MESSAGE_CHARS, StandIn, Topic, TopicMode, UNTIL_UNKNOWN,
+    hosting_warning, owner_name, parse_asker, parse_cooldown, parse_mcp, parse_retention,
 };
 
 /// Refuses a request because of its field `field`, in `error`'s words.
@@ -113,6 +115,8 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "default_text": StandIn::default().label(profile).text,
             "shown": label.describe(),
         },
+        "name": super::profile_name::view(profile),
+        "away_message": away_message_of(profile, standin, &absence),
         "audience": {
             "everyone": standin.audience.everyone,
             "allow": standin.audience.allow,
@@ -165,6 +169,31 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
 /// Seconds since the Unix epoch in milliseconds, as the page shows times.
 fn ms(secs: i64) -> i64 {
     secs.saturating_mul(1000)
+}
+
+/// The owner's away message in `standin`, `profile`'s stand-in, with the owner away or not as
+/// `absence` says: the message as set (`set`, null for the default), the most characters it
+/// may have, its placeholders, what `{name}` says (`owner`), what `{until}` says (`until`, the
+/// end of the absence, null when it has none) and says without one, the default line a
+/// message replaces (`default_line`), the away line as each conversation hears it first now
+/// (`line`), the first take-a-message reply that says it (`first_reply`), and what later ones
+/// there say instead (`later_reply`).
+fn away_message_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> Value {
+    let owner = owner_name(profile);
+    let until = absence.until.as_deref();
+    json!({
+        "set": standin.away_message,
+        "max_chars": MAX_AWAY_MESSAGE_CHARS,
+        "placeholders": ["{name}", "{until}"],
+        "owner": owner,
+        "until": until,
+        "until_unknown": UNTIL_UNKNOWN,
+        "default_line": StandIn::default_away_line(&owner, until),
+        "line": standin.away_line(&owner, until),
+        "first_reply": standin.take_message_reply(&owner, until),
+        "later_reply": standin.saved_reply(&owner),
+        "shown": standin.describe_away_message(&owner),
+    })
 }
 
 /// When the agent last polled `profile`'s Teams chats and whether it ran as the sign-in
@@ -328,6 +357,7 @@ enum Change {
     Enabled(bool),
     Away(Away),
     Label(String),
+    AwayMessage(String),
     Everyone,
     Allow(Vec<String>),
     Deny(Vec<String>),
@@ -349,6 +379,7 @@ impl Change {
             Self::Enabled(on) => standin.enabled = on,
             Self::Away(away) => standin.away = away,
             Self::Label(text) => standin.set_label(&text)?,
+            Self::AwayMessage(text) => standin.set_away_message(&text)?,
             Self::Everyone => standin.audience.set_everyone(),
             Self::Allow(people) => standin.audience.set_allow(&people)?,
             Self::Deny(people) => standin.audience.set_deny(&people)?,
@@ -416,13 +447,24 @@ pub(super) fn only(
     }
 }
 
-/// The changes `body` asks for, each with the field it changes, in a fixed order: refused,
-/// naming the field, when a value isn't one the setting takes.
-fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
-    const SETTINGS: [&str; 12] = [
+/// The changes a request to `PUT /api/standin` asks for (see [`changes_in`]).
+struct Changes {
+    /// The owner's name, checked (empty to clear it), when the request names one: the
+    /// profile's, not the stand-in's.
+    name: Option<String>,
+    /// Each change to a stand-in setting, with the field it changes, in a fixed order.
+    settings: Vec<(String, Change)>,
+}
+
+/// The changes `body` asks for (see [`Changes`]). Refused, naming the field, when a value
+/// isn't one the setting takes.
+fn changes_in(body: &Value) -> Result<Changes, ApiError> {
+    const SETTINGS: [&str; 14] = [
         "enabled",
         "away",
         "label",
+        "name",
+        "away_message",
         "audience",
         "escalation",
         "limits",
@@ -462,6 +504,13 @@ fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
     }
     if let Some(value) = body.get("label") {
         add("label", Change::Label(text("label", value)?));
+    }
+    if let Some(value) = body.get("away_message") {
+        let message = match value {
+            Value::Null => String::new(),
+            message => text("away_message", message)?,
+        };
+        add("away_message", Change::AwayMessage(message));
     }
     if let Some(value) = body.get("audience") {
         let (field, change) = audience(value)?;
@@ -542,7 +591,14 @@ fn changes_in(body: &Value) -> Result<Vec<(String, Change)>, ApiError> {
             .ok_or_else(|| refused("digest_daily", "digest_daily is true or false"))?;
         add("digest_daily", Change::DigestDaily(on));
     }
-    Ok(changes)
+    let name = body
+        .get("name")
+        .map(super::profile_name::checked)
+        .transpose()?;
+    Ok(Changes {
+        name,
+        settings: changes,
+    })
 }
 
 /// The change to who the stand-in answers `value` asks for, and the field it changes:
@@ -580,20 +636,34 @@ fn audience(value: &Value) -> Result<(&'static str, Change), ApiError> {
 }
 
 /// Changes the settings the body names (see [`changes_in`]), all of them or, when one is
-/// refused, none.
+/// refused, none. The owner's name (`name`) is the profile's, not the stand-in's: it is
+/// checked with the rest, and saved once they are.
 pub(super) async fn change(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let changes = changes_in(&body)?;
+    let Changes { name, settings } = changes_in(&body)?;
     let profile = s.profile_now();
-    save(&profile, |standin, field| {
-        for (name, change) in changes {
-            *field = name;
-            change.apply(&profile, standin)?;
-        }
-        Ok(())
-    })
+    // Only the owner's name changes nothing of the stand-in: its file stays as it is.
+    let saved = match (&name, settings.is_empty()) {
+        (Some(_), true) => None,
+        _ => Some(save(&profile, |standin, field| {
+            for (name, change) in settings {
+                *field = name;
+                change.apply(&profile, standin)?;
+            }
+            Ok(())
+        })?),
+    };
+    let Some(name) = name else {
+        return saved.ok_or_else(|| internal("nothing was saved"));
+    };
+    profile
+        .set_display_name(&name)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    Ok(Json(state_of(&profile, &standin)))
 }
 
 /// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
@@ -756,7 +826,10 @@ fn listed_of(value: &Value) -> Result<Listed, ApiError> {
 /// the place's topics, and the answer gives the place, the topic it routed to, or that the
 /// question is off the place's subject (`off_subject`, what the place does then). It still
 /// never replies there and never queues a message. A place the owner hasn't listed is
-/// refused.
+/// refused. When it takes a message for want of a topic or of knowledge, the answer says what
+/// is missing and where to add it (`missing`: `what`, `subject`, `shown`, the views it names
+/// as `links`, and `add_topic`, prefilled, when a topic is what to add; see
+/// [`crate::standin::Missing`]).
 pub(super) async fn try_question(
     State(s): State<AppState>,
     Json(body): Json<Value>,
@@ -994,6 +1067,7 @@ pub(super) async fn digest_view(
     let mut answer = view.to_json();
     answer["daily"] = json!(standin.digest_daily);
     answer["notices"] = crate::workiq::notice::Setting::of(&profile).to_json();
-    answer["shown"] = json!(view.describe(&profile.name, &chrono::Local));
+    let owner = owner_name(&profile);
+    answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
     Ok(Json(answer))
 }

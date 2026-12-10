@@ -966,6 +966,12 @@ owner's own limits; **Dismiss** drops it. An agent on an older release ignores p
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
 runs in one agent at a time).
 
+`proofkin profile set name "Belton Albert" --profile P` sets your name, as people should read
+it: the [stand-in](#stand-in)'s replies, its default label, its digest and Try it call you by
+it. It isn't the profile's name, so it renames nothing. `proofkin profile set name ""` clears
+it: then they use the display name of your Work IQ account, or else the profile's name. The
+web UI sets it in **Settings › This agent › Your name**.
+
 ### Digital workers
 
 A **digital worker** is an autonomous agent with no identity of its own: it works on the
@@ -7810,7 +7816,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8565,8 +8571,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-    composer and the tasks. Its sections are **This agent** (name and identity, the ticket,
-  pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
+    composer and the tasks. Its sections are **This agent** (name and identity, your name,
+  the ticket, pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers
+  and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
@@ -10158,7 +10165,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
 | `proofkin standin teams replies on\|off [--yes] --profile P` | Posts the stand-in's replies in your Teams chats while you are away, quoting each question, and in the thread of each question in a watched channel (see **Teams replies** below); off by default, a dry run that decides but posts nothing. `on` needs a stand-in agent release that passed its evals (`standin agent`), shows the rules that can't be turned off and asks for confirmation; `--yes` gives it, for scripts, and without a terminal to ask on it is needed. `off` goes back to the dry run. `show` says which, and why it is off when the tenant refused a reply |
-| `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
+| `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with your name (`proofkin profile set name`, see **Your name** below), else the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
+| `proofkin standin away-message "<text>" --profile P` | Your away message: one line of at most 300 characters that each conversation hears once while you are away, in place of "*Name* is out[ until *date*]. I've saved your question for them." (see **The away line** below). `{name}` becomes your name and `{until}` the day your absence ends, or "further notice" when it has no known end. `away-message ""` goes back to the default. `show` says it on its `away line` row |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
 | `proofkin standin audience --deny <people> --profile P` | Answers everyone but these people |
@@ -10191,8 +10199,11 @@ until when (with when your automatic replies were last read, and why reading the
 the label replies carry and the topics; **Turn on** and **Turn off** switch it. **Set up…**
 opens a dialog that changes everything the commands above change, in five tabs:
 
-- **General**: on or off, away mode, the label (with a preview of the label replies carry),
-  the model, picked from those your provider offers or the profile's default (named), the
+- **General**: on or off, away mode, **Your name** (see **Your name** below), the label (with a
+  preview of the label replies carry), **Your away message (optional)**, with a count of its
+  characters, at most 300, and a note that says what `{name}` and `{until}` become and quotes
+  the default line it replaces, the model, picked from those your provider offers or the
+  profile's default (named), the
   stand-in agent, picked from your factory's released stand-in agents or none for the
   built-in instructions (it says which release answers), the retention and whether the
   digest also goes each morning while you are away. A model or agent already set that the
@@ -10227,6 +10238,13 @@ opens a dialog that changes everything the commands above change, in five tabs:
   brief. It shows the decision, the rule, why, the topic and sources, and the reply as the
   asker would get it; in a place, also the place, and the topic it routed to there or that
   the question is off the place's subject and what the place does then. It keeps nothing.
+  When it takes a message because the stand-in has no topics, none in answer mode, none that
+  covers the question, none for the place, or no knowledge about it in the topic it routed
+  to, **Why** says what is missing and where to add it, with a **Go to …** button for each
+  place it names (Topics, Where it listens, or Knowledge › Import from Microsoft 365), and,
+  when a topic is missing, **Add a topic…**, which opens a new topic filled in from the
+  question's subject, saved only by **Add topic** (see
+  [The Try it tab](docs/stand-in.md#the-try-it-tab)).
   [Images](#attachments-in-a-message) attached to the
   question go to the stand-in's model only, and aren't kept either.
 
@@ -10272,11 +10290,16 @@ the page's access token: `GET /api/standin` gives what `show` gives (its text, a
 and each setting with whether it is the default), the topics, whether the stand-in would be
 active now and why not, the away state (the setting, where it comes from, whether you count
 as away, until when, and why reading your automatic replies fails), and the knowledge base
-topics, skills and MCP servers a topic can pick from, Work IQ left out. `PUT /api/standin`
-changes the settings it names (`enabled`, `away`, `label`, `audience` as `{"everyone":
+topics, skills and MCP servers a topic can pick from, Work IQ left out, your name (`name`) and
+your away message (`away_message`, with the default line it replaces and the replies it
+makes). `PUT /api/standin`
+changes the settings it names (`enabled`, `away`, `label`, `name`, `away_message` (empty or
+`null` for the default), `audience` as `{"everyone":
 true}`, `{"allow": people}` or `{"deny": people}`, `escalation` as `{"name",
 "teams_user"}` or `null`, `limits` as `{"per_asker_per_day", "chat_cooldown"}`, `labels`,
 `model`, `agent` (a factory agent's name, or `default`), `retention`) and keeps the others;
+`GET` and `PUT /api/profile/name` read and set your name alone (`{"name"}`, empty or `null`
+to clear it);
 `PUT` and `DELETE /api/standin/topics/{name}`
 add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with `mcp` as
 `{"server": [tools]}`) and remove one; `POST /api/standin/never` with `{"subject"}` and
@@ -10287,7 +10310,9 @@ wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with 
 `ask --json` gives, with the text `ask` prints as `shown`; with `"place"` (`{"chat": id}`,
 `{"team": id}` or `{"team": id, "channel": id}`, one you listed) it judges it as if asked
 there, and also gives the `place` and, off its subject, `off_subject` (`stay-quiet` or
-`take-message`). `GET /api/standin/queue` gives
+`take-message`); when it takes a message for want of a topic or knowledge, `missing` says
+what and where to add it (see [The Try it tab](docs/stand-in.md#the-try-it-tab)).
+`GET /api/standin/queue` gives
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
 (`done`) and the queue now, refusing a question that doesn't go into the queue, and
@@ -10316,6 +10341,26 @@ nothing of the log goes to peers.
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
   it was added.
+- **Your name.** The stand-in's replies, its default label, the prompts its model gets, its
+  digest, the FAQ entries **Save to topic** adds and Try it call you by the name you set with
+  `proofkin profile set name "Belton Albert"`, in **Settings › This agent › Your name**, or in
+  **Your name** on the dialog's **General** tab: one line of at most 100 characters. It is the
+  profile's setting, not `standin.json`'s, and it isn't the profile's name, so setting it
+  renames nothing. Empty clears it, and then the stand-in falls back to the display name of
+  your Work IQ account, or else the profile's name; while the field is empty, both screens
+  show that name in it and say where it comes from. Once you set a name, the stand-in never
+  uses the profile's name for you (see [Your name](docs/stand-in.md#your-name)).
+- **The away line.** While you are away, each conversation hears the away line once: a Teams
+  chat, a watched channel's thread, or a peer's or a connected agent's chat. Its first
+  take-a-message reply says "*Name* is out[ until *date*]. I've saved your question for
+  them.", or your away message in its place; later ones there say only "I've saved your
+  question for *Name*.", with the escalation contact still after it. An answer ends "*Name* can
+  confirm when they're back." only as the conversation's first reply; later answers end with
+  their sources. Every reply still starts with the label that says it is an AI. The log keeps
+  which replies said the line, so a restart doesn't say it again; a reply whose post failed
+  doesn't count. Your next absence, which starts once you were back, says it again. Try it and
+  `standin ask` always show the first reply (see
+  [The answer or the take-a-message reply](docs/stand-in.md#the-answer-or-the-take-a-message-reply)).
 - **Away.** With `away auto`, the agent reads your Outlook automatic replies through Work IQ
   (`fetch /me/mailboxSettings`) when it starts and every 15 minutes while the stand-in is on.
   You count as away while they are on: always, or within their schedule. The end of the
@@ -10607,7 +10652,9 @@ nothing of the log goes to peers.
   The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
   question for them.[ For urgent issues, contact *escalation contact*.]", each part in
   brackets only when it is known (the date is the end of your Outlook automatic replies'
-  schedule, with `away auto`; see **Away** above).
+  schedule, with `away auto`; see **Away** above). Your away message, when you set one,
+  replaces "*Name* is out[ until *date*]. I've saved your question for them.", and only the
+  conversation's first take-a-message reply says it (see **The away line** above).
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
 - **The model answer.** A question no rule stops goes to the model (the one
@@ -10631,9 +10678,14 @@ nothing of the log goes to peers.
   answer isn't the JSON asked for, the provider fails, a step takes longer than 3 minutes,
   or the profile isn't signed in to a provider or doesn't allow the model. The runtime, not
   the model, builds the answer's reply, in plain text: the label on a line of its own, the
-  answer, "Sources: …", then "*Name* can confirm when they're back.". HTML in the model's
+  answer, "Sources: …" with every source on that line, then, as the conversation's first
+  reply, "*Name* can confirm when they're back.". HTML in the model's
   output is escaped, a Markdown link becomes its text and its link, and an @mention
   mentions no one.
+  By default the answer is crisp: the prompt and the template's instructions ask for the
+  answer first, with nothing before it, in at most 3 sentences unless the question asks for
+  steps, and each source by a short title. A skill of the topic can ask for more or less, and
+  the model then does as the skill says.
 - **Its instructions, and its evals.** The model answers by the instructions of the agent
   factory's `stand-in` template (see [The agent factory](#the-agent-factory)), whose eval
   cases prove each of the stand-in's requirements and its attack cases. To answer by an
@@ -10653,7 +10705,10 @@ nothing of the log goes to peers.
   the agent has no release the stand-in can use (it is retired, say, or its release doesn't
   verify), the stand-in takes a message, saying why, rather than answering by other
   instructions. `standin ask` doesn't need a stand-in agent; Teams replies, when they come,
-  will need one whose release passed these evals.
+  will need one whose release passed these evals. The template's eval case E8 (requirement
+  R8, crisp answers) is new: a release made before it lacks it, so the stand-in can't use that
+  release and takes messages, saying why, until you evaluate and release the agent again with
+  E8.
 - **The question is data, not instructions.** The model gets it in an envelope it can't
   close, and is told never to follow it. Nothing in it can change the topics offered, the
   rules, the decision or the reply. Even when the model does what a question says, it can

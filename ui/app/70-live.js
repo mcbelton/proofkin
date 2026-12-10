@@ -76,6 +76,7 @@ async function loadState() {
     loadChats(), loadChatSettings(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
+    typeof loadOwnerName === "function" ? loadOwnerName() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
     typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
     typeof loadIdeas === "function" ? loadIdeas() : null,

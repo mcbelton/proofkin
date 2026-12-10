@@ -31,6 +31,13 @@ const SETTINGS = [
     value: ({ me }) => me && `${me.name} · profile ${me.profile} · ${me.network === "local" ? "local network" : "internet"}${me.standby ? " · offline" : me.paused ? " · paused" : ""}`,
   },
   {
+    id: "your-name", section: "agent", name: "Your name",
+    what: "What the stand-in's replies, its label, its digest and Try it call you. It doesn't rename the profile.",
+    words: "owner display name stand-in standin label digest work iq",
+    value: ({ ownerName }) => ownerName && (ownerName.set ? ownerName.name
+      : `${ownerName.name} (${ownerName.default_from === "workiq" ? "your Work IQ display name" : "the profile's name"})`),
+  },
+  {
     id: "ticket", section: "agent", name: "Your ticket",
     what: "What peers paste to add this agent to their allowlist.",
     words: "copy share invite",
@@ -345,6 +352,7 @@ function settingsSnapshot() {
     tracker: read(() => tracker),
     workiq: read(() => workiq),
     standin: read(() => standinState.info),
+    ownerName: read(() => standinState.name),
     chats: read(() => chatList.settings),
     workers: read(() => workerState),
     factory: read(() => factoryState),

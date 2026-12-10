@@ -294,7 +294,7 @@ fn the_stand_in_template_is_listed_and_a_draft_from_it_passes_check() {
         .find(|line| line.trim_start().starts_with("stand-in "))
         .expect(&templates);
     let purpose = "Answers questions people ask its owner";
-    for part in ["read-only", " 15  ", purpose] {
+    for part in ["read-only", " 16  ", purpose] {
         assert!(standin.contains(part), "{part:?} isn't in: {standin}");
     }
 

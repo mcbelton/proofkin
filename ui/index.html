@@ -610,6 +610,22 @@
             <div class="setting-about"></div>
             <dl class="facts" id="facts"></dl>
           </section>
+          <section class="card setting" aria-labelledby="setting-your-name-h" data-setting="your-name">
+            <div class="card-head"><h3 id="setting-your-name-h">Your name</h3></div>
+            <div class="setting-about"></div>
+            <form class="owner-name" id="owner-name-form" novalidate>
+              <div class="field">
+                <label for="owner-name">Your name</label>
+                <input id="owner-name" type="text" autocomplete="name" spellcheck="false" disabled aria-describedby="owner-name-hint owner-name-error">
+                <span class="muted small" id="owner-name-hint">Loading…</span>
+              </div>
+              <p class="form-error field-error" id="owner-name-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="owner-name-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="owner-name-save" disabled data-icon="save">Save name</button>
+              </div>
+            </form>
+          </section>
           <section class="card" aria-labelledby="ticket-h" data-setting="ticket">
             <div class="card-head"><h3 id="ticket-h">Your ticket</h3></div>
             <div class="setting-about"></div>
@@ -1562,10 +1578,24 @@
             <p class="form-error field-error" id="standin-away-error" role="alert"></p>
           </fieldset>
           <div class="field">
+            <label for="standin-owner-name">Your name</label>
+            <input id="standin-owner-name" type="text" autocomplete="name" spellcheck="false" aria-describedby="standin-owner-name-hint standin-owner-name-error">
+            <span class="muted small" id="standin-owner-name-hint"></span>
+            <p class="form-error field-error" id="standin-owner-name-error" role="alert"></p>
+          </div>
+          <div class="field">
             <label for="standin-label">Label on every reply</label>
             <input id="standin-label" type="text" autocomplete="off" aria-describedby="standin-label-preview standin-label-error">
             <span class="muted small" id="standin-label-preview"></span>
             <p class="form-error field-error" id="standin-label-error" role="alert"></p>
+          </div>
+          <div class="field">
+            <label for="standin-away-message">Your away message <span class="muted">(optional)</span></label>
+            <input id="standin-away-message" type="text" autocomplete="off" aria-describedby="standin-away-message-hint standin-away-message-count standin-away-message-note standin-away-message-error">
+            <span class="muted small" id="standin-away-message-hint"></span>
+            <span class="muted small" id="standin-away-message-count"></span>
+            <span class="muted small" id="standin-away-message-note"></span>
+            <p class="form-error field-error" id="standin-away-message-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="standin-model">Model</label>

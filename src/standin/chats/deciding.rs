@@ -90,6 +90,8 @@ impl Decider {
                 reply: None,
                 off_subject: None,
                 model: None,
+                away_line: None,
+                lacking: None,
             }
         } else {
             let standin = StandIn::load(&profile.standin_path())?;
@@ -113,7 +115,11 @@ impl Decider {
             if present {
                 standin.present(owner, judged)
             } else {
-                judged
+                // The away line once in each conversation an absence: in the chat, or in the
+                // channel's thread.
+                let now = poster.clock.now().timestamp();
+                let told = conversations::told(profile, standin.away, &asked.chat, thread, now)?;
+                standin.in_conversation(owner, judged, &answering, told)
             }
         };
         // The settings as they are now, after the model: the owner may have changed them.
@@ -1582,5 +1588,120 @@ mod tests {
         );
         let lines = logged.join("\n");
         assert!(!lines.contains(PRIVATE), "{lines}");
+    }
+
+    /// Each conversation hears the away line once an absence, and the stand-in's log keeps
+    /// what it heard. In Adele's 1:1 chat, the first take-a-message reply says Alice Smith is
+    /// out; a later one, after a restart, says only that the question is saved for her; and a
+    /// later answer leaves out "Alice Smith can confirm when they're back.". Megan's group
+    /// chat, another conversation, hears the line too. Once Alice was back, as the digest's
+    /// watcher notes it, her next absence says the line again. Every reply keeps the label.
+    #[tokio::test]
+    async fn each_chat_hears_the_away_line_once_an_absence_and_again_the_next() {
+        let mut alice = Alice::new();
+        let connect: Connect = Box::new(|| anyhow::bail!("the digest needs no Work IQ here"));
+        let log: Log = Arc::new(|_: &str| {});
+        let clock = alice.clock.clone() as Arc<dyn Clock>;
+        let tz = FixedOffset::east_opt(3_600).unwrap();
+        let mut digest =
+            crate::standin::digest::Watcher::new(&alice.profile, connect, clock, tz, log);
+        let asks = |id: &str, from: Value, at: &str, text: &str, mentions: &[&str]| {
+            let html = format!("<p>{QUESTION} {text}</p>");
+            message(id, from, at, &html, mentions)
+        };
+        alice.at("2026-12-15 09:00").await;
+        digest.tick().await;
+
+        alice.serve(
+            CHATS,
+            list(vec![chat(ONE, "oneOnOne", "2026-12-15 09:01", None)], None),
+        );
+        let first = asks(
+            "lunch-1",
+            adele(),
+            "2026-12-15 09:01",
+            "Free for lunch?",
+            &[],
+        );
+        alice.serve(&messages(ONE), list(vec![first], None));
+        alice.at("2026-12-15 09:02").await;
+
+        alice.restart();
+        alice.serve(
+            CHATS,
+            list(vec![chat(ONE, "oneOnOne", "2026-12-15 09:15", None)], None),
+        );
+        let again = asks(
+            "lunch-2",
+            adele(),
+            "2026-12-15 09:15",
+            "And lunch then?",
+            &[],
+        );
+        alice.serve(&messages(ONE), list(vec![again], None));
+        alice.at("2026-12-15 09:16").await;
+
+        let chats = vec![
+            chat(ONE, "oneOnOne", "2026-12-15 09:30", None),
+            chat(GROUP, "group", "2026-12-15 09:31", None),
+        ];
+        alice.serve(CHATS, list(chats, None));
+        let release = "When does the payments release ship?";
+        let release = asks("release-1", adele(), "2026-12-15 09:30", release, &[]);
+        alice.serve(&messages(ONE), list(vec![release], None));
+        let text = "<at id=\"0\">Alice Smith</at> lunch on Friday?";
+        let group = asks("group-1", megan(), "2026-12-15 09:31", text, &[OWNER]);
+        alice.serve(&messages(GROUP), list(vec![group], None));
+        alice.at("2026-12-15 09:32").await;
+
+        // Back, then away again: a new absence.
+        alice.set(true, Away::Off);
+        alice.at("2026-12-15 10:00").await;
+        digest.tick().await;
+        alice.set(true, Away::On);
+        alice.at("2026-12-15 11:00").await;
+        digest.tick().await;
+        alice.serve(
+            CHATS,
+            list(vec![chat(ONE, "oneOnOne", "2026-12-15 11:05", None)], None),
+        );
+        let next = asks(
+            "lunch-3",
+            adele(),
+            "2026-12-15 11:05",
+            "lunch next week?",
+            &[],
+        );
+        alice.serve(&messages(ONE), list(vec![next], None));
+        alice.at("2026-12-15 11:06").await;
+
+        let entries = alice.entries();
+        let said: Vec<(&str, Option<&str>, Option<bool>)> = entries
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                (id, entry.reply.as_deref(), entry.away_line)
+            })
+            .collect();
+        let away = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question \
+                    for them.";
+        let saved = "Alice Smith's stand-in (AI): I've saved your question for Alice Smith.";
+        let answer = "Alice Smith's stand-in (AI)\n\nThe payments release ships on 4 June.\n\n\
+                      Sources: payments-release: \"What the team knows\" (payments-release)";
+        assert_eq!(
+            said,
+            [
+                ("lunch-1", Some(away), Some(true)),
+                ("lunch-2", Some(saved), Some(false)),
+                ("release-1", Some(answer), Some(false)),
+                ("group-1", Some(away), Some(true)),
+                ("lunch-3", Some(away), Some(true)),
+            ]
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.posting == Some(Posting::DryRun))
+        );
     }
 }

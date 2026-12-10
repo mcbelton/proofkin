@@ -72,6 +72,7 @@ mod plan_runs;
 mod plan_start;
 mod plan_view;
 mod playbooks;
+mod profile_name;
 mod proxy;
 mod releases;
 mod repo_connect;
@@ -2273,6 +2274,10 @@ async fn start_inner(
         .route("/api/workiq/sign-in", post(workiq::sign_in))
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
+        .route(
+            "/api/profile/name",
+            get(profile_name::get).put(profile_name::put),
+        )
         .route("/api/standin", get(standin::state).put(standin::change))
         .route("/api/standin/choices", get(standin_choices::choices))
         .route(

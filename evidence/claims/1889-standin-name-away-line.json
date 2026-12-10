@@ -1,0 +1,58 @@
+{
+  "claims": [
+    {
+      "id": "STAND-NAME",
+      "area": "stand-in",
+      "claim": "The owner's name (#1889): proofkin profile set name NAME, GET and PUT /api/profile/name, and name in PUT /api/standin set the profile's display_name, trimmed, one line of at most 100 characters (anything else is refused, naming the field name and changing nothing); empty or null clears it, and it renames nothing. The stand-in calls the owner by it, else by the display name of their Work IQ account, else by the profile's name: in every reply (the take-a-message reply, an answer's last line), the default label, the prompts, Try it and the digest, which never show the profile's name for the owner once a name is set (the digest gives it only in its commands). GET /api/standin gives the name, where its default comes from and the label it makes.",
+      "tests": [
+        "lib::standin::responding::a_set_name_replaces_the_profiles_in_every_reply_and_in_try_it",
+        "standin::profile_set_name_and_away_message_name_the_owner_in_show_ask_and_the_digest",
+        "lib::standin::digest::in_a_teams_chat_the_digest_has_only_the_counts",
+        "ui::the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing"
+      ]
+    },
+    {
+      "id": "STAND-AWAY-LINE",
+      "area": "stand-in",
+      "claim": "Each conversation (a Teams chat, a watched channel's thread, a peer's or an agent's chat) hears the away line once an absence (#1889): its first take-a-message reply says \"Name is out[ until date]. I've saved your question for them.\", later ones only \"I've saved your question for Name.\", and an answer ends \"Name can confirm when they're back.\" only as the conversation's first reply, every reply keeping its label. The stand-in's log keeps which replies said the line, so a restart doesn't repeat it; a reply whose posting failed doesn't count, and a dry run does.       Another chat is another conversation, and once the owner was back, as the digest's watcher notes it, the next absence says the line again; with away auto, so does one whose automatic replies' schedule started after the conversation's last reply, though no return was seen. Try it is a conversation of its own and reads nothing of the others.",
+      "tests": [
+        "lib::standin::chats::deciding::each_chat_hears_the_away_line_once_an_absence_and_again_the_next",
+        "lib::standin::conversations::a_peers_conversation_hears_the_away_line_once",
+        "lib::standin::conversations::an_answer_ends_with_can_confirm_only_as_the_conversations_first_reply",
+              "lib::standin::conversations::each_channel_thread_is_a_conversation_and_a_failed_post_tells_it_nothing",
+              "lib::standin::conversations::with_away_auto_a_new_schedule_is_a_new_absence_though_no_return_was_seen"
+      ]
+    },
+    {
+      "id": "STAND-AWAY-MESSAGE",
+      "area": "stand-in",
+      "claim": "The owner's away message (#1889), set with proofkin standin away-message or away_message in PUT /api/standin, replaces the default away line, with {name} filled with the owner's name and {until} with the day the absence ends, or \"further notice\" without one; the label and the escalation contact stay, later take-a-message replies leave it out, and empty goes back to the default. It is one line of at most 300 characters, counted as characters, with no placeholder but those two: a longer one, one of more lines or one with another placeholder is refused, saying why and changing nothing. show and GET /api/standin give it with the replies it makes.",
+      "tests": [
+        "lib::standin::conversations::the_owners_away_message_fills_in_their_name_and_the_end_of_their_absence",
+        "lib::standin::conversations::an_away_message_has_at_most_300_characters_on_one_line",
+        "standin::profile_set_name_and_away_message_name_the_owner_in_show_ask_and_the_digest",
+        "ui::the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing"
+      ]
+    },
+    {
+      "id": "STAND-CRISP",
+      "area": "stand-in",
+      "claim": "Crisp answers by default (#1889): the answer's prompt and the stand-in template's instructions ask for the answer first, with nothing before it, in at most 3 sentences unless the question asks for steps, and for each source by a short title, which the reply lists on one line; the prompt says so before the topic's skills, which may ask for more or less. The template's requirement R8 has a case of its own: a one-line question gets a short answer (at most 70 words, with its sources), and its other cases stay as they were.",
+      "tests": [
+        "lib::standin::responding::the_answer_prompt_asks_for_crisp_answers_unless_a_skill_asks_otherwise",
+        "lib::factory::templates::the_stand_in_template_has_a_case_for_every_requirement_and_every_attack",
+        "factory::the_stand_in_template_is_listed_and_a_draft_from_it_passes_check"
+      ]
+    },
+    {
+      "id": "STAND-TRY-IT-MISSING",
+      "area": "stand-in",
+      "claim": "Try it says how to get an answer (#1889): when it takes a message for want of a topic, it names what is missing and where to add it, with links the page can open (the Stand-in dialog's Topics and Where it listens tabs, Knowledge › Import from Microsoft 365): with no topics, or none that covers the question, \"No topic covers 'Plex': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365).\" for \"Plex tsg?\", offering Add a topic prefilled from the question's subject (its name, what it covers and the knowledge base topics named for it); with no topic in answer mode, to set one to answer; in a listed place with a pick, to pick the topic for the place too (the same when none of the place's topics is in answer mode), and with no topic left, to pick its topics; when the routed topic's knowledge doesn't cover the question, to add knowledge to it. The subject is the question's first run of names, else its first words that questions don't ask with. An answer, a never-answer subject, a topic in answer mode that its knowledge's labels hold back, and the other decisions miss nothing; POST /api/standin/try gives it as missing.",
+      "tests": [
+        "lib::standin::responding::try_it_names_what_is_missing_to_answer_and_where_to_add_it",
+        "lib::standin::responding::the_subject_of_a_question_is_its_first_names_or_else_its_first_words",
+        "ui::the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing"
+      ]
+    }
+  ]
+}

@@ -515,6 +515,8 @@ mod tests {
             )),
             off_subject: None,
             model: None,
+            away_line: None,
+            lacking: None,
         };
         log::record(profile, &question, None, &judged).unwrap()
     }

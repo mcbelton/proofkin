@@ -18322,6 +18322,17 @@ fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_to
     settings_cases("knowledge");
 }
 
+/// This agent › Your name (#1889), after Name and identity: empty, it shows the name the
+/// stand-in falls back to (the Work IQ display name) and says where that comes from; it saves
+/// through `PUT /api/profile/name` only once changed, saying "Saving…", the stand-in's card
+/// then showing its label with the name; a refusal shows inline in the agent's words, keeping
+/// what was typed; Cancel puts the name back; clearing it goes back to the fallback; and the
+/// Stand-in dialog's General tab shows and changes the same name, which the field follows.
+#[test]
+fn your_name_in_settings_shows_the_name_it_falls_back_to_and_saves_through_its_own_api() {
+    settings_cases("name");
+}
+
 /// Runs one part of the peer review cases (tests/peer-reviews.test.cjs) in node, on
 /// ui/app.js's own functions.
 fn peer_review_ui_cases(part: &str) {
@@ -25245,6 +25256,194 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     agent.shutdown().await;
 }
 
+/// The owner's name and away message through the web UI's API, only with the access token.
+/// `GET` and `PUT /api/profile/name` read and set the name, which renames nothing (empty or
+/// null clears it), refusing one of more than one line or 100 characters, naming the field
+/// `name` and changing nothing. `GET /api/standin` gives the name, the default label it makes,
+/// and the away message with the default line it replaces and the replies it makes; `PUT
+/// /api/standin` sets both with the General tab's other settings, all or nothing: an away
+/// message of 301 characters is
+/// refused, naming `away_message`, and neither it nor the name is saved. A name alone leaves
+/// standin.json as it was. `POST /api/standin/try` with no topics says what is missing and
+/// where to add it, offering a topic prefilled from the question's subject.
+#[tokio::test]
+async fn the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let name_path = "/api/profile/name";
+    for (method, body) in [("GET", Value::Null), ("PUT", json!({ "name": "Belton" }))] {
+        let anonymous = call_ui(port, None, method, name_path, body).await;
+        assert_eq!(anonymous.status, 401, "{method}: {}", anonymous.body);
+    }
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(
+        name,
+        json!({
+            "name": "Alice Smith",
+            "set": null,
+            "default": "Alice Smith",
+            "default_from": "workiq",
+            "profile": "alice",
+            "max_chars": 100
+        })
+    );
+    let body = json!({ "name": "  Belton Albert " });
+    let set = standin_call(port, &token, "PUT", name_path, body, 200).await;
+    assert_eq!(
+        (&set["name"], &set["set"]),
+        (&json!("Belton Albert"), &json!("Belton Albert"))
+    );
+    let saved = Profile::open_in(home.path(), "alice").unwrap();
+    assert_eq!(saved.config.display_name.as_deref(), Some("Belton Albert"));
+    assert_eq!(saved.name, "alice");
+    for (name, why) in [
+        (
+            json!("Belton\nAlbert"),
+            "your name is one line of text".to_owned(),
+        ),
+        (
+            json!("B".repeat(101)),
+            "your name has at most 100 characters, not 101".to_owned(),
+        ),
+        (json!(42), "name is text".to_owned()),
+    ] {
+        let body = json!({ "name": name });
+        let refused = standin_call(port, &token, "PUT", name_path, body, 400).await;
+        assert_eq!(refused, json!({ "error": why, "field": "name" }));
+    }
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(name["name"], "Belton Albert");
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(state["name"], name);
+    assert_eq!(state["label"]["text"], "Belton Albert's stand-in (AI)");
+    let away = &state["away_message"];
+    assert_eq!(away["set"], Value::Null);
+    assert_eq!(away["max_chars"], 300);
+    assert_eq!(away["placeholders"], json!(["{name}", "{until}"]));
+    assert_eq!(away["until_unknown"], "further notice");
+    assert_eq!(away["owner"], "Belton Albert");
+    assert_eq!(away["until"], Value::Null);
+    let default_line = "Belton Albert is out. I've saved your question for them.";
+    assert_eq!(away["default_line"], default_line);
+    assert_eq!(away["line"], default_line);
+    assert_eq!(
+        away["first_reply"],
+        "Belton Albert's stand-in (AI): Belton Albert is out. I've saved your question for them."
+    );
+    assert_eq!(
+        away["later_reply"],
+        "Belton Albert's stand-in (AI): I've saved your question for Belton Albert."
+    );
+
+    let message = "{name} is on leave until {until}.";
+    let change = json!({ "enabled": true, "name": "Belton A.", "away_message": message });
+    let changed = standin_call(port, &token, "PUT", "/api/standin", change, 200).await;
+    assert_eq!(changed["enabled"], true);
+    assert_eq!(changed["name"]["set"], "Belton A.");
+    assert_eq!(changed["label"]["text"], "Belton A.'s stand-in (AI)");
+    assert_eq!(changed["away_message"]["set"], message);
+    let line = "Belton A. is on leave until further notice.";
+    assert_eq!(changed["away_message"]["line"], line);
+    assert_eq!(
+        changed["away_message"]["default_line"],
+        "Belton A. is out. I've saved your question for them.",
+        "the line a message replaces stays the default"
+    );
+    let before = std::fs::read(profile.standin_path()).unwrap();
+    let too_long = json!({ "name": "Someone Else", "away_message": "x".repeat(301) });
+    let refused = standin_call(port, &token, "PUT", "/api/standin", too_long, 400).await;
+    let why = "an away message has at most 300 characters, not 301";
+    assert_eq!(refused, json!({ "error": why, "field": "away_message" }));
+    let bad_name = json!({ "name": "Belton\nA.", "away_message": "" });
+    let refused = standin_call(port, &token, "PUT", "/api/standin", bad_name, 400).await;
+    let why = "your name is one line of text";
+    assert_eq!(refused, json!({ "error": why, "field": "name" }));
+    assert_eq!(std::fs::read(profile.standin_path()).unwrap(), before);
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(name["name"], "Belton A.");
+    let only_name = json!({ "name": "Belton Albert" });
+    let renamed = standin_call(port, &token, "PUT", "/api/standin", only_name, 200).await;
+    assert_eq!(renamed["name"]["name"], "Belton Albert");
+    assert_eq!(std::fs::read(profile.standin_path()).unwrap(), before);
+    let clear = json!({ "name": null, "away_message": "" });
+    let cleared = standin_call(port, &token, "PUT", "/api/standin", clear, 200).await;
+    assert_eq!(cleared["name"]["name"], "Alice Smith");
+    assert_eq!(cleared["name"]["set"], Value::Null);
+    assert_eq!(cleared["away_message"]["set"], Value::Null);
+
+    let asked = json!({ "asker": "adele@contoso.com", "question": "Plex tsg?" });
+    let trial = standin_call(port, &token, "POST", "/api/standin/try", asked, 200).await;
+    assert_eq!(
+        (&trial["decision"], &trial["rule"]),
+        (&json!("take-message"), &json!(7))
+    );
+    let missing = &trial["missing"];
+    assert_eq!(missing["what"], "topics");
+    assert_eq!(missing["subject"], "Plex");
+    assert_eq!(
+        missing["shown"],
+        "No topic covers 'Plex': add a topic in Topics, with knowledge about it (Knowledge › \
+         Import from Microsoft 365)."
+    );
+    let views: Vec<&Value> = missing["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| &link["view"])
+        .collect();
+    assert_eq!(views, ["standin-topics", "knowledge-import"]);
+    assert_eq!(
+        missing["add_topic"],
+        json!({ "name": "plex", "about": "Plex", "knowledge": [] })
+    );
+    agent.shutdown().await;
+}
+
+/// The Stand-in dialog's General tab (tests/standin.test.cjs `general-name`) shows your name,
+/// empty with the Work IQ display name it falls back to in its place, and your away message,
+/// optional, with a count of its characters and a note on what `{name}` and `{until}` become
+/// and the default line it replaces. A name or a message the server refuses shows next to its
+/// own field (the server's `name` is your name's there, not a topic's), keeping what was typed
+/// and saving nothing; both save together, the label and the note then naming you by it, and
+/// clearing them goes back to the defaults. The profile keeps its name.
+#[tokio::test]
+async fn the_standin_general_tab_sets_your_name_and_away_message_noting_the_line_it_replaces() {
+    let home = tempfile::tempdir().unwrap();
+    let (_profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+
+    standin_page("general-name", port, &token).await;
+
+    let saved = Profile::open_in(home.path(), "alice").unwrap();
+    assert_eq!(saved.config.display_name, None);
+    assert_eq!(saved.name, "alice");
+    agent.shutdown().await;
+}
+
+/// Try it's Why (tests/standin.test.cjs `try-missing`), for a question the stand-in takes a
+/// message for because it has no topic, says what is missing in the server's words, with a
+/// button to each view they name: Go to Topics opens the Topics tab; Go to Knowledge › Import
+/// from Microsoft 365 opens the import prefilled from the question's subject, and gives focus
+/// back when it closes; and Add a topic… opens a new topic prefilled from the subject (its
+/// name, what it covers and the knowledge base topic named for it), saved only by Add topic.
+#[tokio::test]
+async fn the_standin_try_it_why_says_what_is_missing_and_opens_where_to_add_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (_profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+
+    standin_page("try-missing", port, &token).await;
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    let topics = state["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 1, "{topics:?}");
+    assert_eq!(topics[0]["name"], "onboarding");
+    assert_eq!(topics[0]["knowledge"], json!(["onboarding"]));
+    agent.shutdown().await;
+}
+
 /// Runs the `section` of the Stand-in card's cases (tests/standin.test.cjs) on the page's own
 /// scripts, against alice's web UI at `port` with its access `token`. tokio's process, so the
 /// web UI, on this test's runtime, answers the page while node runs.
@@ -26218,6 +26417,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         reasons: Vec::new(),
         topic: None,
         reply: Some(took.into()),
+        away_line: None,
         sources: Vec::new(),
         model: None,
         posting: None,

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::status::{self, Status, Wanted};
-use super::{Away, Decision, Inactive, Judgment, Owner, Posted, Question, StandIn};
+use super::{Away, Decision, Inactive, Judgment, Owner, Posted, Question, StandIn, Told};
 use crate::knowledge::KnowledgeBase;
 use crate::llm::Executor;
 use crate::profile::Profile;
@@ -476,16 +476,14 @@ impl StandIn {
         self.dated(owner, judgment, absence)
     }
 
-    /// `judgment`, for an owner `owner`, with the end of the absence, when `absence` knows it,
-    /// in its take-a-message reply: "*owner* is out until Dec 16. …". The fixed rules and the
-    /// model leave the date out (see [`StandIn::judge`] and [`StandIn::respond`]); any other
-    /// judgment stays as it is.
-    pub fn dated(&self, owner: &Owner, mut judgment: Judgment, absence: &Absence) -> Judgment {
-        if judgment.decision == Decision::TakeMessage {
-            let until = absence.until.as_deref();
-            judgment.reply = Some(self.take_message_reply(&owner.name, until));
-        }
-        judgment
+    /// `judgment`, for an owner `owner`, with its reply as a conversation's first while they
+    /// are away (see [`StandIn::in_conversation`]): a take-a-message reply says the away line
+    /// with the end of the absence, when `absence` knows it ("*owner* is out until Dec 16.
+    /// …"), and an answer ends "*owner* can confirm when they're back.". The fixed rules and
+    /// the model leave the date out (see [`StandIn::judge`] and [`StandIn::respond`]); any
+    /// other judgment stays as it is.
+    pub fn dated(&self, owner: &Owner, judgment: Judgment, absence: &Absence) -> Judgment {
+        self.in_conversation(owner, judgment, absence, Told::default())
     }
 
     /// Decides `question`, for an owner `owner`, as the stand-in decides every question it is

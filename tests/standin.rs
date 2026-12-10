@@ -1298,6 +1298,96 @@ fn ask_keeps_nothing_and_counts_toward_no_limit() {
     assert_eq!(config(home)["away"], json!("auto"));
 }
 
+/// `proofkin profile <args> --profile alice` with the profiles in `home`, which must succeed:
+/// what it prints.
+fn profile_set(home: &Path, args: &[&str]) -> String {
+    let out = Command::new(EXE)
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(Stdio::null())
+        .args(["profile", "set"])
+        .args(args)
+        .args(["--profile", "alice"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "profile set {args:?} failed: {stderr}"
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// alice's `profile.json`.
+fn profile_json(home: &Path) -> Value {
+    let text = std::fs::read_to_string(profile_dir(home).join("profile.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// `proofkin profile set name` gives the owner a name, which the stand-in calls them by in
+/// place of their Work IQ display name and the profile's name: `show`'s label and away line,
+/// `ask`'s reply and the digest. It renames nothing, and empty clears it. `standin
+/// away-message` sets the away line, with {name} and {until} filled in ("further notice"
+/// without a known end), and refuses one of more than 300 characters, saying so and changing
+/// nothing.
+#[test]
+fn profile_set_name_and_away_message_name_the_owner_in_show_ask_and_the_digest() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let set = profile_set(home, &["name", "  Belton Albert "]);
+    assert_eq!(
+        set,
+        "profile 'alice': your name is \"Belton Albert\"; the stand-in calls you that in its \
+         replies, its label, its digest and Try it\n"
+    );
+    assert_eq!(profile_json(home)["display_name"], "Belton Albert");
+    assert_eq!(profile_json(home)["workiq"]["display_name"], "Alice Smith");
+    assert!(profile_dir(home).is_dir(), "nothing is renamed");
+    let label = row("label", "\"Belton Albert's stand-in (AI)\", the default\n");
+    assert!(standin(home, &["show"]).contains(&label));
+
+    let message = "{name} is on leave until {until}.";
+    let said = standin(home, &["away-message", message]);
+    assert!(said.contains(&format!("{message:?}, yours: ")), "{said}");
+    let shown = standin(home, &["show"]);
+    assert!(
+        shown.contains(&row("away line", &format!("{message:?}, yours"))),
+        "{shown}"
+    );
+    let adele = "Adele Vance <adele@contoso.com>";
+    let pay = "What's the compensation and pay policy?";
+    let never = "the question mentions \"compensation and pay\", a subject the stand-in never \
+                 answers";
+    let reply = "Belton Albert's stand-in (AI): Belton Albert is on leave until further notice. \
+                 For urgent issues, contact Megan Bowen.";
+    assert_eq!(
+        ask(home, adele, pay, &[]),
+        trial(adele, pay, "take-message (rule 5)", never, reply)
+    );
+    let digest = standin(home, &["digest", "--since", "1d"]);
+    assert!(
+        digest.starts_with("Belton Albert's stand-in: the digest from "),
+        "{digest}"
+    );
+
+    let long = "x".repeat(301);
+    let error = refused(home, &["away-message", &long]);
+    let why = "an away message has at most 300 characters, not 301";
+    assert!(error.contains(why), "{error}");
+    assert_eq!(config(home)["away_message"], message);
+
+    let cleared = profile_set(home, &["name", ""]);
+    assert_eq!(
+        cleared,
+        "profile 'alice': your name is cleared; the stand-in calls you \"Alice Smith\", the \
+         display name of your Work IQ account\n"
+    );
+    assert_eq!(profile_json(home).get("display_name"), None);
+    let label = row("label", "\"Alice Smith's stand-in (AI)\", the default\n");
+    assert!(standin(home, &["show"]).contains(&label));
+}
+
 /// `standin ask` refuses an asker without an email address, a missing asker and an empty
 /// question, saying how to give them, and keeps nothing.
 #[test]
@@ -1956,8 +2046,8 @@ fn digest_prints_the_time_away_and_daily_on_and_off_change_standin_json() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     signed_in_as(home, "Alice Smith");
-    let none = "profile 'alice': no time away yet: the digest covers one once the stand-in is on \
-                and you are away; for the last 7 days: proofkin standin digest --since 7d \
+    let none = "Alice Smith's stand-in: no time away yet: the digest covers one once the stand-in \
+                is on and you are away; for the last 7 days: proofkin standin digest --since 7d \
                 --profile alice\n";
     assert_eq!(standin(home, &["digest"]), none);
 
@@ -1972,7 +2062,7 @@ fn digest_prints_the_time_away_and_daily_on_and_off_change_standin_json() {
     standin(home, &["queue", "done", done.id.as_str()]);
 
     let digest = standin(home, &["digest", "--since", "4d"]);
-    let head = "profile 'alice': the stand-in's digest from ";
+    let head = "Alice Smith's stand-in: the digest from ";
     assert!(digest.starts_with(head), "{digest}");
     for part in [
         "\n  4 questions: 0 answered, 3 messages taken, 1 skipped\n",

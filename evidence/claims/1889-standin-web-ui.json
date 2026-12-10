@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "STAND-UI-YOUR-NAME",
+      "area": "stand-in",
+      "claim": "Settings › This agent › Your name (#1889), after Name and identity, and the Stand-in dialog's General tab show your name: while the field is empty it shows the name the stand-in falls back to (your Work IQ display name, or else the profile's name) and says where that comes from and that clearing goes back to it, without renaming the profile. Settings saves it through PUT /api/profile/name only once changed, saying Saving…, and the stand-in's card then shows its label with the name; the General tab saves it with its other settings through PUT /api/standin, and Settings follows. A refusal shows next to the field in the server's words, keeping what was typed, and saves nothing.",
+      "tests": [
+        "ui::your_name_in_settings_shows_the_name_it_falls_back_to_and_saves_through_its_own_api",
+        "ui::the_standin_general_tab_sets_your_name_and_away_message_noting_the_line_it_replaces",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    },
+    {
+      "id": "STAND-UI-AWAY-MESSAGE",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's General tab sets your away message (#1889), optional, with a count of its characters (of at most 300, saying how many too many) and a note that {name} becomes your name and {until} the day your absence ends, or \"further notice\" without one, and quotes the default line the message replaces, which GET /api/standin gives as away_message.default_line even while a message is set. A message the server refuses shows next to the field, keeping it; clearing it goes back to the default line. The keyboard reaches Your name after When you count as away, and the away message after the label.",
+      "tests": [
+        "ui::the_standin_general_tab_sets_your_name_and_away_message_noting_the_line_it_replaces",
+        "ui::the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    },
+    {
+      "id": "STAND-UI-TRY-MISSING",
+      "area": "stand-in",
+      "claim": "Try it's Why (#1889), when the stand-in takes a message for want of a topic, says what is missing in the server's words, with a button to each view they name: Go to Topics and Go to Where it listens open those tabs; Go to Knowledge › Import from Microsoft 365 opens the import over the dialog, prefilled with the topic and the question's subject where nothing is typed, and gives focus back when it closes. With no topic at all (or none that covers it, or none in answer mode), Add a topic… opens the Topics tab's form with a new topic prefilled from the question's subject: its name, what it covers and the knowledge base topics named for it, saved only by Add topic.",
+      "tests": [
+        "ui::the_standin_try_it_why_says_what_is_missing_and_opens_where_to_add_it"
+      ]
+    }
+  ]
+}
