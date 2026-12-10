@@ -149,6 +149,7 @@ function showPlaybookDetail(name) {
       el("ul", {}, ...o.needs.map((n) => el("li", {}, inlineMd(n)))),
     ] : [el("p", { class: "form-error", text: "Its plan no longer reads as a plan: save it again from the plan editor, or remove it." })]),
     p.text || remove ? el("p", { class: "pb-detail-actions" }, p.text ? el("button", {
+      "data-icon": "plans",
       type: "button", class: "btn small", "aria-label": `View graph of the ${p.name} playbook's steps`,
       onclick: (e) => openGraph(planGraph.fromText(playbookPlanText(p)), `Playbook ${p.name}: its steps`, e.currentTarget),
     }, "View graph") : null, remove) : null,

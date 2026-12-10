@@ -28,7 +28,7 @@ function connectRow(label, value, what) {
   return el("div", { class: "connect-row" },
     el("span", { class: "connect-label", text: label }),
     el("code", { class: "mono connect-value", text: value }),
-    el("button", { type: "button", class: "btn small", "aria-label": `Copy ${what}`, onclick: () => copy(value, what) }, "Copy"));
+    el("button", { "data-icon": "copy", type: "button", class: "btn small", "aria-label": `Copy ${what}`, onclick: () => copy(value, what) }, "Copy"));
 }
 
 function renderConnect() {
@@ -52,11 +52,11 @@ function renderConnect() {
     el("div", { class: "connect-actions" },
       token ? connectRow("Token", token, "token")
         : el("button", { type: "button", class: "btn small", onclick: () => revealConnectToken().catch((err) => toast(err.message, "error")) }, "Show token"),
-      el("button", { type: "button", class: "btn small", onclick: () => newConnectToken().catch((err) => toast(err.message, "error")) }, "New token")),
+      el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: () => newConnectToken().catch((err) => toast(err.message, "error")) }, "New token")),
     ...connectSnippets(info, token).map(([label, text]) => el("div", { class: "connect-snippet" },
       el("div", { class: "connect-snippet-head" },
         el("span", { class: "small", text: label }),
-        el("button", { type: "button", class: "btn small", "aria-label": `Copy the ${label} setup`, onclick: () => copy(text, "Setup") }, "Copy")),
+        el("button", { "data-icon": "copy", type: "button", class: "btn small", "aria-label": `Copy the ${label} setup`, onclick: () => copy(text, "Setup") }, "Copy")),
       el("pre", { class: "mono small", text }))));
   setup.addEventListener("toggle", () => { connectState.open = setup.open; });
   box.replaceChildren(...[

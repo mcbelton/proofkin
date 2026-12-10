@@ -664,6 +664,8 @@ function renderIdeaPage() {
   pause.hidden = f.status === "done";
   pause.disabled = pausing;
   pause.textContent = pausing ? (paused ? "Resuming…" : "Pausing…") : paused ? "Resume" : "Pause";
+  // Its icon says what it does, as its words do (#1874).
+  pause.setAttribute("data-icon", paused ? "run" : "pause");
   pause.setAttribute("aria-describedby", "idea-pause-hint");
   $("#idea-pause-hint").textContent = paused
     ? `Paused by ${f.paused.by} since ${stamp(f.paused.since_unix * 1000)}: nothing of it starts and you aren't asked until you resume it.`
@@ -706,6 +708,7 @@ function ideaRunNode(r) {
         onclick: (e) => openPlanGraph(r.plan, e.currentTarget),
       }, "Graph"),
       ended ? el("button", {
+        "data-icon": "documents",
         type: "button", class: "btn small", "aria-label": `Documents of ${label}`,
         title: "Read the documents this plan wrote, with their diagrams, drawn in a sandbox",
         onclick: (e) => docsView.open({ run: r.run }, e.currentTarget),
@@ -744,11 +747,11 @@ function ideaApprovalBox(f, s, at) {
     el("span", { class: "muted small", id: `${noteId}-hint`, text: "Needed to ask for changes or reject: what to change. Asking for changes does the stage again at once; rejecting stops it until you redo it." }),
     el("p", { class: "form-error", id: `idea-answer-error-${at}`, role: "alert", text: ideaState.errors.get(key) ?? "" }),
     el("div", { class: "approval-actions" },
-      el("button", { type: "button", class: "btn primary small", id: `idea-approve-${at}`, disabled: busy, onclick: () => answer("approve") },
+      el("button", { type: "button", class: "btn primary small", id: `idea-approve-${at}`, "data-icon": "approve", disabled: busy, onclick: () => answer("approve") },
         ideaState.busy.has(`${key}-approve`) ? "Approving…" : "Approve"),
       el("button", { type: "button", class: "btn small", id: `idea-changes-${at}`, disabled: busy, onclick: () => answer("changes") },
         ideaState.busy.has(`${key}-changes`) ? "Asking…" : "Ask for changes"),
-      el("button", { type: "button", class: "btn small danger", id: `idea-reject-${at}`, disabled: busy, onclick: () => answer("reject") },
+      el("button", { type: "button", class: "btn small danger", id: `idea-reject-${at}`, "data-icon": "reject", disabled: busy, onclick: () => answer("reject") },
         ideaState.busy.has(`${key}-reject`) ? "Rejecting…" : "Reject")));
 }
 

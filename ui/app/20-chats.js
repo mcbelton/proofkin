@@ -221,6 +221,7 @@ function workiqTurnNode(turn, announce = false) {
     node.append(
       el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }),
       el("div", { class: "task-actions" }, el("button", {
+        "data-icon": "refresh",
         type: "button", class: "btn small", title: "Ask this question again",
         onclick: () => retryWorkiqAsk(turn),
       }, "Try again")));

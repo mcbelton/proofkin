@@ -904,6 +904,8 @@ function renderDevelopFollow() {
   const busy = developState.following;
   developSetText(toggle, busy === "pausing" ? "Pausing…" : busy === "resuming" ? "Resuming…"
     : session.follow.paused ? "Resume follow-through" : "Pause follow-through");
+  // Its icon says what it does, as its words do (#1874).
+  toggle.setAttribute("data-icon", session.follow.paused ? "run" : "pause");
   toggle.disabled = Boolean(busy);
   developSetText($("#develop-follow-now"), developFollowWords(session));
 }
@@ -1191,7 +1193,7 @@ function developRewordNodes(head, tool, words) {
   });
   input.value = words;
   const cancel = el("button", { type: "button", class: "btn small" }, "Cancel");
-  const send = el("button", { type: "submit", class: "btn small primary" }, "Approve as edited");
+  const send = el("button", { "data-icon": "approve", type: "submit", class: "btn small primary" }, "Approve as edited");
   const form = el("form", { class: "develop-reword", id: `${head}-reword`, novalidate: true, hidden: true },
     el("label", { for: `${head}-decision` }, tool === "update" ? "Change it to" : "Decision"),
     input,
@@ -1283,15 +1285,15 @@ function developApprovalNode(approval, session) {
     return card;
   }
   const error = el("p", { class: "form-error", id: `${head}-error`, role: "alert" });
-  const approve = el("button", { type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
+  const approve = el("button", { "data-icon": "approve", type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
   const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
   const edit = approval.tool === "run_plan"
-    ? el("button", { type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
+    ? el("button", { "data-icon": "edit", type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
   const words = approval.tool === "remember" ? args.decision : approval.tool === "update" ? args.to : null;
   const reword = typeof words === "string" ? developRewordNodes(head, approval.tool, words) : null;
   const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
   const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
-  const sendReject = el("button", { type: "button", class: "btn small primary" }, "Reject");
+  const sendReject = el("button", { "data-icon": "reject", type: "button", class: "btn small primary" }, "Reject");
   const rejectForm = el("div", { class: "develop-reject", id: `${head}-reject`, hidden: true },
     el("label", { for: `${head}-note` }, "Note for the lead (optional)"),
     note,

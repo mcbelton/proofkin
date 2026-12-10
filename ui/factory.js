@@ -554,7 +554,7 @@ function renderFactoryBlueprint() {
   area.addEventListener("input", () => { factoryState.jsonEdited = true; });
   const status = el("div", { id: "factory-save-result", role: "status" });
   const error = el("p", { class: "form-error", id: "factory-save-error", role: "alert" });
-  const save = el("button", { type: "button", class: "btn primary", id: "factory-save" }, "Save changes");
+  const save = el("button", { "data-icon": "save", type: "button", class: "btn primary", id: "factory-save" }, "Save changes");
   save.addEventListener("click", () => saveFactoryBlueprint(area, save, error, status));
   panel.replaceChildren(
     el("p", { class: "muted small", id: "factory-json-hint", text: "The whole blueprint as JSON. It is checked when you save and kept with its problems; its name stays." }),
@@ -654,7 +654,7 @@ function factoryNumberOf(input, min, max, whole = true) {
 
 /// A row of one of the form's lists (requirements, MCP servers, models), with its Remove.
 function factoryRow(kind, what, fields, add, after = null) {
-  const remove = el("button", { type: "button", class: "btn small", "aria-label": `Remove ${what}` }, "Remove");
+  const remove = el("button", { "data-icon": "trash", type: "button", class: "btn small", "aria-label": `Remove ${what}` }, "Remove");
   const row = el("li", { class: `factory-row ${kind}` }, ...fields, remove, after);
   remove.addEventListener("click", () => {
     const next = row.nextElementSibling ?? row.previousElementSibling;
@@ -737,7 +737,7 @@ function renderFactoryConfigure() {
   const number = (attrs) => el("input", { type: "number", inputmode: "numeric", class: "factory-number", ...attrs });
   const section = (heading, ...children) => el("section", { class: "factory-form-section" }, el("h3", { text: heading }), ...children);
 
-  const addReq = el("button", { type: "button", class: "btn small", id: "fcfg-add-req" }, "Add requirement");
+  const addReq = el("button", { "data-icon": "add", type: "button", class: "btn small", id: "fcfg-add-req" }, "Add requirement");
   const reqs = el("ol", { class: "factory-rows", role: "list", id: "fcfg-reqs", "aria-label": "Requirements" },
     ...(bp.requirements ?? []).map((r) => factoryRequirementRow(r, addReq)));
   addReq.addEventListener("click", () => {
@@ -751,7 +751,7 @@ function renderFactoryConfigure() {
   instructions.value = bp.instructions ?? "";
   const access = el("select", {}, ...FACTORY_ACCESS.map(([v, label]) => el("option", { value: v, text: label })));
   access.value = caps.access ?? "read-only";
-  const addMcp = el("button", { type: "button", class: "btn small", id: "fcfg-add-mcp", disabled: !offered.size || undefined }, "Add MCP server");
+  const addMcp = el("button", { "data-icon": "add", type: "button", class: "btn small", id: "fcfg-add-mcp", disabled: !offered.size || undefined }, "Add MCP server");
   const mcpRows = el("ul", { class: "factory-rows", role: "list", id: "fcfg-mcp", "aria-label": "MCP servers" },
     ...(caps.mcp ?? []).map((m) => factoryMcpRow(m, offered, addMcp)));
   addMcp.addEventListener("click", () => {
@@ -765,7 +765,7 @@ function renderFactoryConfigure() {
   const delegate = el("input", { type: "checkbox", id: "fcfg-delegate", checked: caps.delegate || undefined });
   const prefer = el("select", {}, ...FACTORY_PREFER.map(([v, label]) => el("option", { value: v, text: label })));
   prefer.value = model.prefer ?? "cost";
-  const addCand = el("button", { type: "button", class: "btn small", id: "fcfg-add-cand" }, "Add model");
+  const addCand = el("button", { "data-icon": "add", type: "button", class: "btn small", id: "fcfg-add-cand" }, "Add model");
   const cands = el("ul", { class: "factory-rows", role: "list", id: "fcfg-cands", "aria-label": "Models to evaluate" },
     ...(model.candidates ?? []).map((c) => factoryCandidateRow(c, addCand)));
   addCand.addEventListener("click", () => {
@@ -779,8 +779,8 @@ function renderFactoryConfigure() {
   const start = el("input", { type: "checkbox", id: "fcfg-start", checked: bp.deploy?.start_with_owner || undefined });
   const cases = bp.evals?.cases?.length ?? 0;
   const error = el("p", { class: "form-error", id: "factory-form-error", role: "alert" });
-  const save = el("button", { type: "submit", class: "btn primary", id: "factory-form-save" }, "Save changes");
-  const toJson = el("button", { type: "button", class: "btn small", onclick: () => setFactoryEditMode("json", true) }, "Edit as JSON");
+  const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary", id: "factory-form-save" }, "Save changes");
+  const toJson = el("button", { "data-icon": "edit", type: "button", class: "btn small", onclick: () => setFactoryEditMode("json", true) }, "Edit as JSON");
 
   const form = el("form", { class: "factory-form", id: "factory-form", novalidate: true },
     section("What it is",
@@ -1091,8 +1091,8 @@ function factoryOwnAnswer(name, version) {
       el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Sign-off request for release ${version}` }, renderMarkdown(asked.text))),
     factoryField(`factory-approval-note-${version}`, `Note for release ${version}`, note, "Required if you reject this release."), error,
     el("div", { class: "factory-actions" },
-      el("button", { type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
-      el("button", { type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, "Reject")));
+      el("button", { "data-icon": "approve", type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
+      el("button", { "data-icon": "reject", type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, "Reject")));
 }
 
 /// The approvals waiting for you changed: the releases' own sign-offs follow (but not one
@@ -1340,7 +1340,7 @@ function factoryBudgetsForm(agent) {
     ["factory-bud-timeout", "Minutes a task", number("factory-bud-timeout", set.timeout_secs ? Math.round(set.timeout_secs / 60) : "", 10080), 10080, "timeout_secs", 60],
   ];
   const error = el("p", { class: "form-error", role: "alert" });
-  const save = el("button", { type: "submit", class: "btn primary", id: "factory-budgets-btn" }, "Save budgets");
+  const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary", id: "factory-budgets-btn" }, "Save budgets");
   const clear = el("button", { type: "button", class: "btn", id: "factory-budgets-clear" }, "Use the release's");
   const form = el("form", { class: "factory-inline", novalidate: true },
     el("h3", { text: "Budgets" }),
@@ -1491,7 +1491,7 @@ function renderFactoryEvaluate() {
   const running = factoryRunning();
   if (running) {
     const [label, kind] = factoryEvaluationStatus(running);
-    const cancel = el("button", { type: "button", class: "btn danger", id: "factory-cancel" }, "Cancel evaluation");
+    const cancel = el("button", { "data-icon": "stop", type: "button", class: "btn danger", id: "factory-cancel" }, "Cancel evaluation");
     cancel.addEventListener("click", () => cancelFactoryEvaluation(running, cancel));
     panel.replaceChildren(
       el("div", { class: "worker-head" }, el("span", { class: `status ${kind}`, text: label }),
@@ -1521,7 +1521,7 @@ function renderFactoryEvaluate() {
   const estimate = el("div", { id: "factory-estimate", role: "status" });
   const error = el("p", { class: "form-error", id: "factory-eval-error", role: "alert" });
   const estimateBtn = el("button", { type: "button", class: "btn", id: "factory-estimate-btn" }, "Estimate");
-  const run = el("button", { type: "button", class: "btn primary", id: "factory-run", disabled: true }, "Run evaluation");
+  const run = el("button", { "data-icon": "run", type: "button", class: "btn primary", id: "factory-run", disabled: true }, "Run evaluation");
   estimateBtn.addEventListener("click", () => estimateFactory(estimateBtn, run, estimate, error));
   run.addEventListener("click", () => runFactoryEvaluation(run, error));
   for (const input of [picks, repetitions]) {

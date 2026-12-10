@@ -180,7 +180,7 @@ function renderReview() {
             type: "button", class: "btn small",
             onclick: (e) => fetchPlugin({ token: r.token, plugin: p.name }, e.currentTarget),
           }, `Review ${p.name}`))))),
-      el("div", { class: "dialog-actions" }, el("button", { type: "button", class: "btn", onclick: discardReview }, "Close marketplace"))));
+      el("div", { class: "dialog-actions" }, el("button", { "data-icon": "close", type: "button", class: "btn", onclick: discardReview }, "Close marketplace"))));
     return;
   }
   const p = r.plugin;
@@ -200,7 +200,7 @@ function renderReview() {
       : "The name its skills, agents and servers are known by here."),
     el("p", { class: "form-error", id: "plugin-import-error", role: "alert" }),
     el("div", { class: "dialog-actions" },
-      el("button", { type: "button", class: "btn", onclick: discardReview }, "Discard"),
+      el("button", { "data-icon": "trash", type: "button", class: "btn", onclick: discardReview }, "Discard"),
       importBtn)));
 }
 
@@ -291,8 +291,8 @@ function renderPluginList() {
       }),
       details,
       el("div", { class: "task-actions" },
-        el("button", { type: "button", class: "btn small", title: "Fetch it again from where it came from", onclick: (e) => updatePlugin(p, e.currentTarget) }, "Update"),
-        el("button", { type: "button", class: "btn small danger", onclick: () => removePlugin(p) }, "Remove")));
+        el("button", { "data-icon": "upgrade", type: "button", class: "btn small", title: "Fetch it again from where it came from", onclick: (e) => updatePlugin(p, e.currentTarget) }, "Update"),
+        el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removePlugin(p) }, "Remove")));
   }));
 }
 
@@ -412,8 +412,8 @@ function offeredItem(sh, s) {
         type: "button", class: "btn small",
         onclick: (e) => patchServer(path, { paused: !s.paused }, e.currentTarget, s.paused ? `${s.name} is offered again` : `${s.name} is paused`),
       }, s.paused ? "Resume" : "Pause"),
-      el("button", { type: "button", class: "btn small", onclick: () => editServer(item, sh, s, path) }, "Edit"),
-      el("button", { type: "button", class: "btn small danger", onclick: () => removeServer(sh, s, path) }, "Remove")),
+      el("button", { "data-icon": "edit", type: "button", class: "btn small", onclick: () => editServer(item, sh, s, path) }, "Edit"),
+      el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeServer(sh, s, path) }, "Remove")),
   ].filter(Boolean));
   return item;
 }
@@ -473,7 +473,7 @@ function editServer(item, sh, s, path) {
     return [name, el("input", { type: secret ? "password" : "text", autocomplete: "off", spellcheck: "false", placeholder: "unchanged…" })];
   });
   const error = el("p", { class: "form-error", role: "alert" });
-  const save = el("button", { type: "submit", class: "btn primary small" }, "Save changes");
+  const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary small" }, "Save changes");
   const cancel = () => {
     tools.editing = null;
     renderOffered();
@@ -614,7 +614,7 @@ function buildOfferForm() {
   f.url = el("input", { type: "url", class: "mono", spellcheck: "false", autocomplete: "off", placeholder: "https://…" });
   f.sse = el("input", { type: "checkbox" });
   f.pairs = el("div", { class: "pair-rows" });
-  f.addPair = el("button", { type: "button", class: "btn small", onclick: () => addPairRow(true) }, "Add a variable");
+  f.addPair = el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: () => addPairRow(true) }, "Add a variable");
   f.pairsLabel = el("span", { class: "group-label", id: "offer-pairs-label", text: "Environment variables" });
   f.commandField = field("Command", f.command, "Quote arguments that contain spaces.");
   f.urlField = field("URL", f.url, "https://, or http:// on this machine.");
@@ -905,7 +905,7 @@ function buildSkillsPanel() {
     text.focus();
   });
   const error = el("p", { class: "form-error", role: "alert" });
-  const save = el("button", { type: "submit", class: "btn primary" }, "Save skill");
+  const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary" }, "Save skill");
   // The label names the text box, so the field comes first; then Write / Preview wraps the box.
   const instructions = field("Instructions (Markdown)", text);
   mdPreview.attach(text, { name: "the skill", shown: "skill" });
@@ -965,7 +965,7 @@ function renderSkillList() {
         s.plugin ? el("span", { class: "badge neutral", text: `plugin ${s.plugin}` }) : null,
         // Your own skills go only where their sharing scope says (#1551): change it in View.
         removable ? sharingBadge(s.sharing, "skill") : null,
-        removable ? el("button", { type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
+        removable ? el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
       s.description ? el("div", { class: "task-meta", text: s.description }) : null)))) : null;
   box.replaceChildren(...[
     group("Yours", tools.skills.filter((s) => s.source === "profile"), true),
@@ -1013,7 +1013,7 @@ function buildAgentsPanel() {
     text.focus();
   });
   const error = el("p", { class: "form-error", role: "alert" });
-  const save = el("button", { type: "submit", class: "btn primary" }, "Save agent");
+  const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary" }, "Save agent");
   const form = el("form", {
     class: "tool-form", novalidate: true,
     onsubmit: async (e) => {
@@ -1077,7 +1077,7 @@ function renderAgentList() {
         a.plugin ? el("span", { class: "badge neutral", text: `plugin ${a.plugin}` }) : null,
         a.version ? el("span", { class: "badge ok", title: "The factory's active release: plans use it", text: `release ${a.version}` }) : null,
         a.deprecated ? el("span", { class: "badge busy", text: `deprecated: use ${a.deprecated}` }) : null,
-        removable ? el("button", { type: "button", class: "btn small danger", onclick: () => removeAgent(a.name) }, "Remove") : null),
+        removable ? el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeAgent(a.name) }, "Remove") : null),
       a.description ? el("div", { class: "task-meta", text: a.description }) : null,
       agentUses(a),
       ...(a.notes ?? []).map((n) => el("p", { class: "note", text: n })),

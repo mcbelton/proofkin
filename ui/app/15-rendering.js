@@ -201,7 +201,7 @@ function webUiAccess(me) {
       el("span", { class: "mono", text: host }),
       el("span", { class: "muted small", text: how(host) }),
       el("button", {
-        type: "button", class: "btn small danger", disabled: removingUiHost !== null,
+        type: "button", class: "btn small danger", disabled: removingUiHost !== null, "data-icon": "trash",
         "aria-label": `${removingUiHost === host ? "Removing" : "Remove"} host ${host}`,
         title: "Stop the web UI answering at this host name",
         onclick: () => removeUiHost(host),

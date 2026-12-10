@@ -527,6 +527,7 @@ function renderStandinNever() {
   list.replaceChildren(...never.subjects.map((subject) => el("li", {},
     el("span", { class: "standin-grow", text: subject }),
     el("button", {
+      "data-icon": "trash",
       type: "button", class: "btn small danger", "aria-label": `Remove ${subject}`,
       onclick: () => standinRemoveNever(subject),
     }, "Remove"))));
@@ -601,7 +602,7 @@ function renderStandinTopics() {
       topic.warning ? el("span", { class: "small warn-text", text: topic.warning }) : null),
     el("div", { class: "head-actions" },
       el("button", { type: "button", class: "btn small", "aria-label": `Change ${topic.name}`, onclick: () => standinEditTopic(topic.name) }, "Change"),
-      el("button", { type: "button", class: "btn small danger", "aria-label": `Remove ${topic.name}`, onclick: () => standinRemoveTopic(topic.name) }, "Remove")))));
+      el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${topic.name}`, onclick: () => standinRemoveTopic(topic.name) }, "Remove")))));
 }
 
 /// A checkbox for one of the names a topic picks from.
@@ -938,7 +939,7 @@ function standinListenedEntry(kind, place) {
   when.addEventListener("change", () => {
     place.when = when.value;
   });
-  const remove = el("button", { type: "button", class: "btn small danger", "aria-label": `Remove ${name}`, text: "Remove" });
+  const remove = el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${name}`, text: "Remove" });
   remove.addEventListener("click", () => standinUnlist(kind, place));
   return el("li", { class: "standin-entry", "data-kind": kind },
     el("div", { class: "standin-entry-head", text: name }),

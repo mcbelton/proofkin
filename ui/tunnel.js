@@ -83,7 +83,7 @@ function tunnelCommand(label, command) {
   return el("div", { class: "connect-row tunnel-command" },
     el("span", { class: "connect-label", text: label }),
     el("code", { class: "mono connect-value", text: command }),
-    el("button", { type: "button", class: "btn small", "aria-label": `Copy the ${label.toLowerCase()} command`, onclick: () => copy(command, "Command") }, "Copy"));
+    el("button", { "data-icon": "copy", type: "button", class: "btn small", "aria-label": `Copy the ${label.toLowerCase()} command`, onclick: () => copy(command, "Command") }, "Copy"));
 }
 
 /// The button for action `name`: while an action runs, every one is disabled, and the running
@@ -106,7 +106,7 @@ function tunnelReadiness(info) {
   if (info.ready === "ready") {
     return [el("p", { class: "small", text: `devtunnel CLI: installed and signed in${info.login ? ` as ${info.login}` : ""}.` })];
   }
-  const again = el("button", { type: "button", class: "btn small", "data-tunnel-action": "recheck", disabled: tunnelState.busy !== null,
+  const again = el("button", { "data-icon": "refresh", type: "button", class: "btn small", "data-tunnel-action": "recheck", disabled: tunnelState.busy !== null,
     onclick: () => loadTunnel() }, "Check again");
   const docs = el("a", { href: info.docs, target: "_blank", rel: "noopener noreferrer", text: "the devtunnel CLI's page" });
   if (info.ready === "not-installed") {
@@ -161,7 +161,7 @@ function tunnelFacts(info) {
   const facts = el("dl", { class: "facts tunnel-facts" },
     el("dt", { text: "Address" }),
     el("dd", {}, el("code", { class: "mono", text: t.url }), " ",
-      el("button", { type: "button", class: "btn small", "aria-label": "Copy the tunnel's address", onclick: () => copy(t.url, "Address") }, "Copy")),
+      el("button", { "data-icon": "copy", type: "button", class: "btn small", "aria-label": "Copy the tunnel's address", onclick: () => copy(t.url, "Address") }, "Copy")),
     el("dt", { text: "Tunnel" }),
     el("dd", { text: `${t.id} · private · forwards port ${t.port}` }),
     el("dt", { text: "Host process" }),

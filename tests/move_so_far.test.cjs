@@ -13,8 +13,8 @@ const { loadApp, statement } = require("./app-loader.cjs");
 // it changes.
 const html = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "utf8");
 assert.match(html, /<dl class="move-so-far" id="move-so-far" aria-live="polite" hidden><\/dl>/);
-assert.match(html, /<button type="button" class="btn" id="move-now" aria-describedby="move-now-does" hidden>Move now<\/button>/);
-assert.match(html, /<button type="submit" class="btn primary" id="move-submit" aria-describedby="move-submit-does">/);
+assert.match(html, /<button type="button" class="btn" id="move-now" aria-describedby="move-now-does" hidden data-icon="next">Move now<\/button>/);
+assert.match(html, /<button type="submit" class="btn primary" id="move-submit" aria-describedby="move-submit-does" data-icon="next">/);
 
 class Node {
   constructor(tag, text = "") {
