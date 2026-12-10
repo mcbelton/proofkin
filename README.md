@@ -3161,7 +3161,11 @@ rewrite the report of the run that added it.
 Planning lessons are about plans. **Development lessons** are about one repository's code:
 what its merged plan pull requests had to learn by failing (their CI-fix and review rounds,
 and the checks a step failed and then passed), proposed to the repository's development skill
-by a pull request a person reviews and merges. They are on by default and turned on or off per
+by a pull request a person reviews and merges. The model is told each is one line of at most
+300 characters, and a lesson is never cut mid-word: a longer one keeps its first whole
+sentences that fit when they still say it (at least half of it), and otherwise is refused as
+`TOO_LONG`, with that reason in the gathering's [audit](#audit-log), as is one whose first
+sentence alone is over 300. They are on by default and turned on or off per
 repository with `proofkin repo lessons on|off --repo R`; `retro: off` and
 `proofkin plans retro off` don't change them. How they are gathered, redacted and proposed,
 and how they differ from planning lessons:
