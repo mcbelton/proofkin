@@ -9661,7 +9661,8 @@ first, then the latest active. Each shows:
   first message, cut short). A title you gave the session is kept;
 - its folder (and the peer its lead runs on), and when it was last active;
 - whether its lead is **Answering** or **Needs your approval** (and so does the tab), and
-  whether it is **Pinned** or **Archived**.
+  whether it is **Pinned**, **Archived** or **Keeps watch** (see
+  [Keeping watch](#keeping-watch)).
 
 What you can do with them:
 
@@ -9705,8 +9706,9 @@ The pane above the text box has:
   - Once a session has started, its settings fold into one line above the text box, like
     "Copilot · worker · claude-opus-5.5 · high · proofkin · Ask me first", so the
     conversation keeps the room (on a narrow screen the line wraps, never cut). **Change**
-    opens them again: **Changes**, and the lead the
-    session keeps (**New session** starts one with another lead). **Done** folds them.
+    opens them again: **Changes**, **Wakes on** (see [Keeping watch](#keeping-watch)), and
+    the lead the session keeps (**New session** starts one with another lead). **Done**
+    folds them.
   - The help text, what a lead does and what each setting means, is under **About**.
 - **Project**, once the profile has a
   [project of several repositories](#projects-an-app-of-several-repositories): the lead
@@ -9715,14 +9717,17 @@ The pane above the text box has:
   their pull requests in that order. Choosing one picks a **Folder** linked to one of its
   repositories; a project's **Lead** button in Settings opens a new session on it.
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
-  running, resuming and keeping plans, cancelling tasks and automatic resumes, and
-  reviewing pull requests. For an open session it is saved at once and applies from the
-  lead's next turn.
+  running, resuming and keeping plans, cancelling tasks and automatic resumes, reviewing
+  pull requests, moving, pausing and resuming steps, re-running a failed or cancelled check
+  and closing an issue whose work merged. For an open session it is saved at once and
+  applies from the lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
 - **Follow-through**, for an open session: what it follows (its plans and issues), how
   many events wait and when the lead wakes with them, and **Pause follow-through** (see
-  [Follow-through](#follow-through) below).
+  [Follow-through](#follow-through) below). For the session keeping watch, **Keeping watch**
+  takes its place, with **What it did keeping watch** below it (see
+  [Keeping watch](#keeping-watch)).
 - **The running turn**: what the lead does now, since when and its activity, as a task
   shows them, with **Cancel turn**; and what the session's turns used, with today's turns
   and the budgets.
@@ -9795,7 +9800,8 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?, "attachments"?}`; the lead's turn answers it, one turn at a time. `images` and `attachments` go to the lead's runner with that turn only (see [Attachments in a message](#attachments-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each image. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
-| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
+| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
+| `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
@@ -9887,6 +9893,9 @@ kept plans change.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
     account.
+  - `move_step`, `pause_step`, `resume_step`, `rerun_check` and `close_issue`: move a step
+    that hasn't started, pause or resume a step, re-run a failed or cancelled check, and
+    close an issue whose work merged (see [Keeping watch](#keeping-watch)).
   - `remember`, `update` and `forget`: propose to keep, change or forget a decision of
     yours, in your own words from your messages in the session, naming any earlier decision
     it goes against (see [Your decisions](docs/owner-decisions.md)). They always ask you
@@ -9898,8 +9907,9 @@ kept plans change.
   requests, no releases but through the release tools, no peer settings or allowlists, no
   secrets.
 - **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
-  `cancel_retry`, `review_pull_request`, `remember`, `update`, `forget` and the four release
-  tools change things. While the session asks first (the default), such a call ends the
+  `cancel_retry`, `review_pull_request`, `move_step`, `pause_step`, `resume_step`,
+  `rerun_check`, `close_issue`, `remember`, `update`, `forget` and the four release tools
+  change things. While the session asks first (the default), such a call ends the
   lead's turn with a request for approval: the change isn't made until you approve it. One
   request waits at a time, and the session takes no new message until you answer it.
   Approve it, or reject it with a note; for a plan, editing it in the plan editor and
@@ -9908,13 +9918,15 @@ kept plans change.
   as its next turn. A session set to act on its own makes its changes at once, except the
   release tools and `remember`, `update` and `forget`: they always wait for your approval.
   So does a plan it runs, keeps or resumes (`run_plan`, `run_plan_after`, `resume_run`) that
-  would run on another person's peer (see [Security model](#security-model)); its card says
-  so.
+  would run on another person's peer, and a step it moves to or from one (`move_step`; see
+  [Security model](#security-model)); its card says so. The session keeping watch is refused
+  these instead (see [Keeping watch](#keeping-watch)).
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
   - At most 200 turns a day (UTC) for all sessions (up to 10,000); a message past that is
-    refused.
+    refused. The session keeping watch takes its own share of them (see
+    [Keeping watch](#keeping-watch)).
   - A turn may run 20 minutes (up to 240); then it is stopped, and the session says so.
   - Each answer keeps the model's usage (tokens, premium requests, and cost where the
     provider reports it), and a session shows the sum of its turns.
@@ -10001,6 +10013,121 @@ rest of the pane: its button says what it does and "Pausing…" or "Resuming…"
 saved, its line is announced politely as it changes, an error shows in the pane's alert in
 the agent's words, the time comes in your own format, and the What happened row uses the
 theme's colors in both themes.
+
+### Keeping watch
+
+A session follows what it made. One session of a profile may keep watch instead: it wakes
+on everything the boss runs, whoever started it, and keeps it going between your messages
+(issue [#1814](https://github.com/mcbelton/proofkin/issues/1814)).
+
+- **Its scope**: under **Change**, **Wakes on** chooses **What it made** (follow-through,
+  above) or **Everything the boss runs**. It is saved at once, as **Changes** is.
+- **What wakes it**: what follow-through tells of, for every run, pull request and issue the
+  boss tracks, whoever started them, and besides:
+  - a plan or step paused, a step that waits for a person, and a sign-off that waits;
+  - a pull request's check cancelled with no other run replacing it, its conflicts, and its
+    rounds run out;
+  - a stopped run the boss resumes on its own, and when;
+  - a workflow that failed on a linked repository's default branch (it looks every 10
+    minutes);
+  - a peer offline or on standby for an hour, a peer that refused an upgrade, and the
+    capacity review's warnings about a peer.
+- **The sweep**: every 30 minutes it looks for what makes no event:
+  - a step queued for 5 minutes on a busy peer while a member of its squad is idle
+    (connected, not paused, running and queuing nothing, serving the step's provider and
+    sharing its folder): it proposes moving the step there;
+  - a step running more than twice its timeout;
+  - a plan its `wait:` lines have held for 6 hours;
+  - a step issue still open though the pull request carrying its work merged (in the latest
+    30 tracked runs of the last 14 days);
+  - an open issue on the tracker's board whose sub-issues are all closed.
+
+  Each finding wakes it once, and again only once it changes or comes back. What a look
+  couldn't read (main's workflows, the step issues or the board) shows under **Keeping
+  watch**, and it looks again next time.
+- **Its change tools**: five lead tools keep what the boss runs going (see
+  [How a lead works](#how-a-lead-works)):
+  - `move_step` moves a step that hasn't started (waiting, or queued on a busy peer) to
+    another peer or squad, as **Move to…** does. A step that started isn't moved.
+  - `pause_step` and `resume_step` pause and resume a step of a plan running here, as
+    **Pause step** does.
+  - `rerun_check` re-runs a failed or cancelled check of a pull request a plan of this agent
+    opened (its GitHub Actions job), once per check and head commit, across restarts too.
+  - `close_issue` closes an issue whose work merged, as completed, with a comment naming the
+    pull requests it merged in, as this agent's records say: a step issue its pull request's
+    Closes lines missed (the issue of a step in one of its latest 200 runs whose work a pull
+    request step carried and merged, naming that pull request), or an issue whose sub-issues
+    are all closed, in its tracker or one of those runs' issues, saying how its Done when is
+    met. An issue with an open sub-issue, any other issue, or one whose pull request hasn't
+    merged, isn't closed.
+
+  Under **Ask me first**, each is a card with **Approve** and **Reject…**, as the lead's
+  other changes are; under **Act on its own**, it is made at once. Either way it is in the
+  activity feed and the audit log, naming the session, such as
+  ``Lead: re-ran check `test` of pull request acme/app#12 on 1111111 (lead session "…")`` or
+  `Lead: closed issue acme/app#7, its work merged in acme/app#12 (…)`.
+- **Stop and Pause**: while it keeps watch, **Keeping watch** takes Follow-through's place
+  in the pane. **Pause watch** stops its wakes and sweeps and drops what waits; **Resume
+  watch** takes it up again and sweeps at once. **Stop keeping watch** ends it: the session
+  follows what it made again, and what it did stays listed. Each button says so while it
+  runs ("Pausing…").
+- **After a restart**: it goes on. The boss notes about every 15 minutes that it runs; the
+  first sweep after a restart tells the session when the boss restarted and when it last
+  noted that it ran, and wakes it with what happened since.
+- **One per profile**: asking a second session to keep watch is refused, naming the session
+  that keeps watch. The pane shows the refusal in the agent's words, keeps what you typed and
+  offers **Open the session keeping watch**. The session keeping watch is never archived, to
+  make room or by you (stop it first); an archived session can't keep watch, and one brought
+  back with **Undo** while another keeps watch stops keeping it. The session list and the
+  settings line say **Keeps watch**.
+- **Where it runs**: **Its turns run on** is **This agent, with the profile's own sign-in**
+  by default, so its turns take no worker's slot (refused, with the command that signs it
+  in, when the profile isn't signed in to the session's provider), or **This agent's
+  executor**. A session whose lead runs on a peer of yours keeps watch there; one whose lead
+  runs on another person's peer can't keep watch. **Save watch settings**
+  saves it with **Turns a day**; **Cancel** or Escape puts them back.
+- **What it did**: **What it did keeping watch** lists each change it made, newest first
+  (the latest 100), each with its link: the issue, check or review on GitHub, or its plan,
+  run, task or session on the page. A decision of yours it proposed is listed once you
+  approve it, without its words.
+
+**What it never does**, whatever its mode or its model asks: approve or merge a pull
+request (the boss merges); answer a sign-off (cancelling a sign-off step, or a step of a plan
+whose sign-off waits, is refused: it tells you what it found in the diff and the evidence
+instead); change `.proofkin/` (a plan that names it is refused, and so is a review that names
+it or comments on a file in it, which a pull request step's round would change); or act on a
+peer you don't own (running a plan on it, moving a step to or from it, pausing a step or
+cancelling a task on it, resuming a step its squad may send there, upgrading it, or running
+its own turns there). The code that runs its tools refuses these, saying why, before you are
+asked or anything is made, and checks again when you approve one and when a plan it kept
+(`run_plan_after`) starts: a change that has become one of these meanwhile (a sign-off now
+waits, a step is now on another person's peer, a squad now has one) is refused, and the
+activity says so. Under **Act on its own**, the release tools
+and `remember`, `update` and `forget` still ask you first, as in any session. A plan that
+would run on another person's peer, which other sessions ask you about first, is refused
+outright for the session keeping watch.
+
+A plan can change `.proofkin/` without naming it ("add a convention to the plan conventions
+file"), so the boss also checks what the work changes: it doesn't merge on its own a pull
+request that changes `.proofkin/` (a file in it, or one moved out of it) in a run the session
+keeping watch started or resumed, or in a run that resumes one of those, whoever resumes it,
+whatever the plan said. Before such a pull request joins its merge queue or is merged, the
+boss reads the files its ready head changes on GitHub; when one is in `.proofkin/`, or it
+can't read them all, it leaves the merge to you. The step's card says *the boss left the
+merge to you: it changes .proofkin/, which a session keeping watch never changes*, naming the
+file, and the step waits for a person: merge it on GitHub, close it, or use **Try the merge
+again** to have the boss merge it anyway. The same plan started from the Plan tab merges as
+before.
+
+**Its budgets**:
+
+- Its own turns a day: 100 by default (the lead's, if that is fewer), from 1 to the lead's
+  turns a day, as a share of them. Each wake takes one. Once they are spent, or the lead's
+  are, what happens waits for the next day (UTC): **Keeping watch** says whose turns are
+  spent and when it goes on, the activity feed says so once that day, and the next day it
+  wakes with what waited.
+- Its wakes are gathered as follow-through's are: for 2 minutes after the first event, and
+  at most 12 wakes an hour.
 
 ### Reviews, recovery and plans that wait
 
@@ -10129,6 +10256,8 @@ colors (WCAG AA) in both themes.
   `Lead: cancelled task 7 (…)`, `Lead: resumed run R as plan P (run R2) (…)`,
   `Lead: cancelled the automatic resume of run R (…)`,
   `Lead: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Lead: moved step build of plan 6 to @worker (…)`,
+  `Lead: closed issue acme/app#7, its work merged in acme/app#12 (…)`,
   `Lead: published … as the latest release of acme/app: … (…)`,
   `Lead: remembered a decision of yours, as you approved (…)`, or
   `Lead: couldn't …` with the error (lines written before the tab was named Lead start with
@@ -11946,7 +12075,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)

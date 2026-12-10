@@ -58,7 +58,9 @@ pub(super) fn begin_with(
             Place::Peer(Box::new(peer))
         }
         None => {
-            let runner = executor_for(s, session.provider)?;
+            // A session keeping watch runs with the profile's own sign-in unless the owner
+            // chose this agent's executor (see [`watch::runner_for`]).
+            let runner = watch::runner_for(s, &session)?;
             let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
                 bad_request(format!(
                     "this agent doesn't share folder {} any more: start a session in a folder it \

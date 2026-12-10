@@ -1,5 +1,8 @@
-//! What the lead tools read of GitHub, and the issues and reviews they post there
-//! ([`LeadGithub`]), through the profile's tracker, linked repositories and account.
+//! What the lead tools read of GitHub, and the issues, reviews, check re-runs and issue
+//! closings they make there ([`LeadGithub`]), through the profile's tracker, linked
+//! repositories and account.
+
+use std::num::NonZeroU64;
 
 use super::*;
 
@@ -52,6 +55,91 @@ pub(super) trait LeadGithub: Send + Sync {
         profile: &Profile,
         repo: Option<&str>,
     ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)>;
+    /// The latest completed run of each workflow pushed to the default branch of each
+    /// repository this agent links (one request each), for the session keeping watch (see
+    /// [`super::watch`]).
+    async fn main_runs(&self, profile: &Profile) -> Result<Vec<MainRun>>;
+    /// The latest run of check `check` on the head of pull request `number` of `repo`, a
+    /// linked repository (none: `folder`'s), with the pull request's address and head; refused
+    /// when the pull request isn't open or its head has no such check.
+    async fn check_run(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        number: u64,
+        check: &str,
+    ) -> Result<CheckRun>;
+    /// Re-runs `run`'s GitHub Actions job, with the jobs that need it, through the profile's
+    /// GitHub account; refused when GitHub doesn't start it.
+    async fn rerun_check(&self, profile: &Profile, run: &CheckRun) -> Result<()>;
+    /// Comments `comment` on issue `number` of `repo` (none: the tracker's) and closes it as
+    /// completed, its board item Done; returns its address.
+    async fn close_issue(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+        number: u64,
+        comment: &str,
+    ) -> Result<String>;
+}
+
+/// A check's latest run on the head of a pull request, as GitHub reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckRun {
+    /// The pull request's repository (`owner/name`), number and address.
+    pub(super) repo: String,
+    pub(super) number: u64,
+    pub(super) pull_url: String,
+    /// The pull request's head commit.
+    pub(super) head: String,
+    /// The check's name.
+    pub(super) name: String,
+    /// GitHub's word for how the run ended (`failure`, `cancelled`, `timed_out`, `success`…);
+    /// none while it runs.
+    pub(super) conclusion: Option<String>,
+    /// The run's page.
+    pub(super) url: String,
+    /// Its GitHub Actions workflow run and job, when it is one: the job is what re-runs.
+    pub(super) job: Option<(NonZeroU64, NonZeroU64)>,
+}
+
+/// The GitHub Actions workflow run and job of check run `run` (a check run of GitHub Actions
+/// is its job, by id), when it is one: its page's address names the workflow run.
+fn actions_job(run: &Value) -> Option<(NonZeroU64, NonZeroU64)> {
+    if run.pointer("/app/slug").and_then(Value::as_str) != Some("github-actions") {
+        return None;
+    }
+    let job = NonZeroU64::new(run["id"].as_u64()?)?;
+    let page = run["details_url"]
+        .as_str()
+        .or_else(|| run["html_url"].as_str())?;
+    let (_, rest) = page.split_once("/actions/runs/")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((NonZeroU64::new(digits.parse().ok()?)?, job))
+}
+
+/// A workflow's latest completed run on the default branch of a linked repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MainRun {
+    pub(super) repo: String,
+    pub(super) branch: String,
+    pub(super) workflow: String,
+    pub(super) id: u64,
+    /// GitHub's word for how it ended: `success`, `failure`, `cancelled`, `timed_out`…
+    pub(super) conclusion: String,
+    pub(super) head: String,
+    pub(super) url: String,
+}
+
+impl MainRun {
+    /// Whether it failed (a cancelled run didn't).
+    pub(super) fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_str(),
+            "failure" | "timed_out" | "startup_failure"
+        )
+    }
 }
 
 /// A review posted.
@@ -332,6 +420,149 @@ impl LeadGithub for LiveGithub {
             }
         };
         Ok((slug, state))
+    }
+
+    async fn main_runs(&self, profile: &Profile) -> Result<Vec<MainRun>> {
+        let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+        let mut linked: Vec<&crate::github::Repo> = Vec::new();
+        for repo in &repos.repos {
+            if !linked
+                .iter()
+                .any(|r| r.slug.eq_ignore_ascii_case(&repo.slug))
+            {
+                linked.push(repo);
+            }
+        }
+        if linked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let api = crate::tracker::GhApi::new(profile.github()?);
+        let mut runs = Vec::new();
+        for repo in linked {
+            let endpoint = format!(
+                "repos/{}/actions/runs?branch={}&event=push&status=completed&per_page=50",
+                repo.slug, repo.branch
+            );
+            let reply = api.rest("GET", &endpoint, None).await?;
+            // Newest first: the first of each workflow is its latest.
+            let mut named = HashSet::new();
+            for run in reply["workflow_runs"].as_array().into_iter().flatten() {
+                let text = |key: &str| run[key].as_str().unwrap_or_default().to_owned();
+                let workflow = text("name");
+                if workflow.is_empty() || !named.insert(workflow.clone()) {
+                    continue;
+                }
+                runs.push(MainRun {
+                    repo: repo.slug.clone(),
+                    branch: repo.branch.clone(),
+                    workflow,
+                    id: run["id"].as_u64().unwrap_or_default(),
+                    conclusion: text("conclusion"),
+                    head: text("head_sha"),
+                    url: text("html_url"),
+                });
+            }
+        }
+        Ok(runs)
+    }
+
+    async fn check_run(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        number: u64,
+        check: &str,
+    ) -> Result<CheckRun> {
+        let (repo, creds) = linked_repo(profile, folder, repo)?;
+        let api = crate::tracker::GhApi::new(creds);
+        let slug = &repo.slug;
+        let pull = api
+            .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        if pull["state"].as_str() != Some("open") {
+            bail!("pull request {slug}#{number} isn't open");
+        }
+        let head = pull
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .context("GitHub didn't say the pull request's head")?
+            .to_owned();
+        let runs = api
+            .rest(
+                "GET",
+                &format!("repos/{slug}/commits/{head}/check-runs?per_page=100"),
+                None,
+            )
+            .await?;
+        let short: String = head.chars().take(7).collect();
+        let run = runs["check_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|run| {
+                run["name"]
+                    .as_str()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(check.trim()))
+            })
+            .max_by_key(|run| run["id"].as_u64().unwrap_or_default())
+            .with_context(|| {
+                format!("pull request {slug}#{number} has no check {check:?} on its head {short}")
+            })?;
+        let text = |key: &str| run[key].as_str().unwrap_or_default().to_owned();
+        Ok(CheckRun {
+            repo: slug.clone(),
+            number,
+            pull_url: pull["html_url"].as_str().unwrap_or_default().to_owned(),
+            head,
+            name: text("name"),
+            conclusion: (run["status"].as_str() == Some("completed"))
+                .then(|| run["conclusion"].as_str().map(str::to_owned))
+                .flatten(),
+            url: text("html_url"),
+            job: actions_job(run),
+        })
+    }
+
+    async fn rerun_check(&self, profile: &Profile, run: &CheckRun) -> Result<()> {
+        use crate::github::JobRerun;
+
+        let (workflow, job) = run.job.with_context(|| {
+            format!(
+                "check `{}` isn't a GitHub Actions job, which a lead re-runs",
+                run.name
+            )
+        })?;
+        match profile
+            .github()?
+            .rerun_job(&run.repo, workflow, job)
+            .await?
+        {
+            JobRerun::Started => Ok(()),
+            JobRerun::RunUnfinished => bail!(
+                "GitHub re-runs a job only once its workflow run has finished: try again once it \
+                 has"
+            ),
+            JobRerun::Refused(why) => bail!("GitHub refused to re-run it: {why}"),
+        }
+    }
+
+    async fn close_issue(
+        &self,
+        profile: &Profile,
+        repo: Option<&str>,
+        number: u64,
+        comment: &str,
+    ) -> Result<String> {
+        let tracker = match repo {
+            Some(repo) => {
+                crate::tracker::open_repo(profile, repo, crate::tracker::Slot::Main).await?
+            }
+            None => crate::tracker::open(profile, crate::tracker::Slot::Main)
+                .await?
+                .context("this agent has no tracker: give the issue's repository as owner/name")?,
+        };
+        tracker.close_completed(number, comment).await
     }
 }
 

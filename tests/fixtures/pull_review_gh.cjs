@@ -320,6 +320,24 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }
+// The files pull request #7 changes, as GitHub lists them to the boss a page at a time (#1814):
+// those its branch changes since main, then those `state.pullFiles` gives (with a renamed one's
+// `previous_filename`).
+const filesEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/pulls/7/files?"));
+if (filesEndpoint) {
+  assert.ok(boss, "only the boss reads the files a pull request changes");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const query = new URLSearchParams(filesEndpoint.split("?")[1]);
+  assert.equal(query.get("per_page"), "100");
+  const page = Number(query.get("page"));
+  const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
+    `main...${head()}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
+  const files = [...changed.map((filename) => ({ filename })), ...(state.pullFiles ?? [])];
+  record({ op: "BossPullRequestFiles", variables: { head: head(), page } });
+  console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
+  process.exit(0);
+}
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and
 // the job, and re-runs the job alone, as `gh run rerun 42 --job <job>` does. The run has
 // completed, and each re-run is its next attempt.

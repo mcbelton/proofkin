@@ -1,0 +1,64 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-WATCH-TOOLS-1",
+      "area": "lead sessions",
+      "claim": "A lead session pauses and resumes a step of a plan running here (pause_step, resume_step), in its own name, as Pause step does (issue #1814). Under Ask me first it asks the owner, and the step is paused only once they approve; under Act on its own it acts at once. Each change is in the activity and the audit, naming the session, and on the list of what the session keeping watch did, with the plan's link. A step that isn't paused isn't resumed, and the owner isn't asked to.",
+      "tests": [
+        "lib::ui::develop::upkeep::pausing_and_resuming_a_step_asks_first_or_acts_on_its_own_and_is_audited"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-2",
+      "area": "lead sessions",
+      "claim": "A lead session moves a step that hasn't started (waiting, or queued on a busy peer) to another peer or squad (move_step), as Move to… does (issue #1814): under Ask me first once the owner approves, under Act on its own at once. Each move is audited and on the list of what the session keeping watch did. A step that started isn't moved, so that its work isn't stopped.",
+      "tests": [
+        "lib::ui::develop::upkeep::moving_a_step_that_hasnt_started_asks_first_or_acts_on_its_own_and_is_audited"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-3",
+      "area": "lead sessions",
+      "claim": "A lead session re-runs a failed or cancelled check of a pull request a plan of this agent opened (rerun_check, its GitHub Actions job), once per check and head commit, the re-runs kept across restarts (issue #1814): under Ask me first once the owner approves, under Act on its own at once. Each re-run is audited and on the list of what the session keeping watch did, with the check's page. A check re-run on its head already, one that passed, and one of a pull request no plan of this agent opened aren't re-run.",
+      "tests": [
+        "lib::ui::develop::upkeep::a_failed_or_cancelled_check_is_rerun_once_per_head_asking_first_or_on_its_own"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-4",
+      "area": "lead sessions",
+      "claim": "A lead session closes an issue whose work merged, as completed, with a comment naming the pull requests it merged in (close_issue, issue #1814): a step issue its pull request's Closes lines missed, or an issue whose sub-issues are all closed, its comment saying how its Done when is met. Under Ask me first it closes once the owner approves, under Act on its own at once; each is audited and on the list of what the session keeping watch did, with the issue's address. An issue with an open sub-issue, one with sub-issues without saying how its Done when is met, and one whose named pull request hasn't merged aren't closed. It closes only what this agent's records say merged, and asks nothing otherwise: an issue without sub-issues must be the issue of a step in one of its latest runs whose work a pull request step carried and merged, named with that pull request; one with sub-issues must be in its tracker or be an issue of those runs.",
+      "tests": [
+        "lib::ui::develop::upkeep::an_issue_whose_work_merged_is_closed_naming_its_pull_requests",
+        "lib::ui::develop::upkeep::close_issue_refuses_an_issue_its_runs_dont_say_merged"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-5",
+      "area": "lead sessions",
+      "claim": "Whatever its mode or its model asks, the session keeping watch never approves or merges a pull request, answers a sign-off (cancelling a sign-off step, or a step of a plan whose sign-off waits, is refused), or changes .proofkin/ (a plan that names it is refused, and so is a review that names it or comments on a file in it, which a pull request step's round would change): the code that runs its tools refuses these before the owner is asked or anything is made (issue #1814), and again when the owner approves a change it asked for: one that would now end a sign-off is refused, nothing is made, and the activity says so. A session that doesn't keep watch may still ask the owner to run such a plan.",
+      "tests": [
+        "lib::ui::develop::never::a_session_keeping_watch_never_merges_approves_answers_a_signoff_or_changes_proofkin",
+        "lib::ui::develop::never::a_change_asked_is_refused_when_approved_once_it_would_answer_a_signoff"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-6",
+      "area": "lead sessions",
+      "claim": "Whatever its mode, the session keeping watch never acts on a peer the owner doesn't own (issue #1814): a plan that runs on it, moving a step to or from it, pausing or cancelling a step on it (cancelling a step of its plan), and resuming a step not given to a peer yet whose squad has it are refused, naming the peer, before the owner is asked. It may ask to pause a step on the owner's own peer or that squad step, and a session that doesn't keep watch may ask to pause the other person's. A plan it kept with run_plan_after whose squad has another person's peer by the time its issue closes doesn't start, and the activity says why. A session whose lead runs on another person's peer can't keep watch, as its turns would run there; one on the owner's own peer keeps watch there.",
+      "tests": [
+        "lib::ui::develop::never::a_session_keeping_watch_never_acts_on_a_peer_the_owner_doesnt_own",
+        "lib::ui::develop::never::a_kept_plan_whose_squad_has_another_persons_peer_by_then_doesnt_start",
+        "lib::ui::develop::never::a_session_whose_lead_runs_on_another_persons_peer_cant_keep_watch"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-TOOLS-7",
+      "area": "lead sessions",
+      "claim": "An upkeep tool's optional words (move_step's why, close_issue's note) are text, or the call is refused before the owner is asked, so the card the owner answers shows what the change says (issue #1814).",
+      "tests": [
+        "lib::ui::develop::upkeep::an_upkeep_tools_optional_words_that_arent_text_are_refused"
+      ]
+    }
+  ]
+}

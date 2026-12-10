@@ -566,6 +566,7 @@ fn start_plan_now_with(
                 .collect(),
             ..Default::default()
         },
+        by_watch: develop::follow::started_by_watch(s, session),
         ..PlanProgress::default()
     };
     if let Some(session) = session {

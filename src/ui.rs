@@ -124,8 +124,8 @@ use plan_controls::{
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
-    retry_pull_request, run_pull_request_ci, running_plans, spawn_plan, start_resumed,
-    start_scheduler,
+    resume_run_for, retry_pull_request, run_pull_request_ci, running_plans, spawn_plan,
+    start_resumed, start_scheduler,
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
@@ -1577,8 +1577,9 @@ async fn start_inner(
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
-    if let Some(note) = stopped.note() {
-        shared.system("warn", note);
+    let stopped_note = stopped.note();
+    if let Some(note) = &stopped_note {
+        shared.system("warn", note.clone());
         // Kept as cancelled from now on.
         shared.unsaved.notify_one();
     }
@@ -1589,6 +1590,8 @@ async fn start_inner(
     settle_tracked_runs(&shared);
     repo_lessons::watch(&shared);
     develop::follow::resume(&shared);
+    // The session keeping watch goes on, told what happened while the agent was stopped.
+    develop::watch::start(&shared, stopped_note.as_deref());
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
     chats::watch(&shared);
@@ -1719,7 +1722,19 @@ async fn start_inner(
                 }
                 Event::PeerUpgrade(activity) => {
                     if activity.sequence > last_upgrade_event {
+                        // A refused upgrade wakes the session keeping watch (#1814).
+                        let warned = activity
+                            .warn
+                            .then(|| (activity.text.clone(), format!("upgrade:{}", activity.at)));
                         pump.upgrade_feed(activity);
+                        if let Some((text, key)) = warned {
+                            develop::follow::feed_warned(
+                                &pump,
+                                crate::develop::EventKind::UpgradeRefused,
+                                &text,
+                                Some(key),
+                            );
+                        }
                     }
                     pump.broadcast_peers();
                 }
@@ -2418,6 +2433,10 @@ async fn start_inner(
             "/api/develop/sessions/{id}/follow",
             post(develop::follow::set_follow),
         )
+        .route(
+            "/api/develop/sessions/{id}/scope",
+            post(develop::watch::set_scope),
+        )
         .route("/api/develop/approvals/{id}", post(develop::approve))
         .route("/api/develop/waiting", get(develop::after::list))
         .route("/api/develop/waiting/{id}", delete(develop::after::cancel))
@@ -2876,6 +2895,11 @@ struct PlanProgress {
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+    /// The session keeping watch started or resumed it, or a run it resumes (#1814): the boss
+    /// leaves to its owner the merge of a pull request of it that changes `.proofkin/`, across
+    /// restarts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_watch: bool,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see

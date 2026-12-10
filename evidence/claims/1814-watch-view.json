@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-WATCH-UI-1",
+      "area": "lead sessions",
+      "claim": "The Develop tab shows keeping watch (issue #1814): under Change, Wakes on chooses What it made or Everything the boss runs, saved at once, with where its turns run (this agent with the profile's own sign-in by default, or its executor; a session on a peer runs there) and its own turns a day, saved with Save watch settings (Cancel and Escape put them back, Enter saves). A second session is refused in the agent's words, keeping what was typed, with Open for the session that keeps watch. While it keeps watch, Keeping watch replaces Follow-through with Pause watch, Resume watch and Stop keeping watch (each saying so while it runs), says where its turns run, its turns today of its share of the lead's and, once spent, whose turns are spent and when it goes on, its sweeps and what its looks couldn't read; the session list and the summary line say Keeps watch; What it did lists each change newest first with its link (GitHub in a new tab, or its plan, task, run or session on the page). The asks of move_step, pause_step, resume_step, rerun_check and close_issue show as cards with Approve and Reject, as the lead's other changes do, and the events that wake the watch are named.",
+      "tests": [
+        "ui::develop_shows_keeping_watch_its_turns_what_it_did_and_the_upkeep_tools_asks"
+      ]
+    }
+  ]
+}

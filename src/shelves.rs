@@ -446,6 +446,19 @@ impl<T: Shelved> Shelves<T> {
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
     ) -> Result<Option<(T, Option<String>)>> {
+        self.undelete_with(id, now_ms, busy, |_| Ok(()))
+    }
+
+    /// As [`Shelves::undelete`], changing it with `restore` under the lock before it is put
+    /// back (refused, as `restore` is). `restore` may read the others (see
+    /// [`Shelves::list`]), not change them.
+    pub fn undelete_with(
+        &self,
+        id: &str,
+        now_ms: u64,
+        busy: impl Fn(&str) -> bool,
+        restore: impl FnOnce(&mut T) -> Result<()>,
+    ) -> Result<Option<(T, Option<String>)>> {
         self.check_id(id)?;
         let _lock = self.lock()?;
         self.purge(now_ms)?;
@@ -454,6 +467,7 @@ impl<T: Shelved> Shelves<T> {
         };
         item.set_deleted_ms(None);
         item.restored(now_ms);
+        restore(&mut item)?;
         let (shelf, archived) = if item.archived_ms().is_some() {
             (Shelf::Archive, None)
         } else {

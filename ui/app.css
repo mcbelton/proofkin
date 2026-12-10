@@ -837,6 +837,22 @@ textarea { resize: vertical; }
 .develop-follow { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .develop-follow > p { flex-basis: 100%; }
 #develop-follow-now:empty { display: none; }
+.develop-scope { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-scope > p, .develop-scope > .develop-fields, .develop-scope > .develop-actions { flex-basis: 100%; }
+.develop-watch-turns { width: 10ch; max-width: 100%; }
+#develop-scope-now:empty, #develop-scope-error:empty { display: none; }
+.develop-watch { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-watch > p, .develop-watch > ul { flex-basis: 100%; margin: 0; }
+#develop-watch-now:empty, #develop-watch-budget:empty, #develop-watch-sweep:empty, .develop-watch-problems:empty { display: none; }
+.develop-watch-problems { padding-inline-start: 1.25rem; font-size: 12.5px; overflow-wrap: anywhere; }
+.develop-did[hidden] { display: none; }
+.develop-did summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.develop-did-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 10rem; overflow: auto; overscroll-behavior: contain;
+  margin: 4px 0 0; padding-inline-start: 1.5rem; font-size: 13px; overflow-wrap: anywhere;
+}
+.develop-did-list .btn.link { padding: 0; font-size: inherit; text-align: start; }
+.develop-did-list time { color: var(--muted); font-size: 12.5px; }
 #develop-summary-text { color: var(--muted); }
 .develop-made[hidden] { display: none; }
 .develop-made h3 { margin: 0 0 4px; font-size: 13px; }

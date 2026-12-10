@@ -12,7 +12,12 @@
 // Pin, Archive or Restore, and Delete with an Undo; a search over titles and messages; and
 // how the agent keeps sessions, archiving the least recently active. The conversation comes
 // first: once a session has started, its lead settings fold into a line with Change, and the
-// help text is under About.
+// help text is under About. A session may keep watch over everything the boss runs (#1814):
+// Wakes on, under Change, starts and stops it, with where its turns run and its turns a day;
+// while it keeps watch, Keeping watch shows Pause watch and Stop keeping watch, its turns today
+// and when they go on once spent, and its sweeps; What it did lists its changes, each with its
+// link. The tools that keep what the boss runs going (move, pause and resume a step, re-run a
+// check, close an issue) ask on cards as the other changes do.
 // Loaded before app.js; it uses app.js's helpers ($, el, api, stamp, toast…) once the page
 // has started: initDevelop() is called from app.js's init().
 "use strict";
@@ -58,8 +63,17 @@ const developState = {
   // The feed's messages as drawn: their keys, and what each was drawn from.
   drawn: new Map(),
   drawnSession: null,
-  // A pause or resume of the open session's follow-through is being saved: "pausing" or "resuming".
+  // A pause or resume of the open session's follow-through (its watch's, while it keeps watch)
+  // is being saved: "pausing" or "resuming".
   following: null,
+  // Keeping watch (#1814): a change of what a session wakes on being saved ({ id, doing:
+  // "starting", "stopping" or "saving" }), the agent's refusal of one ({ id, text, watching:
+  // the session keeping watch it named, field }), what was typed in its fields ({ id, runsOn,
+  // turns }), and the list of what the watch did as last drawn.
+  scoping: null,
+  scopeError: null,
+  watchForm: null,
+  didKey: "",
   // A plan request being edited in the plan editor: its id, its session, the composer's own
   // text (back when the editor closes) and the button that opened it.
   editing: null,
@@ -97,8 +111,12 @@ const DEVELOP_TOOLS = {
   release_notes: "Save the release's changes", release_bump: "Run the release plan",
   release_publish: "Publish a release", upgrade_peers: "Upgrade peers, then run the live checks",
   remember: "Remember a decision of yours", update: "Change a decision of yours", forget: "Forget a decision of yours",
+  move_step: "Move a step", pause_step: "Pause a step", resume_step: "Resume a step",
+  rerun_check: "Re-run a check", close_issue: "Close an issue whose work merged",
 };
 const DEVELOP_RELEASE_TOOLS = new Set(["release_notes", "release_bump", "release_publish", "upgrade_peers"]);
+// The tools that keep what the boss runs going (#1814).
+const DEVELOP_UPKEEP_TOOLS = new Set(["move_step", "pause_step", "resume_step", "rerun_check", "close_issue"]);
 // The tools that change the owner's decisions, from their own words: they always ask first.
 const DEVELOP_DECISION_TOOLS = new Set(["remember", "update", "forget"]);
 const DEVELOP_ENDED = { failed: "Failed", cancelled: "Cancelled", timed_out: "Timed out" };
@@ -108,6 +126,17 @@ const DEVELOP_EVENTS = {
   step_cancelled: "Step cancelled", auto_resumed: "Resumed on its own", plan_done: "Plan ended", issue_closed: "Issue closed",
   plan_started: "Waiting plan started", plan_not_started: "Waiting plan not started",
   release_published: "Release published", release_not_published: "Release not published",
+  // What wakes the session keeping watch besides (#1814).
+  step_paused: "Step paused", person_needed: "Waits for a person", signoff_waits: "Sign-off waits",
+  ci_cancelled: "CI cancelled", conflict: "Conflicts", rounds_ran_out: "Rounds ran out", resume_coming: "Resumes soon",
+  main_failed: "Default branch failed", peer_away: "Peer away", upgrade_refused: "Upgrade refused",
+  capacity: "Capacity", step_queued: "Step queued", step_overdue: "Step overdue", plan_waits_long: "Plan waits long",
+  issue_left_open: "Issue left open", epic_done: "Sub-issues all closed", restarted: "Boss restarted",
+};
+// What the watch's looks read, as its view names them (`problems`).
+const DEVELOP_WATCH_LOOKS = {
+  main: "the default branches' workflows", issues: "the step issues left open",
+  epics: "the issues whose sub-issues are all closed",
 };
 const DEVELOP_NO_CODEX = "a lead reads through the lead tools, which Codex tasks can't use here";
 // How long a deletion can be undone when the agent doesn't say (it does: `undo_ms`).
@@ -399,7 +428,23 @@ function developSummaryWords(session) {
     session.folder,
     session.project ? `project ${session.project}` : null,
     session.mode === "on_its_own" ? "Act on its own" : "Ask me first",
+    session.watch?.keeping ? "Keeps watch" : null,
   ].filter(Boolean).join(" · ");
+}
+
+/** The events that wait for the open session's lead, and when it wakes with them; "" when none
+ * wait. While its watch's turns are spent, it wakes when they go on. */
+function developPendingWords(session) {
+  const follow = session?.follow;
+  if (!follow?.pending) return "";
+  const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  const budget = session.watch?.keeping ? session.watch.budget : null;
+  const when = session.waiting ? "once you answer its request"
+    : session.turn ? "after its current turn"
+      : budget?.spent && budget.goes_on_ms ? `at ${stamp(budget.goes_on_ms)}, when its turns go on`
+        : follow.wake_ms ? `at ${stamp(follow.wake_ms)}` : "soon";
+  return `${count(follow.pending, "event")} wait${follow.pending === 1 ? "s" : ""}: the lead wakes with them ${when}`
+    + `${follow.held ? " (it woke 12 times in the last hour)" : ""}.`;
 }
 
 /** What the open session's follow-through does now, in plain words. */
@@ -413,14 +458,94 @@ function developFollowWords(session) {
   const words = [followed.length
     ? `Following ${followed.join(" and ")}.`
     : "Nothing to follow yet: the plans it runs and the issues it files are followed."];
-  if (follow.pending) {
-    const when = session.waiting ? "once you answer its request"
-      : session.turn ? "after its current turn"
-        : follow.wake_ms ? `at ${stamp(follow.wake_ms)}` : "soon";
-    words.push(`${count(follow.pending, "event")} wait${follow.pending === 1 ? "s" : ""}: the lead wakes with them ${when}`
-      + `${follow.held ? " (it woke 12 times in the last hour)" : ""}.`);
+  const pending = developPendingWords(session);
+  if (pending) words.push(pending);
+  return words.join(" ");
+}
+
+/** Where the turns of a session keeping watch run (its watch's `runs_on`), in words. */
+function developWatchWhere(watch) {
+  if (watch?.runs_on === "peer") return `on ${watch.peer}, where this session's lead runs`;
+  if (watch?.runs_on === "executor") return "on this agent's executor";
+  return "on this agent with the profile's own sign-in, taking no worker's slot";
+}
+
+/** What the session keeping watch does now: since when, where its turns run and what waits for
+ * its lead; or that it is paused. "" when it doesn't keep watch. */
+function developWatchWords(session) {
+  const watch = session?.watch;
+  if (!watch?.keeping) return "";
+  if (watch.paused) return "Paused: nothing the boss runs wakes the lead, and what waited was dropped. Resume watch sweeps at once.";
+  const words = [`Keeps watch over everything the boss runs since ${stamp(watch.since_ms)}: its turns run ${developWatchWhere(watch)}.`];
+  const pending = developPendingWords(session);
+  if (pending) words.push(pending);
+  return words.join(" ");
+}
+
+/** The watch's turns a day (its view's `budget`) in words: what it used today of its share of
+ * the lead's; once spent, whose turns are spent and when it goes on (`spent`). */
+function developBudgetWords(budget) {
+  if (!budget) return { text: "", spent: false };
+  const lead = budget.lead_turns_per_day;
+  if (budget.spent) {
+    const most = budget.most_today;
+    const whose = budget.lead_spent && budget.turns_today < most
+      ? `The lead's ${lead} turns for today are spent`
+      : `Its ${most} turn${most === 1 ? " for today is" : "s for today are"} spent`;
+    const when = budget.goes_on_ms ? stamp(budget.goes_on_ms) : "the start of the next day (UTC)";
+    return { text: `${whose}: what happens waits, and it goes on at ${when} with what happened meanwhile.`, spent: true };
+  }
+  const share = budget.turns_per_day > budget.most_today
+    ? `its ${budget.turns_per_day} a day, held to the lead's ${lead}`
+    : `a share of the lead's ${lead} a day`;
+  return { text: `Turns today: ${budget.turns_today} of ${budget.most_today} (${share}).`, spent: false };
+}
+
+/** When the session keeping watch last swept for what makes no event, and when it sweeps next. */
+function developSweepWords(watch) {
+  if (!watch?.keeping || watch.paused) return "";
+  const last = watch.swept_ms ? `last at ${stamp(watch.swept_ms)}` : "none yet";
+  const next = watch.next_sweep_ms ? `, the next at ${stamp(watch.next_sweep_ms)}` : "";
+  return `Every 30 minutes it sweeps for what makes no event: ${last}${next}.`;
+}
+
+/** What the watch's last looks couldn't read (its view's `problems`), a line each. */
+function developWatchProblems(problems) {
+  return Object.entries(problems ?? {}).map(([what, why]) => `Couldn't read ${DEVELOP_WATCH_LOOKS[what] ?? what}: ${why}`);
+}
+
+/** Session `id`'s title, to name the session keeping watch. */
+function developWatchingTitle(id) {
+  return developFindSession(id)?.title || (developState.open?.id === id ? developState.open.title : "") || "Untitled";
+}
+
+/** What the open session wakes on, in words: what it made, or everything the boss runs; and,
+ * when another session keeps watch, that only one does. */
+function developScopeWords(session) {
+  const watch = session?.watch;
+  if (!watch) return "";
+  if (watch.keeping) {
+    return `This session keeps watch over everything the boss runs${watch.paused ? "; its watch is paused" : ""}.`;
+  }
+  const words = ["This session wakes on what it made: the plans it ran, their pull requests and the issues it filed."];
+  if (watch.watching) {
+    words.push(`“${developWatchingTitle(watch.watching)}” keeps watch, and only one session does: stop it there to keep watch with this one.`);
+  } else if (watch.stopped_ms) {
+    words.push(`It stopped keeping watch at ${stamp(watch.stopped_ms)}.`);
   }
   return words.join(" ");
+}
+
+/** Where a thing the watch did can be seen, from its `link`: on GitHub, or on the page (a plan,
+ * a task, a run, or a session). */
+function developDidTarget(link) {
+  const text = String(link ?? "");
+  if (/^https:\/\//.test(text)) return { kind: "github", href: text };
+  const page = /^#(plan|task|run|develop)-(.+)$/.exec(text);
+  if (!page) return { kind: "none" };
+  const [, kind, id] = page;
+  if (kind === "plan" || kind === "task") return /^\d+$/.test(id) ? { kind, id: Number(id) } : { kind: "none" };
+  return { kind: kind === "develop" ? "session" : "run", id };
 }
 
 /** A message's key in the feed: the same message keeps it as the session grows (or drops its
@@ -433,6 +558,11 @@ function developKeys(messages) {
     seen.set(base, n);
     return n === 1 ? base : `${base}:${n}`;
   });
+}
+
+/** What a session wakes on, as the list says it (`scope`), or as its view does (`watch`). */
+function developKeepsWatch(s) {
+  return s.watch ? Boolean(s.watch.keeping) : s.scope === "everything";
 }
 
 /** What a session's lead does now, as the list says it: `answering`, `waiting` (for the
@@ -623,6 +753,7 @@ function renderDevelop() {
   renderDevelopSessions();
   renderDevelopLead();
   renderDevelopFollow();
+  renderDevelopWatch();
   renderDevelopMade();
   renderDevelopTurn();
   renderDevelopUsage();
@@ -718,6 +849,7 @@ function developSessionNode(s, found = null) {
   const badges = el("span", { class: "develop-item-badges" },
     s.pinned ? el("span", { class: "badge neutral", text: "Pinned" }) : null,
     archived ? el("span", { class: "badge neutral", text: "Archived" }) : null,
+    developKeepsWatch(s) ? el("span", { class: "badge neutral", text: "Keeps watch" }) : null,
     state === "answering" ? el("span", { class: "badge", text: "Answering" }) : null,
     state === "waiting" ? el("span", { class: "badge warn", text: "Needs your approval" }) : null);
   item.append(el("button", {
@@ -948,10 +1080,11 @@ function developRenderModels() {
   if (pick && pick.provider === provider) developState.picker?.choose(pick);
 }
 
-/** The open session's follow-through: what it follows and when the lead wakes, and Pause. */
+/** The open session's follow-through: what it follows and when the lead wakes, and Pause. While
+ * it keeps watch, its watch says so instead (Pause watch is follow-through's pause). */
 function renderDevelopFollow() {
   const session = developState.open;
-  $("#develop-follow").hidden = !session?.follow;
+  $("#develop-follow").hidden = !session?.follow || Boolean(session.watch?.keeping);
   if (!session?.follow) return;
   const toggle = $("#develop-follow-toggle");
   const busy = developState.following;
@@ -961,6 +1094,152 @@ function renderDevelopFollow() {
   toggle.setAttribute("data-icon", session.follow.paused ? "run" : "pause");
   toggle.disabled = Boolean(busy);
   developSetText($("#develop-follow-now"), developFollowWords(session));
+}
+
+/** The open session's watch (#1814): what it wakes on, in its settings; while it keeps watch,
+ * Pause watch (or Resume watch) and Stop keeping watch, what it does now, its turns today and
+ * its sweeps; and what it did. All hidden for an agent whose sessions have no watch. */
+function renderDevelopWatch() {
+  renderDevelopScope();
+  const session = developState.open;
+  const watch = session?.watch ?? null;
+  const keeping = Boolean(watch?.keeping);
+  $("#develop-watch").hidden = !keeping;
+  if (keeping) {
+    const busy = developState.following;
+    const scoping = developState.scoping?.id === session.id ? developState.scoping.doing : null;
+    const pause = $("#develop-watch-pause");
+    developSetText(pause, busy === "pausing" ? "Pausing…" : busy === "resuming" ? "Resuming…"
+      : watch.paused ? "Resume watch" : "Pause watch");
+    pause.setAttribute("data-icon", watch.paused ? "run" : "pause");
+    pause.disabled = Boolean(busy) || Boolean(scoping);
+    const stop = $("#develop-watch-stop");
+    developSetText(stop, scoping === "stopping" ? "Stopping…" : "Stop keeping watch");
+    stop.disabled = Boolean(busy) || Boolean(scoping);
+    developSetText($("#develop-watch-now"), developWatchWords(session));
+    const budget = developBudgetWords(watch.budget);
+    const line = $("#develop-watch-budget");
+    developSetText(line, budget.text);
+    line.className = budget.spent ? "small warn-text" : "small";
+    developSetText($("#develop-watch-sweep"), developSweepWords(watch));
+    const problems = developWatchProblems(watch.problems);
+    const list = $("#develop-watch-problems");
+    if (JSON.stringify(problems) !== JSON.stringify([...list.children].map((li) => li.textContent))) {
+      list.replaceChildren(...problems.map((text) => el("li", { class: "warn-text", text })));
+    }
+  }
+  renderDevelopDid(session);
+}
+
+/** What the open session wakes on, in its settings: What it made or Everything the boss runs
+ * (saved at once, as Changes is), where its turns run and its turns a day, with Save watch
+ * settings while it keeps watch and they changed; the agent's refusal in its words, and Open
+ * for the session keeping watch it names. */
+function renderDevelopScope() {
+  const session = developState.open;
+  const watch = session?.watch ?? null;
+  $("#develop-scope").hidden = !watch;
+  if (!watch) return;
+  const id = session.id;
+  const scoping = developState.scoping?.id === id ? developState.scoping.doing : null;
+  const keeping = Boolean(watch.keeping);
+  const chosen = scoping === "starting" ? "everything" : scoping === "stopping" ? "made" : keeping ? "everything" : "made";
+  for (const radio of document.querySelectorAll('input[name="develop-scope"]')) {
+    radio.checked = radio.value === chosen;
+    radio.disabled = Boolean(scoping);
+  }
+  developSetText($("#develop-scope-now"), scoping === "starting" ? "Starting to keep watch…"
+    : scoping === "stopping" ? "Stopping its watch…" : developScopeWords(session));
+  const form = developWatchForm(session);
+  $("#develop-watch-runs-on-field").hidden = Boolean(session.peer);
+  const runsOn = $("#develop-watch-runs-on");
+  runsOn.value = form.runsOn;
+  runsOn.disabled = Boolean(scoping);
+  const turns = $("#develop-watch-turns");
+  if (turns.value !== form.turns) turns.value = form.turns;
+  turns.disabled = Boolean(scoping);
+  const lead = developState.settings?.settings?.turns_per_day;
+  if (lead) turns.setAttribute("max", String(lead));
+  developSetText($("#develop-watch-turns-hint"), lead
+    ? `Its own, a share of the lead's ${lead} turns a day.` : "Its own, a share of the lead's turns a day.");
+  const error = developState.scopeError?.id === id ? developState.scopeError : null;
+  developSetText($("#develop-scope-error"), error?.text ?? "");
+  if (error?.field === "turns") turns.setAttribute("aria-invalid", "true");
+  else turns.removeAttribute("aria-invalid");
+  const other = keeping ? null : error?.watching ?? watch.watching ?? null;
+  const open = $("#develop-scope-watching");
+  open.hidden = !other || other === id;
+  developSetText(open, other ? `Open “${developWatchingTitle(other)}”` : "Open the session keeping watch");
+  const changed = keeping && developWatchChanged(session, form);
+  const cancel = $("#develop-watch-cancel");
+  cancel.hidden = !changed;
+  cancel.disabled = Boolean(scoping);
+  const save = $("#develop-watch-save");
+  save.hidden = !changed && scoping !== "saving";
+  save.disabled = Boolean(scoping);
+  developSetText(save, scoping === "saving" ? "Saving…" : "Save watch settings");
+}
+
+/** What the session did keeping watch, newest first, each with its link; drawn again only when
+ * it changed. */
+function renderDevelopDid(session) {
+  const did = Array.isArray(session?.watch?.did) ? session.watch.did : [];
+  $("#develop-did").hidden = !did.length;
+  developSetText($("#develop-did-h"), `What it did keeping watch (${did.length})`);
+  const key = JSON.stringify([session?.id ?? null, did]);
+  if (key === developState.didKey) return;
+  developState.didKey = key;
+  $("#develop-did-list").replaceChildren(...did.map((d) => el("li", {},
+    developDidNode(d, session), " · ", el("time", { text: stamp(d.at_ms) }))));
+}
+
+/** A thing the watch did, in its words, as a link to where it can be seen: GitHub (a new tab),
+ * or the page's plan, task, run or session. */
+function developDidNode(d, session) {
+  const text = d.text ?? "";
+  const target = developDidTarget(d.link);
+  const button = (label, onclick) => el("button", { type: "button", class: "btn link", "aria-label": `${text}: ${label}`, onclick }, text);
+  if (target.kind === "github") return externalLink(target.href, text, `${text}, on GitHub`);
+  if (target.kind === "plan") return button(`show plan ${target.id} in Tasks`, () => developShowPlan(target.id));
+  if (target.kind === "task") return button(`show task ${target.id} in Tasks`, () => showStep(target.id));
+  if (target.kind === "run" && typeof openRun === "function") return button(`open run ${target.id}`, () => openRun(target.id));
+  if (target.kind === "session" && target.id !== session?.id) return button("open its session", () => developOpen(target.id));
+  return el("span", { text });
+}
+
+/** What was saved of the open session's watch, as its fields show it: where its turns run, and
+ * its turns a day (by default, 100 within the lead's). */
+function developWatchSaved(session) {
+  const watch = session.watch ?? {};
+  const lead = developState.settings?.settings?.turns_per_day ?? 100;
+  return {
+    runsOn: watch.runs_on === "executor" ? "executor" : "sign_in",
+    turns: String(watch.budget?.turns_per_day ?? Math.min(100, lead)),
+  };
+}
+
+/** The watch's fields as the owner typed them, else as saved. */
+function developWatchForm(session) {
+  const typed = developState.watchForm;
+  return typed?.id === session.id ? typed : { id: session.id, ...developWatchSaved(session) };
+}
+
+/** Whether the watch's fields differ from what was saved. */
+function developWatchChanged(session, form) {
+  const saved = developWatchSaved(session);
+  return (!session.peer && form.runsOn !== saved.runsOn) || form.turns.trim() !== saved.turns;
+}
+
+/** What keeping watch sends, from the fields (`form`): its turns a day, and where its turns run
+ * for a session on this agent; or why it can't. */
+function developWatchBody(session, form) {
+  const turns = form.turns.trim();
+  if (!/^\d+$/.test(turns) || Number(turns) < 1) {
+    return { error: "Give its turns a day as a whole number, 1 or more." };
+  }
+  const body = { scope: "everything", turns_per_day: Number(turns) };
+  if (!session.peer) body.runs_on = form.runsOn;
+  return { body };
 }
 
 /** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
@@ -1073,7 +1352,7 @@ function renderDevelopFeed() {
   let added = false;
   messages.forEach((m, i) => {
     const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
-    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}`;
+    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}`;
     const node = nodes.get(keys[i]);
     if (node && developState.drawn.get(keys[i]) === drawnFrom) return;
     const fresh = developMessageNode(m, session);
@@ -1107,7 +1386,7 @@ function developTotalText(u) {
 }
 
 function developMessageNode(m, session) {
-  if (m.role === "event") return developEventNode(m);
+  if (m.role === "event") return developEventNode(m, session);
   const mine = m.role === "owner";
   const meta = el("div", { class: "meta" }, mine ? "You" : "Lead", " · ", el("time", { text: stamp(m.at_ms) }),
     m.model ? ` · ${m.model}` : null, m.usage ? ` · ${developCostText(m)}` : null);
@@ -1122,8 +1401,9 @@ function developMessageNode(m, session) {
       m.approval ? developApprovalNode(m.approval, session) : null));
 }
 
-/** What happened to what the session made, which woke the lead: each event with its kind. */
-function developEventNode(m) {
+/** What happened to what the session made (or, while it keeps watch, in what the boss runs),
+ * which woke the lead: each event with its kind. */
+function developEventNode(m, session = null) {
   const lines = (m.text ?? "").split("\n").filter(Boolean).map((line) => line.replace(/^- /, ""));
   const leftOut = lines.at(-1)?.match(/^\(\d+ earlier events? (?:was|were) left out\)$/) ? lines.at(-1) : null;
   const events = m.events?.length
@@ -1133,7 +1413,10 @@ function developEventNode(m) {
   return el("div", { class: "msg develop-msg develop-event" },
     el("div", { class: "msg-body" },
       el("div", { class: "meta" }, "What happened · ", el("time", { text: stamp(m.at_ms) })),
-      el("ul", { class: "develop-events", "aria-label": "What happened to what this session made" }, ...events)));
+      el("ul", {
+        class: "develop-events",
+        "aria-label": session?.watch?.keeping ? "What happened in what the boss runs" : "What happened to what this session made",
+      }, ...events)));
 }
 
 /** The lead tools a turn called (or, on the owner's answer, the change made), folded. */
@@ -1182,6 +1465,43 @@ function developReleaseNodes(tool, args, waiting, head, id) {
   }
   nodes.push(el("p", { class: "muted small", text: "A release tool always asks you first, even in a session that acts on its own." }));
   return nodes;
+}
+
+/** What a request of the tools that keep what the boss runs going holds (#1814): the step it
+ * moves, pauses or resumes (with a way to it in Tasks), the check it re-runs, or the issue it
+ * closes and the pull requests its work merged in; and what the change does. */
+function developUpkeepNodes(tool, args) {
+  const facts = (...pairs) => el("dl", { class: "develop-facts" },
+    ...pairs.filter(([, value]) => value).map(([term, value]) => [el("dt", { text: term }), el("dd", {}, value)]));
+  const said = (text) => el("p", { class: "small", text });
+  if (tool === "move_step" || tool === "pause_step" || tool === "resume_step") {
+    const step = String(args.step ?? "");
+    const task = (state.tasks ?? []).find((t) => t.plan === args.plan && t.step === step);
+    const shown = task && document.querySelector(`[data-task="${task.id}"]`);
+    const stepNodes = [el("span", { class: "mono", text: step }),
+      ...(shown ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(task.id) }, "Show it in Tasks")] : [])];
+    const nodes = [facts(["Plan", `Plan ${args.plan ?? ""}`], ["Step", stepNodes],
+      tool === "move_step" ? ["Move to", String(args.to ?? "")] : [], tool === "move_step" ? ["Why", args.why] : [])];
+    nodes.push(said(tool === "move_step"
+      ? "As Move to… does: it runs there, in its folder. A step that started stays where it runs."
+      : tool === "pause_step"
+        ? "As Pause step does: it doesn't start until it is resumed, and a pull request step runs no review, conflict or CI round and doesn't merge until then."
+        : "As Resume step does: it goes on from where it was paused."));
+    return nodes;
+  }
+  if (tool === "rerun_check") {
+    return [facts(["Pull request", `${args.repo ?? ""}#${args.number ?? ""}`], ["Check", el("span", { class: "mono", text: String(args.check ?? "") })]),
+      said("Its GitHub Actions job runs again on the pull request's head commit, with the jobs that need it. A lead re-runs a check once per head commit: if it fails again, it is yours.")];
+  }
+  if (tool === "close_issue") {
+    const pulls = (Array.isArray(args.pull_requests) ? args.pull_requests : [])
+      .map((p) => (typeof p === "number" ? `#${p}` : String(p)));
+    const nodes = [facts(["Issue", `${args.repo ?? ""}#${args.number ?? ""}`], ["Its work merged in", pulls.join(", ")])];
+    if (args.note) nodes.push(el("div", { class: "develop-issue-body", role: "region", "aria-label": "How its Done when is met" }, markdownShown.note(args.note)));
+    nodes.push(said("Closed as completed, with a comment naming these pull requests."));
+    return nodes;
+  }
+  return [];
 }
 
 /** One of the owner's decisions as a request names it, by its line in owner-decisions ("- {text}
@@ -1319,6 +1639,8 @@ function developApprovalNode(approval, session) {
     what.push(...developReleaseNodes(approval.tool, args, waiting, head, id));
   } else if (DEVELOP_DECISION_TOOLS.has(approval.tool)) {
     what.push(...developDecisionNodes(approval.tool, args, session));
+  } else if (DEVELOP_UPKEEP_TOOLS.has(approval.tool)) {
+    what.push(...developUpkeepNodes(approval.tool, args));
   }
   if (approval.why) what.push(el("p", { class: "muted small", text: approval.why }));
   const card = el("div", { class: `develop-approval ${approval.state}`, role: "group", "aria-labelledby": `${head}-h` },
@@ -1858,25 +2180,96 @@ async function developSetMode(mode) {
 }
 
 /** Pause follow-through (nothing that happens wakes the lead, and what waits is dropped) or
- * Resume it, saved at once for the open session. */
+ * Resume it, saved at once for the open session; while it keeps watch, this is Pause watch (and
+ * Resume watch, which sweeps at once). */
 async function developToggleFollow() {
   const session = developState.open;
   if (!session?.follow || developState.following) return;
   const paused = !session.follow.paused;
+  const watching = Boolean(session.watch?.keeping);
   developState.following = paused ? "pausing" : "resuming";
   $("#develop-error").textContent = "";
   renderDevelopFollow();
+  renderDevelopWatch();
   try {
     developShow(await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/follow`, {
       method: "POST", body: JSON.stringify({ paused }),
     }));
-    toast(paused ? "Follow-through paused" : "Follow-through resumed");
+    if (watching) toast(paused ? "Watch paused: nothing the boss runs wakes the lead" : "Watch resumed: it sweeps now");
+    else toast(paused ? "Follow-through paused" : "Follow-through resumed");
   } catch (err) {
     $("#develop-error").textContent = err.message;
   } finally {
     developState.following = null;
     renderDevelopFollow();
+    renderDevelopWatch();
   }
+}
+
+/** What the open session wakes on, saved at once: `everything` keeps watch over everything the
+ * boss runs, with its fields' turns a day and where its turns run (or saves them while it keeps
+ * watch); `made` stops it. A refusal shows in the agent's words, with Open for the session
+ * keeping watch it names, and keeps what was typed. */
+async function developSetScope(scope) {
+  const session = developState.open;
+  if (!session?.watch || developState.scoping) return;
+  const id = session.id;
+  const keeping = Boolean(session.watch.keeping);
+  let body = { scope: "made" };
+  if (scope === "everything") {
+    const made = developWatchBody(session, developWatchForm(session));
+    if (made.error) {
+      developState.scopeError = { id, text: made.error, field: "turns" };
+      renderDevelopScope();
+      $("#develop-watch-turns").focus();
+      return;
+    }
+    body = made.body;
+  } else if (!keeping) {
+    return;
+  }
+  const doing = scope === "made" ? "stopping" : keeping ? "saving" : "starting";
+  // Stop keeping watch hides its own button: the focus goes on to Follow-through's.
+  const fromPanel = $("#develop-watch").contains(document.activeElement);
+  developState.scoping = { id, doing };
+  developState.scopeError = null;
+  renderDevelopWatch();
+  try {
+    const answer = await api(`/api/develop/sessions/${encodeURIComponent(id)}/scope`, {
+      method: "POST", body: JSON.stringify(body),
+    });
+    developState.watchForm = null;
+    developState.scoping = null;
+    if (developState.open?.id === id) developShow(answer);
+    else developChanged(answer);
+    toast(doing === "starting" ? "This session keeps watch over everything the boss runs"
+      : doing === "stopping" ? "This session stopped keeping watch: it follows what it made again" : "Watch settings saved");
+    if (doing === "stopping" && fromPanel) $("#develop-follow-toggle").focus();
+  } catch (err) {
+    developState.scopeError = { id, text: err.message, watching: err.status === 409 ? err.body?.watching ?? null : null };
+  } finally {
+    developState.scoping = null;
+    renderDevelopWatch();
+  }
+}
+
+/** Keeps what was typed in the watch's fields, for the open session. */
+function developWatchTyped() {
+  const session = developState.open;
+  if (!session) return;
+  developState.watchForm = {
+    id: session.id, runsOn: $("#develop-watch-runs-on").value, turns: $("#develop-watch-turns").value,
+  };
+  if (developState.scopeError?.id === session.id && developState.scopeError.field === "turns") developState.scopeError = null;
+  renderDevelopScope();
+}
+
+/** Cancel: the watch's fields as saved again. */
+function developCancelWatch() {
+  developState.watchForm = null;
+  developState.scopeError = null;
+  renderDevelopScope();
+  $("#develop-watch-turns").focus();
 }
 
 // ---------- plans waiting to start (Tasks) ----------
@@ -2012,6 +2405,41 @@ function initDevelop() {
   $("#develop-cancel").addEventListener("click", developCancel);
   $("#develop-change").addEventListener("click", developToggleSettings);
   $("#develop-follow-toggle").addEventListener("click", developToggleFollow);
+  $("#develop-watch-pause").addEventListener("click", developToggleFollow);
+  $("#develop-watch-stop").addEventListener("click", () => developSetScope("made"));
+  for (const radio of document.querySelectorAll('input[name="develop-scope"]')) {
+    radio.addEventListener("change", () => (radio.checked ? developSetScope(radio.value) : null));
+  }
+  $("#develop-watch-runs-on").addEventListener("change", developWatchTyped);
+  const turns = $("#develop-watch-turns");
+  turns.addEventListener("input", developWatchTyped);
+  // In the composer's form: Enter saves the watch's settings (never sends a message), Escape
+  // puts them back as saved.
+  turns.addEventListener("keydown", (press) => {
+    const session = developState.open;
+    const changed = Boolean(session?.watch?.keeping) && developWatchChanged(session, developWatchForm(session));
+    if (press.key === "Enter" && !press.isComposing) {
+      press.preventDefault();
+      return changed ? developSetScope("everything") : undefined;
+    }
+    if (press.key === "Escape" && changed) {
+      press.preventDefault();
+      press.stopPropagation();
+      developCancelWatch();
+    }
+    return undefined;
+  });
+  $("#develop-watch-save").addEventListener("click", () => developSetScope("everything"));
+  $("#develop-watch-cancel").addEventListener("click", developCancelWatch);
+  $("#develop-scope-watching").addEventListener("click", async () => {
+    const session = developState.open;
+    const error = developState.scopeError?.id === session?.id ? developState.scopeError : null;
+    const other = error?.watching ?? session?.watch?.watching;
+    if (!other) return;
+    await developOpen(other);
+    // Its own button hides: the focus goes to that session's Stop keeping watch.
+    ($("#develop-watch").hidden ? $("#develop-change") : $("#develop-watch-stop")).focus();
+  });
   for (const id of ["#develop-provider", "#develop-where"]) {
     $(id).addEventListener("change", () => {
       developUnwant(id === "#develop-provider" ? "provider" : "where", "pick");

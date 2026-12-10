@@ -26,7 +26,13 @@
 //! its runs are tracked on. What happens to them is gathered for [`BATCH_MS`] and then gives
 //! the lead a turn of its own, at most [`MAX_WAKES_PER_HOUR`] an hour, unless the owner
 //! paused it.
+//!
+//! One session per profile may keep watch instead (#1814, see [`Watch`]): its scope is
+//! everything the boss runs, whoever started it, and a sweep every [`SWEEP_MS`] tells it what
+//! makes no event. It runs until the owner stops it, takes its own turns a day (a share of the
+//! lead's) and keeps a list of what it did.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -82,6 +88,16 @@ const MAX_FOLLOWED_RUNS: usize = 50;
 const MAX_FOLLOWED_ISSUES: usize = 100;
 /// How many events a session remembers it was told, so as not to be told twice.
 const MAX_SEEN: usize = 300;
+/// How often a session keeping watch sweeps for what makes no event (#1814).
+pub const SWEEP_MS: u64 = 30 * 60 * 1000;
+/// The turns a day a session keeping watch takes unless the owner says otherwise: its share of
+/// the lead's ([`Settings::turns_per_day`]).
+pub const WATCH_TURNS_PER_DAY: u32 = 100;
+/// The most things a session keeping watch lists of what it did; the oldest go first.
+const MAX_DID: usize = 100;
+/// How many of its sweeps' findings a session keeping watch remembers it was told.
+const MAX_FINDINGS: usize = 300;
+const DAY_MS: u64 = 86_400_000;
 const LEAD_SKILL: &str = include_str!("../skills/lead.md");
 
 /// The lead's instructions (skills/lead.md, without its front matter).
@@ -133,7 +149,209 @@ pub struct Session {
     /// When it was deleted, while the owner may still undo it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_ms: Option<u64>,
+    /// While it keeps watch over everything the boss runs, or once it did (#1814).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
 }
+
+/// What a session wakes on (#1814).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// What it made: the plans it ran, their pull requests and the issues it filed (see
+    /// [`FollowThrough`]).
+    #[default]
+    Made,
+    /// Everything the boss runs, whoever started it: it keeps watch (see [`Watch`]).
+    Everything,
+}
+
+/// Where the turns of a session keeping watch on this agent run; a session on a peer runs
+/// them there (#1814).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchRunner {
+    /// With the profile's own sign-in (#1813): it takes no worker's slot.
+    #[default]
+    SignIn,
+    /// With this agent's executor, when it serves the session's provider.
+    Executor,
+}
+
+/// A session keeping watch over everything the boss runs (#1814): where its turns run, its
+/// own turns a day and those it took, what its sweeps found and told it, and what it did. It
+/// keeps watch until the owner stops it; the record stays with the session after that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watch {
+    /// When it started keeping watch, and when the owner stopped it (none while it keeps it).
+    pub since_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_ms: Option<u64>,
+    pub runner: WatchRunner,
+    /// Its own turns a day: a share of the lead's ([`Settings::turns_per_day`]).
+    pub turns_per_day: u32,
+    /// The day (UTC, in days since 1970) of its latest turns, and how many it took that day.
+    pub day: u64,
+    pub turns: u32,
+    /// The day it said its turns were spent: it says so once a day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spent_told: Option<u64>,
+    /// When its sweep last looked for what makes no event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swept_ms: Option<u64>,
+    /// When the boss last noted that it runs while the session kept watch (every quarter of
+    /// an hour or so): after a restart it is told the time between.
+    pub seen_ms: u64,
+    /// What its sweeps found and told it, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Told>,
+    /// What it did, oldest first (at most [`MAX_DID`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<Did>,
+}
+
+/// A finding a sweep told a session keeping watch: its key, and what it found (told again
+/// only once that changes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    pub key: String,
+    pub seen: String,
+}
+
+/// A change a session keeping watch made, in plain words, with where to see it: a GitHub
+/// address, or the page's (`#plan-7`, `#run-…`, `#task-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Did {
+    pub at_ms: u64,
+    pub text: String,
+    pub link: String,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self::new(WatchRunner::default(), WATCH_TURNS_PER_DAY, 0)
+    }
+}
+
+impl Watch {
+    /// A watch starting at `now_ms`, running its turns with `runner`, `turns_per_day` of its
+    /// own.
+    pub fn new(runner: WatchRunner, turns_per_day: u32, now_ms: u64) -> Self {
+        Self {
+            since_ms: now_ms,
+            stopped_ms: None,
+            runner,
+            turns_per_day,
+            day: day_of(now_ms),
+            turns: 0,
+            spent_told: None,
+            swept_ms: None,
+            seen_ms: now_ms,
+            findings: Vec::new(),
+            did: Vec::new(),
+        }
+    }
+
+    /// Whether it keeps watch: the owner hasn't stopped it.
+    pub fn keeping(&self) -> bool {
+        self.stopped_ms.is_none()
+    }
+
+    /// The turns it took today (UTC) as of `now_ms`.
+    pub fn turns_today(&self, now_ms: u64) -> u32 {
+        if self.day == day_of(now_ms) {
+            self.turns
+        } else {
+            0
+        }
+    }
+
+    /// The most turns it may take a day: its own, within the lead's (`lead`).
+    pub fn budget(&self, lead: u32) -> u32 {
+        self.turns_per_day.min(lead)
+    }
+
+    /// Until when its turns are spent, once it took its [`Watch::budget`] today (UTC): the
+    /// start of the next day. None while it may take another.
+    pub fn spent_until(&self, lead: u32, now_ms: u64) -> Option<u64> {
+        (self.turns_today(now_ms) >= self.budget(lead)).then(|| next_day_ms(now_ms))
+    }
+
+    /// Notes that its turns are spent at `now_ms`: whether that wasn't said yet today.
+    pub fn tell_spent(&mut self, now_ms: u64) -> bool {
+        let day = day_of(now_ms);
+        let first = self.spent_told != Some(day);
+        self.spent_told = Some(day);
+        first
+    }
+
+    /// Counts a turn taken at `now_ms`.
+    pub fn take_turn(&mut self, now_ms: u64) {
+        let day = day_of(now_ms);
+        if self.day != day {
+            self.day = day;
+            self.turns = 0;
+        }
+        self.turns += 1;
+    }
+
+    /// Adds `did` to what it did, the oldest left out past [`MAX_DID`].
+    pub fn did(&mut self, did: Did) {
+        self.did.push(did);
+        if self.did.len() > MAX_DID {
+            self.did.remove(0);
+        }
+    }
+
+    /// Whether finding `key`, as `seen` now, wasn't told yet as it is: a new one, or one that
+    /// changed. It counts as told from now on.
+    pub fn tell(&mut self, key: &str, seen: &str) -> bool {
+        if let Some(told) = self.findings.iter_mut().find(|t| t.key == key) {
+            if told.seen == seen {
+                return false;
+            }
+            told.seen = seen.to_owned();
+            return true;
+        }
+        self.findings.push(Told {
+            key: key.to_owned(),
+            seen: seen.to_owned(),
+        });
+        if self.findings.len() > MAX_FINDINGS {
+            self.findings.remove(0);
+        }
+        true
+    }
+
+    /// Forgets the findings a sweep looked for (their keys start with one of `checked`) and
+    /// didn't find now (`found`): found again later, one is told again.
+    pub fn forget_findings(&mut self, checked: &[&str], found: &BTreeSet<String>) {
+        self.findings.retain(|told| {
+            found.contains(&told.key) || !checked.iter().any(|kind| told.key.starts_with(kind))
+        });
+    }
+}
+
+/// Session `id` already keeps watch: only one session of a profile does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchTaken {
+    pub id: String,
+    pub title: String,
+}
+
+impl std::fmt::Display for WatchTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "lead session \"{}\" keeps watch already, and only one session keeps watch: stop it \
+             there first",
+            self.title
+        )
+    }
+}
+
+impl std::error::Error for WatchTaken {}
 
 /// Who gave a session its title.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +436,41 @@ pub enum EventKind {
     ReleasePublished,
     /// A release the lead asked to publish wasn't published: why.
     ReleaseNotPublished,
+    /// What a session keeping watch is told besides (#1814): a step paused by its owner.
+    StepPaused,
+    /// A step waits for a person.
+    PersonNeeded,
+    /// A sign-off waits.
+    SignoffWaits,
+    /// A pull request's check was cancelled, and no other run replaced it.
+    CiCancelled,
+    /// A pull request has conflicts a person resolves.
+    Conflict,
+    /// A pull request's maintenance rounds ran out.
+    RoundsRanOut,
+    /// A run stopped, and the boss resumes it on its own soon.
+    ResumeComing,
+    /// A workflow failed on a linked repository's default branch.
+    MainFailed,
+    /// A peer has been offline or on standby for long.
+    PeerAway,
+    /// A peer refused an upgrade, or couldn't restart on it.
+    UpgradeRefused,
+    /// The boss's capacity review warned about a peer.
+    Capacity,
+    /// What a sweep found that makes no event: a step queued on a busy peer while a member
+    /// of its squad is idle.
+    StepQueued,
+    /// A step running far past its timeout.
+    StepOverdue,
+    /// A plan its `wait:` lines have held long.
+    PlanWaitsLong,
+    /// A step issue left open after its pull request merged.
+    IssueLeftOpen,
+    /// An issue whose sub-issues are all closed.
+    EpicDone,
+    /// The boss restarted while the session kept watch: what happened meanwhile.
+    Restarted,
 }
 
 /// One thing that happened, in plain words.
@@ -622,6 +875,8 @@ pub struct Summary {
     pub archived_ms: Option<u64>,
     /// When its last message was written (when it started, before any).
     pub last_activity_ms: u64,
+    /// What it wakes on: `everything` while it keeps watch.
+    pub scope: Scope,
 }
 
 impl Session {
@@ -645,6 +900,24 @@ impl Session {
             pinned: self.pinned,
             archived_ms: self.archived_ms,
             last_activity_ms: self.last_activity_ms(),
+            scope: self.scope(),
+        }
+    }
+
+    /// Whether it keeps watch over everything the boss runs (#1814): at hand, until the owner
+    /// stops it.
+    pub fn keeps_watch(&self) -> bool {
+        self.archived_ms.is_none()
+            && self.deleted_ms.is_none()
+            && self.watch.as_ref().is_some_and(Watch::keeping)
+    }
+
+    /// What it wakes on.
+    pub fn scope(&self) -> Scope {
+        if self.keeps_watch() {
+            Scope::Everything
+        } else {
+            Scope::Made
         }
     }
 
@@ -1049,32 +1322,61 @@ pub fn prompt(
     let changes = match session.mode {
         Mode::AskFirst => {
             "Changes: ask first. A change tool (file_issue, run_plan, run_plan_after, \
-             cancel_task, resume_run, cancel_retry, review_pull_request, release_notes, \
-             release_bump, release_publish, upgrade_peers) asks the owner to approve the change \
-             and ends your turn; their answer is your next message. So do remember, update and \
-             forget, which change the owner's decisions from their own words in this session."
+             cancel_task, resume_run, cancel_retry, review_pull_request, move_step, pause_step, \
+             resume_step, rerun_check, close_issue, release_notes, release_bump, \
+             release_publish, upgrade_peers) asks the owner to approve the change and ends your \
+             turn; their answer is your next message. So do remember, update and forget, which \
+             change the owner's decisions from their own words in this session."
         }
         Mode::OnItsOwn => {
             "Changes: on your own. The change tools (file_issue, run_plan, run_plan_after, \
-             cancel_task, resume_run, cancel_retry, review_pull_request) make their change at \
-             once; say what you changed. The release tools (release_notes, release_bump, \
-             release_publish, upgrade_peers) always ask the owner to approve first and end \
-             your turn; their answer is your next message. So does a plan you run, keep or \
-             resume that runs on another person's peer, and so do remember, update and forget, \
-             which change the owner's decisions from their own words in this session."
+             cancel_task, resume_run, cancel_retry, review_pull_request, move_step, pause_step, \
+             resume_step, rerun_check, close_issue) make their change at once; say what you \
+             changed. The release tools (release_notes, release_bump, release_publish, \
+             upgrade_peers) always ask the owner to approve first and end your turn; their \
+             answer is your next message. So does a plan you run, keep or resume that runs on \
+             another person's peer, or a step you move from or to one, and so do remember, \
+             update and forget, which change the owner's decisions from their own words in this \
+             session."
         }
     };
     let woken = session
         .messages
         .last()
         .is_some_and(|m| m.role == Role::Event);
-    let heading = if woken {
+    let heading = if woken && session.keeps_watch() {
+        "## What happened in what the boss runs\n\nThe owner sent no message: you keep watch, \
+         and this turn is yours because something changed in what the boss runs (its plans and \
+         their steps, pull requests and sign-offs, the issues it tracks, main's workflows or \
+         its peers), or a sweep found what makes no event. Act on it within your mode, or say \
+         briefly that nothing needs doing."
+    } else if woken {
         "## What happened to what you made\n\nThe owner sent no message: this turn is yours \
          because something changed in the plans you ran, their pull requests or the issues \
          you made. Follow through on it within your mode, or say briefly that nothing needs \
          doing."
     } else {
         "## The owner's new message"
+    };
+    let watching = match session.watch.as_ref().filter(|_| session.keeps_watch()) {
+        Some(watch) => format!(
+            "\n\nYou keep watch over everything the boss runs, whoever started it, until the \
+             owner stops you: what happens to its plans, pull requests, sign-offs, issues, \
+             peers and main's workflows wakes you, and a sweep every {} minutes tells you what \
+             makes no event (a step queued on a busy peer while a member of its squad is idle, \
+             a step far past its timeout, a plan its `wait:` lines have held long, step issues \
+             left open after their pull request merged, an issue whose sub-issues are all \
+             closed). move_step, pause_step and resume_step act on a plan's steps, rerun_check \
+             re-runs a failed or cancelled check once per head commit, and close_issue closes \
+             an issue whose work merged. You never approve or merge a pull request (the boss \
+             merges), never answer a sign-off (tell the owner what you found in its diff and \
+             evidence instead), never change `.proofkin/`, and never act on a peer the owner \
+             doesn't own: your tools refuse these, whatever your mode. You take at most {} \
+             turns a day of your own.",
+            SWEEP_MS / 60_000,
+            watch.turns_per_day
+        ),
+        None => String::new(),
     };
     let project = match (&session.project, project) {
         (Some(name), Some(text)) => format!(
@@ -1106,7 +1408,7 @@ pub fn prompt(
     };
     format!(
         "{}{}{decisions}\n\n## This session\n\nFolder: {} ({checkout}). It is \
-         read-only.{project}\n\n{changes}{naming}\n\n## The conversation so far\n\n\
+         read-only.{project}\n\n{changes}{watching}{naming}\n\n## The conversation so far\n\n\
          {conversation}\n\n{heading}\n\n{question}",
         boundary::DIRECTIVE,
         instructions(),
@@ -1126,7 +1428,7 @@ static KEPT: Kind = Kind {
     lock: "sessions",
     one: "session",
     many: "lead sessions",
-    kept_at_hand: "pinned, answering or waiting for your approval",
+    kept_at_hand: "pinned, keeping watch, answering or waiting for your approval",
     busy: "the lead is answering in this session: wait for its answer or cancel it",
     most_at_hand: MAX_SESSIONS,
     most_archived: MAX_ARCHIVED,
@@ -1170,10 +1472,14 @@ impl Shelved for Session {
         Session::last_activity_ms(self)
     }
 
-    /// A session whose lead waits for the owner's approval stays at hand.
+    /// A session whose lead waits for the owner's approval, or that keeps watch, stays at
+    /// hand.
     fn held(&self) -> Option<&'static str> {
-        self.waiting()
-            .map(|_| "the lead waits for your approval in this session: answer it first")
+        if self.waiting().is_some() {
+            return Some("the lead waits for your approval in this session: answer it first");
+        }
+        self.keeps_watch()
+            .then_some("this session keeps watch: stop it first")
     }
 }
 
@@ -1324,9 +1630,9 @@ impl Sessions {
     }
 
     /// Starts a session. When [`MAX_SESSIONS`] are at hand, the one least recently active
-    /// that isn't pinned, answering (`busy`) or waiting for the owner's approval is archived
-    /// to make room; refused when none can be, or [`MAX_ARCHIVED`] are archived already.
-    /// Returns it, and the id of the session archived.
+    /// that isn't pinned, keeping watch, answering (`busy`) or waiting for the owner's approval
+    /// is archived to make room; refused when none can be, or [`MAX_ARCHIVED`] are archived
+    /// already. Returns it, and the id of the session archived.
     pub fn start(
         &self,
         new: NewSession,
@@ -1356,6 +1662,7 @@ impl Sessions {
             pinned: false,
             archived_ms: None,
             deleted_ms: None,
+            watch: None,
         };
         self.shelves.start(make, now_ms, busy)
     }
@@ -1375,19 +1682,29 @@ impl Sessions {
     }
 
     /// Brings session `id` back where it was, if it was deleted less than [`UNDO_MS`]
-    /// before `now_ms`; at hand, that may archive another (see [`Sessions::start`]). Returns
-    /// it and the id of the session archived; none if it can't be brought back.
+    /// before `now_ms`; at hand, that may archive another (see [`Sessions::start`]). One that
+    /// kept watch stops keeping it if another session keeps watch now. Returns it and the id
+    /// of the session archived; none if it can't be brought back.
     pub fn undelete(
         &self,
         id: &str,
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
     ) -> Result<Option<(Session, Option<String>)>> {
-        self.shelves.undelete(id, now_ms, busy)
+        self.shelves.undelete_with(id, now_ms, busy, |session| {
+            // Another session kept watch meanwhile: only one does, so this one stopped.
+            if session.keeps_watch()
+                && self.keeping_watch(id)?.is_some()
+                && let Some(watch) = session.watch.as_mut()
+            {
+                watch.stopped_ms = Some(now_ms);
+            }
+            Ok(())
+        })
     }
 
-    /// Archives session `id` (refused while it is `busy` or waits for the owner's approval),
-    /// or brings an archived one back at hand, which may archive another (see
+    /// Archives session `id` (refused while it is `busy`, waits for the owner's approval or
+    /// keeps watch), or brings an archived one back at hand, which may archive another (see
     /// [`Sessions::start`]). Returns it and the id of the other session archived; none if
     /// there is no such session.
     pub fn set_archived(
@@ -1451,6 +1768,82 @@ impl Sessions {
         change: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<Option<(Session, T)>> {
         self.shelves.update(id, change)
+    }
+
+    /// The session at hand other than `except` that keeps watch, if one does. It reads
+    /// without the lock, so it may run under it.
+    fn keeping_watch(&self, except: &str) -> Result<Option<Session>> {
+        Ok(self
+            .shelves
+            .list()?
+            .into_iter()
+            .find(|s| s.id != except && s.keeps_watch()))
+    }
+
+    /// The session at hand that keeps watch over everything the boss runs, if one does (only
+    /// one does, see [`Sessions::keep_watch`]).
+    pub fn watching(&self) -> Result<Option<Session>> {
+        Ok(self.list()?.into_iter().find(Session::keeps_watch))
+    }
+
+    /// Session `id` keeps watch over everything the boss runs from `now_ms` (#1814), its turns
+    /// run with `runner`, `turns_per_day` of its own (from 1 to [`Settings::MAX_TURNS_PER_DAY`];
+    /// the caller keeps it within the lead's). One keeping watch already takes the new runner
+    /// and turns, and goes on. Refused when it is archived, and with [`WatchTaken`] when
+    /// another session at hand keeps watch: only one does. None if there is no such session at
+    /// hand.
+    pub fn keep_watch(
+        &self,
+        id: &str,
+        runner: WatchRunner,
+        turns_per_day: u32,
+        now_ms: u64,
+    ) -> Result<Option<Session>> {
+        if turns_per_day == 0 || turns_per_day > Settings::MAX_TURNS_PER_DAY {
+            bail!(
+                "a watch's turns a day must be from 1 to {}, not {turns_per_day}",
+                Settings::MAX_TURNS_PER_DAY
+            );
+        }
+        let started = self.update(id, |session| {
+            if let Some(other) = self.keeping_watch(id)? {
+                return Err(WatchTaken {
+                    id: other.id,
+                    title: other.title,
+                }
+                .into());
+            }
+            match session.watch.as_mut() {
+                Some(watch) if watch.keeping() => {
+                    watch.runner = runner;
+                    watch.turns_per_day = turns_per_day;
+                }
+                // Kept watch before: what it did stays listed, its findings are told afresh.
+                Some(watch) => {
+                    *watch = Watch {
+                        did: std::mem::take(&mut watch.did),
+                        ..Watch::new(runner, turns_per_day, now_ms)
+                    };
+                }
+                None => session.watch = Some(Watch::new(runner, turns_per_day, now_ms)),
+            }
+            session.updated_ms = now_ms;
+            Ok(())
+        })?;
+        Ok(started.map(|(session, ())| session))
+    }
+
+    /// Session `id` stops keeping watch at `now_ms`: it follows what it made again, and what
+    /// it did stays listed. None if there is no such session at hand.
+    pub fn stop_watch(&self, id: &str, now_ms: u64) -> Result<Option<Session>> {
+        let stopped = self.update(id, |session| {
+            if let Some(watch) = session.watch.as_mut().filter(|w| w.keeping()) {
+                watch.stopped_ms = Some(now_ms);
+                session.updated_ms = now_ms;
+            }
+            Ok(())
+        })?;
+        Ok(stopped.map(|(session, ())| session))
     }
 
     /// The session whose lead asked for approval `id`, and that request.
@@ -1533,7 +1926,12 @@ impl Sessions {
 
 /// The day (UTC) of `ms`, in days since 1970.
 fn day_of(ms: u64) -> u64 {
-    ms / 86_400_000
+    ms / DAY_MS
+}
+
+/// When the day (UTC) after the one of `ms` starts.
+pub fn next_day_ms(ms: u64) -> u64 {
+    (day_of(ms) + 1) * DAY_MS
 }
 
 /// How many turns the lead had on `day`.
@@ -1761,6 +2159,7 @@ mod tests {
             pinned: false,
             archived_ms: None,
             deleted_ms: None,
+            watch: None,
         };
         let prompt = prompt(
             &session,
@@ -2293,5 +2692,112 @@ mod tests {
         assert!(check_query("  ").is_err());
         assert!(check_query(&"q".repeat(MAX_QUERY_CHARS + 1)).is_err());
         assert_eq!(check_query(" tabs ").unwrap(), "tabs");
+    }
+
+    /// Issue #1814: a watch takes its own turns a day, within the lead's. Once they are spent
+    /// it holds until the next day (UTC) starts, says so once that day, and takes turns again
+    /// the next day.
+    #[test]
+    fn a_watchs_spent_turns_hold_it_until_the_next_day_within_the_leads() {
+        let day = DAY_MS * 20_000;
+        let mut watch = Watch::new(WatchRunner::SignIn, 2, day + 1);
+        assert_eq!(watch.spent_until(200, day + 2), None);
+        watch.take_turn(day + 3);
+        watch.take_turn(day + 4);
+        assert_eq!(watch.turns_today(day + 5), 2);
+        assert_eq!(watch.spent_until(200, day + 5), Some(day + DAY_MS));
+        assert!(watch.tell_spent(day + 5));
+        assert!(!watch.tell_spent(day + 6), "said once a day");
+        // The next day it goes on, with its count afresh.
+        assert_eq!(watch.spent_until(200, day + DAY_MS), None);
+        assert_eq!(watch.turns_today(day + DAY_MS), 0);
+        watch.take_turn(day + DAY_MS + 1);
+        assert_eq!(watch.turns, 1);
+        assert!(watch.tell_spent(day + 2 * DAY_MS));
+        // Its share is within the lead's: a lead of one turn a day spends it at once.
+        assert_eq!(watch.budget(1), 1);
+        assert_eq!(
+            watch.spent_until(1, day + DAY_MS + 2),
+            Some(day + 2 * DAY_MS)
+        );
+        assert_eq!(Watch::default().turns_per_day, WATCH_TURNS_PER_DAY);
+    }
+
+    /// Issue #1814: a sweep's finding is told once, and again only once what it found changes,
+    /// or once it is gone and comes back; a sweep that didn't look for a kind forgets none of
+    /// it.
+    #[test]
+    fn a_sweep_finding_is_told_once_until_it_changes_or_comes_back() {
+        let mut watch = Watch::default();
+        assert!(watch.tell("queued:5:build", "w1>w2"));
+        assert!(!watch.tell("queued:5:build", "w1>w2"));
+        assert!(watch.tell("queued:5:build", "w1>w3"));
+        assert!(watch.tell("epic:acme/app#7", "4"));
+        let found = BTreeSet::from(["epic:acme/app#7".to_owned()]);
+        // A sweep that couldn't read GitHub looked for no epic: it keeps that finding.
+        watch.forget_findings(&["queued:"], &BTreeSet::new());
+        assert!(!watch.tell("epic:acme/app#7", "4"));
+        watch.forget_findings(&["queued:", "epic:"], &found);
+        assert!(!watch.tell("epic:acme/app#7", "4"));
+        assert!(watch.tell("queued:5:build", "w1>w3"), "gone, then back");
+    }
+
+    /// Issue #1814: one session of a profile keeps watch. A second is refused, naming the
+    /// first, until the first stops; the one keeping watch is never archived, by the owner or
+    /// to make room; one brought back while another keeps watch stops keeping it.
+    #[test]
+    fn only_one_session_keeps_watch_and_it_is_never_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let first = store.create(new("app"), 1).unwrap();
+        let second = store.create(new("app"), 2).unwrap();
+        assert!(store.watching().unwrap().is_none());
+        let watching = store
+            .keep_watch(&first.id, WatchRunner::SignIn, 100, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(watching.scope(), Scope::Everything);
+        assert_eq!(watching.summary().scope, Scope::Everything);
+        assert_eq!(store.watching().unwrap().unwrap().id, first.id);
+        let refused = store
+            .keep_watch(&second.id, WatchRunner::SignIn, 100, 4)
+            .unwrap_err();
+        let taken = refused.downcast_ref::<WatchTaken>().unwrap();
+        assert_eq!(taken.id, first.id);
+        assert!(
+            store
+                .keep_watch(&first.id, WatchRunner::SignIn, 0, 4)
+                .is_err()
+        );
+        let refused = store
+            .set_archived(&first.id, true, 5, |_| false)
+            .unwrap_err();
+        assert!(format!("{refused}").contains("keeps watch"), "{refused}");
+
+        let stopped = store.stop_watch(&first.id, 6).unwrap().unwrap();
+        assert_eq!(stopped.scope(), Scope::Made);
+        assert_eq!(stopped.watch.unwrap().stopped_ms, Some(6));
+        store
+            .keep_watch(&second.id, WatchRunner::Executor, 50, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.watching().unwrap().unwrap().id, second.id);
+        assert!(store.delete(&second.id, 8).unwrap());
+        store
+            .keep_watch(&first.id, WatchRunner::SignIn, 100, 9)
+            .unwrap()
+            .unwrap();
+        let (back, _) = store.undelete(&second.id, 10, |_| false).unwrap().unwrap();
+        assert_eq!(back.scope(), Scope::Made, "another kept watch meanwhile");
+        assert_eq!(store.watching().unwrap().unwrap().id, first.id);
+
+        for i in 0..MAX_SESSIONS - 2 {
+            store.create(new("app"), 20 + i as u64).unwrap();
+        }
+        let (_, archived) = store.start(new("app"), 100, |_| false).unwrap();
+        assert_eq!(archived.as_deref(), Some(second.id.as_str()));
+        let (_, archived) = store.start(new("app"), 101, |_| false).unwrap();
+        assert_ne!(archived.as_deref(), Some(first.id.as_str()));
+        assert!(store.watching().unwrap().is_some());
     }
 }
