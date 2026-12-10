@@ -22,7 +22,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    FolderWait, IndependentWait, folder_queue_card, pause_wait, queued_folder, waits_for_member,
+    FolderWait, IndependentWait, ModelWait, folder_queue_card, pause_wait, queued_folder,
+    waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -1832,6 +1833,26 @@ pub(crate) async fn run_plan_reporting(
                             reason = choice.why;
                             Box::new(choice.peer)
                         }
+                        // Its pinned peer's provider refused its model a short while ago
+                        // (#1963): with a fallback squad, it goes there at once.
+                        Err(error)
+                            if error.is::<ModelWait>()
+                                && step.fallback.is_some()
+                                && matches!(step.target, Target::Peer(_))
+                                && !targets.contains_key(&step.id) =>
+                        {
+                            let squad = step.fallback.as_ref().expect("a fallback").squad.clone();
+                            let to = Target::Squad(squad);
+                            let why = error
+                                .downcast_ref::<ModelWait>()
+                                .map(|wait| wait.why.clone())
+                                .unwrap_or_default();
+                            routes.entry(step.id.clone()).or_default().moved = Some(why);
+                            targets.insert(step.id.clone(), to.clone());
+                            ctx.moves.move_step(&step.id, to);
+                            changed = true;
+                            continue;
+                        }
                         Err(error) if pause_wait(&error).is_some() => {
                             line.look(step, squads, &agent.peers(), None);
                             let text = pause_wait(&error).expect("paused peer");
@@ -2917,6 +2938,36 @@ pub(crate) async fn run_plan_reporting(
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
                 if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
                     ctx.retro.moved(&id);
+                    on_update(&id, &StepState::Waiting, None);
+                    states.insert(id, StepState::Waiting);
+                    continue;
+                }
+                // Its provider refused the model when its session started (#1963): neither an
+                // attempt nor the model's failure. Placement skips that peer for that model for
+                // a while: a squad step goes to a member that can run it, one pinned with a
+                // fallback to its squad at once, and one without waits for its peer, saying
+                // why; with no member that can, it waits too.
+                if let Ok(Delivered {
+                    model_refused: Some(refusal),
+                    ..
+                }) = &result
+                {
+                    let why = format!("{peer}: {}", refusal.summary());
+                    ctx.retro.moved(&id);
+                    notes.remove(&id);
+                    upgrade_waits.remove(&id);
+                    let moves = match (&step.fallback, &step.target) {
+                        (Some(fallback), Target::Peer(_)) => {
+                            let to = Target::Squad(fallback.squad.clone());
+                            targets.insert(id.clone(), to.clone());
+                            ctx.moves.move_step(&id, to);
+                            true
+                        }
+                        (_, target) => matches!(target, Target::Squad(_)),
+                    };
+                    if moves {
+                        routes.entry(id.clone()).or_default().moved = Some(why);
+                    }
                     on_update(&id, &StepState::Waiting, None);
                     states.insert(id, StepState::Waiting);
                     continue;

@@ -1564,6 +1564,9 @@ impl Inner {
             let automatic = config.as_ref().is_ok_and(|p| p.config.upgrade_peers);
             if let Ok(saved) = &config {
                 *self.upgrades.drain_after.lock().unwrap() = saved.config.upgrade_drain();
+                if saved.config.plan_model_refusal_minutes.is_some() {
+                    *self.model_refusal_wait.lock().unwrap() = saved.config.model_refusal_wait();
+                }
             }
             let install_releases = config.is_ok_and(|p| p.config.install_releases);
             if let Some(Err(error)) = release_checks.try_join_next() {

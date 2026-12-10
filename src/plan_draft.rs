@@ -1463,6 +1463,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let available = Available {
             peers: vec![alice],

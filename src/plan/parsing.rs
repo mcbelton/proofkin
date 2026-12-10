@@ -2339,6 +2339,7 @@ ok approve @me Approve it",
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));

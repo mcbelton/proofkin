@@ -1836,6 +1836,7 @@ impl StepPeer {
             model: None,
             usage: None,
             round: None,
+            model_refused: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }

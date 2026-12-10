@@ -12,7 +12,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{AUTO_DELAYS, Ask, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
 use crate::Agent;
-use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, pause_wait};
+use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, model_wait, pause_wait};
 use crate::profile::Profile;
 use crate::runs::{RunLinks, RunRecord, unix_now};
 
@@ -280,7 +280,10 @@ impl Retrier {
                             Some(peer) => peer
                                 .pause()
                                 .filter(|pause| pause.standby || !step.approve)
-                                .map(|pause| pause.waiting()),
+                                .map(|pause| pause.waiting())
+                                // Its provider refused the step's model a short while ago
+                                // (#1963): the resume waits for it to run it again.
+                                .or_else(|| model_wait(step, peer)),
                             None => Some(format!("{name} did not connect again within an hour")),
                         }
                     }

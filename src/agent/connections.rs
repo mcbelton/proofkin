@@ -1235,6 +1235,7 @@ async fn run_connection(
                             model: None,
                             usage: None,
                             round: None,
+                            model_refused: None,
                         });
                         continue;
                     };
@@ -1265,23 +1266,33 @@ async fn run_connection(
                                 model: served.model,
                                 usage: served.usage,
                                 round: None,
+                                model_refused: None,
                             },
-                            Err(e) => Message::TaskResult {
-                                task_id,
-                                ok: false,
-                                output: crate::redact::redact(&format!("{e:#}")).0,
-                                evidence: None,
-                                patch: None,
-                                refused,
-                                stopped: machine_stop.or_else(|| e.downcast_ref::<crate::github::PushRefused>().map(|e| {
-                                    format!("GitHub refused the push ({}) after retries", e.reason)
-                                })),
-                                model: None,
-                                usage: None,
-                                // A round in progress its requester stopped to move the step
-                                // goes with it (#1600).
-                                round: moved.map(Box::new),
-                            },
+                            Err(e) => {
+                                // Its provider refused the model at session start (#1963): the
+                                // task never ran, and its requester learns which model.
+                                let model_refused = e
+                                    .downcast_ref::<crate::model_refusals::ModelRefused>()
+                                    .cloned()
+                                    .map(crate::model_refusals::ModelRefused::cleaned);
+                                Message::TaskResult {
+                                    task_id,
+                                    ok: false,
+                                    output: crate::redact::redact(&format!("{e:#}")).0,
+                                    evidence: None,
+                                    patch: None,
+                                    refused: refused || model_refused.is_some(),
+                                    stopped: machine_stop.or_else(|| e.downcast_ref::<crate::github::PushRefused>().map(|e| {
+                                        format!("GitHub refused the push ({}) after retries", e.reason)
+                                    })),
+                                    model: None,
+                                    usage: None,
+                                    // A round in progress its requester stopped to move the step
+                                    // goes with it (#1600).
+                                    round: moved.map(Box::new),
+                                    model_refused,
+                                }
+                            }
                         };
                         let sent = {
                             // Queue the real result before another thread sees this task as
@@ -1350,6 +1361,7 @@ async fn run_connection(
                             model: None,
                             usage: None,
                             round: None,
+                            model_refused: None,
                         };
                         let _ = tx.send(msg);
                     }
@@ -1422,6 +1434,7 @@ async fn run_connection(
                     model,
                     usage,
                     round,
+                    model_refused,
                 } => {
                     let verified = evidence.as_ref().is_some_and(|e| {
                         e.verify(&peer_id, &output).is_ok()
@@ -1451,6 +1464,20 @@ async fn run_connection(
                                 (name.clone(), Departure { why, removed: false })
                             });
                     }
+                    // Its provider refused the model at session start (#1963): the peer is kept
+                    // as unable to run it for a while, and lists its models again. A peer that
+                    // ran a model it refused before can run it again.
+                    let model = model
+                        .map(|m| crate::llm::clean_model(&m))
+                        .filter(|m| !m.is_empty());
+                    let model_refused = model_refused
+                        .filter(|_| refused && !ok)
+                        .map(|said| inner.model_refused(peer_id, said));
+                    if model_refused.is_none()
+                        && let Some(model) = &model
+                    {
+                        inner.model_ran(peer_id, model);
+                    }
                     inner.complete_pending(
                         &peer_id,
                         task_id,
@@ -1467,12 +1494,11 @@ async fn run_connection(
                                 .map(|why| clean_stop_reason(&why))
                                 .filter(|why| !why.is_empty()),
                             // A peer's word, shown as such: a short, single-line name.
-                            model: model
-                                .map(|m| crate::llm::clean_model(&m))
-                                .filter(|m| !m.is_empty()),
+                            model,
                             usage: usage.and_then(Usage::checked),
                             // Only a stopped task hands on a round in progress (#1600).
                             round: round.filter(|_| !ok),
+                            model_refused,
                         }),
                     );
                 }
@@ -1592,6 +1618,12 @@ async fn run_connection(
                             let _ = inner.events.send(Event::PeerModels { id: peer_id });
                         }
                     }
+                }
+                Message::ModelsRequest { provider } => {
+                    super::Agent {
+                        inner: inner.clone(),
+                    }
+                    .relist_for_peer(provider);
                 }
                 Message::Catalog { entries } => {
                     inner.received_catalog(peer_id, &name, entries);
@@ -1753,6 +1785,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         model: None,
         usage: None,
         round: None,
+        model_refused: None,
     }
 }
 
@@ -2036,6 +2069,7 @@ pub(super) mod tests {
                     model: None,
                     usage: None,
                     round: None,
+                    model_refused: None,
                 },
             );
         }
@@ -2143,6 +2177,7 @@ pub(super) mod tests {
                 model: None,
                 usage: None,
                 round: None,
+                model_refused: None,
             }
         };
         inner.finish_serving((peer, 1), pull.clone(), result(1, followed));

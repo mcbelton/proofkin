@@ -171,6 +171,12 @@ pub enum Message {
         /// the step moves to. Older peers don't hand it on, and older requesters ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         round: Option<Box<crate::pulls::MovedRound>>,
+        /// The task never ran: its provider refused the model when its session started,
+        /// before the model did any work (#1963). Sent with `refused`, so an older requester
+        /// moves a squad step as it moves one any refusal stopped; a newer one counts it as
+        /// neither an attempt nor the model's failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_refused: Option<crate::model_refusals::ModelRefused>,
     },
     /// Where a task the receiver delegated is now (sent while it runs, when it moves on).
     TaskProgress {
@@ -296,6 +302,12 @@ pub enum Message {
         models: crate::models::Models,
         #[serde(default)]
         offers: crate::models::Offers,
+    },
+    /// Asks the receiver to list the models `provider` offers its account again and tell the
+    /// sender (`models`): its provider refused a model when a task of the sender's started
+    /// there, so its list may be stale (#1963). Older peers ignore it.
+    ModelsRequest {
+        provider: Provider,
     },
     /// The factory agents the sender publishes to the receiver now, as its hello says them
     /// (sent when they change; empty: none any more).
@@ -2552,6 +2564,7 @@ mod tests {
                 ..Usage::default()
             }),
             round: None,
+            model_refused: None,
         };
         let json = serde_json::to_string(&with_model).unwrap();
         assert!(json.contains(r#""model":"claude-sonnet-5.5""#), "{json}");
@@ -2654,6 +2667,7 @@ mod tests {
             model: None,
             usage: None,
             round: None,
+            model_refused: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["stopped"], output);

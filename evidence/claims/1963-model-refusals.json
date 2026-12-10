@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-REFUSED-AT-START",
+      "area": "plans",
+      "claim": "A provider's refusal of the model at session start, before the model did any work, is a refusal and not a failure: Copilot's session.create failing with Model \"X\" is not available and a task failing at once with 400 The requested model is not supported both count, with the model, the provider and its own words, and the same messages after the model worked, or other failures, don't (#1963).",
+      "tests": [
+        "lib::model_refusals::copilots_unavailable_and_unsupported_models_are_refusals_at_session_start",
+        "lib::model_refusals::a_failure_after_session_start_or_of_another_kind_is_no_refusal",
+        "lib::model_refusals::a_refusal_covers_its_model_until_its_wait_ends_and_clears_when_it_runs"
+      ]
+    },
+    {
+      "id": "MODEL-REFUSED-MOVES",
+      "area": "plans",
+      "claim": "A squad step whose member's provider refused its model at session start goes at once to another member, which runs it with the one attempt it has: the refusal uses up no attempt and isn't the model's failure, and its card says why it moved. A step pinned to the peer that refused its model waits at the boss, its card saying why and when it goes there again, and runs there once the refusal's wait is over (#1963).",
+      "tests": [
+        "agents::a_model_refused_at_session_start_moves_a_squad_step_on_without_using_an_attempt",
+        "agents::a_step_pinned_to_a_peer_that_refused_its_model_waits_with_the_reason"
+      ]
+    },
+    {
+      "id": "MODEL-REFUSED-PLACEMENT",
+      "area": "plans",
+      "claim": "Squad and #any placement skip, for a step that needs a model, a peer whose provider refused that model in the boss's wait (30 minutes by default, even when its list offers the model), one whose model list is empty and one whose list lacks the model, saying why on the card; a step that names no model needs the one the peer would run it with, and a peer whose list the boss never read isn't skipped. With no member that can run the model the step waits rather than fail, and a pinned step waits for its peer with the reason until the wait ends (#1963).",
+      "tests": [
+        "lib::plan::placement::placement_skips_peers_that_cant_run_the_steps_model_and_a_pinned_step_waits"
+      ]
+    },
+    {
+      "id": "MODEL-REFUSED-WARNING",
+      "area": "peers",
+      "claim": "The boss keeps a warning on a peer whose provider refused a model, with the model, since when and the provider's words, once per model, until the peer runs that model again, not when the wait ends; it asks the peer to list its models again, so a stale list is corrected (#1963).",
+      "tests": [
+        "lib::agent::refusals::a_refusal_is_kept_until_its_peer_runs_the_model_again",
+        "agents::a_model_refused_at_session_start_moves_a_squad_step_on_without_using_an_attempt"
+      ]
+    },
+    {
+      "id": "MODEL-REFUSED-SHOWN",
+      "area": "web-ui",
+      "claim": "In the web UI, a peer whose provider refused a model shows a warning in words on its Peers card (the model, since when, the provider's own words and to check its sign-in and plan) until the boss no longer reports it, and a plan step's card says which squad members placement skipped for the refusal, or why a step pinned to that peer waits, unless its progress says so already (#1963).",
+      "tests": [
+        "ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it"
+      ]
+    }
+  ]
+}

@@ -1317,6 +1317,7 @@ impl Inner {
                 model: None,
                 usage: None,
                 round: None,
+                model_refused: None,
             }));
         }
         drop(kept);
@@ -1336,6 +1337,7 @@ impl Inner {
                     model: None,
                     usage: None,
                     round: None,
+                    model_refused: None,
                 });
             }
             let _ = self.events.send(Event::ApprovalClosed { id });

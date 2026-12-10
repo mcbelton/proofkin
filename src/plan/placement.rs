@@ -84,9 +84,103 @@ impl std::error::Error for PausedSquad {}
 pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
     if let Some(pause) = error.downcast_ref::<PeerPaused>() {
         Some(pause.waiting())
+    } else if let Some(wait) = error.downcast_ref::<ModelWait>() {
+        Some(wait.text.clone())
     } else {
         error.downcast_ref::<PausedSquad>().map(ToString::to_string)
     }
+}
+
+/// A step waits at the boss for a peer that can run its model (#1963): its pinned peer's
+/// provider refused the model a short while ago, or no member of its squad can run it now
+/// (its provider refused it, or its model list lacks it or is empty). A pinned step with a
+/// fallback squad goes there at once instead.
+#[derive(Debug)]
+pub(crate) struct ModelWait {
+    /// What its card says while it waits.
+    pub(super) text: String,
+    /// Why, in short, for its result when it moves: "w1: Copilot refused claude-opus-5.5 at
+    /// 09:05".
+    pub(super) why: String,
+}
+
+impl std::fmt::Display for ModelWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ModelWait {}
+
+/// The model `peer` would run `step` with: the one it names, else the one the peer runs tasks
+/// that name none on (its default, or the first it allows: see
+/// [`crate::models::ModelChoice::pick`]). None: neither says.
+fn needed_model(step: &Step, peer: &PeerInfo) -> Option<String> {
+    step.model.clone().or_else(|| {
+        crate::models::choice(&peer.models, step.provider)
+            .pick(None)
+            .ok()
+            .flatten()
+    })
+}
+
+/// The refusal of `step`'s model by `peer`'s provider that placement still goes by at `now`
+/// (#1963), for a step a model runs.
+fn recent_refusal<'a>(
+    step: &Step,
+    peer: &'a PeerInfo,
+    now: u64,
+) -> Option<&'a crate::model_refusals::Refusal> {
+    if !step.runs_model() {
+        return None;
+    }
+    let model = needed_model(step, peer);
+    peer.refusals
+        .iter()
+        .find(|refusal| refusal.recent(now) && refusal.covers(step.provider, model.as_deref()))
+}
+
+/// Why a squad's placement skips `peer` for `step` at `now` (#1963): its provider refused the
+/// model the step needs a short while ago ("Copilot refused claude-opus-5.5 at 09:05"), or its
+/// model list lacks it or is empty. A peer whose list the boss never read isn't skipped.
+pub(crate) fn model_refusal(step: &Step, peer: &PeerInfo, now: u64) -> Option<String> {
+    if !step.runs_model() {
+        return None;
+    }
+    if let Some(refusal) = recent_refusal(step, peer, now) {
+        return Some(refusal.summary());
+    }
+    let list = peer.offers.get(&step.provider)?;
+    let provider = crate::model_refusals::provider_name(step.provider);
+    if list.is_empty() {
+        return Some(format!("its {provider} model list is empty"));
+    }
+    let model = needed_model(step, peer)?;
+    (!list
+        .iter()
+        .any(|offered| offered.id.eq_ignore_ascii_case(&model)))
+    .then(|| format!("its {provider} model list doesn't offer {model}"))
+}
+
+/// What a step pinned to `peer` says while it waits for the peer's provider to run its model
+/// again (#1963): the refusal, when the step goes to it again, and that its owner may move it.
+/// None while the peer can run it.
+pub fn model_wait(step: &Step, peer: &PeerInfo) -> Option<String> {
+    pinned_model_wait(step, peer).map(|wait| wait.text)
+}
+
+fn pinned_model_wait(step: &Step, peer: &PeerInfo) -> Option<ModelWait> {
+    let refusal = recent_refusal(step, peer, crate::runs::unix_now())?;
+    let text = format!(
+        "waiting: {} on {}: \"{}\"; it goes to {} again at {}, or move it (Move to…)",
+        refusal.summary(),
+        peer.name,
+        refusal.said,
+        peer.name,
+        refusal.again()
+    );
+    let why = format!("{}: {}", peer.name, refusal.summary());
+    Some(ModelWait { text, why })
 }
 
 /// A squad step waits at the boss: every member that could run it has its folder at its
@@ -387,6 +481,11 @@ pub(super) fn choose_peer_with(
             if let Some(pause) = peer.pause() {
                 return Err(pause.into());
             }
+            // Its provider refused the step's model a short while ago (#1963): it waits for
+            // the peer to run it again, saying why, rather than fail there.
+            if let Some(wait) = pinned_model_wait(step, peer) {
+                return Err(wait.into());
+            }
             if let Some(why) = other_refusal(peer) {
                 bail!("{why}");
             }
@@ -416,6 +515,19 @@ pub(super) fn choose_peer_with(
                 .filter(|p| refusal(p).is_none())
                 .collect();
             let mut pool = allowing(step, able);
+            let mut skipped: Vec<String> = Vec::new();
+            // Not to a member that can't run its model now (#1963): its provider refused it a
+            // short while ago, or its model list lacks it. With none that can, it waits.
+            let now = crate::runs::unix_now();
+            let mut model_skipped: Vec<String> = Vec::new();
+            pool.retain(|p| match model_refusal(step, p, now) {
+                Some(why) => {
+                    model_skipped.push(format!("{} skipped: {why}", p.name));
+                    false
+                }
+                None => true,
+            });
+            skipped.extend(model_skipped.iter().cloned());
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
             // A pull request step for the branch it holds (`holder`) follows that work: it still
             // takes it when no other member can (#1249).
@@ -427,7 +539,6 @@ pub(super) fn choose_peer_with(
                             .iter()
                             .all(|p| p.name == holder || draining.contains_key(&p.name))
                 });
-            let mut skipped: Vec<String> = Vec::new();
             let mut drained: Vec<String> = Vec::new();
             pool.retain(|p| match draining.get(&p.name) {
                 Some(why) if follows && holder == Some(p.name.as_str()) => {
@@ -626,6 +737,17 @@ pub(super) fn choose_peer_with(
                     "waiting: every member of #{name} that can run it has a full queue: {}",
                     full.join("; ")
                 ))
+                .into());
+            }
+            // Every member that could run it can't run its model now (#1963): it waits here for
+            // one that can, rather than fail or go back and forth between them.
+            if best.is_none() && !model_skipped.is_empty() {
+                let model = step.model.as_deref().unwrap_or("its model");
+                let why = model_skipped.join("; ");
+                return Err(ModelWait {
+                    text: format!("waiting for a member of #{name} that can run {model}: {why}"),
+                    why,
+                }
                 .into());
             }
             let (peer, why) = best.ok_or_else(|| {
@@ -847,6 +969,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let peers = vec![
             peer("alice", vec![Provider::Copilot], &["data", "code"]),
@@ -1244,6 +1367,122 @@ mod tests {
                 Some("on w2: w1 skipped: its queue is full, 10 of 10".into())
             ),
             "an older peer keeps today's unbounded queue"
+        );
+    }
+
+    /// Issue #1963: a squad or `#any` step skips a member whose provider refused the model it
+    /// needs a short while ago (even one whose list offers the model), one whose model list is
+    /// empty and one whose list lacks the model, and its card says why. A step that names no
+    /// model needs the one the member would run it with, and a member whose list the boss
+    /// never read isn't skipped. With no member that can run the model the step waits at the
+    /// boss; a step pinned to a peer that refused it waits there, saying why, until the
+    /// refusal's wait ends.
+    #[test]
+    fn placement_skips_peers_that_cant_run_the_steps_model_and_a_pinned_step_waits() {
+        use crate::model_refusals::{ModelRefused, Refusal};
+        use crate::models::{ModelChoice, Offered};
+        let offered = |id: &str| Offered {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        };
+        let mut peers = checked_peers(&["w1", "w2", "w3", "w4"]);
+        let refused = ModelRefused {
+            provider: Provider::Copilot,
+            model: "claude-opus-5.5".into(),
+            default: false,
+            said: "Model \"claude-opus-5.5\" is not available.".into(),
+        };
+        let wait = std::time::Duration::from_secs(1800);
+        let refusal = Refusal::new(refused.clone(), crate::runs::unix_now(), wait);
+        peers[0].refusals = vec![refusal.clone()];
+        peers[0].offers = BTreeMap::from([(Provider::Copilot, vec![offered("claude-opus-5.5")])]);
+        peers[0].models = BTreeMap::from([(
+            Provider::Copilot,
+            ModelChoice {
+                default: Some("claude-opus-5.5".into()),
+                ..Default::default()
+            },
+        )]);
+        peers[1].offers = BTreeMap::from([(Provider::Copilot, Vec::new())]);
+        peers[2].offers = BTreeMap::from([(Provider::Copilot, vec![offered("gpt-5.5")])]);
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+
+        let named = parse("work #any:app model=claude-opus-5.5 do it");
+        let refused_why = format!("w1 skipped: {}", refusal.summary());
+        let empty_why = "w2 skipped: its Copilot model list is empty";
+        let lacks_why = "w3 skipped: its Copilot model list doesn't offer claude-opus-5.5";
+        assert_eq!(
+            learned(&named, &peers, &squads, &history, &[]),
+            (
+                "w4".into(),
+                Some(format!("on w4: {refused_why}; {empty_why}; {lacks_why}"))
+            ),
+            "w4's list was never read"
+        );
+        // Named none: w1 would run its default, which it refused; w3 names no default.
+        let plain = parse("work #any:app do it");
+        assert_eq!(
+            learned(&plain, &peers, &squads, &history, &[]),
+            (
+                "w3".into(),
+                Some(format!("on w3: {refused_why}; {empty_why}"))
+            )
+        );
+        // With no default, w3 would run the first model it allows, which its list lacks.
+        let mut allowing = peers.clone();
+        allowing[2].models = BTreeMap::from([(
+            Provider::Copilot,
+            ModelChoice {
+                allowed: vec!["claude-opus-5.5".into()],
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            learned(&plain, &allowing, &squads, &history, &[]),
+            (
+                "w4".into(),
+                Some(format!("on w4: {refused_why}; {empty_why}; {lacks_why}"))
+            )
+        );
+
+        // No member can run it: it waits, rather than fail.
+        let three = &peers[..3];
+        let error = choose_peer(&named, three, &squads, &HashMap::new(), None, &history)
+            .expect_err("no member can run it");
+        assert_eq!(
+            pause_wait(&error).expect("a wait at the boss, not a failure"),
+            format!(
+                "waiting for a member of #any that can run claude-opus-5.5: {refused_why}; \
+                 {empty_why}; {lacks_why}"
+            )
+        );
+        assert!(error.is::<ModelWait>());
+
+        // Pinned to the peer that refused it: it waits there, saying why and until when.
+        let pinned = parse("work @w1:app model=claude-opus-5.5 do it");
+        let error = choose_peer(&pinned, &peers, &squads, &HashMap::new(), None, &history)
+            .expect_err("it waits");
+        assert_eq!(
+            pause_wait(&error).expect("a wait at the boss, not a failure"),
+            format!(
+                "waiting: {} on w1: \"Model \"claude-opus-5.5\" is not available.\"; it goes to \
+                 w1 again at {}, or move it (Move to…)",
+                refusal.summary(),
+                refusal.again()
+            )
+        );
+        // Its wait over, it goes there again; the warning stays until w1 runs the model.
+        peers[0].refusals = vec![Refusal::new(refused, crate::runs::unix_now() - 1800, wait)];
+        assert_eq!(learned(&pinned, &peers, &squads, &history, &[]).0, "w1");
+        assert_eq!(
+            learned(&named, &peers, &squads, &history, &[]),
+            (
+                "w1".into(),
+                Some(format!("on w1: {empty_why}; {lacks_why}"))
+            )
         );
     }
 

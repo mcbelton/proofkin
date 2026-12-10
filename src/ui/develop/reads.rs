@@ -1110,6 +1110,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         // An older peer sends no load.
         assert_eq!(

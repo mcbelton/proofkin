@@ -980,14 +980,21 @@ pub fn for_peers(offered: &[Offered], choice: &ModelChoice) -> Vec<Offered> {
 }
 
 /// A peer's offers as it says, kept only as far as they make sense (see
-/// [`for_peers`]), for the providers it serves.
+/// [`for_peers`]), for the providers it serves. An empty list of a provider that lists its
+/// models ([`lists_models`]) stays: the peer's account offers it none it may run (#1963).
 pub fn clean_offers(offers: Offers, serves: &[Provider]) -> Offers {
     offers
         .into_iter()
         .filter(|(provider, _)| serves.contains(provider))
         .map(|(provider, list)| (provider, for_peers(&list, &ModelChoice::default())))
-        .filter(|(_, list)| !list.is_empty())
+        .filter(|(provider, list)| !list.is_empty() || lists_models(*provider))
         .collect()
+}
+
+/// Whether `provider` lists the models an account offers (Copilot does; Claude's and Codex's
+/// SDKs take any model name they know). Its empty list says the account offers none.
+pub fn lists_models(provider: Provider) -> bool {
+    provider == Provider::Copilot
 }
 
 #[cfg(test)]

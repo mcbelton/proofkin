@@ -112,7 +112,7 @@ pub(crate) use parsing::parse_timeout;
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
 pub(crate) use placement::pause_wait;
-pub use placement::{Choice, choose_peer};
+pub use placement::{Choice, choose_peer, model_wait};
 pub use priority::{
     Line, Move, Order, Place, Priority, RunOrder, move_queued_step, move_waiting_plan,
 };
@@ -2032,6 +2032,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         }];
         let check = |text: &str| {
             preflight(
@@ -2575,6 +2576,7 @@ mod tests {
             model: None,
             usage: None,
             round: None,
+            model_refused: None,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

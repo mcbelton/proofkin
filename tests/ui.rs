@@ -496,6 +496,7 @@ impl ReleasePeer {
             model: None,
             usage: None,
             round: None,
+            model_refused: None,
         })
         .await;
     }
@@ -18451,6 +18452,26 @@ fn a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip() {
         .arg(root.join("ui").join("app.js"))
         .output()
         .expect("node must be installed to run the peer GitHub tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1963: a peer whose provider refused a model shows a warning on its card (the model, since
+/// when, the provider's own words and to check its sign-in and plan) until the boss no longer
+/// reports it, and a plan step's card says why squad placement skipped such a peer, or why a
+/// step pinned to it waits, unless its progress says so already
+/// (tests/model-refusals.test.cjs, run in node).
+#[test]
+fn a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("model-refusals.test.cjs"))
+        .output()
+        .expect("node must be installed to run the model refusal tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
