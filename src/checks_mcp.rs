@@ -1,9 +1,13 @@
 //! The step's checks as a tool for its model: a small MCP server over stdio,
-//! `proofkin task-checks`, which a worker starts for a task that asks for checks its
-//! folder defines (see [`crate::agent`]). Its one tool, [`TOOL`], runs one of them in the
+//! `proofkin task-checks`, which a worker starts for a task that asks for checks (see
+//! [`crate::agent`]). Its one tool, [`TOOL`], runs one of the checks its folder defines in the
 //! task's workspace and says how it went, so the model learns of a mistake while it works
-//! instead of from a failed attempt. What it learns is never evidence: the runtime runs
-//! the checks again after the model, and only those runs count.
+//! instead of from a failed attempt. Where the task has full access, it also runs check
+//! `changed` on the workspace as it is, and tests the model names ([`Offers`], issue #1768). It
+//! runs them outside the model's sandbox, as the runtime runs the checks after the model, so
+//! tests that need what the sandbox blocks (loopback above all) run too. What the model learns
+//! is never evidence: the runtime runs the checks again after the model, and only those runs
+//! count.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,17 +20,28 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::changed_tests::{Outcome, Start};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
-use crate::evidence::{CheckProgress, CheckResult};
+use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
-use crate::spec::DEPS;
+use crate::spec::{CHANGED, DEPS};
 
 /// The server's name in the task's MCP servers.
 pub const SERVER: &str = "proofkin-checks";
 /// Its one tool.
 pub const TOOL: &str = "run_check";
-/// The most times a task's model may run checks.
+/// The most times a task's model may call the tool: each call is one run.
 pub const MAX_RUNS: u32 = 10;
+/// The most tests one call may name.
+pub const MAX_TESTS: usize = 20;
+/// The longest a test's name or path may be.
+const MAX_NAME: usize = 256;
+/// What the runs of the tests a model names go by, in the answer and the check slots' history.
+const TESTS: &str = "tests";
+/// Characters kept of each failed run's output in the answer to a call that names tests.
+const RUN_KEPT: usize = 3_000;
+/// Characters kept of all of them.
+const RUNS_KEPT: usize = 8_000;
 /// The longest one run may take, the same limit as the runtime's.
 pub const RUN_TIMEOUT: Duration = crate::evidence::CHECK_TIMEOUT;
 /// Transport backstop, not the check deadline. The provider takes a fixed wall-clock
@@ -39,14 +54,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The MCP server a worker gives a task's model: `program` (this program) serving
-/// `checks` (name, command) in the task's workspace `dir`. In a step checked with `deps`,
-/// `deps` is what the workspace's Cargo manifests were ([`manifests`]) when `deps` last ran
-/// in the task, or when it started: a check after one changed runs `deps` first.
+/// `checks` (name, command) in the task's workspace `dir`, and what `offers` says besides. In a
+/// step checked with `deps`, `deps` is what the workspace's Cargo manifests were
+/// ([`manifests`]) when `deps` last ran in the task, or when it started: a check after one
+/// changed runs `deps` first.
 pub fn server(
     program: &Path,
     dir: &Path,
     checks: &[(String, String)],
     deps: Option<&str>,
+    offers: &Offers,
 ) -> Result<McpServer> {
     let mut args = vec![
         "task-checks".to_owned(),
@@ -61,6 +78,7 @@ pub fn server(
         args.push(DEPS_ARG.to_owned());
         args.push(manifests.to_owned());
     }
+    args.extend(offers.args());
     // The provider may start the server in a different directory or with a different
     // environment. Give it the same queue and limits as the worker's own checks.
     let slots = CheckSlots::for_user()?;
@@ -117,13 +135,484 @@ pub async fn deps_passed(server: &mut McpServer, dir: &Path) {
     }
 }
 
-/// The server: the checks (name → command), where they run, and how many runs were made.
+/// The argument of [`server`] that names the commit check `changed` compares with.
+const CHANGED_FROM_ARG: &str = "--changed-from";
+
+/// Tells the server [`server`] made that the task's work now starts from `commit` (its
+/// worktree moved onto the repository's newer commit): its check `changed` compares with it,
+/// as the runtime's does. A server that doesn't offer `changed` stays as it is.
+pub fn moved_to(server: &mut McpServer, commit: &str) {
+    if let Some(at) = server.args.iter().rposition(|arg| arg == CHANGED_FROM_ARG)
+        && let Some(arg) = server.args.get_mut(at + 1)
+    {
+        commit.clone_into(arg);
+    }
+}
+
+/// The argument of `proofkin task-checks` that names the file its task's runs are counted in.
+const RUNS_FILE_ARG: &str = "--runs-file";
+
+/// Where the runs a task's model makes through the tool are counted, so that the budget of
+/// [`MAX_RUNS`] the tool states is the task's (issue #1768): each model run of the task (each
+/// attempt, or another model it falls back to) starts the server again, and that server counts
+/// the runs the ones before it made. A file in a folder of Proofkin's home, which the model's
+/// sandbox can't write; dropping this, as the task ends, removes it.
+pub struct TaskRuns(PathBuf);
+
+impl TaskRuns {
+    /// A count of no runs yet, for a task starting.
+    pub fn new() -> Result<Self> {
+        let home = std::path::absolute(crate::profile::data_root()?)
+            .context("resolving Proofkin home for the task's checks")?;
+        Self::in_folder(&home.join("task-checks"))
+    }
+
+    /// A count of no runs yet, in folder `dir`.
+    fn in_folder(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Self(dir.join(format!("{}.runs", uuid::Uuid::new_v4()))))
+    }
+
+    /// Has the server [`server`] made for the task count its runs here.
+    pub fn count_in(&self, server: &mut McpServer) -> Result<()> {
+        let path = self
+            .0
+            .to_str()
+            .context("Proofkin home is not valid UTF-8")?;
+        server
+            .args
+            .extend([RUNS_FILE_ARG.to_owned(), path.to_owned()]);
+        Ok(())
+    }
+}
+
+impl Drop for TaskRuns {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How many runs the task's file at `path` counts ([`TaskRuns`]): none before the first.
+fn runs_in(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// What the tool offers besides the step's checks (issue #1768), as a worker tells
+/// `proofkin task-checks`: check `changed`, and tests the model names. Each runs outside the
+/// model's sandbox with the folder owner's rights, so a worker offers them only to a task with
+/// full access in its folder ([`Offers::full_access`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct Offers {
+    /// Offer check changed, comparing the workspace with this commit, the one the task
+    /// started from.
+    #[arg(long, value_name = "COMMIT", requires_all = ["changed_repo", "changed_root"])]
+    pub changed_from: Option<String>,
+    /// With --changed-from: the folder's path in its checkout, when it isn't its root.
+    #[arg(long, value_name = "PATH", requires = "changed_from")]
+    pub changed_prefix: Option<PathBuf>,
+    /// With --changed-from: the folder's repository.
+    #[arg(long, value_name = "PATH", requires = "changed_from")]
+    pub changed_repo: Option<PathBuf>,
+    /// With --changed-from: the folder the checkouts for its checks go in.
+    #[arg(long, value_name = "PATH", requires = "changed_from")]
+    pub changed_root: Option<PathBuf>,
+    /// Offer tests the model names.
+    #[arg(long)]
+    pub named_tests: bool,
+    /// With --named-tests: the folder's test command, which Rust tests run with.
+    #[arg(long, value_name = "COMMAND", requires = "named_tests")]
+    pub test_command: Option<String>,
+}
+
+impl Offers {
+    /// What a task with full access in a folder is offered: check `changed` where it knows the
+    /// commit it started from, `start` (with the folder's path in its checkout), as the
+    /// runtime runs it in the folder's repository `repo`, its checkouts for checks in `root`;
+    /// and tests its model names, Rust ones with the folder's test command of `checks`
+    /// ([`test_command`]).
+    pub fn full_access(
+        start: Option<(&str, &Path)>,
+        repo: &Path,
+        root: &Path,
+        checks: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut offers = Self {
+            named_tests: true,
+            test_command: test_command(checks).map(str::to_owned),
+            ..Self::default()
+        };
+        if let Some((commit, prefix)) = start {
+            offers.changed_from = Some(commit.to_owned());
+            offers.changed_prefix =
+                Some(prefix.to_path_buf()).filter(|prefix| !prefix.as_os_str().is_empty());
+            offers.changed_repo = Some(repo.to_path_buf());
+            offers.changed_root = Some(root.to_path_buf());
+        }
+        offers
+    }
+
+    /// Where check `changed` compares the workspace from, if it is offered.
+    fn start(&self) -> Option<Start<'_>> {
+        Some(Start {
+            commit: self.changed_from.as_deref()?,
+            prefix: self.changed_prefix.as_deref().unwrap_or(Path::new("")),
+            repo: self.changed_repo.as_deref()?,
+            root: self.changed_root.as_deref()?,
+        })
+    }
+
+    /// The arguments of `proofkin task-checks` that say what it offers.
+    fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(commit) = &self.changed_from {
+            args.extend([CHANGED_FROM_ARG.to_owned(), commit.clone()]);
+        }
+        for (arg, path) in [
+            ("--changed-prefix", &self.changed_prefix),
+            ("--changed-repo", &self.changed_repo),
+            ("--changed-root", &self.changed_root),
+        ] {
+            if let Some(path) = path {
+                args.extend([arg.to_owned(), path.display().to_string()]);
+            }
+        }
+        if self.named_tests {
+            args.push("--named-tests".to_owned());
+        }
+        if let Some(command) = &self.test_command {
+            args.extend(["--test-command".to_owned(), command.clone()]);
+        }
+        args
+    }
+}
+
+/// The folder's test command the tool runs the Rust tests a model names with: of its
+/// `checks`, `test`, else the first by name, whose command runs `cargo test` or
+/// `cargo nextest run` with options only, so that the tool's exact filter is the only one
+/// ([`TestCommand::parse`]). None if it has none.
+pub fn test_command(checks: &BTreeMap<String, String>) -> Option<&str> {
+    checks
+        .get("test")
+        .into_iter()
+        .chain(checks.values())
+        .map(String::as_str)
+        .find(|command| TestCommand::parse(command).is_some())
+}
+
+/// Whether a call naming `item` in the workspace `dir` would run it, with what `offers` offers:
+/// the tool's own check of a test's name or path ([`named_test`]) accepts it, and a Rust
+/// test's name only where the folder has a test command to run it with. What a prompt names
+/// for the model to run, from CI's log say, passes this first.
+pub fn runs_named(dir: &Path, offers: &Offers, item: &str) -> bool {
+    offers.named_tests
+        && match named_test(dir, item) {
+            Ok(Named::Rust(_)) => offers
+                .test_command
+                .as_deref()
+                .and_then(TestCommand::parse)
+                .is_some(),
+            Ok(_) => true,
+            Err(_) => false,
+        }
+}
+
+/// What a task's instructions say of the tool when it runs tests the model names (`offers`),
+/// which it offers only where the model's shell runs in the sandbox (full access): that the
+/// sandbox blocks loopback and other network access, and that the tests that need them run
+/// through the tool, within its budget. None when it runs no tests.
+pub fn sandbox_guidance(offers: &Offers) -> Option<String> {
+    if !offers.named_tests {
+        return None;
+    }
+    let changed = if offers.start().is_some() {
+        format!(
+            "check `{CHANGED}` (the tests your change adds or edits, on your work as it is now) \
+             or "
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Your shell runs in a sandbox that blocks loopback and other network access, so tests \
+         that need them fail there. Run those through the `{TOOL}` tool instead, outside the \
+         sandbox: {changed}tests you name (at most {MAX_TESTS} a call). Each call is one of its \
+         {MAX_RUNS} runs in this task."
+    ))
+}
+
+/// A folder's test command the tool can filter exactly (see [`test_command`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TestCommand {
+    words: Vec<String>,
+    nextest: bool,
+}
+
+impl TestCommand {
+    /// `command` as words, if it runs `cargo test` or `cargo nextest run` with options only:
+    /// each starts with `-` (a value goes with its option, as `--features=x`), and none is `--`
+    /// or has a character a shell would read, so it means what its words do. A filter or test
+    /// harness arguments of its own would make the tool's filter no longer exact. Its words
+    /// leave out `-q` (`--quiet`), with which the test harness prints a dot for each test
+    /// instead of the line that says how it went.
+    fn parse(command: &str) -> Option<Self> {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let (nextest, options) = match words.as_slice() {
+            ["cargo", "test", options @ ..] => (false, options),
+            ["cargo", "nextest", "run", options @ ..] => (true, options),
+            _ => return None,
+        };
+        let plain = |word: &&str| {
+            word.starts_with('-')
+                && *word != "--"
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_=.,:/+@".contains(c))
+        };
+        options.iter().all(plain).then(|| Self {
+            words: words
+                .iter()
+                .filter(|word| !matches!(**word, "-q" | "--quiet"))
+                .map(|word| (*word).to_owned())
+                .collect(),
+            nextest,
+        })
+    }
+
+    /// The command with `more` options, and `--no-fail-fast` so every test runs even after one
+    /// fails, unless it has that already.
+    fn with(&self, more: &[&str]) -> Vec<String> {
+        let mut argv = self.words.clone();
+        if !argv.iter().any(|word| word == "--no-fail-fast") {
+            argv.push("--no-fail-fast".to_owned());
+        }
+        argv.extend(more.iter().map(|word| (*word).to_owned()));
+        argv
+    }
+
+    /// The command that runs the tests `names`, each by its exact name.
+    fn exact<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let mut argv = self.with(&["--", "--exact"]);
+        argv.extend(names.into_iter().map(str::to_owned));
+        argv
+    }
+
+    /// The command that runs integration test target `target` whole.
+    fn target(&self, target: &str) -> Vec<String> {
+        self.with(&["--test", target])
+    }
+
+    /// How each test a run of this command named in its `output` went.
+    fn outcomes(&self, output: &str) -> BTreeMap<String, Outcome> {
+        if self.nextest {
+            nextest_outcomes(output)
+        } else {
+            crate::changed_tests::outcomes(output)
+        }
+    }
+}
+
+/// The tests nextest's `output` names with how each went, from its status lines
+/// (`PASS [   0.004s] crate tests::name`): one that passed (or passed on a retry, or leaked
+/// a process) passed, one that failed, crashed or timed out failed, and a skipped one was
+/// ignored.
+fn nextest_outcomes(output: &str) -> BTreeMap<String, Outcome> {
+    let mut found = BTreeMap::new();
+    for line in output.lines() {
+        let Some((status, rest)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let outcome = match status {
+            "PASS" | "FLAKY" | "LEAK" => Outcome::Passed,
+            "SKIP" => Outcome::Ignored,
+            "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL" => Outcome::Failed,
+            _ if status.starts_with("SIG") && status.chars().all(|c| c.is_ascii_uppercase()) => {
+                Outcome::Failed
+            }
+            _ => continue,
+        };
+        if rest.contains('[')
+            && let Some(name) = rest.split_whitespace().last()
+        {
+            found.insert(name.to_owned(), outcome);
+        }
+    }
+    found
+}
+
+/// A test a model names for the tool to run (see [`named_test`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Named {
+    /// A Rust test, by its full name as the test harness prints it.
+    Rust(String),
+    /// An integration test file under tests/, which runs as its whole target, of this name.
+    Target { path: String, target: String },
+    /// A Node.js test file under tests/.
+    Node(String),
+}
+
+impl Named {
+    /// The test as the model named it.
+    fn text(&self) -> &str {
+        match self {
+            Self::Rust(name) => name,
+            Self::Target { path, .. } | Self::Node(path) => path,
+        }
+    }
+}
+
+/// How a model names a test, for its answer when it names one otherwise.
+const NAMING: &str = "Name a Rust test by its full name (letters, digits, `_`, `::` and `-`), \
+                      or a test file by its path under tests/, with /, ending in .test.cjs, \
+                      .test.mjs or .rs.";
+/// Why the tool runs no Rust test a model names, where it doesn't.
+const NO_TEST_COMMAND: &str = "the folder has no cargo test or cargo nextest run check with \
+                               options only, which it could filter exactly";
+
+/// What `item` names for the tool to run in the workspace `dir`, or why the tool refuses it,
+/// before anything runs: a Rust test by its full name (letters, digits, `_`, `::` and `-`), or
+/// a test file by its path under tests/ (with `/`): a Node.js test file (`.test.cjs`,
+/// `.test.mjs`), or a file of an integration test target (`.rs`), which runs as its whole
+/// target.
+fn named_test(dir: &Path, item: &str) -> Result<Named, String> {
+    if item.is_empty() {
+        return Err("is empty".to_owned());
+    }
+    if item.chars().count() > MAX_NAME {
+        return Err(format!("is longer than {MAX_NAME} characters"));
+    }
+    if is_test_name(item) {
+        return Ok(Named::Rust(item.to_owned()));
+    }
+    if item.chars().any(char::is_whitespace) {
+        return Err("has a space".to_owned());
+    }
+    if item.starts_with('-') {
+        return Err("starts with -, as an option does".to_owned());
+    }
+    if item.contains('\\') {
+        return Err("has a backslash: name a file by its path with /".to_owned());
+    }
+    let drive = item.as_bytes().get(1) == Some(&b':') && item.as_bytes()[0].is_ascii_alphabetic();
+    if item.starts_with('/') || drive {
+        return Err("is an absolute path".to_owned());
+    }
+    if let Some(c) = item
+        .chars()
+        .find(|c| !c.is_ascii_alphanumeric() && !"_-.:/".contains(*c))
+    {
+        return Err(format!(
+            "has {c:?}, which neither a test's name nor a test file's path may have"
+        ));
+    }
+    // Its `:` isn't one of a test name's `::`, and a path has none.
+    if item.contains(':') {
+        return Err("is neither a test's full name nor a test file's path".to_owned());
+    }
+    let parts: Vec<&str> = item.split('/').collect();
+    if parts.contains(&"..") {
+        return Err("has a `..` segment".to_owned());
+    }
+    if parts.len() < 2 || parts[0] != "tests" || parts.iter().any(|p| p.is_empty() || *p == ".") {
+        return Err("isn't a path under tests/".to_owned());
+    }
+    // A target's name goes to Cargo alone, after --test.
+    if parts.iter().any(|p| p.starts_with('-')) {
+        return Err("has a part starting with -, as an option does".to_owned());
+    }
+    let named = if item.ends_with(".test.cjs") || item.ends_with(".test.mjs") {
+        Named::Node(item.to_owned())
+    } else if item.ends_with(".rs") {
+        let target = match parts[1..] {
+            [file] => file.strip_suffix(".rs").unwrap_or(file),
+            [folder, ..] if dir.join("tests").join(folder).join("main.rs").is_file() => folder,
+            _ => "",
+        };
+        if target.is_empty() {
+            let why = "is in no test target: a target's file is tests/NAME.rs, or one in \
+                       tests/NAME/ beside its main.rs";
+            return Err(why.to_owned());
+        }
+        Named::Target {
+            path: item.to_owned(),
+            target: target.to_owned(),
+        }
+    } else {
+        return Err("isn't a .test.cjs, .test.mjs or .rs file".to_owned());
+    };
+    // The file itself, in the workspace's tests/ folder, not through a link out of it.
+    let path = dir.join(item);
+    let is_file = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+    let inside = match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(real), Ok(dir)) => real.starts_with(dir.join("tests")),
+        _ => false,
+    };
+    if !is_file || !inside {
+        return Err("isn't a file under tests/ in your workspace".to_owned());
+    }
+    Ok(named)
+}
+
+/// Whether `name` is a test's full name: parts joined by `::`, each of letters, digits, `_`
+/// and `-`, none empty or starting with `-`, which a test harness would take for an option.
+fn is_test_name(name: &str) -> bool {
+    name.split("::").all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    })
+}
+
+/// `item` as an answer shows it: quoted, its first 100 characters.
+fn shown(item: &str) -> String {
+    const SHOWN: usize = 100;
+    match item.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{:?}…", &item[..end]),
+        None => format!("{item:?}"),
+    }
+}
+
+/// What a call asks the tool to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    /// One of the step's checks, by name.
+    Check(String),
+    /// Check `changed`.
+    Changed,
+    /// The tests it names.
+    Tests(Vec<Named>),
+}
+
+impl Asked {
+    /// What a call runs, as its answer names it.
+    fn what(&self) -> String {
+        match self {
+            Self::Check(name) => format!("check {name}"),
+            Self::Changed => format!("check {CHANGED}"),
+            Self::Tests(_) => "the tests".to_owned(),
+        }
+    }
+}
+
+/// The server: the checks (name → command), where they run, what else it runs, and how many
+/// runs were made.
 pub struct Checks {
     dir: PathBuf,
     checks: BTreeMap<String, String>,
     /// In a step checked with `deps`: what the manifests were when it last ran.
     deps: Option<String>,
+    /// What it runs besides the checks.
+    offers: Offers,
+    /// More environment variables for check `changed` and the tests a model names: none, but
+    /// in tests, which give Cargo a target folder of their own.
+    env: Vec<(String, String)>,
     runs: u32,
+    /// Where the task's runs are counted with those of its earlier model runs ([`TaskRuns`]).
+    runs_file: Option<PathBuf>,
     slots: Result<CheckSlots>,
 }
 
@@ -133,7 +622,10 @@ impl Checks {
             dir,
             checks,
             deps: None,
+            offers: Offers::default(),
+            env: Vec::new(),
             runs: 0,
+            runs_file: None,
             slots: CheckSlots::for_user(),
         }
     }
@@ -143,6 +635,19 @@ impl Checks {
     /// changes runs `deps` first, as the runtime does after the model.
     pub fn with_deps(mut self, manifests: String) -> Self {
         self.deps = Some(manifests);
+        self
+    }
+
+    /// These checks, and what `offers` says it runs besides.
+    pub fn with_offers(mut self, offers: Offers) -> Self {
+        self.offers = offers;
+        self
+    }
+
+    /// These checks, their runs counted in the task's file `path` ([`TaskRuns`]) with the runs
+    /// of the task's earlier model runs.
+    pub fn counting_in(mut self, path: PathBuf) -> Self {
+        self.runs_file = Some(path);
         self
     }
 
@@ -179,29 +684,170 @@ impl Checks {
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
+    /// The checks it runs by name: the step's, and `changed` where it is offered.
+    fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.checks.keys().map(String::as_str).collect();
+        if self.offers.start().is_some() && !self.checks.contains_key(CHANGED) {
+            names.push(CHANGED);
+            names.sort_unstable();
+        }
+        names
+    }
+
     fn tools(&self) -> Value {
-        let names: Vec<&String> = self.checks.keys().collect();
+        let names = self.names();
         let deps = if self.deps.is_some() {
             " This step is checked with deps too: after you change a Cargo.toml, a run first runs deps (cargo metadata), which updates Cargo.lock, and says what changed in it; if deps fails, the check doesn't run."
         } else {
             ""
         };
+        let mut description = if self.checks.is_empty() {
+            "Runs checks and tests in your workspace, as the runtime runs the checks after you finish, and says whether they passed, with the end of their output.".to_owned()
+        } else {
+            format!(
+                "Runs one of the checks this step is checked with ({}) in your workspace, as the runtime will after you finish, and says whether it passed, with the end of its output.",
+                self.checks.keys().cloned().collect::<Vec<_>>().join(", ")
+            )
+        };
+        if self.offers.start().is_some() {
+            description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you.";
+        }
+        let rust = self
+            .offers
+            .test_command
+            .as_deref()
+            .and_then(TestCommand::parse)
+            .is_some();
+        if self.offers.named_tests {
+            let node =
+                "Node.js test files under tests/ (.test.cjs, .test.mjs), each with node --test";
+            let what = if rust {
+                format!(
+                    "Rust tests by their full names as the test harness prints them (shares::tests::keeps_ci_checks; a test in tests/NAME.rs by its name in that file), all in one run of the folder's test command (cargo test or cargo nextest run) with an exact filter; tests/NAME.rs files, each as its whole test target; and {node}"
+                )
+            } else {
+                node.to_owned()
+            };
+            description += &format!(
+                " Instead of a check's name, give tests (at most {MAX_TESTS}) to run: {what}. It says how each test went. It runs outside your sandbox, which blocks loopback and other network access: run the tests that need them here."
+            );
+            if !rust {
+                description += &format!(" It runs no Rust tests by name here: {NO_TEST_COMMAND}.");
+            }
+        }
+        description += &format!(
+            " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {} minutes; only the runs after you finish count.{deps}",
+            RUN_TIMEOUT.as_secs() / 60
+        );
+        let mut properties = serde_json::Map::new();
+        if !names.is_empty() {
+            properties.insert(
+                "name".to_owned(),
+                json!({ "type": "string", "enum": names, "description": "The check to run" }),
+            );
+        }
+        let mut schema = json!({ "type": "object", "additionalProperties": false });
+        if self.offers.named_tests {
+            properties.insert(
+                "tests".to_owned(),
+                json!({
+                    "type": "array",
+                    "items": { "type": "string", "maxLength": MAX_NAME },
+                    "minItems": 1,
+                    "maxItems": MAX_TESTS,
+                    "description": "Instead of name: the tests to run, each a Rust test's full name (module::tests::name) or a test file under tests/ (tests/NAME.rs, tests/NAME.test.cjs, tests/NAME.test.mjs)",
+                }),
+            );
+            if names.is_empty() {
+                schema["required"] = json!(["tests"]);
+            }
+        } else {
+            schema["required"] = json!(["name"]);
+        }
+        schema["properties"] = Value::Object(properties);
         json!({ "tools": [{
             "name": TOOL,
             "title": "Run one of the step's checks",
-            "description": format!(
-                "Runs one of the checks this step is checked with ({}) in your workspace, as the runtime will after you finish, and says whether it passed, with the end of its output. Use it to find mistakes while you work. At most {MAX_RUNS} runs, each up to {} minutes; only the runs after you finish count.{deps}",
-                names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "),
-                RUN_TIMEOUT.as_secs() / 60
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": { "name": { "type": "string", "enum": names, "description": "The check to run" } },
-                "required": ["name"],
-                "additionalProperties": false,
-            },
+            "description": description,
+            "inputSchema": schema,
             "annotations": { "readOnlyHint": false, "openWorldHint": false },
         }] })
+    }
+
+    /// What a call's `arguments` ask it to run, or why it refuses them, before anything runs.
+    fn asked(&self, arguments: &Value) -> Result<Asked, String> {
+        let (name, tests) = (&arguments["name"], &arguments["tests"]);
+        if !tests.is_null() {
+            if !name.is_null() {
+                return Err("refused, nothing ran: give a check's name or tests, not both".into());
+            }
+            if !self.offers.named_tests {
+                return Err(format!(
+                    "this tool runs only these checks: {}",
+                    self.names().join(", ")
+                ));
+            }
+            return self.tests_asked(tests).map(Asked::Tests);
+        }
+        if name.is_null() && self.offers.named_tests {
+            return Err("refused, nothing ran: give a check's name, or tests to run".into());
+        }
+        let name = name.as_str().unwrap_or_default();
+        if self.checks.contains_key(name) {
+            Ok(Asked::Check(name.to_owned()))
+        } else if name == CHANGED && self.offers.start().is_some() {
+            Ok(Asked::Changed)
+        } else {
+            Err(format!(
+                "there is no check {name:?}; this step's checks are: {}",
+                self.names().join(", ")
+            ))
+        }
+    }
+
+    /// The tests `tests` names, each once: one to [`MAX_TESTS`] of them, each a Rust test's
+    /// full name or a test file under tests/ (see [`named_test`]), a Rust one only where the
+    /// folder has a test command for it. Why not otherwise, before anything runs.
+    fn tests_asked(&self, tests: &Value) -> Result<Vec<Named>, String> {
+        let refused = |why: String| format!("refused, nothing ran: {why}");
+        let Some(items) = tests.as_array() else {
+            return Err(refused("tests must be a list of tests".to_owned()));
+        };
+        if items.is_empty() {
+            return Err(refused("name at least one test".to_owned()));
+        }
+        if items.len() > MAX_TESTS {
+            return Err(refused(format!(
+                "a call may name at most {MAX_TESTS} tests, and this one names {}",
+                items.len()
+            )));
+        }
+        let rust = self
+            .offers
+            .test_command
+            .as_deref()
+            .and_then(TestCommand::parse)
+            .is_some();
+        let mut named = Vec::new();
+        for item in items {
+            let Some(item) = item.as_str() else {
+                return Err(refused(format!(
+                    "each test must be a name or a path, as text. {NAMING}"
+                )));
+            };
+            let test = named_test(&self.dir, item)
+                .map_err(|why| refused(format!("{} {why}. {NAMING}", shown(item))))?;
+            if !rust && !matches!(test, Named::Node(_)) {
+                return Err(refused(format!(
+                    "{} is a Rust test, and the tool runs none here: {NO_TEST_COMMAND}.",
+                    shown(item)
+                )));
+            }
+            if !named.contains(&test) {
+                named.push(test);
+            }
+        }
+        Ok(named)
     }
 
     async fn call(&mut self, params: &Value) -> Value {
@@ -209,17 +855,14 @@ impl Checks {
         if params["name"].as_str() != Some(TOOL) {
             return said(format!("there is no tool {}", params["name"]), true);
         }
-        let name = params["arguments"]["name"].as_str().unwrap_or_default();
-        let Some(command) = self.checks.get(name) else {
-            let names: Vec<&str> = self.checks.keys().map(String::as_str).collect();
-            return said(
-                format!(
-                    "there is no check {name:?}; this step's checks are: {}",
-                    names.join(", ")
-                ),
-                true,
-            );
+        let asked = match self.asked(&params["arguments"]) {
+            Ok(asked) => asked,
+            Err(why) => return said(why, true),
         };
+        // The task's earlier model runs (its attempts) count too: the budget is the task's.
+        if let Some(path) = &self.runs_file {
+            self.runs = self.runs.max(runs_in(path));
+        }
         if self.runs >= MAX_RUNS {
             return said(
                 format!(
@@ -228,6 +871,11 @@ impl Checks {
                 true,
             );
         }
+        let rust = self
+            .offers
+            .test_command
+            .as_deref()
+            .and_then(TestCommand::parse);
         // In a step checked with deps, Cargo.lock is updated first after a manifest changed, as
         // the runtime does after the model: the folder's checks may use it as it is (--locked).
         let deps = match &self.deps {
@@ -241,11 +889,18 @@ impl Checks {
             },
             None => None,
         };
-        // A call is one run, deps and all.
+        // A call is one run, deps and all, counted as it starts, so a call cancelled later
+        // still counts, for the task's next model runs too.
         let mut started = false;
+        let runs_file = self.runs_file.as_deref();
         let mut count = |state: CheckProgress| {
             if matches!(state, CheckProgress::Starting) && !std::mem::replace(&mut started, true) {
                 self.runs += 1;
+                if let Some(path) = runs_file
+                    && let Err(error) = std::fs::write(path, self.runs.to_string())
+                {
+                    eprintln!("could not count the run in {}: {error}", path.display());
+                }
             }
         };
         let mut first = String::new();
@@ -262,7 +917,8 @@ impl Checks {
             if !r.passed {
                 return said(
                     format!(
-                        "{how}; it ran first, as {why}, and check {name} didn't run; {} of {MAX_RUNS} runs left\n\n{}",
+                        "{how}; it ran first, as {why}, and {} didn't run; {} of {MAX_RUNS} runs left\n\n{}",
+                        asked.what(),
                         MAX_RUNS - self.runs,
                         output_of(&r)
                     ),
@@ -274,40 +930,269 @@ impl Checks {
             }
             first = format!("{}\n{how}; it ran first, as {why}\n\n", output_of(&r));
         }
-        // A perf check's metrics and what missed come back in its output (none of it kept).
-        let (r, waited) = if name == crate::perf::CHECK {
-            let (r, _) = crate::perf::run(
-                self.slots.as_ref(),
-                name,
-                command,
-                &self.dir,
-                RUN_TIMEOUT,
-                None,
-                None,
-                &mut count,
-            )
-            .await;
-            (r, None)
-        } else {
-            crate::evidence::run_check_in(
-                self.slots.as_ref(),
-                name,
-                command,
-                &self.dir,
-                RUN_TIMEOUT,
-                &mut count,
-            )
-            .await
+        let (r, waited) = match &asked {
+            // The tests a model names: how each went, then what the runs that failed printed.
+            Asked::Tests(named) => {
+                let ran = run_named(
+                    self.slots.as_ref(),
+                    &self.dir,
+                    &self.env,
+                    rust.as_ref(),
+                    named,
+                    &mut count,
+                )
+                .await;
+                return said(
+                    format!(
+                        "{first}{}; {} of {MAX_RUNS} runs left\n{}",
+                        ran.head(),
+                        MAX_RUNS - self.runs,
+                        ran.body()
+                    ),
+                    !ran.passed,
+                );
+            }
+            // As the runtime runs it after the model, from the commit the task started from.
+            Asked::Changed => {
+                let r = crate::changed_tests::run(
+                    &self.dir,
+                    self.offers.start(),
+                    RUN_TIMEOUT,
+                    &self.env,
+                    &mut count,
+                )
+                .await;
+                (r, None)
+            }
+            // A perf check's metrics and what missed come back in its output (none of it kept).
+            Asked::Check(name) if name == crate::perf::CHECK => {
+                let (r, _) = crate::perf::run(
+                    self.slots.as_ref(),
+                    name,
+                    &self.checks[name],
+                    &self.dir,
+                    RUN_TIMEOUT,
+                    None,
+                    None,
+                    &mut count,
+                )
+                .await;
+                (r, None)
+            }
+            Asked::Check(name) => {
+                crate::evidence::run_check_in(
+                    self.slots.as_ref(),
+                    name,
+                    &self.checks[name],
+                    &self.dir,
+                    RUN_TIMEOUT,
+                    &mut count,
+                )
+                .await
+            }
         };
         said(
             format!(
                 "{first}{}; {} of {MAX_RUNS} runs left\n\n{}",
-                how_it_went(name, &r, waited),
+                how_it_went(&r.name, &r, waited),
                 MAX_RUNS - self.runs,
                 output_of(&r)
             ),
             !r.passed,
         )
+    }
+}
+
+/// How the tests a call named went: what it says of each, in the order they were named, and
+/// what the runs that failed printed.
+struct NamedRun {
+    said: Vec<(String, String)>,
+    passed: bool,
+    runs: usize,
+    millis: u64,
+    waited: Option<Duration>,
+    failed_runs: Vec<String>,
+}
+
+impl NamedRun {
+    /// Whether every test passed, in how many runs and how long, and how long they waited for
+    /// check slots.
+    fn head(&self) -> String {
+        let runs = match self.runs {
+            1 => "1 run".to_owned(),
+            n => format!("{n} runs"),
+        };
+        let waited = self.waited.map_or_else(String::new, |d| {
+            format!(
+                "; waited {:.1} s for a check slot on this machine",
+                d.as_secs_f64()
+            )
+        });
+        format!(
+            "{TESTS} {} ({runs}, {:.1} s){waited}",
+            if self.passed { "passed" } else { "failed" },
+            self.millis as f64 / 1000.0
+        )
+    }
+
+    /// How each test went, then the end of what each failed run printed.
+    fn body(&self) -> String {
+        let mut text: String = self
+            .said
+            .iter()
+            .map(|(test, how)| format!("- `{test}`: {how}\n"))
+            .collect();
+        if !self.failed_runs.is_empty() {
+            text += "\n";
+            text += &crate::evidence::tail(&self.failed_runs.join("\n\n"), RUNS_KEPT);
+        }
+        text
+    }
+}
+
+/// Runs the tests `named` in the workspace `dir`, with the environment variables `env`, each
+/// run in a slot of `slots` and all of them in at most [`RUN_TIMEOUT`], their progress going
+/// to `progress`: the Rust tests by name in one run of the folder's test command `rust`, each
+/// by its exact name, each integration test file as its target with that command, and each
+/// Node.js test file with `node --test`. No shell reads a name: each is an argument.
+async fn run_named(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    rust: Option<&TestCommand>,
+    named: &[Named],
+    progress: &mut impl FnMut(CheckProgress),
+) -> NamedRun {
+    let deadline = std::time::Instant::now() + RUN_TIMEOUT;
+    // Each run: what it runs, the tests it runs (by their place in `named`), and whether it
+    // names them, so its output says how each went.
+    let mut runs: Vec<(Vec<String>, Vec<usize>, bool)> = Vec::new();
+    let by_name: Vec<usize> = (0..named.len())
+        .filter(|&i| matches!(named[i], Named::Rust(_)))
+        .collect();
+    if let Some(rust) = rust
+        && !by_name.is_empty()
+    {
+        let argv = rust.exact(by_name.iter().map(|&i| named[i].text()));
+        runs.push((argv, by_name, true));
+    }
+    for (i, test) in named.iter().enumerate() {
+        match (test, rust) {
+            (Named::Target { target, .. }, Some(rust)) => {
+                runs.push((rust.target(target), vec![i], false));
+            }
+            (Named::Node(path), _) => {
+                let argv = ["node", "--test", path].map(str::to_owned).to_vec();
+                runs.push((argv, vec![i], false));
+            }
+            _ => {}
+        }
+    }
+    let mut said = vec![String::from("didn't run"); named.len()];
+    let mut ran = NamedRun {
+        said: Vec::new(),
+        passed: false,
+        runs: 0,
+        millis: 0,
+        waited: None,
+        failed_runs: Vec::new(),
+    };
+    let mut stopped: Option<String> = None;
+    for (argv, tests, by_name) in &runs {
+        if let Some(why) = &stopped {
+            for &i in tests {
+                said[i] = format!("didn't run: {why}");
+            }
+            continue;
+        }
+        let command = argv.join(" ");
+        // All of its output as it came, in order: the end alone, which a check keeps, may
+        // have lost how a test went to what Cargo printed after it.
+        let (live, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let options = CheckOptions {
+            env: env.to_vec(),
+            live: Some(live),
+            program: Some(argv.clone()),
+            ..CheckOptions::default()
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (result, waited) = crate::evidence::run_check_options(
+            slots,
+            TESTS,
+            &command,
+            dir,
+            left.max(Duration::from_secs(1)),
+            &options,
+            &mut *progress,
+        )
+        .await;
+        let mut output = String::new();
+        while let Ok(chunk) = chunks.try_recv() {
+            output += &chunk;
+        }
+        if output.is_empty() {
+            output.clone_from(&result.output);
+        }
+        ran.runs += 1;
+        ran.millis += result.millis;
+        if let Some(waited) = waited {
+            ran.waited = Some(ran.waited.unwrap_or_default() + waited);
+        }
+        let outcomes = match rust {
+            Some(rust) if *by_name => rust.outcomes(&output),
+            _ => BTreeMap::new(),
+        };
+        for &i in tests {
+            said[i] = match (result.exit_code, outcomes.get(named[i].text())) {
+                (None, _) => format!("no result: {}", crate::runs::one_line(&result.output)),
+                (_, Some(Outcome::Passed)) => "passed".to_owned(),
+                (_, Some(Outcome::Failed)) => "failed".to_owned(),
+                (_, Some(Outcome::Ignored)) => "ignored, so not run".to_owned(),
+                (_, None) if !by_name => if result.passed { "passed" } else { "failed" }.to_owned(),
+                (_, None) if result.passed || !outcomes.is_empty() => {
+                    "not found: no test has this name".to_owned()
+                }
+                (_, None) => "didn't run: its run failed before it ran tests".to_owned(),
+            };
+        }
+        if !result.passed {
+            ran.failed_runs
+                .push(format!("$ {command}\n{}", why_it_failed(&output)));
+        }
+        stopped = result.stop_reason();
+    }
+    ran.passed = said.iter().all(|how| how == "passed");
+    ran.said = named
+        .iter()
+        .map(|test| test.text().to_owned())
+        .zip(said)
+        .collect();
+    ran
+}
+
+/// What the answer shows of a failed test run's `output` (all of it, in order): the failures
+/// the test harness lists, from its `failures:` to its `test result:` line, when it lists any
+/// (the output of the test binaries that ran nothing would push them out of its end), else its
+/// end; secrets redacted.
+fn why_it_failed(output: &str) -> String {
+    let mut failures = Vec::new();
+    let mut listing = false;
+    for line in output.lines() {
+        listing |= line.trim_end() == "failures:";
+        if listing {
+            failures.push(line);
+            listing = !line.starts_with("test result: ");
+        }
+    }
+    let shown = if failures.is_empty() {
+        output.to_owned()
+    } else {
+        failures.join("\n")
+    };
+    let shown = crate::redact::redact(&shown).0;
+    match shown.trim_end() {
+        "" => "(no output)".to_owned(),
+        shown => crate::evidence::tail(shown, RUN_KEPT),
     }
 }
 
@@ -341,16 +1226,23 @@ fn output_of(r: &CheckResult) -> String {
 }
 
 /// Serves `checks` over stdin and stdout, a JSON-RPC message per line, until stdin closes
-/// (`proofkin task-checks`). In a step checked with `deps`, `deps` is what the workspace's
-/// manifests were when it last ran ([`Checks::with_deps`]).
+/// (`proofkin task-checks`), and what `offers` says besides. In a step checked with `deps`,
+/// `deps` is what the workspace's manifests were when it last ran ([`Checks::with_deps`]).
+/// With `runs_file`, its runs count with those of the task's earlier model runs
+/// ([`TaskRuns`]).
 pub async fn serve(
     dir: PathBuf,
     checks: BTreeMap<String, String>,
     deps: Option<String>,
+    offers: Offers,
+    runs_file: Option<PathBuf>,
 ) -> Result<()> {
-    let mut server = Checks::new(dir, checks);
+    let mut server = Checks::new(dir, checks).with_offers(offers);
     if let Some(manifests) = deps {
         server = server.with_deps(manifests);
+    }
+    if let Some(path) = runs_file {
+        server = server.counting_in(path);
     }
     serve_on(tokio::io::stdin(), tokio::io::stdout(), server).await
 }
@@ -713,6 +1605,7 @@ mod tests {
             Path::new("/work/tree"),
             &[("test".into(), "cargo test".into())],
             None,
+            &Offers::default(),
         )
         .unwrap();
         assert_eq!(server.command.as_deref(), Some("/opt/proofkin"));
@@ -914,7 +1807,14 @@ mod tests {
         let root = dir.path();
         let program = Path::new("/opt/proofkin");
         let started = manifests(root).await;
-        let mut with_deps = server(program, root, &[], Some(started.as_str())).unwrap();
+        let mut with_deps = server(
+            program,
+            root,
+            &[],
+            Some(started.as_str()),
+            &Offers::default(),
+        )
+        .unwrap();
         let told = |server: &McpServer| server.args[server.args.len() - 2..].to_vec();
         assert_eq!(told(&with_deps), [DEPS_ARG, started.as_str()]);
         depend_on(root, "added");
@@ -923,9 +1823,667 @@ mod tests {
         assert_ne!(now, started);
         assert_eq!(told(&with_deps), [DEPS_ARG, now.as_str()]);
         // A server for a step without deps stays as it is.
-        let mut without = server(program, root, &[], None).unwrap();
+        let mut without = server(program, root, &[], None, &Offers::default()).unwrap();
         let args = without.args.clone();
         deps_passed(&mut without, root).await;
         assert_eq!(without.args, args);
+    }
+
+    /// Calls the tool with `arguments`; its result.
+    async fn call_with(server: &mut Checks, arguments: Value) -> Value {
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": TOOL, "arguments": arguments } });
+        server.handle(&message).await.unwrap()["result"].clone()
+    }
+
+    /// The tool the server lists.
+    async fn listed(server: &mut Checks) -> Value {
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        server.handle(&list).await.unwrap()["result"]["tools"][0].clone()
+    }
+
+    /// Writes each (path, text) in `dir`, with the folders they need.
+    fn write_files(dir: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// What a task with full access in folder `dir` is offered: check changed from `commit`,
+    /// and tests its model names, Rust ones with `test_command`.
+    fn offered(dir: &Path, commit: &str, test_command: Option<&str>) -> Offers {
+        Offers {
+            changed_from: Some(commit.to_owned()),
+            changed_repo: Some(dir.to_path_buf()),
+            changed_root: Some(dir.join("checkouts")),
+            named_tests: true,
+            test_command: test_command.map(str::to_owned),
+            ..Offers::default()
+        }
+    }
+
+    /// Issue #1768: a worker starts the server with what it offers a task with full access,
+    /// which the server reads back from its arguments as `proofkin task-checks` does, and tells
+    /// it when the task's work moves onto a newer commit. Without the commit the task started
+    /// from, it offers named tests alone.
+    #[test]
+    fn a_worker_starts_it_with_what_it_offers_and_tells_it_of_a_newer_commit() {
+        #[derive(clap::Parser)]
+        struct TaskChecks {
+            #[arg(long)]
+            dir: PathBuf,
+            #[arg(long = "check")]
+            checks: Vec<String>,
+            #[arg(long)]
+            deps: Option<String>,
+            #[command(flatten)]
+            offers: Offers,
+        }
+        let read = |server: &McpServer| {
+            let parsed = <TaskChecks as clap::Parser>::try_parse_from(&server.args).unwrap();
+            assert_eq!(parsed.dir, Path::new("/work/tree"));
+            assert!(parsed.deps.is_none());
+            (parsed.checks, parsed.offers)
+        };
+        let folder = BTreeMap::from([
+            ("lint".to_owned(), "cargo clippy".to_owned()),
+            ("test".to_owned(), "cargo test --locked".to_owned()),
+        ]);
+        let (repo, root) = (Path::new("/repos/app"), Path::new("/work/app"));
+        let offers = Offers::full_access(Some(("abc123", Path::new("sub/"))), repo, root, &folder);
+        assert_eq!(
+            offers,
+            Offers {
+                changed_from: Some("abc123".into()),
+                changed_prefix: Some("sub/".into()),
+                changed_repo: Some(repo.into()),
+                changed_root: Some(root.into()),
+                named_tests: true,
+                test_command: Some("cargo test --locked".into()),
+            }
+        );
+        let program = Path::new("/opt/proofkin");
+        let lint = [("lint".to_owned(), "cargo clippy".to_owned())];
+        let mut started = server(program, Path::new("/work/tree"), &lint, None, &offers).unwrap();
+        assert_eq!(
+            read(&started),
+            (vec!["lint=cargo clippy".to_owned()], offers.clone())
+        );
+        moved_to(&mut started, "def456");
+        let moved = Offers {
+            changed_from: Some("def456".into()),
+            ..offers
+        };
+        assert_eq!(read(&started).1, moved);
+
+        let offers = Offers::full_access(None, repo, root, &BTreeMap::new());
+        assert_eq!(
+            offers,
+            Offers {
+                named_tests: true,
+                ..Offers::default()
+            }
+        );
+        let mut started = server(program, Path::new("/work/tree"), &[], None, &offers).unwrap();
+        let args = started.args.clone();
+        moved_to(&mut started, "def456");
+        assert_eq!(started.args, args);
+        assert_eq!(read(&started), (Vec::new(), offers));
+    }
+
+    /// Issue #1768: where the task has full access, the tool lists check changed beside the
+    /// step's checks, and runs of tests the model names (at most 20 a call), saying what each
+    /// runs, that it runs outside the model's sandbox, which blocks loopback, and its budget of
+    /// calls. Without a folder test command it can filter exactly, it says it runs no Rust
+    /// tests by name, and refuses one. A step's tool without them lists its checks alone.
+    #[tokio::test]
+    async fn the_tool_lists_check_changed_and_named_test_runs_where_the_folder_can_run_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("tests/api.rs", "")]);
+        let offers = offered(dir.path(), "abc123", Some("cargo test --locked"));
+        let mut server = checks(dir.path()).with_offers(offers);
+        let tool = listed(&mut server).await;
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["name"]["enum"],
+            json!(["changed", "lint", "test"])
+        );
+        let tests = &schema["properties"]["tests"];
+        assert_eq!(tests["type"], "array", "{schema}");
+        assert_eq!(tests["items"]["type"], "string", "{schema}");
+        assert_eq!(tests["minItems"], 1, "{schema}");
+        assert_eq!(tests["maxItems"], MAX_TESTS, "{schema}");
+        assert!(schema.get("required").is_none(), "{schema}");
+        let told = tool["description"].as_str().unwrap();
+        for part in [
+            "this step is checked with (lint, test)",
+            "Check changed runs the Rust tests your change adds or edits",
+            "give tests (at most 20)",
+            "Rust tests by their full names as the test harness prints them",
+            "tests/NAME.rs files, each as its whole test target",
+            "Node.js test files under tests/ (.test.cjs, .test.mjs), each with node --test",
+            "outside your sandbox, which blocks loopback and other network access",
+            "Each call is one run: at most 10 in this task",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+
+        let offers = offered(dir.path(), "abc123", None);
+        let mut node_only = checks(dir.path()).with_offers(offers);
+        let told = description(&mut node_only).await;
+        assert!(
+            told.contains(
+                "give tests (at most 20) to run: Node.js test files under tests/ (.test.cjs, \
+                 .test.mjs), each with node --test. It says how each test went."
+            ) && told.contains(
+                "It runs no Rust tests by name here: the folder has no cargo test or cargo \
+                 nextest run check with options only, which it could filter exactly."
+            ) && !told.contains("Rust tests by their full names"),
+            "{told}"
+        );
+        for test in ["shares::tests::keeps_ci_checks", "tests/api.rs"] {
+            let refused = call_with(&mut node_only, json!({ "tests": [test] })).await;
+            assert_eq!(refused["isError"], true, "{refused}");
+            assert!(
+                text_of(&refused).contains("is a Rust test, and the tool runs none here"),
+                "{refused}"
+            );
+        }
+
+        let mut plain = checks(dir.path());
+        let tool = listed(&mut plain).await;
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["name"]["enum"],
+            json!(["lint", "test"])
+        );
+        assert!(schema["properties"].get("tests").is_none(), "{schema}");
+        assert_eq!(schema["required"], json!(["name"]));
+        let told = tool["description"].as_str().unwrap();
+        assert!(
+            !told.contains("changed") && !told.contains("loopback"),
+            "{told}"
+        );
+        let refused = call(&mut plain, "changed").await;
+        assert_eq!(
+            text_of(&refused),
+            "there is no check \"changed\"; this step's checks are: lint, test"
+        );
+        let refused = call_with(&mut plain, json!({ "tests": ["tests::a"] })).await;
+        assert_eq!(
+            text_of(&refused),
+            "this tool runs only these checks: lint, test"
+        );
+    }
+
+    /// Issue #1768: named Rust tests run with the folder's test command: its check `test`, else
+    /// the first by name, that runs cargo test or cargo nextest run with options only, so that
+    /// the tool's exact filter is the only one. Each name runs exactly, every one even after
+    /// one fails, and a tests/NAME.rs file runs as its whole target; nextest's status lines
+    /// say how each test went.
+    #[test]
+    fn named_rust_tests_run_with_the_folders_test_command_and_an_exact_filter() {
+        let folder = |checks: &[(&str, &str)]| -> BTreeMap<String, String> {
+            checks
+                .iter()
+                .map(|(name, command)| ((*name).to_owned(), (*command).to_owned()))
+                .collect()
+        };
+        let doc = folder(&[("doc", "cargo test --doc"), ("test", "cargo test --locked")]);
+        assert_eq!(test_command(&doc), Some("cargo test --locked"));
+        let suite = folder(&[
+            ("lint", "cargo clippy"),
+            ("suite", "cargo nextest run --locked"),
+        ]);
+        assert_eq!(test_command(&suite), Some("cargo nextest run --locked"));
+        for command in [
+            "cargo test --locked -- --test-threads=1",
+            "cargo test shares",
+            "cargo test -p proofkin",
+            "cargo test --locked && echo done",
+            "cargo test --locked > test.log",
+            "RUST_LOG=debug cargo test",
+            "cargo test --features \"a b\"",
+            "cargo build --locked",
+            "npm test",
+        ] {
+            assert_eq!(
+                test_command(&folder(&[("test", command)])),
+                None,
+                "{command}"
+            );
+        }
+
+        let cargo = TestCommand::parse("cargo test --locked").unwrap();
+        assert_eq!(
+            cargo.exact(["a::tests::b", "c"]),
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--no-fail-fast",
+                "--",
+                "--exact",
+                "a::tests::b",
+                "c"
+            ]
+        );
+        assert_eq!(
+            cargo.target("api"),
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--no-fail-fast",
+                "--test",
+                "api"
+            ]
+        );
+        let nextest = TestCommand::parse("cargo nextest run --no-fail-fast").unwrap();
+        assert_eq!(
+            nextest.exact(["a::b"]),
+            [
+                "cargo",
+                "nextest",
+                "run",
+                "--no-fail-fast",
+                "--",
+                "--exact",
+                "a::b"
+            ]
+        );
+        // Quiet, the test harness would print a dot for each test, not how it went.
+        for quiet in ["cargo test -q --locked", "cargo test --quiet --locked"] {
+            let command = TestCommand::parse(quiet).unwrap();
+            assert_eq!(
+                command.exact(["a"]),
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "--no-fail-fast",
+                    "--",
+                    "--exact",
+                    "a"
+                ],
+                "{quiet}"
+            );
+        }
+        let output = concat!(
+            "    Starting 3 tests across 2 binaries (9 tests skipped)\n",
+            "        PASS [   0.004s] fixture tests::passes\n",
+            "        FAIL [   0.006s] fixture tests::fails\n",
+            "--- STDOUT:              fixture tests::fails ---\n",
+            "     SIGSEGV [   0.010s] fixture::api crashes\n",
+            "------------\n",
+            "     Summary [   0.011s] 3 tests run: 1 passed, 2 failed, 9 skipped\n",
+            "        FAIL [   0.006s] fixture tests::fails\n",
+        );
+        let found = nextest.outcomes(output);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found["tests::passes"], Outcome::Passed);
+        assert_eq!(found["tests::fails"], Outcome::Failed);
+        assert_eq!(found["crashes"], Outcome::Failed);
+    }
+
+    /// Issue #1768: what a call names is checked before anything runs. A Rust test is named by
+    /// its full name, a test file by its path under tests/ with /: a Node.js test file, or a
+    /// file of an integration test target, which runs as its target. A name with shell
+    /// characters or spaces, an option, a path outside tests/ (absolute, with `..` or a
+    /// backslash), a file that isn't there, no names or more than 20 are refused, saying why,
+    /// and nothing runs: no run is counted, and no shell made a file.
+    #[tokio::test]
+    async fn named_tests_with_shell_characters_spaces_or_paths_outside_tests_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [
+            "tests/app.test.cjs",
+            "tests/app.test.mjs",
+            "tests/api.rs",
+            "tests/cli/main.rs",
+            "tests/cli/args.rs",
+            "tests/common/mod.rs",
+            "src/lib.rs",
+            "app.test.cjs",
+        ];
+        write_files(root, &files.map(|path| (path, "")));
+        let rust = |name: &str| Ok(Named::Rust(name.to_owned()));
+        let node = |path: &str| Ok(Named::Node(path.to_owned()));
+        let target = |path: &str, target: &str| {
+            Ok(Named::Target {
+                path: path.to_owned(),
+                target: target.to_owned(),
+            })
+        };
+        for (item, named) in [
+            (
+                "shares::tests::keeps_ci_checks",
+                rust("shares::tests::keeps_ci_checks"),
+            ),
+            ("my-crate::tests::a_1", rust("my-crate::tests::a_1")),
+            ("tests/app.test.cjs", node("tests/app.test.cjs")),
+            ("tests/app.test.mjs", node("tests/app.test.mjs")),
+            ("tests/api.rs", target("tests/api.rs", "api")),
+            ("tests/cli/main.rs", target("tests/cli/main.rs", "cli")),
+            ("tests/cli/args.rs", target("tests/cli/args.rs", "cli")),
+        ] {
+            assert_eq!(named_test(root, item), named, "{item}");
+        }
+
+        let offers = Offers {
+            named_tests: true,
+            test_command: Some("cargo test --locked".to_owned()),
+            ..Offers::default()
+        };
+        let mut server = Checks::new(root.to_path_buf(), BTreeMap::new()).with_offers(offers);
+        let long = "a".repeat(MAX_NAME + 1);
+        for (tests, why) in [
+            (json!(["tests::a b"]), "\"tests::a b\" has a space."),
+            (json!(["tests::a;reboot"]), "has ';'"),
+            (json!(["tests::a&&reboot"]), "has '&'"),
+            (json!(["tests::a|reboot"]), "has '|'"),
+            (json!(["tests::a>pwned"]), "has '>'"),
+            (json!(["$(reboot)"]), "has '$'"),
+            (json!(["`reboot`"]), "has '`'"),
+            (json!(["%PATH%"]), "has '%'"),
+            (
+                json!(["tests:a"]),
+                "is neither a test's full name nor a test file's path",
+            ),
+            (
+                json!(["tests/app.test.cjs:x.test.cjs"]),
+                "is neither a test's full name nor a test file's path",
+            ),
+            (
+                json!(["tests/--release.rs"]),
+                "has a part starting with -, as an option does",
+            ),
+            (
+                json!(["--logfile=pwned"]),
+                "starts with -, as an option does",
+            ),
+            (json!(["tests/../src/lib.rs"]), "has a `..` segment"),
+            (json!(["src/lib.rs"]), "isn't a path under tests/"),
+            (json!(["app.test.cjs"]), "isn't a path under tests/"),
+            (json!(["/etc/passwd"]), "is an absolute path"),
+            (json!(["C:/tests/app.test.cjs"]), "is an absolute path"),
+            (json!(["tests\\app.test.cjs"]), "has a backslash"),
+            (
+                json!(["tests/app.test.js"]),
+                "isn't a .test.cjs, .test.mjs or .rs file",
+            ),
+            (
+                json!(["tests/missing.test.cjs"]),
+                "isn't a file under tests/ in your workspace",
+            ),
+            (json!(["tests/common/mod.rs"]), "is in no test target"),
+            (json!([long]), "is longer than 256 characters"),
+            (json!(["tests::passes", "tests::a b"]), "has a space"),
+            (json!([]), "name at least one test"),
+            (
+                json!(std::iter::repeat_n("tests::a", MAX_TESTS + 1).collect::<Vec<_>>()),
+                "a call may name at most 20 tests, and this one names 21",
+            ),
+            (json!("tests::a"), "tests must be a list of tests"),
+            (json!([7]), "each test must be a name or a path, as text"),
+        ] {
+            let refused = call_with(&mut server, json!({ "tests": tests })).await;
+            let text = text_of(&refused);
+            assert_eq!(refused["isError"], true, "{tests}: {text}");
+            assert!(
+                text.starts_with("refused, nothing ran: ") && text.contains(why),
+                "{tests}: {text}"
+            );
+        }
+        let both = call_with(
+            &mut server,
+            json!({ "name": "test", "tests": ["tests::a"] }),
+        )
+        .await;
+        assert_eq!(
+            text_of(&both),
+            "refused, nothing ran: give a check's name or tests, not both"
+        );
+        let neither = call_with(&mut server, json!({})).await;
+        assert_eq!(
+            text_of(&neither),
+            "refused, nothing ran: give a check's name, or tests to run"
+        );
+        assert_eq!(server.runs, 0);
+        assert!(!root.join("pwned").exists());
+    }
+
+    const FIXTURE_MANIFEST: &str =
+        "[package]\nname = \"named-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    /// A library with a unit test that passes.
+    const FIXTURE_LIB: &str = "pub fn answer() -> u32 {\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    \
+                               #[test]\n    fn passes() {\n        assert_eq!(super::answer(), 42);\n    \
+                               }\n}\n";
+    /// The unit test that fails, added to [`FIXTURE_LIB`].
+    const FAILING_TEST: &str = "\n    #[test]\n    fn fails() {\n        \
+                                assert_eq!(super::answer(), 41, \"the answer is off\");\n    }\n}\n";
+    const FIXTURE_API: &str =
+        "#[test]\nfn answers() {\n    assert_eq!(named_fixture::answer(), 42);\n}\n";
+    const NODE_PASSES: &str = "const test = require('node:test');\nconst assert = require('node:assert');\n\
+                               test('adds', () => assert.strictEqual(1 + 1, 2));\n";
+    const NODE_FAILS: &str = "const test = require('node:test');\nconst assert = require('node:assert');\n\
+                              test('breaks', () => assert.strictEqual(1 + 1, 3, 'the sum is off'));\n";
+
+    /// [`FIXTURE_LIB`] with [`FAILING_TEST`] added to its tests.
+    fn with_failing_test() -> String {
+        format!("{}{FAILING_TEST}", FIXTURE_LIB.strip_suffix("}\n").unwrap())
+    }
+
+    /// A Rust package that builds offline, with a unit test that passes and one that fails and
+    /// an integration test file, and Node.js test files, one that passes and one that fails; a
+    /// folder Cargo builds it in, apart from the one this test runs from (whose build lock
+    /// Cargo may hold).
+    fn named_tests_workspace() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (dir, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lib = with_failing_test();
+        write_files(
+            dir.path(),
+            &[
+                (".cargo/config.toml", "[net]\noffline = true\n"),
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", &lib),
+                ("tests/api.rs", FIXTURE_API),
+                ("tests/app.test.cjs", NODE_PASSES),
+                ("tests/broken.test.cjs", NODE_FAILS),
+            ],
+        );
+        (dir, target)
+    }
+
+    /// The environment that has Cargo build in `target`.
+    fn cargo_target(target: &Path) -> Vec<(String, String)> {
+        let target = target.to_string_lossy().into_owned();
+        vec![("CARGO_TARGET_DIR".to_owned(), target)]
+    }
+
+    /// Issue #1768: the tests a model names run and the answer says how each went: a Rust test
+    /// by its full name with the folder's test command and an exact filter, a tests/NAME.rs
+    /// file as its target, and a Node.js test file with node --test. A call passes only when
+    /// each test passes: one that fails, or a name no test has, fails it, and the answer shows
+    /// what the failed runs printed.
+    #[tokio::test]
+    async fn named_rust_tests_and_node_test_files_run_and_say_how_each_went() {
+        let (dir, target) = named_tests_workspace();
+        let offers = Offers {
+            named_tests: true,
+            test_command: Some("cargo test".to_owned()),
+            ..Offers::default()
+        };
+        let mut server = Checks::new(dir.path().to_path_buf(), BTreeMap::new()).with_offers(offers);
+        server.env = cargo_target(target.path());
+
+        let tests = ["tests::passes", "tests/api.rs", "tests/app.test.cjs"];
+        let passed = call_with(&mut server, json!({ "tests": tests })).await;
+        let text = text_of(&passed);
+        assert_eq!(passed["isError"], false, "{text}");
+        assert!(
+            text.starts_with("tests passed (3 runs, ") && text.contains("; 9 of 10 runs left\n"),
+            "{text}"
+        );
+        for test in tests {
+            assert!(
+                text.contains(&format!("\n- `{test}`: passed\n")),
+                "{test}: {text}"
+            );
+        }
+
+        let tests = [
+            "tests::fails",
+            "tests::passes",
+            "tests::missing",
+            "tests/broken.test.cjs",
+        ];
+        let failed = call_with(&mut server, json!({ "tests": tests })).await;
+        let text = text_of(&failed);
+        assert_eq!(failed["isError"], true, "{text}");
+        assert!(
+            text.starts_with("tests failed (2 runs, ") && text.contains("; 8 of 10 runs left\n"),
+            "{text}"
+        );
+        for said in [
+            "\n- `tests::fails`: failed\n",
+            "\n- `tests::passes`: passed\n",
+            "\n- `tests::missing`: not found: no test has this name\n",
+            "\n- `tests/broken.test.cjs`: failed\n",
+            "\n$ cargo test --no-fail-fast -- --exact tests::fails tests::passes tests::missing\n",
+            "the answer is off",
+            "\n$ node --test tests/broken.test.cjs\n",
+            "the sum is off",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+    }
+
+    /// Issue #1768: check changed runs through the tool on the workspace as it is now, as the
+    /// runtime runs it after the model, from the commit the task started from: a test the
+    /// change adds that fails fails it, naming the test.
+    #[tokio::test]
+    async fn check_changed_runs_through_the_tool_on_the_workspace_as_it_is_now() {
+        let (repo, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        write_files(
+            dir,
+            &[
+                (".cargo/config.toml", "[net]\noffline = true\n"),
+                (".gitignore", "/target\nCargo.lock\n"),
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", FIXTURE_LIB),
+            ],
+        );
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "git {args:?}: {err}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "start"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        // The model's work so far adds a test that fails.
+        std::fs::write(dir.join("src/lib.rs"), with_failing_test()).unwrap();
+
+        let mut server =
+            Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offered(dir, &base, None));
+        server.env = cargo_target(target.path());
+        let failed = call(&mut server, "changed").await;
+        let text = text_of(&failed);
+        assert_eq!(failed["isError"], true, "{text}");
+        assert!(
+            text.starts_with("check changed failed (exit code 1, ")
+                && text.contains("; 9 of 10 runs left\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("Failed: `tests::fails`."), "{text}");
+    }
+
+    /// Issue #1768: every call counts against the task's budget of runs, named tests and check
+    /// changed too, and once it is used up the tool refuses each of them with a message.
+    #[tokio::test]
+    async fn the_budget_of_calls_stops_named_tests_and_check_changed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("tests/app.test.cjs", NODE_PASSES)]);
+        let mut server = checks(dir.path()).with_offers(offered(dir.path(), "abc123", None));
+        for _ in 1..MAX_RUNS {
+            call(&mut server, "test").await;
+        }
+        let tests = json!({ "tests": ["tests/app.test.cjs"] });
+        let last = call_with(&mut server, tests.clone()).await;
+        assert!(text_of(&last).contains("; 0 of 10 runs left\n"), "{last}");
+        for arguments in [
+            tests,
+            json!({ "name": "changed" }),
+            json!({ "name": "test" }),
+        ] {
+            let spent = call_with(&mut server, arguments).await;
+            assert_eq!(spent["isError"], true, "{spent}");
+            assert!(
+                text_of(&spent).starts_with(
+                    "you ran checks 10 times already, the most a task may: finish your work"
+                ),
+                "{spent}"
+            );
+        }
+        assert_eq!(server.runs, MAX_RUNS);
+    }
+
+    /// Issue #1768: the budget the tool states is the task's, not each model run's. A worker
+    /// has the server count its runs in a file of the task's ([`TaskRuns`]), so the server a
+    /// later model run of the task starts (its next attempt) has only the runs the earlier ones
+    /// left; a refused call isn't one. Another task counts its own, and a task's file goes when
+    /// the task ends.
+    #[tokio::test]
+    async fn the_budget_of_runs_is_the_tasks_across_its_model_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("task-checks");
+        let runs = TaskRuns::in_folder(&folder).unwrap();
+        let test = [("test".to_owned(), "echo all good".to_owned())];
+        let program = Path::new("/opt/proofkin");
+        let mut started = server(program, dir.path(), &test, None, &Offers::default()).unwrap();
+        runs.count_in(&mut started).unwrap();
+        let told = &started.args[started.args.len() - 2..];
+        assert_eq!(told[0], RUNS_FILE_ARG);
+        let path = PathBuf::from(&told[1]);
+        assert!(path.starts_with(&folder), "{}", path.display());
+
+        let mut first = checks(dir.path()).counting_in(path.clone());
+        for _ in 0..6 {
+            call(&mut first, "test").await;
+        }
+        call(&mut first, "deploy").await;
+        drop(first);
+        let mut next = checks(dir.path()).counting_in(path.clone());
+        let text = text_of(&call(&mut next, "test").await).to_owned();
+        assert!(text.contains("; 3 of 10 runs left\n\n"), "{text}");
+        for _ in 0..3 {
+            call(&mut next, "test").await;
+        }
+        let spent = call(&mut next, "test").await;
+        assert!(
+            text_of(&spent).starts_with("you ran checks 10 times already"),
+            "{spent}"
+        );
+
+        let other = TaskRuns::in_folder(&folder).unwrap();
+        let mut theirs = checks(dir.path()).counting_in(other.0.clone());
+        let text = text_of(&call(&mut theirs, "test").await).to_owned();
+        assert!(text.contains("; 9 of 10 runs left\n\n"), "{text}");
+        assert!(path.is_file());
+        drop(runs);
+        assert!(!path.exists());
     }
 }

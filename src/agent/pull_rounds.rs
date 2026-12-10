@@ -666,6 +666,124 @@ fn failing_tests(log: &str) -> FailingTests {
     found
 }
 
+/// The tests CI's `log` says failed, as the checks tool takes them: Rust tests by their full
+/// names, from cargo test's `test NAME ... FAILED` and nextest's status lines
+/// (`FAIL [   0.004s] crate NAME`), and Node.js test files, from node --test's
+/// `not ok N - FILE`, `✖ FILE` and `test at FILE:LINE:COLUMN` (a path from CI's checkout as
+/// each path under a `tests/` in it). They come from CI: [`failed_tests_guidance`] keeps only
+/// those the tool would run.
+fn ci_failed_test_names(log: &str) -> Vec<String> {
+    let node_file = |file: &str| file.ends_with(".test.cjs") || file.ends_with(".test.mjs");
+    // A path in CI's checkout, from where each `tests/` in it starts.
+    let under_tests = |path: &str| -> Vec<String> {
+        let path = path.replace('\\', "/");
+        let mut found: Vec<String> = path
+            .match_indices("/tests/")
+            .map(|(at, _)| path[at + 1..].to_owned())
+            .collect();
+        if path.starts_with("tests/") {
+            found.insert(0, path);
+        }
+        found
+    };
+    // nextest's status, before the run's time in brackets: one of a test that didn't pass.
+    let nextest_failed = |status: &str| {
+        matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL")
+            || status.len() > 3
+                && status.starts_with("SIG")
+                && status.chars().all(|c| c.is_ascii_uppercase())
+    };
+    let mut found: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    };
+    for line in log.lines() {
+        let line = strip_ansi(line);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for (i, word) in words.iter().enumerate() {
+            let next = |n: usize| words.get(i + n).copied().unwrap_or("");
+            match *word {
+                "test" if next(2) == "..." && next(3) == "FAILED" => add(next(1).to_owned()),
+                "test" if next(1) == "at" => {
+                    // FILE:LINE:COLUMN
+                    let mut parts = next(2).rsplitn(3, ':');
+                    let (column, row, file) = (parts.next(), parts.next(), parts.next());
+                    let numbers = [column, row]
+                        .iter()
+                        .all(|n| n.is_some_and(|n| n.parse::<u32>().is_ok()));
+                    if let Some(file) = file.filter(|file| numbers && node_file(file)) {
+                        under_tests(file).into_iter().for_each(&mut add);
+                    }
+                }
+                "not" if next(1) == "ok" && next(3) == "-" && node_file(next(4)) => {
+                    under_tests(next(4)).into_iter().for_each(&mut add);
+                }
+                "✖" if node_file(next(1)) => under_tests(next(1)).into_iter().for_each(&mut add),
+                status
+                    if nextest_failed(status)
+                        && next(1).starts_with('[')
+                        && (next(1).ends_with("s]") || next(2).ends_with("s]")) =>
+                {
+                    if let Some(name) = words.last() {
+                        add((*name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// What a CI fix's model is told of the tests CI's `log` says failed
+/// ([`ci_failed_test_names`]): those its checks tool runs, with what it `offers`, in the
+/// worktree `dir` ([`crate::checks_mcp::runs_named`]), the first as many as one call runs, by
+/// name, to run through the tool outside its sandbox, which blocks loopback (#1768). None when
+/// the tool runs none of them.
+fn failed_tests_guidance(
+    log: &str,
+    dir: &Path,
+    offers: &crate::checks_mcp::Offers,
+) -> Option<String> {
+    use crate::checks_mcp::{MAX_TESTS, TOOL, runs_named};
+
+    let names: Vec<String> = ci_failed_test_names(log)
+        .into_iter()
+        .filter(|name| runs_named(dir, offers, name))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let listed = names.len().min(MAX_TESTS);
+    let more = if names.len() > listed {
+        format!(" (the first {listed} of {})", names.len())
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "CI's log names these failed tests{more}: {}. Run them through the `{TOOL}` tool, \
+         giving their names as its tests (at most {MAX_TESTS} a call): it runs them outside your \
+         sandbox, which blocks loopback and other network access, as CI ran them.",
+        conflicts_named(&names[..listed])
+    ))
+}
+
+/// A CI fix's check `guidance`, with what its model is told of the tests CI's `log` says
+/// failed that its checks tool runs ([`failed_tests_guidance`]).
+fn ci_fix_guidance(
+    guidance: &str,
+    log: &str,
+    dir: &Path,
+    offers: &crate::checks_mcp::Offers,
+) -> String {
+    match failed_tests_guidance(log, dir, offers) {
+        Some(tests) => format!("{guidance}\n{tests}"),
+        None => guidance.to_owned(),
+    }
+}
+
 fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -2222,6 +2340,30 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let mut ctx = TaskContext::new(access, &wt.path);
         ctx.sessions = self.task_sessions(id, task_id);
+        // A CI fix's model may run the round's checks, and the tests CI's log names, through the
+        // checks tool while it works, outside its sandbox, which blocks loopback (#1768): only
+        // the round's checks after it count.
+        let mut offers = crate::checks_mcp::Offers::default();
+        // Kept until the round ends, which removes it: the tool's runs count across its
+        // attempts, so the budget it states is the round's.
+        let mut round_runs = None;
+        if let (PullTask::Ci(..), Some(program)) = (&work, &self.task_checks)
+            && access >= Access::Full
+            && provider != Provider::Codex
+        {
+            offers =
+                crate::checks_mcp::Offers::full_access(None, &wt.path, &wt.path, &share.checks);
+            let commands: Vec<(String, String)> = checks
+                .iter()
+                .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
+                .collect();
+            let mut server =
+                crate::checks_mcp::server(program, &wt.path, &commands, None, &offers)?;
+            round_runs
+                .insert(crate::checks_mcp::TaskRuns::new()?)
+                .count_in(&mut server)?;
+            ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+        }
         // Tests added late must be named in a claim too, or the pull request's claims gate fails.
         let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
             && checks.iter().any(|(name, command)| {
@@ -2276,7 +2418,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .await
                     .context("saving CI's log and artifacts for the model")?;
                 (
-                    check.prompt(log, &saved, &guidance),
+                    check.prompt(
+                        log,
+                        &saved,
+                        &ci_fix_guidance(&guidance, &log.text, &wt.path, &offers),
+                    ),
                     failed_check.as_str(),
                     "CI fix",
                 )
@@ -2962,6 +3108,121 @@ mod tests {
             failing_tests_check("test a::b ... FAILED", &bare, true).as_deref(),
             Some("cargo test -- a::b")
         );
+    }
+
+    /// A worktree with Node.js test files `tests/menu.test.cjs` and `tests/ui/plan.test.mjs`,
+    /// and what the checks tool offers a CI fix's model there, with the folder's `cargo test`.
+    fn ci_fix_tool() -> (tempfile::TempDir, crate::checks_mcp::Offers) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests/ui")).unwrap();
+        std::fs::write(dir.path().join("tests/menu.test.cjs"), "").unwrap();
+        std::fs::write(dir.path().join("tests/ui/plan.test.mjs"), "").unwrap();
+        let checks = BTreeMap::from([("test".to_owned(), "cargo test --locked".to_owned())]);
+        let offers = crate::checks_mcp::Offers::full_access(None, dir.path(), dir.path(), &checks);
+        (dir, offers)
+    }
+
+    /// The line of a CI fix's `prompt` that names the failed tests to run through the tool.
+    fn tests_line(prompt: &str) -> &str {
+        prompt
+            .lines()
+            .find(|line| line.starts_with("CI's log names these failed tests"))
+            .unwrap_or_else(|| panic!("no failed tests named: {prompt}"))
+    }
+
+    /// Issue #1768: a CI fix's prompt names the tests CI's log says failed, Rust tests from
+    /// cargo test's and nextest's output and Node.js test files from node --test's (a path in
+    /// CI's checkout as the file under tests/ in the worktree), at most the 20 one call of the
+    /// checks tool runs, and says to run them through that tool, outside the sandbox that
+    /// blocks loopback.
+    #[test]
+    fn a_ci_fix_prompt_names_the_failed_rust_and_node_tests_to_run_through_the_checks_tool() {
+        let (dir, offers) = ci_fix_tool();
+        let log = concat!(
+            "2026-05-01T10:00:00.0Z test shares::tests::keeps_ci_checks ... FAILED\n",
+            "test plan::tests::fine ... ok\n",
+            "        FAIL [   0.004s] proofkin::agents a_step_fails\n",
+            "\u{1b}[31m     SIGSEGV [   1.204s]\u{1b}[0m proofkin ui::tests::crashes\n",
+            "        PASS [   0.002s] proofkin plan::tests::passes\n",
+            "\u{2716} tests/menu.test.cjs (12ms)\n",
+            "test at /home/runner/work/app/app/tests/ui/plan.test.mjs:12:3\n",
+            "test shares::tests::keeps_ci_checks ... FAILED\n",
+        );
+        let guidance = ci_fix_guidance(
+            crate::evidence::WORKER_CHECK_GUIDANCE,
+            log,
+            dir.path(),
+            &offers,
+        );
+        let prompt = FailedCheck::named("CI / test").prompt(
+            &CiLog::read(log, "the failed job's log", 1),
+            &[],
+            &guidance,
+        );
+        assert_eq!(
+            tests_line(&prompt),
+            "CI's log names these failed tests: `shares::tests::keeps_ci_checks`, \
+             `a_step_fails`, `ui::tests::crashes`, `tests/menu.test.cjs`, \
+             `tests/ui/plan.test.mjs`. Run them through the `run_check` tool, giving their names \
+             as its tests (at most 20 a call): it runs them outside your sandbox, which blocks \
+             loopback and other network access, as CI ran them."
+        );
+        assert!(
+            prompt.contains(crate::evidence::WORKER_CHECK_GUIDANCE),
+            "{prompt}"
+        );
+
+        let many: String = (0..25)
+            .map(|i| format!("test app::tests::case_{i} ... FAILED\n"))
+            .collect();
+        let line = failed_tests_guidance(&many, dir.path(), &offers).unwrap();
+        assert!(
+            line.starts_with("CI's log names these failed tests (the first 20 of 25): "),
+            "{line}"
+        );
+        assert!(line.contains("`app::tests::case_19`."), "{line}");
+        assert!(!line.contains("case_20"), "{line}");
+    }
+
+    /// Issue #1768: the log comes from CI, so a failure line whose name the checks tool
+    /// wouldn't take (shell characters, a path out of tests/ or with `..`, a file the worktree
+    /// doesn't have) is left out of a CI fix's prompt, and with none left, as without the tool,
+    /// the prompt names none.
+    #[test]
+    fn a_ci_fix_prompt_leaves_out_failure_lines_that_are_not_valid_test_names() {
+        let (dir, offers) = ci_fix_tool();
+        let log = concat!(
+            "test evil;touch${IFS}pwned ... FAILED\n",
+            "test a::$(id) ... FAILED\n",
+            "        FAIL [   0.004s] proofkin --nocapture\n",
+            "not ok 4 - tests/../outside.test.cjs\n",
+            "\u{2716} tests/missing.test.cjs (3ms)\n",
+            "\u{2716} renders the menu (3ms)\n",
+            "test at /etc/passwd.test.cjs:1:1\n",
+            "test plan::tests::parses ... FAILED\n",
+        );
+        assert_eq!(
+            failed_tests_guidance(log, dir.path(), &offers).as_deref(),
+            Some(
+                "CI's log names these failed tests: `plan::tests::parses`. Run them through the \
+                 `run_check` tool, giving their names as its tests (at most 20 a call): it runs \
+                 them outside your sandbox, which blocks loopback and other network access, as \
+                 CI ran them."
+            )
+        );
+        let bad = log.replace("test plan::tests::parses ... FAILED\n", "");
+        assert_eq!(failed_tests_guidance(&bad, dir.path(), &offers), None);
+        assert_eq!(
+            ci_fix_guidance(
+                crate::evidence::WORKER_CHECK_GUIDANCE,
+                &bad,
+                dir.path(),
+                &offers
+            ),
+            crate::evidence::WORKER_CHECK_GUIDANCE
+        );
+        let none = crate::checks_mcp::Offers::default();
+        assert_eq!(failed_tests_guidance(log, dir.path(), &none), None);
     }
 
     /// Issue #1657: a CI fix's round reads the failing tests from the excerpt of the log it

@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-TOOL-SANDBOX-PROMPT-1768",
+      "area": "evidence",
+      "claim": "A step whose model's shell runs in the sandbox (full access in its folder) and whose checks tool runs tests it names is told, with the checks the worker runs after it, that the sandbox blocks loopback and other network access, so tests that need them fail there, and that those run through the run_check tool outside the sandbox: check changed, where the tool offers it, or tests it names, at most 20 a call, each call one of its 10 runs in the task (issue #1768).",
+      "tests": [
+        "agents::a_sandboxed_steps_instructions_point_to_the_checks_tool_for_tests_needing_loopback"
+      ]
+    },
+    {
+      "id": "CI-FIX-NAMES-FAILED-TESTS-1768",
+      "area": "pull-requests",
+      "claim": "A CI fix's round at full access gives its model the checks tool, with the round's checks and tests it names. Its prompt names the tests CI's log says failed: Rust tests from cargo test's `test NAME ... FAILED` and nextest's failed status lines, and Node.js test files from node --test's `not ok N - FILE`, `✖ FILE` and `test at FILE:LINE:COLUMN`, a path in CI's checkout taken as the file under tests/ in the worktree. It lists at most 20, the most one call runs, saying how many there were when more, and says to run them through run_check, outside the sandbox that blocks loopback and other network access. The log comes from CI, so it names only what the tool's own check of a test's name or path accepts: a name with shell characters or an option, a path with .., outside tests/ or of a file the worktree lacks is left out, and with none left, or without the tool, the prompt names none (issue #1768).",
+      "tests": [
+        "lib::agent::pull_rounds::a_ci_fix_prompt_names_the_failed_rust_and_node_tests_to_run_through_the_checks_tool",
+        "lib::agent::pull_rounds::a_ci_fix_prompt_leaves_out_failure_lines_that_are_not_valid_test_names"
+      ]
+    }
+  ]
+}

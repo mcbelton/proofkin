@@ -5220,8 +5220,12 @@ review @alice:app verify=test Check the change:
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
-  says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
-  minutes, the runtime's limit. The tool shares the workers' check slots. The 30 minutes
+  says whether it passed, with the end of its output: at most 10 runs a task, its retries
+  included, each up to 30 minutes, the runtime's limit. At `full` access it also runs check
+  `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
+  need the loopback the sandbox blocks (see [the shell sandbox](#the-shell-sandbox-full)); a
+  CI fix gets the tool too, with its round's checks and named tests. The tool shares the
+  workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
   wait separately from the time the command ran. It sends progress to clients that ask for
   it so they can keep waiting. A provider's transport deadline is separate from the check
@@ -11025,6 +11029,38 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the one that runs its checks while it works) run outside the sandbox, with your rights,
   as the checks after the model do; so a check that builds into a folder outside the
   workspace (a shared `CARGO_TARGET_DIR`, say) works while the model works too.
+- **Tests that need loopback run through the checks tool** (issue #1768): the sandbox blocks
+  loopback with the rest of the network, so a test that starts a local server or connects to
+  `127.0.0.1` fails in the model's shell. Loopback stays blocked because it would let a model
+  reach the agents' own loopback services: their MCP server, A2A and the web UI. Instead, at
+  `full` access, a Copilot or Claude model's `run_check` tool (MCP server `proofkin-checks`,
+  see **Checks while it works**) runs, outside the sandbox:
+  - the step's checks with a fixed command (in a CI fix, the round's);
+  - check `changed` on the workspace as it is now, comparing it with the commit the task
+    started from, as the runtime runs it after the model (not in a CI fix);
+  - up to 20 tests named in one call. A Rust test goes by its full name (letters, digits,
+    `_`, `::` and `-`), and the named ones run together in one run of the folder's test
+    command with an exact filter: its `test` check, or else the first check that runs
+    `cargo test` or `cargo nextest run` with options only (less `-q`, so the test harness
+    says how each test went). A folder without one runs no Rust tests by name, and the tool
+    says so. A test file goes by its path under `tests/`, with
+    `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, or a file in
+    `tests/NAME/` beside its `main.rs`) runs as that whole target, and a Node.js test file
+    (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
+    before anything runs, and the call isn't counted: a space, a shell character, a
+    backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,
+    no names at all, or more than 20.
+
+  These run as the checks after the model do: outside the sandbox, with your rights, in the
+  workers' check slots, each call one run of at most 30 minutes, at most 10 calls a task:
+  a retry, or another model the task falls back to, gets only the calls left.
+  They are never evidence: only the checks the runtime runs after the model count. Models are
+  told: a plan step's instructions say that its shell's sandbox blocks loopback and other
+  network access, and to run the tests that need it through `run_check` (check `changed` or
+  named tests); a CI fix's prompt names the tests CI's log says failed (from cargo test,
+  nextest or `node --test` output, at most 20, and only names the tool would run) and says
+  to run them through the tool ([a test the sandbox
+  blocked](docs/troubleshooting.md#a-test-the-sandbox-blocked)).
 - **The same Node.js as the agent**: a Copilot model's shell finds the Node.js the agent's
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.
