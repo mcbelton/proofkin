@@ -10,7 +10,11 @@ const code = slice("function machineGib(", "function machineResources(")
   + slice("function peerRows(", "function resolvedRefusal(");
 const vmApi = vm.runInContext(
   `${code};({ peerRows, peerMachineGroups, machineGroupRow, machineCharts })`,
-  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
+  Object.assign(loadApp({}), {
+    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
+    // What avatar() is asked to draw: a machine's mark (#1816), drawn in tests/avatars.test.cjs.
+    avatar: (who) => ({ tag: "avatar", attrs: { ...who }, children: [] }),
+  }),
 );
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
