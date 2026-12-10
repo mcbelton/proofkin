@@ -172,9 +172,9 @@ function helperCases() {
   assert.equal(leadOn("copilot", "idle").where, "local", "a peer on standby isn't chosen");
   assert.equal(leadOn("copilot", "plain").where, "local", "nor one without a linked folder");
   assert.equal(leadOn("codex", "").provider, "copilot", "Codex can't lead");
-  assert.deepEqual(json(D.developTargets("copilot", [], peers, [])),
+  assert.deepEqual(json(D.developTargets("copilot", { available: false, providers: [] }, peers, [])),
     [{ value: "worker", text: "worker" }, { value: "idle", text: "idle" }]);
-  assert.deepEqual(json(D.developTargets("", ["copilot"], peers, [])), []);
+  assert.deepEqual(json(D.developTargets("", { available: true, providers: ["copilot"] }, peers, [])), []);
   const nowhere = json(D.developLead({ provider: "copilot", where: "", local: [], peers: [peers[1]], known, repos: [] }));
   assert.equal(nowhere.where, "");
   assert.match(D.developBlocked({ session: null, ...nowhere }), /peers that run it are paused or offline/);

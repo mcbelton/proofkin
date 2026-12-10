@@ -65,6 +65,23 @@ folder there.
 `paused` or `offline`. A trusted peer that a session ran on and that isn't connected now is
 listed `offline`, with the providers its sessions used and no folders.
 
+A lead runs on this agent with the profile's own sign-in to Copilot or Claude, even when the
+agent serves no tasks (started without `--providers`, as a boss often is): each turn starts
+that provider for itself, as drafting a plan does, and stops it when the turn ends. That
+doesn't make the agent serve peers' tasks or change what it offers them. `here` in
+`GET /api/develop/sessions` says whether it can (`available`), with which `providers` (the
+first is `provider`), the models set for them (`models`) and those the profile's accounts
+offer (`offers`, with `model_lists` while they load). When the profile is signed in to
+neither (Codex alone doesn't count: its tasks can't use the lead tools), `why` says so and
+`sign_in` is the command to run, such as `proofkin auth login copilot --profile boss`; a
+session or turn on this agent is refused with it.
+
+In the Develop tab, **Runs on** lists **This agent** first, before the peers, when the profile
+is signed in to Copilot or Claude, and a new session chooses it; **Model** and **Reasoning**
+list what the profile's account offers. When the profile isn't signed in, **This agent (not
+signed in)** is listed but can't be chosen, and below **Runs on** it says why, with the
+command that signs it in.
+
 ## What each turn cost
 
 Above each of the lead's turns, its line says what the turn used, as its provider reported
