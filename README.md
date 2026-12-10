@@ -8335,6 +8335,65 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the change the card shows, once. See
   [Next steps from an answer](#next-steps-from-an-answer).
 
+  The answer can also propose steps through your other tools
+  ([#1746](https://github.com/mcbelton/proofkin/issues/1746)), and the heading then says
+  **Next steps**. Each is a card of its own, within the same 6, and, as those in Microsoft
+  365, they are proposed only while Work IQ is signed in:
+  - **Comment** on a pull request, or **Post the review** of it, on GitHub with the account
+    gh is signed in with, or on Azure DevOps with the account its repository is connected
+    with. The card shows the repository, the number, the host and the whole text.
+  - **Start the plan**: this agent's model drafts a plan for the item, as the Develop lead
+    does, and the card shows its text (*Drafting the plan* meanwhile). It starts only when
+    you sign off that text, once.
+  - **Run** a task on one of your digital workers: the card shows the worker, its folder and
+    the task. Its result comes back to the card, and the Microsoft 365 changes it points to
+    become cards of their own, each signed off on its own.
+  - **Call** a tool that changes things, of an MCP server one of your folders offers: the
+    card shows the folder, the server, the tool and its arguments (edited as a JSON object).
+
+  How these cards work:
+  - **Only what your tools can make.** As it proposes, the model is told the tools you have
+    now: Work IQ's change tools when Microsoft 365 changes are on; each tool of your folders'
+    MCP servers, with what its `readOnlyHint` and `destructiveHint` say (a hint the server
+    doesn't give takes the MCP specification's default: it changes things and may destroy
+    them); the GitHub account gh is signed in with and the Azure DevOps accounts your
+    repositories are connected with, by name, never a token; and Proofkin's own actions
+    (drafting and starting a plan, a task on a digital worker). The agent checks each
+    proposal against that list, not only the prompt: a step of any other kind gets no card.
+    One a tool of yours can't make now still shows, and its card says what's missing and how
+    to fix it (gh isn't signed in, no Azure DevOps account is connected to the repository,
+    no such worker or it isn't running, no folder offers that server or tool now), its
+    button off, with **Copy draft**.
+  - **Never from quoted words.** As with Microsoft 365's cards, a step comes from your
+    question or the answer's own words, never from what the answer quotes (a mail, a
+    message, a tool's result). A pull request, or the issue a plan is for, is one those
+    words name by its number.
+  - **Signed off exactly as it will be made.** **Edit** changes the words, the plan or the
+    arguments; the button signs off what the card shows by its SHA-256, as Microsoft 365's
+    cards do, so an edit needs a new sign-off.
+  - **Made once, its outcome shown.** Not a second click, a reload or a restart makes it
+    again. The card then says how it ended: *Done* (with the comment's link), *Failed* with
+    why, or *Outcome unknown*, also when the agent stopped while making it.
+  - **Audited without its text.** Each one made is a line in `audit.jsonl` with its kind,
+    what made it, what it acted on by name and how it ended, never its words, arguments or
+    result: `Chat action 0123456789abcdef (pull_request_comment) in conversation
+    fedcba9876543210: github acme/app#12, done`.
+  - **Nothing approves or merges a pull request.** A review comments or requests changes,
+    never a vote: on Azure DevOps, and on GitHub on your own pull request, where changes
+    can't be requested, it is a comment that starts with **Changes requested.**, as its card
+    shows. A step that would approve or merge gets no card, whatever the model proposes: a
+    review that approves, a comment with a line that tells a bot to (`/approve`, `/lgtm`,
+    `/merge`, `bors r+`, `@dependabot merge`, `@mergifyio queue`), or an MCP tool whose name
+    or arguments would (`merge_pull_request`, `"event": "APPROVE"`, `"autoComplete": true`),
+    even one its server says destroys nothing. The button checks again before it makes
+    anything.
+  - **A destructive tool is never offered.** An MCP tool that may destroy things isn't in
+    the model's list and gets no card, whatever the model proposes. Before a call the
+    server is asked again, and a tool it now marks destructive isn't called.
+  - **A read-only tool runs only on your click.** Its card's **Read** runs it once, with
+    the arguments shown. What it answers comes back to the card as external content, with
+    its source: data, from which no step is made.
+
   For model responders, **Look up context in peers' shared notes** is on by default.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
   peers it would ask. The responder, model and reasoning choices stay in place as you type.
@@ -9658,7 +9717,11 @@ Under an answer in **Chat** > **Ask an agent** from this agent's model, Microsof
 Copilot or a Work IQ agent, **Next steps in Microsoft 365** offers the steps the answer points
 to, as cards ([#1745](https://github.com/mcbelton/proofkin/issues/1745)). A peer's answer, a
 question that failed or was stopped, and the terminal's `/ask-m365` offer none. The design
-has the rules: [Actions from chat](docs/work-iq.md#actions-from-chat).
+has the rules: [Actions from chat](docs/work-iq.md#actions-from-chat). The same answer can
+also offer steps through your other tools: a comment or review on a pull request, a plan, a
+digital worker's task or an MCP tool
+([#1746](https://github.com/mcbelton/proofkin/issues/1746)); **Chat** under
+[Web UI](#web-ui) describes their cards.
 
 - **Proposed, never made, by a model.** Once the answer is kept, and while Work IQ is signed
   in, this agent's own model gets your question, the answer and what your Work IQ tools can
@@ -9716,9 +9779,9 @@ The routes, for your own web UI session only, as the conversations' are:
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). |
-| `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's). Answers the card with its new `digest`. |
-| `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once; answers the card as it ended. 409 when the draft changed since, was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
+| `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). A card through your other tools has `via` (`github`, `azure_devops`, `mcp` or `proofkin`) and, by its kind (`pull_request_comment`, `pull_request_review`, `plan`, `worker_task`, `mcp_call` or `mcp_read`), `pull` and `event`, `goal`, `issue`, `plan` and `drafting`, `worker` and `folder`, or `tool` and `arguments`, with `text` and `result` (what it brought back, as external content); its `missing_kind` is `github`, `azure_devops`, `model`, `drafting`, `plan`, `worker`, `mcp` or `gone`. |
+| `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's), or a tool's `arguments` (a JSON object). Answers the card with its new `digest`. |
+| `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once (a read-only tool's card runs its tool then); answers the card as it ended. 409 when the draft changed since, was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
 | `POST /api/chat/conversations/{id}/actions/{action}/dismiss` | Dismisses a draft. |
 
 ### 4. What keeps your work data yours

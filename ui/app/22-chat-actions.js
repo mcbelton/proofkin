@@ -11,6 +11,15 @@
 // Decline, …) signs off exactly the change shown, by its digest: the agent makes it once, and the
 // card says how it ended. A card whose change can't be made says what is missing, and offers its
 // draft to copy and its item to open.
+//
+// The same answer offers next steps through the owner's other tools (#1746, src/chat_tools.rs),
+// in the same cards, sign-off and keys: a comment on a pull request or a review of it (a comment or
+// a request for changes: no card approves or merges one), a plan drafted for the card and started
+// by its sign-off, a task for one of the owner's digital workers, and a call of an MCP tool, its
+// server, tool and arguments shown. A read-only tool runs only when the owner clicks its card's
+// Read; what it answers, and a digital worker's result, show on the card as external content, from
+// which nothing is made. Each card shows exactly the words, plan or arguments it makes, edited in
+// it, and what it lacks when no tool of the owner's can make it.
 
 /** What the page holds of the cards it shows, by action: the draft being edited (what was typed,
  * its error, whether it saves), the request running for one (`make`, `save`, `dismiss`, or
@@ -29,6 +38,12 @@ const CHAT_ACTION_VERBS = {
   Change: { icon: "schedule", doing: "Changing…" },
   Move: { icon: "schedule", doing: "Moving…" },
   Create: { icon: "add", doing: "Creating…" },
+  Comment: { icon: "chat", doing: "Commenting…" },
+  "Post the review": { icon: "pull-request", doing: "Posting…" },
+  "Start the plan": { icon: "run", doing: "Starting…" },
+  Run: { icon: "run", doing: "Sending…" },
+  Call: { icon: "run", doing: "Calling…" },
+  Read: { icon: "search", doing: "Reading…" },
 };
 /** Who can fix a change the tenant's policy refused, as the agent names them. */
 const CHAT_ACTION_FIXER = {
@@ -49,13 +64,25 @@ function chatActionId(id, part) {
 }
 
 /** The cards of the answer to task `task` in kept conversation `conversation`: its actions but
- * those the owner dismissed, at most 6. */
+ * those the owner dismissed, oldest first, at most 6, and 6 more for each digital worker's task
+ * that ended done, whose result offers steps of its own. */
 function chatActionsOf(conversation, task) {
-  return (conversation?.actions ?? []).filter((a) => a.task === task && a.state !== "dismissed").slice(0, CHAT_ACTIONS_MOST);
+  const cards = (conversation?.actions ?? []).filter((a) => a.task === task && a.state !== "dismissed")
+    .sort((a, b) => (a.proposed_ms ?? 0) - (b.proposed_ms ?? 0));
+  const workers = cards.filter((a) => a.kind === "worker_task" && a.state === "done").length;
+  return cards.slice(0, CHAT_ACTIONS_MOST * (1 + workers));
 }
 
-/** Under the answer of `turn`, a kept question's: the next steps in Microsoft 365 it points to,
- * while they are proposed and once they are; null when it has none. */
+/** Whether `action` is a step through the owner's other tools (#1746), not a change in Microsoft
+ * 365: a comment on or a review of a pull request, a plan, a digital worker's task, or a call of
+ * an MCP tool that changes things or only reads. */
+function chatActionIsTool(action) {
+  return ["pull_request_comment", "pull_request_review", "plan", "worker_task", "mcp_call", "mcp_read"].includes(action?.kind);
+}
+
+/** Under the answer of `turn`, a kept question's: the next steps it points to, in Microsoft 365
+ * and through the owner's other tools, while they are proposed and once they are; null when it
+ * has none. */
 function chatActionsNode(turn) {
   const conversation = chat.thread.conversation;
   const task = turn.task?.id;
@@ -63,10 +90,15 @@ function chatActionsNode(turn) {
   const cards = chatActionsOf(conversation, task);
   const proposing = (conversation.proposing ?? []).includes(task);
   if (!cards.length && !proposing) return null;
+  const tools = cards.some(chatActionIsTool);
+  const reads = cards.some((a) => a.kind === "mcp_read" && a.state === "draft");
+  const intro = tools
+    ? `Nothing is made until you press a card's button: it makes exactly what the card shows, once, with your own accounts.${reads ? " A tool that only reads runs only when you press its card's Read." : ""}`
+    : "Nothing changes until you press a card's button: it makes exactly the change the card shows, once, with your Microsoft 365 account.";
   return el("div", { class: "chat-actions" },
-    el("h3", { class: "chat-actions-h", id: `chat-actions-${task}-h`, tabindex: "-1" }, "Next steps in Microsoft 365"),
+    el("h3", { class: "chat-actions-h", id: `chat-actions-${task}-h`, tabindex: "-1" }, tools ? "Next steps" : "Next steps in Microsoft 365"),
     cards.length
-      ? el("p", { class: "muted small", text: "Nothing changes until you press a card's button: it makes exactly the change the card shows, once, with your Microsoft 365 account." })
+      ? el("p", { class: "muted small", text: intro })
       : el("p", { class: "muted small", role: "status", text: "Looking for the next steps this answer points to…" }),
     cards.length ? el("ul", { class: "chat-action-list" }, cards.map((action) => chatActionCard(action))) : null);
 }
@@ -78,11 +110,17 @@ function chatActionEditable(action) {
 }
 
 /** An action's card: its kind and state, what it acts on and does, exactly its change (or its
- * draft as it is edited), its warnings, how it ended or what it lacks, and its buttons. */
+ * draft as it is edited), its warnings, how it ended or what it lacks, what it brought back, and
+ * its buttons. */
 function chatActionCard(action) {
   const id = action.id;
   const state = chatActionState(action);
+  const tool = chatActionIsTool(action);
   const editing = chatActionEditable(action) ? chatActions.editing.get(id) ?? null : null;
+  let change;
+  if (editing) change = chatActionForm(action, editing);
+  else if (tool) change = chatToolChange(action);
+  else change = chatActionChange(action);
   return el("li", { class: "chat-action", "data-chat-action": id, "data-state": state.key },
     el("div", { class: "chat-action-top" },
       el("h4", { id: chatActionId(id, "h"), tabindex: "-1" }, action.kind_text ?? action.kind),
@@ -90,23 +128,26 @@ function chatActionCard(action) {
       action.edited && action.state === "draft" ? el("span", { class: "badge neutral", text: "Edited" }) : null),
     el("p", { class: "chat-action-target" }, ...wholeWords(chatActionCapital(action.target))),
     el("p", { class: "chat-action-summary", id: chatActionId(id, "summary") }, ...wholeWords(action.summary)),
-    editing ? chatActionForm(action, editing) : chatActionChange(action),
+    change,
+    tool && !editing ? chatToolNote(action) : null,
     chatActionFlags(action, Boolean(editing)),
     chatActionLeftOut(action),
     editing ? null : chatActionExact(action),
     chatActionSaid(action, state),
+    tool ? chatToolResult(action) : null,
     editing ? null : el("p", { class: "form-error", id: chatActionId(id, "error"), role: "alert" },
       ...chatActionWords(chatActionCapital(chatActions.errors.get(id) ?? ""))),
     editing ? null : chatActionButtons(action, state));
 }
 
 /** What a card's state is now, and how its badge says it: as the agent keeps it; being made while
- * the page asks for it; a draft that can't be made, now or any more; or one that changed since the
- * owner signed it off. */
+ * the page asks for it; a plan being drafted; a draft that can't be made, now or any more; or one
+ * that changed since the owner signed it off. */
 function chatActionState(action) {
   if (action.state === "draft") {
     if (chatActions.busy.get(action.id) === "make") return { key: "making", label: "Being made", tone: "running" };
     if (action.missing_kind === "gone") return { key: "gone", label: "Can't be made any more", tone: "warn" };
+    if (action.drafting || action.missing_kind === "drafting") return { key: "drafting", label: "Drafting the plan", tone: "running" };
     if (!action.available) return { key: "unavailable", label: "Can't be made now", tone: "warn" };
     if (chatActions.resign.has(action.id)) return { key: "changed", label: "Changed since your sign-off", tone: "warn" };
     return { key: "draft", label: "Draft", tone: "waiting" };
@@ -206,6 +247,124 @@ function chatActionVerb(tool) {
   return { create_entity: "Create", update_entity: "Update", delete_entity: "Delete" }[tool] ?? "Action";
 }
 
+/** Where a pull request is, in words: GitHub or Azure DevOps. */
+function chatToolHost(pull) {
+  return pull?.host === "azure_devops" ? "Azure DevOps" : "GitHub";
+}
+
+/** Text a card makes, whole, as it is made: in a block that scrolls, from the keyboard too. */
+function chatToolText(id, text, mono = false) {
+  return el("pre", { class: `chat-action-text${mono ? " mono" : ""}`, id, tabindex: "0", text });
+}
+
+/** Exactly what a step through the owner's other tools makes (#1746), whole: a pull request's
+ * comment or review (which comments or asks for changes, never approves); a plan's goal and its
+ * drafted text; a digital worker, its folder and its task; an MCP server's tool, whether it
+ * changes things or only reads, and its arguments. */
+function chatToolChange(action) {
+  const id = action.id;
+  const fields = action.fields ?? {};
+  const rows = [];
+  const row = (term, ...value) => rows.push(el("dt", { text: term }), el("dd", {}, ...value));
+  const mono = (text) => el("span", { class: "mono" }, ...wholeWords(text));
+  const none = (text) => el("span", { class: "muted", text });
+  const words = (text) => (String(text ?? "").trim() ? chatToolText(chatActionId(id, "words"), text) : none("No words"));
+  const { kind } = action;
+  if (kind === "pull_request_comment" || kind === "pull_request_review") {
+    const pull = action.pull ?? {};
+    row("Pull request", mono(`${pull.repo ?? ""}#${pull.number ?? ""}`), ` on ${chatToolHost(pull)}`);
+    if (kind === "pull_request_review") row("Review", action.event === "request_changes" ? "Request changes" : "Comment");
+    row(kind === "pull_request_review" ? "Its words" : "Comment", words(fields.text));
+  } else if (kind === "plan") {
+    if (action.issue) row("For", mono(action.issue));
+    row("Goal", ...wholeWords(action.goal ?? ""));
+    let plan = none("Not drafted");
+    if (action.plan) plan = chatToolText(chatActionId(id, "plan"), action.plan, true);
+    else if (action.drafting || action.missing_kind === "drafting") plan = none("Being drafted…");
+    row("Plan", plan);
+  } else if (kind === "worker_task") {
+    row("Digital worker", ...wholeWords(action.worker ?? ""));
+    row("Folder", action.folder ? mono(action.folder) : none("None named"));
+    row("Task", words(fields.text));
+  } else {
+    const tool = action.tool ?? {};
+    row("MCP server", mono(tool.server ?? ""));
+    row("Folder", mono(tool.folder ?? ""));
+    row("Tool", mono(tool.tool ?? ""));
+    row("It", kind === "mcp_read" ? "Only reads: it changes nothing" : "Changes things");
+    row("Arguments", chatToolText(chatActionId(id, "arguments-shown"), JSON.stringify(action.arguments ?? fields.arguments ?? {}, null, 2), true));
+  }
+  return el("dl", { class: "chat-action-change" }, rows);
+}
+
+/** What a draft through the owner's other tools does once signed off, said under it: a review
+ * never approves (and where changes can't be requested, it is a comment that says they are, as
+ * the agent posts it), a plan starts only as shown, a digital worker's result comes back here,
+ * and a tool that only reads runs only on its card's Read. */
+function chatToolNote(action) {
+  if (action.state !== "draft" || action.missing_kind === "gone") return null;
+  let review = "A review from Chat comments or asks for changes: it never approves a pull request, and never merges one.";
+  if (action.event === "request_changes") {
+    review += action.pull?.host === "azure_devops"
+      ? " Azure DevOps reviews by votes, which Chat never casts, so it is a comment that starts with **Changes requested.**"
+      : " On your own pull request, where GitHub lets no one request changes, it is a review comment that starts with **Changes requested.**";
+  }
+  const said = {
+    pull_request_review: review,
+    plan: "Nothing starts until you press Start the plan: it starts exactly the plan shown, once.",
+    worker_task: "Its result comes back to this card, and the changes in Microsoft 365 it points to become cards of their own, each signed off on its own.",
+    mcp_read: "It runs only when you press Read, once, with exactly these arguments. What it answers shows on this card as external content: nothing is made from it.",
+  }[action.kind];
+  return said ? el("p", { class: "muted small", id: chatActionId(action.id, "note"), text: said }) : null;
+}
+
+/** What `result` holds, as the agent keeps it in the external-content envelope: its source and
+ * its body. */
+function chatActionBroughtBack(result) {
+  const text = String(result ?? "");
+  const found = /^<external_content source="([^"]*)">\n?([\s\S]*?)\n?<\/external_content>\s*$/.exec(text);
+  return found ? { source: found[1], body: found[2] } : { source: "", body: text };
+}
+
+/** What a step brought back, a read-only tool's answer or a digital worker's result, on its card
+ * as external content: data, shown as it came, from which nothing is made. */
+function chatToolResult(action) {
+  if (!action.result) return null;
+  const id = action.id;
+  const { source, body } = chatActionBroughtBack(action.result);
+  const who = action.kind === "worker_task" ? `your digital worker ${action.worker ?? ""}` : `the tool ${action.tool?.tool ?? ""}`;
+  return el("div", { class: "chat-action-result", role: "group", "aria-labelledby": chatActionId(id, "result-h") },
+    el("h5", { id: chatActionId(id, "result-h") }, ...wholeWords(`What ${who.trim()} answered`)),
+    el("p", { class: "muted small" }, "External content",
+      source ? [" from ", el("span", { class: "mono" }, ...wholeWords(source))] : null,
+      ": shown as it came, as data. Nothing is made from it, whatever it says."),
+    chatToolText(chatActionId(id, "result"), body.trim() ? body : "(nothing)"));
+}
+
+/** What a card being made through the owner's other tools says: what is made, and that it is made
+ * once. */
+function chatToolMaking(action) {
+  const again = "even after a reload.";
+  if (action.kind === "pull_request_comment" || action.kind === "pull_request_review") {
+    const pull = action.pull ?? {};
+    return `Being posted on ${pull.repo ?? ""}#${pull.number ?? ""} with your ${chatToolHost(pull)} account. It is posted once: nothing posts it again, ${again}`;
+  }
+  if (action.kind === "plan") return `Starting the plan. It starts once: nothing starts it again, ${again}`;
+  if (action.kind === "worker_task") return `Sending the task to ${action.worker ?? "your digital worker"}. It is sent once: nothing sends it again, ${again}`;
+  if (action.kind === "mcp_read") return `Running ${action.tool?.tool ?? "the tool"}, which only reads. It runs once: nothing runs it again, ${again}`;
+  return `Calling ${action.tool?.tool ?? "the tool"}. It is called once: nothing calls it again, ${again}`;
+}
+
+/** The words of a card's link to its item: [what it says, what it says to a screen reader]. */
+function chatActionOpen(action, made) {
+  if (!chatActionIsTool(action)) return ["Open the item", "Open the item in Microsoft 365"];
+  if (action.kind === "pull_request_comment" || action.kind === "pull_request_review") {
+    const what = made ? (action.kind === "pull_request_review" ? "the review" : "the comment") : "the pull request";
+    return [`Open ${what}`, `Open ${what} on ${chatToolHost(action.pull)}`];
+  }
+  return ["Open the item", "Open the item"];
+}
+
 /** Who a reply without recipients of its own goes to, as the agent read the mail it answers: its
  * sender, and for a reply all everyone else on it (the owner left out), by list (`to`, `cc`);
  * none when the mail couldn't be read. */
@@ -289,16 +448,19 @@ function chatActionResponse(action) {
 }
 
 /** Exactly what the button signs off, folded: the change's tool, path, ETag and body as the
- * agent makes it, and its SHA-256. */
+ * agent makes it (a step through the owner's other tools: what its sign-off shows), and its
+ * SHA-256. */
 function chatActionExact(action) {
   const id = action.id;
   const change = action.change ?? {};
-  const text = [
-    `${change.tool ?? ""} ${change.path ?? ""}`,
-    change.ifMatch ? `If-Match: ${change.ifMatch}` : null,
-    change.body === undefined ? null : JSON.stringify(change.body, null, 2),
-    `SHA-256 of the change: ${action.digest ?? ""}`,
-  ].filter((line) => line !== null).join("\n");
+  const text = chatActionIsTool(action)
+    ? `${String(action.shown ?? "").trimEnd()}\n\nSHA-256 of the change: ${action.digest ?? ""}`
+    : [
+      `${change.tool ?? ""} ${change.path ?? ""}`,
+      change.ifMatch ? `If-Match: ${change.ifMatch}` : null,
+      change.body === undefined ? null : JSON.stringify(change.body, null, 2),
+      `SHA-256 of the change: ${action.digest ?? ""}`,
+    ].filter((line) => line !== null).join("\n");
   const details = el("details", { class: "chat-action-exact", open: chatActions.exact.has(id) },
     el("summary", { id: chatActionId(id, "exact") }, "Exact change"),
     // Focusable, so that a long change scrolls from the keyboard too.
@@ -342,13 +504,17 @@ function chatActionLeftOut(action) {
 }
 
 /** What a card says of its state, focusable when the focus has nowhere else to go: that its change
- * is being made, how it ended (with the item's link, or who can fix a refusal), or what it lacks
- * to be made. */
+ * is being made, how it ended (with the item's link, or who can fix a refusal), that its plan is
+ * being drafted, or what it lacks to be made. */
 function chatActionSaid(action, state) {
   const id = action.id;
   const said = (tone, ...parts) => el("p", { class: `chat-action-said${tone ? ` ${tone}` : ""}`, id: chatActionId(id, "said"), tabindex: "-1" }, ...parts);
   if (state.key === "making") {
-    return said("", "Being made with your Microsoft 365 account. It is sent once: nothing sends it again, even after a reload.");
+    return said("", chatActionIsTool(action) ? chatToolMaking(action)
+      : "Being made with your Microsoft 365 account. It is sent once: nothing sends it again, even after a reload.");
+  }
+  if (state.key === "drafting") {
+    return said("", ...chatActionWords(chatActionSentence(action.missing || "The plan is being drafted: it can start once it is")));
   }
   if (state.key === "unavailable" || state.key === "gone") {
     return said("warn-text", ...chatActionWords(chatActionSentence(action.missing || "It can't be made now")));
@@ -358,7 +524,8 @@ function chatActionSaid(action, state) {
   const parts = [said("", ...chatActionWords(chatActionSentence(chatActionCapital(ended.text))))];
   const link = /^https:\/\//i.test(ended.link ?? "") ? ended.link : null;
   if (action.state === "done" && link) {
-    parts[0].append(" ", externalLink(link, "Open the item", "Open the item in Microsoft 365", { rel: "noopener noreferrer" }));
+    const [text, label] = chatActionOpen(action, true);
+    parts[0].append(" ", externalLink(link, text, label, { rel: "noopener noreferrer" }));
   }
   if (action.state === "refused" && ended.fix) {
     parts.push(el("p", { class: "chat-action-fix" }, `${CHAT_ACTION_FIXER[ended.who] ?? "Who can fix this"}: `,
@@ -377,6 +544,7 @@ function chatActionButtons(action, state) {
   const open = action.state === "draft" && action.missing_kind !== "gone";
   const blocked = ["unavailable", "gone", "refused", "failed", "uncertain"].includes(state.key);
   const link = action.state !== "done" && /^https:\/\//i.test(action.web_url ?? "") ? action.web_url : null;
+  const [openText, openLabel] = chatActionOpen(action, false);
   const verb = action.verb ?? "Make";
   const how = CHAT_ACTION_VERBS[verb] ?? { icon: null, doing: "Making…" };
   const buttons = [
@@ -392,13 +560,14 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small", "data-icon": "copy", id: chatActionId(id, "copy"),
       onclick: () => copy(action.copy, "Draft"),
     }, "Copy draft") : null,
-    link ? externalLink(link, "Open the item", "Open the item in Microsoft 365", {
+    link ? externalLink(link, openText, openLabel, {
       class: "btn small", "data-icon": "external", id: chatActionId(id, "open"), rel: "noopener noreferrer",
     }) : null,
     open ? el("button", {
       type: "button", class: "btn small primary chat-action-make", "data-icon": how.icon, id: chatActionId(id, "make"),
       disabled: stopped || !action.available,
-      "aria-describedby": action.available ? chatActionId(id, "summary") : `${chatActionId(id, "summary")} ${chatActionId(id, "said")}`,
+      "aria-describedby": [chatActionId(id, "summary"), action.kind === "mcp_read" ? chatActionId(id, "note") : null,
+        action.available ? null : chatActionId(id, "said")].filter(Boolean).join(" "),
       onclick: () => chatActionMake(id),
     }, busy === "make" ? how.doing : verb) : null,
   ].filter(Boolean);
@@ -407,7 +576,10 @@ function chatActionButtons(action, state) {
 
 /** A draft field's label, by the action's kind. */
 function chatActionLabel(kind, name) {
+  if (name === "arguments") return "Arguments";
   if (name === "text") {
+    const tool = { pull_request_comment: "Comment", pull_request_review: "Its words", plan: "Plan", worker_task: "Task" }[kind];
+    if (tool) return tool;
     if (kind.startsWith("meeting_")) return "Note to the organizer";
     return kind === "event_create" || kind === "reminder_create" ? "Description" : "Message";
   }
@@ -417,6 +589,9 @@ function chatActionLabel(kind, name) {
 
 /** What a draft field takes, said under it. */
 function chatActionHint(kind, name) {
+  if (name === "arguments") return "A JSON object, as the tool takes it.";
+  if (name === "text" && kind === "plan") return "One step a line, as in Run plan. It is checked again once saved.";
+  if (name === "text" && chatActionIsTool({ kind })) return "";
   if (name === "to" && kind === "mail_reply") return "Email addresses, separated by commas. Left empty, the reply goes to the mail's sender.";
   if (name === "to" && kind === "mail_reply_all") return "Email addresses, separated by commas. Left empty, the reply goes to everyone on the mail.";
   if (CHAT_ACTION_PEOPLE.some(([key]) => key === name)) return "Email addresses, separated by commas.";
@@ -424,22 +599,35 @@ function chatActionHint(kind, name) {
   return "";
 }
 
-/** A draft as it is edited in its card: its recipients, subject and words, as the owner types
- * them, then Cancel and Save draft. Escape cancels; the agent's refusal shows under the fields in
- * its words, keeping what was typed. */
+/** The fields of action `action`'s draft the owner may edit, in the order its form shows them. */
+function chatActionFields(action) {
+  return ["to", "cc", "bcc", "attendees", "subject", "text", "arguments"].filter((name) => (action.editable ?? []).includes(name));
+}
+
+/** A draft field's control: a box for words, a plan or arguments, as long as the agent takes
+ * them; a line for a subject or recipients. */
+function chatActionControl(kind, name, attrs) {
+  if (name === "arguments") return el("textarea", { ...attrs, class: "mono", rows: "8", maxlength: "16384", spellcheck: "false" });
+  if (name === "text" && kind === "plan") return el("textarea", { ...attrs, class: "mono", rows: "14", maxlength: "64000", spellcheck: "false" });
+  if (name === "text") return el("textarea", { ...attrs, rows: "5", maxlength: chatActionIsTool({ kind }) ? "20000" : "16000" });
+  return el("input", { ...attrs, type: "text", maxlength: name === "subject" ? "255" : null, spellcheck: name === "subject" ? null : "false" });
+}
+
+/** A draft as it is edited in its card: its recipients, subject and words (a step through the
+ * owner's other tools: its words, plan or arguments), as the owner types them, then Cancel and
+ * Save draft. Escape cancels; a refusal shows under the fields in the agent's words, keeping what
+ * was typed. */
 function chatActionForm(action, editing) {
   const id = action.id;
   const errorId = chatActionId(id, "form-error");
-  const names = ["to", "cc", "bcc", "attendees", "subject", "text"].filter((name) => action.editable.includes(name));
+  const names = chatActionFields(action);
   const field = (name) => {
     const fieldId = chatActionId(id, name);
     const hint = chatActionHint(action.kind, name);
     const attrs = {
       id: fieldId, autocomplete: "off", "aria-describedby": [hint ? `${fieldId}-hint` : null, errorId].filter(Boolean).join(" "),
     };
-    const control = name === "text"
-      ? el("textarea", { ...attrs, rows: "5", maxlength: "16000" })
-      : el("input", { ...attrs, type: "text", maxlength: name === "subject" ? "255" : null, spellcheck: name === "subject" ? null : "false" });
+    const control = chatActionControl(action.kind, name, attrs);
     control.value = editing.values[name] ?? "";
     control.addEventListener("input", () => {
       editing.values[name] = control.value;
@@ -530,11 +718,15 @@ function chatActionEdit(id) {
   if (!action || !chatActionEditable(action) || chatActions.busy.has(id) || authLost) return;
   const fields = action.fields ?? {};
   const values = {};
-  for (const name of action.editable) values[name] = Array.isArray(fields[name]) ? fields[name].join(", ") : String(fields[name] ?? "");
+  for (const name of action.editable) {
+    const value = fields[name];
+    if (Array.isArray(value)) values[name] = value.join(", ");
+    else if (name === "arguments") values[name] = JSON.stringify(value ?? {}, null, 2);
+    else values[name] = String(value ?? "");
+  }
   chatActions.editing.set(id, { values, error: "", saving: false });
   chatActions.errors.delete(id);
-  const first = ["to", "cc", "bcc", "attendees", "subject", "text"].find((name) => action.editable.includes(name));
-  chatActionRedraw(id, chatActionId(id, first));
+  chatActionRedraw(id, chatActionId(id, chatActionFields(action)[0]));
 }
 
 /** Cancel: the draft as the agent keeps it, the focus back on Edit. */
@@ -545,7 +737,8 @@ function chatActionCancel(id) {
 }
 
 /** What the owner changed of a draft (`values`, as typed), as the agent takes it: the subject and
- * words as typed, a list of recipients as its addresses. */
+ * words as typed, a list of recipients as its addresses, a tool's arguments as the JSON object
+ * typed. Arguments that aren't one throw, saying so. */
 function chatActionChanges(action, values) {
   const fields = action.fields ?? {};
   const changes = {};
@@ -555,6 +748,15 @@ function chatActionChanges(action, values) {
       if (typed.trimEnd() !== String(fields.text ?? "").trimEnd()) changes.text = typed;
     } else if (name === "subject") {
       if (typed.trim() !== String(fields.subject ?? "").trim()) changes.subject = typed.trim();
+    } else if (name === "arguments") {
+      let given;
+      try {
+        given = JSON.parse(typed);
+      } catch {
+        throw new Error("The arguments aren't valid JSON: write them as a JSON object, in braces.");
+      }
+      if (!given || typeof given !== "object" || Array.isArray(given)) throw new Error("The arguments are a JSON object, in braces.");
+      if (JSON.stringify(given) !== JSON.stringify(fields.arguments ?? {})) changes.arguments = given;
     } else {
       const people = typed.split(/[\s,;]+/).filter(Boolean);
       const were = (fields[name] ?? []).map((address) => address.toLowerCase());
@@ -571,7 +773,14 @@ async function chatActionSave(id) {
   const action = chatActionFind(id);
   const conversation = chat.thread.id;
   if (!editing || !action || editing.saving || authLost) return;
-  const changes = chatActionChanges(action, editing.values);
+  let changes;
+  try {
+    changes = chatActionChanges(action, editing.values);
+  } catch (err) {
+    editing.error = err.message;
+    chatActionRedraw(id, chatActionId(id, "arguments"));
+    return;
+  }
   if (!Object.keys(changes).length) {
     chatActionCancel(id);
     return;
@@ -591,8 +800,7 @@ async function chatActionSave(id) {
     chatActions.busy.delete(id);
     editing.saving = false;
     editing.error = err.message;
-    const first = ["to", "cc", "bcc", "attendees", "subject", "text"].find((name) => action.editable.includes(name));
-    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, first));
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, chatActionFields(action)[0]));
   }
 }
 

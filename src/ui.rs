@@ -45,6 +45,7 @@ mod attach;
 mod capacity;
 mod chat;
 mod chat_actions;
+mod chat_tools;
 mod chats;
 mod checks;
 mod connect;
