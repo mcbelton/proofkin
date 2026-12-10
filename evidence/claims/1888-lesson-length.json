@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-1888-1",
+      "area": "pull-requests",
+      "claim": "A development lesson is never kept cut mid-word. The gathering's model is told the most characters a lesson may have (300, the limit code holds it to), and a longer lesson keeps its whole sentences from its start that fit when they hold at least half of it: a sentence ends at a full stop, ! or ? followed by a space and no lower-case letter, never at a period inside a file name, a number or an abbreviation the sentence goes on from (issue #1888).",
+      "tests": [
+        "lib::repo_lessons::a_350_character_lesson_is_never_kept_cut_mid_word",
+        "lib::repo_lessons::a_too_long_lesson_whose_first_sentence_fits_keeps_its_whole_sentences_that_fit"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-1888-2",
+      "area": "pull-requests",
+      "claim": "A development lesson over 300 characters that can't be shortened to whole sentences, because its first sentence alone is over the limit or the sentences that fit keep less than half of it, is refused, and the gathering's audit says why (it is too long) by its id, without its text (issue #1888).",
+      "tests": [
+        "lib::repo_lessons::a_too_long_lesson_that_cant_be_shortened_is_refused_with_why"
+      ]
+    }
+  ]
+}

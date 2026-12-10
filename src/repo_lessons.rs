@@ -23,12 +23,13 @@
 //! The model proposes at most [`MAX_LESSONS`] lessons that would have prevented a failure,
 //! each citing its evidence: the pull request, the round and the round's commit. It changes
 //! nothing. Code refuses a lesson that cites evidence missing from the facts, one that only
-//! repeats an instruction from a review thread, and one that says what the development skill,
-//! a lesson kept already or one its owner rejected says; the others are kept on the boss for
-//! the repository, with their evidence, until a lessons pull request proposes them to the
-//! repository (see [`proposals`]). Each gathering is audited: the pull request, the rounds and
-//! commits it used, and each lesson kept or refused with why, named by its id: never a secret,
-//! a thread's text or a lesson's.
+//! repeats an instruction from a review thread, one longer than [`MAX_LESSON`] characters
+//! whose whole sentences that fit don't say it (see [`fitted`]), and one that says what the
+//! development skill, a lesson kept already or one its owner rejected says; the others are
+//! kept on the boss for the repository, with their evidence, until a lessons pull request
+//! proposes them to the repository (see [`proposals`]). Each gathering is audited: the pull
+//! request, the rounds and commits it used, and each lesson kept or refused with why, named by
+//! its id: never a secret, a thread's text or a lesson's.
 //!
 //! Only the repository's own artifacts feed it: its CI logs, its pull requests' threads and
 //! its commits, and the checks of the plan's steps in its folder. A step that saw Microsoft 365
@@ -79,6 +80,9 @@ pub const MAX_LINE: usize = 300;
 pub const MAX_FACTS_CHARS: usize = 16_000;
 /// The most lessons one gathering keeps.
 pub const MAX_LESSONS: usize = 3;
+/// The most characters a lesson keeps: the model is told it, and a longer lesson is
+/// shortened to whole sentences or refused ([`fitted`]), never cut mid-word.
+pub const MAX_LESSON: usize = 300;
 /// The most files a fact names.
 const MAX_FILES: usize = 30;
 /// The most threads of a review round, comments of a thread and characters of a comment a
@@ -101,6 +105,7 @@ const DIR: &str = "repo-lessons";
 const UNCITED: &str = "it cites evidence that isn't in the facts";
 const REPEATS: &str = "it only repeats an instruction from a review thread";
 const EMPTY: &str = "it says nothing";
+const TOO_LONG: &str = "it is too long, and its whole sentences that fit don't say it";
 const PAST_MOST: &str = "it is past the most lessons a gathering keeps";
 const IN_SKILL: &str = "the development skill says it already";
 const KEPT_ALREADY: &str = "it repeats a lesson kept already";
@@ -923,8 +928,10 @@ fn task() -> String {
          requests, which merged: what its CI-fix rounds, its review rounds and the checks its \
          plan's steps fixed between attempts had to learn by failing, which a model that \
          changes the repository should know beforehand.\n\n\
-         Give at most {MAX_LESSONS} lessons, each one plain-text line that a model can follow \
-         when it changes this repository, and that would have prevented one of these failures. \
+         Give at most {MAX_LESSONS} lessons, each one plain-text line of at most {MAX_LESSON} \
+         characters that a model can follow when it changes this repository, and that would \
+         have prevented one of these failures. A longer lesson is refused, or shortened to its \
+         first whole sentences that fit, so put what to do first. \
          Each cites its evidence from the facts: the pull request's number, the round's id \
          (such as ci-1) and that round's commit. Give no lesson the facts don't support, none \
          the repository's development skill below says already, and none about this pull \
@@ -1195,7 +1202,11 @@ fn judge(
     let number = pull.pull.number;
     let mut judged = Judged::default();
     for (at, proposal) in proposals.iter().enumerate() {
-        let text = line(&proposal.text);
+        let full = clean(&proposal.text, usize::MAX);
+        let (text, fits) = match fitted(&full) {
+            Some(text) => (text, true),
+            None => (full, false),
+        };
         let id: String = sha256_hex(format!("{}#{number}\n{text}", pull.slug).as_bytes())
             .chars()
             .take(16)
@@ -1205,6 +1216,8 @@ fn judge(
             Some(PAST_MOST)
         } else if key(&text).is_empty() {
             Some(EMPTY)
+        } else if !fits {
+            Some(TOO_LONG)
         } else if evidence.is_none() {
             Some(UNCITED)
         } else if repeats_thread(&text, &threads) {
@@ -1237,6 +1250,28 @@ fn judge(
         }
     }
     judged
+}
+
+/// Lesson `text` (as [`clean`] has it: redacted, on one line) held to [`MAX_LESSON`]
+/// characters: as it is when it fits, else its whole sentences from the start that fit, when
+/// they still say the lesson; `None` when they don't, or its first sentence alone is over the
+/// limit. A lesson is never cut mid-word.
+fn fitted(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= MAX_LESSON {
+        return Some(text.to_owned());
+    }
+    // A sentence ends at `.`, `!` or `?` followed by a space, then by anything but a lower-case
+    // letter: never at a period inside a file name or a number (`src/lib.rs`, `1.5`), nor
+    // after an abbreviation such as "e.g." that the sentence goes on from.
+    let end = (0..MAX_LESSON).rfind(|&at| {
+        matches!(chars[at], '.' | '!' | '?')
+            && chars[at + 1] == ' '
+            && chars.get(at + 2).is_none_or(|next| !next.is_lowercase())
+    })? + 1;
+    // A lesson says what to do first and why after, so its first whole sentences still say it
+    // when they keep at least half of it; dropping more would drop more than it keeps.
+    (end * 2 >= chars.len()).then(|| chars[..end].iter().collect())
 }
 
 /// The evidence `cited` names, as the facts have it (each commit in full), when it names some
@@ -2240,6 +2275,106 @@ mod tests {
         ] {
             assert!(origin.contains(said), "{said} not in {origin}");
         }
+    }
+
+    /// Gathers pull request #12 of `g`, whose model proposes the lessons `texts`, each citing
+    /// its CI-fix round, and gives the model's prompt.
+    async fn proposing(g: &Gathering, texts: &[&str]) -> String {
+        let fixed = ["src/lib.rs".to_owned()];
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+        );
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let cites = json!([{ "pull_request": 12, "round": "ci-1", "commit": &g.fix[..7] }]);
+        let lessons: Vec<Value> = texts
+            .iter()
+            .map(|text| json!({ "text": text, "evidence": cites }))
+            .collect();
+        let model = Scripted::new(&[answer(Value::Array(lessons))]);
+        g.gather(&model, "MERGED", &run).await;
+        model.asked()[0].0.prompt.clone()
+    }
+
+    #[tokio::test]
+    async fn a_350_character_lesson_is_never_kept_cut_mid_word() {
+        let g = gathering().await;
+        // Its periods before the limit are in file names, a number and an abbreviation; its
+        // second sentence ends past the limit.
+        let first = "When a change edits how src/pulls.rs words the waiting status of a pull \
+                     request step, run the tests in tests/pull_reviews.rs that wait for that \
+                     exact status text, each by its name.";
+        let text = format!(
+            "{first} They wait for text such as v1.5 of the status, e.g. the review rounds \
+             line, and time out instead of failing fast when that text changes in the code of \
+             each of the files."
+        );
+        assert_eq!(text.chars().count(), 350);
+        let prompt = proposing(&g, &[&text]).await;
+        assert!(
+            prompt.contains(&format!(
+                "plain-text line of at most {MAX_LESSON} characters"
+            )),
+            "{prompt}"
+        );
+        let kept = lessons(&g.profile, &g.repo).unwrap();
+        assert_eq!(kept.len(), 1);
+        let kept = &kept[0].text;
+        assert!(kept.chars().count() <= MAX_LESSON);
+        assert!(text.starts_with(kept.as_str()) && kept.ends_with('.'));
+        assert!(text[kept.len()..].starts_with(' '), "cut mid-word: {kept}");
+        assert_eq!(kept, first);
+    }
+
+    #[tokio::test]
+    async fn a_too_long_lesson_whose_first_sentence_fits_keeps_its_whole_sentences_that_fit() {
+        let g = gathering().await;
+        let fits = "Any new API request a screen sends when it opens must succeed against the \
+                    seeded e2e agent, or handle a missing feature quietly. A failed request \
+                    shows an error toast, and that toast makes the 'ux' check fail on many \
+                    screens, for example on the axe color-contrast rule in the dark theme.";
+        let text = format!("{fits} Fix each failing request, never the toast's colors in a theme.");
+        assert_eq!(text.chars().count(), 350);
+        proposing(&g, &[&text]).await;
+        let kept = lessons(&g.profile, &g.repo).unwrap();
+        let texts: Vec<_> = kept.iter().map(|lesson| lesson.text.as_str()).collect();
+        assert_eq!(texts, [fits]);
+        let origin = g.audit()[0].origin.clone().unwrap();
+        assert!(
+            origin.contains(&format!("lesson {} kept", kept[0].id)),
+            "{origin}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_too_long_lesson_that_cant_be_shortened_is_refused_with_why() {
+        let g = gathering().await;
+        // Its first sentence alone is over the limit (the period in tests/agents.rs ends none).
+        let one = "Compare only the fields a test checks in the trust store of tests/agents.rs, \
+                   not the whole store with assert_eq, because remember_os writes the agent's OS \
+                   into it from a background task through spawn_blocking at any moment of the \
+                   test, so that a test comparing the whole store fails now and then when the \
+                   write lands right before its comparison runs.";
+        // Its first sentence fits, but alone it no longer says the lesson.
+        let short = "Keep CI green. A test in tests/agents.rs that compares the whole trust store \
+                     with assert_eq fails now and then, since remember_os writes the agent's OS \
+                     into that store from a background task through spawn_blocking while that \
+                     test runs, so compare only the fields the test checks and leave those \
+                     fields a background task writes out of the comparisons.";
+        for text in [one, short] {
+            assert_eq!(text.chars().count(), 350);
+        }
+        proposing(&g, &[one, short]).await;
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+        let origin = g.audit()[0].origin.clone().unwrap();
+        assert_eq!(
+            origin.matches(&format!("refused: {TOO_LONG}")).count(),
+            2,
+            "{origin}"
+        );
+        assert!(!origin.contains("Keep CI green"), "{origin}");
     }
 
     #[tokio::test]
