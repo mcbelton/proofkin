@@ -910,6 +910,10 @@ pub(crate) struct CheckOptions {
     pub(crate) exclusive: bool,
     /// Set to the check's process ID once it starts (to sample what it uses).
     pub(crate) pid: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// A program and its arguments to run instead of the command, which then only names the
+    /// run (in its history and its result): no shell reads them, so words a model chose can
+    /// be arguments.
+    pub(crate) program: Option<Vec<String>>,
 }
 
 /// [`run_check_in`] with `options`.
@@ -1028,7 +1032,10 @@ async fn run_check_command(
     options: &CheckOptions,
 ) -> CheckResult {
     let started = Instant::now();
-    let mut cmd = shell(command);
+    let mut cmd = match &options.program {
+        Some(argv) => program(argv),
+        None => shell(command),
+    };
     cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1095,7 +1102,9 @@ async fn run_check_command(
     result
 }
 
-/// Reads `stream` to its end into `into`, sending each chunk to `live` as it comes.
+/// Reads `stream` to its end into `into`, sending its whole lines to `live` as they come, and
+/// what follows its last line at its end: the other stream's output, sent to `live` too, never
+/// splits a line (where a test harness says how a test went).
 async fn read_streaming(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     into: &mut Vec<u8>,
@@ -1107,14 +1116,22 @@ async fn read_streaming(
     };
     // Keep both pipe buffers out of the check future, even when live output is off.
     let mut buf = vec![0u8; 8192].into_boxed_slice();
+    let mut sent = into.len();
     loop {
         match stream.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 into.extend_from_slice(&buf[..n]);
-                let _ = live.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                if let Some(last) = buf[..n].iter().rposition(|&b| b == b'\n') {
+                    let end = into.len() - n + last + 1;
+                    let _ = live.send(String::from_utf8_lossy(&into[sent..end]).into_owned());
+                    sent = end;
+                }
             }
         }
+    }
+    if sent < into.len() {
+        let _ = live.send(String::from_utf8_lossy(&into[sent..]).into_owned());
     }
 }
 
@@ -1283,20 +1300,44 @@ fn end_processes(pids: &[u32], owned_tree: bool) {
 
 fn shell(command: &str) -> Command {
     #[cfg(windows)]
-    {
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    let cmd = {
         let mut cmd = Command::new("cmd");
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
-            .arg("/D")
+        cmd.arg("/D")
             .arg("/S")
             .arg("/C")
             .raw_arg(format!("\"{command}\""));
         cmd
+    };
+    #[cfg(unix)]
+    let cmd = {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    };
+    below_normal(cmd)
+}
+
+/// The program `argv` starts with, with the rest of `argv` as its arguments, run as [`shell`]
+/// runs a command but without one.
+fn program(argv: &[String]) -> Command {
+    let (program, args) = argv
+        .split_first()
+        .map_or(("", &[][..]), |(program, args)| (program.as_str(), args));
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    below_normal(cmd)
+}
+
+/// `cmd` at below-normal priority and, on Unix, in a process group of its own.
+fn below_normal(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     }
     #[cfg(unix)]
     {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command).process_group(0);
+        cmd.process_group(0);
         // SAFETY: In the child before exec, these libc calls read or lower only its
         // own priority. They don't allocate or take locks.
         unsafe {
@@ -1308,8 +1349,8 @@ fn shell(command: &str) -> Command {
                 Ok(())
             });
         }
-        cmd
     }
+    cmd
 }
 
 pub(crate) fn tail(text: &str, max: usize) -> String {
@@ -1784,6 +1825,36 @@ mod tests {
             assert!(result.passed, "{result:?}");
             assert_eq!(result.output.trim(), expected);
         }
+    }
+
+    /// Issue #1768: a check's live output comes in whole lines, and what follows its last line
+    /// at its end, so the other stream's output never lands inside a line where a test
+    /// harness says how a test went (it flushes `test NAME ... ` before `ok`).
+    #[tokio::test]
+    async fn live_output_comes_in_whole_lines_so_the_other_stream_never_splits_one() {
+        let mut stream = (&b"running 2 tests\ntest a ... "[..])
+            .chain(&b"ok\ntest b ... "[..])
+            .chain(&b"FAILED\nend"[..]);
+        let (live, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let mut into = Vec::new();
+        read_streaming(&mut stream, &mut into, Some(&live)).await;
+        let mut sent = Vec::new();
+        while let Ok(chunk) = chunks.try_recv() {
+            sent.push(chunk);
+        }
+        assert_eq!(
+            sent,
+            [
+                "running 2 tests\n",
+                "test a ... ok\n",
+                "test b ... FAILED\n",
+                "end"
+            ]
+        );
+        assert_eq!(
+            into,
+            b"running 2 tests\ntest a ... ok\ntest b ... FAILED\nend"
+        );
     }
 
     #[tokio::test]

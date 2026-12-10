@@ -178,6 +178,12 @@ enum Command {
         /// last ran in the task, or when it started. A check after one changed runs deps first.
         #[arg(long)]
         deps: Option<String>,
+        /// What it runs besides the checks: check changed, and tests the model names.
+        #[command(flatten)]
+        offers: proofkin::checks_mcp::Offers,
+        /// The file the task's runs are counted in, with those of its earlier model runs.
+        #[arg(long)]
+        runs_file: Option<PathBuf>,
     },
     /// Sign agent profiles in/out of Copilot, Claude and Codex (each profile has its own accounts).
     #[command(subcommand)]
@@ -890,8 +896,15 @@ async fn main() -> Result<ExitCode> {
             clean,
             dry_run,
         }) => run_worktrees(&profile.name, clean, dry_run).await,
-        Some(Command::TaskChecks { dir, checks, deps }) => {
-            proofkin::checks_mcp::serve(dir, proofkin::shares::parse_checks(&checks)?, deps).await
+        Some(Command::TaskChecks {
+            dir,
+            checks,
+            deps,
+            offers,
+            runs_file,
+        }) => {
+            let checks = proofkin::shares::parse_checks(&checks)?;
+            proofkin::checks_mcp::serve(dir, checks, deps, offers, runs_file).await
         }
         None => return run_agent(cli.run).await,
     }?;

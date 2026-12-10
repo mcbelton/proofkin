@@ -369,7 +369,10 @@ pub(super) async fn teams(
 
 /// The channels of the team `team` (its ID) that the search (`?search=`) keeps, through Work
 /// IQ on the stand-in's own budget, as a channel is saved: `team`, `team_id`, `channel` and
-/// `channel_id`; and `more`, as [`chats`] answers. Refuses a team the owner isn't a member of.
+/// `channel_id`; with `take_messages_only`, why questions there get only take-a-message
+/// replies, as the stand-in checks who can read it, or null when they don't (see
+/// [`places::outsiders`]); and `more`, as [`chats`] answers. Refuses a team the owner isn't a
+/// member of.
 pub(super) async fn channels(
     State(s): State<AppState>,
     Path(team): Path<String>,
@@ -378,18 +381,20 @@ pub(super) async fn channels(
     let search = search_of(&query)?;
     let profile = s.profile_now();
     let client = client_of(&profile)?;
-    let found = places::channels(&client, &team, &search)
+    let found = places::channels(&client, &profile, &team, &search)
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let listed: Vec<Value> = found
         .items
         .iter()
-        .map(|channel| {
+        .map(|found| {
+            let channel = &found.channel;
             json!({
                 "team": channel.team,
                 "team_id": channel.team_id,
                 "channel": channel.channel,
                 "channel_id": channel.channel_id,
+                "take_messages_only": found.outside.map(places::take_messages_only),
             })
         })
         .collect();

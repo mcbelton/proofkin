@@ -92,6 +92,15 @@ pub struct Watcher<Tz: TimeZone> {
     hours_read: Option<i64>,
     /// When the Outlook audience was last read and whether it explicitly allowed everyone.
     audience_read: Option<(i64, bool)>,
+    /// The owner's profile, for their Work IQ account's tenant at each poll: their
+    /// organization, which everyone who can read a reply must be in (see [`audience`]).
+    profile: Profile,
+    /// Who can read the group and meeting chats and channels with questions, as read in the
+    /// last 15 minutes: each one's result and its time, never their members.
+    readers: audience::Kept,
+    /// Whether Work IQ gives the chat list with its members ([`CHATS`]); once it doesn't, the
+    /// watcher reads it without them ([`CHATS_WITHOUT_MEMBERS`]) until the agent restarts.
+    chat_members: bool,
     /// When the next poll is due, in seconds since the Unix epoch.
     next_poll: Option<i64>,
     /// Until when polling pauses because the budget is spent.
@@ -143,6 +152,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
             hours: None,
             hours_read: None,
             audience_read: None,
+            profile: profile.clone(),
+            readers: audience::Kept::default(),
+            chat_members: true,
             next_poll: None,
             paused_until: None,
             failures: 0,
@@ -352,6 +364,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// times, dropping their gaps that ended before `keep_from`.
     fn stop(&mut self, why: &str, now: i64, keep_from: i64) {
         self.checkpoints = Checkpoints::default();
+        self.readers.clear();
         self.reset();
         if self.polls_due {
             let mut polls = self.polls();
@@ -478,7 +491,8 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// Reads the chats with new messages where the stand-in listens now, with the owner `away`
     /// or not (see [`super::super::listening`]), and their new messages, at most
     /// [`MAX_PAGES`] fetches, advancing the checkpoints of the chats it read; then the
-    /// channels where it listens now (see [`Watcher::channels`] and [`channels::read`]).
+    /// channels where it listens now (see [`Watcher::channels`] and [`channels::read`]); then
+    /// who can read a reply where each question was asked (see [`Watcher::check_readers`]).
     async fn read(
         &mut self,
         client: &Client,
@@ -487,6 +501,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
         away: bool,
     ) -> Result<Polled, Skip> {
         let teams_replies = standin.teams_replies;
+        let tenant = self
+            .profile
+            .reload()
+            .ok()
+            .as_ref()
+            .and_then(audience::tenant);
+        self.readers.keep(tenant.as_deref(), now);
         let mut queue = Vec::new();
         if self.owner.is_none() {
             queue.push(Page::Me);
@@ -505,7 +526,12 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let chats_listen = (away && standin.unlisted_chats != UnlistedChats::Off)
             || standin.chats.iter().any(|chat| chat.listen().now(away));
         if chats_listen {
-            queue.push(Page::Chats(CHATS.to_owned()));
+            let chats = if self.chat_members {
+                CHATS
+            } else {
+                CHATS_WITHOUT_MEMBERS
+            };
+            queue.push(Page::Chats(chats.to_owned()));
         }
         let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
         let mut polled = Polled::default();
@@ -556,6 +582,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
                         self.audience_read = Some((now, all));
                     }
                     Page::Chats(url) => {
+                        if !ok && url == CHATS && (400..500).contains(&status) {
+                            self.chat_members = false;
+                            (self.log)(&format!(
+                                "stand-in: Work IQ didn't give your chats with their members (it \
+                                 answered {status}), so the agent reads the members of a group \
+                                 or meeting chat with a question on their own"
+                            ));
+                            queue.push(Page::Chats(CHATS_WITHOUT_MEMBERS.to_owned()));
+                            continue;
+                        }
                         if !ok {
                             return Err(failed.into());
                         }
@@ -565,6 +601,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             };
                             if candidates.contains_key(&id) {
                                 continue;
+                            }
+                            // Who can read a group or meeting chat, from its members in the list.
+                            let members = audience::listed(chat)
+                                .filter(|_| candidate.kind != ChatKind::OneOnOne);
+                            if let (Some(tenant), Some(members)) = (tenant.as_deref(), members) {
+                                let outside = audience::outside_of(members, tenant);
+                                self.readers.put(&id, now, outside);
                             }
                             // The owner has read up to its last message: nothing to fetch.
                             if candidate.read.is_none_or(|read| read < candidate.preview) {
@@ -677,8 +720,49 @@ impl<Tz: TimeZone> Watcher<Tz> {
             });
         }
         polled.in_channels = found;
+        self.check_readers(client, now, tenant.as_deref(), &mut polled.questions)
+            .await?;
         polled.questions.sort_by_key(|asked| asked.at);
         Ok(polled)
+    }
+
+    /// Says, on each question the owner hasn't read in a group or meeting chat or a channel,
+    /// whether people outside the owner's organization, the tenant `tenant`, can read a reply
+    /// there, or may, and why (see [`audience`]): as read in the last 15 minutes (a chat's
+    /// with the chat list), or else read now through `client`, once for each chat or channel.
+    /// Without a tenant, nothing is read, and they may. A 1:1 chat is never checked.
+    async fn check_readers(
+        &mut self,
+        client: &Client,
+        now: i64,
+        tenant: Option<&str>,
+        questions: &mut [Asked],
+    ) -> Result<(), Skip> {
+        for asked in questions {
+            if asked.read || asked.kind == ChatKind::OneOnOne {
+                continue;
+            }
+            let outside = match (tenant, self.readers.get(&asked.chat, now)) {
+                (None, _) => Some(Outside::Unknown),
+                (Some(_), Some(checked)) => checked.outside,
+                (Some(tenant), None) => {
+                    let outside = match &asked.thread {
+                        Some(thread) => {
+                            audience::read_channel(client, &thread.team, &asked.chat, tenant)
+                                .await?
+                        }
+                        None => audience::read_chat(client, &asked.chat, tenant).await?,
+                    };
+                    self.readers.put(&asked.chat, now, outside);
+                    outside
+                }
+            };
+            asked.outsiders = outside.map(|why| match asked.kind {
+                ChatKind::Channel => Outsiders::Channel(why),
+                _ => Outsiders::Chat(why),
+            });
+        }
+        Ok(())
     }
 
     /// The channels the stand-in listens in now, with the owner `away` or not: each watched
@@ -950,6 +1034,7 @@ mod tests {
                 sender,
                 text: "Hi Alice Smith, QUESTION-TEXT is the build green?".to_owned(),
                 read: false,
+                outsiders: None,
             }
         );
         let one = &found[0][1];

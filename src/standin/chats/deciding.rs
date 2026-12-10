@@ -189,7 +189,10 @@ fn listening_of(standin: &StandIn, asked: &Asked) -> Listen {
 
 /// Why the stand-in holds a reply to the question `asked` instead of posting it at `now`, if
 /// it does: it was turned off, or turned off where the question was asked, the owner is back
-/// and it answers there only while they are away, or a rule for posting holds it.
+/// and it answers there only while they are away, or a rule for posting holds it. A reply to
+/// an asker outside the owner's organization, or where people outside it can read it (see
+/// [`Asked::outsiders`]), is posted only while Outlook automatic replies are confirmed to go
+/// to everyone outside it.
 fn held(
     profile: &Profile,
     standin: &StandIn,
@@ -224,12 +227,17 @@ fn held(
     };
     let external_allowed =
         external_allowed_at.is_some_and(|read| (0..away::READ_EVERY_SECS).contains(&(now - read)));
-    let asker = asked.question().asker;
-    (!asker.in_organization(tenant) && !external_allowed).then(|| {
-        "your Outlook automatic replies aren't confirmed to allow replies to everyone outside \
-         your organization"
-            .to_owned()
-    })
+    if external_allowed {
+        return None;
+    }
+    let not_confirmed = "your Outlook automatic replies aren't confirmed to allow replies to \
+                         everyone outside your organization";
+    if !asked.question().asker.in_organization(tenant) {
+        return Some(not_confirmed.to_owned());
+    }
+    // Where people outside the organization can read it, it is held as for an asker outside it.
+    let outsiders = asked.outsiders?;
+    Some(format!("{}, and {not_confirmed}", outsiders.describe()))
 }
 
 /// Why a reply wasn't posted, and whether it may have been all the same: Work IQ answered a
@@ -407,13 +415,7 @@ impl Decide for Decider {
 fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
     let mut owner = Owner::of(profile);
     owner.ids.push(id.to_owned());
-    owner.organization = profile
-        .config
-        .workiq
-        .as_ref()
-        .map(|account| account.tenant_id.trim())
-        .filter(|tenant| !tenant.is_empty())
-        .map(str::to_owned);
+    owner.organization = audience::tenant(profile);
     owner
 }
 
@@ -447,8 +449,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::tests::{
-        ADELE, Alice, GROUP, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, adele, busy, chat, iso,
-        list, megan, message, ms, ok, refused, user, utc,
+        ADELE, Alice, GROUP, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, adele, busy, chat,
+        colleagues, iso, list, megan, message, ms, ok, refused, user, utc,
     };
     use super::*;
     use crate::standin::answers::{self, Answer};
@@ -1045,9 +1047,13 @@ mod tests {
     /// A channel of the same team that Alice doesn't watch.
     const RANDOM: &str = "19:random9f8e7d@thread.tacv2";
 
-    /// Alice watches the channel Releases of the team Payments, looked up, and the channel
-    /// General of the team Platform, written by hand without its IDs.
+    /// Alice watches the channel Releases of the team Payments, looked up, a standard channel
+    /// whose team has only her colleagues as members, and the channel General of the team
+    /// Platform, written by hand without its IDs.
     fn watch<Tz: TimeZone>(alice: &Alice<Tz>) {
+        let releases = json!({ "id": RELEASES, "membershipType": "standard" });
+        alice.serve(&audience::channel_info(TEAM, RELEASES), ok(releases));
+        alice.serve(&audience::team_members(TEAM), list(colleagues(), None));
         alice.change(|standin| {
             standin.channels = vec![
                 channels::Channel {

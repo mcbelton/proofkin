@@ -201,15 +201,18 @@ pub(super) fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
-    start_task_with(s, body, via, false)
+    start_task_with(s, body, via, None)
 }
 
+/// Starts a task as [`start_task`] does; `asked`, for a question sent through Chat, is what
+/// it asked: it runs as a question (no tools, in an empty folder) and its task keeps it.
 pub(super) fn start_task_with(
     s: &AppState,
     body: TaskBody,
     via: Option<&'static str>,
-    chat: bool,
+    asked: Option<super::chat::ChatAsk>,
 ) -> Result<TaskView, ApiError> {
+    let chat = asked.is_some();
     let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(bad_request("prompt is empty"));
@@ -401,6 +404,7 @@ pub(super) fn start_task_with(
         Route::Squad(_, choice) => choice.peer.name.clone(),
     };
     let mut view = standalone_task(id, body.provider, prompt, target, via);
+    view.chat = asked;
     if images {
         let kept = s
             .info
@@ -532,6 +536,8 @@ pub(super) fn standalone_task(
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        chat: None,
+        asked_again: None,
     }
 }
 

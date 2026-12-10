@@ -5220,8 +5220,12 @@ review @alice:app verify=test Check the change:
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
-  says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
-  minutes, the runtime's limit. The tool shares the workers' check slots. The 30 minutes
+  says whether it passed, with the end of its output: at most 10 runs a task, its retries
+  included, each up to 30 minutes, the runtime's limit. At `full` access it also runs check
+  `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
+  need the loopback the sandbox blocks (see [the shell sandbox](#the-shell-sandbox-full)); a
+  CI fix gets the tool too, with its round's checks and named tests. The tool shares the
+  workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
   wait separately from the time the command ran. It sends progress to clients that ask for
   it so they can keep waiting. A provider's transport deadline is separate from the check
@@ -8119,7 +8123,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
-  [squads and plans](#squads-and-plans)).
+  [squads and plans](#squads-and-plans)). The feed says how many it cancelled and where
+  each goes on: a chat question with **Ask again**, a plan step with its plan's
+  **Resume…**.
+  A question asked in **Chat** that failed or was cancelled (by you, or by the agent
+  stopping) has **Ask again** on its card in **Tasks**: it asks the same responder the same
+  question, with the same provider, model and reasoning effort (`POST /api/chat/ask` with
+  `"repeats": <its task ID>`), without looking up context in peers' notes. The new task's
+  card links back to the question it asks again, and the old card says **Asked again (#N)**
+  and offers it no more. A question sent with images says to ask it again from **Chat**,
+  since its images aren't sent again from Tasks. Plan steps, running tasks and answered
+  questions have no **Ask again**: a plan's steps go on with **Resume…**.
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
   ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
   newest run failed (see below), so you can look at them first, or while the boss waits to
@@ -8458,10 +8472,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
   heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
   move onto a line under its heading, aligned to the right, instead of running over it; a
-  button's label never breaks. Under the feed, **Message box** hides the message box
-  so the feed grows, and the border above it resizes the split between the feed and the
-  message box the same way. The layout is kept in this browser; **Reset layout** in the
-  header returns every pane, card and the message box to the default. On phones the panes
+  button's label never breaks. Under the feed, **Composer** hides the composer (where
+  you write for **Chat**, **Run task**, **Plan** and **Develop**) so the feed grows, and the
+  border above it resizes the split between the feed and the composer the same way. The
+  layout is kept in this browser; **Reset layout** in the header returns every pane, card
+  and the composer to the default. On phones the panes
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
@@ -8469,7 +8484,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-  message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
+    composer and the tasks. Its sections are **This agent** (name and identity, the ticket,
   pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
@@ -9877,7 +9892,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
-| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. It needs Work IQ signed in (`proofkin auth login workiq`) |
+| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. It needs Work IQ signed in (`proofkin auth login workiq`) |
 | `proofkin standin channel remove <team> <channel> --profile P` | Stops watching a channel, named by its names (in any case) or IDs |
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
@@ -9915,6 +9930,8 @@ opens a dialog that changes everything the commands above change, in five tabs:
   `standin channel add` watches too), each with its mode (Off, When I'm mentioned, or Any
   question to the group, labeled AI) and when it answers (while you're away, or always,
   labeled AI). A search finds your chats, teams and a team's channels through Work IQ to add;
+  a channel that people outside your organization can read, or may, says under it, as
+  `standin channel add` does, that questions there get only take-a-message replies.
   **Save changes** saves them all. Last poll says which chats and channels it read and when
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
@@ -10024,8 +10041,10 @@ nothing of the log goes to peers.
   below): it logs how many it found ("stand-in: found 3 new questions to you in your
   Teams chats ... (a dry run: nothing is posted)", or "(Teams replies are on: it posts its
   replies)"), never what they say. It fetches
-  `/me/chats?$expand=lastMessagePreview` every 2 minutes in your working hours (from your
-  Outlook settings, in the machine's time zone) and every 15 minutes outside them; the chats
+  `/me/chats?$expand=lastMessagePreview,members` (each chat with its members, or without them
+  once Work IQ refuses that, until the agent restarts) every 2 minutes in your working hours
+  (from your Outlook settings, in the machine's time zone) and every 15 minutes outside them;
+  the chats
   whose last message is newer than the agent's checkpoint for them (the start of your
   absence at first) and that you haven't read have their messages fetched in one batched
   fetch. A question is a new message from someone else: any in a 1:1 chat, and in a group or
@@ -10046,7 +10065,21 @@ nothing of the log goes to peers.
   question you had already read is logged as a skip (rule 0) without the model being asked.
   The asker is the sender's Teams user ID, in their tenant; your organization is your Work IQ
   account's tenant, so the stand-in takes a message from a guest from another tenant, and the
-  message waits in `proofkin standin queue`. Allow and deny lists match Teams senders by
+  message waits in `proofkin standin queue`. In a group chat, a meeting chat or a watched
+  channel, everyone who can read the reply must be in your organization too: a chat's
+  members (with the chat list when Work IQ gives them, else read on their own), a channel's
+  members (for a standard channel, its team's) and, for a shared channel, the teams it is
+  shared with (another organization's team counts as outside; of your own teams, the members
+  allowed in are checked). Anyone from another tenant, with the guest role, or with an
+  identity type other than `aadUser` is outside, and members Work IQ doesn't give, or whose
+  read fails, count as outside too. Then the question gets what an asker outside your
+  organization gets: the take-a-message reply, never an answer, and the log and queue say why
+  without naming anyone ("people outside your organization can read this chat (guests are
+  among its members)"). 1:1 chats aren't checked. These reads count toward the stand-in's
+  daily Work IQ budget; the agent keeps only each chat's or channel's result and its time, in
+  memory, for at most 15 minutes, never the members (see
+  [Who can read the reply](docs/stand-in.md#who-can-read-the-reply)). Allow and deny lists
+  match Teams senders by
   their Teams user ID, not their address. The agent's log shows only the decision ("stand-in:
   decided on a question to you in a Teams chat: answer (rule 8); dry run: would reply,
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
@@ -10066,19 +10099,21 @@ nothing of the log goes to peers.
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.
   Before turning them on it prints the rules that can't be turned off (each reply says it is
   an AI acting for you and carries the label; it answers only from your topics and only
-  people in your organization; only the replier posts, in plain text, in the question's own
-  chat; one reply per question, the chat cooldown and the per-asker limit; failed posts wait
-  in your queue and are never retried; `standin off` stops it at once and it stops when you
-  are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms for scripts, and is
-  needed when there is no terminal to ask on. While they are on, each answer or
-  take-a-message reply is posted once, as a reply quoting the question in its own chat
-  (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label; in a
-  watched channel, in the question's thread (see **Watched channels** below); skips
+  people in your organization, and in a group chat, meeting chat or watched channel only
+  where everyone who can read the reply is in it; only the replier posts, in plain text, in
+  the question's own chat; one reply per question, the chat cooldown and the per-asker limit;
+  failed posts wait in your queue and are never retried; `standin off` stops it at once and
+  it stops when you are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms
+  for scripts, and is needed when there is no terminal to ask on. While they are on, each
+  answer or take-a-message reply is posted once, as a reply quoting the question in its own
+  chat (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label;
+  in a watched channel, in the question's thread (see **Watched channels** below); skips
   get none. The reply is logged before it is posted, so one reply per question, the chat
   cooldown and the per-asker limit hold across agent restarts. Just before posting, the
   agent reads the settings again: if the stand-in was turned off, you are back, or the agent
   release can no longer be used, nothing is posted. It also posts nothing if your Teams
-  organization isn't known. Outside it, the take-a-message reply is posted only if Outlook
+  organization isn't known. Outside it, and in a group chat, meeting chat or watched channel
+  that people outside it can read, or may, the take-a-message reply is posted only if Outlook
   automatic replies are set to **Everyone** (`externalAudience: all`). A setting of **None**,
   **Contacts only**, or an unconfirmed setting holds the reply. The result goes into the
   stand-in's log:
@@ -10255,7 +10290,9 @@ nothing of the log goes to peers.
   5. the question mentions a never-answer subject: `take-message`;
   6. an allow list is set and the asker isn't on it, or the asker is outside your
      organization: `take-message`. For now your organization is the domain of your Work IQ
-     account's address; without one it isn't known, and every asker counts as outside it;
+     account's address; without one it isn't known, and every asker counts as outside it. In
+     Teams, a question in a group chat, meeting chat or watched channel that people outside
+     your organization can read, or may, gets `take-message` too (see **Teams chats** above);
   7. no topic is in answer mode (a topic whose knowledge the labels don't allow, or that
      can't be read, only takes messages): `take-message`;
   8. otherwise the model decides (below): it answers from a topic, or the stand-in takes a
@@ -11180,6 +11217,38 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the one that runs its checks while it works) run outside the sandbox, with your rights,
   as the checks after the model do; so a check that builds into a folder outside the
   workspace (a shared `CARGO_TARGET_DIR`, say) works while the model works too.
+- **Tests that need loopback run through the checks tool** (issue #1768): the sandbox blocks
+  loopback with the rest of the network, so a test that starts a local server or connects to
+  `127.0.0.1` fails in the model's shell. Loopback stays blocked because it would let a model
+  reach the agents' own loopback services: their MCP server, A2A and the web UI. Instead, at
+  `full` access, a Copilot or Claude model's `run_check` tool (MCP server `proofkin-checks`,
+  see **Checks while it works**) runs, outside the sandbox:
+  - the step's checks with a fixed command (in a CI fix, the round's);
+  - check `changed` on the workspace as it is now, comparing it with the commit the task
+    started from, as the runtime runs it after the model (not in a CI fix);
+  - up to 20 tests named in one call. A Rust test goes by its full name (letters, digits,
+    `_`, `::` and `-`), and the named ones run together in one run of the folder's test
+    command with an exact filter: its `test` check, or else the first check that runs
+    `cargo test` or `cargo nextest run` with options only (less `-q`, so the test harness
+    says how each test went). A folder without one runs no Rust tests by name, and the tool
+    says so. A test file goes by its path under `tests/`, with
+    `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, or a file in
+    `tests/NAME/` beside its `main.rs`) runs as that whole target, and a Node.js test file
+    (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
+    before anything runs, and the call isn't counted: a space, a shell character, a
+    backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,
+    no names at all, or more than 20.
+
+  These run as the checks after the model do: outside the sandbox, with your rights, in the
+  workers' check slots, each call one run of at most 30 minutes, at most 10 calls a task:
+  a retry, or another model the task falls back to, gets only the calls left.
+  They are never evidence: only the checks the runtime runs after the model count. Models are
+  told: a plan step's instructions say that its shell's sandbox blocks loopback and other
+  network access, and to run the tests that need it through `run_check` (check `changed` or
+  named tests); a CI fix's prompt names the tests CI's log says failed (from cargo test,
+  nextest or `node --test` output, at most 20, and only names the tool would run) and says
+  to run them through the tool ([a test the sandbox
+  blocked](docs/troubleshooting.md#a-test-the-sandbox-blocked)).
 - **The same Node.js as the agent**: a Copilot model's shell finds the Node.js the agent's
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.
@@ -11552,7 +11621,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing

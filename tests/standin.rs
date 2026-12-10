@@ -226,6 +226,7 @@ fn logged(home: &Path, asker: &str, text: &str, age: u64) -> proofkin::standin::
         asker: proofkin::standin::parse_asker(asker).unwrap(),
         chat: "19:chat@thread.v2".to_owned(),
         at: proofkin::runs::unix_now() - age,
+        outsiders: None,
     };
     let mut stand_in = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
     stand_in.enabled = true;

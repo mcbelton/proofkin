@@ -499,6 +499,7 @@ mod tests {
             },
             chat: chat.to_owned(),
             at: NOW - 3600,
+            outsiders: None,
         };
         let reason = "no topic answers it".to_owned();
         let judged = Judgment {
@@ -719,6 +720,7 @@ mod tests {
             asker: adele(),
             chat: "19:adele@unq.gbl.spaces".to_owned(),
             at: NOW + 60,
+            outsiders: None,
         };
         let judged = standin.judge(&owner, &question, &[], &profile.knowledge());
         let asking = Asking {
