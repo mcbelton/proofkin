@@ -133,6 +133,11 @@ pub struct RunRecord {
     /// The plan ID of the run this one resumes, when that run had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumes_plan: Option<u64>,
+    /// The session keeping watch started or resumed this run, or one it resumes (#1814): a
+    /// run that resumes it carries that too, and the boss leaves to its owner the merge of a
+    /// pull request of either that changes `.proofkin/`. Local only, as [`RunRecord::plan`] is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_watch: bool,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -412,6 +417,7 @@ impl RunRecord {
             lessons: None,
             plan: None,
             resumes_plan: None,
+            by_watch: false,
             steps: plan
                 .steps
                 .iter()

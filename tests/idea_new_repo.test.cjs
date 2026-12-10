@@ -67,6 +67,7 @@ const peers = [
 const squads = [{ name: "any", built_in: true, members: [{ name: "office", online: true }, { name: "laptop", online: true }] }];
 const sandbox = Object.assign(loadApp({}), { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
 Object.assign(sandbox, { api, confirmDialog, toast, state: { peers, squads } });
+vm.runInContext(read("menu.js"), sandbox, { filename: "menu.js" });
 vm.runInContext(read("idea.js"), sandbox, { filename: "idea.js" });
 vm.runInContext("initIdeas()", sandbox);
 

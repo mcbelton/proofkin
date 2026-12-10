@@ -126,6 +126,15 @@ if (args[0] === "pr") {
     }
     if (state.realMerges) realMerge(pinned, 7);
     record({ op: "Merged", variables: { head: pinned } });
+    // With `bossMergeAnswerAfter`, GitHub answers the merge only once the test writes that file
+    // beside the log, so the step's agent sees the merge first (#1878). A test that fails before
+    // writing it leaves no call behind: it answers after 2 minutes.
+    if (state.bossMergeAnswerAfter) {
+      const answer = path.join(__dirname, state.bossMergeAnswerAfter);
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      const until = Date.now() + 120000;
+      while (!fs.existsSync(answer) && Date.now() < until) Atomics.wait(pause, 0, 0, 2);
+    }
     if (state.bossMergeLostAnswer) {
       fs.writeSync(2, "HTTP 504: Gateway Timeout (https://api.github.com/graphql)");
       process.exit(1);
@@ -309,6 +318,24 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
     `${match[1]}..main`], { encoding: "utf8" }).trim());
   record({ op: "BossCompare", variables: { head: match[1], behind } });
   console.log(JSON.stringify({ behind_by: behind }));
+  process.exit(0);
+}
+// The files pull request #7 changes, as GitHub lists them to the boss a page at a time (#1814):
+// those its branch changes since main, then those `state.pullFiles` gives (with a renamed one's
+// `previous_filename`).
+const filesEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/pulls/7/files?"));
+if (filesEndpoint) {
+  assert.ok(boss, "only the boss reads the files a pull request changes");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const query = new URLSearchParams(filesEndpoint.split("?")[1]);
+  assert.equal(query.get("per_page"), "100");
+  const page = Number(query.get("page"));
+  const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
+    `main...${head()}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
+  const files = [...changed.map((filename) => ({ filename })), ...(state.pullFiles ?? [])];
+  record({ op: "BossPullRequestFiles", variables: { head: head(), page } });
+  console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
   process.exit(0);
 }
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and

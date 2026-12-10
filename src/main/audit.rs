@@ -112,6 +112,10 @@ pub(super) fn run_audit(
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
+            AuditRecord::ChatAction(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
             AuditRecord::PlanPriority(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;

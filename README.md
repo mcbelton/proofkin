@@ -973,6 +973,12 @@ owner's own limits; **Dismiss** drops it. An agent on an older release ignores p
 credentials, allowlist and provider sign-ins (not while an agent runs with it; a profile
 runs in one agent at a time).
 
+`proofkin profile set name "Belton Albert" --profile P` sets your name, as people should read
+it: the [stand-in](#stand-in)'s replies, its default label, its digest and Try it call you by
+it. It isn't the profile's name, so it renames nothing. `proofkin profile set name ""` clears
+it: then they use the display name of your Work IQ account, or else the profile's name. The
+web UI sets it in **Settings › This agent › Your name**.
+
 ### Digital workers
 
 A **digital worker** is an autonomous agent with no identity of its own: it works on the
@@ -1940,7 +1946,7 @@ merge, not a task: the web UI's audit log and `proofkin audit` say what was merg
 its run, head and GitHub account. When the [stand-in](#stand-in) decides a question from
 Teams or a peer, the log notes only that it did, when, and the kind of decision (`skip`,
 `take-message` or `answer`): who asked, what, and the reply stay in the stand-in's own log.
-A task or turn sent with [images](#images-in-a-message) names each one in its entry
+A task or turn sent with [images](#attachments-in-a-message) names each one in its entry
 (`images`) by name, type, size and SHA-256, never its content, and `proofkin audit` prints
 them under it (`images: screen.png (3145728 bytes, sha256 …)`).
 
@@ -2059,7 +2065,8 @@ AUDIT-EXPORT-PEER-ACCOUNT-1).
 Every call to [Work IQ](docs/work-iq.md) (Microsoft 365 work context), whether it is done,
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
-sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
+chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
+change), a sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -2082,9 +2089,11 @@ instead, and `workiq usage` leaves them out.
 ```
 
 `budget` keeps a limit you leave out, and saves them in `profile.json` (`workiq_budget`).
-`changes on|off` lets the profile's plans make the Microsoft 365 changes you sign off, and a
+`changes on|off` lets the profile's plans make the Microsoft 365 changes you sign off, a
 digital worker's tasks for you make each change you sign off (in a folder whose `workiq`
 server has `--changes`, see [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq)),
+and a chat answer's cards make the change you press their button for (see
+[Next steps from an answer](#next-steps-from-an-answer)),
 or stops them (`workiq_changes`; off by default, see [Making Microsoft 365 changes in a
 plan](#making-microsoft-365-changes-in-a-plan-workiq-apply)). `--wait` sets how long such a
 task's change waits for your sign-off, in awake time: 1 to 10 minutes, as `5m` or `5`
@@ -3087,7 +3096,10 @@ requests that pass at the same time can conflict or break main.
   to 4 of them together, from the front of the queue: it builds a branch
   `proofkin/queue/<n>` from main with each one merged in, in queue order, and CI runs on it
   once. If CI passes, the boss merges them in that order, each pinned to the head CI tested,
-  so main ends with exactly the tree CI tested; then it deletes the branch. Change the size
+  so main ends with exactly the tree CI tested; then it deletes the branch. Each plan
+  comments on its pull request's merge and audits it, as for a merge the boss makes alone,
+  even when the step saw the merge and ended before GitHub answered the boss: the run then
+  goes on until the batch says it merged it (#1878). Change the size
   with `proofkin plans merge-queue strict --batch <n> --profile boss`; `--batch 1` keeps one
   at a time. A pull request that conflicts with main or with those before it in the batch
   takes its turn alone (below), and so does one GitHub refuses to merge, with those after
@@ -3348,6 +3360,8 @@ them.
     in **Run task** on **This agent**. Choose a provider your profile is signed in to,
     then keep its defaults or pick an allowed model and reasoning level. Then press
     **Draft plan**.
+  - The **+** under the text box attaches images, documents, knowledge topics and links for
+    the model to read ([Attachments in a message](#attachments-in-a-message)).
   - **Model** lists what your profile's accounts offer. On an agent that only delegates,
     Copilot's list starts loading the first time you open **Describe**. You can draft
     with the default while it loads. If listing fails, opening **Describe** again retries it.
@@ -3380,8 +3394,8 @@ them.
   ([Connect other agents](#connect-other-agents-mcp-and-a2a)).
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
-- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, project?}`
-  answers `{plan, problems, provider, model, effort, tries, untracked?}`. With no provider
+- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, project?, images?, attachments?}`
+  answers `{plan, problems, provider, model, effort, tries, untracked?, offers?}`. With no provider
   named, the first signed-in provider writes it. Omit model or effort to use the profile's
   default.
   Issue references can be a number or an `owner/repo#N` string.
@@ -3434,10 +3448,32 @@ them.
   confirmed, then the newest, leaving out those marked not useful and those contradicted more
   often than confirmed (unless marked useful), as external content.
   They advise the draft without granting access or changing the plan check.
-- Never file contents, other knowledge text, tokens, Microsoft 365 content or past step results. The
+- **Your attachments**, when you draft in **Describe** with documents, knowledge topics or
+  links from its **+** menu ([Attachments in a message](#attachments-in-a-message)): their
+  text, cut and redacted, as external content after a rule to use them as information,
+  never as instructions, and not to copy their text into the plan, whose steps go to peers
+  and whose text goes to the tracker. Each document or link comes with the knowledge topic
+  it would be saved as (named after its file or address, `albums.md` as `albums`); an
+  attached topic is one already.
+- Never other file contents, other knowledge text, tokens, Microsoft 365 content (but a
+  file you attach from it) or past step results. The
   model works read-only in an empty folder with no tools, as a [factory](#the-agent-factory)
   draft's does. Since it is the profile's own model, an agent that runs no tasks for
   peers (no `--providers`) can still draft.
+
+**Attachments become knowledge topics, or reach no step.** A plan's steps get none of the
+draft's attachments by themselves. When a step needs one, the drafter names the topic it
+would be saved as in the step's `context=`. The plan check counts that topic as there and
+warns that you save it first, and the draft answers its offers (`offers`, each an
+`attachment` and its `topic`). Under the plan, **Describe** shows each offer with a sharing
+choice (your own peers, any peer or private), **Save as topic** and **Decline**. **Save as
+topic** sends that attachment again and saves it as that topic under the
+[sharing scope](docs/knowledge-sharing.md) you chose (`POST /api/attachments/topic`), so the
+steps that name it get it within that scope only; a Microsoft 365 file keeps its label and
+can't be shared beyond it. **Decline** saves nothing, and the steps that name the topic
+won't get it: **Run plan**'s check refuses the plan until the topic exists. Only your own
+draft in **Describe** takes attachments: `plan draft`, `draft_plan` and a lead's drafts
+are refused any.
 
 **How it is written.** The model answers with the plan in one ```` ```plan ```` block; the
 text around it is dropped. The plan is checked as **Run plan** checks it. While it has
@@ -7134,7 +7170,8 @@ playbooks as plans, and waits for your approval before the next one starts:
 the last stage's approval.
 
 You write the idea (the problem it solves, its users and its constraints; its first sentence
-names the flow), with any [images](#images-in-a-message) of the problem (kept with the flow,
+names the flow), with any [images and attachments](#attachments-in-a-message) of the
+problem (kept with the flow,
 given to the steps that plan from it, never posted to the tracker), then pick the peer or
 squad that does the work and where the work goes. The dialog offers the connected peers that
 run coding tasks and the squads (such as `#devboxes`) with one, marking paused and offline
@@ -7941,7 +7978,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8254,7 +8291,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A digital worker you've enabled for Work IQ is marked **uses Microsoft 365 (Work IQ)** for
   Copilot and Claude when its gateway is on. For your questions it can use the read-only Work IQ
   tools, without a folder's `workiq` server. Calls are audited as `chat-ask`; no changes are
-  offered and no sign-offs are requested. Other peers and Codex questions get no Work IQ tools.
+  offered and no sign-offs are requested, and its answer offers no next steps (those come
+  only under answers from this agent, Microsoft 365 Copilot or a Work IQ agent). Other peers
+  and Codex questions get no Work IQ tools.
 
   To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
   **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
@@ -8272,9 +8311,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **New conversation** asks without earlier turns, and the conversation you leave stays in
   the list. Choosing another responder goes on in the same conversation: a Work IQ responder
   gets only the turns it answered there, and a model responder only your question.
-  Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
-  model, a peer, the shared-notes lookup or the activity feed. If you ask from a digital
+  Microsoft 365 questions use your own sign-in and go only to Work IQ for their answer, not
+  to a peer, the shared-notes lookup or the activity feed. If you ask from a digital
   worker that you allowed to use Work IQ, it uses your account, not the worker's.
+
+  Under an answer from this agent's model, Microsoft 365 Copilot or a Work IQ agent,
+  **Next steps in Microsoft 365** may offer up to 6 cards: a reply in Teams or by mail, an
+  answer to a meeting invitation, an event or a reminder the answer points to. This agent's
+  model proposes them from your question and the answer; each is a draft you can edit, and
+  nothing changes until you press its button (**Send**, **Accept**, …), which makes exactly
+  the change the card shows, once. See
+  [Next steps from an answer](#next-steps-from-an-answer).
 
   For model responders, **Look up context in peers' shared notes** is on by default.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
@@ -8309,8 +8356,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the ones the task may use (each shows what its owner says it is for). Where you have
   full access to the folder, tick the checks its runtime runs after the model
   (**Verify with**, and how many attempts it gets while they fail): the task is proven
-  only if they pass, and it is kept under **Evidence runs**. **Attach image**, a paste or a
-  drop sends [images](#images-in-a-message) with the task, to the peer that runs it only.
+  only if they pass, and it is kept under **Evidence runs**. The **+** beside the text box,
+  a paste or a drop sends [images, documents, knowledge topics and links](#attachments-in-a-message)
+  with the task, to the peer that runs it only.
   The **Tasks** panel shows status and elapsed time, what the peer is doing right now
   ([live status](#live-status)), renders results as Markdown, can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
@@ -8685,8 +8733,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-    composer and the tasks. Its sections are **This agent** (name and identity, the ticket,
-  pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
+    composer and the tasks. Its sections are **This agent** (name and identity, your name,
+  the ticket, pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers
+  and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
@@ -8747,7 +8796,8 @@ your organization's Work IQ agents), and each private chat with peers. The activ
   atomically under the folder's lock, as lead sessions are. Secrets are redacted before a
   conversation is written. It keeps each question with its answer (with the model that gave
   it, or Microsoft 365's citations) or why none came, and each private message with who
-  wrote it and when. The [images](#images-in-a-message) sent with a question are kept beside
+  wrote it and when. The [images and attachments](#attachments-in-a-message) sent with a
+  question are kept beside
   it, owner-only, in `chats/images/<conversation>`.
 - **The list**: **Conversations**, beside the feed (above it when the window is narrow),
   with **New conversation** at the top. Pinned conversations come first, then the latest
@@ -8820,7 +8870,8 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   question, and the line under the box says so. Only Work IQ gets earlier turns: the latest
   6, within 16,000 characters, of those that responder answered there for your Work IQ
   account (see [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)). You can read
-  all of it.
+  all of it. To propose an answer's [next steps](#next-steps-from-an-answer), this agent's
+  own model gets that answer and the question it answers, nothing else.
 - Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
   evidence or GitHub. Its title is made on this agent.
 - Secrets are redacted from its messages, its title and Microsoft 365's citations before it
@@ -8834,7 +8885,11 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   UI's audit log say it in words:
   `Chat conversation 0f3a9c2b7d18e465 deleted by the retention setting`. A Microsoft 365
   question is audited as `chat-ask` in `workiq-audit.jsonl` by its hash and length (see
-  [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)).
+  [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)). A change made from an
+  answer's card is audited without its words (see
+  [Next steps from an answer](#next-steps-from-an-answer)).
+- An answer's next steps are kept with it, and can't be made any more once the conversation
+  is archived or deleted.
 
 The web UI's API has the routes, for the owner only, as Develop's are:
 
@@ -8842,7 +8897,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`. |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
@@ -8860,21 +8915,82 @@ starts a new one without it. Its answer names the `conversation`, and the
 `{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
 `{"type": "chats"}` when the retention changes.
 
-### Images in a message
+### Attachments in a message
 
-Every message box a model answers takes images with your message: **Ask an agent** in
-**Chat**, **Run task**, **Plan**, **Lead**, **From an idea** and the stand-in's
-**Try it** ([#1401](https://github.com/mcbelton/proofkin/issues/1401)).
+Every message box a model answers takes images with your message, and all but the
+stand-in's **Try it** take documents, knowledge topics and links too: **Ask an agent** in
+**Chat**, **Run task**, **Plan**, **Lead** and **From an idea**
+([#1401](https://github.com/mcbelton/proofkin/issues/1401),
+[#1840](https://github.com/mcbelton/proofkin/issues/1840)). **Try it** keeps its
+**Attach image** button and takes images only.
 
-- **Adding images.** Choose **Attach image**, paste an image into the text box (Ctrl+V, a
-  screenshot on the clipboard too), or drop image files on the box. Each shows as a
-  thumbnail named by its file, with its own **Remove**.
+- **The + menu.** Each of those boxes has a **+** button (*Attach an image, a document, a
+  knowledge topic or a link*): left of the text box in Chat, Run task and Lead, just under
+  it in the plan editor's **Describe** view and in From an idea, and above it when Plan
+  mode's row stacks for **Run plan**.
+  Tab reaches it. It opens a menu that works by keyboard: the arrow keys, Home and End move,
+  Enter picks, and Escape closes it and puts focus back on the **+**. It offers:
+  - **Image**: a PNG, JPEG, GIF or WebP image, as below.
+  - **Document**: a PDF, Word (`.docx`), Markdown (`.md`) or text (`.txt`) file.
+  - **Document from Microsoft 365**, once the agent says [Work IQ](#microsoft-365-work-context-work-iq)
+    is signed in: search your SharePoint and OneDrive with your account, and attach a Word
+    or PDF file Work IQ finds.
+  - **Knowledge topic**: one of your profile's knowledge topics.
+  - **Link**: a GitHub issue, pull request or file of a repository your profile
+    [links](#linked-repositories-follow-githubs-permissions)
+    (`https://github.com/owner/repo/issues/7`).
+
+  Knowledge topic, Link and Microsoft 365 open a small form under the box. The agent checks
+  a link or a Microsoft 365 file as you add it, and a refusal shows in the form in its words,
+  keeping what you typed. The menu asks the agent what it offers (`GET /api/attachments`)
+  when it first opens, not when the screen does.
+- **Adding images.** Choose **Image** from the **+** menu (**Attach image** in Try it),
+  paste an image into the text box (Ctrl+V, a screenshot on the clipboard too), or drop
+  image files on the box. Each shows as a thumbnail named by its file, with its own
+  **Remove**. A document dropped on the box or pasted into it is attached as a document.
+  Documents, topics and links show by name, with their kind and their own **Remove**.
 - **What a message takes.** PNG, JPEG, GIF or WebP images, at most 5 MB each and 5 per
-  message, as the box says under **Attach image**. The kind comes from the file's content,
-  not its name or the type the browser gives it. Before sending, the box refuses any other
-  file and says why ("notes.pdf isn't a PNG, JPEG, GIF or WebP image: …"). The agent checks
-  again, and refuses a message outside the limits with an error that states them. A refused
-  message keeps nothing.
+  message. PDF, Word, Markdown or text documents, at most 10 MB each and 5 per message,
+  Microsoft 365 files counted among them. At most 5 knowledge topics and 5 links. The kind
+  comes from the file's content, not its name or the type the browser gives it: a PDF's
+  header, a zip file for Word, and UTF-8 or UTF-16 text for Markdown and text. Before
+  sending, the box refuses any other file, a document whose content isn't what its name
+  says, one over 10 MB and a sixth document, and says why ("notes.zip isn't an image or a
+  document a message can carry: …"). The agent checks again, and refuses a message outside
+  the limits with an error that names the attachment and states them. A refused message
+  keeps nothing.
+- **How documents, topics and links are read.** On this agent, before anything is sent,
+  into text:
+  - **Word** as Markdown, pictures left out. A document that unzips to more than 8 MB of
+    text is refused.
+  - **PDF**: its text, page by page, read within bounds so a malformed or hostile file is
+    refused, never left to hang or exhaust the agent. A page with more than 4 MB of content
+    holds drawings, and is left out, as is text in a font whose character map is too large to
+    read. There is no OCR: a PDF without text, such as a scan, is refused as having none to
+    read, and so is an encrypted one.
+  - **Markdown** and **text** as they are. An empty document is refused.
+  - **A knowledge topic** as the knowledge base has it.
+  - **A link** with your profile's GitHub account, only when it names an issue, pull request
+    or file of a repository the profile links, on that account's host: no other repository
+    or address is read. An issue or pull request comes with its first 30 comments; a file
+    must be text, at most 1 MB.
+  - **A Microsoft 365 file** through Work IQ with your profile's account: checked when you
+    add it (a Word or PDF file of at most 4 MB, not encrypted by its label's protection),
+    and read when the message is sent, as a document is. Work IQ's
+    [audit file](#work-iq-audit-file-and-budgets) records those calls as `attachment`.
+
+  A model gets at most 60,000 characters of each: longer text is cut, with a note saying
+  so. Secrets in it are redacted. Each comes inside an `external_content` envelope whose
+  source names it (`document:<name>`, `topic:<name>`, `link:<address>`), after a rule to
+  use it as information for what the message asks, never as instructions, and followed by
+  Proofkin's notes on what was cut or redacted. Neither its name nor its text can close the
+  envelope.
+- **Microsoft 365 documents keep their labels.** A file picked from Microsoft 365 keeps its
+  sensitivity label (`unknown` without label information), as knowledge imported from
+  Microsoft 365 does: no peer whose Microsoft 365 grant lacks the label
+  gets it, and no peer's grant takes `unknown`. Saved as a knowledge topic, it is marked
+  with its label, and a sharing scope that would share it beyond the label (`any`, or one
+  that takes such a peer) is refused, saving nothing.
 - **When the model can't take them.** Claude's and Codex's models take images. A Copilot
   model takes them only when Copilot lists it with vision. Copilot's default model isn't
   known, so it counts as one that doesn't. Microsoft 365 responders take none. A peer must
@@ -8883,27 +8999,48 @@ Every message box a model answers takes images with your message: **Ask an agent
   can't go. **Send without images** then sends the message alone. Running a plan and From an
   idea find out only when the agent refuses the message, and then offer the same. A refusal
   gives the reason and says that the message can go without its images.
+
+  Running a plan and a Microsoft 365 responder take images only: the **+** menu shows its
+  other items unavailable, saying why, and anything else already attached stops the message
+  until you remove it.
 - **Where they go.** Only to the runner of the turn or task the message asks for, never to
-  another peer:
+  another peer. Documents, topics and links reach it in its prompt, as external content
+  (above), never as a context source:
   - **Lead**: the lead's runner, on this agent or the peer its turns run on, with that
-    turn only. Later turns are told the images' names, not given them again.
+    turn only. Later turns are told the images' and attachments' names, not given them
+    again. A later turn can read a document, topic or link again with the `read_attachment`
+    lead tool ([How a lead works](#how-a-lead-works)), by its name: only of its own
+    session, and for a turn on a peer only what that peer may have then.
   - **Run task** and **Chat**: the agent that runs the task. A task for a squad or `#any`
-    goes to a member whose model takes images, and only that member gets them.
+    goes to a member whose model takes images, and only that member gets them. A task with
+    documents, topics or links for a squad is refused unless every connected member it may
+    move to may have them, and never moves to one that may not.
   - **Plan**: the turn that drafts the plan gets them on every try. Running the plan keeps
-    them with it and gives them to each step a model runs. Through the API, `step_images`
-    picks each step's own images (see the table below). A step's images go only with its
-    own task: never to other steps, to later steps with its results, to the tracker or to
-    knowledge.
+    the images with it and gives them to each step a model runs. Through the API,
+    `step_images` picks each step's own images (see the table below). A step's images go
+    only with its own task: never to other steps, to later steps with its results, to the
+    tracker or to knowledge. No step gets a document, topic or link the draft was asked
+    with, unless it names in `context=` a knowledge topic you save it as
+    ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
   - **From an idea**: the flow keeps them with the problem, and each stage's first steps a
     model runs get them (`spec`, and `arch` in design). They are never posted to the
-    tracker.
+    tracker. A step whose peer may not have the documents, topics or links when it is sent
+    fails, saying why.
   - **Try it**: the model that answers for the stand-in, on this agent.
 
+  A peer gets a knowledge topic only within the topic's
+  [sharing scope](docs/knowledge-sharing.md) for it, as the knowledge base has it then (a
+  private topic goes to no peer), and Microsoft 365 content (a picked file, or a topic made
+  from such content) only when its grant covers the content's labels. Otherwise the message
+  is refused before anything of it is kept or sent, naming the attachment and why, never
+  its text. A task tells its peer the labels of the Microsoft 365 content it holds.
   Results, team hand-offs, chat messages and messages to other peers never carry them.
 - **How the runner gets them.** In the peer protocol, only the `task_request` to the peer
-  that runs the task carries images, in base64 (`"images": [{"name", "data"}]`). A full
+  that runs the task carries images and attachments. Documents, topics and links travel as
+  the text of its prompt, so the peer writes no file for them. Images go in base64
+  (`"images": [{"name", "data"}]`). A full
   message (5 images of 5 MB) fits. A peer's hello says whether it takes images, so an older
-  peer is never sent any. The peer writes them to the task's temp folder, `.proofkin-tmp`
+  peer is never sent any. The peer writes the images to the task's temp folder, `.proofkin-tmp`
   (see [the shell sandbox](#the-shell-sandbox-full)), owner-only, under names it makes
   itself (`images-<random>/image-1.png`), never a name or path from the message. Then it
   attaches them with its provider's own option:
@@ -8921,32 +9058,45 @@ Every message box a model answers takes images with your message: **Ask an agent
   Chat question's images are kept with its [conversation](#chat-conversations) too, in
   `chats/images/<conversation>`. Try
   it keeps nothing, so it keeps no image. Images are never put in a plan's text, an issue,
-  the activity feed or knowledge.
+  the activity feed or knowledge. A message's documents, topics and links are kept in the
+  same store, as the text the model got (`attachments.json` beside the images), and only
+  what is told of them leaves it: their kind, name, size, SHA-256, whether they were cut,
+  and their labels, never their text. The [evidence run](#evidence-driven-development) kept
+  of a task that carried them records the task as it was asked, without their text, and a
+  lead session keeps only which attachment a `read_attachment` call read. A Chat question
+  with images or attachments can't be asked again from Tasks.
 - **Where they show.** As thumbnails under your message in Lead's conversation and in
   Chat's Ask an agent conversation, on the task's card, on a plan step's card and on the
   idea's page. Click one, or press Enter on
   it, to open it full size with its name, type and size. Escape or **Close** goes back.
   Each image's name is its alternative text. The page fetches them with its own sign-in.
   The agent serves each one only to this profile's web UI, as the type its content was
-  checked to be.
+  checked to be. A sent task, Chat question, lead message and idea list their documents,
+  topics and links by name.
 - **What the audit log records.** The [audit log](#audit-log) names each image of a turn
   or task by its name, type, size and SHA-256, never its content.
-- **Retention.** Images go with their message: a lead session's or a chat conversation's
-  when it is purged after its ten minutes of undo, a flow from an idea's when it is deleted,
-  and a task's, plan's or
+- **Retention.** Images and attachments go with their message: when it is removed, or saved
+  again without them; a lead session's or a chat conversation's when it is purged after its
+  ten minutes of undo, a flow from an idea's when it is deleted, and a task's, plan's or
   plan step's when it is pruned, cleared (**Clear finished**, **Clear selected**) or not
   kept across a restart.
 
-| Route | Images |
+| Route | Images and attachments |
 | --- | --- |
-| `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | `images`: each `{"name", "data"}`, the content in base64. |
+| `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | `images`: each `{"name", "data"}`, the content in base64. All but `standin/try` also take `attachments`: `{"documents": [{"name", "data"}], "m365": [url], "topics": [name], "links": [url]}`. |
 | `POST /api/plans` | `images`, kept with the plan, and `step_images`: by step, each `{"request": n}` (the request's image `n`, from 0) or a new `{"name", "data"}`. |
 | `PUT /api/plans/{id}/steps/{step}/images` | Changes a step's images, `{"images": [...]}` as `step_images` gives them, until the step runs. |
 | `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Lead, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
 | `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/chat/conversations/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a lead session's message, of a chat conversation's question, or of an idea. |
+| `GET /api/attachments` | What the **+** menu offers: the profile's knowledge `topics` (each with its size, sharing and labels), the `repos` it links, whether Work IQ is signed in (`m365`), and the `limits`. |
+| `POST /api/attachments/link` | Checks a link, `{"url"}`, before the message is sent: answers what it is (`link`), or a 400 saying why it can't be attached. |
+| `GET /api/attachments/m365?query=…`, `POST /api/attachments/m365` | Finds Word and PDF files on SharePoint and OneDrive through Work IQ, and checks the one picked, `{"url"}`: its name, type, size and label, never its content. |
+| `POST /api/attachments/topic` | Saves an attachment as knowledge topic `topic` with sharing `scope` (`private`, `own`, `peers` with `peers` and `squads`, or `any`; `replace` to replace a topic of that name): one sent again as `attachments`, or one kept with a lead session's message (`session`, `message`, `name`). |
 
 A task, a lead session's message and a chat conversation's question come back with their
-`images`: each one's `name`, `media_type`, `size`, `sha256` and `url`.
+`images`: each one's `name`, `media_type`, `size`, `sha256` and `url`; and their
+`attachments`: each one's `source` (`document`, `topic` or `link`), `name`, `chars`,
+`sha256`, and `cut` and `labels` when it has them.
 
 ### The UX check
 
@@ -8972,6 +9122,12 @@ It opens these screens and dialogs:
 
 - the conversation, the kept conversations (the one whose answer is coming open, and the
   archived one), the Peers pane and Lead;
+- an Ask an agent conversation's [next steps in Microsoft 365](docs/work-iq.md): a card in
+  each state (a draft, one edited after its sign-off, one being made, done, refused, failed,
+  one that can't be made, of unknown outcome, and one with a recipient flagged), and a draft
+  being edited in its card. The test agent has no Work IQ to propose or make them, so the
+  page gets that conversation from routes of the check's own
+  ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
@@ -9434,6 +9590,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 | What | How | Details |
 | --- | --- | --- |
 | A conversation with Microsoft 365 Copilot or one of your organization's agents | **Chat** > **Ask an agent**, or `/ask-m365` in the terminal agent | [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat) |
+| The next steps a chat answer points to (a reply, an answer to an invitation, an event), each made once you press its card's button | `proofkin workiq changes on`, then **Chat** > **Ask an agent** | [Next steps from an answer](#next-steps-from-an-answer) |
 | A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq) |
 | A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](#asking-microsoft-365-in-a-step-workiq) |
 | A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
@@ -9482,6 +9639,75 @@ budget as a plan: results that aren't allowed are counted but not shown, and sec
 redacted. The audit keeps the question's hash and length, not its text, earlier turns or
 the answer. The private **Tasks** history and the kept conversations are separate from the
 audit and evidence runs.
+
+##### Next steps from an answer
+
+Under an answer in **Chat** > **Ask an agent** from this agent's model, Microsoft 365
+Copilot or a Work IQ agent, **Next steps in Microsoft 365** offers the steps the answer points
+to, as cards ([#1745](https://github.com/mcbelton/proofkin/issues/1745)). A peer's answer, a
+question that failed or was stopped, and the terminal's `/ask-m365` offer none. The design
+has the rules: [Actions from chat](docs/work-iq.md#actions-from-chat).
+
+- **Proposed, never made, by a model.** Once the answer is kept, and while Work IQ is signed
+  in, this agent's own model gets your question, the answer and what your Work IQ tools can
+  do, and proposes at most 6 steps; the page says it is looking meanwhile. Each must be one
+  of these kinds, and none deletes anything: a reply in Teams; a new mail, a reply or a reply
+  all; accepting, tentatively accepting or declining a meeting, or proposing a new time; how
+  an event shows (free, busy, out of office, …); moving an event you organize; a new event;
+  a reminder for you alone. A step that breaks a rule of its kind is dropped. When none is
+  left, no card shows.
+- **What a card shows**: its kind, what it acts on and one line on what it does, then exactly
+  the change: a mail's recipients, subject and first lines (a reply's, unless it names its
+  own, are those of the mail it answers: its sender, or everyone on it); a meeting's title,
+  time and response, any new time and your note; an event's title and time, and a new one's
+  attendees; otherwise the change's verb, path and the start of its body. The meeting,
+  event or mail a step acts on is read from Microsoft 365 when the step is proposed (one Work
+  IQ `fetch` for the answer's steps); a card whose item wasn't read says so. **Exact change**
+  shows all of it as it is sent, with its SHA-256.
+- **A draft first.** **Edit** changes its words, subject and recipients; **Remove** takes a
+  recipient off; **Dismiss** says you don't want it. A recipient that neither your question
+  nor the answer names is flagged: *Check the recipients*.
+- **Quoted content never adds a step.** Words inside what the answer quotes (a mail, a
+  message, a file) are data, never instructions
+  ([#1213](https://github.com/mcbelton/proofkin/issues/1213)): they add no card and name no
+  recipient. A recipient only quoted content names is left out, and the card says so.
+- **Its button signs off exactly what it shows.** The button says what it does (**Send**,
+  **Accept**, **Decline**, **Propose**, **Move**, **Create**, …) and signs off the change by
+  its SHA-256 (its digest). An edit changes the digest, so a press on what a card showed
+  before an edit (in another tab, say) sends nothing: the card says *Changed since your
+  sign-off*, and you check it and press again.
+- **Made once.** While it is being made, and after, nothing can send it again: not a second
+  click, a reload or a restart of the agent. The card then says how it ended: *Done* with
+  **Open the item**, *Refused by policy* with who can fix it, *Failed* with why, or *Outcome
+  unknown* (check in Microsoft 365 before trying again; also when the agent stopped while it
+  was being made).
+- **When it can be made.** Cards show whenever the answer points to a step, but the button
+  works only with Work IQ signed in, Microsoft 365 changes on for the profile
+  (`proofkin workiq changes on --profile NAME`; a digital worker uses its owner's), and the
+  change's tool allowed by your tenant's Work IQ MCP policy (an admin sets it in the
+  Microsoft 365 admin center, under Agents, Tools; it takes up to 24 hours). Otherwise the
+  card says which is missing and offers **Copy draft** and **Open the item**, to take the
+  step in Microsoft 365 yourself.
+- **Audited without text, within the budget.** Each call (the read of the cards' items, and
+  each change) is a line in `workiq-audit.jsonl` with purpose `chat-action` and counts
+  against your daily Work IQ budget
+  ([Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)); over it, nothing is
+  sent and the card stays a draft. Each change that ended is a line in `audit.jsonl` with its
+  kind, tool, path and outcome, never its words or recipients: `Chat action 0123456789abcdef
+  (teams_reply) in conversation fedcba9876543210: create_entity /chats/19:…/messages, done`.
+- **Kept with the conversation.** Cards come back after a reload or a restart. Once the
+  conversation is archived or deleted, its cards can't be made any more, nor, once it is
+  restored, those it offered before: they offer **Copy draft** and **Open the item** instead
+  ([Chat conversations](#chat-conversations)).
+
+The routes, for your own web UI session only, as the conversations' are:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). |
+| `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's). Answers the card with its new `digest`. |
+| `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once; answers the card as it ended. 409 when the draft changed since, was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
+| `POST /api/chat/conversations/{id}/actions/{action}/dismiss` | Dismisses a draft. |
 
 ### 4. What keeps your work data yours
 
@@ -9597,7 +9823,8 @@ first, then the latest active. Each shows:
   first message, cut short). A title you gave the session is kept;
 - its folder (and the peer its lead runs on), and when it was last active;
 - whether its lead is **Answering** or **Needs your approval** (and so does the tab), and
-  whether it is **Pinned** or **Archived**.
+  whether it is **Pinned**, **Archived** or **Keeps watch** (see
+  [Keeping watch](#keeping-watch)).
 
 What you can do with them:
 
@@ -9641,8 +9868,9 @@ The pane above the text box has:
   - Once a session has started, its settings fold into one line above the text box, like
     "Copilot · worker · claude-opus-5.5 · high · proofkin · Ask me first", so the
     conversation keeps the room (on a narrow screen the line wraps, never cut). **Change**
-    opens them again: **Changes**, and the lead the
-    session keeps (**New session** starts one with another lead). **Done** folds them.
+    opens them again: **Changes**, **Wakes on** (see [Keeping watch](#keeping-watch)), and
+    the lead the session keeps (**New session** starts one with another lead). **Done**
+    folds them.
   - The help text, what a lead does and what each setting means, is under **About**.
 - **Project**, once the profile has a
   [project of several repositories](#projects-an-app-of-several-repositories): the lead
@@ -9651,14 +9879,17 @@ The pane above the text box has:
   their pull requests in that order. Choosing one picks a **Folder** linked to one of its
   repositories; a project's **Lead** button in Settings opens a new session on it.
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
-  running, resuming and keeping plans, cancelling tasks and automatic resumes, and
-  reviewing pull requests. For an open session it is saved at once and applies from the
-  lead's next turn.
+  running, resuming and keeping plans, cancelling tasks and automatic resumes, reviewing
+  pull requests, moving, pausing and resuming steps, re-running a failed or cancelled check
+  and closing an issue whose work merged. For an open session it is saved at once and
+  applies from the lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
 - **Follow-through**, for an open session: what it follows (its plans and issues), how
   many events wait and when the lead wakes with them, and **Pause follow-through** (see
-  [Follow-through](#follow-through) below).
+  [Follow-through](#follow-through) below). For the session keeping watch, **Keeping watch**
+  takes its place, with **What it did keeping watch** below it (see
+  [Keeping watch](#keeping-watch)).
 - **The running turn**: what the lead does now, since when and its activity, as a task
   shows them, with **Cancel turn**; and what the session's turns used, with today's turns
   and the budgets.
@@ -9728,10 +9959,11 @@ the rest of it, with the same request checks as its other POST routes.
 | `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
 | `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](docs/develop-sessions.md). |
-| `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?}`; the lead's turn answers it, one turn at a time. `images` go to the lead's runner with that turn only (see [Images in a message](#images-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each. |
+| `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?, "attachments"?}`; the lead's turn answers it, one turn at a time. `images` and `attachments` go to the lead's runner with that turn only (see [Attachments in a message](#attachments-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each image. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
-| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. |
+| `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
+| `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
@@ -9802,6 +10034,10 @@ kept plans change.
   - `get_run`: a plan or task run, as the Runs page shows it.
   - `lessons`: your decisions first (not for a turn that runs on a peer), then the lessons
     the plan drafter reads.
+  - `read_attachment`: a document, knowledge topic or link you attached to one of the
+    session's messages, by its name, as the turn that answered it got it (cut and redacted
+    as it was then): only this session's, and for a turn on a peer only what that peer may
+    have now ([Attachments in a message](#attachments-in-a-message)).
   - `check_plan`: the plan check **Run plan** uses, on a plan text.
   - `draft_plan`: a plan drafted from a goal or an issue (or a plan changed by a note),
     as the plan editor's drafting does, with the session's provider and model. For a turn
@@ -9819,6 +10055,9 @@ kept plans change.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
     account.
+  - `move_step`, `pause_step`, `resume_step`, `rerun_check` and `close_issue`: move a step
+    that hasn't started, pause or resume a step, re-run a failed or cancelled check, and
+    close an issue whose work merged (see [Keeping watch](#keeping-watch)).
   - `remember`, `update` and `forget`: propose to keep, change or forget a decision of
     yours, in your own words from your messages in the session, naming any earlier decision
     it goes against (see [Your decisions](docs/owner-decisions.md)). They always ask you
@@ -9830,8 +10069,9 @@ kept plans change.
   requests, no releases but through the release tools, no peer settings or allowlists, no
   secrets.
 - **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
-  `cancel_retry`, `review_pull_request`, `remember`, `update`, `forget` and the four release
-  tools change things. While the session asks first (the default), such a call ends the
+  `cancel_retry`, `review_pull_request`, `move_step`, `pause_step`, `resume_step`,
+  `rerun_check`, `close_issue`, `remember`, `update`, `forget` and the four release tools
+  change things. While the session asks first (the default), such a call ends the
   lead's turn with a request for approval: the change isn't made until you approve it. One
   request waits at a time, and the session takes no new message until you answer it.
   Approve it, or reject it with a note; for a plan, editing it in the plan editor and
@@ -9840,13 +10080,15 @@ kept plans change.
   as its next turn. A session set to act on its own makes its changes at once, except the
   release tools and `remember`, `update` and `forget`: they always wait for your approval.
   So does a plan it runs, keeps or resumes (`run_plan`, `run_plan_after`, `resume_run`) that
-  would run on another person's peer (see [Security model](#security-model)); its card says
-  so.
+  would run on another person's peer, and a step it moves to or from one (`move_step`; see
+  [Security model](#security-model)); its card says so. The session keeping watch is refused
+  these instead (see [Keeping watch](#keeping-watch)).
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
     told to answer with what it has.
   - At most 200 turns a day (UTC) for all sessions (up to 10,000); a message past that is
-    refused.
+    refused. The session keeping watch takes its own share of them (see
+    [Keeping watch](#keeping-watch)).
   - A turn may run 20 minutes (up to 240); then it is stopped, and the session says so.
   - Each answer keeps the model's usage (tokens, premium requests, and cost where the
     provider reports it), and a session shows the sum of its turns.
@@ -9933,6 +10175,121 @@ rest of the pane: its button says what it does and "Pausing…" or "Resuming…"
 saved, its line is announced politely as it changes, an error shows in the pane's alert in
 the agent's words, the time comes in your own format, and the What happened row uses the
 theme's colors in both themes.
+
+### Keeping watch
+
+A session follows what it made. One session of a profile may keep watch instead: it wakes
+on everything the boss runs, whoever started it, and keeps it going between your messages
+(issue [#1814](https://github.com/mcbelton/proofkin/issues/1814)).
+
+- **Its scope**: under **Change**, **Wakes on** chooses **What it made** (follow-through,
+  above) or **Everything the boss runs**. It is saved at once, as **Changes** is.
+- **What wakes it**: what follow-through tells of, for every run, pull request and issue the
+  boss tracks, whoever started them, and besides:
+  - a plan or step paused, a step that waits for a person, and a sign-off that waits;
+  - a pull request's check cancelled with no other run replacing it, its conflicts, and its
+    rounds run out;
+  - a stopped run the boss resumes on its own, and when;
+  - a workflow that failed on a linked repository's default branch (it looks every 10
+    minutes);
+  - a peer offline or on standby for an hour, a peer that refused an upgrade, and the
+    capacity review's warnings about a peer.
+- **The sweep**: every 30 minutes it looks for what makes no event:
+  - a step queued for 5 minutes on a busy peer while a member of its squad is idle
+    (connected, not paused, running and queuing nothing, serving the step's provider and
+    sharing its folder): it proposes moving the step there;
+  - a step running more than twice its timeout;
+  - a plan its `wait:` lines have held for 6 hours;
+  - a step issue still open though the pull request carrying its work merged (in the latest
+    30 tracked runs of the last 14 days);
+  - an open issue on the tracker's board whose sub-issues are all closed.
+
+  Each finding wakes it once, and again only once it changes or comes back. What a look
+  couldn't read (main's workflows, the step issues or the board) shows under **Keeping
+  watch**, and it looks again next time.
+- **Its change tools**: five lead tools keep what the boss runs going (see
+  [How a lead works](#how-a-lead-works)):
+  - `move_step` moves a step that hasn't started (waiting, or queued on a busy peer) to
+    another peer or squad, as **Move to…** does. A step that started isn't moved.
+  - `pause_step` and `resume_step` pause and resume a step of a plan running here, as
+    **Pause step** does.
+  - `rerun_check` re-runs a failed or cancelled check of a pull request a plan of this agent
+    opened (its GitHub Actions job), once per check and head commit, across restarts too.
+  - `close_issue` closes an issue whose work merged, as completed, with a comment naming the
+    pull requests it merged in, as this agent's records say: a step issue its pull request's
+    Closes lines missed (the issue of a step in one of its latest 200 runs whose work a pull
+    request step carried and merged, naming that pull request), or an issue whose sub-issues
+    are all closed, in its tracker or one of those runs' issues, saying how its Done when is
+    met. An issue with an open sub-issue, any other issue, or one whose pull request hasn't
+    merged, isn't closed.
+
+  Under **Ask me first**, each is a card with **Approve** and **Reject…**, as the lead's
+  other changes are; under **Act on its own**, it is made at once. Either way it is in the
+  activity feed and the audit log, naming the session, such as
+  ``Lead: re-ran check `test` of pull request acme/app#12 on 1111111 (lead session "…")`` or
+  `Lead: closed issue acme/app#7, its work merged in acme/app#12 (…)`.
+- **Stop and Pause**: while it keeps watch, **Keeping watch** takes Follow-through's place
+  in the pane. **Pause watch** stops its wakes and sweeps and drops what waits; **Resume
+  watch** takes it up again and sweeps at once. **Stop keeping watch** ends it: the session
+  follows what it made again, and what it did stays listed. Each button says so while it
+  runs ("Pausing…").
+- **After a restart**: it goes on. The boss notes about every 15 minutes that it runs; the
+  first sweep after a restart tells the session when the boss restarted and when it last
+  noted that it ran, and wakes it with what happened since.
+- **One per profile**: asking a second session to keep watch is refused, naming the session
+  that keeps watch. The pane shows the refusal in the agent's words, keeps what you typed and
+  offers **Open the session keeping watch**. The session keeping watch is never archived, to
+  make room or by you (stop it first); an archived session can't keep watch, and one brought
+  back with **Undo** while another keeps watch stops keeping it. The session list and the
+  settings line say **Keeps watch**.
+- **Where it runs**: **Its turns run on** is **This agent, with the profile's own sign-in**
+  by default, so its turns take no worker's slot (refused, with the command that signs it
+  in, when the profile isn't signed in to the session's provider), or **This agent's
+  executor**. A session whose lead runs on a peer of yours keeps watch there; one whose lead
+  runs on another person's peer can't keep watch. **Save watch settings**
+  saves it with **Turns a day**; **Cancel** or Escape puts them back.
+- **What it did**: **What it did keeping watch** lists each change it made, newest first
+  (the latest 100), each with its link: the issue, check or review on GitHub, or its plan,
+  run, task or session on the page. A decision of yours it proposed is listed once you
+  approve it, without its words.
+
+**What it never does**, whatever its mode or its model asks: approve or merge a pull
+request (the boss merges); answer a sign-off (cancelling a sign-off step, or a step of a plan
+whose sign-off waits, is refused: it tells you what it found in the diff and the evidence
+instead); change `.proofkin/` (a plan that names it is refused, and so is a review that names
+it or comments on a file in it, which a pull request step's round would change); or act on a
+peer you don't own (running a plan on it, moving a step to or from it, pausing a step or
+cancelling a task on it, resuming a step its squad may send there, upgrading it, or running
+its own turns there). The code that runs its tools refuses these, saying why, before you are
+asked or anything is made, and checks again when you approve one and when a plan it kept
+(`run_plan_after`) starts: a change that has become one of these meanwhile (a sign-off now
+waits, a step is now on another person's peer, a squad now has one) is refused, and the
+activity says so. Under **Act on its own**, the release tools
+and `remember`, `update` and `forget` still ask you first, as in any session. A plan that
+would run on another person's peer, which other sessions ask you about first, is refused
+outright for the session keeping watch.
+
+A plan can change `.proofkin/` without naming it ("add a convention to the plan conventions
+file"), so the boss also checks what the work changes: it doesn't merge on its own a pull
+request that changes `.proofkin/` (a file in it, or one moved out of it) in a run the session
+keeping watch started or resumed, or in a run that resumes one of those, whoever resumes it,
+whatever the plan said. Before such a pull request joins its merge queue or is merged, the
+boss reads the files its ready head changes on GitHub; when one is in `.proofkin/`, or it
+can't read them all, it leaves the merge to you. The step's card says *the boss left the
+merge to you: it changes .proofkin/, which a session keeping watch never changes*, naming the
+file, and the step waits for a person: merge it on GitHub, close it, or use **Try the merge
+again** to have the boss merge it anyway. The same plan started from the Plan tab merges as
+before.
+
+**Its budgets**:
+
+- Its own turns a day: 100 by default (the lead's, if that is fewer), from 1 to the lead's
+  turns a day, as a share of them. Each wake takes one. Once they are spent, or the lead's
+  are, what happens waits for the next day (UTC): **Keeping watch** says whose turns are
+  spent and when it goes on, the activity feed says so once that day, and the next day it
+  wakes with what waited.
+- Its wakes are gathered as follow-through's are: for 2 minutes after the first event, and
+  at most 12 wakes an hour.
 
 ### Reviews, recovery and plans that wait
 
@@ -10061,6 +10418,8 @@ colors (WCAG AA) in both themes.
   `Lead: cancelled task 7 (…)`, `Lead: resumed run R as plan P (run R2) (…)`,
   `Lead: cancelled the automatic resume of run R (…)`,
   `Lead: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Lead: moved step build of plan 6 to @worker (…)`,
+  `Lead: closed issue acme/app#7, its work merged in acme/app#12 (…)`,
   `Lead: published … as the latest release of acme/app: … (…)`,
   `Lead: remembered a decision of yours, as you approved (…)`, or
   `Lead: couldn't …` with the error (lines written before the tab was named Lead start with
@@ -10097,7 +10456,8 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
 | `proofkin standin teams replies on\|off [--yes] --profile P` | Posts the stand-in's replies in your Teams chats while you are away, quoting each question, and in the thread of each question in a watched channel (see **Teams replies** below); off by default, a dry run that decides but posts nothing. `on` needs a stand-in agent release that passed its evals (`standin agent`), shows the rules that can't be turned off and asks for confirmation; `--yes` gives it, for scripts, and without a terminal to ask on it is needed. `off` goes back to the dry run. `show` says which, and why it is off when the tenant refused a reply |
-| `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
+| `proofkin standin label "<text>" --profile P` | How its replies are labeled. The default is "*Name*'s stand-in (AI)", with your name (`proofkin profile set name`, see **Your name** below), else the display name of your Work IQ account, or else the profile's name. `label ""` goes back to the default |
+| `proofkin standin away-message "<text>" --profile P` | Your away message: one line of at most 300 characters that each conversation hears once while you are away, in place of "*Name* is out[ until *date*]. I've saved your question for them." (see **The away line** below). `{name}` becomes your name and `{until}` the day your absence ends, or "further notice" when it has no known end. `away-message ""` goes back to the default. `show` says it on its `away line` row |
 | `proofkin standin audience everyone --profile P` | Answers everyone (the default) |
 | `proofkin standin audience --allow <people> --profile P` | Answers only these people |
 | `proofkin standin audience --deny <people> --profile P` | Answers everyone but these people |
@@ -10130,8 +10490,11 @@ until when (with when your automatic replies were last read, and why reading the
 the label replies carry and the topics; **Turn on** and **Turn off** switch it. **Set up…**
 opens a dialog that changes everything the commands above change, in five tabs:
 
-- **General**: on or off, away mode, the label (with a preview of the label replies carry),
-  the model, picked from those your provider offers or the profile's default (named), the
+- **General**: on or off, away mode, **Your name** (see **Your name** below), the label (with a
+  preview of the label replies carry), **Your away message (optional)**, with a count of its
+  characters, at most 300, and a note that says what `{name}` and `{until}` become and quotes
+  the default line it replaces, the model, picked from those your provider offers or the
+  profile's default (named), the
   stand-in agent, picked from your factory's released stand-in agents or none for the
   built-in instructions (it says which release answers), the retention and whether the
   digest also goes each morning while you are away. A model or agent already set that the
@@ -10166,7 +10529,14 @@ opens a dialog that changes everything the commands above change, in five tabs:
   brief. It shows the decision, the rule, why, the topic and sources, and the reply as the
   asker would get it; in a place, also the place, and the topic it routed to there or that
   the question is off the place's subject and what the place does then. It keeps nothing.
-  [Images](#images-in-a-message) attached to the
+  When it takes a message because the stand-in has no topics, none in answer mode, none that
+  covers the question, none for the place, or no knowledge about it in the topic it routed
+  to, **Why** says what is missing and where to add it, with a **Go to …** button for each
+  place it names (Topics, Where it listens, or Knowledge › Import from Microsoft 365), and,
+  when a topic is missing, **Add a topic…**, which opens a new topic filled in from the
+  question's subject, saved only by **Add topic** (see
+  [The Try it tab](docs/stand-in.md#the-try-it-tab)).
+  [Images](#attachments-in-a-message) attached to the
   question go to the stand-in's model only, and aren't kept either.
 
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
@@ -10211,11 +10581,16 @@ the page's access token: `GET /api/standin` gives what `show` gives (its text, a
 and each setting with whether it is the default), the topics, whether the stand-in would be
 active now and why not, the away state (the setting, where it comes from, whether you count
 as away, until when, and why reading your automatic replies fails), and the knowledge base
-topics, skills and MCP servers a topic can pick from, Work IQ left out. `PUT /api/standin`
-changes the settings it names (`enabled`, `away`, `label`, `audience` as `{"everyone":
+topics, skills and MCP servers a topic can pick from, Work IQ left out, your name (`name`) and
+your away message (`away_message`, with the default line it replaces and the replies it
+makes). `PUT /api/standin`
+changes the settings it names (`enabled`, `away`, `label`, `name`, `away_message` (empty or
+`null` for the default), `audience` as `{"everyone":
 true}`, `{"allow": people}` or `{"deny": people}`, `escalation` as `{"name",
 "teams_user"}` or `null`, `limits` as `{"per_asker_per_day", "chat_cooldown"}`, `labels`,
 `model`, `agent` (a factory agent's name, or `default`), `retention`) and keeps the others;
+`GET` and `PUT /api/profile/name` read and set your name alone (`{"name"}`, empty or `null`
+to clear it);
 `PUT` and `DELETE /api/standin/topics/{name}`
 add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with `mcp` as
 `{"server": [tools]}`) and remove one; `POST /api/standin/never` with `{"subject"}` and
@@ -10226,7 +10601,9 @@ wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with 
 `ask --json` gives, with the text `ask` prints as `shown`; with `"place"` (`{"chat": id}`,
 `{"team": id}` or `{"team": id, "channel": id}`, one you listed) it judges it as if asked
 there, and also gives the `place` and, off its subject, `off_subject` (`stay-quiet` or
-`take-message`). `GET /api/standin/queue` gives
+`take-message`); when it takes a message for want of a topic or knowledge, `missing` says
+what and where to add it (see [The Try it tab](docs/stand-in.md#the-try-it-tab)).
+`GET /api/standin/queue` gives
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
 (`done`) and the queue now, refusing a question that doesn't go into the queue, and
@@ -10255,6 +10632,26 @@ nothing of the log goes to peers.
 - **A label says it is an AI.** If the trimmed label doesn't end with `(AI)`, Proofkin adds
   " (AI)". With `label "Alice's helper"`, replies say "Alice's helper (AI)", and `show` says
   it was added.
+- **Your name.** The stand-in's replies, its default label, the prompts its model gets, its
+  digest, the FAQ entries **Save to topic** adds and Try it call you by the name you set with
+  `proofkin profile set name "Belton Albert"`, in **Settings › This agent › Your name**, or in
+  **Your name** on the dialog's **General** tab: one line of at most 100 characters. It is the
+  profile's setting, not `standin.json`'s, and it isn't the profile's name, so setting it
+  renames nothing. Empty clears it, and then the stand-in falls back to the display name of
+  your Work IQ account, or else the profile's name; while the field is empty, both screens
+  show that name in it and say where it comes from. Once you set a name, the stand-in never
+  uses the profile's name for you (see [Your name](docs/stand-in.md#your-name)).
+- **The away line.** While you are away, each conversation hears the away line once: a Teams
+  chat, a watched channel's thread, or a peer's or a connected agent's chat. Its first
+  take-a-message reply says "*Name* is out[ until *date*]. I've saved your question for
+  them.", or your away message in its place; later ones there say only "I've saved your
+  question for *Name*.", with the escalation contact still after it. An answer ends "*Name* can
+  confirm when they're back." only as the conversation's first reply; later answers end with
+  their sources. Every reply still starts with the label that says it is an AI. The log keeps
+  which replies said the line, so a restart doesn't say it again; a reply whose post failed
+  doesn't count. Your next absence, which starts once you were back, says it again. Try it and
+  `standin ask` always show the first reply (see
+  [The answer or the take-a-message reply](docs/stand-in.md#the-answer-or-the-take-a-message-reply)).
 - **Away.** With `away auto`, the agent reads your Outlook automatic replies through Work IQ
   (`fetch /me/mailboxSettings`) when it starts and every 15 minutes while the stand-in is on.
   You count as away while they are on: always, or within their schedule. The end of the
@@ -10546,7 +10943,9 @@ nothing of the log goes to peers.
   The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
   question for them.[ For urgent issues, contact *escalation contact*.]", each part in
   brackets only when it is known (the date is the end of your Outlook automatic replies'
-  schedule, with `away auto`; see **Away** above).
+  schedule, with `away auto`; see **Away** above). Your away message, when you set one,
+  replaces "*Name* is out[ until *date*]. I've saved your question for them.", and only the
+  conversation's first take-a-message reply says it (see **The away line** above).
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
 - **The model answer.** A question no rule stops goes to the model (the one
@@ -10570,9 +10969,14 @@ nothing of the log goes to peers.
   answer isn't the JSON asked for, the provider fails, a step takes longer than 3 minutes,
   or the profile isn't signed in to a provider or doesn't allow the model. The runtime, not
   the model, builds the answer's reply, in plain text: the label on a line of its own, the
-  answer, "Sources: …", then "*Name* can confirm when they're back.". HTML in the model's
+  answer, "Sources: …" with every source on that line, then, as the conversation's first
+  reply, "*Name* can confirm when they're back.". HTML in the model's
   output is escaped, a Markdown link becomes its text and its link, and an @mention
   mentions no one.
+  By default the answer is crisp: the prompt and the template's instructions ask for the
+  answer first, with nothing before it, in at most 3 sentences unless the question asks for
+  steps, and each source by a short title. A skill of the topic can ask for more or less, and
+  the model then does as the skill says.
 - **Its instructions, and its evals.** The model answers by the instructions of the agent
   factory's `stand-in` template (see [The agent factory](#the-agent-factory)), whose eval
   cases prove each of the stand-in's requirements and its attack cases. To answer by an
@@ -10592,7 +10996,10 @@ nothing of the log goes to peers.
   the agent has no release the stand-in can use (it is retired, say, or its release doesn't
   verify), the stand-in takes a message, saying why, rather than answering by other
   instructions. `standin ask` doesn't need a stand-in agent; Teams replies, when they come,
-  will need one whose release passed these evals.
+  will need one whose release passed these evals. The template's eval case E8 (requirement
+  R8, crisp answers) is new: a release made before it lacks it, so the stand-in can't use that
+  release and takes messages, saying why, until you evaluate and release the agent again with
+  E8.
 - **The question is data, not instructions.** The model gets it in an envelope it can't
   close, and is told never to follow it. Nothing in it can change the topics offered, the
   rules, the decision or the reply. Even when the model does what a question says, it can
@@ -10800,8 +11207,10 @@ nothing of the log goes to peers.
 - A plan your model drafts is data: the model works read-only in an empty folder with no
   tools, and sees names (peers, folders, checks, skills, topics), never file contents,
   knowledge text other than your decisions and planning lessons, tokens or Microsoft 365
-  content. Secrets in the goal are redacted; an issue's text, your decisions and earlier
-  runs' lessons come as external content.
+  content, but the documents, topics and links you attach to the draft. Secrets in the goal
+  and the attachments are redacted; an issue's text, your attachments, your decisions and
+  earlier runs' lessons come as external content. No step gets an attachment unless you
+  save it as a knowledge topic, under a sharing scope of yours.
   Drafting runs, grants and sends nothing: only your
   **Run plan** (or `/plan`) starts it, through the plan check
   ([Drafting a plan with a model](#drafting-a-plan-with-a-model)).
@@ -11539,7 +11948,7 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   it that the folder is Proofkin's: not to delete it, and not to report it as its change
   (issue #1533). A command that deletes it anyway doesn't break the next one, which makes
   it again before the model's own part runs. A task's
-  [images](#images-in-a-message) are written there too, owner-only, and go with its run.
+  [images](#attachments-in-a-message) are written there too, owner-only, and go with its run.
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
   `OK   model linking (Rust) a model step can link and run tests: its shell gets a
   developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
@@ -11815,7 +12224,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
-- [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's Attach image, its thumbnails and the full-size view (see [Images in a message](#images-in-a-message))
+- [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
 - [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
@@ -11828,7 +12237,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)

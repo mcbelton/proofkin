@@ -5,11 +5,14 @@
 // their count by the card's title; and its log, newest first, by the kind of decision. Its dialog
 // changes every setting `proofkin standin` changes, through /api/standin, with each error
 // next to the field the server names (picking the model and the stand-in agent from what
-// /api/standin/choices lists); sets where it listens (picking chats, teams and
+// /api/standin/choices lists), your name and your away message among them; sets where it
+// listens (picking chats, teams and
 // channels found through /api/standin/chats and /api/standin/teams) through
 // /api/standin/listening; and tries a question as `proofkin standin ask` does,
-// keeping nothing. Uses app.js helpers: $, el, api, toast, stamp, confirmDialog,
-// externalLink and providerLabel.
+// keeping nothing, saying what is missing for an answer and opening where to add it. It also
+// sets your name in Settings › This agent › Your name, through /api/profile/name. Uses app.js
+// helpers: $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel and
+// openKbImport.
 "use strict";
 
 const standinState = {
@@ -26,6 +29,9 @@ const standinState = {
   // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
   // (null while it lists them), that request, and why it failed.
   choices: null, choosing: null, choicesError: null,
+  // Your name as /api/profile/name (or /api/standin's `name`) last answered it, null until
+  // read, and whether Settings › This agent › Your name is saving it.
+  name: null, nameSaving: false,
 };
 
 // The control (or group) each field the server names in an error belongs to.
@@ -33,6 +39,7 @@ const STANDIN_FIELDS = {
   enabled: "standin-enabled",
   away: "standin-away",
   label: "standin-label",
+  away_message: "standin-away-message",
   model: "standin-model",
   agent: "standin-agent",
   retention: "standin-retention",
@@ -59,6 +66,10 @@ const STANDIN_FIELDS = {
   question: "standin-try-question",
   place: "standin-try-place",
 };
+
+// The General tab's controls by the fields the server names: its `name` is your name, not a
+// topic's.
+const STANDIN_GENERAL_FIELDS = { ...STANDIN_FIELDS, name: "standin-owner-name" };
 
 const STANDIN_AWAY = {
   auto: "Follows your Outlook automatic replies",
@@ -157,6 +168,7 @@ function standinPollNotes(polls) {
 function renderStandin() {
   const info = standinState.info;
   if (!info) return;
+  standinShowName(info.name);
   const toggle = $("#standin-toggle");
   toggle.hidden = false;
   toggle.textContent = info.enabled ? "Turn off" : "Turn on";
@@ -300,16 +312,145 @@ async function standinPut(body) {
   return api("/api/standin", { method: "PUT", body: JSON.stringify(body) });
 }
 
+// ---------- Your name ----------
+
+/// Where the name the stand-in calls you without one of your own comes from, in words.
+function ownerNameFrom(view) {
+  return view.default_from === "workiq" ? "your Work IQ display name" : "this profile's name";
+}
+
+/// What an empty Your name field means, under the field: the name the stand-in falls back to,
+/// shown in the field while it is empty.
+function ownerNameHint(view) {
+  return `Empty: the stand-in calls you ${view.default}, ${ownerNameFrom(view)}. Clearing it goes back to that name. It doesn't rename the profile ${view.profile}.`;
+}
+
+/// Fills `input` with your name as `view` has it (empty for none, the name it falls back to
+/// shown in its place) and `hint` with what that means. What is typed stays unless `reset`
+/// or it is what `before` had.
+function ownerNameFill(input, hint, view, before, reset) {
+  if (reset || !before || input.value.trim() === (before.set ?? "")) input.value = view.set ?? "";
+  input.setAttribute("placeholder", view.default);
+  hint.textContent = ownerNameHint(view);
+}
+
+/// Shows your name as /api/profile/name (or /api/standin's `name`) answers it, `view`, in
+/// Settings › This agent › Your name. `reset` puts it back in the field, over what is typed.
+function standinShowName(view, reset = false) {
+  if (!view) return;
+  const before = standinState.name;
+  standinState.name = view;
+  const input = $("#owner-name");
+  if (!input) return;
+  if (!before) $("#owner-name-error").textContent = "";
+  ownerNameFill(input, $("#owner-name-hint"), view, before, reset);
+  ownerNameControls();
+}
+
+/// Settings › This agent › Your name's controls: the field while it isn't saving, and Cancel
+/// and Save name only once what is typed differs from your name.
+function ownerNameControls() {
+  const view = standinState.name;
+  const saving = standinState.nameSaving;
+  const input = $("#owner-name");
+  input.disabled = !view || saving;
+  const unchanged = !view || input.value.trim() === (view.set ?? "");
+  $("#owner-name-cancel").disabled = saving || unchanged;
+  const save = $("#owner-name-save");
+  save.disabled = saving || unchanged;
+  save.textContent = saving ? "Saving…" : "Save name";
+}
+
+/// Reads your name for Settings › This agent › Your name.
+async function loadOwnerName() {
+  if (!$("#owner-name")) return;
+  try {
+    standinShowName(await api("/api/profile/name"));
+  } catch (err) {
+    if (!standinState.name) {
+      $("#owner-name-hint").textContent = "";
+      $("#owner-name-error").textContent = `Couldn't read your name: ${err.message}`;
+    }
+  }
+}
+
+/// Saves what Settings › This agent › Your name says, as `proofkin profile set name` does: an
+/// empty field clears it. A refusal shows under the field in the server's words, keeping what
+/// was typed. The stand-in's card then shows its label with the name.
+async function saveOwnerName() {
+  const view = standinState.name;
+  const input = $("#owner-name");
+  const error = $("#owner-name-error");
+  if (!view || standinState.nameSaving || input.value.trim() === (view.set ?? "")) return;
+  error.textContent = "";
+  input.removeAttribute("aria-invalid");
+  standinState.nameSaving = true;
+  ownerNameControls();
+  let saved;
+  try {
+    saved = await api("/api/profile/name", { method: "PUT", body: JSON.stringify({ name: input.value }) });
+  } catch (err) {
+    error.textContent = err.message;
+    input.setAttribute("aria-invalid", "true");
+    return;
+  } finally {
+    standinState.nameSaving = false;
+    ownerNameControls();
+    if (!saved) input.focus();
+  }
+  standinShowName(saved, true);
+  toast(saved.set ? `Your name is saved: ${saved.name}` : `Your name is cleared: the stand-in calls you ${saved.name}`);
+  if (standinState.info) await loadStandin();
+}
+
+/// Puts your name back in Settings › This agent › Your name, over what is typed.
+function cancelOwnerName() {
+  $("#owner-name-error").textContent = "";
+  $("#owner-name").removeAttribute("aria-invalid");
+  standinShowName(standinState.name, true);
+  $("#owner-name").focus();
+}
+
 // ---------- General ----------
+
+const STANDIN_AWAY_MESSAGE_HINT = "One line in place of the default one: each conversation hears it once while you are away, in its first take-a-message reply. Empty: the default line.";
+
+/// The note under the away message: what {name} and {until} become, and the default line the
+/// message replaces, as `away` (/api/standin's `away_message`) says them now.
+function standinAwayMessageNote(away) {
+  const until = away.until ? `now ${away.until}` : "as your automatic replies give it";
+  return `{name} becomes your name, ${away.owner}, and {until} the day your absence ends (${until}), or "${away.until_unknown}" when it has no end. It replaces the default line: "${away.default_line}"`;
+}
+
+/// The count under the away message: how many characters of the most it has, and how many
+/// too many, counted as the server counts them (after trimming).
+function standinAwayMessageCount() {
+  const max = standinState.info.away_message.max_chars;
+  const length = [...$("#standin-away-message").value.trim()].length;
+  const over = length - max;
+  const count = $("#standin-away-message-count");
+  count.className = over > 0 ? "small warn-text" : "muted small";
+  count.textContent = `${length.toLocaleString("en-US")} of ${max.toLocaleString("en-US")} characters${over > 0 ? `: ${over.toLocaleString("en-US")} too many` : ""}`;
+}
 
 function standinFillGeneral() {
   const info = standinState.info;
   $("#standin-enabled").checked = info.enabled;
   standinCheck("standin-away", info.away.setting);
+  const name = $("#standin-owner-name");
+  ownerNameFill(name, $("#standin-owner-name-hint"), info.name, null, true);
+  $("#standin-owner-name-hint").textContent = `What its replies, its label and its digest call you. ${ownerNameHint(info.name)}`;
   const label = $("#standin-label");
   label.value = info.label.set ?? "";
   label.setAttribute("placeholder", info.label.default_text);
   standinLabelPreview();
+  const away = info.away_message;
+  const message = $("#standin-away-message");
+  message.value = away.set ?? "";
+  message.setAttribute("placeholder", away.default_line);
+  $("#standin-away-message-hint").textContent = STANDIN_AWAY_MESSAGE_HINT;
+  standinAwayMessageCount();
+  $("#standin-away-message-note").textContent = standinAwayMessageNote(away);
   standinFillPickers(info.model.set ?? "", info.agent.set ?? "");
   const problem = $("#standin-model-problem");
   problem.textContent = info.model.problem ?? "";
@@ -412,8 +553,12 @@ async function standinSaveGeneral() {
   if (enabled !== info.enabled) body.enabled = enabled;
   const away = standinChecked("standin-away");
   if (away && away !== info.away.setting) body.away = away;
+  const name = $("#standin-owner-name").value;
+  if (name.trim() !== (info.name.set ?? "")) body.name = name;
   const label = $("#standin-label").value;
   if (label.trim() !== (info.label.set ?? "")) body.label = label;
+  const message = $("#standin-away-message").value;
+  if (message.trim() !== (info.away_message.set ?? "")) body.away_message = message;
   const model = $("#standin-model").value;
   if (model.trim() !== (info.model.set ?? "")) body.model = model;
   const agent = $("#standin-agent").value;
@@ -429,7 +574,7 @@ async function standinSaveGeneral() {
   try {
     standinState.info = await standinBusy($("#standin-general-submit"), "Saving…", () => standinPut(body));
   } catch (err) {
-    standinShowError(form, err, "#standin-general-error");
+    standinShowError(form, err, "#standin-general-error", STANDIN_GENERAL_FIELDS);
     return;
   }
   renderStandin();
@@ -1383,6 +1528,58 @@ function standinTrySubject(trial) {
   return null;
 }
 
+/// What is missing for the stand-in to answer a question it took a message for, under Try
+/// it's Why (`missing`, as POST /api/standin/try answers it): the server's words, a button to
+/// each view they name, and Add a topic… when a topic is what they say to add, which opens one
+/// prefilled from the question's subject.
+function standinMissing(missing) {
+  const actions = missing.links.map((link) => el("button", {
+    type: "button", class: "btn small", "data-view": link.view,
+    onclick: (e) => standinGoTo(link.view, missing, e.currentTarget),
+  }, `Go to ${link.label}`));
+  if (missing.add_topic) {
+    actions.unshift(el("button", {
+      type: "button", class: "btn small standin-add-suggested", "data-icon": "add",
+      onclick: () => standinAddSuggested(missing.add_topic),
+    }, "Add a topic…"));
+  }
+  return el("div", { class: "standin-missing" },
+    el("p", { class: "small", text: missing.shown }),
+    actions.length ? el("div", { class: "standin-missing-actions" }, ...actions) : null);
+}
+
+/// Opens the view `view` that Try it's Why names: the dialog's Topics or Where it listens tab,
+/// or Knowledge › Import from Microsoft 365, prefilled with the topic and the subject `missing`
+/// suggests where nothing is typed there yet. Closing the import gives focus back to `button`.
+function standinGoTo(view, missing, button) {
+  if (view === "standin-topics") selectStandinTab("topics", true);
+  else if (view === "standin-listening") selectStandinTab("listening", true);
+  else if (view === "knowledge-import" && typeof openKbImport === "function" && $("#kb-import-dialog")) {
+    openKbImport();
+    const topic = $("#kb-import-topic");
+    if (!topic.value) topic.value = missing.add_topic?.name ?? "";
+    const query = $("#kb-import-query");
+    if (!query.value) query.value = missing.subject;
+    $("#kb-import-dialog").addEventListener("close", () => {
+      if (button.isConnected && $("#standin-dialog").open) button.focus();
+    }, { once: true });
+  }
+}
+
+/// The Topics tab's form, as Try it's Add a topic… opens it: a new topic named and described
+/// from the question's subject, answering from the knowledge `topic` names. Nothing is saved
+/// until Add topic.
+function standinAddSuggested(topic) {
+  standinFillTopic(null);
+  $("#standin-topic-name").value = topic.name ?? "";
+  $("#standin-topic-about").value = topic.about;
+  for (const box of document.querySelectorAll("#standin-topic-form input.standin-knowledge")) {
+    box.checked = topic.knowledge.includes(box.value);
+  }
+  selectStandinTab("topics");
+  $("#standin-topic-name").focus();
+}
+
 function renderStandinTry(trial) {
   const [word, cls] = STANDIN_DECISIONS[trial.decision] ?? [trial.decision, "badge neutral"];
   const asker = trial.asker.email && trial.asker.email !== trial.asker.name
@@ -1401,6 +1598,7 @@ function renderStandinTry(trial) {
       : el("p", { text: trial.reason }),
     place ? standinTrySubject(trial)
       : trial.topic ? el("p", { class: "small" }, el("span", { class: "muted", text: "Topic: " }), trial.topic) : null,
+    trial.missing ? standinMissing(trial.missing) : null,
     sources.length ? el("h4", { text: "Sources" }) : null,
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map((s) =>
       el("li", { text: [s.title, s.section, s.link].filter(Boolean).join(" · ") }))) : null,
@@ -1958,6 +2156,14 @@ async function standinToggle() {
     selectStandinTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
   });
   $("#standin-label").addEventListener("input", standinLabelPreview);
+  $("#standin-away-message").addEventListener("input", standinAwayMessageCount);
+  // Settings › This agent › Your name.
+  $("#owner-name-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    return saveOwnerName();
+  });
+  $("#owner-name")?.addEventListener("input", ownerNameControls);
+  $("#owner-name-cancel")?.addEventListener("click", cancelOwnerName);
   for (const radio of document.querySelectorAll('input[name="standin-audience"]')) {
     radio.addEventListener("change", standinShowAudience);
   }

@@ -261,25 +261,51 @@ pub(super) async fn draft_plan_route(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<crate::plan_draft::Drafted>, ApiError> {
-    let ask = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    let mut ask: crate::plan_draft::Ask =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
     let by = factory::owner(&s);
-    draft_plan(&s, ask, &by, false).await.map(Json)
+    // What the owner attached in the Plan box, read here before the model is asked (#1840).
+    let attached = super::tasks::gather(&s, std::mem::take(&mut ask.attachments)).await?;
+    draft_plan_attached(&s, ask, &by, false, attached)
+        .await
+        .map(Json)
 }
 
 /// The plan `ask` asks for, which `by` asked for: drafted by the profile's own model (see
 /// [`crate::plan_draft`]), checked as Run plan checks it, and recorded in the activity and
 /// the audit. Its progress goes out as `plan-draft` events. It runs nothing. With `for_peer`,
 /// the plan goes back to a model on a peer, so the drafter reads none of the owner's decisions
-/// (see [`crate::plan_draft::Request::for_peer`]).
+/// (see [`crate::plan_draft::Request::for_peer`]). Attachments go only with the owner's own
+/// draft in the Plan box (see [`draft_plan_route`]): one asked with any here is refused.
 pub(super) async fn draft_plan(
     s: &Shared,
     ask: crate::plan_draft::Ask,
     by: &str,
     for_peer: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
+    draft_plan_attached(s, ask, by, for_peer, Vec::new()).await
+}
+
+/// [`draft_plan`], with `attached`, the text of what the owner attached to the request (see
+/// [`super::tasks::gather`]): the model that writes the plan reads it as external content,
+/// and may give a step one only through the knowledge topic it would be saved as (see
+/// [`crate::plan_draft::Offer`]).
+async fn draft_plan_attached(
+    s: &Shared,
+    ask: crate::plan_draft::Ask,
+    by: &str,
+    for_peer: bool,
+    attached: Vec<crate::attachments::AttachedText>,
+) -> Result<crate::plan_draft::Drafted, ApiError> {
     use crate::plan_draft;
     let started = SystemTime::now();
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    if !ask.attachments.is_empty() {
+        return Err(bad_request(
+            "attachments go only with a draft the owner asks for in the web UI's Plan box",
+        ));
+    }
     let profile = s.profile_now();
     let project = ask
         .project(&profile)
@@ -323,12 +349,15 @@ pub(super) async fn draft_plan(
     available.conventions.unstarted = unstarted;
     let (executor, own) = factory::executor_for(s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let offers = plan_draft::offers(&attached, &available.knowledge);
     let drafted = plan_draft::write(
         executor.as_ref(),
         model,
         &plan_draft::Request {
             project,
             for_peer,
+            attached,
+            offers,
             ..ask.request(issue)
         },
         &available,

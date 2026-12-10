@@ -142,12 +142,19 @@ async fn review(s: &AppState) {
             continue;
         }
         let outcome = crate::capacity::act(&s.agent, &proposal, auto).await;
-        let level = if outcome == Outcome::Applied {
-            "info"
+        let text = feed_text(&proposal, &outcome);
+        if outcome == Outcome::Applied {
+            s.system("info", text);
         } else {
-            "warn"
-        };
-        s.system(level, feed_text(&proposal, &outcome));
+            s.system("warn", text.clone());
+            // The session keeping watch hears it too (#1814).
+            super::develop::follow::feed_warned(
+                s,
+                crate::develop::EventKind::Capacity,
+                &text,
+                None,
+            );
+        }
         s.capacity.show(&proposal, &outcome, now);
         changed = true;
     }

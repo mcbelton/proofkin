@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::merge_queue::{self, Batch, BatchEnd, Done, Entry, Member, Outcome, Stage, Turn};
+use super::merge_queue::{self, Batch, BatchEnd, Done, Ended, Entry, Member, Outcome, Stage, Turn};
 use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
@@ -67,6 +67,10 @@ pub(super) struct Merges {
     /// The repository each step works in, as far as the plan has seen: a step whose peer
     /// disconnects keeps its place in the project's order.
     repos: BTreeMap<String, String>,
+    /// Steps that ended while a batch merged their pull requests, before the batch said so:
+    /// the plan records each merge once the batch says what it did, and the run goes on until
+    /// then (#1878).
+    ended: HashMap<String, SentStep>,
 }
 
 /// Who a step's `merge=hold` held its merge for (#1125).
@@ -105,6 +109,9 @@ struct Pull {
     /// The ready head on which the boss stopped waiting for a check run from the workflows its
     /// step's labels start, and what its card says of it (#1646).
     labeled_note: Option<(String, String)>,
+    /// For a run the session keeping watch started or resumed (#1814): the ready head whose
+    /// changed files the boss read on GitHub and found none in `.proofkin/`, so it may merge.
+    cleared: Option<String>,
 }
 
 #[derive(Default)]
@@ -317,14 +324,14 @@ impl Queue {
         self.change("update", |queues, run| queues.take_outcome(run, step, head))
     }
 
-    /// Takes a merge a batch made for the step, at any head: its step ended before the plan
-    /// took it.
-    fn take_merged(&mut self, step: &str) -> Option<Outcome> {
+    /// What batches did with the pull requests of `steps`, whose steps ended (see
+    /// [`merge_queue::Queues::ended`]), in their order. Those of `leaving` leave their queues in
+    /// the same change, so no batch merges one of them after it unless it was merging it then.
+    fn ended(&mut self, steps: &[&str], leaving: &[&str]) -> Vec<Ended> {
         self.change("update", |queues, run| {
-            let at = queues.outcomes.iter().position(|outcome| {
-                outcome.run == run && outcome.step == step && outcome.done == Done::Merged
-            })?;
-            Some(queues.outcomes.remove(at))
+            let ended = steps.iter().map(|step| queues.ended(run, step)).collect();
+            queues.leave(run, leaving);
+            ended
         })
     }
 
@@ -386,6 +393,10 @@ enum AttemptKind {
         head: String,
         note: String,
     },
+    /// The boss read the files the ready head (this one) of a run the session keeping watch
+    /// started or resumed changes (#1814): with no note, none is in `.proofkin/` and it may
+    /// merge; the note says why its merge is left to the owner.
+    Paths(String),
 }
 
 /// What [`try_merge`] did: it merged, found the head behind its base, re-ran the job of
@@ -423,49 +434,86 @@ impl Merges {
                     signoffs_shown: None,
                     rerun_note: None,
                     labeled_note: None,
+                    cleared: None,
                 },
             );
         }
     }
 
     pub(super) fn stop(&mut self, agent: &Agent, ctx: &RunContext, step: &str) {
-        if let Some(pull) = self.pulls.remove(step) {
-            pull.stopped.request("the pull request step ended");
-            // A batch merged it before the plan took the merge: the plan records it.
-            if let Some(outcome) = self.queue.take_merged(step)
-                && let Some(profile) = &ctx.owner_profile
-            {
-                let run = ctx.run_id.clone();
-                spawn_outcome(
-                    &mut self.jobs,
-                    agent,
-                    profile,
-                    run,
-                    step,
-                    &pull.sent,
-                    outcome,
-                );
+        self.end(agent, ctx, step, "the pull request step ended");
+    }
+
+    /// Stops following the step's pull request, which leaves its merge queue. A merge a batch
+    /// made for it, or makes now, is recorded (see [`Self::record_ended`]).
+    fn end(&mut self, agent: &Agent, ctx: &RunContext, step: &str, why: &str) {
+        let Some(pull) = self.pulls.remove(step) else {
+            return;
+        };
+        pull.stopped.request(why);
+        let leaving: &[&str] = if pull.queued.is_some() { &[step] } else { &[] };
+        let ended = self.queue.ended(&[step], leaving).pop().unwrap_or_default();
+        self.record_ended(agent, ctx, step, pull.sent, ended);
+    }
+
+    /// Records the merge a batch made for step `step`, which ended: at once if the batch said
+    /// so before the plan took it, or once it does if it merges the step's pull request now.
+    /// GitHub's merge is what ends the step, so its agent may see it before GitHub answers the
+    /// boss (#1878).
+    fn record_ended(
+        &mut self,
+        agent: &Agent,
+        ctx: &RunContext,
+        step: &str,
+        sent: SentStep,
+        ended: Ended,
+    ) {
+        match ended {
+            Ended::Merged(outcome) => {
+                if let Some(profile) = &ctx.owner_profile {
+                    let run = ctx.run_id.clone();
+                    spawn_outcome(&mut self.jobs, agent, profile, run, step, &sent, outcome);
+                }
             }
-            if pull.queued.is_some() {
-                self.queue.leave(&[step]);
+            Ended::Merging => {
+                self.ended.insert(step.to_owned(), sent);
+            }
+            Ended::Nothing => {}
+        }
+    }
+
+    /// Records the merges of the steps that ended while a batch merged their pull requests,
+    /// for those whose batch said what it did since (#1878).
+    fn settle_ended(&mut self, agent: &Agent, ctx: &RunContext) {
+        if self.ended.is_empty() {
+            return;
+        }
+        let steps: Vec<String> = self.ended.keys().cloned().collect();
+        let names: Vec<&str> = steps.iter().map(String::as_str).collect();
+        let found = self.queue.ended(&names, &[]);
+        for (step, ended) in steps.iter().zip(found) {
+            if ended != Ended::Merging
+                && let Some(sent) = self.ended.remove(step)
+            {
+                self.record_ended(agent, ctx, step, sent, ended);
             }
         }
     }
 
-    pub(super) async fn finish(&mut self) {
-        let queued: Vec<String> = self
-            .pulls
-            .iter()
-            .filter(|(_, pull)| pull.queued.is_some())
-            .map(|(step, _)| step.clone())
-            .collect();
-        self.queue
-            .leave(&queued.iter().map(String::as_str).collect::<Vec<_>>());
-        for (_, pull) in self.pulls.drain() {
-            pull.stopped.request("the plan ended");
+    /// Ends the plan's work on its pull requests. A merge a batch of this plan made for one of
+    /// them, or makes now, is recorded before the run ends: the batch's job says what it did
+    /// before it ends. Only a plan stopped while another plan's batch merges one of them leaves
+    /// that merge unrecorded; otherwise the run went on until the batch said so.
+    pub(super) async fn finish(&mut self, agent: &Agent, ctx: &RunContext) {
+        let steps: Vec<String> = self.pulls.keys().cloned().collect();
+        for step in steps {
+            self.end(agent, ctx, &step, "the plan ended");
         }
         self.leading.request("the plan ended");
         // Abort verification, but let a merge request already sent to GitHub report its result.
+        while self.jobs.join_next().await.is_some() {}
+        self.settle_ended(agent, ctx);
+        self.ended.clear();
         while self.jobs.join_next().await.is_some() {}
     }
 
@@ -477,9 +525,15 @@ impl Merges {
 
     /// Whether the plan looks at the merge queues and the profile's merge freeze every
     /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
-    /// be released.
+    /// be released, or a step ended while a batch merged its pull request.
     pub(super) fn polls(&self) -> bool {
-        self.frozen_waiting || self.queued()
+        self.frozen_waiting || self.queued() || self.recording()
+    }
+
+    /// Whether a step ended while a batch merged its pull request, and the batch is yet to say
+    /// what it did: the run goes on until it does, to record the merge (#1878).
+    pub(super) fn recording(&self) -> bool {
+        !self.ended.is_empty()
     }
 
     /// Takes a queued pull request out of its queue when its step's progress shows it no
@@ -526,6 +580,8 @@ impl Merges {
         let Some(profile) = &ctx.owner_profile else {
             return changed;
         };
+        // A batch said what it did with a pull request whose step ended meanwhile (#1878).
+        self.settle_ended(agent, ctx);
         if self.pulls.is_empty() || ctx.cancellation.requested() {
             return changed;
         }
@@ -736,6 +792,32 @@ impl Merges {
             }
             if pull.landing.take().is_some() {
                 changed.push(step.id.clone());
+            }
+            // A run the session keeping watch started or resumed never merges a change to
+            // `.proofkin/`, whatever its plan said (#1814): the boss reads what the ready head
+            // changes before it joins its merge queue or merges, unless its owner asked the
+            // boss to merge it anyway (#1132).
+            if ctx.by_watch
+                && pull.cleared.as_ref() != Some(&ready.head)
+                && pull.released.as_ref() != Some(&ready.head)
+            {
+                if let Ok(current) = &profile {
+                    pull.checking = true;
+                    let (agent, current) = (agent.clone(), current.clone());
+                    let (step, sent, ready) = (step.id.clone(), pull.sent.clone(), ready.clone());
+                    self.jobs.spawn(async move {
+                        let note = watch_left(&agent, &current, &sent, &ready)
+                            .await
+                            .unwrap_or_default();
+                        Attempt {
+                            step,
+                            task: sent.task_id,
+                            kind: AttemptKind::Paths(ready.head),
+                            note,
+                        }
+                    });
+                }
+                continue;
             }
             let entry = queue_entry(agent, &pull.sent, ready, &self.queue.run, &step.id);
             if strict && (entry.is_some() || self.queue.contains(&step.id)) {
@@ -1179,6 +1261,20 @@ impl Merges {
                 keep(ctx, &step, &pull.sent);
                 let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
                 pull.labeled_note = Some((head, note));
+                applies
+            }
+            AttemptKind::Paths(head) if note.is_empty() => {
+                pull.cleared = Some(head);
+                false
+            }
+            AttemptKind::Paths(head) => {
+                // Left to its owner, as a merge the boss tried: it leaves its merge queue.
+                let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                pull.sent.merge_attempts.insert(head, note);
+                keep(ctx, &step, &pull.sent);
+                if pull.queued.take().is_some() {
+                    self.queue.leave(&[step.as_str()]);
+                }
                 applies
             }
             AttemptKind::Told | AttemptKind::Queue => false,
@@ -1837,6 +1933,85 @@ fn checked_without_ci(
         "not all the checks its agent ran without CI passed"
     );
     Ok(())
+}
+
+/// Why the boss leaves to its owner the merge of a pull request that changes `.proofkin/`, in
+/// a run the session keeping watch started or resumed (#1814).
+const WATCH_NEVER_CHANGES: &str = "it changes .proofkin/, which a session keeping watch never \
+                                   changes";
+
+/// Whether `path`, a file a pull request changes as GitHub names it, is the repository's
+/// `.proofkin/` or in it, where Proofkin reads its skills, plan conventions and settings, in
+/// any case.
+fn in_proofkin(path: &str) -> bool {
+    path.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(".proofkin"))
+}
+
+/// The note of a merge the boss leaves to its owner, in a run the session keeping watch
+/// started or resumed (#1814), for the files its ready head changes (`paths`, or why the boss
+/// couldn't read them): none when none is in `.proofkin/`.
+fn proofkin_left(paths: Result<Vec<String>>) -> Option<String> {
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(error) => {
+            return Some(format!(
+                "the boss left the merge to you: it couldn't read the files it changes ({}), \
+                 and a session keeping watch never changes .proofkin/",
+                waiting_reason(&error)
+            ));
+        }
+    };
+    let found: Vec<&String> = paths.iter().filter(|path| in_proofkin(path)).collect();
+    let (first, rest) = found.split_first()?;
+    let more = match rest.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Some(format!(
+        "the boss left the merge to you: {WATCH_NEVER_CHANGES} ({first}{more})"
+    ))
+}
+
+/// Why the boss leaves the merge of `ready`, the pull request of step work `sent`, to its
+/// owner, in a run the session keeping watch started or resumed (see [`proofkin_left`]): the
+/// files it changes, read on GitHub where the step's folder is linked.
+async fn watch_left(
+    agent: &Agent,
+    profile: &Profile,
+    sent: &SentStep,
+    ready: &ReadyPullRequest,
+) -> Option<String> {
+    let paths = async {
+        let SentWork::Task { task, .. } = &sent.work else {
+            bail!("the step didn't send a pull request task");
+        };
+        let (host, slug) = repository(agent, sent, task)?;
+        let creds = crate::pulls::merge_host(profile, &host, &slug).await?;
+        let github = creds
+            .github()
+            .with_context(|| format!("the boss reads them on GitHub only, not on {host}"))?;
+        github.plan_pull_paths(&host, &slug, ready).await
+    };
+    proofkin_left(paths.await)
+}
+
+/// [`watch_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
+/// watches without its peer (see [`watch_without_peer`]): none unless the session keeping
+/// watch started or resumed the run, or when its owner asked the boss to merge that head
+/// (`released`).
+async fn unattended_left(
+    ctx: &RunContext,
+    creds: &GithubCredentials,
+    (host, slug): (&str, &str),
+    ready: &ReadyPullRequest,
+    released: &BTreeSet<String>,
+) -> Option<String> {
+    if !ctx.by_watch || released.contains(&ready.head) {
+        return None;
+    }
+    proofkin_left(creds.plan_pull_paths(host, slug, ready).await)
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -2675,10 +2850,18 @@ pub(super) async fn watch_without_peer(
     // What it last saw of the pull request: the head without CI checks, and since when
     // (#1367), and how CI stands on its head (#1399).
     let mut head_seen = UnattendedSeen::default();
+    // The heads whose merge its owner asked the boss to try again: theirs to decide, whatever
+    // they change (#1814).
+    let mut released: BTreeSet<String> = BTreeSet::new();
     let (merged, by_boss, creds) = loop {
         let started = SystemTime::now();
         // Its owner asked the boss to try a merge it left to them again (#1132).
         if ctx.pauses.take_merge_retry(&step.id) {
+            let left = sent
+                .merge_attempts
+                .iter()
+                .filter(|(_, note)| !note.is_empty());
+            released.extend(left.map(|(head, _)| head.clone()));
             sent.merge_attempts.retain(|_, note| note.is_empty());
             keep(ctx, &step.id, &sent);
         }
@@ -2735,6 +2918,12 @@ pub(super) async fn watch_without_peer(
                     waiting(signoffs_words(&holding), Waiting::Signoff, false);
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true);
+                } else if let Some(note) =
+                    unattended_left(ctx, &creds, (host, slug), &ready, &released).await
+                {
+                    sent.merge_attempts.insert(ready.head, note.clone());
+                    keep(ctx, &step.id, &sent);
+                    waiting(note, Waiting::Person, true);
                 } else {
                     sent.merge_attempts.insert(
                         ready.head.clone(),
@@ -2924,6 +3113,42 @@ mod tests {
         );
         assert_eq!(most.load(Ordering::SeqCst), 1, "never two at once");
         assert_eq!(line.merges(), 2);
+    }
+
+    /// Issue #1814: in a run the session keeping watch started or resumed, a pull request
+    /// whose files include the repository's `.proofkin/` or a file in it, in any case, has its
+    /// merge left to its owner, naming the first and counting the others; so does one whose
+    /// files GitHub didn't list. A `.proofkin` folder deeper down, or one whose name only starts
+    /// so, doesn't hold it.
+    #[test]
+    fn a_change_to_proofkin_or_an_unread_list_of_files_leaves_the_merge_to_the_owner() {
+        let left =
+            |paths: &[&str]| proofkin_left(Ok(paths.iter().map(|p| p.to_string()).collect()));
+        assert_eq!(
+            left(&[
+                "README.md",
+                "docs/.proofkin/notes.md",
+                ".proofkin-old/notes.md"
+            ]),
+            None
+        );
+        assert_eq!(
+            left(&["README.md", ".Proofkin/skills/dev.md", ".proofkin"]).as_deref(),
+            Some(
+                "the boss left the merge to you: it changes .proofkin/, which a session keeping \
+                 watch never changes (.Proofkin/skills/dev.md and 1 more)"
+            )
+        );
+        let unread =
+            anyhow::anyhow!("GitHub lists only the first 3,000 files a pull request changes");
+        assert_eq!(
+            proofkin_left(Err(unread)).as_deref(),
+            Some(
+                "the boss left the merge to you: it couldn't read the files it changes (GitHub \
+                 lists only the first 3,000 files a pull request changes), and a session \
+                 keeping watch never changes .proofkin/"
+            )
+        );
     }
 
     /// Issue #1510: a pull request step's merge waits for each sign-off that doesn't run after

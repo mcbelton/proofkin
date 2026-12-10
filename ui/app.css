@@ -572,6 +572,64 @@ textarea { resize: vertical; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 .ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
+/* The next steps in Microsoft 365 under an answer (#1745, ui/app/22-chat-actions.js): a card each,
+   its kind and state on top, what it acts on and does, exactly its change on an inset, then its
+   buttons, the one that signs the change off on the right. Its state shows in words, and in the
+   color of its edge. */
+.chat-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.chat-actions > p { margin: 0; }
+.chat-actions-h { margin: 0; font-size: 13px; font-weight: 600; }
+.chat-action-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.chat-action {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border); border-inline-start: 4px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.chat-action[data-state="making"] { border-inline-start-color: var(--accent); }
+.chat-action[data-state="done"] { border-inline-start-color: var(--success); }
+.chat-action:is([data-state="refused"], [data-state="failed"]) { border-inline-start-color: var(--danger); }
+.chat-action:is([data-state="unavailable"], [data-state="gone"], [data-state="changed"], [data-state="uncertain"]) { border-inline-start-color: var(--warn); }
+.chat-action p { margin: 0; }
+.chat-action-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chat-action-top h4 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.chat-action-top .status, .chat-action-top .badge { flex: none; white-space: nowrap; }
+.chat-action .status.warn { background: var(--warn-soft); color: var(--warn); }
+.chat-action-target { font-size: 12.5px; color: var(--muted); }
+.chat-action-change {
+  margin: 0; padding: 8px 10px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px;
+  background: var(--surface-2); border-radius: var(--radius-sm); font-size: 13px;
+}
+.chat-action-change dt { color: var(--muted); }
+.chat-action-change dd { margin: 0; min-width: 0; }
+.chat-action-lines { white-space: pre-wrap; }
+.chat-action-people { display: flex; flex-wrap: wrap; gap: 4px; }
+/* Positioned, as .avatar is: a flagged chip's words for screen readers (.visually-hidden) stay in
+   it, in the scrolling feed, rather than far below the conversation, which they would stretch. */
+.chat-action-person { position: relative; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+.chat-action-person.flagged { border: 1px dashed var(--warn); background: var(--warn-soft); }
+.chat-action-flag {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px;
+  background: var(--warn-soft); border-radius: var(--radius-sm);
+}
+.chat-action-flag > p { flex: 1 1 16rem; min-width: 0; }
+.chat-action-flag-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-action-fix { font-size: 12.5px; }
+.chat-action-said a { color: var(--accent); font-weight: 600; }
+.chat-action :is(.chat-action-said, .chat-action-fix, .form-error) code { padding: 1px 5px; border-radius: 4px; background: var(--surface-2); color: var(--text); }
+.chat-action-exact summary { width: max-content; max-width: 100%; padding: 3px 0; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.chat-action-exact pre {
+  margin: 4px 0 0; padding: 8px 10px; max-height: 16rem; overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-2); border-radius: var(--radius-sm);
+}
+.chat-action-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-action-buttons > .btn.small { align-self: center; }
+.chat-action-make { margin-inline-start: auto; }
+.chat-action .form-error:empty { display: none; }
+.chat-action-form { display: flex; flex-direction: column; gap: 10px; }
+.chat-action-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.chat-action-field label { font-size: 13px; font-weight: 600; }
+.chat-action-field :is(input, textarea) { width: 100%; }
+.chat-action-form-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .chat-options > label { font-size: 13px; font-weight: 600; }
 .chat-options > select { max-width: 100%; text-overflow: ellipsis; }
 .chat-options fieldset {
@@ -779,6 +837,22 @@ textarea { resize: vertical; }
 .develop-follow { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .develop-follow > p { flex-basis: 100%; }
 #develop-follow-now:empty { display: none; }
+.develop-scope { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-scope > p, .develop-scope > .develop-fields, .develop-scope > .develop-actions { flex-basis: 100%; }
+.develop-watch-turns { width: 10ch; max-width: 100%; }
+#develop-scope-now:empty, #develop-scope-error:empty { display: none; }
+.develop-watch { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.develop-watch > p, .develop-watch > ul { flex-basis: 100%; margin: 0; }
+#develop-watch-now:empty, #develop-watch-budget:empty, #develop-watch-sweep:empty, .develop-watch-problems:empty { display: none; }
+.develop-watch-problems { padding-inline-start: 1.25rem; font-size: 12.5px; overflow-wrap: anywhere; }
+.develop-did[hidden] { display: none; }
+.develop-did summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.develop-did-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 10rem; overflow: auto; overscroll-behavior: contain;
+  margin: 4px 0 0; padding-inline-start: 1.5rem; font-size: 13px; overflow-wrap: anywhere;
+}
+.develop-did-list .btn.link { padding: 0; font-size: inherit; text-align: start; }
+.develop-did-list time { color: var(--muted); font-size: 12.5px; }
 #develop-summary-text { color: var(--muted); }
 .develop-made[hidden] { display: none; }
 .develop-made h3 { margin: 0 0 4px; font-size: 13px; }
@@ -2937,6 +3011,14 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
 .standin-entry .standin-place-brief { width: 100%; resize: vertical; }
 .standin-try-subject { overflow-wrap: anywhere; }
+/* Try it's Why: what is missing for an answer, in words, then buttons to where to add it. */
+.standin-missing { display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.standin-missing-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#standin-away-message-note { overflow-wrap: anywhere; }
+/* Settings › This agent › Your name: the field with its hint, its error, then Cancel and Save. */
+.owner-name { display: flex; flex-direction: column; gap: 8px; }
+#owner-name-error:empty { display: none; }
+#owner-name::placeholder { color: var(--muted); opacity: 1; }
 .standin-found-channels { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding: 0; list-style: none; }
 .standin-found-channels li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .standin-found-channels .standin-readers { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
@@ -2975,6 +3057,35 @@ dialog .tool-form .field-inline select { width: auto; }
 .image-drop { outline: 2px dashed var(--accent); outline-offset: -2px; }
 .image-view-frame { display: flex; justify-content: center; overflow: auto; margin-top: 8px; }
 .image-view-frame img { max-width: 100%; max-height: calc(100vh - 220px); object-fit: contain; }
+
+/* Documents, knowledge topics and links with a message (#1840, ui/app/63-attach.js): a box's
+   + button and its menu, what is attached with Remove, the form that picks a topic, a link or a
+   Microsoft 365 file, what a sent message carried, and a draft's offers to save one as a topic. */
+.attach-plus { min-width: 32px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
+.attach-plus.menu-btn::after { content: none; }
+.input-row > .menu-wrap { flex: none; display: flex; align-self: flex-end; }
+.input-row > .menu-wrap[hidden] { display: none; }
+.composer[data-mode="plan"] .input-row > .menu-wrap, .input-row:has(> .md-box:not([hidden])) > .menu-wrap { align-self: flex-start; }
+.attach-list, .attach-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.attach-list[hidden], .attach-results[hidden] { display: none; }
+.attach-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.attach-item .btn { flex: none; }
+.attach-name { min-width: 0; overflow-wrap: anywhere; }
+.attach-detail { overflow-wrap: anywhere; }
+.attach-pick {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.attach-pick[hidden] { display: none; }
+.attach-pick p { margin: 0; }
+.attach-shown { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 13px; }
+.draft-offers { display: flex; flex-direction: column; gap: 8px; }
+.draft-offers[hidden] { display: none; }
+.draft-offer { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.draft-offer p { margin: 0; overflow-wrap: anywhere; }
+.draft-offer-fields { display: flex; flex-direction: column; gap: 6px; }
+.draft-offer .form-error:empty { display: none; }
 
 @media (max-width: 760px) {
   .editor-shell { padding: 12px; }

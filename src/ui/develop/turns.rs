@@ -8,17 +8,22 @@ use super::*;
 /// session's last message, their answer to the lead's request or what happened to what the
 /// session made (see [`follow`]). It counts in the lead's turns today.
 pub(super) fn begin(s: &Arc<Shared>, id: &str, text: Option<&str>) -> Result<Session, ApiError> {
-    begin_with(s, id, text, &[])
+    begin_with(s, id, text, &[], Vec::new())
 }
 
-/// [`begin`], with the images the owner sent with `text`: kept with their message (see
-/// [`develop::Sessions::images`]) and attached to this turn only, by the lead's runner (this
-/// agent's, or the peer's that runs its turns). The caller checked that runner takes them.
+/// [`begin`], with the images the owner sent with `text` and the text of the documents, topics
+/// and links attached to it (#1840, read on this agent): kept with their message (see
+/// [`develop::Sessions::images`]) and given to this turn only, by the lead's runner (this
+/// agent's, or the peer's that runs its turns). The attachments go in its prompt as external
+/// content; a peer that runs the session's turns gets only what [`crate::attachments::refusal`]
+/// lets it have, else the message is refused before anything is kept or sent. The caller
+/// checked that runner takes the images.
 pub(super) fn begin_with(
     s: &Arc<Shared>,
     id: &str,
     text: Option<&str>,
     images: &[crate::images::NewImage],
+    attached: Vec<crate::attachments::AttachedText>,
 ) -> Result<Session, ApiError> {
     let session = find(s, id)?;
     if session.archived_ms.is_some() {
@@ -34,10 +39,28 @@ pub(super) fn begin_with(
     let place = match &session.peer {
         Some(name) => {
             let peer = lead_peer(s, name, session.provider, &session.folder)?;
+            if !attached.is_empty() {
+                let profile = s.profile_now();
+                let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+                let squads = s.squads.lock().unwrap().clone();
+                let runner = crate::attachments::Runner {
+                    name: &peer.name,
+                    id: &peer.id,
+                    recipients: &recipients,
+                    squads: &squads,
+                };
+                if let Some(why) =
+                    crate::attachments::refusal(&attached, &profile.knowledge(), &runner)
+                {
+                    return Err(bad_request(why));
+                }
+            }
             Place::Peer(Box::new(peer))
         }
         None => {
-            let runner = executor_for(s, session.provider)?;
+            // A session keeping watch runs with the profile's own sign-in unless the owner
+            // chose this agent's executor (see [`watch::runner_for`]).
+            let runner = watch::runner_for(s, &session)?;
             let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
                 bad_request(format!(
                     "this agent doesn't share folder {} any more: start a session in a folder it \
@@ -78,15 +101,15 @@ pub(super) fn begin_with(
         .settings()
         .and_then(|settings| store.take_turn(&settings, now()).map(|_| settings))
         .map_err(|e| refused(format!("{e:#}")))?;
-    let mut attached = Vec::new();
+    let mut attached_images = Vec::new();
     let session = match text {
         Some(text) => {
             let kept = store.images(id).map_err(|e| refused(format!("{e:#}")))?;
             match store.update(id, |session| {
-                session.ask_with_images(text, images, &kept, now())
+                session.ask_with(text, images, &attached, &kept, now())
             }) {
                 Ok(Some((session, told))) => {
-                    attached = crate::images::as_told(images, &told);
+                    attached_images = crate::images::as_told(images, &told);
                     session
                 }
                 Ok(None) => {
@@ -111,11 +134,17 @@ pub(super) fn begin_with(
             )));
         }
     };
-    let question = session
+    let mut question = session
         .messages
         .last()
         .map(develop::asked)
         .unwrap_or_default();
+    // The documents, topics and links attached to the owner's message: in this turn's prompt
+    // only, after it, as external content (later turns are told their names).
+    if text.is_some() && !attached.is_empty() {
+        question = format!("{question}\n\n{}", crate::attachments::prompt(&attached));
+    }
+    let m365 = crate::attachments::labels(&attached);
     let shared = s.clone();
     let (asked, turn_id) = (session.clone(), turn.clone());
     let handle = tokio::spawn(async move {
@@ -128,6 +157,10 @@ pub(super) fn begin_with(
             "lead session \"{}\" ({}){on}",
             asked.title, asked.provider
         ));
+        let given = Given {
+            images: attached_images,
+            m365,
+        };
         let (end, calls, pending) = match place {
             Place::Here(runner, share) => {
                 if matches!(runner, here::Runner::Start(_)) {
@@ -139,7 +172,7 @@ pub(super) fn begin_with(
                     Ok((executor, started)) => {
                         let ran = run_turn(
                             &shared, &asked, &share, &turn_id, executor, &question, &settings,
-                            attached,
+                            given,
                         )
                         .await;
                         if let Some(started) = started {
@@ -152,7 +185,7 @@ pub(super) fn begin_with(
             }
             Place::Peer(peer) => {
                 run_peer_turn(
-                    &shared, &asked, &peer, &turn_id, &question, &settings, attached,
+                    &shared, &asked, &peer, &turn_id, &question, &settings, given,
                 )
                 .await
             }
@@ -202,9 +235,17 @@ enum TurnEnd {
     Asked,
 }
 
+/// What a turn's runner gets with the owner's message besides its prompt: the images sent with
+/// it, and the Microsoft 365 labels of what its attachments hold (see
+/// [`crate::llm::LlmTask::m365`]), which a peer's evidence and memory mark what it learns with.
+struct Given {
+    images: Vec<crate::images::NewImage>,
+    m365: Vec<String>,
+}
+
 /// Runs turn `turn` of `session` for the owner's `question` within `settings`, with the
-/// `images` sent with it attached: returns how it ended, the lead tool calls it made, and the
-/// change it asks the owner to approve, if it asks.
+/// images sent with it attached (`given`): returns how it ended, the lead tool calls it made,
+/// and the change it asks the owner to approve, if it asks.
 #[allow(clippy::too_many_arguments)]
 async fn run_turn(
     s: &Arc<Shared>,
@@ -214,7 +255,7 @@ async fn run_turn(
     executor: Arc<dyn Executor>,
     question: &str,
     settings: &Settings,
-    images: Vec<crate::images::NewImage>,
+    given: Given,
 ) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
     let mut closed = (Vec::new(), None);
     let limit = turn_limit(s, settings);
@@ -246,7 +287,7 @@ async fn run_turn(
         task.model = session.model.clone();
         task.effort = session.effort.clone();
         task.title = Some(format!("Lead session: {}", session.title));
-        task.images = images;
+        task.images = given.images;
         set_status(s, &session.id, turn, "Thinking");
         let activity = ActivityReporter::default();
         let run = executor.execute_with_activity(&task, &ctx, Some(&activity));
@@ -309,8 +350,9 @@ enum PeerStop {
 const MAX_PEER_FAILURE: usize = 2_000;
 
 /// Runs turn `turn` of `session` on `peer`, as [`run_turn`] does here: the peer's model reads
-/// its copy of the folder read-only, with the `images` sent with the owner's message attached
-/// (only that peer gets them), and this agent runs the lead tool calls it makes under the
+/// its copy of the folder read-only, with the images sent with the owner's message attached
+/// (`given`: only that peer gets them, and its task says the labels of the Microsoft 365
+/// content its attachments hold), and this agent runs the lead tool calls it makes under the
 /// session's rules (its approvals and the calls a turn may make). Returns how it ended, the
 /// calls it made, and the change it asks the owner to approve, if it asks.
 async fn run_peer_turn(
@@ -320,7 +362,7 @@ async fn run_peer_turn(
     turn: &str,
     question: &str,
     settings: &Settings,
-    images: Vec<crate::images::NewImage>,
+    given: Given,
 ) -> (TurnEnd, Vec<ToolCall>, Option<Approval>) {
     let limit = turn_limit(s, settings);
     let sending = format!("Sending the turn to {}", peer.name);
@@ -342,7 +384,8 @@ async fn run_peer_turn(
     task.lead = Some(LeadTurn {
         session: session.title.clone(),
     });
-    task.images = images;
+    task.images = given.images;
+    task.m365 = given.m365;
     let started = SystemTime::now();
     let (delegation, mut calls) = match s.agent.send_lead_turn(peer.id, task.clone(), None) {
         Ok(sent) => sent,
@@ -614,6 +657,7 @@ fn register_tools<'a>(
         origin: Origin::of(session),
         mode: session.mode,
         here: session.peer.is_none(),
+        peer: session.peer.clone(),
         limit: usize::try_from(settings.tool_calls).unwrap_or(usize::MAX),
         made: AtomicUsize::new(0),
         calls: Mutex::default(),
@@ -1043,6 +1087,120 @@ mod tests {
         let audit = f.audit();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].outcome, crate::audit::Outcome::Failed);
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// #1840: a document attached to the owner's message reaches the turn that answers it as
+    /// external content, after the rule for it, kept with the message and told by its name,
+    /// never its text. A later turn is told its name only and reads it again with
+    /// read_attachment, from its own session only. No peer gets it: the connected worker, which
+    /// runs none of this session's turns, saw nothing of it, and a session whose turns run on
+    /// the worker isn't given a topic outside the topic's sharing scope for it: the message is
+    /// refused before anything of it is kept or sent.
+    #[tokio::test]
+    async fn an_attached_document_reaches_the_lead_turn_as_external_content_and_no_peer_gets_it() {
+        use crate::attachments::{Attachments, NewDocument};
+        let f = fixture(false).await;
+        let w = f.worker(false).await;
+        let doc = "Albums hold at most 500 photos.";
+        let attachments = Attachments {
+            documents: vec![NewDocument::new("C:\\specs\\albums.md", doc)],
+            ..Attachments::default()
+        };
+        let id = f.session().await;
+        f.script(vec![vec![]]);
+        let Json(asked) = f
+            .ask_with(&id, "Plan the albums", attachments)
+            .await
+            .unwrap();
+        let told = &asked["messages"][0]["attachments"][0];
+        assert_eq!(told["name"], "albums.md", "{asked}");
+        assert_eq!(told["source"], "document");
+        assert!(!asked.to_string().contains(doc), "{asked}");
+        f.messages(&id, 2).await;
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(prompt.starts_with(crate::boundary::DIRECTIVE), "{prompt}");
+        assert!(
+            prompt.ends_with(&format!(
+                "<external_content source=\"document:albums.md\">\n{doc}\n</external_content>"
+            )),
+            "{prompt}"
+        );
+
+        // The next turn is told its name only, and reads it again from its own session.
+        f.script(vec![vec![
+            ("read_attachment", json!({ "name": "albums.md" })),
+            ("read_attachment", json!({ "name": "covers.md" })),
+        ]]);
+        let _ = f.ask(&id, "And the covers?").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        let (prompt, read, missing) = {
+            let seen = f.lead.seen.lock().unwrap();
+            (
+                seen.prompt.clone(),
+                seen.scripted[0].clone(),
+                seen.scripted[1].clone(),
+            )
+        };
+        assert!(!prompt.contains(doc), "{prompt}");
+        assert!(
+            prompt.contains("document albums.md; you were given their text with that message only"),
+            "{prompt}"
+        );
+        assert_eq!(read["isError"], false, "{read}");
+        let text = read["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("<external_content source=\"lead tool read_attachment\">"),
+            "{text}"
+        );
+        assert!(text.contains(doc), "{text}");
+        assert_eq!(missing["isError"], true, "{missing}");
+        // The session keeps what the call read, never its text.
+        assert_eq!(
+            session["messages"][3]["tools"][0]["result"],
+            "document albums.md, attached to the owner's message 1 of this session:",
+            "{session}"
+        );
+        assert!(!session.to_string().contains(doc), "{session}");
+
+        // Another session's turn can't read it.
+        let other = f.session().await;
+        f.script(vec![vec![(
+            "read_attachment",
+            json!({ "name": "albums.md" }),
+        )]]);
+        let _ = f.ask(&other, "What did I attach?").await.unwrap();
+        f.messages(&other, 2).await;
+        let elsewhere = f.lead.seen.lock().unwrap().scripted[2].clone();
+        assert_eq!(elsewhere["isError"], true, "{elsewhere}");
+        assert!(!elsewhere.to_string().contains(doc), "{elsewhere}");
+
+        // A new topic is the owner's own: not for the worker, which runs this session's turns.
+        let kb = f.server.shared.profile_now().knowledge();
+        kb.write("roadmap", "Albums ship in May.", "").unwrap();
+        let on_worker = f.session_on(Some("worker"), Mode::AskFirst).await;
+        let topics = Attachments {
+            topics: vec!["roadmap".to_owned()],
+            ..Attachments::default()
+        };
+        let (_, Json(error)) = f
+            .ask_with(&on_worker, "Plan the albums", topics)
+            .await
+            .unwrap_err();
+        let why = error["error"].as_str().unwrap();
+        assert!(
+            why.starts_with(
+                "knowledge topic roadmap (scope own) is outside its sharing scope for worker"
+            ),
+            "{why}"
+        );
+        let Json(session) = get(State(f.shared()), Path(on_worker.clone()))
+            .await
+            .unwrap();
+        assert_eq!(session["messages"], json!([]), "{session}");
+        let worker_saw = w.lead.seen.lock().unwrap().prompt.clone();
+        assert!(worker_saw.is_empty(), "{worker_saw}");
         w.agent.shutdown().await;
         f.agent.shutdown().await;
     }

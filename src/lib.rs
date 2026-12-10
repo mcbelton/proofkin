@@ -7,6 +7,7 @@
 pub mod account_proof;
 pub mod add_ci;
 pub mod agent;
+pub mod attachments;
 pub mod audit;
 pub mod audit_export;
 pub mod auth;
@@ -17,6 +18,7 @@ pub mod boundary;
 pub mod capacity;
 mod cargo_deps;
 pub mod changed_tests;
+pub mod chat_actions;
 mod chat_context;
 pub mod chats;
 mod check_cost;

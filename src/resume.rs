@@ -1459,11 +1459,13 @@ impl Resumed {
 
 /// Marks `run` as the run that resumes `earlier`: it says so, naming that run's plan, it
 /// starts when that one did (so the reused steps' evidence falls within it), and it knows the
-/// keys of the peers that did the reused steps, as that run knew them.
+/// keys of the peers that did the reused steps, as that run knew them. It carries the session
+/// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]).
 pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.resumes = Some(earlier.id.clone());
     run.resumes_plan = earlier.plan;
     run.started_unix = earlier.started_unix;
+    run.by_watch |= earlier.by_watch;
     let reused: BTreeSet<&str> = earlier
         .steps
         .iter()
@@ -1681,6 +1683,7 @@ impl ReadyResume {
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
             owner_profile: Some(self.profile.clone()),
+            by_watch: resumed.earlier.by_watch,
             ..RunContext::default()
         };
         // The reused steps' issues ended with the run they ran in, unless a sign-off has one

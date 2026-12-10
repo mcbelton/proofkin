@@ -41,8 +41,10 @@ use crate::trust::{
 };
 use crate::workiq::notice::Notifier;
 
+mod attach;
 mod capacity;
 mod chat;
+mod chat_actions;
 mod chats;
 mod checks;
 mod connect;
@@ -71,6 +73,7 @@ mod plan_runs;
 mod plan_start;
 mod plan_view;
 mod playbooks;
+mod profile_name;
 mod proxy;
 mod releases;
 mod repo_connect;
@@ -122,8 +125,8 @@ use plan_controls::{
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
-    retry_pull_request, run_pull_request_ci, running_plans, spawn_plan, start_resumed,
-    start_scheduler,
+    resume_run_for, retry_pull_request, run_pull_request_ci, running_plans, spawn_plan,
+    start_resumed, start_scheduler,
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
@@ -183,6 +186,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
+    include_str!("../ui/app/22-chat-actions.js"),
     include_str!("../ui/app/25-first-steps.js"),
     include_str!("../ui/app/30-squads.js"),
     include_str!("../ui/app/35-plan-settings.js"),
@@ -193,6 +197,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/60-workiq.js"),
     include_str!("../ui/app/62-images.js"),
+    include_str!("../ui/app/63-attach.js"),
     include_str!("../ui/app/65-composer.js"),
     include_str!("../ui/app/70-live.js"),
 );
@@ -379,6 +384,10 @@ struct TaskView {
     /// [`images`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<crate::images::ShownImage>,
+    /// What is told of the documents, topics and links attached to it (Run task, Chat, a step
+    /// of a plan From an idea, see [`crate::attachments`]): never their text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<crate::attachments::Told>,
     /// For a question sent through Chat: what it asked, so Tasks can ask it again (#1808).
     #[serde(skip_serializing_if = "Option::is_none")]
     chat: Option<chat::ChatAsk>,
@@ -1582,8 +1591,9 @@ async fn start_inner(
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
-    if let Some(note) = stopped.note() {
-        shared.system("warn", note);
+    let stopped_note = stopped.note();
+    if let Some(note) = &stopped_note {
+        shared.system("warn", note.clone());
         // Kept as cancelled from now on.
         shared.unsaved.notify_one();
     }
@@ -1594,6 +1604,8 @@ async fn start_inner(
     settle_tracked_runs(&shared);
     repo_lessons::watch(&shared);
     develop::follow::resume(&shared);
+    // The session keeping watch goes on, told what happened while the agent was stopped.
+    develop::watch::start(&shared, stopped_note.as_deref());
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
     chats::watch(&shared);
@@ -1724,7 +1736,19 @@ async fn start_inner(
                 }
                 Event::PeerUpgrade(activity) => {
                     if activity.sequence > last_upgrade_event {
+                        // A refused upgrade wakes the session keeping watch (#1814).
+                        let warned = activity
+                            .warn
+                            .then(|| (activity.text.clone(), format!("upgrade:{}", activity.at)));
                         pump.upgrade_feed(activity);
+                        if let Some((text, key)) = warned {
+                            develop::follow::feed_warned(
+                                &pump,
+                                crate::develop::EventKind::UpgradeRefused,
+                                &text,
+                                Some(key),
+                            );
+                        }
                     }
                     pump.broadcast_peers();
                 }
@@ -1890,11 +1914,13 @@ async fn start_inner(
 
     // A message's images make its request larger than a request's default limit.
     let message_limit = || DefaultBodyLimit::max(crate::images::MAX_MESSAGE_REQUEST);
+    // And its documents (#1840) larger still, in the boxes that take them.
+    let attached_limit = || DefaultBodyLimit::max(crate::attachments::MAX_MESSAGE_REQUEST);
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
         .route("/api/chat", post(chat::public))
-        .route("/api/chat/ask", post(chat::ask).layer(message_limit()))
+        .route("/api/chat/ask", post(chat::ask).layer(attached_limit()))
         .route("/api/chat/context-preview", post(chat::context_preview))
         .route("/api/private-chat", get(chat::history).post(chat::private))
         .route("/api/private-chat/events", get(chat::events))
@@ -1918,6 +1944,20 @@ async fn start_inner(
             "/api/chat/conversations/{id}/messages/{message}/images/{at}",
             get(chats::image),
         )
+        // The next steps an answer offers in Microsoft 365 (#1745): the owner's to edit, sign
+        // off and make once.
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}",
+            post(chat_actions::edit),
+        )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/make",
+            post(chat_actions::make),
+        )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/dismiss",
+            post(chat_actions::dismiss),
+        )
         .route("/api/chat/archive", get(chats::list_archived))
         .route("/api/chat/search", get(chats::search))
         .route(
@@ -1926,11 +1966,25 @@ async fn start_inner(
         )
         .route(
             "/api/tasks",
-            post(create_task).layer(message_limit()).delete(clear_tasks),
+            post(create_task)
+                .layer(attached_limit())
+                .delete(clear_tasks),
         )
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/tasks/{id}/images/{at}", get(images::task_image))
         .route("/api/images/takes", get(images::takes))
+        // What a message may attach (#1840): the + menu, its checks, and saving an attachment
+        // as a knowledge topic.
+        .route("/api/attachments", get(attach::options))
+        .route("/api/attachments/link", post(attach::check_link))
+        .route(
+            "/api/attachments/m365",
+            get(attach::find_m365).post(attach::check_m365),
+        )
+        .route(
+            "/api/attachments/topic",
+            post(attach::save_topic).layer(attached_limit()),
+        )
         .route("/api/audit", get(audit))
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
@@ -1947,7 +2001,7 @@ async fn start_inner(
         .route("/api/plans", post(create_plan_route).layer(message_limit()))
         .route(
             "/api/ideas",
-            get(ideas::list).post(ideas::create).layer(message_limit()),
+            get(ideas::list).post(ideas::create).layer(attached_limit()),
         )
         .route("/api/ideas/check", post(idea_check::route))
         .route(
@@ -2133,7 +2187,7 @@ async fn start_inner(
             "/api/plans/draft",
             get(plan_draft_options)
                 .post(draft_plan_route)
-                .layer(message_limit()),
+                .layer(attached_limit()),
         )
         .route("/api/plans/improve", post(improve_plan))
         .route("/api/github", get(github_state))
@@ -2265,6 +2319,10 @@ async fn start_inner(
         .route("/api/workiq/sign-in", post(workiq::sign_in))
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
+        .route(
+            "/api/profile/name",
+            get(profile_name::get).put(profile_name::put),
+        )
         .route("/api/standin", get(standin::state).put(standin::change))
         .route("/api/standin/choices", get(standin_choices::choices))
         .route(
@@ -2381,7 +2439,7 @@ async fn start_inner(
         )
         .route(
             "/api/develop/sessions/{id}/messages",
-            post(develop::send).layer(message_limit()),
+            post(develop::send).layer(attached_limit()),
         )
         .route(
             "/api/develop/sessions/{id}/messages/{message}/images/{at}",
@@ -2404,6 +2462,10 @@ async fn start_inner(
         .route(
             "/api/develop/sessions/{id}/follow",
             post(develop::follow::set_follow),
+        )
+        .route(
+            "/api/develop/sessions/{id}/scope",
+            post(develop::watch::set_scope),
         )
         .route("/api/develop/approvals/{id}", post(develop::approve))
         .route("/api/develop/waiting", get(develop::after::list))
@@ -2871,6 +2933,11 @@ struct PlanProgress {
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+    /// The session keeping watch started or resumed it, or a run it resumes (#1814): the boss
+    /// leaves to its owner the merge of a pull request of it that changes `.proofkin/`, across
+    /// restarts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_watch: bool,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
@@ -3128,6 +3195,7 @@ mod tests {
             card: StepCard::default(),
             plan_run: PlanRunView::default(),
             images: Vec::new(),
+            attachments: Vec::new(),
             chat: None,
             asked_again: None,
         }

@@ -314,8 +314,9 @@
               <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. Its sessions are listed beside the conversation.</p>
               <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
               <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
-              <p class="muted small" id="develop-mode-hint">Changes: filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, and reviewing pull requests (a comment or a request for changes: never an approval or a merge). Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, which still waits for you; each change is in the activity and the audit log.</p>
+              <p class="muted small" id="develop-mode-hint">Changes: filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, reviewing pull requests (a comment or a request for changes: never an approval or a merge), moving a step that hasn't started, pausing and resuming a step, re-running a failed or cancelled check once, and closing an issue whose work merged. Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, or a step moved to or from one, which still waits for you; each change is in the activity and the audit log.</p>
               <p class="muted small" id="develop-follow-hint">Follow-through: the lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
+              <p class="muted small" id="develop-watch-hint">Keeping watch: one session may wake on everything the boss runs, whoever started it, instead of only what it made: steps that fail, stop, wait for a person or a sign-off, checks cancelled, conflicts, and every 30 minutes a sweep for what makes no event. It never approves or merges a pull request, answers a sign-off, changes the repository's .proofkin folder or acts on a peer you don't own. Its turns run on this agent with the profile's own sign-in unless you choose its executor, and it takes its own turns a day, a share of the lead's.</p>
             </details>
           </div>
           <div class="develop-settings" id="develop-settings">
@@ -360,12 +361,52 @@
               <label class="check"><input type="radio" name="develop-mode" value="on_its_own" aria-describedby="develop-mode-hint"> Act on its own</label>
               <p class="muted small" id="develop-mode-now" aria-live="polite"></p>
             </fieldset>
+            <fieldset class="develop-group develop-scope" id="develop-scope" hidden>
+              <legend>Wakes on</legend>
+              <label class="check"><input type="radio" name="develop-scope" value="made" checked aria-describedby="develop-follow-hint"> What it made</label>
+              <label class="check"><input type="radio" name="develop-scope" value="everything" aria-describedby="develop-watch-hint"> Everything the boss runs</label>
+              <p class="muted small" id="develop-scope-now" aria-live="polite"></p>
+              <div class="develop-fields">
+                <div class="develop-field" id="develop-watch-runs-on-field">
+                  <label for="develop-watch-runs-on">Its turns run on</label>
+                  <select id="develop-watch-runs-on" aria-describedby="develop-watch-runs-on-hint">
+                    <option value="sign_in">This agent, with the profile's own sign-in</option>
+                    <option value="executor">This agent's executor</option>
+                  </select>
+                  <p class="muted small" id="develop-watch-runs-on-hint">With the profile's own sign-in, its turns take no worker's slot.</p>
+                </div>
+                <div class="develop-field">
+                  <label for="develop-watch-turns">Turns a day</label>
+                  <input id="develop-watch-turns" type="number" class="develop-watch-turns" min="1" step="1" inputmode="numeric" autocomplete="off" aria-describedby="develop-watch-turns-hint develop-scope-error">
+                  <p class="muted small" id="develop-watch-turns-hint">Its own, a share of the lead's turns a day.</p>
+                </div>
+              </div>
+              <p class="form-error" id="develop-scope-error" role="alert"></p>
+              <div class="develop-actions">
+                <button type="button" class="btn small" id="develop-scope-watching" hidden>Open the session keeping watch</button>
+                <button type="button" class="btn small" id="develop-watch-cancel" hidden>Cancel</button>
+                <button type="button" class="btn small primary" id="develop-watch-save" data-icon="save" hidden>Save watch settings</button>
+              </div>
+            </fieldset>
           </div>
           <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
             <legend>Follow-through</legend>
             <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint" data-icon="pause">Pause follow-through</button>
             <p class="muted small" id="develop-follow-now" aria-live="polite"></p>
           </fieldset>
+          <fieldset class="develop-group develop-watch" id="develop-watch" hidden>
+            <legend>Keeping watch</legend>
+            <button type="button" class="btn small" id="develop-watch-pause" aria-describedby="develop-watch-hint" data-icon="pause">Pause watch</button>
+            <button type="button" class="btn small" id="develop-watch-stop" aria-describedby="develop-watch-hint" data-icon="stop">Stop keeping watch</button>
+            <p class="muted small" id="develop-watch-now" aria-live="polite"></p>
+            <p class="small" id="develop-watch-budget" aria-live="polite"></p>
+            <p class="muted small" id="develop-watch-sweep"></p>
+            <ul class="develop-watch-problems" id="develop-watch-problems" aria-label="What its last looks couldn't read"></ul>
+          </fieldset>
+          <details class="develop-did" id="develop-did" hidden>
+            <summary id="develop-did-h">What it did keeping watch</summary>
+            <ol class="develop-did-list" id="develop-did-list" aria-labelledby="develop-did-h" tabindex="0"></ol>
+          </details>
           <div class="develop-made" id="develop-made" hidden>
             <h3 id="develop-made-h">What it made</h3>
             <ul class="develop-chips" id="develop-made-list" aria-labelledby="develop-made-h"></ul>
@@ -610,6 +651,22 @@
             <div class="card-head"><h3 id="agent-h">Name and identity</h3></div>
             <div class="setting-about"></div>
             <dl class="facts" id="facts"></dl>
+          </section>
+          <section class="card setting" aria-labelledby="setting-your-name-h" data-setting="your-name">
+            <div class="card-head"><h3 id="setting-your-name-h">Your name</h3></div>
+            <div class="setting-about"></div>
+            <form class="owner-name" id="owner-name-form" novalidate>
+              <div class="field">
+                <label for="owner-name">Your name</label>
+                <input id="owner-name" type="text" autocomplete="name" spellcheck="false" disabled aria-describedby="owner-name-hint owner-name-error">
+                <span class="muted small" id="owner-name-hint">Loading…</span>
+              </div>
+              <p class="form-error field-error" id="owner-name-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="owner-name-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="owner-name-save" disabled data-icon="save">Save name</button>
+              </div>
+            </form>
           </section>
           <section class="card" aria-labelledby="ticket-h" data-setting="ticket">
             <div class="card-head"><h3 id="ticket-h">Your ticket</h3></div>
@@ -1448,6 +1505,7 @@
             <span class="muted small" id="plan-draft-goal-hint">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
           </div>
           <div id="plan-draft-images" hidden></div>
+          <div id="plan-draft-offers" class="draft-offers" role="region" aria-label="Attachments the draft would save as knowledge topics" hidden></div>
           <label class="field narrow">
             <span>GitHub issue (optional)</span>
             <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42 or owner/repo#42">
@@ -1562,10 +1620,24 @@
             <p class="form-error field-error" id="standin-away-error" role="alert"></p>
           </fieldset>
           <div class="field">
+            <label for="standin-owner-name">Your name</label>
+            <input id="standin-owner-name" type="text" autocomplete="name" spellcheck="false" aria-describedby="standin-owner-name-hint standin-owner-name-error">
+            <span class="muted small" id="standin-owner-name-hint"></span>
+            <p class="form-error field-error" id="standin-owner-name-error" role="alert"></p>
+          </div>
+          <div class="field">
             <label for="standin-label">Label on every reply</label>
             <input id="standin-label" type="text" autocomplete="off" aria-describedby="standin-label-preview standin-label-error">
             <span class="muted small" id="standin-label-preview"></span>
             <p class="form-error field-error" id="standin-label-error" role="alert"></p>
+          </div>
+          <div class="field">
+            <label for="standin-away-message">Your away message <span class="muted">(optional)</span></label>
+            <input id="standin-away-message" type="text" autocomplete="off" aria-describedby="standin-away-message-hint standin-away-message-count standin-away-message-note standin-away-message-error">
+            <span class="muted small" id="standin-away-message-hint"></span>
+            <span class="muted small" id="standin-away-message-count"></span>
+            <span class="muted small" id="standin-away-message-note"></span>
+            <p class="form-error field-error" id="standin-away-message-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="standin-model">Model</label>
@@ -3049,6 +3121,7 @@
           <dt>Users</dt><dd id="idea-users-text"></dd>
           <dt>Constraints</dt><dd id="idea-constraints-text"></dd>
           <dt id="idea-images-h" hidden>Images</dt><dd id="idea-images-shown" hidden></dd>
+          <dt id="idea-attachments-h" hidden>Attached</dt><dd id="idea-attachments-shown" hidden></dd>
         </dl>
       </details>
       <ol class="idea-stages" id="idea-stages" aria-label="Stages"></ol>

@@ -107,6 +107,7 @@ mod tests {
             pinned: false,
             archived_ms: None,
             deleted_ms: None,
+            watch: None,
         }
     }
 

@@ -1128,6 +1128,15 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: a change the owner made from an answer's card in Chat (#1745), by its kind,
+    // tool and path and how it ended, never its words. Its conversation's id is no conversation
+    // record's: it comes first.
+    if (e.chat_action) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.chat_action_text ?? `Chat action ${e.action} (${e.kind}): ${e.tool} ${e.path}, ${e.chat_action}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     // Not a task: one of the owner's chat conversations was archived, deleted or removed for
     // good (#1744), named by its id only.
     if (e.conversation) {

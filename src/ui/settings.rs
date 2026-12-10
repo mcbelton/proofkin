@@ -655,7 +655,7 @@ pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::
         shared.info.profile.clone(),
         move |_, ready| {
             let s = launch.upgrade().context("the agent stopped")?;
-            start_resumed(&s, ready).map_err(anyhow::Error::msg)?;
+            start_resumed(&s, ready, None).map_err(anyhow::Error::msg)?;
             Ok(())
         },
         move |line| {

@@ -658,6 +658,12 @@ pub struct ProfileConfig {
     /// the model with every task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The owner's name, as they want people to read it, like "Belton Albert" (`proofkin
+    /// profile set name`, see [`Profile::display_name`]). It isn't the profile's name, which
+    /// stays its ID: setting it renames nothing. None: the display name of the profile's
+    /// Work IQ account, or else the profile's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// For a digital worker: the providers it runs when its owner's agent starts it
     /// (see [`crate::workers`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -964,6 +970,27 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The longest name an owner may give themselves (see [`Profile::set_display_name`]), in
+/// characters.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 100;
+
+/// `text`, the name an owner gives themselves (see [`ProfileConfig::display_name`]),
+/// trimmed, or none when it is empty, which clears it. Refused, saying why, when it is more
+/// than one line or longer than [`MAX_DISPLAY_NAME_CHARS`] characters.
+pub fn check_display_name(text: &str) -> Result<Option<String>> {
+    let text = text.trim();
+    ensure!(
+        !text.chars().any(char::is_control),
+        "your name is one line of text"
+    );
+    let chars = text.chars().count();
+    ensure!(
+        chars <= MAX_DISPLAY_NAME_CHARS,
+        "your name has at most {MAX_DISPLAY_NAME_CHARS} characters, not {chars}"
+    );
+    Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
 impl Profile {
     pub fn open(name: &str) -> Result<Self> {
         Self::open_in(&profiles_root()?, name)
@@ -1016,6 +1043,38 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.copilot_review = enabled;
         profile.write_config()
+    }
+
+    /// Sets the owner's name (see [`ProfileConfig::display_name`]) to `name`, trimmed; an
+    /// empty one clears it. Refused as [`check_display_name`] says, changing nothing. Returns
+    /// the name as saved.
+    pub fn set_display_name(&self, name: &str) -> Result<Option<String>> {
+        let name = check_display_name(name)?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.display_name.clone_from(&name);
+        profile.write_config()?;
+        Ok(name)
+    }
+
+    /// The display name of the profile's Work IQ account, when it is a name: sign-in keeps an
+    /// address (or the Work IQ CLI's placeholder) there when the account has none.
+    pub fn workiq_name(&self) -> Option<String> {
+        let account = self.config.workiq.as_ref()?;
+        let name = account.display_name.trim();
+        let named = !name.is_empty() && name != account.upn.trim() && !name.contains('@');
+        named.then(|| name.to_owned())
+    }
+
+    /// The owner's name, as people read it: the one they gave themselves (see
+    /// [`ProfileConfig::display_name`]; one written by hand that couldn't be set counts as
+    /// none), else the display name of the profile's Work IQ account (see
+    /// [`Profile::workiq_name`]), else the profile's name.
+    pub fn display_name(&self) -> String {
+        let set = self.config.display_name.as_deref();
+        set.and_then(|name| check_display_name(name).ok().flatten())
+            .or_else(|| self.workiq_name())
+            .unwrap_or_else(|| self.name.clone())
     }
 
     /// Uses GitHub CLI account `user@host` for this profile's repositories, as saved now

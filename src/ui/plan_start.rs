@@ -389,6 +389,7 @@ pub(super) fn step_view(
         card: StepCard::of(step, target),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        attachments: Vec::new(),
         chat: None,
         asked_again: None,
     }
@@ -544,6 +545,7 @@ fn start_plan_now_with(
         view.card.choose(step, &plan, prepared, peer);
         view.plan_run = plan_run.clone();
         view.images = kept.steps.remove(&step.id).unwrap_or_default();
+        view.attachments = kept.attached.remove(&step.id).unwrap_or_default();
         s.add_task(&view);
     }
     let run = crate::runs::new_run_id();
@@ -564,6 +566,7 @@ fn start_plan_now_with(
                 .collect(),
             ..Default::default()
         },
+        by_watch: develop::follow::started_by_watch(s, session),
         ..PlanProgress::default()
     };
     if let Some(session) = session {

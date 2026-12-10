@@ -1132,9 +1132,19 @@ impl Recipients {
         steps: impl IntoIterator<Item = &'a Step>,
         squads: &SquadStore,
     ) -> Vec<String> {
+        self.others_at(steps.into_iter().map(|step| &step.target), squads)
+    }
+
+    /// [`Recipients::others_peers`] of steps that run on `targets`: a peer, or a squad's
+    /// members.
+    pub fn others_at<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Target>,
+        squads: &SquadStore,
+    ) -> Vec<String> {
         let mut names = BTreeSet::new();
-        for step in steps {
-            match &step.target {
+        for target in targets {
+            match target {
                 Target::Peer(name) => {
                     names.insert(name.clone());
                 }
@@ -1535,6 +1545,10 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// The session keeping watch started or resumed the run, or one it resumes (#1814): the
+    /// boss leaves to its owner the merge of a pull request of it that changes `.proofkin/`,
+    /// whatever the plan said (see [`crate::runs::RunRecord::by_watch`]).
+    pub by_watch: bool,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,
@@ -1602,6 +1616,16 @@ impl StepImages {
             images.push(crate::images::NewImage::new(image.name, data));
         }
         Ok(images)
+    }
+
+    /// The text of the documents, topics and links step `step` carries (#1840: an idea's, on
+    /// the steps that start a stage's plan from it), kept beside its images; none when it
+    /// carries none.
+    pub fn attached(&self, step: &str) -> Result<Vec<crate::attachments::AttachedText>> {
+        match (&self.store, self.keys.get(step)) {
+            (Some(store), Some(key)) => store.attached(key),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 

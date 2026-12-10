@@ -334,9 +334,9 @@ function parseCompound(s) {
       const body = s.slice(i + 1, end);
       const eq = body.indexOf("=");
       // [attr^=v] matches a value that starts with v.
-      const starts = eq > 0 && body[eq - 1] === "^";
-      const value = () => body.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
-      c.attrs.push(eq < 0 ? [body.trim(), null, false] : [body.slice(0, starts ? eq - 1 : eq).trim(), value(), starts]);
+      const prefix = eq > 0 && body[eq - 1] === "^";
+      const key = body.slice(0, prefix ? eq - 1 : eq).trim();
+      c.attrs.push(eq < 0 ? [body.trim(), null] : [key, body.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/, "$2"), prefix]);
       i = end + 1;
     } else if (s.startsWith(":checked", i)) {
       c.checked = true;
@@ -368,8 +368,8 @@ function matchesCompound(n, c) {
   if (c.id && n.getAttribute("id") !== c.id) return false;
   const classes = n.className.split(/\s+/);
   if (c.classes.some((k) => !classes.includes(k))) return false;
-  const value = (k, v, starts) => (starts ? n.getAttribute(k).startsWith(v) : n.getAttribute(k) === v);
-  if (c.attrs.some(([k, v, starts]) => !n.hasAttribute(k) || (v !== null && !value(k, v, starts)))) return false;
+  if (c.attrs.some(([k, v, prefix]) => !n.hasAttribute(k)
+    || (v !== null && (prefix ? !n.getAttribute(k).startsWith(v) : n.getAttribute(k) !== v)))) return false;
   if (c.checked && !n.checked) return false;
   if (c.popoverOpen && !n.popoverOpen) return false;
   return !c.not.some((x) => matchesCompound(n, x));
@@ -432,6 +432,31 @@ async function fire(node, type, attrs) {
   return event;
 }
 
+/// Gives the page's elements the browser's popovers (ui/menu.js's menus): showPopover and
+/// hidePopover, each firing beforetoggle and toggle with its newState, and where a menu is
+/// placed (getBoundingClientRect, all zero). A click on a button's popovertarget doesn't open
+/// it: a test opens it with showPopover, as the browser would.
+function installPopovers() {
+  const toggle = (node, newState) => {
+    for (const type of ["beforetoggle", "toggle"]) node.dispatchEvent(Object.assign(newEvent(type), { newState }));
+  };
+  Object.assign(Element.prototype, {
+    showPopover() {
+      if (this.hasAttribute("data-popover-open")) return;
+      this.setAttribute("data-popover-open", "");
+      toggle(this, "open");
+    },
+    hidePopover() {
+      if (!this.hasAttribute("data-popover-open")) return;
+      this.removeAttribute("data-popover-open");
+      toggle(this, "closed");
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    },
+  });
+}
+
 /// Mounts the first `<tag attr...>` of `index` (ui/index.html) in the page's body, with what
 /// it holds, as the browser parses it.
 function mount(index, tag, attr) {
@@ -470,4 +495,4 @@ function mount(index, tag, attr) {
   assert.deepEqual(parents, [body]);
 }
 
-module.exports = { Node, Text, Element, document, body, $, fire, newEvent, mount };
+module.exports = { Node, Text, Element, document, body, $, fire, newEvent, mount, installPopovers };

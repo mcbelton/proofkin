@@ -850,7 +850,7 @@ function planDraftImages() {
   if (planDraftImages.box) return planDraftImages.box;
   const slot = $("#plan-draft-images");
   if (!slot) return null;
-  const box = imageAttacher("plan-draft-images");
+  const box = imageAttacher("plan-draft-images", { attach: true });
   slot.replaceWith(box.node);
   box.watch($("#plan-draft-goal"));
   box.watch($("#plan-draft-note"));
@@ -930,12 +930,16 @@ async function submitPlanDraft(e) {
     return;
   }
   const sent = images?.payload() ?? [];
+  const attachments = images?.attachments() ?? null;
+  // What the drafter may offer to save as knowledge topics, each sendable again.
+  const attached = images?.attachedItems() ?? [];
   const body = {
     goal,
     provider: $("#plan-draft-provider").value,
     model: model ?? undefined,
     effort: effort ?? undefined,
     ...(sent.length ? { images: sent } : {}),
+    ...(attachments ? { attachments } : {}),
   };
   if (reference) body.issue = planText.issueRef(reference);
   const tree = draftTreeFor(issue);
@@ -963,6 +967,7 @@ async function submitPlanDraft(e) {
       : "";
     toast(result + tracking, errors ? "error" : "");
     images?.sent();
+    showPlanDraftOffers(drafted.offers ?? [], attached);
     planBuilder.setView(planBuilder.view());
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Draft without images.
@@ -975,6 +980,74 @@ async function submitPlanDraft(e) {
     button.textContent = "Draft plan";
     $("#plan-draft-status").textContent = "";
   }
+}
+
+/// The drafter's offers (#1840) to save what was attached to the request as knowledge topics:
+/// a step of the draft names each in `context=`, and gets it only once the owner saves it, with
+/// the sharing they choose, or not at all if they decline. `attached` is what the request
+/// carried, each sendable alone again (imageAttacher's attachedItems), so the agent reads it
+/// again to save it (POST /api/attachments/topic).
+function showPlanDraftOffers(offers, attached) {
+  const region = $("#plan-draft-offers");
+  if (!region) return;
+  region.hidden = !offers.length;
+  const used = new Set();
+  region.replaceChildren(...offers.map((offer, at) => {
+    const prefix = `plan-draft-offer-${at}`;
+    const { source, name } = offer.attachment;
+    const found = attached.findIndex((item, i) => !used.has(i) && item.told.source === source && item.told.name === name);
+    if (found >= 0) used.add(found);
+    const again = found >= 0 ? attached[found].again : null;
+    const what = source === "link" ? "linked page" : "document";
+    const scope = el("select", { id: `${prefix}-scope`, "aria-describedby": `${prefix}-scope-hint ${prefix}-error` },
+      el("option", { value: "own", text: "Your own peers" }),
+      el("option", { value: "any", text: "Any peer" }),
+      el("option", { value: "private", text: "Private: no step gets it" }));
+    const error = el("p", { class: "form-error", id: `${prefix}-error`, role: "alert" });
+    const done = el("p", { class: "muted small", id: `${prefix}-status`, role: "status", tabindex: "-1" });
+    const decline = el("button", { type: "button", class: "btn small", id: `${prefix}-decline` }, "Decline");
+    const save = el("button", { type: "button", class: "btn small primary", id: `${prefix}-save`, disabled: !again }, "Save as topic");
+    const fields = el("div", { class: "draft-offer-fields" },
+      el("label", { class: "field" }, el("span", { text: "Sharing" }), scope,
+        el("span", {
+          class: "muted small", id: `${prefix}-scope-hint`,
+          text: "Who plan steps may give it to. Microsoft 365 labels still apply on top.",
+        })),
+      error,
+      el("div", { class: "form-actions" }, decline, save));
+    const settle = (text) => {
+      fields.remove();
+      done.textContent = text;
+      done.focus();
+    };
+    if (!again) error.textContent = `${name} isn't in the box any more: attach it again and draft again to save it.`;
+    decline.addEventListener("click", () => settle(
+      `Not saved. The steps that name context=${offer.topic} won't get it: remove that from them, or save a topic of that name before you run the plan.`));
+    save.addEventListener("click", async () => {
+      error.textContent = "";
+      save.disabled = true;
+      decline.disabled = true;
+      save.textContent = "Saving…";
+      try {
+        const saved = await api("/api/attachments/topic", {
+          method: "POST",
+          body: JSON.stringify({ attachments: again, topic: offer.topic, scope: scope.value }),
+        });
+        settle(`Saved as knowledge topic ${saved.topic}. The steps that name context=${saved.topic} get it within its sharing.`);
+      } catch (err) {
+        error.textContent = err.message;
+        save.disabled = false;
+        decline.disabled = false;
+        save.textContent = "Save as topic";
+        scope.focus();
+      }
+    });
+    return el("div", { class: "draft-offer", role: "group", "aria-labelledby": `${prefix}-h` },
+      el("p", { class: "draft-offer-h", id: `${prefix}-h` },
+        `Save the ${what} `, el("strong", { text: name }), " as knowledge topic ", el("code", { text: offer.topic }), "?"),
+      el("p", { class: "muted small", text: `A step of the draft gets it with context=${offer.topic}, only once it is saved.` }),
+      fields, done);
+  }));
 }
 
 /// Makes a palette change in the plan editor (see ui/plan-text.js) and selects what

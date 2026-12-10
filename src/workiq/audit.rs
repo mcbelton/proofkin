@@ -63,11 +63,16 @@ pub enum Purpose {
     KnowledgeImport,
     /// `proofkin spec import --from`: a spec read from a SharePoint or OneDrive document.
     SpecImport,
+    /// A Word or PDF file the owner picks from Microsoft 365 to attach to a message (#1840).
+    Attachment,
     /// A task of a peer or a worker, through this agent's Work IQ gateway.
     Gateway,
     Doctor,
     /// A question from the owner's Work IQ conversation.
     ChatAsk,
+    /// A change the owner signed off and made from an action in Chat, or a read it needs
+    /// (see [`crate::chat_actions`]).
+    ChatAction,
     /// A command the owner ran.
     Command,
     /// A notice in Microsoft 365 (docs/work-iq.md, section 7). For a plan's sign-off,
@@ -88,9 +93,11 @@ impl Purpose {
             Purpose::Step { .. } => "step",
             Purpose::KnowledgeImport => "knowledge-import",
             Purpose::SpecImport => "spec-import",
+            Purpose::Attachment => "attachment",
             Purpose::Gateway => "gateway",
             Purpose::Doctor => "doctor",
             Purpose::ChatAsk => "chat-ask",
+            Purpose::ChatAction => "chat-action",
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
             Purpose::StandIn => STAND_IN,
@@ -164,8 +171,8 @@ pub struct Entry {
     /// Unix time in milliseconds when the call began.
     pub ts_ms: i64,
     pub tool: String,
-    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`, `command`,
-    /// `notice` or `stand-in`.
+    /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`,
+    /// `chat-action`, `command`, `notice` or `stand-in`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

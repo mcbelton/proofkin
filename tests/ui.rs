@@ -11185,6 +11185,67 @@ async fn ui_runs_plans_and_shows_squads() {
         404
     );
 
+    // #1840: a task's attachments reach the worker in its prompt, as external content, and its
+    // evidence run records the task as it was asked: their text stays with the task.
+    let doc = "Albums hold at most 500 photos.";
+    let attached = serde_json::json!({
+        "provider": "copilot", "target": worker_id, "prompt": "check the albums spec",
+        "checks": ["spec:spec"],
+        "attachments": { "documents": [
+            { "name": "albums.md", "data": data_encoding::BASE64.encode(doc.as_bytes()) },
+        ] },
+    });
+    let started = post("/api/tasks", attached.to_string()).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(started["attachments"][0]["name"], "albums.md", "{started}");
+    assert!(!started.to_string().contains(doc), "{started}");
+    let id = started["id"].clone();
+    let done = tokio::time::timeout(wait(), async {
+        loop {
+            let state = request(port, "GET", "/api/state", &host, Some(token), None)
+                .await
+                .json();
+            let task = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id && t["run"].is_string())
+                .cloned();
+            if let Some(task) = task {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the task's run was saved");
+    let output = done["output"].as_str().unwrap();
+    assert!(
+        output.contains(&format!(
+            "<external_content source=\"document:albums.md\">\n{doc}\n</external_content>"
+        )),
+        "{output}"
+    );
+    let run_id = done["run"].as_str().unwrap();
+    let run = runs()
+        .await
+        .into_iter()
+        .find(|r| r["id"] == run_id)
+        .unwrap();
+    assert_eq!(
+        run["title"],
+        "spec:spec passes after: check the albums spec"
+    );
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join("boss/runs").join(run_id).join("run.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["steps"][0]["step"]["prompt"], "check the albums spec");
+    let plan_text = saved["plan_text"].as_str().unwrap();
+    assert!(!plan_text.contains(doc), "{plan_text}");
+
     let removed = request(port, "DELETE", "/api/squads/qa", &host, Some(token), None).await;
     assert_eq!(removed.status, 200);
     boss.shutdown().await;
@@ -15138,6 +15199,26 @@ fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_op
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #1814: the Develop tab shows keeping watch: what a session wakes on (What it made or
+/// Everything the boss runs) under Change, with where its turns run and its turns a day; the
+/// agent's refusal of a second session keeping watch in its words, with Open for the one that
+/// does; Pause watch, Resume watch and Stop keeping watch; its turns today, and once spent when
+/// it goes on; what it did, each with its link; and the upkeep tools' asks as cards, as the
+/// lead's other changes ask (tests/develop_watch.test.cjs, run in node).
+#[test]
+fn develop_shows_keeping_watch_its_turns_what_it_did_and_the_upkeep_tools_asks() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_watch.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop keeping watch tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Each Develop turn's cost line says, beside its tokens in and out, what a premium request is
 /// for its model (its multiplier, or that Proofkin doesn't know it) and the session's total so
 /// far (tests/develop_cost.test.cjs, run in node).
@@ -15219,7 +15300,9 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
 /// for entries from before merges were flagged; a chat conversation's line says what became
-/// of it in the agent's words, not as a peer's task (tests/audit_panel.test.cjs, run in node).
+/// of it in the agent's words, not as a peer's task, and a change made from an answer's card
+/// in Chat says what was made, not as a conversation's line (tests/audit_panel.test.cjs, run in
+/// node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
@@ -18345,6 +18428,17 @@ fn the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_ap
 #[test]
 fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_topics() {
     settings_cases("knowledge");
+}
+
+/// This agent › Your name (#1889), after Name and identity: empty, it shows the name the
+/// stand-in falls back to (the Work IQ display name) and says where that comes from; it saves
+/// through `PUT /api/profile/name` only once changed, saying "Saving…", the stand-in's card
+/// then showing its label with the name; a refusal shows inline in the agent's words, keeping
+/// what was typed; Cancel puts the name back; clearing it goes back to the fallback; and the
+/// Stand-in dialog's General tab shows and changes the same name, which the field follows.
+#[test]
+fn your_name_in_settings_shows_the_name_it_falls_back_to_and_saves_through_its_own_api() {
+    settings_cases("name");
 }
 
 /// Runs one part of the peer review cases (tests/peer-reviews.test.cjs) in node, on
@@ -22355,6 +22449,30 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Under an answer in Ask an agent, the next steps in Microsoft 365 it points to (#1745) are
+/// cards, at most 6, none when no step can be taken, and a line says while they are proposed.
+/// Each shows its kind, target and summary, and exactly its change: a mail's recipients, subject
+/// and first lines, a meeting's response and any new time it proposes, any other change's verb,
+/// path and the start of its body. The owner edits a draft's words and recipients in its card and
+/// removes a recipient the card flags. The button names the action and signs off exactly the
+/// change shown, by its digest, once; a draft edited since needs a new sign-off; being made and
+/// after, after a reload too, nothing sends it again. The card says how it ended or what it
+/// lacks, with its draft to copy and its item to open (tests/chat_action_cards.test.cjs, run in
+/// node).
+#[test]
+fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_action_cards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat's next steps tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,
@@ -22687,8 +22805,15 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
     for said in [asked, "moved to May", "Launch plan"] {
         assert!(!sent.contains(said), "the peer got {said:?}: {sent}");
     }
-    // Titled here: no model, the owner's or the peer's, was asked to name it.
-    assert!(here.calls.lock().unwrap().is_empty());
+    // Titled here: no model, the owner's or the peer's, was asked to name it. The owner's own
+    // model is asked only for the next steps in Microsoft 365 the answer points to (#1745).
+    let asked_here = here.calls.lock().unwrap().clone();
+    assert!(
+        asked_here
+            .iter()
+            .all(|call| call.prompt.contains("## Next steps in Microsoft 365")),
+        "{asked_here:?}"
+    );
 
     // The peer keeps none of it, and its own web UI lists, reads and finds nothing of it.
     let theirs = Profile::open_in(home.path(), "teammate").unwrap().dir;
@@ -25239,6 +25364,194 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     agent.shutdown().await;
 }
 
+/// The owner's name and away message through the web UI's API, only with the access token.
+/// `GET` and `PUT /api/profile/name` read and set the name, which renames nothing (empty or
+/// null clears it), refusing one of more than one line or 100 characters, naming the field
+/// `name` and changing nothing. `GET /api/standin` gives the name, the default label it makes,
+/// and the away message with the default line it replaces and the replies it makes; `PUT
+/// /api/standin` sets both with the General tab's other settings, all or nothing: an away
+/// message of 301 characters is
+/// refused, naming `away_message`, and neither it nor the name is saved. A name alone leaves
+/// standin.json as it was. `POST /api/standin/try` with no topics says what is missing and
+/// where to add it, offering a topic prefilled from the question's subject.
+#[tokio::test]
+async fn the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let name_path = "/api/profile/name";
+    for (method, body) in [("GET", Value::Null), ("PUT", json!({ "name": "Belton" }))] {
+        let anonymous = call_ui(port, None, method, name_path, body).await;
+        assert_eq!(anonymous.status, 401, "{method}: {}", anonymous.body);
+    }
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(
+        name,
+        json!({
+            "name": "Alice Smith",
+            "set": null,
+            "default": "Alice Smith",
+            "default_from": "workiq",
+            "profile": "alice",
+            "max_chars": 100
+        })
+    );
+    let body = json!({ "name": "  Belton Albert " });
+    let set = standin_call(port, &token, "PUT", name_path, body, 200).await;
+    assert_eq!(
+        (&set["name"], &set["set"]),
+        (&json!("Belton Albert"), &json!("Belton Albert"))
+    );
+    let saved = Profile::open_in(home.path(), "alice").unwrap();
+    assert_eq!(saved.config.display_name.as_deref(), Some("Belton Albert"));
+    assert_eq!(saved.name, "alice");
+    for (name, why) in [
+        (
+            json!("Belton\nAlbert"),
+            "your name is one line of text".to_owned(),
+        ),
+        (
+            json!("B".repeat(101)),
+            "your name has at most 100 characters, not 101".to_owned(),
+        ),
+        (json!(42), "name is text".to_owned()),
+    ] {
+        let body = json!({ "name": name });
+        let refused = standin_call(port, &token, "PUT", name_path, body, 400).await;
+        assert_eq!(refused, json!({ "error": why, "field": "name" }));
+    }
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(name["name"], "Belton Albert");
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(state["name"], name);
+    assert_eq!(state["label"]["text"], "Belton Albert's stand-in (AI)");
+    let away = &state["away_message"];
+    assert_eq!(away["set"], Value::Null);
+    assert_eq!(away["max_chars"], 300);
+    assert_eq!(away["placeholders"], json!(["{name}", "{until}"]));
+    assert_eq!(away["until_unknown"], "further notice");
+    assert_eq!(away["owner"], "Belton Albert");
+    assert_eq!(away["until"], Value::Null);
+    let default_line = "Belton Albert is out. I've saved your question for them.";
+    assert_eq!(away["default_line"], default_line);
+    assert_eq!(away["line"], default_line);
+    assert_eq!(
+        away["first_reply"],
+        "Belton Albert's stand-in (AI): Belton Albert is out. I've saved your question for them."
+    );
+    assert_eq!(
+        away["later_reply"],
+        "Belton Albert's stand-in (AI): I've saved your question for Belton Albert."
+    );
+
+    let message = "{name} is on leave until {until}.";
+    let change = json!({ "enabled": true, "name": "Belton A.", "away_message": message });
+    let changed = standin_call(port, &token, "PUT", "/api/standin", change, 200).await;
+    assert_eq!(changed["enabled"], true);
+    assert_eq!(changed["name"]["set"], "Belton A.");
+    assert_eq!(changed["label"]["text"], "Belton A.'s stand-in (AI)");
+    assert_eq!(changed["away_message"]["set"], message);
+    let line = "Belton A. is on leave until further notice.";
+    assert_eq!(changed["away_message"]["line"], line);
+    assert_eq!(
+        changed["away_message"]["default_line"],
+        "Belton A. is out. I've saved your question for them.",
+        "the line a message replaces stays the default"
+    );
+    let before = std::fs::read(profile.standin_path()).unwrap();
+    let too_long = json!({ "name": "Someone Else", "away_message": "x".repeat(301) });
+    let refused = standin_call(port, &token, "PUT", "/api/standin", too_long, 400).await;
+    let why = "an away message has at most 300 characters, not 301";
+    assert_eq!(refused, json!({ "error": why, "field": "away_message" }));
+    let bad_name = json!({ "name": "Belton\nA.", "away_message": "" });
+    let refused = standin_call(port, &token, "PUT", "/api/standin", bad_name, 400).await;
+    let why = "your name is one line of text";
+    assert_eq!(refused, json!({ "error": why, "field": "name" }));
+    assert_eq!(std::fs::read(profile.standin_path()).unwrap(), before);
+    let name = standin_call(port, &token, "GET", name_path, Value::Null, 200).await;
+    assert_eq!(name["name"], "Belton A.");
+    let only_name = json!({ "name": "Belton Albert" });
+    let renamed = standin_call(port, &token, "PUT", "/api/standin", only_name, 200).await;
+    assert_eq!(renamed["name"]["name"], "Belton Albert");
+    assert_eq!(std::fs::read(profile.standin_path()).unwrap(), before);
+    let clear = json!({ "name": null, "away_message": "" });
+    let cleared = standin_call(port, &token, "PUT", "/api/standin", clear, 200).await;
+    assert_eq!(cleared["name"]["name"], "Alice Smith");
+    assert_eq!(cleared["name"]["set"], Value::Null);
+    assert_eq!(cleared["away_message"]["set"], Value::Null);
+
+    let asked = json!({ "asker": "adele@contoso.com", "question": "Plex tsg?" });
+    let trial = standin_call(port, &token, "POST", "/api/standin/try", asked, 200).await;
+    assert_eq!(
+        (&trial["decision"], &trial["rule"]),
+        (&json!("take-message"), &json!(7))
+    );
+    let missing = &trial["missing"];
+    assert_eq!(missing["what"], "topics");
+    assert_eq!(missing["subject"], "Plex");
+    assert_eq!(
+        missing["shown"],
+        "No topic covers 'Plex': add a topic in Topics, with knowledge about it (Knowledge › \
+         Import from Microsoft 365)."
+    );
+    let views: Vec<&Value> = missing["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| &link["view"])
+        .collect();
+    assert_eq!(views, ["standin-topics", "knowledge-import"]);
+    assert_eq!(
+        missing["add_topic"],
+        json!({ "name": "plex", "about": "Plex", "knowledge": [] })
+    );
+    agent.shutdown().await;
+}
+
+/// The Stand-in dialog's General tab (tests/standin.test.cjs `general-name`) shows your name,
+/// empty with the Work IQ display name it falls back to in its place, and your away message,
+/// optional, with a count of its characters and a note on what `{name}` and `{until}` become
+/// and the default line it replaces. A name or a message the server refuses shows next to its
+/// own field (the server's `name` is your name's there, not a topic's), keeping what was typed
+/// and saving nothing; both save together, the label and the note then naming you by it, and
+/// clearing them goes back to the defaults. The profile keeps its name.
+#[tokio::test]
+async fn the_standin_general_tab_sets_your_name_and_away_message_noting_the_line_it_replaces() {
+    let home = tempfile::tempdir().unwrap();
+    let (_profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+
+    standin_page("general-name", port, &token).await;
+
+    let saved = Profile::open_in(home.path(), "alice").unwrap();
+    assert_eq!(saved.config.display_name, None);
+    assert_eq!(saved.name, "alice");
+    agent.shutdown().await;
+}
+
+/// Try it's Why (tests/standin.test.cjs `try-missing`), for a question the stand-in takes a
+/// message for because it has no topic, says what is missing in the server's words, with a
+/// button to each view they name: Go to Topics opens the Topics tab; Go to Knowledge › Import
+/// from Microsoft 365 opens the import prefilled from the question's subject, and gives focus
+/// back when it closes; and Add a topic… opens a new topic prefilled from the subject (its
+/// name, what it covers and the knowledge base topic named for it), saved only by Add topic.
+#[tokio::test]
+async fn the_standin_try_it_why_says_what_is_missing_and_opens_where_to_add_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (_profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+
+    standin_page("try-missing", port, &token).await;
+
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    let topics = state["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 1, "{topics:?}");
+    assert_eq!(topics[0]["name"], "onboarding");
+    assert_eq!(topics[0]["knowledge"], json!(["onboarding"]));
+    agent.shutdown().await;
+}
+
 /// Runs the `section` of the Stand-in card's cases (tests/standin.test.cjs) on the page's own
 /// scripts, against alice's web UI at `port` with its access `token`. tokio's process, so the
 /// web UI, on this test's runtime, answers the page while node runs.
@@ -26212,6 +26525,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         reasons: Vec::new(),
         topic: None,
         reply: Some(took.into()),
+        away_line: None,
         sources: Vec::new(),
         model: None,
         posting: None,
@@ -29482,6 +29796,30 @@ fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the message image tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1840: the message boxes that take images (Chat's Ask an agent, Run task, Plan's draft,
+/// Develop, From an idea) have a + button beside their text box, named and reached by keyboard,
+/// whose menu (arrow keys move, Enter picks, Escape closes it back on the button) attaches an
+/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in),
+/// a knowledge topic or a link. Each shows by name with Remove; a file of another kind, over
+/// 10 MB or a sixth document is refused before anything is sent, naming it; the agent's refusal
+/// of a link shows in its words. Run task and Develop send them as `attachments`, Run plan takes
+/// images only, a sent message shows them by name, and a plan draft shows the drafter's offers
+/// to save one as a knowledge topic, saved or declined (tests/message_attachments.test.cjs, run
+/// in node).
+#[test]
+fn message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_attachments.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message attachment tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

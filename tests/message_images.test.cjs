@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, mount, installPopovers } = require("./fake-page.cjs");
 const { app, loadApp, take } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -34,11 +34,13 @@ const screen = png("the screen");
 const base64 = (bytes) => bytes.toString("base64");
 
 // ---------- the page ----------
+installPopovers();
 const requests = [];
 let routes = {};
 const toasts = [];
 const sandbox = {
-  document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, btoa,
+  document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, btoa, TextDecoder,
+  innerWidth: 1280, innerHeight: 800, requestAnimationFrame: () => 0,
   signIn: Promise.resolve(), authLost: false, token: "token", composerBusy: false,
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
@@ -79,6 +81,7 @@ Object.assign(sandbox, {
   icon: () => null, chatRefs: () => ({}),
 });
 vm.runInContext(read("plan-text.js"), sandbox, { filename: "plan-text.js" });
+vm.runInContext(read("menu.js"), sandbox, { filename: "menu.js" });
 vm.runInContext(read("develop.js"), sandbox, { filename: "develop.js" });
 // Develop's conversation as the agent answers it: what it shows is ui/develop.js's own, tested
 // in tests/develop.test.cjs.
@@ -104,22 +107,29 @@ const posted = () => requests.filter((r) => r.method === "POST");
 async function attachCases() {
   sandbox.state.mode = "task";
   sandbox.updateComposer();
-  // The box shows in Run task under the text box, with its limits; nothing is asked yet.
+  // The box shows in Run task under the text box, its + button beside it; nothing is asked yet.
   assert.equal(box().hidden, false);
-  assert.equal($("#composer-images-add").textContent, "Attach image");
-  assert.equal($("#composer-images-hint").textContent,
-    "PNG, JPEG, GIF or WebP, up to 5 MB each, 5 per message. You can paste or drop them here too.");
-  assert.equal($("#composer-images-add").getAttribute("aria-describedby"), "composer-images-hint");
+  const plus = $("#composer-images-add");
+  assert.equal(plus.getAttribute("aria-label"), "Attach to the message");
+  assert.equal($("#composer-images-hint").textContent, "You can paste or drop images and documents here too.");
+  assert.equal(plus.getAttribute("aria-describedby"), "composer-images-hint");
   assert.deepEqual(requests, []);
   routes[`GET /api/images/takes?${takes}`] = () => ({ body: { takes: true, reason: null } });
+  routes["GET /api/attachments"] = () => ({ body: { topics: [], repos: [], m365: false, limits: {} } });
 
-  // Attach image opens the file picker; a picked image shows as a thumbnail named by its file.
+  // The + menu's Image opens the file picker, with the limits; a picked image shows as a
+  // thumbnail named by its file.
   const file = $("#composer-images-file");
   assert.equal(file.getAttribute("accept"), "image/png,image/jpeg,image/gif,image/webp");
   let opened = 0;
   file.addEventListener("click", () => { opened += 1; });
-  await fire($("#composer-images-add"), "click");
+  $("#composer-images-add-menu").showPopover();
+  await tick();
+  const image = document.activeElement;
+  assert.match(image.textContent, /^ImagePNG, JPEG, GIF or WebP, up to 5 MB each, 5 per message$/);
+  await fire(image, "click");
   assert.equal(opened, 1);
+  assert.deepEqual(requests.splice(0).map((r) => r.path), ["/api/attachments"], "what the menu offers is read as it opens");
   file.files = [new File("screen.png", screen)];
   await fire(file, "change");
   assert.deepEqual(names(), ["screen.png"]);
@@ -165,7 +175,7 @@ async function attachCases() {
   assert.equal($("#composer-images-error").textContent, "c.png wasn't added: a message carries at most 5 images.");
 
   // Each thumbnail's image is named by its file and has its own Remove; removing one moves to
-  // the next, and the last to Attach image.
+  // the next, and the last to the + button.
   for (const li of thumbs()) {
     const name = li.querySelector("img").getAttribute("alt");
     assert.equal(li.querySelector("button").getAttribute("aria-label"), `Remove ${name}`);

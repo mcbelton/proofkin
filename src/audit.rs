@@ -561,6 +561,7 @@ pub enum AuditRecord {
     PeerAccount(Box<PeerAccountRecord>),
     KnowledgeShare(Box<KnowledgeShareRecord>),
     Conversation(ConversationRecord),
+    ChatAction(Box<ChatActionRecord>),
     PlanPriority(PlanPriorityRecord),
 }
 
@@ -614,6 +615,57 @@ impl ConversationRecord {
             (ConversationEvent::Purged, _) => "removed for good, with its images",
         };
         format!("Chat conversation {} {what}", self.id)
+    }
+}
+
+/// A Microsoft 365 change the owner made from an action in Chat (#1745, see
+/// [`crate::chat_actions`]): its kind, the Work IQ tool and Microsoft Graph path it acted on,
+/// and how it ended, with the ids of its conversation and action. Never its words or
+/// recipients, which stay in the owner's conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatActionRecord {
+    pub ts_ms: u64,
+    /// How it ended.
+    pub chat_action: ChatActionOutcome,
+    pub kind: crate::chat_actions::Kind,
+    pub tool: String,
+    pub path: String,
+    /// The conversation's id.
+    pub conversation: String,
+    /// The action's id.
+    pub action: String,
+}
+
+/// How a change made from an action in Chat ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatActionOutcome {
+    Done,
+    /// Refused by policy.
+    Refused,
+    Failed,
+    /// It isn't known whether it was made.
+    Uncertain,
+}
+
+impl ChatActionRecord {
+    /// In words: "Chat action 0123456789abcdef (teams_reply) in conversation fedcba9876543210:
+    /// create_entity /chats/19:…/messages, done".
+    pub fn describe(&self) -> String {
+        let outcome = match self.chat_action {
+            ChatActionOutcome::Done => "done",
+            ChatActionOutcome::Refused => "refused by policy",
+            ChatActionOutcome::Failed => "failed",
+            ChatActionOutcome::Uncertain => "outcome unknown",
+        };
+        format!(
+            "Chat action {} ({}) in conversation {}: {} {}, {outcome}",
+            self.action,
+            self.kind.name(),
+            self.conversation,
+            self.tool,
+            self.path
+        )
     }
 }
 
@@ -987,6 +1039,15 @@ impl AuditLog {
     /// Notes what became of one of the owner's chat conversations, by its id only (see
     /// [`ConversationRecord`]).
     pub fn record_conversation(&self, mut record: ConversationRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes how a change the owner made from an action in Chat ended, without its words (see
+    /// [`ChatActionRecord`]).
+    pub fn record_chat_action(&self, mut record: ChatActionRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

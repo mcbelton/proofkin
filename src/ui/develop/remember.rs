@@ -524,6 +524,11 @@ pub(super) fn record(
         let kind = if failed.is_some() { "warn" } else { "task" };
         s.system(kind, said(&format!("lead session \"{}\"", origin.title)));
     }
+    // The session keeping watch lists it too (#1814), without the decision's words.
+    if matches!(outcome, Some(Ok(_))) {
+        let link = super::watch::link(&Value::Null, &origin.session);
+        follow::did(s, &origin.session, &what, link);
+    }
     let session = format!("lead session {}", origin.session);
     let mut task = LlmTask::new(origin.provider, proposal.stored().to_string());
     task.share = Some(origin.folder.clone());
@@ -565,7 +570,10 @@ pub(super) fn redacted(value: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fixture, fixture, request_of, secret};
+    use super::super::tests::{
+        Fixture, approve_asked, copilot, fixture, keep_watch, request_of, secret, tools_of,
+        use_tool,
+    };
     use super::*;
     use crate::audit::Outcome;
     use crate::knowledge::KnowledgeBase;
@@ -694,6 +702,37 @@ mod tests {
         f.agent.shutdown().await;
     }
 
+    /// Issue #1814: a decision the session keeping watch proposed, once the owner approves it,
+    /// is on the list of what it did, without the decision's words, as the activity says it.
+    #[tokio::test]
+    async fn a_decision_approved_in_the_session_keeping_watch_is_on_what_it_did() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        let id = f.session().await;
+        keep_watch(&f, &id).await;
+        let words = "always run heavy steps on #devboxes";
+        Sessions::of(&f.server.shared.info.profile)
+            .update(&id, |session| {
+                session.ask(&format!("From now on, {words}."), now())
+            })
+            .unwrap();
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        let (failed, said) = use_tool(&f, &tools, "remember", json!({ "decision": words })).await;
+        assert!(!failed, "{said}");
+        let _ = approve_asked(&f, &tools).await;
+        let Json(session) = get(State(f.shared()), Path(id.clone())).await.unwrap();
+        let did = session["watch"]["did"].as_array().unwrap();
+        assert_eq!(did.len(), 1, "{session}");
+        assert_eq!(
+            (&did[0]["text"], &did[0]["link"]),
+            (
+                &json!("remembered a decision of yours, as you approved"),
+                &json!(format!("#develop-{id}"))
+            )
+        );
+        f.agent.shutdown().await;
+    }
+
     /// A proposal comes only from the owner's own words in one of their messages: words from an
     /// issue the lead read, or that no message of theirs has, are refused and ask nothing. One
     /// waiting for the owner saves nothing, nor does one they reject; the rejection is audited
@@ -778,6 +817,7 @@ mod tests {
             origin: Origin::of(&stored),
             mode: stored.mode,
             here: false,
+            peer: Some("worker".to_owned()),
             limit: 10,
             made: AtomicUsize::new(0),
             calls: Mutex::default(),
@@ -996,6 +1036,7 @@ mod tests {
             pinned: false,
             archived_ms: None,
             deleted_ms: None,
+            watch: None,
         };
         let found = |quoted: &str| {
             owners_words(&session, quoted, "decision").map(|words| (words.text, words.said_ms))

@@ -6,16 +6,17 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|skills|try|try-place|log|answer|listening|accessibility> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const contrastOf = require("./factory-contrast.cjs");
-const { app, loadApp } = require("./app-loader.cjs");
+const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const SECTIONS = ["card", "general", "general-kept", "skills", "try", "try-place", "log", "answer", "listening", "accessibility"];
+const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
+  "answer", "listening", "accessibility"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -52,7 +53,7 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-answer-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-answer-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
@@ -61,6 +62,8 @@ for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guard
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
+// Knowledge › Import from Microsoft 365, which Try it's Why opens: its state.
+vm.runInContext(`${statement("let kbImported")}\n${statement("const KB_IMPORT_FIELDS")}`, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
 const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, renderStandinDigest, el })", sandbox);
 
@@ -508,6 +511,84 @@ async function tryCases() {
   await fire(document.activeElement, "keydown", { key: "Escape" });
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, $("#standin-try-open"));
+}
+
+// ---------- Try it's Why: what is missing ----------
+// tests/ui.rs gives the stand-in no topic: a question takes a message, and Why says what is
+// missing for an answer, with a button to each place to add it.
+async function tryMissingCases() {
+  const asker = "Adele Vance <adele@contoso.com>";
+  const question = "Where is the Onboarding guide?";
+  const trial = (await raw("POST", "/api/standin/try", { asker, question })).body;
+  assert.equal(trial.decision, "take-message", JSON.stringify(trial));
+  const missing = trial.missing;
+  assert.equal(missing.what, "topics", JSON.stringify(missing));
+  assert.equal(missing.subject, "Onboarding");
+  assert.deepEqual(missing.add_topic, { name: "onboarding", about: "Onboarding", knowledge: ["onboarding"] });
+
+  await S.loadStandin();
+  await fire($("#standin-try-open"), "click");
+  await type("#standin-try-asker", asker);
+  await type("#standin-try-question", question);
+  await submit("#standin-try-form", "#standin-try-submit", "Trying…");
+  // Under Why, before what the asker sees: the server's words, then a button to each view
+  // they name, Add a topic… first.
+  const result = $("#standin-try-result");
+  const why = result.querySelector(".standin-missing");
+  assert.ok(why, "Why says what is missing");
+  const at = (text) => result.children.findIndex((n) => n.localName === "h4" && n.textContent === text);
+  const placed = result.children.indexOf(why);
+  assert.ok(placed > at("Why") && placed < at("What the asker sees"), "it shows under Why");
+  assert.equal(words(why.querySelector("p")), clean(missing.shown));
+  const buttons = () => result.querySelector(".standin-missing").querySelectorAll("button");
+  assert.deepEqual(buttons().map((b) => b.textContent),
+    ["Add a topic…", "Go to Topics", "Go to Knowledge › Import from Microsoft 365"]);
+  assert.ok(buttons().every((b) => b.getAttribute("type") === "button"), "no button submits Try it");
+
+  // Go to Topics opens the Topics tab.
+  await fire(buttons()[1], "click");
+  assert.ok(!$("#standin-panel-topics").hidden && $("#standin-panel-try").hidden);
+  assert.equal(document.activeElement, $("#standin-tab-topics"));
+
+  // Go to Knowledge › Import from Microsoft 365 opens the import over the dialog, prefilled
+  // with the topic and the subject; closing it gives focus back to the button.
+  await fire($("#standin-tab-try"), "click");
+  const importing = buttons()[2];
+  await fire(importing, "click");
+  const imports = $("#kb-import-dialog");
+  assert.ok(imports.open && dialog.open);
+  assert.equal($("#kb-import-topic").value, "onboarding");
+  assert.equal($("#kb-import-query").value, "Onboarding");
+  assert.equal(document.activeElement, $("#kb-import-topic"));
+  imports.close();
+  assert.equal(document.activeElement, importing);
+
+  // Add a topic… opens a new topic, named and described from the subject, answering from the
+  // knowledge base topic named for it; nothing is saved until Add topic.
+  const sent = requests.length;
+  await fire(buttons()[0], "click");
+  assert.equal(requests.length, sent, "it saves nothing yet");
+  assert.ok(!$("#standin-panel-topics").hidden && $("#standin-panel-try").hidden);
+  assert.equal($("#standin-topic-h").textContent, "Add a topic");
+  assert.equal($("#standin-topic-name").value, "onboarding");
+  assert.equal($("#standin-topic-about").value, "Onboarding");
+  const ticked = document.querySelectorAll("#standin-topic-form input.standin-knowledge").filter((b) => b.checked);
+  assert.deepEqual(ticked.map((b) => b.value), ["onboarding"]);
+  assert.equal(checkedIn("standin-topic-mode"), "answer");
+  assert.equal(document.activeElement, $("#standin-topic-name"));
+  assert.deepEqual((await saved()).topics, []);
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.equal(lastToast(), "Topic onboarding added");
+  const topics = (await saved()).topics;
+  assert.deepEqual(topics.map((t) => [t.name, t.description, t.knowledge, t.mode]),
+    [["onboarding", "Onboarding", ["onboarding"], "answer"]]);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+}
+
+/// The radio of the group `name` that is checked: its value.
+function checkedIn(name) {
+  return document.querySelectorAll(`input[name="${name}"]`).find((r) => r.checked)?.value ?? null;
 }
 
 // ---------- Try it in a place ----------
@@ -1345,6 +1426,92 @@ async function generalKeptCases() {
   await fire($("#standin-general-cancel"), "click");
 }
 
+// ---------- General: your name and your away message ----------
+// tests/ui.rs: alice is signed in to Work IQ as Alice Smith and has no name of her own nor an
+// away message.
+async function generalNameCases() {
+  let info = await saved();
+  assert.deepEqual([info.name.set, info.name.name, info.name.default_from], [null, "Alice Smith", "workiq"]);
+  assert.equal(info.away_message.set, null);
+  /// The note under the away message, from `away` as the server gives it.
+  const note = (away) => `{name} becomes your name, ${away.owner}, and {until} the day your absence ends (${away.until ? `now ${away.until}` : "as your automatic replies give it"}), or "further notice" when it has no end. It replaces the default line: "${away.default_line}"`;
+
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  const name = $("#standin-owner-name");
+  const message = $("#standin-away-message");
+  for (const [id, parts] of [["standin-owner-name", ["hint", "error"]], ["standin-away-message", ["hint", "count", "note", "error"]]]) {
+    assert.deepEqual($(`#${id}`).getAttribute("aria-describedby").split(/\s+/), parts.map((p) => `${id}-${p}`));
+  }
+  // Empty, Your name shows the name the stand-in falls back to, and says where it comes from.
+  assert.equal(words(document.querySelector('label[for="standin-owner-name"]')), "Your name");
+  assert.equal(name.value, "");
+  assert.equal(name.getAttribute("placeholder"), "Alice Smith");
+  assert.equal(textOf("#standin-owner-name-hint"), "What its replies, its label and its digest call you. Empty: the stand-in calls you Alice Smith, your Work IQ display name. Clearing it goes back to that name. It doesn't rename the profile alice.");
+  // The away message is optional, counted, with a note on its placeholders and the line it
+  // replaces.
+  assert.equal(words(document.querySelector('label[for="standin-away-message"]')), "Your away message (optional)");
+  assert.equal(message.value, "");
+  assert.ok(info.away_message.default_line.startsWith("Alice Smith is out"), info.away_message.default_line);
+  assert.equal(message.getAttribute("placeholder"), info.away_message.default_line);
+  assert.equal(textOf("#standin-away-message-count"), "0 of 300 characters");
+  assert.equal(textOf("#standin-away-message-note"), note(info.away_message));
+  assert.equal(await submit("#standin-general-form"), 0, "an unchanged form sends nothing");
+
+  // Too long: the count says so, and the server's refusal shows next to it, keeping it.
+  const long = "x".repeat(301);
+  await type("#standin-away-message", long);
+  assert.equal(textOf("#standin-away-message-count"), "301 of 300 characters: 1 too many");
+  assert.equal($("#standin-away-message-count").className, "small warn-text");
+  let why = await refusal("PUT", "/api/standin", { away_message: long }, "away_message");
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  shownAt("standin-away-message", why);
+  assert.equal(message.value, long);
+  // A name refused shows next to Your name, not a topic's name.
+  await type("#standin-away-message", "");
+  const longName = "B".repeat(101);
+  await type("#standin-owner-name", longName);
+  why = await refusal("PUT", "/api/standin", { name: longName }, "name");
+  await submit("#standin-general-form");
+  shownAt("standin-owner-name", why);
+  assert.equal(name.value, longName);
+  info = await saved();
+  assert.deepEqual([info.name.set, info.away_message.set], [null, null], "nothing is saved");
+
+  // Both save together; the label and the note then name you by it.
+  const text = "{name} is on leave until {until}.";
+  await type("#standin-owner-name", "Belton Albert");
+  await type("#standin-away-message", text);
+  let sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(requests.slice(sent), [{ method: "PUT", path: "/api/standin" }]);
+  assert.deepEqual(bodies[sent], { name: "Belton Albert", away_message: text });
+  assert.equal(lastToast(), "Stand-in settings saved");
+  info = await saved();
+  assert.deepEqual([info.name.set, info.away_message.set], ["Belton Albert", text]);
+  assert.equal(info.label.text, "Belton Albert's stand-in (AI)");
+  assert.deepEqual([name.value, message.value], ["Belton Albert", text]);
+  assert.ok(info.away_message.default_line.startsWith("Belton Albert is out"), info.away_message.default_line);
+  assert.equal(textOf("#standin-away-message-note"), note(info.away_message));
+  assert.ok(textOf("#standin").includes("Label Belton Albert's stand-in (AI)"), textOf("#standin"));
+  assert.equal(S.standinState.name.name, "Belton Albert");
+
+  // Cleared: back to the name it falls back to and to the default line.
+  await type("#standin-owner-name", "");
+  await type("#standin-away-message", " ");
+  sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(bodies[sent], { name: "", away_message: " " });
+  info = await saved();
+  assert.deepEqual([info.name.set, info.name.name, info.away_message.set], [null, "Alice Smith", null]);
+  assert.equal(info.label.text, "Alice Smith's stand-in (AI)");
+  assert.deepEqual([name.value, message.value], ["", ""]);
+  assert.equal(name.getAttribute("placeholder"), "Alice Smith");
+  assert.equal(textOf("#standin-away-message-note"), note(info.away_message));
+  await fire($("#standin-general-cancel"), "click");
+  assert.ok(!dialog.open);
+}
+
 // ---------- Topics' skill picker ----------
 // The skills for answering questions, knowledge and review, of those tests/ui.rs's profile
 // has (the built-in ones), in the order the profile lists them (by name).
@@ -1584,8 +1751,8 @@ async function accessibilityCases() {
   await fire($("#standin-open"), "click");
   audit(dialog);
   inOrder(dialog, "#standin-close", "#standin-tab-general", "#standin-panel-general", "#standin-enabled",
-    'input[name="standin-away"]', "#standin-label", "#standin-model", "#standin-agent", "#standin-retention",
-    "#standin-general-cancel", "#standin-general-submit");
+    'input[name="standin-away"]', "#standin-owner-name", "#standin-label", "#standin-away-message", "#standin-model",
+    "#standin-agent", "#standin-retention", "#standin-general-cancel", "#standin-general-submit");
   assert.deepEqual(stops(dialog).filter((n) => n.matches("[role=tab]")).map((n) => n.id), ["standin-tab-general"],
     "the tabs are one stop: the arrow keys move between them");
 
@@ -1676,7 +1843,8 @@ async function accessibilityCases() {
 }
 
 const cases = {
-  card: cardCases, general: generalCases, "general-kept": generalKeptCases, skills: skillsCases, try: tryCases,
+  card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
+  skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
   "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
 };
 cases[section]().then(

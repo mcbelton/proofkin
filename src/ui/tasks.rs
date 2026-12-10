@@ -182,16 +182,62 @@ pub(super) struct TaskBody {
     /// (see [`super::images`]).
     #[serde(default)]
     pub(super) images: Vec<crate::images::NewImage>,
+    /// The documents, topics and links attached to it (#1840): read here by the web UI's route
+    /// before the task starts (see [`crate::attachments::gather`]), kept with the task, and
+    /// given in its prompt only to the runner that runs it.
+    #[serde(default)]
+    pub(super) attachments: crate::attachments::Attachments,
 }
 
 pub(super) async fn create_task(
     State(s): State<AppState>,
-    Json(body): Json<TaskBody>,
+    Json(mut body): Json<TaskBody>,
 ) -> Result<Json<Value>, ApiError> {
     if !body.images.is_empty() && body.target == "local" {
         super::images::learn_models(&s, body.provider).await;
     }
-    start_task(&s, body, None).map(|view| Json(json!(view)))
+    let attached = gather(&s, std::mem::take(&mut body.attachments)).await?;
+    start_task_with(&s, body, None, None, attached).map(|view| Json(json!(view)))
+}
+
+/// The text of `attachments`, read on this agent for the profile as it is now (see
+/// [`crate::attachments::gather`]): refused, saying why, before anything is sent.
+pub(super) async fn gather(
+    s: &Shared,
+    attachments: crate::attachments::Attachments,
+) -> Result<Vec<crate::attachments::AttachedText>, ApiError> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::attachments::gather(&s.profile_now(), &attachments)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+/// Why `attached` may not go to `runners`, the peers a task may run on (by endpoint id and
+/// name), if it may not (see [`crate::attachments::refusal`]): the peer it names, or each
+/// connected member of its squad, any of which it may move to while one turns it down.
+pub(super) fn attachments_refusal(
+    s: &Shared,
+    attached: &[crate::attachments::AttachedText],
+    runners: &[(iroh::EndpointId, String)],
+) -> Option<String> {
+    if attached.is_empty() || runners.is_empty() {
+        return None;
+    }
+    let profile = s.profile_now();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let squads = s.squads.lock().unwrap().clone();
+    let kb = profile.knowledge();
+    runners.iter().find_map(|(id, name)| {
+        let runner = crate::attachments::Runner {
+            name,
+            id,
+            recipients: &recipients,
+            squads: &squads,
+        };
+        crate::attachments::refusal(attached, &kb, &runner)
+    })
 }
 
 /// Starts a task on this agent or a peer; it shows up as a task, updated live.
@@ -201,17 +247,27 @@ pub(super) fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
-    start_task_with(s, body, via, None)
+    start_task_with(s, body, via, None, Vec::new())
 }
 
 /// Starts a task as [`start_task`] does; `asked`, for a question sent through Chat, is what
 /// it asked: it runs as a question (no tools, in an empty folder) and its task keeps it.
+/// `attached`, the text of the documents, topics and links attached to it (see [`gather`]),
+/// goes in its prompt as external content, to its runner only: a peer only what it may have
+/// (see [`crate::attachments::refusal`]), else the task is refused before anything is sent. An
+/// evidence run kept of it records the prompt as it was asked (see [`as_asked`]).
 pub(super) fn start_task_with(
     s: &AppState,
     body: TaskBody,
     via: Option<&'static str>,
     asked: Option<super::chat::ChatAsk>,
+    attached: Vec<crate::attachments::AttachedText>,
 ) -> Result<TaskView, ApiError> {
+    if !body.attachments.is_empty() {
+        return Err(bad_request(
+            "a task's attachments are read before it starts: send them with the web UI's request",
+        ));
+    }
     let chat = asked.is_some();
     let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -396,6 +452,45 @@ pub(super) fn start_task_with(
             .takes_images(*peer, task.provider, task.model.as_deref())
             .map_err(|e| super::images::refused(format!("{e:#}")))?;
     }
+    // Its attachments go in its prompt, to its runner only: a peer, or any member of a squad it
+    // may move to, only what that peer may have (#1840).
+    let mut asked_prompt = None;
+    if !attached.is_empty() {
+        let runners: Vec<(iroh::EndpointId, String)> = match &route {
+            Route::Local(_) => Vec::new(),
+            Route::Peer(id, name) => vec![(*id, name.clone())],
+            Route::Squad(squad, choice) => {
+                let connected = s.agent.peers();
+                let squads = s.squads.lock().unwrap().clone();
+                let mut runners: Vec<(iroh::EndpointId, String)> = squads
+                    .online(squad, &connected)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|peer| (peer.id, peer.name.clone()))
+                    .collect();
+                if !runners.iter().any(|(id, _)| *id == choice.peer.id) {
+                    runners.push((choice.peer.id, choice.peer.name.clone()));
+                }
+                runners
+            }
+        };
+        if let Some(why) = attachments_refusal(s, &attached, &runners) {
+            return Err(bad_request(why));
+        }
+        let labels = crate::attachments::labels(&attached);
+        if chat && !runners.is_empty() && !labels.is_empty() {
+            // A peer answers a question without Microsoft 365 context: it would refuse it.
+            return Err(bad_request(
+                "a peer answers a question without Microsoft 365 content, and an attachment \
+                 holds some: ask this agent with it, or send it to the peer as a task",
+            ));
+        }
+        asked_prompt = Some(task.prompt.clone());
+        task.prompt = crate::attachments::with_prompt(&task.prompt, &attached);
+        if !chat {
+            task.m365 = labels;
+        }
+    }
     let active = s.agent.try_work_in_progress().map_err(bad_request)?;
     let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = match &route {
@@ -405,14 +500,15 @@ pub(super) fn start_task_with(
     };
     let mut view = standalone_task(id, body.provider, prompt, target, via);
     view.chat = asked;
-    if images {
+    if images || !attached.is_empty() {
         let kept = s
             .info
             .profile
             .task_images()
-            .save(&id.to_string(), &task.images)
+            .save_with(&id.to_string(), &task.images, &attached)
             .map_err(internal)?;
         view.images = crate::images::shown(&kept, &format!("/api/tasks/{id}/images"));
+        view.attachments = crate::attachments::told(&attached);
     }
     if let Route::Squad(squad, choice) = &route {
         view.squad = Some(squad.clone());
@@ -465,11 +561,13 @@ pub(super) fn start_task_with(
             }
             Route::Peer(peer, name) => {
                 let delivered = deliver(&shared, id, peer, &task).await;
+                let task = as_asked(task, asked_prompt);
                 settle(&shared, &name, &task, delivered, started)
             }
             Route::Squad(squad, choice) => {
                 let (name, delivered) =
-                    deliver_to_squad(&shared, id, &squad, choice.peer, &task).await;
+                    deliver_to_squad(&shared, id, &squad, choice.peer, &task, &attached).await;
+                let task = as_asked(task, asked_prompt);
                 settle(&shared, &name, &task, delivered, started)
             }
         };
@@ -536,6 +634,7 @@ pub(super) fn standalone_task(
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        attachments: Vec::new(),
         chat: None,
         asked_again: None,
     }
@@ -618,13 +717,16 @@ pub(super) async fn deliver_with(
 
 /// Sends `task` to `peer`, the member of squad `squad` it went to, and on to another
 /// member while one turns it down or goes away before running it, as a plan step on
-/// the squad moves; its card follows, saying why it moved. Returns who ran it.
+/// the squad moves; its card follows, saying why it moved. It moves to no member that may not
+/// have `attached`, the text of its attachments (see [`attachments_refusal`]), one connected
+/// since the task started too. Returns who ran it.
 async fn deliver_to_squad(
     shared: &AppState,
     id: u64,
     squad: &str,
     mut peer: PeerInfo,
     task: &LlmTask,
+    attached: &[crate::attachments::AttachedText],
 ) -> (String, anyhow::Result<crate::agent::Delivered>) {
     let squads = SquadStore::load(&shared.info.profile.squads_path()).unwrap_or_default();
     let mut tried = std::collections::HashSet::new();
@@ -632,8 +734,7 @@ async fn deliver_to_squad(
         let delivered = deliver(shared, id, peer.id, task).await;
         if let Some(why) = crate::plan::movable(&delivered) {
             tried.insert(peer.name.clone());
-            if let Ok(next) = crate::plan::squad_choice(&shared.agent, &squads, squad, task, &tried)
-            {
+            if let Some(next) = next_member(shared, &squads, squad, task, &mut tried, attached) {
                 let mut moved = format!("moved here: {}: {why}", peer.name);
                 if let Some(why) = next.why {
                     moved.push_str("; ");
@@ -652,6 +753,38 @@ async fn deliver_to_squad(
         }
         return (peer.name, delivered);
     }
+}
+
+/// The member of squad `squad` that `task` moves to next, among those not `tried` (see
+/// [`crate::plan::squad_choice`]); none when no other may take it. A member that may not have
+/// `attached` is passed over as tried.
+fn next_member(
+    shared: &AppState,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &mut std::collections::HashSet<String>,
+    attached: &[crate::attachments::AttachedText],
+) -> Option<crate::plan::Choice> {
+    loop {
+        let next = crate::plan::squad_choice(&shared.agent, squads, squad, task, tried).ok()?;
+        let runner = [(next.peer.id, next.peer.name.clone())];
+        if attachments_refusal(shared, attached, &runner).is_none() {
+            return Some(next);
+        }
+        tried.insert(next.peer.name);
+    }
+}
+
+/// `task` as the evidence run kept of it records it: with `asked`, the prompt the owner asked
+/// it with, when the prompt it was sent with also carried the text of its attachments (#1840).
+/// That text stays with the task, as its images do, never in the run, which anyone may be given
+/// to verify.
+fn as_asked(mut task: LlmTask, asked: Option<String>) -> LlmTask {
+    if let Some(prompt) = asked {
+        task.prompt = prompt;
+    }
+    task
 }
 
 /// What a peer's answer means for its task's card (see [`Settled`]); a task that asked

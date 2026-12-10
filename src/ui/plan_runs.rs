@@ -87,6 +87,16 @@ pub(super) async fn resume_run(
     Path(id): Path<String>,
     Json(ask): Json<crate::resume::Ask>,
 ) -> Result<Json<Value>, ApiError> {
+    resume_run_for(&s, &id, &ask, None).await
+}
+
+/// [`resume_run`], for lead session `session` when one asked (see [`start_resumed`]).
+pub(super) async fn resume_run_for(
+    s: &AppState,
+    id: &str,
+    ask: &crate::resume::Ask,
+    session: Option<&str>,
+) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let missing = || {
         (
@@ -94,25 +104,25 @@ pub(super) async fn resume_run(
             Json(json!({ "error": format!("there is no run {id}") })),
         )
     };
-    crate::profile::validate_name(&id).map_err(|_| missing())?;
+    crate::profile::validate_name(id).map_err(|_| missing())?;
     // A run still going has no record yet: it is saved when the run ends.
     let going = |why: String| (StatusCode::CONFLICT, Json(json!({ "error": why })));
-    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), &id) {
+    if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
         return Err(going(why));
     }
-    if !profile.runs_dir().join(&id).join("run.json").is_file() {
+    if !profile.runs_dir().join(id).join("run.json").is_file() {
         return Err(missing());
     }
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();
-    let ready = crate::resume::start_with(&s.agent, &profile, squads, &id, &ask).map_err(|e| {
+    let ready = crate::resume::start_with(&s.agent, &profile, squads, id, ask).map_err(|e| {
         // Another request may have started resuming it meanwhile.
-        match crate::resume::still_going(&profile.runs_in_progress_dir(), &id) {
+        match crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
             Some(why) => going(why),
             None => bad_request(format!("{e:#}")),
         }
     })?;
-    let started = start_resumed(&s, ready).map_err(going)?;
+    let started = start_resumed(s, ready, session).map_err(going)?;
     Ok(Json(json!({
         "plan": started.plan,
         "steps": started.steps,
@@ -122,10 +132,12 @@ pub(super) async fn resume_run(
 
 /// Starts the run that resumes a stopped one (`ready`, see [`resume_run`]): its reused steps
 /// show as they ended there, the others as they go. Refused if the stopped run is being
-/// resumed already.
+/// resumed already. It carries the session keeping watch as its origin when the stopped run
+/// did, or when lead session `session` asked for it and keeps watch (#1814).
 pub(super) fn start_resumed(
     s: &AppState,
     ready: crate::resume::ReadyResume,
+    session: Option<&str>,
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
@@ -152,6 +164,7 @@ pub(super) fn start_resumed(
         })
         .collect();
     let run = crate::runs::new_run_id();
+    let by_watch = resumed.earlier.by_watch || develop::follow::started_by_watch(s, session);
     let mut progress = PlanProgress {
         run_id: run.clone(),
         text: resumed.earlier.plan_text.clone(),
@@ -164,6 +177,7 @@ pub(super) fn start_resumed(
             automatic: automatic.clone(),
             ..resumed.resuming()
         }),
+        by_watch,
         ..PlanProgress::default()
     };
     for (step, state) in &resumed.finished {
@@ -884,6 +898,7 @@ async fn run_plan_here(
         progress.plan,
     );
     let step_ids = progress.steps.clone();
+    let by_watch = progress.by_watch;
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -1013,11 +1028,12 @@ async fn run_plan_here(
         });
     }
     // Each pause and resume is kept with the run, shown on its steps' cards and told to
-    // its plan record (#1035).
+    // its plan record (#1035), and to the session keeping watch (#1814).
     {
         let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
         let notice = tracking.as_ref().map(crate::tracker::Tracking::pauses);
         let weak = Arc::downgrade(&shared);
+        let watched = run_id.clone();
         let keep = move |paused: &crate::plan::Paused| {
             {
                 let mut kept = kept.lock().unwrap();
@@ -1026,6 +1042,7 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_pauses(&shared, &steps, paused);
+                develop::follow::pauses_changed(&shared, &watched, plan_id, paused);
             }
             if let Some(notice) = &notice {
                 // The plan record says what its owner paused; waits and overlaps are the card's.
@@ -1160,6 +1177,7 @@ async fn run_plan_here(
         retro: crate::retro::Trace::new(&plan),
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
+        by_watch,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
         images: crate::plan::StepImages::new(
@@ -1312,6 +1330,7 @@ async fn run_plan_here(
     run.plan = Some(plan_id);
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
+    run.by_watch = by_watch;
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
         (Some(r), None) => run.resumes = Some(r.run.clone()),
@@ -1388,6 +1407,7 @@ async fn run_plan_here(
         && let Some(retries) = shared.auto_resumes.get()
     {
         retries.saved(&run);
+        develop::follow::resume_coming(&shared, &run.id, plan_id);
     }
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));

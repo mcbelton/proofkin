@@ -21,12 +21,17 @@
 //! [`ImageStore::read`], and goes only to the peer that runs the turn or task the message asks
 //! for (see [`crate::llm::images`]). A store that removes a message removes its images with
 //! it, so none outlives its message.
+//!
+//! The documents, knowledge topics and links attached to a message (#1840) are kept the same
+//! way, beside its images: their text as a model gets it ([`ImageStore::save_with`],
+//! [`ImageStore::attached`]), removed with the message (see [`crate::attachments`]).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::AttachedText;
 use crate::evidence::sha256_hex;
 use crate::store::write_atomic_private;
 
@@ -47,6 +52,8 @@ const MAX_NAME_CHARS: usize = 100;
 const MAX_KEY_CHARS: usize = 128;
 /// The file that lists a message's images, beside them.
 const INDEX: &str = "images.json";
+/// The file that keeps the text of a message's attachments, beside its images.
+const ATTACHED: &str = "attachments.json";
 
 /// The kinds of image a message may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,15 +291,16 @@ pub fn told(images: &[NewImage]) -> Vec<ImageRef> {
 }
 
 /// The last part of `name` (a path's file name), without control characters, trimmed and
-/// cut to [`MAX_NAME_CHARS`].
-fn clean_name(name: &str) -> String {
+/// cut to [`MAX_NAME_CHARS`]. Documents attached to a message keep their names so too
+/// ([`crate::attachments`]).
+pub(crate) fn clean_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = last.chars().filter(|c| !c.is_control()).collect();
     clean.trim().chars().take(MAX_NAME_CHARS).collect()
 }
 
 /// The images of a store's messages, owner-only: a folder per message, named by its key, with
-/// its images and their [`ImageRef`]s.
+/// its images and their [`ImageRef`]s, and the text of its attachments.
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     dir: PathBuf,
@@ -309,17 +317,33 @@ impl ImageStore {
     }
 
     /// Keeps `images` with message `message`, in place of any it had, once they keep to the
-    /// limits (see [`check`]); none removes those it had. What is told of them.
+    /// limits (see [`check`]); none removes those it had. What is told of them. It keeps no
+    /// attachments: those it had go too (see [`ImageStore::save_with`]).
     pub fn save(&self, message: &str, images: &[NewImage]) -> Result<Vec<ImageRef>> {
+        self.save_with(message, images, &[])
+    }
+
+    /// [`ImageStore::save`], keeping the text of the documents, topics and links attached to the
+    /// message beside its images (see [`crate::attachments`]), in place of any it had. What is
+    /// told of its images.
+    pub fn save_with(
+        &self,
+        message: &str,
+        images: &[NewImage],
+        attached: &[AttachedText],
+    ) -> Result<Vec<ImageRef>> {
         let refs = check(images)?;
         let dir = self.message_dir(message)?;
         self.remove(message)?;
-        if refs.is_empty() {
+        if refs.is_empty() && attached.is_empty() {
             return Ok(refs);
         }
         let saved = (|| -> Result<()> {
             private_dir(&self.dir)?;
             private_dir(&dir)?;
+            if !attached.is_empty() {
+                write_atomic_private(&dir.join(ATTACHED), &serde_json::to_vec_pretty(attached)?)?;
+            }
             for (at, image) in images.iter().enumerate() {
                 write_atomic_private(&dir.join(image_file(at)), &image.data)?;
             }
@@ -331,6 +355,18 @@ impl ImageStore {
             return Err(e.context(format!("keeping the images of message {message}")));
         }
         Ok(refs)
+    }
+
+    /// The text of the documents, topics and links attached to message `message`, in the order
+    /// they were sent; none when it has none.
+    pub fn attached(&self, message: &str) -> Result<Vec<AttachedText>> {
+        let path = self.message_dir(message)?.join(ATTACHED);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     }
 
     /// What is told of message `message`'s images, in the order they were sent; none when it
@@ -580,5 +616,51 @@ pub(crate) mod tests {
         assert!(store.remove_all().unwrap());
         assert!(!store.dir().exists());
         assert_eq!(store.retain(|_| false).unwrap(), 0);
+    }
+
+    /// #1840: the text of a message's documents, topics and links is kept owner-only beside its
+    /// images, with or without them, read back as it was attached, and removed with the
+    /// message, whether it is removed, let go or saved again without them.
+    #[test]
+    fn removing_a_message_removes_its_documents_with_its_images() {
+        use crate::attachments::{AttachedText, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().join("images"));
+        let spec = AttachedText::new(Source::Document, "spec.md", "Albums hold 500 photos.");
+        let topic = AttachedText::new(Source::Topic, "deploys", "Use the blue slot.")
+            .with_labels(vec!["General".to_owned()]);
+        let both = [spec.clone(), topic];
+        store
+            .save_with("3", &[NewImage::new("a.png", png(16))], &both)
+            .unwrap();
+        store
+            .save_with("4", &[], std::slice::from_ref(&spec))
+            .unwrap();
+        store
+            .save_with("5", &[], std::slice::from_ref(&spec))
+            .unwrap();
+        assert_eq!(store.attached("3").unwrap(), both);
+        assert_eq!(store.list("3").unwrap().len(), 1);
+        assert_eq!(store.attached("4").unwrap(), std::slice::from_ref(&spec));
+        assert!(store.list("4").unwrap().is_empty());
+        assert_eq!(store.attached("6").unwrap(), []);
+        assert_eq!(store.messages().unwrap(), ["3", "4", "5"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kept = store.dir().join("4").join(ATTACHED);
+            let mode = std::fs::metadata(kept).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        assert!(store.remove("3").unwrap());
+        assert_eq!(store.attached("3").unwrap(), []);
+        assert!(store.list("3").unwrap().is_empty());
+        // Saved again without them, or let go, a message keeps none of them.
+        store.save("4", &[]).unwrap();
+        assert_eq!(store.attached("4").unwrap(), []);
+        assert_eq!(store.retain(|_| false).unwrap(), 1);
+        assert_eq!(store.attached("5").unwrap(), []);
+        assert!(store.messages().unwrap().is_empty());
     }
 }

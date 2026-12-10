@@ -399,6 +399,7 @@ pub(super) async fn open_run_pull_request(
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        attachments: Vec::new(),
         chat: None,
         asked_again: None,
     };
@@ -553,6 +554,9 @@ pub(super) async fn audit(
                 }
                 crate::audit::AuditRecord::Conversation(conversation) => {
                     Some(("conversation_text", conversation.describe()))
+                }
+                crate::audit::AuditRecord::ChatAction(action) => {
+                    Some(("chat_action_text", action.describe()))
                 }
                 crate::audit::AuditRecord::PlanPriority(priority) => {
                     Some(("plan_priority_text", priority.describe()))

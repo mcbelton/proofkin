@@ -41,7 +41,11 @@
 //! owner counts as away while their Outlook automatic replies are on, as the agent reads them
 //! (see [`away`]). With
 //! `status-message on`, the agent sets the owner's Teams status message while they are away,
-//! and clears it when they are back if it is still its own (see [`status`]).
+//! and clears it when they are back if it is still its own (see [`status`]). Every reply names
+//! the owner as they named themselves (see [`owner_name`]), and each conversation hears the
+//! away line, or the owner's own away message, once while they are away (see
+//! [`conversations`]). Try it says what is missing for the stand-in to answer a question it
+//! takes a message for, and where to add it (see [`Missing`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,10 +73,12 @@ pub mod audience;
 pub mod away;
 pub mod channels;
 pub mod chats;
+pub mod conversations;
 pub mod digest;
 mod judging;
 pub mod listening;
 pub mod log;
+mod missing;
 pub mod peers;
 pub mod places;
 pub mod polls;
@@ -83,11 +89,13 @@ mod text;
 mod topics;
 
 pub use audience::{Outside, Outsiders};
+pub use conversations::{MAX_AWAY_MESSAGE_CHARS, Told, UNTIL_UNKNOWN};
 use judging::DAY_SECS;
 pub use judging::{
-    ASK_NOTE, Asker, Decision, Judgment, Owner, Posted, Question, Reply, Source, mentions,
+    ASK_NOTE, Asker, Decision, Judgment, Lacking, Owner, Posted, Question, Reply, Source, mentions,
     parse_asker, stand_in_label,
 };
+pub use missing::{Link, Missing, NewTopic};
 use responding::indented;
 pub use responding::{
     AgentRelease, Answerer, Asking, INSTRUCTIONS, MODEL_TIMEOUT, TEMPLATE, Trial, agent_release,
@@ -170,6 +178,12 @@ pub struct StandIn {
     /// [`StandIn::label_for`] for the label replies carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The owner's away message, as they wrote it: the away line the stand-in says once in
+    /// each conversation while they are away, with `{name}` and `{until}` filled in (see
+    /// [`StandIn::set_away_message`] and [`conversations`]); none: "*Name* is out[ until
+    /// *date*]. I've saved your question for them.".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_message: Option<String>,
     /// The topics it answers from, in the order they were added (see [`Topic`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<Topic>,
@@ -285,17 +299,12 @@ pub fn says_ai(label: &str) -> bool {
     label.trim().ends_with(AI_SUFFIX.trim_start())
 }
 
-/// The owner's name for the default label: the display name of the profile's Work IQ
-/// account, or else the profile's name. Sign-in keeps an address (or the Work IQ CLI's
-/// placeholder) as the display name when it has no name, so that doesn't count.
+/// The owner's name, as the stand-in names them in its replies, its default label, its digest
+/// and Try it: the name they gave themselves (`proofkin profile set name`), else the display
+/// name of the profile's Work IQ account, else the profile's name (see
+/// [`Profile::display_name`]).
 pub fn owner_name(profile: &Profile) -> String {
-    if let Some(account) = &profile.config.workiq {
-        let name = account.display_name.trim();
-        if !name.is_empty() && name != account.upn.trim() && !name.contains('@') {
-            return name.to_owned();
-        }
-    }
-    profile.name.clone()
+    profile.display_name()
 }
 
 /// Why the stand-in would not answer now.
@@ -890,6 +899,10 @@ impl StandIn {
             ("teams", self.describe_teams_replies(profile)),
             ("digest", digest::describe_setting(self, profile)),
             ("label", self.label(profile).describe()),
+            (
+                "away line",
+                self.describe_away_message(&owner_name(profile)),
+            ),
             ("audience", self.audience.describe()),
             ("escalation", escalation),
             ("limits", self.limits.describe()),

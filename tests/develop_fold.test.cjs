@@ -114,10 +114,16 @@ async function theHelpIsUnderAbout() {
   assert.equal(about.querySelector("summary").textContent, "About");
   assert.ok(!about.open, "folded until the owner opens it");
   const hints = $("#develop-pane").querySelectorAll("[id]").filter((n) => n.id.endsWith("-hint"));
-  assert.deepEqual(hints.map((h) => h.id), [
+  // A field's own hint stays below it, as the forms rule has it; the rest is About's.
+  const inField = (n) => Boolean(n.closest(".develop-field"));
+  assert.deepEqual(hints.filter(inField).map((h) => h.id), ["develop-watch-runs-on-hint", "develop-watch-turns-hint"]);
+  for (const hint of hints.filter(inField)) assert.ok(!about.contains(hint), `${hint.id} is below its field`);
+  const help = hints.filter((n) => !inField(n));
+  assert.deepEqual(help.map((h) => h.id), [
     "develop-session-hint", "develop-lead-hint", "develop-project-hint", "develop-mode-hint", "develop-follow-hint",
+    "develop-watch-hint",
   ]);
-  for (const hint of hints) assert.ok(about.contains(hint), `${hint.id} is under About`);
+  for (const hint of help) assert.ok(about.contains(hint), `${hint.id} is under About`);
   // The fields still name their help, as before.
   assert.equal($("#develop-folder").getAttribute("aria-describedby"), "develop-lead-hint");
   assert.equal(radios()[0].getAttribute("aria-describedby"), "develop-mode-hint");

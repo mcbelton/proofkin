@@ -10,7 +10,7 @@ fn trimmed(value: Option<String>) -> Option<String> {
 }
 
 /// Refuses Codex for a lead: it can't reach the lead tools.
-fn no_codex(provider: Provider) -> Result<(), ApiError> {
+pub(super) fn no_codex(provider: Provider) -> Result<(), ApiError> {
     if provider == Provider::Codex {
         return Err(bad_request(
             "a lead reads through the lead tools, and Codex tasks can't use MCP servers here: \
@@ -161,14 +161,15 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
 }
 
 /// A session as the page shows it, with its running turn's live status, what its turns used
-/// (and each turn's cost: see [`cost::costs`]) and the change its lead waits for the owner to
-/// approve.
+/// (and each turn's cost: see [`cost::costs`]), the change its lead waits for the owner to
+/// approve, and its watch (see [`watch::view`]).
 pub(super) fn view(s: &Shared, session: &Session) -> Value {
     let mut view = serde_json::to_value(session).unwrap_or_else(|_| json!({}));
     view["turn"] = s.develop.turn_view(&session.id).unwrap_or(Value::Null);
     view["usage"] = json!(session.usage());
     view["waiting"] = json!(session.waiting());
     view["follow"] = follow::view(session);
+    view["watch"] = watch::view(s, session);
     let costs = cost::costs(session, &cost::offered(s, session));
     if let Some(messages) = view["messages"].as_array_mut() {
         for (message, cost) in messages.iter_mut().zip(costs) {
@@ -190,7 +191,8 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 /// `GET /api/develop/sessions`: the sessions at hand, the latest changed first, each with
 /// whether it is answering or waiting for the owner's approval (`state`), and how sessions
 /// are kept (`kept`: those past the most at hand are archived, and how many are); whether a
-/// lead runs on this agent (`here`: see [`here::view`]) and the peers it may run on.
+/// lead runs on this agent (`here`: see [`here::view`]), the peers it may run on, and the
+/// session keeping watch (`watching`, see [`watch`]).
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let kept = store.kept(now()).map_err(internal)?;
@@ -205,6 +207,7 @@ pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>
         "kept": kept,
         "here": here::view(&s),
         "peers": lead_peers(&s, &sessions),
+        "watching": follow::watching(&s),
         "limits": {
             "sessions": develop::MAX_SESSIONS,
             "archived": develop::MAX_ARCHIVED,
@@ -407,6 +410,9 @@ pub(in crate::ui) struct MessageBody {
     /// The images sent with it (see [`crate::ui::images`]).
     #[serde(default)]
     pub(super) images: Vec<crate::images::NewImage>,
+    /// The documents, topics and links attached to it (see [`crate::attachments`]).
+    #[serde(default)]
+    pub(super) attachments: crate::attachments::Attachments,
 }
 
 #[derive(Deserialize)]
@@ -508,7 +514,14 @@ pub(in crate::ui) async fn decide(
         }
         Answer::Approve(note) => {
             let outcome = match Change::asked(&approval.tool, &approval.arguments) {
-                Ok(change) => carry_out(s, &origin, &change, &approval.arguments).await,
+                Ok(change) => match never::refused(s, &session.id, &change) {
+                    Some(why) => {
+                        let refused = Err(anyhow!("{why}"));
+                        record(s, &origin, &change, &approval.arguments, None, &refused);
+                        refused
+                    }
+                    None => carry_out(s, &origin, &change, &approval.arguments).await,
+                },
                 Err(e) => Err(e),
             };
             let made = made_call(&approval.tool, &approval.arguments, &outcome);
@@ -697,7 +710,9 @@ pub(in crate::ui) async fn set_settings(
 /// `POST /api/develop/sessions/{id}/messages`: the owner's message, and the lead's turn
 /// that answers it (one at a time). Images sent with it are kept with it and attached to that
 /// turn by the lead's runner, refused unless its model takes them (see
-/// [`crate::ui::images`]).
+/// [`crate::ui::images`]). The documents, topics and links attached to it are read here first
+/// (see [`crate::attachments::gather`]), kept with it, and go in that turn's prompt as external
+/// content; later turns read one again with the `read_attachment` lead tool.
 pub(in crate::ui) async fn send(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -711,7 +726,15 @@ pub(in crate::ui) async fn send(
             .await
             .map_err(|e| super::super::images::refused(format!("{e:#}")))?;
     }
-    let session = begin_with(&s, &id, Some(&text), &body.images)?;
+    let attached = if body.attachments.is_empty() {
+        Vec::new()
+    } else {
+        find(&s, &id)?;
+        crate::attachments::gather(&s.profile_now(), &body.attachments)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?
+    };
+    let session = begin_with(&s, &id, Some(&text), &body.images, attached)?;
     Ok(Json(view(&s, &session)))
 }
 

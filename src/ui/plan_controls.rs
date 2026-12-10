@@ -757,8 +757,68 @@ fn move_plan_step(
 ) -> Result<String, ApiError> {
     let control = running_plan(shared, plan)?;
     let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
-    let why = move_why(why)?;
-    move_step_of(shared, plan, &control, step, &to, why, when).map(|done| done.message)
+    let ask = crate::plan::MoveAsk {
+        by: "you".to_owned(),
+        why: move_why(why)?,
+    };
+    move_step_of(shared, plan, &control, step, &to, ask, when).map(|done| done.message)
+}
+
+/// Why a lead session can't move step `step` of plan `plan` (#1814), if it can't: the plan
+/// isn't running here (a 404), it has no such step (a 404), or the step ended or started (a
+/// 409). A lead moves only a step that hasn't started, or is queued on its peer, so that no
+/// work is stopped.
+pub(super) fn unstarted_refusal(shared: &Shared, plan: u64, step: &str) -> Option<ApiError> {
+    let refuse = |status: StatusCode, what: String| (status, Json(json!({ "error": what })));
+    let control = match running_plan(shared, plan) {
+        Ok(control) => control,
+        Err(refused) => return Some(refused),
+    };
+    let Some(task) = control.steps.get(step) else {
+        return Some(refuse(
+            StatusCode::NOT_FOUND,
+            format!("plan {plan} has no step {step}"),
+        ));
+    };
+    let tasks = shared.tasks.lock().unwrap();
+    let t = tasks.iter().find(|t| t.id == *task)?;
+    if t.finished_ms.is_some() {
+        return Some(refuse(
+            StatusCode::CONFLICT,
+            format!("step {step} has already ended"),
+        ));
+    }
+    step_started(t).then(|| {
+        refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "step {step} has started: a lead moves only a step that hasn't, so that no work \
+                 is stopped; the owner can move it with Move to…"
+            ),
+        )
+    })
+}
+
+/// Moves step `step` of running plan `plan`, which hasn't started, to `to` for lead session
+/// `by` (#1814) and `why`, as Move to… does (see [`move_plan_step`]): what to tell its owner,
+/// or why it doesn't move (see [`unstarted_refusal`]).
+pub(super) fn move_unstarted_step(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    to: &crate::plan::Target,
+    why: Option<&str>,
+    by: &str,
+) -> Result<String, ApiError> {
+    if let Some(refused) = unstarted_refusal(shared, plan, step) {
+        return Err(refused);
+    }
+    let control = running_plan(shared, plan)?;
+    let ask = crate::plan::MoveAsk {
+        by: by.to_owned(),
+        why: move_why(why)?,
+    };
+    move_step_of(shared, plan, &control, step, to, ask, MoveWhen::Now).map(|done| done.message)
 }
 
 /// Running plan `plan`'s control, or a 404 for a plan that isn't running here.
@@ -793,15 +853,16 @@ fn move_why(why: Option<&str>) -> Result<Option<String>, ApiError> {
     Ok(why)
 }
 
-/// Moves step `step` of running plan `plan` (its `control`) to `to` for `why`, `when` its
-/// owner says (see [`move_plan_step`]): what to tell its owner, or why it doesn't move.
+/// Moves step `step` of running plan `plan` (its `control`) to `to` for `ask` (who moves it,
+/// its owner or a lead session, and why), `when` they say (see [`move_plan_step`]): what to
+/// tell its owner, or why it doesn't move.
 fn move_step_of(
     shared: &Shared,
     plan: u64,
     control: &PlanControl,
     step: &str,
     to: &crate::plan::Target,
-    why: Option<String>,
+    ask: crate::plan::MoveAsk,
     when: MoveWhen,
 ) -> Result<StepMoveDone, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
@@ -880,10 +941,6 @@ fn move_step_of(
     if goes.as_ref().unwrap_or(&defined.target) == to {
         return Err(conflict(format!("step {step} already goes to {to}")));
     }
-    let ask = crate::plan::MoveAsk {
-        by: "you".to_owned(),
-        why,
-    };
     // Moved once its attempt, or a pull request step's round in progress, ends, a running
     // step goes on where it runs until then (#1600). With none in progress, it moves now.
     if let (Some(peer), MoveWhen::AttemptEnd, Some(now)) = (&started, when, now) {
@@ -940,7 +997,7 @@ struct StepMoveDone {
 
 /// The peer plan step card target `target` names (`worker:app`, `@worker:app`), or none
 /// for a squad (`#devboxes:app`).
-fn target_peer(target: &str) -> Option<&str> {
+pub(super) fn target_peer(target: &str) -> Option<&str> {
     let who = target.split(':').next().unwrap_or_default();
     (!who.starts_with('#') && !who.is_empty()).then(|| who.strip_prefix('@').unwrap_or(who))
 }
@@ -973,7 +1030,11 @@ fn move_steps(
     let (mut moved, mut kept) = (Vec::new(), Vec::new());
     let (mut said, mut refused, mut all_places) = (Vec::new(), Vec::new(), true);
     for (plan, control, step) in &steps {
-        match move_step_of(shared, *plan, control, step, to, why.clone(), MoveWhen::Now) {
+        let ask = crate::plan::MoveAsk {
+            by: "you".to_owned(),
+            why: why.clone(),
+        };
+        match move_step_of(shared, *plan, control, step, to, ask, MoveWhen::Now) {
             Ok(done) => {
                 said.push(match &done.stops_on {
                     Some(peer) => format!("{} (stops on {peer} first)", label(*plan, step)),

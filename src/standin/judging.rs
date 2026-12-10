@@ -230,6 +230,34 @@ pub struct Judgment {
     /// [`Asking::describe`]), for the stand-in's log; `standin ask` doesn't show it.
     #[serde(skip)]
     pub model: Option<String>,
+    /// For a reply while the owner is away: whether it says the away line, which each
+    /// conversation hears once an absence (see [`StandIn::in_conversation`]); none for any
+    /// other judgment, a reply while they aren't away included (see [`StandIn::present`]).
+    #[serde(skip)]
+    pub away_line: Option<bool>,
+    /// For a take-a-message decision, what the stand-in lacked to answer, when the owner can
+    /// add it: Try it says what to add and where (see [`super::Missing`]).
+    #[serde(skip)]
+    pub lacking: Option<Lacking>,
+}
+
+/// What the stand-in lacked to answer a question it took a message for, when the owner can
+/// add it (see [`Judgment::lacking`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Lacking {
+    /// It has no topics (rule 7).
+    Topics,
+    /// The place the question was asked in answers from none of its topics (rule 7).
+    PlaceTopics,
+    /// No topic it answers from where the question was asked is in answer mode (rule 7).
+    AnswerMode,
+    /// None of the topics it answers from where the question was asked covers it: topic
+    /// routing picked none of them.
+    Topic,
+    /// The knowledge of the topic routing picked doesn't cover the question: the model said
+    /// so, or gave no sources.
+    Knowledge,
 }
 
 impl Judgment {
@@ -346,28 +374,42 @@ impl StandIn {
     }
 
     /// The take-a-message reply, for an owner called `owner` who is out until `until`, when
-    /// the absence has an end: "*label*: *owner* is out[ until *until*]. I've saved your
-    /// question for them.[ For urgent issues, contact *escalation*.]". The parts in brackets
-    /// are left out without an end, or without an escalation contact. [`StandIn::reply`]
-    /// makes it, so it carries the label.
+    /// the absence has an end: "*label*: *away line*[ For urgent issues, contact
+    /// *escalation*.]", the away line being "*owner* is out[ until *until*]. I've saved your
+    /// question for them." or the owner's away message (see [`StandIn::away_line`]). The
+    /// parts in brackets are left out without an end, or without an escalation contact.
+    /// [`StandIn::reply`] makes it, so it carries the label. It is the first a conversation
+    /// gets while the owner is away: later ones leave out the away line (see
+    /// [`StandIn::saved_reply`]).
     pub fn take_message_reply(&self, owner: &str, until: Option<&str>) -> Reply {
-        let mut body = format!("{owner} is out");
-        if let Some(until) = until.map(str::trim).filter(|until| !until.is_empty()) {
-            body.push_str(&format!(" until {until}"));
-        }
-        body.push_str(". I've saved your question for them.");
+        let body = self.with_escalation(self.away_line(owner, until));
+        self.reply(owner, &body)
+    }
+
+    /// The take-a-message reply in a conversation that heard the away line already while the
+    /// owner is away: "*label*: I've saved your question for *owner*.[ For urgent issues,
+    /// contact *escalation*.]". [`StandIn::reply`] makes it, so it carries the label.
+    pub fn saved_reply(&self, owner: &str) -> Reply {
+        let body = self.with_escalation(format!("I've saved your question for {owner}."));
+        self.reply(owner, &body)
+    }
+
+    /// `body`, then " For urgent issues, contact *escalation*." when there is an escalation
+    /// contact with a name.
+    fn with_escalation(&self, mut body: String) -> String {
         let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
         if let Some(name) = contact.filter(|name| !name.is_empty()) {
             body.push_str(&format!(" For urgent issues, contact {name}."));
         }
-        self.reply(owner, &body)
+        body
     }
 
     /// The reply with an answer from the topic `topic`, for an owner called `owner`: the
     /// label, then `answer`, then "Sources: …" with each of `sources` (see
     /// [`Source::describe`]), then "*owner* can confirm when they're back.", each after an
     /// empty line. [`StandIn::reply`] makes it, so it carries the label, whatever the answer
-    /// says.
+    /// says. It is the first reply a conversation gets while the owner is away: later answers
+    /// leave out the last line (see [`StandIn::in_conversation`]).
     pub fn answer_reply(
         &self,
         owner: &str,
@@ -376,28 +418,27 @@ impl StandIn {
         sources: &[Source],
     ) -> Reply {
         let confirm = format!("{owner} can confirm when they're back.");
-        self.answer_reply_ending(owner, topic, answer, sources, &confirm)
+        self.answer_reply_ending(owner, topic, answer, sources, Some(&confirm))
     }
 
     /// [`StandIn::answer_reply`], ending with `confirm` rather than "*owner* can confirm when
-    /// they're back.".
-    fn answer_reply_ending(
+    /// they're back.", or with the sources without it.
+    pub(super) fn answer_reply_ending(
         &self,
         owner: &str,
         topic: &str,
         answer: &str,
         sources: &[Source],
-        confirm: &str,
+        confirm: Option<&str>,
     ) -> Reply {
         let sources: Vec<String> = sources
             .iter()
             .map(|source| source.describe(topic))
             .collect();
-        let body = format!(
-            "{}\n\nSources: {}\n\n{confirm}",
-            answer.trim(),
-            sources.join("; ")
-        );
+        let mut body = format!("{}\n\nSources: {}", answer.trim(), sources.join("; "));
+        if let Some(confirm) = confirm {
+            body.push_str(&format!("\n\n{confirm}"));
+        }
         self.reply(owner, &body)
     }
 
@@ -405,29 +446,29 @@ impl StandIn {
     /// they set the stand-in to answer always: the answer ends "*owner* can confirm.", and the
     /// take-a-message reply is "*label*: *owner* hasn't seen your question yet. I've saved it
     /// for them.[ For urgent issues, contact *escalation*.]". [`StandIn::reply`] makes them,
-    /// so they carry the label; any other judgment stays as it is.
+    /// so they carry the label; any other judgment stays as it is. None of them is a reply
+    /// while the owner is away (see [`Judgment::away_line`]).
     pub fn present(&self, owner: &Owner, mut judgment: Judgment) -> Judgment {
         let name = &owner.name;
         match judgment.decision {
             Decision::TakeMessage => {
-                let mut body =
-                    format!("{name} hasn't seen your question yet. I've saved it for them.");
-                let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
-                if let Some(contact) = contact.filter(|contact| !contact.is_empty()) {
-                    body.push_str(&format!(" For urgent issues, contact {contact}."));
-                }
+                let body = self.with_escalation(format!(
+                    "{name} hasn't seen your question yet. I've saved it for them."
+                ));
                 judgment.reply = Some(self.reply(name, &body));
             }
             Decision::Answer => {
                 if let (Some(topic), Some(answer)) = (&judgment.topic, &judgment.answer) {
                     let confirm = format!("{name} can confirm.");
                     let sources = &judgment.sources;
-                    let reply = self.answer_reply_ending(name, topic, answer, sources, &confirm);
+                    let reply =
+                        self.answer_reply_ending(name, topic, answer, sources, Some(&confirm));
                     judgment.reply = Some(reply);
                 }
             }
             _ => {}
         }
+        judgment.away_line = None;
         judgment
     }
 
@@ -480,7 +521,12 @@ impl StandIn {
         let (decision, rule, reason) = self.decide(owner, question, posted, kb, place);
         let reply =
             (decision == Decision::TakeMessage).then(|| self.take_message_reply(&owner.name, None));
+        let lacking = match (decision, rule) {
+            (Decision::TakeMessage, 7) => self.rule_7_lacking(place),
+            _ => None,
+        };
         let reasons = vec![reason.clone()];
+        let away_line = reply.as_ref().map(|_| true);
         Judgment {
             decision,
             rule,
@@ -492,6 +538,29 @@ impl StandIn {
             reply,
             off_subject: None,
             model: None,
+            away_line,
+            lacking,
+        }
+    }
+
+    /// What rule 7 lacked for a question asked in `place`, in the order it looks: any topic,
+    /// then one for the place, then one in answer mode. A topic in answer mode that only takes
+    /// messages because of its knowledge (labels the stand-in's askers may not get, or a
+    /// knowledge base topic that can't be read) lacks nothing a topic adds: the reason says
+    /// why.
+    fn rule_7_lacking(&self, place: &listening::Place) -> Option<Lacking> {
+        let topics = self.topics_in(place);
+        if self.topics.is_empty() {
+            Some(Lacking::Topics)
+        } else if topics.is_empty() {
+            Some(Lacking::PlaceTopics)
+        } else if topics
+            .iter()
+            .all(|topic| topic.mode == TopicMode::TakeMessage)
+        {
+            Some(Lacking::AnswerMode)
+        } else {
+            None
         }
     }
 

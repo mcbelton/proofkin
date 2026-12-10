@@ -68,6 +68,42 @@ impl Tracker {
         Ok(closed)
     }
 
+    /// Comments `body` on issue `number` and closes it as completed, its board item Done, as a
+    /// run closes its issues; refused when it is closed already. Returns its address.
+    pub async fn close_completed(&self, number: u64, body: &str) -> Result<String> {
+        let issue = self
+            .issues(&[number])
+            .await?
+            .remove(&number)
+            .with_context(|| format!("there is no issue #{number} in {}", self.config.repo))?;
+        if !issue.open {
+            bail!("issue {}#{number} is closed already", self.config.repo);
+        }
+        let mut ops = vec![
+            op(
+                "addComment",
+                "AddCommentInput",
+                json!({ "subjectId": issue.id, "body": body }),
+            ),
+            op(
+                "closeIssue",
+                "CloseIssueInput",
+                json!({ "issueId": issue.id, "stateReason": "COMPLETED" }),
+            ),
+        ];
+        if let Some(o) = issue
+            .item
+            .as_deref()
+            .and_then(|item| self.status_op(item, Status::Done))
+        {
+            ops.push(o);
+        }
+        for r in self.run_ops("CloseCompleted", ops).await {
+            r?;
+        }
+        Ok(issue.url)
+    }
+
     /// What each run issue left open ([`TrackerConfig::open_runs`]) is waiting for: its
     /// sub-issues and the pull requests that will close the open ones. One request;
     /// runs that are closed or gone are left out.
