@@ -2340,14 +2340,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let mut ctx = TaskContext::new(access, &wt.path);
         ctx.sessions = self.task_sessions(id, task_id);
-        // A CI fix's model may run the round's checks, and the tests CI's log names, through the
-        // checks tool while it works, outside its sandbox, which blocks loopback (#1768): only
-        // the round's checks after it count.
+        // A round's model may run the round's checks, and tests it names (in a CI fix, those CI's
+        // log names), through the checks tool while it works, outside its sandbox, which blocks
+        // loopback and, on Windows, Git's sh.exe (#1768, #1940): only the round's checks after it
+        // count.
         let mut offers = crate::checks_mcp::Offers::default();
         // Kept until the round ends, which removes it: the tool's runs count across its
         // attempts, so the budget it states is the round's.
         let mut round_runs = None;
-        if let (PullTask::Ci(..), Some(program)) = (&work, &self.task_checks)
+        if let Some(program) = &self.task_checks
             && access >= Access::Full
             && provider != Provider::Codex
         {
@@ -2378,6 +2379,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             claims_offered,
             in_ci,
         );
+        // Its model's shell runs in the sandbox, as a step's does: what the tool runs there.
+        let guidance = match crate::checks_mcp::sandbox_guidance(&offers) {
+            Some(tool) => format!("{guidance} {tool}"),
+            None => guidance,
+        };
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {

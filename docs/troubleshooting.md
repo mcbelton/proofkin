@@ -12,6 +12,7 @@ folder the worker shares. Use your own names.
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
+- [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
@@ -290,37 +291,96 @@ starts: after installing or updating Visual Studio, restart the agent.
 
 ## A test the sandbox blocked
 
-**Symptoms.** A step's or CI fix's model reports that a test failed in its shell because the
-sandbox blocked loopback or network access: it couldn't bind or connect to `127.0.0.1`,
-`localhost` or another address (`Permission denied`, `connection refused`, or the sandbox's
-own message), while the same test passes in the checks after the model or in CI.
+**Symptoms.** A step's or pull request round's model reports that a test failed in its shell
+because the sandbox blocked it, while the same test passes in the checks after the model or in
+CI:
+
+- loopback or network access: it couldn't bind or connect to `127.0.0.1`, `localhost` or
+  another address (`Permission denied`, `connection refused`, or the sandbox's own message);
+- on Windows, Git's `sh.exe`: a test fails in about half a second at its setup's `git clone`
+  with `0xC0000022` (see [a test that fails at its git
+  clone](#a-test-that-fails-at-its-git-clone-in-the-sandbox)).
 
 **Cause.** The model's shell runs in [the shell sandbox](../README.md#the-shell-sandbox-full),
 which blocks loopback with the rest of the network. It stays blocked: loopback would let a
-model reach the agents' own loopback services, their MCP server, A2A and the web UI. The
-model's tests that need it aren't broken; they can't run in its shell.
+model reach the agents' own loopback services, their MCP server, A2A and the web UI. On
+Windows it also denies the named objects Git's MSYS `sh.exe` creates, which aren't files, so
+no sandbox policy for a path allows them. The model's tests that need these aren't broken;
+they can't run in its shell.
 
 **Fix.** Such a test runs through the model's checks tool, `run_check`, outside the sandbox,
-as the checks after the model do. At `full` access, with Copilot or Claude, the tool runs:
+as the checks after the model do. At `full` access, with Copilot or Claude, for a plan step
+with checks and each pull request round (review, CI fix, merge), the tool runs:
 
 - the step's checks with a fixed command;
-- check `changed` on the workspace as it is now (not in a CI fix);
+- check `changed` on the workspace as it is now (not in a round);
 - up to 20 tests named in one call: Rust tests by their full names, test target files
   `tests/NAME.rs`, and Node.js test files under `tests/` ending in `.test.cjs` or
   `.test.mjs`. A name with a space, a shell character, a backslash or a `..` segment, an
-  absolute path or a path outside `tests/` is refused before anything runs.
+  absolute path, a path outside `tests/`, or an argument the tool doesn't take is refused
+  before anything runs;
+- with a `cargo test` check, Rust tests by `TARGET::NAME` as the claims name them:
+  `pull_reviews::NAME` for a test in `tests/pull_reviews.rs`, `lib::MODULE::NAME` for a unit
+  test (its `tests` module may be left out), `bin::NAME` for a binary's; a unit test's full
+  name (`ui::tests::NAME`) runs the library's test even beside a `tests/ui.rs`. The tool lists
+  the target's tests first and runs the call's tests only if each is listed; otherwise it says
+  which name its target doesn't list, and none runs;
+- one named test up to 100 times in a row (`repeat`), to prove a fix of a flaky test: it
+  stops at the call's time limit and answers with the runs it made, how many passed and
+  failed, the slowest run and what the first failure printed.
 
 Each call is one run of at most 30 minutes in the workers' check slots, and a task has at
-most 10, its retries included. A plan step's instructions already point its model to the
-tool, and a CI fix's prompt names the tests that failed in CI. A model that still runs such
-tests in its shell can be told in the step's text to run them with `run_check`. Where the
+most 10, its retries included. A plan step's or round's instructions already point its model
+to the tool, and a CI fix's prompt names the tests that failed in CI. A model that still runs
+such tests in its shell can be told in the step's text to run them with `run_check`. Where the
 tool isn't offered (Codex), or where it runs no Rust tests by name (the folder has no
 `cargo test` or `cargo nextest run` check with options only), the checks after the model
-still run those tests.
+still run those tests. Names by `TARGET::NAME` need a `cargo test` check: with
+`cargo nextest run`, name tests as nextest prints them.
 
-**Verify.** The tool's answer says how each named test went. What the model learns from it is
-never evidence: the step passes or fails on the checks the runtime runs after the model, and
-only those are in its evidence.
+**Verify.** The tool's answer says how each named test went, or how a loop went. What the
+model learns from it is never evidence: the step passes or fails on the checks the runtime
+runs after the model, and only those are in its evidence.
+
+## A test that fails at its git clone in the sandbox
+
+**Symptoms.** On Windows, a step's or pull request round's model reports that a test failed
+in its shell in about 0.5 s, at its setup's `git clone`, before it reached the code it tests.
+The sandbox denies `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0…)` and the test reports
+`0xC0000022` (access denied). The same test passes in the checks
+after the model and in CI. In Proofkin these are the tests in `tests/pull_reviews.rs` and
+`tests/azure_repos.rs`, and the parts of `tests/agents.rs` that clone a local repository
+(issue #1940).
+
+**Cause.** A `git clone`, fetch or push over a local path starts Git's MSYS `sh.exe`, which
+creates named objects under `\BaseNamedObjects` as it starts. The model's shell runs in
+[the shell sandbox](../README.md#the-shell-sandbox-full), which denies that. A sandbox policy
+can't allow it: a policy grants file paths, and a named object isn't one. The test isn't
+broken; it can't run in the model's shell.
+
+**Fix.** Run the test by name, or loop it, through the model's checks tool, `run_check`,
+which runs it outside the sandbox (at `full` access, with Copilot or Claude, and a
+`cargo test` check; [a test the sandbox blocked](#a-test-the-sandbox-blocked) says what else
+it takes):
+
+- to see whether it passes, name it as the claims do, `pull_reviews::NAME`,
+  `azure_repos::NAME` or `agents::NAME`. The tool runs it only if its target lists it, and
+  answers how it went and what a failure printed;
+- to see how flaky it is, as a stress step does, give it alone with `repeat` N (at most 100).
+  The tool runs it N times in a row, stopping early at the call's time limit, and answers
+  with the runs it made, how many passed and failed, the slowest run and what the first
+  failure printed.
+
+Each call, a whole loop included, is one of a task's 10 runs and takes at most 30 minutes.
+A step's or round's instructions already tell its model this; the step's text can also name
+the tests to run with `run_check`. On a version of Proofkin without the checks tool, or where
+it isn't offered (Codex), don't run these tests in the model's shell: rely on CI, and on the
+checks after the model, which run outside the sandbox. A version whose tool has no `repeat`
+or `TARGET::NAME` still runs such a test by its full name or its file (`tests/NAME.rs`), but
+can't loop it.
+
+**Verify.** The tool's answer says the test passed, or gives the loop's counts. It isn't
+evidence: the step passes or fails on the checks the runtime runs after the model.
 
 ## A worker short of disk space
 

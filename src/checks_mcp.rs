@@ -5,11 +5,14 @@
 //! instead of from a failed attempt. Where the task has full access, it also runs check
 //! `changed` on the workspace as it is, and tests the model names ([`Offers`], issue #1768). It
 //! runs them outside the model's sandbox, as the runtime runs the checks after the model, so
-//! tests that need what the sandbox blocks (loopback above all) run too. What the model learns
+//! tests that need what the sandbox blocks (loopback above all, and on Windows Git's sh.exe,
+//! which a clone, fetch or push over a local path starts) run too. A test named as
+//! `TARGET::NAME` runs only once its target's own list of tests has it, and one test may run
+//! again and again in one call, to show how often it fails (issue #1940). What the model learns
 //! is never evidence: the runtime runs the checks again after the model, and only those runs
 //! count.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +23,7 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Outcome, Start};
+use crate::changed_tests::{Outcome, Start, Target};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -34,6 +37,10 @@ pub const TOOL: &str = "run_check";
 pub const MAX_RUNS: u32 = 10;
 /// The most tests one call may name.
 pub const MAX_TESTS: usize = 20;
+/// The most times one call may run a test in a row (`repeat`).
+pub const MAX_REPEAT: u64 = 100;
+/// What a call's arguments may have.
+const ARGUMENTS: [&str; 3] = ["name", "tests", "repeat"];
 /// The longest a test's name or path may be.
 const MAX_NAME: usize = 256;
 /// What the runs of the tests a model names go by, in the answer and the check slots' history.
@@ -264,6 +271,17 @@ impl Offers {
         })
     }
 
+    /// Whether the tool runs tests named as `TARGET::NAME`, which needs a folder test command
+    /// that runs `cargo test` ([`TestCommand::by_target`]).
+    fn by_target(&self) -> bool {
+        self.named_tests
+            && self
+                .test_command
+                .as_deref()
+                .and_then(TestCommand::parse)
+                .is_some_and(|command| command.by_target())
+    }
+
     /// The arguments of `proofkin task-checks` that say what it offers.
     fn args(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -321,8 +339,10 @@ pub fn runs_named(dir: &Path, offers: &Offers, item: &str) -> bool {
 
 /// What a task's instructions say of the tool when it runs tests the model names (`offers`),
 /// which it offers only where the model's shell runs in the sandbox (full access): that the
-/// sandbox blocks loopback and other network access, and that the tests that need them run
-/// through the tool, within its budget. None when it runs no tests.
+/// sandbox blocks loopback and other network access, and on Windows Git's sh.exe, and that the
+/// tests that need them run through the tool, within its budget, by `TARGET::NAME` where the
+/// folder's test command is cargo test, and again and again to check a flaky one (#1940). None
+/// when it runs no tests.
 pub fn sandbox_guidance(offers: &Offers) -> Option<String> {
     if !offers.named_tests {
         return None;
@@ -335,11 +355,21 @@ pub fn sandbox_guidance(offers: &Offers) -> Option<String> {
     } else {
         String::new()
     };
+    let by_target = if offers.by_target() {
+        " Name a test in an integration test target as TARGET::NAME (a test in \
+         tests/TARGET.rs), or a unit test as lib::MODULE::NAME; the tool runs only a name its \
+         target lists."
+    } else {
+        ""
+    };
     Some(format!(
         "Your shell runs in a sandbox that blocks loopback and other network access, so tests \
          that need them fail there. Run those through the `{TOOL}` tool instead, outside the \
          sandbox: {changed}tests you name (at most {MAX_TESTS} a call). Each call is one of its \
-         {MAX_RUNS} runs in this task."
+         {MAX_RUNS} runs in this task. On Windows the sandbox also stops Git's sh.exe, which a \
+         git clone, fetch or push over a local path starts, so tests that do those fail in your \
+         shell too: run them through the tool.{by_target} To check a flaky test, give it alone \
+         with repeat N, and the tool runs it up to {MAX_REPEAT} times in a row in one call."
     ))
 }
 
@@ -404,6 +434,34 @@ impl TestCommand {
         self.with(&["--test", target])
     }
 
+    /// Whether it runs tests named as `TARGET::NAME`: it lists a target's tests with the test
+    /// harness's `--list`, which cargo nextest's runs don't take.
+    fn by_target(&self) -> bool {
+        !self.nextest
+    }
+
+    /// The command that runs the tests `names` of `target`, each by its exact name as the test
+    /// harness prints it.
+    fn in_target<'a>(
+        &self,
+        target: &Target,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<String> {
+        let mut argv = self.with(&[]);
+        argv.extend(target_args(target));
+        argv.extend(["--".to_owned(), "--exact".to_owned()]);
+        argv.extend(names.into_iter().map(str::to_owned));
+        argv
+    }
+
+    /// The command that lists the tests of `target`, one `NAME: test` line each, running none.
+    fn list(&self, target: &Target) -> Vec<String> {
+        let mut argv = self.words.clone();
+        argv.extend(target_args(target));
+        argv.extend(["--".to_owned(), "--list".to_owned()]);
+        argv
+    }
+
     /// How each test a run of this command named in its `output` went.
     fn outcomes(&self, output: &str) -> BTreeMap<String, Outcome> {
         if self.nextest {
@@ -451,16 +509,96 @@ enum Named {
     Target { path: String, target: String },
     /// A Node.js test file under tests/.
     Node(String),
+    /// A Rust test named `TARGET::NAME`, as the claims name it ([`in_target`]): it runs only
+    /// once its target's list of tests has it.
+    InTarget {
+        /// The test as the model named it.
+        name: String,
+        target: Target,
+        /// Its name in its target, which its target's list may have with a `tests` module.
+        test: String,
+    },
 }
 
 impl Named {
     /// The test as the model named it.
     fn text(&self) -> &str {
         match self {
-            Self::Rust(name) => name,
+            Self::Rust(name) | Self::InTarget { name, .. } => name,
             Self::Target { path, .. } | Self::Node(path) => path,
         }
     }
+}
+
+/// Where Rust test `name` (a test's full name, see [`is_test_name`]) is, when it is named as the
+/// claims name it, `TARGET::NAME`: `lib::` for the library's unit tests, `bin::` for the
+/// binaries', and the name of an integration test target in the workspace `dir`
+/// (tests/TARGET.rs, or tests/TARGET/main.rs) for its tests. Its target, and its name there.
+/// None for a name of another form, which the test harness's exact filter takes as it is.
+fn in_target(dir: &Path, name: &str) -> Option<(Target, String)> {
+    let (first, rest) = name.split_once("::")?;
+    let target = match first {
+        "lib" => Target::Lib,
+        "bin" => Target::Bins,
+        // `first` has only letters, digits, `_` and `-`: no path goes out of tests/.
+        _ if dir.join("tests").join(format!("{first}.rs")).is_file()
+            || dir.join("tests").join(first).join("main.rs").is_file() =>
+        {
+            Target::Test(first.to_owned())
+        }
+        _ => return None,
+    };
+    Some((target, rest.to_owned()))
+}
+
+/// The arguments of `cargo test` that pick `target`.
+fn target_args(target: &Target) -> Vec<String> {
+    match target {
+        Target::Lib => vec!["--lib".to_owned()],
+        Target::Bins => vec!["--bins".to_owned()],
+        Target::Test(name) => vec!["--test".to_owned(), name.clone()],
+    }
+}
+
+/// `target` in an answer.
+fn target_words(target: &Target) -> String {
+    match target {
+        Target::Lib => "the library (lib)".to_owned(),
+        Target::Bins => "the binaries (bin)".to_owned(),
+        Target::Test(name) => format!("test target {name}"),
+    }
+}
+
+/// The name in `listed` (the names a target's test harness lists) of the test `asked` names:
+/// the same name, else the one name that is the same once each name leaves out its `tests`
+/// modules, as the claims name unit tests (`shares::keeps_ci_checks` for
+/// `shares::tests::keeps_ci_checks`). None if none or more than one is.
+fn find_listed<'a>(listed: &'a BTreeSet<String>, asked: &str) -> Option<&'a str> {
+    if let Some(name) = listed.get(asked) {
+        return Some(name);
+    }
+    let plain = |name: &str| -> Vec<String> {
+        name.split("::")
+            .filter(|part| *part != "tests")
+            .map(str::to_owned)
+            .collect()
+    };
+    let asked = plain(asked);
+    let mut found = listed.iter().filter(|name| plain(name) == asked);
+    match (found.next(), found.next()) {
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// The tests a target's test harness lists in its `output` (`NAME: test` lines).
+fn listed_names(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.trim_end().strip_suffix(": test"))
+        .filter(|name| is_test_name(name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How a model names a test, for its answer when it names one otherwise.
@@ -585,6 +723,8 @@ enum Asked {
     Changed,
     /// The tests it names.
     Tests(Vec<Named>),
+    /// One test it names, run `times` times in a row.
+    Loop { test: Named, times: u64 },
 }
 
 impl Asked {
@@ -594,6 +734,7 @@ impl Asked {
             Self::Check(name) => format!("check {name}"),
             Self::Changed => format!("check {CHANGED}"),
             Self::Tests(_) => "the tests".to_owned(),
+            Self::Loop { test, .. } => format!("the loop of `{}`", test.text()),
         }
     }
 }
@@ -614,6 +755,8 @@ pub struct Checks {
     /// Where the task's runs are counted with those of its earlier model runs ([`TaskRuns`]).
     runs_file: Option<PathBuf>,
     slots: Result<CheckSlots>,
+    /// The longest a call's runs may take: [`RUN_TIMEOUT`], or less ([`Checks::with_run_timeout`]).
+    timeout: Duration,
 }
 
 impl Checks {
@@ -627,7 +770,16 @@ impl Checks {
             runs: 0,
             runs_file: None,
             slots: CheckSlots::for_user(),
+            timeout: RUN_TIMEOUT,
         }
+    }
+
+    /// These checks, each call's runs taking at most `limit`: never more than [`RUN_TIMEOUT`],
+    /// the runtime's limit, so it can only shorten a call (`proofkin task-checks
+    /// --run-timeout`).
+    pub fn with_run_timeout(mut self, limit: Duration) -> Self {
+        self.timeout = limit.min(RUN_TIMEOUT);
+        self
     }
 
     /// These checks in a step checked with `deps` too, which last ran (or the task started)
@@ -729,15 +881,21 @@ impl Checks {
                 node.to_owned()
             };
             description += &format!(
-                " Instead of a check's name, give tests (at most {MAX_TESTS}) to run: {what}. It says how each test went. It runs outside your sandbox, which blocks loopback and other network access: run the tests that need them here."
+                " Instead of a check's name, give tests (at most {MAX_TESTS}) to run: {what}. It says how each test went. It runs outside your sandbox, which blocks loopback and other network access, and on Windows Git's sh.exe, which a git clone, fetch or push over a local path starts: run the tests that need them here."
+            );
+            if self.offers.by_target() {
+                description += " Name a Rust test in a target as TARGET::NAME, as the claims do: pull_reviews::NAME for a test in tests/pull_reviews.rs, lib::MODULE::NAME for a unit test (with or without its tests module), bin::NAME for a binary's. The tool lists that target's tests first, refuses a name it doesn't list, and runs the others in one run of the target each.";
+            }
+            description += &format!(
+                " To check a flaky test, give it alone with repeat N (at most {MAX_REPEAT}): it runs N times in a row, stopping at the call's time limit, and the tool says how many runs it made, how many passed and failed, the slowest, and what the first failure printed."
             );
             if !rust {
                 description += &format!(" It runs no Rust tests by name here: {NO_TEST_COMMAND}.");
             }
         }
         description += &format!(
-            " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {} minutes; only the runs after you finish count.{deps}",
-            RUN_TIMEOUT.as_secs() / 60
+            " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {}; only the runs after you finish count.{deps}",
+            crate::pulls::duration_words(self.timeout)
         );
         let mut properties = serde_json::Map::new();
         if !names.is_empty() {
@@ -755,7 +913,16 @@ impl Checks {
                     "items": { "type": "string", "maxLength": MAX_NAME },
                     "minItems": 1,
                     "maxItems": MAX_TESTS,
-                    "description": "Instead of name: the tests to run, each a Rust test's full name (module::tests::name) or a test file under tests/ (tests/NAME.rs, tests/NAME.test.cjs, tests/NAME.test.mjs)",
+                    "description": "Instead of name: the tests to run, each a Rust test's full name (module::tests::name, or TARGET::NAME) or a test file under tests/ (tests/NAME.rs, tests/NAME.test.cjs, tests/NAME.test.mjs)",
+                }),
+            );
+            properties.insert(
+                "repeat".to_owned(),
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_REPEAT,
+                    "description": "With one test in tests: how many times to run it in a row",
                 }),
             );
             if names.is_empty() {
@@ -776,7 +943,26 @@ impl Checks {
 
     /// What a call's `arguments` ask it to run, or why it refuses them, before anything runs.
     fn asked(&self, arguments: &Value) -> Result<Asked, String> {
-        let (name, tests) = (&arguments["name"], &arguments["tests"]);
+        // Nothing a call gives besides what the tool takes reaches a command.
+        if let Some(other) = arguments
+            .as_object()
+            .and_then(|given| given.keys().find(|key| !ARGUMENTS.contains(&key.as_str())))
+        {
+            return Err(format!(
+                "refused, nothing ran: the tool takes no argument {}; give a check's name{}",
+                shown(other),
+                if self.offers.named_tests {
+                    ", or tests to run (and repeat, with one test)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let (name, tests, repeat) = (
+            &arguments["name"],
+            &arguments["tests"],
+            &arguments["repeat"],
+        );
         if !tests.is_null() {
             if !name.is_null() {
                 return Err("refused, nothing ran: give a check's name or tests, not both".into());
@@ -787,7 +973,29 @@ impl Checks {
                     self.names().join(", ")
                 ));
             }
-            return self.tests_asked(tests).map(Asked::Tests);
+            let named = self.tests_asked(tests)?;
+            if repeat.is_null() {
+                return Ok(Asked::Tests(named));
+            }
+            let Some(times) = repeat.as_u64().filter(|n| (1..=MAX_REPEAT).contains(n)) else {
+                return Err(format!(
+                    "refused, nothing ran: repeat is how many times to run the test in a row, a \
+                     whole number from 1 to {MAX_REPEAT}"
+                ));
+            };
+            let [test] = <[Named; 1]>::try_from(named).map_err(|named| {
+                format!(
+                    "refused, nothing ran: repeat runs one test again and again, and this call \
+                     names {}",
+                    named.len()
+                )
+            })?;
+            return Ok(Asked::Loop { test, times });
+        }
+        if !repeat.is_null() {
+            return Err(
+                "refused, nothing ran: repeat goes with tests, naming the one test to run".into(),
+            );
         }
         if name.is_null() && self.offers.named_tests {
             return Err("refused, nothing ran: give a check's name, or tests to run".into());
@@ -826,8 +1034,8 @@ impl Checks {
             .offers
             .test_command
             .as_deref()
-            .and_then(TestCommand::parse)
-            .is_some();
+            .and_then(TestCommand::parse);
+        let by_target = rust.as_ref().is_some_and(TestCommand::by_target);
         let mut named = Vec::new();
         for item in items {
             let Some(item) = item.as_str() else {
@@ -835,13 +1043,23 @@ impl Checks {
                     "each test must be a name or a path, as text. {NAMING}"
                 )));
             };
-            let test = named_test(&self.dir, item)
+            let mut test = named_test(&self.dir, item)
                 .map_err(|why| refused(format!("{} {why}. {NAMING}", shown(item))))?;
-            if !rust && !matches!(test, Named::Node(_)) {
+            if rust.is_none() && !matches!(test, Named::Node(_)) {
                 return Err(refused(format!(
                     "{} is a Rust test, and the tool runs none here: {NO_TEST_COMMAND}.",
                     shown(item)
                 )));
+            }
+            if let Named::Rust(name) = &test
+                && by_target
+                && let Some((target, in_it)) = in_target(&self.dir, name)
+            {
+                test = Named::InTarget {
+                    name: name.clone(),
+                    target,
+                    test: in_it,
+                };
             }
             if !named.contains(&test) {
                 named.push(test);
@@ -891,6 +1109,7 @@ impl Checks {
         };
         // A call is one run, deps and all, counted as it starts, so a call cancelled later
         // still counts, for the task's next model runs too.
+        let timeout = self.timeout;
         let mut started = false;
         let runs_file = self.runs_file.as_deref();
         let mut count = |state: CheckProgress| {
@@ -909,7 +1128,7 @@ impl Checks {
                 self.slots.as_ref(),
                 &self.dir,
                 None,
-                RUN_TIMEOUT,
+                timeout,
                 &mut count,
             )
             .await;
@@ -939,6 +1158,7 @@ impl Checks {
                     &self.env,
                     rust.as_ref(),
                     named,
+                    timeout,
                     &mut count,
                 )
                 .await;
@@ -952,12 +1172,35 @@ impl Checks {
                     !ran.passed,
                 );
             }
+            // One test again and again: how many runs passed and failed, and the first failure.
+            Asked::Loop { test, times } => {
+                let ran = run_loop(
+                    self.slots.as_ref(),
+                    &self.dir,
+                    &self.env,
+                    rust.as_ref(),
+                    test,
+                    *times,
+                    timeout,
+                    &mut count,
+                )
+                .await;
+                return said(
+                    format!(
+                        "{first}{}; {} of {MAX_RUNS} runs left\n{}",
+                        ran.head(),
+                        MAX_RUNS - self.runs,
+                        ran.body()
+                    ),
+                    !ran.passed(),
+                );
+            }
             // As the runtime runs it after the model, from the commit the task started from.
             Asked::Changed => {
                 let r = crate::changed_tests::run(
                     &self.dir,
                     self.offers.start(),
-                    RUN_TIMEOUT,
+                    timeout,
                     &self.env,
                     &mut count,
                 )
@@ -971,7 +1214,7 @@ impl Checks {
                     name,
                     &self.checks[name],
                     &self.dir,
-                    RUN_TIMEOUT,
+                    timeout,
                     None,
                     None,
                     &mut count,
@@ -985,7 +1228,7 @@ impl Checks {
                     name,
                     &self.checks[name],
                     &self.dir,
-                    RUN_TIMEOUT,
+                    timeout,
                     &mut count,
                 )
                 .await
@@ -1005,9 +1248,12 @@ impl Checks {
 
 /// How the tests a call named went: what it says of each, in the order they were named, and
 /// what the runs that failed printed.
+#[derive(Default)]
 struct NamedRun {
     said: Vec<(String, String)>,
     passed: bool,
+    /// A test it names as `TARGET::NAME` isn't in its target's list, so none ran.
+    refused: bool,
     runs: usize,
     millis: u64,
     waited: Option<Duration>,
@@ -1015,6 +1261,25 @@ struct NamedRun {
 }
 
 impl NamedRun {
+    /// Counts run `result`, which waited `waited` for a check slot.
+    fn add(&mut self, result: &CheckResult, waited: Option<Duration>) {
+        self.runs += 1;
+        self.millis += result.millis;
+        if let Some(waited) = waited {
+            self.waited = Some(self.waited.unwrap_or_default() + waited);
+        }
+    }
+
+    /// How long its runs waited for check slots, as an answer says it.
+    fn waited_words(&self) -> String {
+        self.waited.map_or_else(String::new, |d| {
+            format!(
+                "; waited {:.1} s for a check slot on this machine",
+                d.as_secs_f64()
+            )
+        })
+    }
+
     /// Whether every test passed, in how many runs and how long, and how long they waited for
     /// check slots.
     fn head(&self) -> String {
@@ -1022,16 +1287,17 @@ impl NamedRun {
             1 => "1 run".to_owned(),
             n => format!("{n} runs"),
         };
-        let waited = self.waited.map_or_else(String::new, |d| {
-            format!(
-                "; waited {:.1} s for a check slot on this machine",
-                d.as_secs_f64()
-            )
-        });
+        let how = if self.passed {
+            "passed"
+        } else if self.refused {
+            "refused, none ran"
+        } else {
+            "failed"
+        };
         format!(
-            "{TESTS} {} ({runs}, {:.1} s){waited}",
-            if self.passed { "passed" } else { "failed" },
-            self.millis as f64 / 1000.0
+            "{TESTS} {how} ({runs}, {:.1} s){}",
+            self.millis as f64 / 1000.0,
+            self.waited_words()
         )
     }
 
@@ -1050,23 +1316,218 @@ impl NamedRun {
     }
 }
 
+/// Runs `argv` in the workspace `dir` with the environment variables `env`, in a slot of
+/// `slots`, until `deadline` (for a second at least), its progress going to `progress`: how it
+/// went, all it printed in order, and how long it waited for a check slot. No shell reads its
+/// words: each is an argument.
+async fn run_argv(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    argv: &[String],
+    deadline: std::time::Instant,
+    progress: &mut impl FnMut(CheckProgress),
+) -> (CheckResult, String, Option<Duration>) {
+    let command = argv.join(" ");
+    // All of its output as it came, in order: the end alone, which a check keeps, may
+    // have lost how a test went to what Cargo printed after it.
+    let (live, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+    let options = CheckOptions {
+        env: env.to_vec(),
+        live: Some(live),
+        program: Some(argv.to_vec()),
+        ..CheckOptions::default()
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let (result, waited) = crate::evidence::run_check_options(
+        slots,
+        TESTS,
+        &command,
+        dir,
+        left.max(Duration::from_secs(1)),
+        &options,
+        &mut *progress,
+    )
+    .await;
+    let mut output = String::new();
+    while let Ok(chunk) = chunks.try_recv() {
+        output += &chunk;
+    }
+    if output.is_empty() {
+        output.clone_from(&result.output);
+    }
+    (result, output, waited)
+}
+
+/// The tests of `target` its test harness lists, with the folder's test command `rust`, in
+/// `dir` with `env`, until `deadline`, the listing counted in `ran`; or why it couldn't list
+/// them, what it printed then going in `ran` too.
+#[allow(clippy::too_many_arguments)]
+async fn list_tests(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    rust: &TestCommand,
+    target: &Target,
+    deadline: std::time::Instant,
+    progress: &mut impl FnMut(CheckProgress),
+    ran: &mut NamedRun,
+) -> Result<BTreeSet<String>, String> {
+    let argv = rust.list(target);
+    let (result, output, waited) = run_argv(slots, dir, env, &argv, deadline, progress).await;
+    ran.add(&result, waited);
+    if result.passed {
+        return Ok(listed_names(&output));
+    }
+    ran.failed_runs
+        .push(format!("$ {}\n{}", argv.join(" "), why_it_failed(&output)));
+    Err(match result.exit_code {
+        Some(_) => format!("listing the tests of {} failed", target_words(target)),
+        None => format!(
+            "listing the tests of {} didn't finish: {}",
+            target_words(target),
+            crate::runs::one_line(&result.output)
+        ),
+    })
+}
+
+/// The target and the name its test harness lists of each test of `named` named as
+/// `TARGET::NAME` ([`Named::InTarget`]), by its place in `named` (None for the others): each
+/// target's tests are listed first ([`list_tests`]), the listings counted in `ran`, and a name
+/// runs only if its target lists it ([`find_listed`]). A name a test target doesn't list may be
+/// a unit test's full name as the test harness prints it (`ui::tests::name` beside a
+/// tests/ui.rs), which runs if the library lists it, before the test target's name that is the
+/// same once its `tests` modules are left out. Otherwise none of `named` runs, and this says
+/// why, for each test: its listing failed, or it is refused, as its target doesn't list it.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_in_targets(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    rust: Option<&TestCommand>,
+    named: &[Named],
+    deadline: std::time::Instant,
+    progress: &mut impl FnMut(CheckProgress),
+    ran: &mut NamedRun,
+) -> Result<Vec<Option<(Target, String)>>, Vec<String>> {
+    let mut lists: BTreeMap<Target, Result<BTreeSet<String>, String>> = BTreeMap::new();
+    let mut found = vec![None; named.len()];
+    let mut why: Vec<Option<String>> = vec![None; named.len()];
+    for (i, test) in named.iter().enumerate() {
+        // Once one can't run, none does: no more targets are listed.
+        if why.iter().any(Option::is_some) {
+            break;
+        }
+        let Named::InTarget { name, target, test } = test else {
+            continue;
+        };
+        let Some(rust) = rust else {
+            why[i] = Some(format!("didn't run: {NO_TEST_COMMAND}"));
+            continue;
+        };
+        // Where to look, for which name, and whether it may leave out `tests` modules
+        // ([`find_listed`]). A unit test's full name the library lists goes before a test
+        // target's name that matches only without them: `ui::tests::name` is the library's.
+        let in_test_target = matches!(target, Target::Test(_));
+        let mut tried = vec![(target.clone(), test.as_str(), !in_test_target)];
+        if in_test_target {
+            if dir.join("src").join("lib.rs").is_file() {
+                tried.push((Target::Lib, name.as_str(), false));
+            }
+            tried.push((target.clone(), test.as_str(), true));
+        }
+        let mut result = None;
+        for (in_target, asked, loose) in &tried {
+            if !lists.contains_key(in_target) {
+                let listed =
+                    list_tests(slots, dir, env, rust, in_target, deadline, progress, ran).await;
+                lists.insert(in_target.clone(), listed);
+            }
+            match &lists[in_target] {
+                Ok(list) => {
+                    let listed = if *loose {
+                        find_listed(list, asked)
+                    } else {
+                        list.get(*asked).map(String::as_str)
+                    };
+                    if let Some(listed) = listed {
+                        result = Some(Ok((in_target.clone(), listed.to_owned())));
+                        break;
+                    }
+                }
+                Err(error) if in_target == target => {
+                    result = Some(Err(format!("didn't run: {error}")));
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        match result {
+            Some(Ok(at)) => found[i] = Some(at),
+            Some(Err(error)) => why[i] = Some(error),
+            None => {
+                let count = lists
+                    .get(target)
+                    .and_then(|list| list.as_ref().ok())
+                    .map_or(0, BTreeSet::len);
+                why[i] = Some(format!(
+                    "refused: {} lists no test of this name (it lists {count})",
+                    target_words(target)
+                ));
+                ran.refused = true;
+            }
+        }
+    }
+    if why.iter().all(Option::is_none) {
+        return Ok(found);
+    }
+    Err(why
+        .into_iter()
+        .map(|why| {
+            why.unwrap_or_else(|| {
+                "didn't run: the call names a test that can't run, so none did".to_owned()
+            })
+        })
+        .collect())
+}
+
 /// Runs the tests `named` in the workspace `dir`, with the environment variables `env`, each
-/// run in a slot of `slots` and all of them in at most [`RUN_TIMEOUT`], their progress going
-/// to `progress`: the Rust tests by name in one run of the folder's test command `rust`, each
-/// by its exact name, each integration test file as its target with that command, and each
-/// Node.js test file with `node --test`. No shell reads a name: each is an argument.
+/// run in a slot of `slots` and all of them in at most `timeout`, their progress going to
+/// `progress`: the Rust tests by name in one run of the folder's test command `rust`, each
+/// by its exact name, those named as `TARGET::NAME` once their targets list them, in one run of
+/// each target, each integration test file as its target with that command, and each Node.js
+/// test file with `node --test`. No shell reads a name: each is an argument.
+#[allow(clippy::too_many_arguments)]
 async fn run_named(
     slots: Result<&CheckSlots, &anyhow::Error>,
     dir: &Path,
     env: &[(String, String)],
     rust: Option<&TestCommand>,
     named: &[Named],
+    timeout: Duration,
     progress: &mut impl FnMut(CheckProgress),
 ) -> NamedRun {
-    let deadline = std::time::Instant::now() + RUN_TIMEOUT;
-    // Each run: what it runs, the tests it runs (by their place in `named`), and whether it
-    // names them, so its output says how each went.
-    let mut runs: Vec<(Vec<String>, Vec<usize>, bool)> = Vec::new();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut ran = NamedRun::default();
+    let resolved = match resolve_in_targets(
+        slots, dir, env, rust, named, deadline, progress, &mut ran,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(said) => {
+            ran.said = named
+                .iter()
+                .map(|test| test.text().to_owned())
+                .zip(said)
+                .collect();
+            return ran;
+        }
+    };
+    // Each run: what it runs, and the tests it runs, by their place in `named`, each with the
+    // name its output says how it went by (none: the run's own result says).
+    type Tests = Vec<(usize, Option<String>)>;
+    let mut runs: Vec<(Vec<String>, Tests)> = Vec::new();
     let by_name: Vec<usize> = (0..named.len())
         .filter(|&i| matches!(named[i], Named::Rust(_)))
         .collect();
@@ -1074,90 +1535,74 @@ async fn run_named(
         && !by_name.is_empty()
     {
         let argv = rust.exact(by_name.iter().map(|&i| named[i].text()));
-        runs.push((argv, by_name, true));
+        let tests = by_name
+            .iter()
+            .map(|&i| (i, Some(named[i].text().to_owned())))
+            .collect();
+        runs.push((argv, tests));
+    }
+    let mut in_targets: BTreeMap<&Target, Vec<(usize, &str)>> = BTreeMap::new();
+    for (i, at) in resolved.iter().enumerate() {
+        if let Some((target, name)) = at {
+            in_targets.entry(target).or_default().push((i, name));
+        }
+    }
+    if let Some(rust) = rust {
+        for (target, tests) in &in_targets {
+            let argv = rust.in_target(target, tests.iter().map(|(_, name)| *name));
+            let tests = tests
+                .iter()
+                .map(|(i, name)| (*i, Some((*name).to_owned())))
+                .collect();
+            runs.push((argv, tests));
+        }
     }
     for (i, test) in named.iter().enumerate() {
         match (test, rust) {
             (Named::Target { target, .. }, Some(rust)) => {
-                runs.push((rust.target(target), vec![i], false));
+                runs.push((rust.target(target), vec![(i, None)]));
             }
             (Named::Node(path), _) => {
                 let argv = ["node", "--test", path].map(str::to_owned).to_vec();
-                runs.push((argv, vec![i], false));
+                runs.push((argv, vec![(i, None)]));
             }
             _ => {}
         }
     }
     let mut said = vec![String::from("didn't run"); named.len()];
-    let mut ran = NamedRun {
-        said: Vec::new(),
-        passed: false,
-        runs: 0,
-        millis: 0,
-        waited: None,
-        failed_runs: Vec::new(),
-    };
     let mut stopped: Option<String> = None;
-    for (argv, tests, by_name) in &runs {
+    for (argv, tests) in &runs {
         if let Some(why) = &stopped {
-            for &i in tests {
-                said[i] = format!("didn't run: {why}");
+            for (i, _) in tests {
+                said[*i] = format!("didn't run: {why}");
             }
             continue;
         }
-        let command = argv.join(" ");
-        // All of its output as it came, in order: the end alone, which a check keeps, may
-        // have lost how a test went to what Cargo printed after it.
-        let (live, mut chunks) = tokio::sync::mpsc::unbounded_channel();
-        let options = CheckOptions {
-            env: env.to_vec(),
-            live: Some(live),
-            program: Some(argv.clone()),
-            ..CheckOptions::default()
-        };
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let (result, waited) = crate::evidence::run_check_options(
-            slots,
-            TESTS,
-            &command,
-            dir,
-            left.max(Duration::from_secs(1)),
-            &options,
-            &mut *progress,
-        )
-        .await;
-        let mut output = String::new();
-        while let Ok(chunk) = chunks.try_recv() {
-            output += &chunk;
-        }
-        if output.is_empty() {
-            output.clone_from(&result.output);
-        }
-        ran.runs += 1;
-        ran.millis += result.millis;
-        if let Some(waited) = waited {
-            ran.waited = Some(ran.waited.unwrap_or_default() + waited);
-        }
+        let (result, output, waited) = run_argv(slots, dir, env, argv, deadline, progress).await;
+        ran.add(&result, waited);
         let outcomes = match rust {
-            Some(rust) if *by_name => rust.outcomes(&output),
+            Some(rust) if tests.iter().any(|(_, key)| key.is_some()) => rust.outcomes(&output),
             _ => BTreeMap::new(),
         };
-        for &i in tests {
-            said[i] = match (result.exit_code, outcomes.get(named[i].text())) {
+        for (i, key) in tests {
+            said[*i] = match (
+                result.exit_code,
+                key.as_deref().map(|key| outcomes.get(key)),
+            ) {
                 (None, _) => format!("no result: {}", crate::runs::one_line(&result.output)),
-                (_, Some(Outcome::Passed)) => "passed".to_owned(),
-                (_, Some(Outcome::Failed)) => "failed".to_owned(),
-                (_, Some(Outcome::Ignored)) => "ignored, so not run".to_owned(),
-                (_, None) if !by_name => if result.passed { "passed" } else { "failed" }.to_owned(),
-                (_, None) if result.passed || !outcomes.is_empty() => {
+                (_, None) => if result.passed { "passed" } else { "failed" }.to_owned(),
+                (_, Some(Some(Outcome::Passed))) => "passed".to_owned(),
+                (_, Some(Some(Outcome::Failed))) => "failed".to_owned(),
+                (_, Some(Some(Outcome::Ignored))) => "ignored, so not run".to_owned(),
+                (_, Some(None)) if result.passed || !outcomes.is_empty() => {
                     "not found: no test has this name".to_owned()
                 }
-                (_, None) => "didn't run: its run failed before it ran tests".to_owned(),
+                (_, Some(None)) => "didn't run: its run failed before it ran tests".to_owned(),
             };
         }
         if !result.passed {
             ran.failed_runs
-                .push(format!("$ {command}\n{}", why_it_failed(&output)));
+                .push(format!("$ {}\n{}", argv.join(" "), why_it_failed(&output)));
         }
         stopped = result.stop_reason();
     }
@@ -1168,6 +1613,203 @@ async fn run_named(
         .zip(said)
         .collect();
     ran
+}
+
+/// How a call that runs one test again and again went ([`run_loop`]).
+struct LoopRun {
+    /// The test as the model named it.
+    test: String,
+    /// How many runs the call asked for.
+    asked: u64,
+    /// The runs that ran the test, and of them those that passed and those that failed.
+    made: u64,
+    passes: u64,
+    failures: u64,
+    /// The slowest run that ran the test: how long it took, in milliseconds, and which it was.
+    slowest: Option<(u64, u64)>,
+    /// Why it stopped before it made the runs asked for.
+    stopped: Option<String>,
+    /// Which run failed first, and what it printed.
+    first_failure: Option<(u64, String)>,
+    /// All its runs, the listing of the test's target with them, and what a failed listing
+    /// printed.
+    ran: NamedRun,
+}
+
+impl LoopRun {
+    /// Whether it made every run asked for, and each passed.
+    fn passed(&self) -> bool {
+        self.made == self.asked && self.failures == 0
+    }
+
+    /// Whether the loop passed, failed or stopped, its counts, its slowest run, and how long it
+    /// took and waited for check slots.
+    fn head(&self) -> String {
+        let how = if self.passed() {
+            "passed"
+        } else if self.failures > 0 {
+            "failed"
+        } else {
+            "stopped"
+        };
+        let slowest = self.slowest.map_or_else(String::new, |(millis, run)| {
+            format!(", the slowest {:.1} s (run {run})", millis as f64 / 1000.0)
+        });
+        format!(
+            "loop of `{}` {how}: {} of {} runs, {} passed, {} failed{slowest} ({:.1} s in all){}",
+            self.test,
+            self.made,
+            self.asked,
+            self.passes,
+            self.failures,
+            self.ran.millis as f64 / 1000.0,
+            self.ran.waited_words()
+        )
+    }
+
+    /// Why it stopped early, and what its first failure printed, or a failed listing.
+    fn body(&self) -> String {
+        let mut text = String::new();
+        if let Some(why) = &self.stopped {
+            text += &format!("- stopped after {} runs: {why}\n", self.made);
+        }
+        if let Some((run, output)) = &self.first_failure {
+            text += &format!("\nThe first failure, run {run}:\n{output}");
+        } else if !self.ran.failed_runs.is_empty() {
+            text += "\n";
+            text += &crate::evidence::tail(&self.ran.failed_runs.join("\n\n"), RUNS_KEPT);
+        }
+        text
+    }
+}
+
+/// Runs the test `test` up to `times` times in a row in the workspace `dir`, as [`run_named`]
+/// runs it, with the environment variables `env`, each run in a slot of `slots` and all of them
+/// in at most `timeout`, their progress going to `progress`. A test named as `TARGET::NAME`
+/// runs only once its target lists it. It stops early when the time is up, a run doesn't
+/// finish, the test doesn't run (no test has its name, or it is ignored), or the machine can't
+/// go on (its disk is full).
+#[allow(clippy::too_many_arguments)]
+async fn run_loop(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    rust: Option<&TestCommand>,
+    test: &Named,
+    times: u64,
+    timeout: Duration,
+    progress: &mut impl FnMut(CheckProgress),
+) -> LoopRun {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut run = LoopRun {
+        test: test.text().to_owned(),
+        asked: times,
+        made: 0,
+        passes: 0,
+        failures: 0,
+        slowest: None,
+        stopped: None,
+        first_failure: None,
+        ran: NamedRun::default(),
+    };
+    let named = std::slice::from_ref(test);
+    let resolved = match resolve_in_targets(
+        slots,
+        dir,
+        env,
+        rust,
+        named,
+        deadline,
+        progress,
+        &mut run.ran,
+    )
+    .await
+    {
+        Ok(mut resolved) => resolved.pop().flatten(),
+        Err(mut said) => {
+            run.stopped = said.pop();
+            return run;
+        }
+    };
+    // What each run runs, and the name its output says how the test went by (none: the run's
+    // own result says).
+    let (argv, key) = match (test, rust, resolved) {
+        (_, Some(rust), Some((target, name))) => {
+            (rust.in_target(&target, [name.as_str()]), Some(name))
+        }
+        (Named::Rust(name), Some(rust), _) => (rust.exact([name.as_str()]), Some(name.clone())),
+        (Named::Target { target, .. }, Some(rust), _) => (rust.target(target), None),
+        (Named::Node(path), _, _) => (["node", "--test", path].map(str::to_owned).to_vec(), None),
+        _ => {
+            run.stopped = Some(format!("didn't run: {NO_TEST_COMMAND}"));
+            return run;
+        }
+    };
+    let limit = crate::pulls::duration_words(timeout);
+    for k in 1..=times {
+        if std::time::Instant::now() >= deadline {
+            run.stopped = Some(format!("the call's time limit of {limit} ran out"));
+            break;
+        }
+        let (result, output, waited) = run_argv(slots, dir, env, &argv, deadline, progress).await;
+        run.ran.add(&result, waited);
+        if result.exit_code.is_none() {
+            run.stopped = Some(if result.output.trim().starts_with("timed out after ") {
+                format!(
+                    "the call's time limit of {limit} ran out during run {k}, which isn't counted"
+                )
+            } else {
+                format!(
+                    "run {k} didn't finish: {}",
+                    crate::runs::one_line(&result.output)
+                )
+            });
+            break;
+        }
+        // None: the run failed before it ran the test.
+        let outcome = match (&key, rust) {
+            (Some(key), Some(rust)) => {
+                let outcomes = rust.outcomes(&output);
+                match outcomes.get(key) {
+                    Some(outcome) => Some(*outcome),
+                    None if result.passed || !outcomes.is_empty() => {
+                        run.stopped = Some(format!("run {k} found no test of this name"));
+                        break;
+                    }
+                    None => None,
+                }
+            }
+            _ if result.passed => Some(Outcome::Passed),
+            _ => Some(Outcome::Failed),
+        };
+        match outcome {
+            Some(Outcome::Passed) => run.passes += 1,
+            Some(Outcome::Ignored) => {
+                run.stopped = Some("the test is ignored, so it doesn't run".to_owned());
+                break;
+            }
+            Some(Outcome::Failed) | None => {
+                run.failures += 1;
+                if run.first_failure.is_none() {
+                    let shown = format!("$ {}\n{}", argv.join(" "), why_it_failed(&output));
+                    run.first_failure = Some((k, shown));
+                }
+            }
+        }
+        run.made += 1;
+        if run.slowest.is_none_or(|(millis, _)| result.millis > millis) {
+            run.slowest = Some((result.millis, k));
+        }
+        if outcome.is_none() {
+            run.stopped = Some(format!("run {k} failed before it ran the test"));
+            break;
+        }
+        if let Some(why) = result.stop_reason() {
+            run.stopped = Some(why);
+            break;
+        }
+    }
+    run
 }
 
 /// What the answer shows of a failed test run's `output` (all of it, in order): the failures
@@ -1229,13 +1871,15 @@ fn output_of(r: &CheckResult) -> String {
 /// (`proofkin task-checks`), and what `offers` says besides. In a step checked with `deps`,
 /// `deps` is what the workspace's manifests were when it last ran ([`Checks::with_deps`]).
 /// With `runs_file`, its runs count with those of the task's earlier model runs
-/// ([`TaskRuns`]).
+/// ([`TaskRuns`]). With `run_timeout`, a call's runs take at most that, if it is shorter than
+/// [`RUN_TIMEOUT`] ([`Checks::with_run_timeout`]).
 pub async fn serve(
     dir: PathBuf,
     checks: BTreeMap<String, String>,
     deps: Option<String>,
     offers: Offers,
     runs_file: Option<PathBuf>,
+    run_timeout: Option<Duration>,
 ) -> Result<()> {
     let mut server = Checks::new(dir, checks).with_offers(offers);
     if let Some(manifests) = deps {
@@ -1243,6 +1887,9 @@ pub async fn serve(
     }
     if let Some(path) = runs_file {
         server = server.counting_in(path);
+    }
+    if let Some(limit) = run_timeout {
+        server = server.with_run_timeout(limit);
     }
     serve_on(tokio::io::stdin(), tokio::io::stdout(), server).await
 }

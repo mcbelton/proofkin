@@ -184,6 +184,10 @@ enum Command {
         /// The file the task's runs are counted in, with those of its earlier model runs.
         #[arg(long)]
         runs_file: Option<PathBuf>,
+        /// The longest a call's runs may take, in seconds, when it is shorter than the
+        /// runtime's 30 minutes. Workers don't set it; tests do.
+        #[arg(long, value_name = "SECONDS", hide = true)]
+        run_timeout: Option<u64>,
     },
     /// Sign agent profiles in/out of Copilot, Claude and Codex (each profile has its own accounts).
     #[command(subcommand)]
@@ -957,9 +961,11 @@ async fn main() -> Result<ExitCode> {
             deps,
             offers,
             runs_file,
+            run_timeout,
         }) => {
             let checks = proofkin::shares::parse_checks(&checks)?;
-            proofkin::checks_mcp::serve(dir, checks, deps, offers, runs_file).await
+            let run_timeout = run_timeout.map(std::time::Duration::from_secs);
+            proofkin::checks_mcp::serve(dir, checks, deps, offers, runs_file, run_timeout).await
         }
         None => return run_agent(cli.run).await,
     }?;
