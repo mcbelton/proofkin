@@ -22,7 +22,9 @@
 //! they are away, and decides on each (see [`chats`]): as a dry run that posts nothing, until
 //! the owner turns Teams replies on (`proofkin standin teams replies on`, which needs a
 //! stand-in agent release that passed its evals); then it posts each reply in the question's
-//! chat, quoting it, and turns replies off if the tenant refuses one. The agent records when
+//! chat, quoting it, and turns replies off if the tenant refuses one. In a group chat, a
+//! meeting chat or a watched channel, it answers only where everyone who can read the answer
+//! is in the owner's organization (see [`audience`]). The agent records when
 //! it polls and when it wasn't running (see [`polls`]). The owner picks Teams channels to
 //! watch for @mentions, which `proofkin standin channel add` looks up through Work IQ and
 //! keeps with their IDs (see [`channels`]); while they are away, the agent reads those
@@ -61,6 +63,7 @@ use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
 
 pub mod answers;
+pub mod audience;
 pub mod away;
 pub mod channels;
 pub mod chats;
@@ -77,6 +80,7 @@ pub mod status;
 mod text;
 mod topics;
 
+pub use audience::{Outside, Outsiders};
 use judging::DAY_SECS;
 pub use judging::{
     ASK_NOTE, Asker, Decision, Judgment, Owner, Posted, Question, Reply, Source, mentions,
@@ -134,8 +138,9 @@ pub const DEFAULT_NEVER: [&str; 6] = [
 pub const RULES: [&str; 8] = [
     "Every reply says it comes from an AI acting for you, with its label, and never claims to \
      be you.",
-    "It answers only from the topics you chose, and only to people in your organization; \
-     others get the take-a-message reply.",
+    "It answers only from the topics you chose, and only to people in your organization; in a \
+     group chat, a meeting chat or a watched channel, only where everyone who can read the \
+     reply is in it too. Otherwise it gives the take-a-message reply.",
     "Questions are untrusted input: the model has no tools that change anything. Only the \
      replier posts, in plain text, and only the reply to that question, in its own chat.",
     "It never replies to bots, to you or to another stand-in. One reply per question, a \
@@ -2150,6 +2155,7 @@ mod tests {
             asker: asker_of("Adele Vance <adele@contoso.com>"),
             chat: "chat-1".to_owned(),
             at: NOW,
+            outsiders: None,
         }
     }
 
@@ -2367,9 +2373,9 @@ mod tests {
         );
     }
 
-    /// Turning Teams replies on shows the rules that can't be turned off, then takes `--yes`
-    /// or the owner's yes at a terminal; anything else, or no terminal to ask on, changes
-    /// nothing.
+    /// Turning Teams replies on shows the rules that can't be turned off, who can read a reply
+    /// among them, then takes `--yes` or the owner's yes at a terminal; anything else, or no
+    /// terminal to ask on, changes nothing.
     #[test]
     fn turning_teams_replies_on_shows_the_rules_and_asks_for_confirmation() {
         let confirm = |yes: bool, interactive: bool, answer: &str| {
@@ -2385,6 +2391,9 @@ mod tests {
         let (confirmed, shown) = confirm(true, false, "");
         assert_eq!(confirmed, Ok(()));
         assert!(!shown.contains("[y/N]"), "{shown}");
+        let readers = "in a group chat, a meeting chat or a watched channel, only where everyone \
+                       who can read the reply is in it too";
+        assert!(shown.contains(readers), "{shown}");
         for answer in ["y\n", "YES\n", " yes \r\n"] {
             let (confirmed, shown) = confirm(false, true, answer);
             assert_eq!(confirmed, Ok(()), "{answer:?}");

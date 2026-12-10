@@ -19,8 +19,10 @@ const standinState = {
   // last answered.
   queue: null, log: null, logShown: 20, digest: null,
   // Where it listens: the listed chats, teams and channels as the tab edits them until they
-  // are saved, and what the last search found ({ what, items, channels: team ID → channels }).
-  listening: null, found: null,
+  // are saved, and what the last search found ({ what, items, channels: team ID → channels });
+  // and why questions get only take-a-message replies in each channel listed since the dialog
+  // opened, by its team's and its own IDs (see standinReadersKey).
+  listening: null, found: null, readers: {},
   // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
   // (null while it lists them), that request, and why it failed.
   choices: null, choosing: null, choicesError: null,
@@ -221,6 +223,7 @@ async function openStandin(tab, opener) {
   $("#standin-find-text").value = "";
   $("#standin-find-status").textContent = "";
   standinState.found = null;
+  standinState.readers = {};
   renderStandinFound();
   renderStandinTopics();
   renderStandinNever();
@@ -868,6 +871,18 @@ function standinPlaceKind(kind, place) {
   return `Channel of the team ${place.team}, not looked up yet: it listens there once proofkin standin channel add looks it up`;
 }
 
+/// The key of a looked-up channel `place` in standinState.readers: its team's and its own IDs.
+function standinReadersKey(place) {
+  return `${place.team_id ?? ""} ${place.channel_id ?? ""}`.toLowerCase();
+}
+
+/// Why questions get only take-a-message replies in the channel `place`, as the server said
+/// when it listed the channel, in a note; none when it didn't say so.
+function standinReadersNote(place) {
+  const why = standinState.readers[standinReadersKey(place)];
+  return why ? el("p", { class: "small warn-text standin-readers", text: why }) : null;
+}
+
 /// Whether a place of `kind` like `place` is in the list: the same ID (a channel's and its
 /// team's), or a channel not looked up by its names, whatever their case.
 function standinListed(kind, place) {
@@ -928,6 +943,7 @@ function standinListenedEntry(kind, place) {
   return el("li", { class: "standin-entry", "data-kind": kind },
     el("div", { class: "standin-entry-head", text: name }),
     el("p", { class: "muted small", text: standinPlaceKind(kind, place) }),
+    kind === "channels" ? standinReadersNote(place) : null,
     el("div", { class: "standin-listen" },
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
@@ -1021,7 +1037,8 @@ function standinFoundTeam(team) {
     };
     return el("li", { class: "standin-found-channel" },
       el("span", { class: "standin-grow", text: channel.channel }),
-      standinAddButton("channels", found, standinPlaceName("channels", found)));
+      standinAddButton("channels", found, standinPlaceName("channels", found)),
+      standinReadersNote(found));
   });
   return el("li", { class: "standin-entry standin-found", "data-id": team.id },
     el("div", { class: "standin-entry-head", text: name }),
@@ -1083,6 +1100,9 @@ async function standinTeamChannels(team, button) {
   }
   if (standinState.found !== found) return;
   found.channels[team.id] = answer.channels;
+  for (const channel of answer.channels) {
+    standinState.readers[standinReadersKey(channel)] = channel.take_messages_only ?? null;
+  }
   renderStandinFound();
   refocus();
   const n = answer.channels.length;

@@ -457,6 +457,7 @@ mod tests {
             },
             chat: ONE.to_owned(),
             at: 0,
+            outsiders: None,
         }
     }
 }

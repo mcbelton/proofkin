@@ -754,6 +754,7 @@ mod tests {
             },
             chat: "19:chat@thread.v2".to_owned(),
             at: now - age,
+            outsiders: None,
         }
     }
 

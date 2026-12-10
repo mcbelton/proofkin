@@ -11,6 +11,12 @@
 //! characters, cut to [`channels::MAX_NAME_CHARS`]) and a chat's kind are kept, an item whose
 //! ID isn't a Teams ID is left out, and nothing is saved: the owner saves what they pick with
 //! the listening settings.
+//!
+//! Each channel listed, and each `proofkin standin channel add` looks up, also says whether
+//! people outside the owner's organization can read it, or may ([`outsiders`]), as the
+//! stand-in checks it before answering there (see [`audience::channel`]; a team's channels
+//! listed are checked together, see [`audience::channels`]): if so, questions there get only
+//! take-a-message replies ([`take_messages_only`]).
 
 use std::collections::HashSet;
 
@@ -18,11 +24,13 @@ use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::audience::{self, Outside, Outsiders};
 use super::channels::{
     self, Channel, JOINED_TEAMS, channel_id_ok, channels_of, list, pages, same_id, team_id_ok,
 };
 use super::chats::{MAX_PAGES, str_of};
 use super::listening::{ChatType, chat_id_ok, not_a_team_id};
+use crate::profile::Profile;
 use crate::workiq::client::Client;
 
 /// The owner's chats, each with its members, which name a chat without a topic.
@@ -152,10 +160,64 @@ pub async fn teams(client: &Client, search: &str) -> Result<Found<FoundTeam>> {
     Ok(Found { items, more })
 }
 
+/// A channel of a team of the owner's, as the stand-in watches it, and why people outside the
+/// owner's organization can read it, or may (see [`outsiders`]): none when only people in it
+/// can.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundChannel {
+    pub channel: Channel,
+    pub outside: Option<Outside>,
+}
+
+/// Why people outside the organization of `profile`'s owner can read the channel `channel` of
+/// the team `team` (their IDs), or may, read through `client` on the stand-in's own daily Work
+/// IQ budget as the stand-in reads it before answering there (see [`audience::channel`]); none
+/// when everyone who can is in it. Without the owner's tenant, or when a read fails, they may.
+pub async fn outsiders(
+    client: &Client,
+    profile: &Profile,
+    team: &str,
+    channel: &str,
+) -> Option<Outside> {
+    let Some(tenant) = audience::tenant(profile) else {
+        return Some(Outside::Unknown);
+    };
+    audience::channel(client, team, channel, &tenant).await
+}
+
+/// [`outsiders`] for each of the channels `channels` of the team `team`, read together (see
+/// [`audience::channels`]): listing a team costs a few calls, not a few for each channel.
+async fn outsiders_of(
+    client: &Client,
+    profile: &Profile,
+    team: &str,
+    channels: &[&str],
+) -> Vec<Option<Outside>> {
+    let Some(tenant) = audience::tenant(profile) else {
+        return vec![Some(Outside::Unknown); channels.len()];
+    };
+    audience::channels(client, team, channels, &tenant).await
+}
+
+/// What `proofkin standin channel add` and the Where it listens tab say of a channel that
+/// people outside the owner's organization can read, or may, for the reason `why`.
+pub fn take_messages_only(why: Outside) -> String {
+    format!(
+        "Questions there get only take-a-message replies: {}.",
+        Outsiders::Channel(why).describe()
+    )
+}
+
 /// The channels the search `search` keeps of the team whose ID is `team`, through `client`,
-/// as the stand-in watches them: with the team's and the channel's names and IDs. Refuses a
-/// team the owner isn't a member of.
-pub async fn channels(client: &Client, team: &str, search: &str) -> Result<Found<Channel>> {
+/// as the stand-in watches them: with the team's and the channel's names and IDs, and whether
+/// people outside the organization of `profile`'s owner can read each (see [`outsiders`]),
+/// read for them all together. Refuses a team the owner isn't a member of.
+pub async fn channels(
+    client: &Client,
+    profile: &Profile,
+    team: &str,
+    search: &str,
+) -> Result<Found<FoundChannel>> {
     let team = team.trim();
     if !team_id_ok(team) {
         return Err(not_a_team_id(team));
@@ -168,15 +230,24 @@ pub async fn channels(client: &Client, team: &str, search: &str) -> Result<Found
     let what = format!("the channels of the team \"{}\"", found.name);
     let path = channels_of(&found.id);
     let (listed, more) = list(client, &path, &what, channel_id_ok).await?;
-    let items = listed
+    let listed: Vec<_> = listed
         .into_iter()
         .filter(|channel| kept(search, &channel.name, &channel.id))
-        .map(|channel| Channel {
-            team: found.name.clone(),
-            team_id: Some(found.id.clone()),
-            channel: channel.name,
-            channel_id: Some(channel.id),
-            ..Channel::default()
+        .collect();
+    let ids: Vec<&str> = listed.iter().map(|channel| channel.id.as_str()).collect();
+    let outside = outsiders_of(client, profile, &found.id, &ids).await;
+    let items = listed
+        .into_iter()
+        .zip(outside)
+        .map(|(channel, outside)| FoundChannel {
+            channel: Channel {
+                team: found.name.clone(),
+                team_id: Some(found.id.clone()),
+                channel: channel.name,
+                channel_id: Some(channel.id),
+                ..Channel::default()
+            },
+            outside,
         })
         .collect();
     Ok(Found { items, more })

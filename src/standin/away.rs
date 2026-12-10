@@ -863,6 +863,7 @@ mod tests {
             asker: parse_asker("Adele Vance <adele@contoso.com>").unwrap(),
             chat: "chat".to_owned(),
             at: at as u64,
+            outsiders: None,
         }
     }
 

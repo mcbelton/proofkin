@@ -342,6 +342,7 @@ impl StandIn {
             asker,
             chat: "ask".to_owned(),
             at: crate::runs::unix_now(),
+            outsiders: None,
         };
         let owner = Owner::of(profile);
         let judged = on_and_away.judge(&owner, &question, &[], &profile.knowledge());

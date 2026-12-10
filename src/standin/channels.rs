@@ -54,8 +54,8 @@ const MAX_ID_CHARS: usize = 200;
 pub const READ_WHILE_AWAY: &str = "the agent reads those looked up while you are away";
 /// The longest delta or next link kept, in characters.
 const MAX_LINK_CHARS: usize = 4096;
-/// The most threads whose replies one `fetch` asks for.
-const MAX_BATCH: usize = 20;
+/// The most threads whose replies one `fetch` asks for, or collections it reads.
+pub(super) const MAX_BATCH: usize = 20;
 /// Microsoft Graph's `create_entity` tool, which posts a reply in a thread.
 const CREATE_TOOL: &str = "create_entity";
 
@@ -249,8 +249,9 @@ struct Read {
     cut: bool,
 }
 
-/// Why reading a channel stopped: the whole poll is skipped, or only this channel.
-enum Stop {
+/// Why reading a channel stopped: the whole poll is skipped, or only this channel (or, for
+/// who can read it, only this chat or channel: see [`super::audience`]).
+pub(super) enum Stop {
     Poll(Skip),
     Channel(Failure),
 }
@@ -258,7 +259,7 @@ enum Stop {
 impl Stop {
     /// Whether `skip` stops the poll: what stops every call (sign-in, consent, billing,
     /// throttling, the budget, Work IQ unreachable, HTTP 429 or 5xx), else the channel only.
-    fn of(skip: Skip) -> Self {
+    pub(super) fn of(skip: Skip) -> Self {
         match skip.why {
             Failure::Policy
             | Failure::Unreadable

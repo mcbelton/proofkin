@@ -4,12 +4,12 @@
 //!
 //! While the stand-in is on and the owner away (see [`away`]), or, while they aren't, where
 //! they set it to answer always (see [`super::listening`]), the agent fetches the owner's
-//! chats with their last message previews ([`CHATS`]) through Work IQ: every 2 minutes during
-//! the owner's working hours and every 15 minutes outside them, on the stand-in's own daily
-//! Work IQ budget. The chats where the stand-in listens now (never one set to off, and one
-//! that answers only while the owner is away only while they are) and whose preview is newer
-//! than the stand-in's checkpoint for that chat (the start of the away period at first) are
-//! the candidates; their messages are
+//! chats with their last message previews and their members ([`CHATS`]) through Work IQ: every
+//! 2 minutes during the owner's working hours and every 15 minutes outside them, on the
+//! stand-in's own daily Work IQ budget. The chats where the stand-in listens now (never one
+//! set to off, and one that answers only while the owner is away only while they are) and
+//! whose preview is newer than the stand-in's checkpoint for that chat (the start of the away
+//! period at first) are the candidates; their messages are
 //! fetched in one batched `fetch`, without `$select`, `$top` or a date filter, and filtered
 //! here. A poll follows `@odata.nextLink` for at most [`MAX_PAGES`] fetches, backs off on
 //! errors and HTTP 429, and pauses until midnight in the owner's time zone when the budget is
@@ -50,9 +50,19 @@
 //! the watched channels and the channels of the listed teams (their list read once a day), and
 //! no other: a new message or thread reply there that it hears is a question, decided the
 //! same way, within the same limits, and its reply posted in its thread.
+//!
+//! Before a question in a group or meeting chat or a channel is decided, the watcher checks
+//! who can read a reply there (see [`super::audience`]): a chat's members, which come with the
+//! chat list, or, when Work IQ doesn't give them there ([`CHATS_WITHOUT_MEMBERS`]), are read on
+//! their own; a channel's members, read on their own. It keeps only each result and its time,
+//! in memory, for 15 minutes. Where people outside the owner's organization can read a reply,
+//! or may, the question gets what an asker outside it gets (see [`StandIn::judge`]), and the
+//! reply is posted only when Outlook automatic replies allow everyone outside it.
 
 mod addressed;
 mod deciding;
+#[cfg(test)]
+mod readers;
 mod watcher;
 
 use std::collections::{BTreeMap, HashSet};
@@ -66,6 +76,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::answers::SendTo;
+use super::audience::{self, Outside, Outsiders};
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::channels::{self, Thread};
 use super::listening::{Listen, Mode, UnlistedChats, When};
@@ -90,8 +101,12 @@ pub use watcher::Watcher;
 pub const FILE: &str = "standin-chats.json";
 /// The owner, for their ID: messages that @mention them name it.
 pub const ME: &str = "/me";
-/// The owner's chats, each with its last message's preview.
-pub const CHATS: &str = "/me/chats?$expand=lastMessagePreview";
+/// The owner's chats, each with its last message's preview and its members, who can read a
+/// reply in it (see [`audience`]).
+pub const CHATS: &str = "/me/chats?$expand=lastMessagePreview,members";
+/// The owner's chats with their previews only, which the watcher reads once Work IQ doesn't
+/// give [`CHATS`]: it reads the members of a chat with a question on their own then.
+pub const CHATS_WITHOUT_MEMBERS: &str = "/me/chats?$expand=lastMessagePreview";
 /// How often the chats are polled during the owner's working hours: every 2 minutes.
 pub const POLL_EVERY_SECS: i64 = 2 * 60;
 /// How often the chats are polled outside the owner's working hours: every 15 minutes.
@@ -255,12 +270,17 @@ pub struct Asked {
     /// Whether the owner has read it: then the stand-in skips it, before the rules. Channels
     /// don't say, so a question there counts as unread.
     pub read: bool,
+    /// In a group or meeting chat or a channel, who outside the owner's organization can read
+    /// a reply there, or may, as the watcher checked it (see [`audience`]). None in a 1:1
+    /// chat, where everyone who can is in it, and for a question the owner has read.
+    pub outsiders: Option<Outsiders>,
 }
 
 impl Asked {
     /// The question as the stand-in's rules take it. The asker is the sender, by their Teams
     /// user ID, in their tenant's organization only when they are a person in a tenant
-    /// (`aadUser`): others count as outside the owner's.
+    /// (`aadUser`): others count as outside the owner's. Who else can read a reply there is
+    /// as the watcher checked it.
     fn question(&self) -> Question {
         let sender = &self.sender;
         let person = sender.identity_type.as_deref() == Some("aadUser");
@@ -277,6 +297,7 @@ impl Asked {
             asker,
             chat: self.chat.clone(),
             at: u64::try_from(self.at / 1000).unwrap_or_default(),
+            outsiders: self.outsiders,
         }
     }
 }
@@ -516,6 +537,7 @@ pub(super) fn question(
         },
         text: plain.to_owned(),
         read: false,
+        outsiders: None,
     })
 }
 
@@ -640,8 +662,32 @@ mod tests {
         user(MEGAN, "Megan Bowen")
     }
 
+    /// A member of a chat or team, as Microsoft Graph lists them: the user `id`, a person in
+    /// the tenant `tenant` with the roles `roles`, whose name and address no file or log may
+    /// keep.
+    pub(super) fn member(id: &str, tenant: &str, roles: &[&str]) -> Value {
+        json!({
+            "@odata.type": "#microsoft.graph.aadUserConversationMember",
+            "id": format!("member-{id}"),
+            "roles": roles,
+            "displayName": format!("{PRIVATE} member"),
+            "userId": id,
+            "email": format!("{PRIVATE}@contoso.com"),
+            "tenantId": tenant,
+            "visibleHistoryStartDateTime": "0001-01-01T00:00:00Z",
+        })
+    }
+
+    /// Alice, Adele and Megan, all in Alice's tenant: the members of her chats and teams.
+    pub(super) fn colleagues() -> Vec<Value> {
+        [OWNER, ADELE, MEGAN]
+            .iter()
+            .map(|id| member(id, TENANT, &["owner"]))
+            .collect()
+    }
+
     /// A chat of the chat list, with its last message's preview at `preview`, read by the
-    /// owner until `read`.
+    /// owner until `read`, and its members, all in Alice's tenant (see [`colleagues`]).
     pub(super) fn chat(id: &str, kind: &str, preview: &str, read: Option<&str>) -> Value {
         json!({
             "id": id,
@@ -655,6 +701,7 @@ mod tests {
                 "body": { "contentType": "text", "content": format!("{PRIVATE} preview") },
                 "from": adele(),
             },
+            "members": colleagues(),
         })
     }
 

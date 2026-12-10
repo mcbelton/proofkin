@@ -130,6 +130,11 @@ pub struct Question {
     pub chat: String,
     /// When it was asked, in seconds since the Unix epoch: the limits count from then.
     pub at: u64,
+    /// Who outside the owner's organization, besides the asker, can read a reply where it was
+    /// asked, or may: in a group or meeting chat or a watched channel (see [`Outsiders`]).
+    /// None where no one else can, as in a 1:1 chat or for a peer's question, or where
+    /// everyone who can is in the organization.
+    pub outsiders: Option<Outsiders>,
 }
 
 /// A reply the stand-in posted, as its limits count it.
@@ -434,7 +439,8 @@ impl StandIn {
     ///    a reply too;
     /// 5. the question mentions a never-answer subject (see [`mentions`]): take-message;
     /// 6. an allow list is set and the asker isn't on it, or the asker is outside the owner's
-    ///    organization, or that isn't known: take-message;
+    ///    organization, or that isn't known, or people outside it can read a reply where the
+    ///    question was asked, or may (see [`Question::outsiders`]): take-message;
     /// 7. no topic is in answer mode, a topic whose knowledge in `kb` holds Microsoft 365
     ///    content the labels don't allow, or can't be read, counting as take-message (see
     ///    [`StandIn::topics_not_allowed`]): take-message;
@@ -512,6 +518,10 @@ impl StandIn {
         }
         if let Some(why) = self.outside_audience(owner, asker) {
             return (TakeMessage, 6, why);
+        }
+        // Beside the asker: everyone who can read a reply there must be in the organization.
+        if let Some(outsiders) = question.outsiders {
+            return (TakeMessage, 6, outsiders.describe());
         }
         if self.topics.is_empty() {
             return (TakeMessage, 7, "the stand-in has no topics yet".to_owned());
@@ -1109,6 +1119,73 @@ mod tests {
         standin.topics.clear();
         let judged = standin.judge(&alice(), &adele, &[], &kb);
         assert_judged(&judged, TakeMessage, 6, not_allowed);
+    }
+
+    /// Rule 6: an asker in the organization gets the take-a-message reply where people
+    /// outside it can read a reply, or may, as for an asker outside it, saying why without
+    /// naming anyone; where only people in it can, the question goes on. The asker's own
+    /// checks come first, rule 5 wins over it, and it wins over the topics.
+    #[test]
+    fn rule_6_takes_a_message_where_people_outside_the_organization_can_read_the_reply() {
+        use Decision::{AnswerCandidate, TakeMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let mut standin = answering();
+        let read_by = |outsiders: Outsiders| Question {
+            outsiders: Some(outsiders),
+            ..asked("When does the payments release ship?")
+        };
+        let can = "people outside your organization can read this";
+        for (outsiders, why) in [
+            (
+                Outsiders::Chat(Outside::OtherOrganization),
+                format!("{can} chat (people from another organization are among its members)"),
+            ),
+            (
+                Outsiders::Chat(Outside::Guests),
+                format!("{can} chat (guests are among its members)"),
+            ),
+            (
+                Outsiders::Channel(Outside::Shared),
+                format!(
+                    "{can} channel (it is shared with a team that has people outside your \
+                     organization)"
+                ),
+            ),
+            (
+                Outsiders::Channel(Outside::Unknown),
+                "people outside your organization may read this channel (Proofkin couldn't \
+                 read its members)"
+                    .to_owned(),
+            ),
+        ] {
+            let judged = standin.judge(&alice(), &read_by(outsiders), &[], &kb);
+            assert_judged(&judged, TakeMessage, 6, &why);
+            let reply = standin.take_message_reply("Alice Smith", None);
+            assert_eq!(judged.reply, Some(reply));
+        }
+        let only_us = asked("When does the payments release ship?");
+        let judged = standin.judge(&alice(), &only_us, &[], &kb);
+        assert_eq!(judged.decision, AnswerCandidate);
+
+        let guests = Outsiders::Chat(Outside::Guests);
+        let from_outside = Question {
+            asker: asker_of("Sam Lee <sam@fabrikam.com>"),
+            ..read_by(guests)
+        };
+        let judged = standin.judge(&alice(), &from_outside, &[], &kb);
+        let outside = "the asker is outside your organization (contoso.com)";
+        assert_judged(&judged, TakeMessage, 6, outside);
+        let health = Question {
+            outsiders: Some(guests),
+            ..asked("Is Alice's health okay?")
+        };
+        let judged = standin.judge(&alice(), &health, &[], &kb);
+        assert_eq!((judged.decision, judged.rule), (TakeMessage, 5));
+        standin.topics.clear();
+        let judged = standin.judge(&alice(), &read_by(guests), &[], &kb);
+        let why = format!("{can} chat (guests are among its members)");
+        assert_judged(&judged, TakeMessage, 6, &why);
     }
 
     /// Rule 7: when no topic is in answer mode, the question gets the take-a-message reply:

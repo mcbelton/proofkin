@@ -1266,6 +1266,7 @@ mod tests {
                 asker: parse_asker(asker).unwrap(),
                 chat: "19:chat@thread.v2".to_owned(),
                 at: at as u64,
+                outsiders: None,
             };
             let answer = decision == Decision::Answer;
             let sources = vec![Source {
