@@ -777,6 +777,7 @@ mod tests {
             answer: None,
             sources: Vec::new(),
             reply,
+            off_subject: None,
             model: None,
         }
     }
@@ -828,6 +829,7 @@ mod tests {
                 section: None,
             }],
             reply: Some(Reply(format!("Alice's stand-in (AI): It is {token}."))),
+            off_subject: None,
             model: Some("copilot claude-sonnet-5".to_owned()),
         };
 

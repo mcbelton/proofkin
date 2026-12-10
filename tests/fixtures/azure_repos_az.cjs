@@ -19,13 +19,51 @@
 // calls.jsonl (its arguments, with the
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
-// body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
+// body az read from its `--in-file`); each pull request completed, one to merges.jsonl. A
+// boss's and a worker's agent call it at the same time: each call holds state.lock from before
+// it reads the state until it exits.
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const dir = __dirname;
 const statePath = path.join(dir, "state.json");
+const lockPath = path.join(dir, "state.lock");
+
+// Whether a call an agent killed left state.lock (an agent kills a call it stops waiting for):
+// a call holds it for moments.
+function lockAbandoned() {
+  try {
+    return Date.now() - fs.statSync(lockPath).mtimeMs > 10_000;
+  } catch {
+    return false;
+  }
+}
+
+// Holds state.lock until this call exits, so that no call's change (a pull request it completed,
+// a build it queued) is lost to another's save, and none reads the state half written.
+function lockState() {
+  const unlock = () => {
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {}
+  };
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+      process.on("exit", unlock);
+      return;
+    } catch (err) {
+      // Windows refuses for a moment to create a file another call is removing.
+      if (!["EEXIST", "EPERM", "EACCES", "EBUSY"].includes(err.code)) throw err;
+    }
+    if (lockAbandoned()) unlock();
+    else Atomics.wait(pause, 0, 0, 5);
+  }
+}
+
+lockState();
 const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
 const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
 const record = (name, line) => fs.appendFileSync(path.join(dir, name), `${JSON.stringify(line)}\n`);

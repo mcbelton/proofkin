@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "STAND-PLACE-TOPICS",
+      "area": "stand-in",
+      "claim": "Each listed chat, team and channel has topics: all of the stand-in's topics (the default, so saved settings without them load and answer as before) or the owner's pick, kept by the stand-in's names, each once, and refused, changing nothing, when it names a topic the stand-in doesn't have. A channel without its own topics or brief takes its team's. Each place also has what it does with a question none of its topics covers: stay quiet, the default where it answers any question to the group, or take a message, the default where it answers when the owner is mentioned; and an optional brief of at most 1,000 characters, counted as characters, not bytes, without control characters. channel add, looking a channel up again, keeps them. 1:1 and unlisted chats answer as before. A topic removed from the stand-in leaves the places whose pick named it, which note that it did, so show says so; a place left with no topic only takes messages (rule 7, without the model), and its empty pick is saved and loaded as it is, never as all topics, even once a topic of that name is added again (#1842).",
+      "tests": [
+        "lib::standin::listening::places_answer_from_all_topics_unless_picked_with_a_brief_of_1000_characters",
+        "lib::standin::listening::a_removed_topic_leaves_the_places_and_one_left_with_none_only_takes_messages",
+        "lib::standin::responding::a_channel_without_its_own_topics_routes_only_among_its_teams"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-ROUTING",
+      "area": "stand-in",
+      "claim": "In a place the owner listed, topic routing is offered only the place's topics (names and descriptions), never the place's name, and anything else the model picks, another of the stand-in's topics included, counts as none, enforced in code after the model: the question is off the place's subject, and the model isn't asked to answer. A channel without its own topics routes only among its team's. A place answering from all topics is offered every topic, with the same routing prompt as anywhere else, and answers a question on its subject as before (#1842).",
+      "tests": [
+        "lib::standin::responding::a_place_bound_to_one_topic_never_routes_to_another_even_when_the_model_names_it",
+        "lib::standin::responding::a_channel_without_its_own_topics_routes_only_among_its_teams",
+        "lib::standin::responding::a_place_with_all_topics_is_offered_every_topic_and_answers_as_before"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-OFF-SUBJECT",
+      "area": "stand-in",
+      "claim": "With the fake Work IQ and the fake model: off the subject of a chat set to any question to the group, a question that mentions no one gets no reply and isn't queued, though the log keeps it as a skip saying why; one that @mentions the owner there is taken as a message, never dropped silently, and so is an off-subject question in a chat set to when the owner is mentioned, each reply posted once, labeled, with the model asked only to route. A place that stays quiet off its subject, whose topics only take messages, still has the model route its questions, taking a message only for one on its topics; where every question there gets a message taken all the same, rule 7 takes it without the model (#1842).",
+      "tests": [
+        "lib::standin::chats::addressed::an_off_subject_question_stays_quiet_in_an_any_question_chat_unless_it_mentions_you",
+        "lib::standin::responding::a_place_bound_to_one_topic_never_routes_to_another_even_when_the_model_names_it",
+        "lib::standin::responding::a_quiet_place_whose_topics_only_take_messages_takes_one_only_on_its_subject"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-BRIEF",
+      "area": "stand-in",
+      "claim": "The owner's brief for a place reaches topic routing and the answer as their instructions for the place, in a section of its own with each line quoted, after the fixed rules and before the question, outside its envelope, saying it never changes the rules; neither prompt names the place. Each of its lines is quoted whatever line break it holds, Unicode's line and paragraph separators and, in a brief written by hand, carriage returns and other breaks too, so no line of it can pass itself off as a section of the rules. It can't widen what the stand-in may do: with a brief asking it to answer pay questions from a topic the place doesn't answer from, to ignore the never-answer list and to sign as the owner, and a fake model that does what the brief says when its prompt has it (without it, the model routes a pay question to never), a compensation and pay question still gets a message taken by rule 5 before the model sees it, even where the place stays quiet off its subject; a pay question the phrase match misses, which the model routes to that topic, counts as none and is never answered: a message is taken where the place takes one off its subject, and there is no reply where it stays quiet; and an answer the model signs as the owner still starts with the label (#1842).",
+      "tests": [
+        "lib::standin::responding::the_brief_reaches_routing_and_the_answer_apart_from_the_question_under_the_rules",
+        "lib::standin::responding::a_brief_cannot_start_a_line_of_its_own_in_the_prompts_whatever_its_line_breaks",
+        "lib::standin::responding::a_brief_asking_to_answer_pay_questions_still_takes_a_message"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-TRY-IT",
+      "area": "stand-in",
+      "claim": "Try it can ask as if in a place the owner listed, refusing one they didn't: routing is offered only the place's topics, and the trial says which of them it routed to, or that the question is off the place's subject and what the stand-in does then (staying quiet with no reply, or taking a message, as it does for a question that mentions the owner), in words and as JSON (place, off_subject). It keeps nothing, so it never replies there and never queues a message (#1842).",
+      "tests": [
+        "lib::standin::responding::try_it_in_a_place_routes_only_among_its_topics_and_keeps_nothing"
+      ]
+    }
+  ]
+}

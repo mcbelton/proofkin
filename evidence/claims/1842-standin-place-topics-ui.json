@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "STAND-PLACE-LISTENING-TAB",
+      "area": "stand-in",
+      "claim": "In the Stand-in dialog's Where it listens tab, each listed chat, team and channel sets what it answers from there, saved with the rest through PUT /api/standin/listening: Answers from, All topics or a pick of the stand-in's topics (with none picked, it says it only takes messages; the pick is read from the browser's NodeList of its boxes, made an array first, as the page's test DOM can't tell), and for a channel Its team's topics, saying what its team's pick is as it changes, or all topics when its team isn't listed; Off-subject questions, Stay quiet or Take a message, which follows the default for the place's mode until picked; and an optional brief, kept as typed (markup shows as text), with a count of its characters as the API counts them (after trimming; an emoji is one) that warns past 1,000. A brief the server refuses shows next to it in the server's words, keeping what was typed and saving nothing. Saved settings show again as saved; Cancel drops what wasn't. Each of these fields is labelled, tied to its hint and its error, and in keyboard order (#1842).",
+      "tests": [
+        "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-TRY-IT-UI",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's Try it can ask a question as if in a chat, team or channel the owner listed and saved, picked in Where it's asked (a channel not looked up yet can't be picked); with none picked, it asks as before, sending no place. The result says where it was asked, what the place answers from and does off its topics, and its brief as text; then the place's topic it routed to, or that the question is off the place's subject and what the place does then (staying quiet: no reply, nothing queued). A place no longer listed is refused next to Where it's asked in the server's words. Trying keeps nothing and logs nothing (#1842).",
+      "tests": [
+        "ui::the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_its_subject",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

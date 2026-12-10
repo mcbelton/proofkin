@@ -25,6 +25,7 @@ use crate::profile::Profile;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::digest;
+use crate::standin::listening::{Listed, Place};
 use crate::standin::log::{self, Entry};
 use crate::standin::polls::{self, Polls};
 use crate::standin::{
@@ -717,6 +718,32 @@ pub(super) async fn remove_never(
     })
 }
 
+/// The place the owner listed that `value`, Try it's field `place`, names: `{"chat": id}`, a
+/// group or meeting chat; `{"team": id}`, a team's channels but those listed on their own; or
+/// `{"team": id, "channel": id}`, a channel listed on its own.
+fn listed_of(value: &Value) -> Result<Listed, ApiError> {
+    let place = object("place", value)?;
+    only("place", place, &["chat", "team", "channel"])?;
+    let id = |key: &str| -> Result<Option<String>, ApiError> {
+        match place.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => Ok(Some(
+                text(&format!("place.{key}"), value)?.trim().to_owned(),
+            )),
+        }
+    };
+    match (id("chat")?, id("team")?, id("channel")?) {
+        (Some(chat), None, None) => Ok(Listed::Chat(chat)),
+        (None, Some(team), None) => Ok(Listed::Team(team)),
+        (None, Some(team), Some(channel)) => Ok(Listed::Channel { team, channel }),
+        _ => Err(refused(
+            "place",
+            "place is a chat you listed ({\"chat\": id}), a team ({\"team\": id}) or a channel \
+             ({\"team\": id, \"channel\": id})",
+        )),
+    }
+}
+
 /// Judges `{"asker", "question"}` as `proofkin standin ask` does: as if the stand-in were on
 /// and the owner away, with what answers for the stand-in (its model, or its stand-in agent
 /// release's), on the running agent's executor when it runs that provider (else one started
@@ -724,13 +751,18 @@ pub(super) async fn remove_never(
 /// why, and the reply as the asker would see it, as `proofkin standin ask --json` gives them,
 /// and as it prints them (`shown`). The question may carry `images` (see
 /// [`super::images`]), given to the model only, refused unless it takes them; the answer tells
-/// of them (`images`) but nothing keeps them.
+/// of them (`images`) but nothing keeps them. With `place` (see [`listed_of`]), it is judged
+/// as if asked in that place the owner listed (see [`StandIn::ask_in`]): routing offers only
+/// the place's topics, and the answer gives the place, the topic it routed to, or that the
+/// question is off the place's subject (`off_subject`, what the place does then). It still
+/// never replies there and never queues a message. A place the owner hasn't listed is
+/// refused.
 pub(super) async fn try_question(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("try", &body)?;
-    only("try", body, &["asker", "question", "images"])?;
+    only("try", body, &["asker", "question", "images", "place"])?;
     let asker = match body.get("asker") {
         Some(asker) => text("asker", asker)?,
         None => String::new(),
@@ -746,6 +778,10 @@ pub(super) async fn try_question(
             "give the question to ask, like \"When does the payments release ship?\"",
         ));
     }
+    let listed = match body.get("place") {
+        None | Some(Value::Null) => None,
+        Some(place) => Some(listed_of(place)?),
+    };
     let images: Vec<crate::images::NewImage> = match body.get("images") {
         Some(images) => serde_json::from_value(images.clone())
             .map_err(|e| refused("images", format!("the images: {e}")))?,
@@ -760,6 +796,12 @@ pub(super) async fn try_question(
     }
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let place = match &listed {
+        Some(listed) => standin
+            .listed_place(listed)
+            .map_err(|e| refused("place", format!("{e:#}")))?,
+        None => Place::default(),
+    };
     let ours = match (standin.answerer(&profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
             Some((executor.clone(), answerer))
@@ -770,14 +812,16 @@ pub(super) async fn try_question(
         Some((executor, answerer)) => {
             let mut asking = answerer.asking(executor.as_ref());
             asking.images = &images;
-            standin.ask(&profile, asker, &question, &asking).await
+            standin
+                .ask_in(&profile, asker, &question, &place, &asking)
+                .await
         }
         None => {
             let bridge = crate::setup::resolve_bridge(
                 crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
             );
             standin
-                .ask_with_model(&profile, asker, &question, bridge, &images)
+                .ask_in_with_model(&profile, asker, &question, &place, bridge, &images)
                 .await
         }
     };

@@ -2878,6 +2878,13 @@ dialog .tool-form .field-inline select { width: auto; }
    of its own. */
 .standin-listen { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .standin-listen .field { margin: 0; }
+/* What a listed place answers from: Answers from and Off-subject questions side by side, each
+   with its hint under it; the picked topics, then the brief and its count, below them. */
+.standin-listen.standin-listen-answers { align-items: flex-start; }
+.standin-listen-answers .field { flex: 1 1 220px; min-width: 0; }
+.standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
+.standin-entry .standin-place-brief { width: 100%; resize: vertical; }
+.standin-try-subject { overflow-wrap: anywhere; }
 .standin-found-channels { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding: 0; list-style: none; }
 .standin-found-channels li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .standin-found-channels .standin-readers { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }

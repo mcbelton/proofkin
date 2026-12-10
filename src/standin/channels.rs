@@ -36,7 +36,9 @@ use super::chats::{
     Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, str_of,
     time_of, values,
 };
-use super::listening::{Listen, Mode, When, is_default};
+use super::listening::{
+    Listen, Mode, OffSubject, PlaceTopics, When, answers_shown, is_default, still_removed,
+};
 use super::{StandIn, cut, invisible, one_line};
 use crate::profile::Profile;
 use crate::workiq::audit::{Audit, CallContext, Purpose};
@@ -524,6 +526,20 @@ pub struct Channel {
     /// When it answers there; left out, while the owner is away.
     #[serde(default, skip_serializing_if = "is_default")]
     pub when: When,
+    /// The topics it answers from there; left out, its team's, if its team is listed, else
+    /// all of them (see [`StandIn::place_in_channel`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<PlaceTopics>,
+    /// What it does there with a question none of them covers; left out, the default for its
+    /// mode (see [`OffSubject::default_for`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_subject: Option<OffSubject>,
+    /// The owner's brief for the channel; empty, its team's, if its team is listed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brief: String,
+    /// The topics its pick named that left it when they were removed from the stand-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_topics: Vec<String>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -544,10 +560,22 @@ impl Channel {
     }
 
     /// How the stand-in listens in the channel, in words, unless it is the default (when the
-    /// owner is mentioned, while they are away).
-    fn listen_shown(&self) -> Option<String> {
+    /// owner is mentioned, while they are away), then what it answers from there, unless that
+    /// is the default too.
+    fn listen_shown(&self) -> Vec<String> {
         let listen = self.listen();
-        (listen != Listen::default()).then(|| listen.describe())
+        let mut shown: Vec<String> = (listen != Listen::default())
+            .then(|| listen.describe())
+            .into_iter()
+            .collect();
+        shown.extend(answers_shown(
+            self.topics.as_ref(),
+            self.off_subject,
+            self.mode,
+            &self.brief,
+            &self.removed_topics,
+        ));
+        shown
     }
 
     /// The channel's names, "Team / Channel", as `show` and `channel list` give them.
@@ -556,7 +584,8 @@ impl Channel {
     }
 
     /// The channel as `channel list` gives it for the profile `profile`: its names, then its
-    /// IDs, or how to look them up, then how the stand-in listens there, unless as by default.
+    /// IDs, or how to look them up, then how the stand-in listens there and what it answers
+    /// from, unless as by default.
     pub fn describe(&self, profile: &str) -> String {
         let text = match (&self.team_id, &self.channel_id) {
             (Some(team), Some(channel)) => format!(
@@ -573,9 +602,11 @@ impl Channel {
                 clean(&self.channel)
             ),
         };
-        match self.listen_shown() {
-            Some(listen) => format!("{text}; {listen}"),
-            None => text,
+        let shown = self.listen_shown();
+        if shown.is_empty() {
+            text
+        } else {
+            format!("{text}; {}", shown.join("; "))
         }
     }
 
@@ -616,9 +647,10 @@ impl StandIn {
     }
 
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
-    /// case), keeping its place, the fields this version doesn't know and how the stand-in
-    /// listens there (when the owner is mentioned, if it was off). Returns whether it
-    /// replaced one.
+    /// case), keeping its place, the fields this version doesn't know, how the stand-in
+    /// listens there (when the owner is mentioned, if it was off), and, unless `channel` gives
+    /// its own, its topics, what it does off them and its brief, with which of the topics
+    /// removed from the stand-in left it. Returns whether it replaced one.
     pub fn add_channel(&mut self, mut channel: Channel) -> bool {
         let same: Vec<usize> = self
             .channels
@@ -643,6 +675,12 @@ impl StandIn {
             mode => mode,
         };
         channel.when = old.when;
+        channel.topics = channel.topics.take().or_else(|| old.topics.take());
+        channel.off_subject = channel.off_subject.or(old.off_subject);
+        if channel.brief.is_empty() {
+            channel.brief = std::mem::take(&mut old.brief);
+        }
+        channel.removed_topics = still_removed(&old.removed_topics, channel.topics.as_ref());
         *old = channel;
         true
     }

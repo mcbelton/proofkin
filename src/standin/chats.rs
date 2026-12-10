@@ -79,7 +79,7 @@ use super::answers::SendTo;
 use super::audience::{self, Outside, Outsiders};
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::channels::{self, Thread};
-use super::listening::{Listen, Mode, UnlistedChats, When};
+use super::listening::{Listen, Mode, Place, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
 use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
@@ -270,6 +270,10 @@ pub struct Asked {
     /// Whether the owner has read it: then the stand-in skips it, before the rules. Channels
     /// don't say, so a question there counts as unread.
     pub read: bool,
+    /// Whether it mentions the owner: a Teams @mention of them, or a name that mentions them
+    /// (see [`Listener::mentioned`]). Off the subject of the place it was asked in, such a
+    /// question is never dropped silently: it is taken as a message.
+    pub mentioned: bool,
     /// In a group or meeting chat or a channel, who outside the owner's organization can read
     /// a reply there, or may, as the watcher checked it (see [`audience`]). None in a 1:1
     /// chat, where everyone who can is in it, and for a question the owner has read.
@@ -537,6 +541,7 @@ pub(super) fn question(
         },
         text: plain.to_owned(),
         read: false,
+        mentioned: listener.mentioned(message, plain),
         outsiders: None,
     })
 }
@@ -869,8 +874,9 @@ mod tests {
         }
     }
 
-    /// Alice's model: it routes every question to the topic payments-release and answers it
-    /// from that topic, with a source, counting the times it is asked.
+    /// Alice's model: it routes every question to the topic payments-release, but a question
+    /// about lunch, which no topic covers, to none, and answers from that topic, with a
+    /// source, counting the times it is asked.
     #[derive(Default)]
     struct Model(AtomicUsize);
 
@@ -883,7 +889,13 @@ mod tests {
         async fn execute(&self, task: &LlmTask, _: &TaskContext) -> Result<Ran> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let output = if task.prompt.contains("You route a question") {
-                json!({ "topic": "payments-release" })
+                let off_subject = task.prompt.contains("lunch");
+                let topic = if off_subject {
+                    "none"
+                } else {
+                    "payments-release"
+                };
+                json!({ "topic": topic })
             } else {
                 json!({
                     "answer": "The payments release ships on 4 June.",

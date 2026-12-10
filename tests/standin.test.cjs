@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|skills|try|log|answer|listening|accessibility> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|skills|try|try-place|log|answer|listening|accessibility> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -15,7 +15,7 @@ const contrastOf = require("./factory-contrast.cjs");
 const { app, loadApp } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const SECTIONS = ["card", "general", "general-kept", "skills", "try", "log", "answer", "listening", "accessibility"];
+const SECTIONS = ["card", "general", "general-kept", "skills", "try", "try-place", "log", "answer", "listening", "accessibility"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -510,6 +510,98 @@ async function tryCases() {
   assert.equal(document.activeElement, $("#standin-try-open"));
 }
 
+// ---------- Try it in a place ----------
+// tests/ui.rs lists, with the stand-in's topics payments-release and onboarding: the group chat
+// Design review, answering any question from onboarding alone, with a brief; the team Payments,
+// answering from payments-release; and the channel Platform / Announcements, not looked up.
+// The fake model always routes to payments-release.
+async function tryPlaceCases() {
+  const DESIGN = "19:design@thread.v2";
+  const PAYMENTS = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+  const BRIEF = "Designers ask here about <b>dates</b>";
+  const asker = "Adele Vance <adele@contoso.com>";
+  const question = "When does the payments release ship?";
+  const note = ["p", "Judged as if the stand-in were on and you away: nothing is kept, and it counts toward no limit."];
+  const why = (trial) => (trial.reasons.length > 1 ? ["ol", clean(trial.reasons.join(" "))] : ["p", clean(trial.reason)]);
+  const result = $("#standin-try-result");
+  const parts = () => result.children.map((n) => [n.localName, words(n)]);
+  const tried = async (place) => (await raw("POST", "/api/standin/try", { asker, question, ...(place ? { place } : {}) })).body;
+
+  await S.loadStandin();
+  await fire($("#standin-try-open"), "click");
+  // Where it's asked offers anywhere not listed, as before, and each place listed; a channel
+  // not looked up yet can't be picked.
+  assert.equal(words(document.querySelector('label[for="standin-try-place"]')), "Where it's asked");
+  assert.deepEqual($("#standin-try-place").querySelectorAll("option").map((o) => [o.value, o.textContent, o.disabled]), [
+    ["", "Anywhere you didn't list, like a 1:1 chat", false],
+    [JSON.stringify({ chat: DESIGN }), "Design review (group chat)", false],
+    [JSON.stringify({ team: PAYMENTS }), "Payments (team)", false],
+    ["", "Platform / Announcements (channel, not looked up yet)", true],
+  ]);
+  assert.equal($("#standin-try-place").value, "");
+  await type("#standin-try-asker", asker);
+  await type("#standin-try-question", question);
+
+  // In Design review, routing is offered only onboarding: the question is off its subject, and
+  // the place stays quiet. The brief shows as text.
+  await pickFrom("#standin-try-place", JSON.stringify({ chat: DESIGN }));
+  const quiet = await tried({ chat: DESIGN });
+  assert.equal(quiet.decision, "skip", JSON.stringify(quiet));
+  assert.equal(quiet.off_subject, "stay-quiet");
+  let sent = requests.length;
+  await submit("#standin-try-form", "#standin-try-submit", "Trying…");
+  assert.deepEqual(bodies[sent], { asker, question, place: { chat: DESIGN } });
+  assert.deepEqual(parts(), [
+    ["h4", "Decision"], ["p", `No reply by rule ${quiet.rule}`],
+    ["h4", "Where"], ["p", "The group chat \"Design review\": it answers from onboarding there; off-subject questions: stay quiet."],
+    ["p", `Its brief: ${BRIEF}`],
+    ["h4", "Why"], why(quiet),
+    ["p", "Off its subject None of the place's topics covers it: it stays quiet there, so the asker gets no reply and the question isn't queued."],
+    ["h4", "What the asker sees"], ["p", `${asker} asked: ${question}`],
+    ["p", "Nothing: the asker gets no reply."],
+    note,
+  ]);
+  assert.equal(result.querySelectorAll("b").length, 0, "the brief is text, not markup");
+
+  // In the Payments team, which answers from payments-release, it answers, routed to it.
+  await pickFrom("#standin-try-place", JSON.stringify({ team: PAYMENTS }));
+  const answered = await tried({ team: PAYMENTS });
+  assert.equal(answered.decision, "answer", JSON.stringify(answered));
+  sent = requests.length;
+  await submit("#standin-try-form");
+  assert.deepEqual(bodies[sent], { asker, question, place: { team: PAYMENTS } });
+  assert.deepEqual(parts().slice(0, 6), [
+    ["h4", "Decision"], ["p", `Answers by rule ${answered.rule}`],
+    ["h4", "Where"], ["p", "The team \"Payments\": it answers from payments-release there; off-subject questions: take a message."],
+    ["h4", "Why"], why(answered),
+  ]);
+  assert.equal(result.querySelector(".standin-try-subject").textContent,
+    "Routed to: payments-release, one of the topics it answers from there");
+  assert.equal(result.querySelector(".standin-reply").textContent, answered.reply);
+
+  // Anywhere not listed, it asks as before: no place sent, and the topic as before.
+  await pickFrom("#standin-try-place", "");
+  const anywhere = await tried(null);
+  sent = requests.length;
+  await submit("#standin-try-form");
+  assert.deepEqual(bodies[sent], { asker, question });
+  assert.ok(!parts().some(([, text]) => text === "Where"));
+  assert.ok(parts().some(([, text]) => text === `Topic: ${anywhere.topic}`), JSON.stringify(parts()));
+
+  // A place no longer listed is refused next to Where it's asked, in the server's words.
+  await raw("PUT", "/api/standin/listening", { chats: [] });
+  await pickFrom("#standin-try-place", JSON.stringify({ chat: DESIGN }));
+  const gone = await refusal("POST", "/api/standin/try", { asker, question, place: { chat: DESIGN } }, "place");
+  await submit("#standin-try-form");
+  shownAt("standin-try-place", gone);
+  assert.equal(result.textContent, "");
+
+  assert.deepEqual(toasts, []);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, $("#standin-try-open"));
+}
+
 // ---------- the queue and the log ----------
 // tests/ui.rs seeds alice's log (newest first): a1 answered (with an https and a javascript:
 // source), b2 a taken message, d4 skipped, c3 a taken message from the peer bob, e5 a taken
@@ -824,6 +916,7 @@ async function answerCases() {
 async function listeningCases() {
   const PAYMENTS = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
   const PLATFORM = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+  const BRIEF = "Designers ask here about <b>dates</b> 🎨";
   const listeningPath = "/api/standin/listening";
   const listening = async () => (await raw("GET", listeningPath)).body;
   const modeOf = (name) => $(`select[aria-label="Mode in ${name}"]`);
@@ -842,6 +935,28 @@ async function listeningCases() {
   ]);
   const found = () => document.querySelectorAll("#standin-find-list li.standin-found .standin-entry-head").map((n) => n.textContent);
   const readIn = (polls) => polls.read.map((place) => `${place.name} read ${stamp(place.at_ms)}`);
+  /// The listed place called `name`, and what it answers from there as the tab shows it.
+  const entryOf = (name) => modeOf(name).closest("li.standin-entry");
+  const answersOf = (name) => {
+    const li = entryOf(name);
+    const pickList = li.querySelector("fieldset.standin-topic-pick");
+    return {
+      topics: li.querySelector("select.standin-place-topics").value,
+      picked: pickList.hidden ? null : pickList.querySelectorAll("input.standin-place-topic").filter((c) => c.checked).map((c) => c.value),
+      hint: li.querySelector("select.standin-place-topics").parentNode.querySelector("span.muted.small").textContent,
+      off: li.querySelector("select.standin-place-off-subject").value,
+      brief: li.querySelector("textarea.standin-place-brief").value,
+    };
+  };
+  /// Ticks the topic `topic` of the pick of the place `name`, as the browser does.
+  const tickTopic = async (name, topic, on = true) => {
+    const box = entryOf(name).querySelectorAll("input.standin-place-topic").find((c) => c.value === topic);
+    assert.ok(box, `${name} offers the topic ${topic}`);
+    box.checked = on;
+    await fire(box, "change");
+  };
+  /// The count under the brief of the control `id`, and whether it warns.
+  const countOf = (id) => [$(`#${id}-count`).textContent, $(`#${id}-count`).className.includes("warn-text")];
 
   // The card's Last poll says which chats and channels the polls read, and when.
   await S.loadStandin();
@@ -873,6 +988,22 @@ async function listeningCases() {
     [["off", "Off"], ["mentioned", "When I'm mentioned"], ["any-question", "Any question to the group (labeled AI)"]]);
   assert.deepEqual(whenOf("Platform / General").querySelectorAll("option").map((o) => [o.value, o.textContent]),
     [["away", "While I'm away"], ["always", "Always (labeled AI)"]]);
+  // What it answers from there: a channel `channel add` set without --topics takes its team's
+  // topics, which, its team not listed, are all of them; off them, the default for its mode;
+  // no brief. Each field is labelled, its hint and error tied to it.
+  assert.deepEqual(optionsOf("#standin-channels-0-topics"),
+    [["team", "Its team's topics"], ["all", "All topics"], ["pick", "Topics I pick"]]);
+  assert.deepEqual(optionsOf("#standin-channels-0-off-subject"),
+    [["stay-quiet", "Stay quiet"], ["take-message", "Take a message (default for its mode)"]]);
+  assert.deepEqual(answersOf("Platform / General"), {
+    topics: "team", picked: null, hint: "Its team isn't listed, so it answers from all topics.", off: "take-message", brief: "",
+  });
+  for (const [id, label] of [["topics", "Answers from"], ["off-subject", "Off-subject questions"], ["brief", "Brief (optional)"]]) {
+    const control = `standin-channels-0-${id}`;
+    assert.equal(words(document.querySelector(`label[for="${control}"]`)), label);
+    assert.ok($(`#${control}`).getAttribute("aria-describedby").split(" ").includes(`${control}-error`));
+  }
+  assert.deepEqual(countOf("standin-channels-0-brief"), ["0 of 1,000 characters", false]);
   // Last poll, in the tab: when, and each chat and channel read with when.
   assert.equal(textOf("#standin-read-when"), `${stamp(info.polls.last_ms)}, by an agent you started yourself.`);
   assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), readIn(info.polls));
@@ -910,6 +1041,33 @@ async function listeningCases() {
   assert.deepEqual((await listening()).chats, [], "adding saves nothing");
   await choose(modeOf("Design review"), "any-question");
   await choose(whenOf("Design review"), "always");
+  // Off-subject questions follow its mode until picked: where it answers any question, it
+  // stays quiet. Answers from all topics, or a pick of the stand-in's; none picked only takes
+  // messages.
+  assert.deepEqual(optionsOf("#standin-chats-0-topics"), [["all", "All topics"], ["pick", "Topics I pick"]]);
+  assert.deepEqual(optionsOf("#standin-chats-0-off-subject"),
+    [["stay-quiet", "Stay quiet (default for its mode)"], ["take-message", "Take a message"]]);
+  assert.deepEqual(answersOf("Design review"), {
+    topics: "all", picked: null, hint: "Every topic the stand-in has, and those you add later.", off: "stay-quiet", brief: "",
+  });
+  await choose($("#standin-chats-0-topics"), "pick");
+  assert.deepEqual(entryOf("Design review").querySelectorAll("input.standin-place-topic").map((c) => c.value),
+    ["payments-release", "onboarding"]);
+  assert.equal(words(entryOf("Design review").querySelector("legend")), "Topics it answers from in Design review");
+  assert.equal(answersOf("Design review").hint, "No topic picked: it only takes messages there.");
+  await tickTopic("Design review", "onboarding");
+  assert.deepEqual(answersOf("Design review"), {
+    topics: "pick", picked: ["onboarding"], hint: "It answers only from onboarding there.", off: "stay-quiet", brief: "",
+  });
+  // The browser's querySelectorAll gives a NodeList, which has no filter or map, where the
+  // fake page gives an array: the script makes an array of it before picking the ticked ones.
+  assert.doesNotMatch(fs.readFileSync(path.join(ui, "standin.js"), "utf8"),
+    /querySelectorAll\([^)]*\)\s*\.\s*(?:filter|map|find|findIndex|some|every|reduce|flatMap|at|includes|indexOf)\(/);
+  // The brief is kept as typed, markup and all, and counted in characters as the API counts
+  // them: the emoji is one, not its two UTF-16 units.
+  await type("#standin-chats-0-brief", BRIEF);
+  assert.deepEqual(countOf("standin-chats-0-brief"), ["39 of 1,000 characters", false]);
+  assert.equal(entryOf("Design review").querySelectorAll("b").length, 0, "the brief is text, not markup");
 
   // Teams: one found by a search, its channels shown under it, one of them added; and the
   // team itself, set to Off.
@@ -960,6 +1118,17 @@ async function listeningCases() {
   await fire($('button[aria-label="Add the team Payments"]'), "click");
   await choose(modeOf("Payments"), "off");
 
+  // A channel without topics of its own takes its team's, as the team's pick says them; an
+  // Off-subject choice, once made, no longer follows its mode.
+  assert.equal(answersOf("Payments / Releases").hint, "As its team Payments does: all topics.");
+  assert.equal(answersOf("Payments / Releases").off, "stay-quiet");
+  await choose($("#standin-teams-0-topics"), "pick");
+  await tickTopic("Payments", "payments-release");
+  assert.equal(answersOf("Payments / Releases").hint, "As its team Payments does: payments-release.");
+  await choose($("#standin-channels-1-off-subject"), "take-message");
+  await choose(modeOf("Payments / Releases"), "mentioned");
+  await choose(modeOf("Payments / Releases"), "any-question");
+  assert.equal(answersOf("Payments / Releases").off, "take-message");
   // The default for chats not listed, and mention names: one the server refuses shows next
   // to the field in its words, keeping what was typed and saving nothing.
   await pick("standin-unlisted", "one-on-one");
@@ -971,20 +1140,50 @@ async function listeningCases() {
   assert.equal(listed().length, 4, "the list stays as set");
   assert.deepEqual((await listening()).mention_names, [], "a refused change saves nothing");
 
-  // Saved: the request the settings' channel test sends, each setting whole, the channel
-  // `channel add` set among the channels as the API gave it.
+  // A brief over 1,000 characters: the count says so as it is typed, and the server's refusal
+  // shows next to it, keeping what was typed and saving nothing. 1,000 two-byte ones are fine.
+  await type("#standin-mention-names", "Belton, BA");
+  await type("#standin-channels-1-brief", "é".repeat(1001));
+  assert.deepEqual(countOf("standin-channels-1-brief"), ["1,001 of 1,000 characters: 1 too many", true]);
+  const tooLong = await refusal("PUT", listeningPath, {
+    channels: [{ team: "Platform", channel: "General" }, { team: "Payments", channel: "Releases", brief: "é".repeat(1001) }],
+  }, "channels[1].brief");
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  shownAt("standin-channels-1-brief", tooLong);
+  assert.equal($("#standin-channels-1-brief").value, "é".repeat(1001), "what was typed stays");
+  assert.deepEqual((await listening()).chats, [], "a refused change saves nothing");
+  await type("#standin-channels-1-brief", "é".repeat(1000));
+  assert.deepEqual(countOf("standin-channels-1-brief"), ["1,000 of 1,000 characters", false]);
+  // Spaces and line breaks around it don't count, as the API trims them before counting.
+  await type("#standin-channels-1-brief", ` ${"é".repeat(1000)}\r\n`);
+  assert.deepEqual(countOf("standin-channels-1-brief"), ["1,000 of 1,000 characters", false]);
+  await type("#standin-channels-1-brief", "é".repeat(1000));
+
+  // Saved: each setting whole, the channel `channel add` set among the channels as the API gave
+  // it, and what each place answers from there: its pick of topics, or none of its own (null),
+  // its Off-subject choice, or none (null: the default for its mode), and its brief.
   await type("#standin-mention-names", "Belton, BA");
   sent = requests.length;
   await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
   assert.deepEqual(requests[sent], { method: "PUT", path: listeningPath });
+  const longest = "é".repeat(1000);
   assert.deepEqual(bodies[sent], {
     unlisted_chats: "one-on-one",
     mention_names: ["Belton", "BA"],
-    chats: [{ id: "19:design@thread.v2", name: "Design review", kind: "group", mode: "any-question", when: "always" }],
-    teams: [{ id: PAYMENTS, name: "Payments", mode: "off", when: "away" }],
+    chats: [{
+      id: "19:design@thread.v2", name: "Design review", kind: "group", mode: "any-question", when: "always",
+      topics: ["onboarding"], off_subject: null, brief: BRIEF,
+    }],
+    teams: [{ id: PAYMENTS, name: "Payments", mode: "off", when: "away", topics: ["payments-release"], off_subject: null, brief: "" }],
     channels: [
-      { team: "Platform", team_id: PLATFORM, channel: "General", channel_id: "19:platgeneral@thread.tacv2", mode: "mentioned", when: "away" },
-      { team: "Payments", team_id: PAYMENTS, channel: "Releases", channel_id: "19:releases0a1b2c@thread.tacv2", mode: "any-question", when: "always" },
+      {
+        team: "Platform", team_id: PLATFORM, channel: "General", channel_id: "19:platgeneral@thread.tacv2", mode: "mentioned", when: "away",
+        topics: null, off_subject: null, brief: "",
+      },
+      {
+        team: "Payments", team_id: PAYMENTS, channel: "Releases", channel_id: "19:releases0a1b2c@thread.tacv2", mode: "any-question", when: "always",
+        topics: null, off_subject: "take-message", brief: longest,
+      },
     ],
   });
   assert.equal(lastToast(), "Where it listens saved");
@@ -992,16 +1191,26 @@ async function listeningCases() {
   const now = await listening();
   assert.equal(now.unlisted_chats, "one-on-one");
   assert.deepEqual(now.mention_names, ["Belton", "BA"]);
-  assert.deepEqual(now.chats.map((c) => [c.name, c.kind, c.mode, c.when]), [["Design review", "group", "any-question", "always"]]);
-  assert.deepEqual(now.teams.map((t) => [t.id, t.mode]), [[PAYMENTS, "off"]]);
-  assert.deepEqual(now.channels.map((c) => [c.team, c.channel, c.mode, c.when]),
-    [["Platform", "General", "mentioned", "away"], ["Payments", "Releases", "any-question", "always"]]);
+  assert.deepEqual(now.chats.map((c) => [c.name, c.kind, c.mode, c.when, c.topics, c.off_subject, c.brief]),
+    [["Design review", "group", "any-question", "always", ["onboarding"], null, BRIEF]]);
+  assert.deepEqual(now.teams.map((t) => [t.id, t.mode, t.topics]), [[PAYMENTS, "off", ["payments-release"]]]);
+  assert.deepEqual(now.channels.map((c) => [c.team, c.channel, c.mode, c.when, c.topics, c.off_subject, c.brief]), [
+    ["Platform", "General", "mentioned", "away", null, null, ""],
+    ["Payments", "Releases", "any-question", "always", null, "take-message", longest],
+  ]);
   assert.deepEqual(listed(), [
     ["Design review", "any-question", "always"],
     ["Payments", "off", "away"],
     ["Platform / General", "mentioned", "away"],
     ["Payments / Releases", "any-question", "always"],
   ]);
+  // The tab shows what was saved.
+  assert.deepEqual(answersOf("Design review"), {
+    topics: "pick", picked: ["onboarding"], hint: "It answers only from onboarding there.", off: "stay-quiet", brief: BRIEF,
+  });
+  assert.deepEqual(answersOf("Payments / Releases"), {
+    topics: "team", picked: null, hint: "As its team Payments does: payments-release.", off: "take-message", brief: longest,
+  });
   assert.equal($("#standin-mention-names").value, "Belton, BA");
   assert.equal(document.querySelector('input[name="standin-unlisted"]:checked').value, "one-on-one");
   assert.equal(await submit("#standin-listening-form"), 0, "a saved form sends nothing");
@@ -1015,12 +1224,14 @@ async function listeningCases() {
 
   // Cancel drops what wasn't saved: the dialog opens again on what is.
   await choose(modeOf("Design review"), "off");
+  await type("#standin-chats-0-brief", "Not saved");
   await fire($("#standin-listening-cancel"), "click");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, $("#standin-open"));
   await fire($("#standin-open"), "click");
   await fire($("#standin-tab-listening"), "click");
   assert.equal(modeOf("Design review").value, "any-question");
+  assert.equal(answersOf("Design review").brief, BRIEF);
   assert.equal(found().length, 0, "a new search starts afresh");
   await fire($("#standin-listening-cancel"), "click");
 }
@@ -1428,6 +1639,21 @@ async function accessibilityCases() {
   inOrder(dialog, "#standin-tab-listening", "#standin-panel-listening", 'input[name="standin-unlisted"]',
     "#standin-mention-names", "#standin-listening-cancel", "#standin-listening-submit",
     'input[name="standin-find-what"]', "#standin-find-text", "#standin-find-submit");
+  // A listed chat picking its topics and a channel taking its team's, as the tab lists them
+  // before they are saved: each setting labelled and tied to its hint and its error, in order,
+  // its errors in both themes' colors.
+  const listedNow = S.standinState.listening;
+  const [chatAt, channelAt] = [listedNow.chats.length, listedNow.channels.length];
+  listedNow.chats.push({ id: "19:a11y@thread.v2", name: "Design review", kind: "group", mode: "any-question", when: "away", topics: [], off_subject: null, brief: "" });
+  listedNow.channels.push({ team: "Payments", team_id: null, channel: "Releases", channel_id: null, mode: "mentioned", when: "away", topics: null, off_subject: "take-message", brief: "Release managers ask here." });
+  vm.runInContext("renderStandinListened()", sandbox);
+  const [chatId, channelId] = [`#standin-chats-${chatAt}`, `#standin-channels-${channelAt}`];
+  audit(dialog);
+  inOrder(dialog, "#standin-mention-names", 'select[aria-label="Mode in Design review"]', `${chatId}-topics`,
+    `${chatId}-off-subject`, "fieldset.standin-topic-pick:not([hidden]) input", `${chatId}-brief`, 'select[aria-label="Mode in Payments / Releases"]',
+    `${channelId}-topics`, `${channelId}-off-subject`, `${channelId}-brief`, "#standin-listening-submit");
+  for (const id of [`${chatId}-topics`, `${chatId}-off-subject`, `${chatId}-brief`]) $(`${id}-error`).textContent = "the server's words";
+  audit(dialog);
 
   // Escape closes the dialog, and focus goes back to the button that opened it.
   await key("Escape");
@@ -1437,7 +1663,7 @@ async function accessibilityCases() {
   await fire($("#standin-try-open"), "click");
   assert.equal(document.activeElement, $("#standin-try-asker"));
   audit(dialog);
-  inOrder(dialog, "#standin-tab-try", "#standin-panel-try", "#standin-try-asker", "#standin-try-question",
+  inOrder(dialog, "#standin-tab-try", "#standin-panel-try", "#standin-try-asker", "#standin-try-place", "#standin-try-question",
     "#standin-try-cancel", "#standin-try-submit");
   await type("#standin-try-asker", "Adele Vance <adele@contoso.com>");
   await type("#standin-try-question", "When does the payments release ship?");
@@ -1451,7 +1677,7 @@ async function accessibilityCases() {
 
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, skills: skillsCases, try: tryCases,
-  log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
+  "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),
