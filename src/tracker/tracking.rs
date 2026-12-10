@@ -7,14 +7,14 @@ use crate::agent::RunSection;
 /// What a run's tracking is told: a step's state, what its owner paused, and the run's end.
 pub(super) enum Msg {
     /// A step's state, with the section the run was in when it told it (#1800): held until
-    /// it is on GitHub.
+    /// it is on GitHub, or on Azure Boards for a run tracked there.
     Step(String, Box<StepState>, Option<RunSection>),
     Paused(Box<crate::plan::Paused>),
     Finish(Box<RunRecord>, Option<RunSection>),
 }
 
 /// The agent whose plan run is tracked, once its run says so (see [`Tracking::hold_with`]):
-/// what the tracking posts to GitHub holds it busy (#1800).
+/// what the tracking posts to GitHub or Azure Boards holds it busy (#1800).
 type Holder = Arc<std::sync::OnceLock<crate::agent::Agent>>;
 
 /// A section of the run that `holder` names, if it names one (see [`Holder`]).
@@ -54,14 +54,16 @@ pub struct Tracking {
     pub tracked: TrackedRun,
     /// The issues as they are now, and what keeps them for a restart.
     kept: Kept,
-    /// The agent that runs it, for what posting to GitHub holds busy.
+    /// The agent that runs it, for what posting to GitHub or Azure Boards holds busy.
     holder: Holder,
 }
 
 impl Tracking {
     /// The tracking of a run tracked outside GitHub (see [`super::boards`]), whose `task`
     /// follows what `tx` tells it and ends with where the run is tracked: it was `tracked` when
-    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue.
+    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue. Once
+    /// [`Tracking::hold_with`] names the run's agent, a step's update and the run's end come
+    /// with a section of the run, for `task` to hold until they are tracked (#1800).
     pub(super) fn following(
         tx: tokio::sync::mpsc::UnboundedSender<Msg>,
         task: tokio::task::JoinHandle<TrackedRun>,
@@ -75,6 +77,7 @@ impl Tracking {
             texts: HashMap::new(),
             tracked,
             kept,
+            holder: Holder::default(),
         }
     }
 
@@ -90,7 +93,8 @@ impl Tracking {
     /// Has what it posts to GitHub hold `agent` busy, as the run's own sections do (see
     /// [`crate::agent::Agent::run_section`], #1800): a step's update from when the run tells
     /// it until it is on GitHub, as well as the plan record's edits and the issues it makes
-    /// later. A restart between them loses nothing and posts nothing twice.
+    /// later; for a run tracked in Azure Boards, a step's update and the run's end until they
+    /// are on its work items. A restart between them loses nothing and posts nothing twice.
     pub fn hold_with(&self, agent: &crate::agent::Agent) {
         let _ = self.holder.set(agent.clone());
     }

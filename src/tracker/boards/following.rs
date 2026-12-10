@@ -525,8 +525,10 @@ fn follow(mut run: BoardsRun, plan: &Plan) -> Tracking {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();
         while let Some(msg) = rx.recv().await {
-            match msg {
-                Msg::Step(id, state) => {
+            // The run's section it came with, held until it is on Azure Boards and kept for
+            // a restart (#1800).
+            let _section = match msg {
+                Msg::Step(id, state, section) => {
                     let Some(step) = plan.steps.iter().find(|s| s.id == id) else {
                         continue;
                     };
@@ -535,11 +537,15 @@ fn follow(mut run: BoardsRun, plan: &Plan) -> Tracking {
                         held.insert(id);
                     }
                     run.step(step, &state, m365).await;
+                    section
                 }
                 // Azure Boards keep no plan record to say what was paused.
                 Msg::Paused(_) => continue,
-                Msg::Finish(record) => run.finish(&record).await,
-            }
+                Msg::Finish(record, section) => {
+                    run.finish(&record).await;
+                    section
+                }
+            };
             keeping.changed(run.tracked());
         }
         run.tracked()

@@ -84,12 +84,12 @@ running agent keeps the old version until you restart it. A boss restarts by its
 way even with plans running, so you don't need to stop it. It waits only for the local work
 a restart would lose: chat questions (also those to the digital workers it supervises),
 plan drafts, Develop turns, checks and tasks, and the short sections of a web UI plan run
-that save its record, post to GitHub, merge or start a step. While the restart waits, a
-new section waits up to 30 seconds before it starts, so sections that keep starting can't
-hold the restart off; one that takes in a step's result or a sign-off that came doesn't
-wait. A plan run that waits, for its steps on peers, CI, sign-offs or `wait:`, doesn't
-hold up the restart: the run [goes on after it](#plan-resume), without posting a comment,
-merging or starting a step a second time, or losing a step's result or a sign-off. A
+that save its record, post to GitHub or Azure Boards, merge or start a step. While the
+restart waits, a new section waits up to 30 seconds before it starts, so sections that keep
+starting can't hold the restart off; one that takes in a step's result or a sign-off that
+came doesn't wait. A plan run that waits, for its steps on peers, CI, sign-offs or `wait:`,
+doesn't hold up the restart: the run [goes on after it](#plan-resume), without posting a
+comment, merging or starting a step a second time, or losing a step's result or a sign-off. A
 sign-off you answer once the restart has begun is refused, as a notice to answer again
 once the agent is back and asks again. A plan run that isn't kept for a restart, such as
 a scheduled plan on an agent without its web UI, holds it up until the run ends. While the
