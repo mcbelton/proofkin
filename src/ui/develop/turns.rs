@@ -448,7 +448,7 @@ fn audit_peer_turn(
         TurnEnd::TimedOut(minutes) => Some(anyhow!("it ran longer than {minutes} minutes")),
     };
     let mut entry = AuditEntry::from_result(
-        &format!("{VIA}: lead session \"{}\"", session.title),
+        &format!("{LEAD}: lead session \"{}\"", session.title),
         &peer.id,
         task_id,
         task,
@@ -457,7 +457,7 @@ fn audit_peer_turn(
         started,
     );
     entry.origin = Some(format!(
-        "{VIA}: a turn of lead session \"{}\" ran on {}, with this agent's lead tools",
+        "{LEAD}: a turn of lead session \"{}\" ran on {}, with this agent's lead tools",
         session.title, peer.name
     ));
     entry.model = delivered.and_then(|d| d.model.clone());
@@ -906,7 +906,7 @@ mod tests {
         let title = session["title"].as_str().unwrap();
         let audit = f.audit();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].peer, format!("Develop: lead session \"{title}\""));
+        assert_eq!(audit[0].peer, format!("Lead: lead session \"{title}\""));
         assert_eq!(audit[0].peer_id, w.agent.id().to_string());
         assert_eq!(audit[0].outcome, crate::audit::Outcome::Done);
         assert_eq!(audit[0].model.as_deref(), Some("fake-model"));

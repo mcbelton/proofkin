@@ -19991,7 +19991,7 @@ async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked
     );
     assert_eq!(
         step(&linked, "build")["detail"],
-        "Say what you want to build: Develop opens on app with your text"
+        "Say what you want to build: Lead opens on app with your text"
     );
     assert_eq!(step(&linked, "machines")["done"], false);
 

@@ -172,7 +172,7 @@ Run the first plan from **Plan** mode: its playbook `connect-<folder>` learns th
 into the knowledge base, proves its `test` check (or its first check) passes as documented,
 and asks you to confirm.
 
-Then choose **Develop** in the composer, pick the worker's folder as its **Folder**, and
+Then choose **Lead** in the composer, pick the worker's folder as its **Folder**, and
 describe what you want in your words. The lead drafts the plan, and you approve it before
 anything runs.
 
@@ -240,7 +240,7 @@ These still help where Connect a repository doesn't fit:
   repository** (type `owner/repo`, or search your repositories and pick one) clones it on
   this machine, with a worktree per task. Then **Choose where work runs**: **Run work on this
   machine**, or **Invite a worker…** for another machine, which you send the
-  `proofkin join` command it prints. **What do you want to build?** then opens Develop on
+  `proofkin join` command it prints. **What do you want to build?** then opens Lead on
   the repository with your text.
 - **For scripts**, `proofkin start` does that in one command and asks nothing:
 
@@ -260,7 +260,7 @@ These still help where Connect a repository doesn't fit:
 - [Connect a repository](connect-repository.md): each stage, and the agent's API.
 - [Azure DevOps](azure-devops.md): the account of a repository on Azure DevOps, its
   permissions, and the branch policies Proofkin waits for.
-- [Develop: lead sessions](../README.md#develop-lead-sessions): how the lead drafts,
+- [Lead sessions](../README.md#lead-sessions): how the lead drafts,
   revises and runs plans.
 - [Add a worker on another machine](../README.md#add-a-worker-on-another-machine), with its
   checks and limits.

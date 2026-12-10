@@ -5,7 +5,7 @@
 //! ```text
 //! # Owner decisions
 //!
-//! - Release on Tuesdays only. (2026-12-08 10:15:02 UTC, in a Develop session)
+//! - Release on Tuesdays only. (2026-12-08 10:15:02 UTC, in a lead session)
 //! ```
 //!
 //! A line says where a decision was said, never what else was said there: a lead session's
@@ -60,7 +60,7 @@ pub struct Decision {
     pub text: String,
     /// When they said it: `YYYY-MM-DD HH:MM:SS`, in UTC.
     pub date: String,
-    /// Where they said it, as "in a Develop session".
+    /// Where they said it, as "in a lead session".
     pub said: String,
 }
 

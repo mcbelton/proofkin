@@ -1,9 +1,9 @@
 # Your decisions
 
-When you decide something in a [lead session](../README.md#develop-lead-sessions), such as
+When you decide something in a [lead session](../README.md#lead-sessions), such as
 "release on Tuesdays only" or "always run heavy steps on #devboxes", its lead can propose to
 keep it, in your own words. Once you approve, the decision is a line of your knowledge topic
-`owner-decisions`, which the Develop leads, the plan drafter and the boss's delegated judgment
+`owner-decisions`, which the leads, the plan drafter and the boss's delegated judgment
 read pinned first (section 2). Nothing is kept without your approval, the topic is private, and
 you can edit or delete any line of it on the Knowledge page.
 
@@ -15,7 +15,7 @@ a line, each with its date and where it was said.
 ```text
 # Owner decisions
 
-- Release on Tuesdays only. (2026-12-08 10:15:02 UTC, in a Develop session)
+- Release on Tuesdays only. (2026-12-08 10:15:02 UTC, in a lead session)
 - Run heavy steps on #devboxes only. (2026-12-09 08:02:44 UTC, on the Knowledge page)
 ```
 
@@ -23,8 +23,9 @@ a line, each with its date and where it was said.
   redacted.
 - **Its date**, in UTC, is when you said it: the time of your message the lead took the words
   from, or the time you saved the line on the Knowledge page.
-- **Where it was said** is `in a Develop session` or `on the Knowledge page`: never which
-  session, nor what else was said there (section 6).
+- **Where it was said** is `in a lead session` or `on the Knowledge page`: never which
+  session, nor what else was said there (section 6). A decision kept before the Develop tab
+  was named Lead still says `in a Develop session`.
 
 The first decision you approve makes the topic. From then on it changes one line at a time, and
 only as you say: when you approve a lead's proposal (section 4), or edit or delete a line on the
@@ -48,7 +49,7 @@ external-content envelope ([security model](../README.md#security-model)).
 
 | Who | Where | What it is told to do with them |
 | --- | --- | --- |
-| A Develop lead | The prompt of each of its turns that runs on this agent, right after the lead's instructions and before the session and its conversation; and the answer of its `lessons` tool, before the planning lessons | Keep to them in what it plans, files, runs and reviews, the newer where two disagree; what you say in the session holds over them. Don't copy them into issues, plans or reviews. |
+| A lead | The prompt of each of its turns that runs on this agent, right after the lead's instructions and before the session and its conversation; and the answer of its `lessons` tool, before the planning lessons | Keep to them in what it plans, files, runs and reviews, the newer where two disagree; what you say in the session holds over them. Don't copy them into issues, plans or reviews. |
 | The plan drafter | Its prompt, ahead of the [lessons from earlier runs](../README.md#plans-learn-from-their-runs), for every plan it drafts: from the web UI, `proofkin plan draft`, the `draft_plan` MCP tool or a lead's `draft_plan`, but for a lead's turn that runs on a peer (section 3) | They outrank any lesson from earlier runs. Keep the plan to them, the newer where two disagree, unless your goal or note says otherwise. Don't copy them into the plan: its steps go to peers. |
 | The boss's delegated judgment | Its review of a [delegated sign-off](../README.md#evidence-driven-development-with-agents), before the review files and the excerpts of the work; and its review of the pull request comments a worker [declined](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan), before the plan task, the threads and the diff | Judge the work by them too, the newer where two disagree: don't ask for a change that goes against one, and a declined comment that asks for what one rules out doesn't hold. Don't quote them: a list of changes goes to the peers that redo the work, and the reasons are posted on GitHub. |
 
@@ -86,7 +87,7 @@ your decisions into what they write (section 2).
 
 ## 4. The lead's remember, update and forget
 
-A Develop lead proposes to keep, change or forget a decision with three lead tools. Its
+A lead proposes to keep, change or forget a decision with three lead tools. Its
 instructions ([skills/lead.md](../skills/lead.md), section 9) tell it to propose `remember` when
 you state a decision that should hold beyond the session, in your words, and `update` or
 `forget` when you change or drop one.
@@ -161,7 +162,7 @@ heavy steps anywhere.": it is no longer among my decisions.*, or, for a decision
 
 ### What approving does
 
-- `remember` adds the decision at the end, said `in a Develop session`, dated when you said it.
+- `remember` adds the decision at the end, said `in a lead session`, dated when you said it.
 - `update` changes the decision in its place to your new words, dated when you said them.
 - `forget` removes its line.
 
@@ -172,7 +173,7 @@ same decision was kept meanwhile, approving changes nothing and the lead is told
 ## 5. On the Knowledge page
 
 Open `owner-decisions` under **Knowledge**. It lists your decisions in the topic's order, each
-with its words, then when and where you said it (*Said …, in a Develop session*). It has no
+with its words, then when and where you said it (*Said …, in a lead session*). It has no
 **Add**: a lead proposes a decision from your words, and it is kept once you approve. With no
 decisions, it says how they are kept.
 
@@ -196,7 +197,7 @@ log (section 7).
 
 A lead's prompt has its own session's conversation and nothing of another session's. What you
 decide in one session reaches the others only as a decision you approved: a line that says it was
-said `in a Develop session`, never which session, nor what else was said there. Archiving or
+said `in a lead session`, never which session, nor what else was said there. Archiving or
 deleting the session leaves the decisions you approved in it; edit or delete them on the
 Knowledge page.
 
@@ -207,12 +208,14 @@ It names the proposal by its size and SHA-256, never its words, and the session 
 its title, which may be your first message:
 
 ```text
-Develop: remembered a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
-Develop: changed a decision of yours, as you reworded and approved it (lead session 4be0c1d2e3f40516)
-Develop: forgot a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
-Develop: you rejected remembering a decision of yours (lead session 4be0c1d2e3f40516)
-Develop: couldn't forget a decision of yours (lead session 4be0c1d2e3f40516): that decision isn't among the owner's decisions any more: it was changed or deleted since the lead asked
+Lead: remembered a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
+Lead: changed a decision of yours, as you reworded and approved it (lead session 4be0c1d2e3f40516)
+Lead: forgot a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
+Lead: you rejected remembering a decision of yours (lead session 4be0c1d2e3f40516)
+Lead: couldn't forget a decision of yours (lead session 4be0c1d2e3f40516): that decision isn't among the owner's decisions any more: it was changed or deleted since the lead asked
 ```
+
+A line written before the Develop tab was named Lead starts with `Develop:` instead.
 
 The activity feed says the same of each approval, naming the session by its title instead; a
 rejection isn't in it. Each edit or delete on the Knowledge page is an audit line too, naming the

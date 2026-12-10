@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::{Change, Done, Origin, VIA, follow, now, plan_summary, record};
+use super::{Change, Done, LEAD, Origin, VIA, follow, now, plan_summary, record};
 use crate::develop::{self, EventKind};
 use crate::store::{FileLock, write_atomic_private};
 use crate::ui::{ApiError, AppState, Shared, internal};
@@ -448,7 +448,7 @@ pub(super) async fn check(s: &AppState) {
         Err(e) => {
             s.system(
                 "warn",
-                format!("{VIA}: couldn't read the waiting plans: {e:#}"),
+                format!("{LEAD}: couldn't read the waiting plans: {e:#}"),
             );
             return;
         }
@@ -494,7 +494,7 @@ pub(super) async fn check(s: &AppState) {
             Err(e) => {
                 s.system(
                     "warn",
-                    format!("{VIA}: couldn't take a waiting plan: {e:#}"),
+                    format!("{LEAD}: couldn't take a waiting plan: {e:#}"),
                 );
                 continue;
             }
@@ -531,7 +531,7 @@ async fn check_upgrade(s: &AppState, plan: &WaitingPlan, upgrade: &Upgrade) {
         Err(e) => {
             s.system(
                 "warn",
-                format!("{VIA}: couldn't take a waiting plan: {e:#}"),
+                format!("{LEAD}: couldn't take a waiting plan: {e:#}"),
             );
             return;
         }

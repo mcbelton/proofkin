@@ -154,12 +154,20 @@ export const SCREENS = [
     },
   },
   {
-    name: "Develop",
+    name: "Lead",
     root: "#main",
     measure: sessionRow,
     open: async (page) => {
-      await page.locator('#composer [data-mode="develop"]').click();
+      // The composer's Lead tab (#1815), found by its name: none of the tab, its tooltip and its
+      // pane's heading says Develop.
+      const tab = page.getByRole("radio", { name: /^Lead( \(needs you\))?$/ });
+      await expect(tab).toHaveAttribute("data-mode", "develop");
+      await expect(page.getByRole("radio", { name: /Develop/ })).toHaveCount(0);
+      await expect(tab).not.toHaveAttribute("title", /Develop/);
+      await tab.click();
       await expect(page.locator("#develop-view")).toBeVisible();
+      await expect(page.getByRole("region", { name: "Lead", exact: true })).toBeVisible();
+      await expect(page.locator("#develop-h")).toHaveText("Lead");
       await page.locator("#develop-sessions .develop-item-open").first().click();
       await expect(page.locator("#develop-feed")).toBeVisible();
       // The open session's settings, folded into their summary line.

@@ -14,7 +14,7 @@ use super::*;
 pub(super) const TOOLS: [&str; 3] = ["remember", "update", "forget"];
 
 /// Where a decision the owner approved in a lead session was said.
-const SAID: &str = "in a Develop session";
+const SAID: &str = "in a lead session";
 
 /// Words of the owner's, as they wrote them in one of their messages in the session (their
 /// secrets redacted), and when.
@@ -438,7 +438,7 @@ fn find<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
 }
 
 /// Makes `proposal`, which the owner approved, in their decisions: a decision remembered is
-/// dated when they said it, in a Develop session, and one updated changes in its place.
+/// dated when they said it, in a lead session, and one updated changes in its place.
 pub(super) fn carry_out(s: &Shared, proposal: &Proposal) -> Result<Done> {
     let kb = s.profile_now().knowledge();
     let decided = |words: &Words| decisions::Decision::new(&words.text, SAID, words.said_ms / 1000);
@@ -517,8 +517,8 @@ pub(super) fn record(
         }
     };
     let said = |session: &str| match &failed {
-        Some((_, error)) => format!("{VIA}: {what} ({session}): {error}"),
-        None => format!("{VIA}: {what} ({session})"),
+        Some((_, error)) => format!("{LEAD}: {what} ({session}): {error}"),
+        None => format!("{LEAD}: {what} ({session})"),
     };
     if outcome.is_some() {
         let kind = if failed.is_some() { "warn" } else { "task" };
@@ -528,7 +528,7 @@ pub(super) fn record(
     let mut task = LlmTask::new(origin.provider, proposal.stored().to_string());
     task.share = Some(origin.folder.clone());
     let mut entry = AuditEntry::from_result(
-        &format!("{VIA}: {session}"),
+        &format!("{LEAD}: {session}"),
         &s.agent.id(),
         0,
         &task,
@@ -580,7 +580,7 @@ mod tests {
         decisions::decisions(&text.unwrap_or_default())
     }
 
-    /// Decision `text`, said in a Develop session in the owner's message at `at_ms`, as it is
+    /// Decision `text`, said in a lead session in the owner's message at `at_ms`, as it is
     /// saved.
     fn said_in_a_session(text: &str, at_ms: &Value) -> Decided {
         Decided::new(text, SAID, at_ms.as_u64().unwrap() / 1000)
@@ -681,13 +681,13 @@ mod tests {
         assert!(drafted.contains(&pinned), "{drafted}");
 
         let done = |session: &str| {
-            format!("Develop: remembered a decision of yours, as you approved ({session})")
+            format!("Lead: remembered a decision of yours, as you approved ({session})")
         };
         assert_eq!(f.feed(), [done(&format!("lead session \"{title}\""))]);
         let audit = f.audit();
         assert_eq!(audit.len(), 1, "{audit:?}");
         assert_eq!(audit[0].outcome, Outcome::Done);
-        assert_eq!(audit[0].peer, format!("Develop: lead session {id}"));
+        assert_eq!(audit[0].peer, format!("Lead: lead session {id}"));
         assert_eq!(audit[0].origin, Some(done(&format!("lead session {id}"))));
         let log = audit_log(&f);
         assert!(!log.contains("devboxes"), "{log}");
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(audit.len(), 1, "{audit:?}");
         assert_eq!(audit[0].outcome, Outcome::Refused);
         let rejected =
-            format!("Develop: you rejected remembering a decision of yours (lead session {id})");
+            format!("Lead: you rejected remembering a decision of yours (lead session {id})");
         assert_eq!(audit[0].origin, Some(rejected));
         let log = audit_log(&f);
         assert!(!log.contains("Tuesdays"), "{log}");
@@ -873,7 +873,7 @@ mod tests {
         let audited: Vec<_> = f.audit().into_iter().map(|e| e.origin).collect();
         let approved = |did: &str| {
             Some(format!(
-                "Develop: {did} a decision of yours, as you approved (lead session {id})"
+                "Lead: {did} a decision of yours, as you approved (lead session {id})"
             ))
         };
         assert_eq!(audited, [approved("changed"), approved("forgot")]);
@@ -946,7 +946,7 @@ mod tests {
         assert_eq!(
             f.feed(),
             [format!(
-                "Develop: remembered a decision of yours, as you reworded and approved it (lead \
+                "Lead: remembered a decision of yours, as you reworded and approved it (lead \
                  session \"{title}\")"
             )]
         );

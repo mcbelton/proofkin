@@ -59,7 +59,7 @@ function startRender() {
   const left = steps.filter((s) => !s.done).length;
   $("#start-summary").textContent = left
     ? `${steps.length - left} of ${steps.length} steps done.`
-    : "All steps done: the lead drafts your plans in Develop.";
+    : "All steps done: the lead drafts your plans on the Lead tab.";
 }
 
 /** The steps as the page shows them: the agent's, with where the folders' checks run (step 3)
@@ -487,19 +487,19 @@ function startBuildAction(data) {
   const error = el("p", { class: "form-error", id: "start-build-error", role: "alert" });
   const text = el("textarea", { id: "start-build-text", rows: "3", "aria-describedby": "start-build-hint" });
   const button = el("button", { type: "button", class: "btn primary", onclick: () => startBuild(text, folder.name, error) },
-    "Open in Develop");
+    "Open in Lead");
   return el("div", { class: "start-action" },
     el("label", { for: "start-build-text", text: `Describe it in your words (in ${folder.repo})` }),
     text,
     el("p", {
       class: "muted small", id: "start-build-hint",
-      text: `Opens Develop on ${folder.name} with your text. Send it there, and the lead drafts the first plan.`,
+      text: `Opens Lead on ${folder.name} with your text. Send it there, and the lead drafts the first plan.`,
     }),
     error,
     el("div", { class: "start-buttons" }, button));
 }
 
-/** Opens Develop on `folder` with the owner's text in its message box: nothing is sent yet. */
+/** Opens Lead on `folder` with the owner's text in its message box: nothing is sent yet. */
 async function startBuild(textarea, folder, error) {
   const text = textarea.value.trim();
   error.textContent = "";
@@ -521,7 +521,7 @@ async function startBuild(textarea, folder, error) {
   input.value = text;
   input.dispatchEvent(new Event("input", { bubbles: true }));
   input.focus();
-  toast("Your text is in Develop: Send asks the lead for the first plan");
+  toast("Your text is in Lead: Send asks the lead for the first plan");
 }
 
 // ---------- Set up more ----------

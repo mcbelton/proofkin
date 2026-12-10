@@ -679,10 +679,10 @@ pub(super) fn record(
 ) {
     let session = format!("lead session \"{}\"", origin.title);
     let (kind, line, error) = match outcome {
-        Ok(done) => ("task", format!("{VIA}: {} ({session})", done.text), None),
+        Ok(done) => ("task", format!("{LEAD}: {} ({session})", done.text), None),
         Err(e) => {
             let error = crate::redact::redact(&format!("{e:#}")).0;
-            let line = format!("{VIA}: couldn't {} ({session}): {error}", change.summary());
+            let line = format!("{LEAD}: couldn't {} ({session}): {error}", change.summary());
             ("warn", line, Some(error))
         }
     };
@@ -691,7 +691,7 @@ pub(super) fn record(
     task.share = Some(origin.folder.clone());
     let failed = error.map(|e| anyhow!(e));
     let mut entry = AuditEntry::from_result(
-        &format!("{VIA}: {session}"),
+        &format!("{LEAD}: {session}"),
         &s.agent.id(),
         task_id.unwrap_or_default(),
         &task,
@@ -825,12 +825,11 @@ mod tests {
         );
 
         let title = session["title"].as_str().unwrap();
-        let line =
-            format!("Develop: filed #42 \"Show what a plan costs\" (lead session \"{title}\")");
+        let line = format!("Lead: filed #42 \"Show what a plan costs\" (lead session \"{title}\")");
         assert_eq!(f.feed(), std::slice::from_ref(&line));
         let audit = f.audit();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].peer, format!("Develop: lead session \"{title}\""));
+        assert_eq!(audit[0].peer, format!("Lead: lead session \"{title}\""));
         assert_eq!(audit[0].origin.as_deref(), Some(line.as_str()));
         assert_eq!(audit[0].outcome, crate::audit::Outcome::Done);
         assert_eq!(audit[0].share, "app");
@@ -885,6 +884,8 @@ mod tests {
             format!("I approved your request to run a plan of 1 step: ran plan {plan}.")
         );
         assert!(reply["result"]["steps"]["ok"].is_u64(), "{reply}");
+        // Stored as before the tab was named Lead, which the page shows as asked by a lead
+        // session.
         assert!(
             f.server
                 .shared
@@ -892,13 +893,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|t| t.plan == Some(plan) && t.via == Some(VIA)),
+                .any(|t| t.plan == Some(plan) && t.via == Some("Develop")),
             "the plan's steps say a lead session asked for them"
         );
         let feed = f.feed();
         assert_eq!(feed.len(), 1, "{feed:?}");
         assert!(
-            feed[0].starts_with(&format!("Develop: ran plan {plan} (lead session \"")),
+            feed[0].starts_with(&format!("Lead: ran plan {plan} (lead session \"")),
             "{feed:?}"
         );
         let audit = f.audit();
@@ -953,7 +954,7 @@ mod tests {
         let feed = f.feed();
         assert_eq!(feed.len(), 1, "{feed:?}");
         assert!(
-            feed[0].starts_with("Develop: filed #42 \"The sign-in page fails\" (lead session"),
+            feed[0].starts_with("Lead: filed #42 \"The sign-in page fails\" (lead session"),
             "{feed:?}"
         );
         assert_eq!(f.audit().len(), 1);
@@ -1132,7 +1133,7 @@ mod tests {
         assert_eq!(
             f.feed(),
             [format!(
-                "Develop: requested changes on pull request acme/app#12 with 1 line comment \
+                "Lead: requested changes on pull request acme/app#12 with 1 line comment \
                  (lead session \"{title}\")"
             )]
         );
@@ -1140,8 +1141,8 @@ mod tests {
         f.agent.shutdown().await;
     }
 
-    /// Starts plan `text` as the owner does, and cancels it at its sign-off; the run saved.
-    async fn stopped_run(s: &AppState, text: &str) -> String {
+    /// Starts plan `text` as the owner does; its step ok's task, once it waits for its sign-off.
+    async fn signing_off(s: &AppState, text: &str) -> u64 {
         let Json(plan) = crate::ui::create_plan(
             State(s.clone()),
             Json(crate::ui::PlanBody {
@@ -1158,7 +1159,12 @@ mod tests {
         })
         .await
         .expect("an open sign-off");
-        let task = plan["steps"]["ok"].as_u64().unwrap();
+        plan["steps"]["ok"].as_u64().unwrap()
+    }
+
+    /// Starts plan `text` as the owner does, and cancels it at its sign-off; the run saved.
+    async fn stopped_run(s: &AppState, text: &str) -> String {
+        let task = signing_off(s, text).await;
         let Json(cancelled) = crate::ui::cancel_task(State(s.clone()), Path(task))
             .await
             .unwrap();
@@ -1248,28 +1254,67 @@ mod tests {
         assert_eq!(feed.len(), 4, "{feed:?}");
         assert_eq!(
             feed[0],
-            format!(
-                "Develop: cancelled the automatic resume of run {run} (lead session \"{title}\")"
-            )
+            format!("Lead: cancelled the automatic resume of run {run} (lead session \"{title}\")")
         );
         assert!(
             feed[1].starts_with(&format!(
-                "Develop: couldn't cancel the automatic resume of run {run}"
+                "Lead: couldn't cancel the automatic resume of run {run}"
             )),
             "{feed:?}"
         );
         assert!(
             feed[2].starts_with(&format!(
-                "Develop: couldn't resume run {run} (step ok again on @zed)"
+                "Lead: couldn't resume run {run} (step ok again on @zed)"
             )),
             "{feed:?}"
         );
         assert_eq!(
             feed[3],
             format!(
-                "Develop: resumed run {run} as plan {plan} (run {new_run}) (lead session \
+                "Lead: resumed run {run} as plan {plan} (run {new_run}) (lead session \
                  \"{title}\")"
             )
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// A step a lead cancels says the lead session cancelled it, by its title, as the feed does.
+    #[tokio::test]
+    async fn a_step_a_lead_cancels_says_its_lead_session_cancelled_it() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let task = signing_off(&s, "retro: off\nok approve @me Approve the release").await;
+        f.script(vec![
+            vec![("cancel_task", json!({ "task_id": task }))],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Stop the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let called = &session["messages"][1]["tools"][0];
+        assert_eq!(called["error"], false, "{session}");
+        let title = session["title"].as_str().unwrap();
+        let output = || {
+            s.tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| t.id == task)
+                .and_then(|t| t.output.clone())
+        };
+        let said = format!("Cancelled by lead session \"{title}\".");
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while output().as_deref() != Some(said.as_str()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!(output().as_deref(), Some(said.as_str()));
+        assert_eq!(
+            f.feed(),
+            [format!(
+                "Lead: cancelled task {task} (lead session \"{title}\")"
+            )]
         );
         f.agent.shutdown().await;
     }
