@@ -537,6 +537,11 @@ pub struct TrustStore {
     /// revocation that recovery key signs drops the peer (see [`Self::apply_revocation`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recovery: BTreeMap<String, EndpointId>,
+    /// Each peer's operating system (`linux`, `windows`, `macos`), by its endpoint ID, as its
+    /// last hello told it (#1781): kept while it is offline, for the plan check's warning of
+    /// steps asking for runs on one no member of their squad runs. Older peers tell none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub os: BTreeMap<String, String>,
     /// Keys a successor statement replaced, by endpoint ID: each works as its successor's
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -591,6 +596,7 @@ impl Default for TrustStore {
             others: BTreeSet::new(),
             machine_readings: BTreeSet::new(),
             recovery: BTreeMap::new(),
+            os: BTreeMap::new(),
             retiring: BTreeMap::new(),
             own_marks: OwnMarks::default(),
         }
@@ -791,6 +797,30 @@ impl TrustStore {
         }
         self.recovery.insert(id.to_string(), recovery);
         true
+    }
+
+    /// Records `os` as the operating system the allowlisted peer `id`'s hello told, in lower
+    /// case, replacing the one it told before. A name that isn't one (empty, over 32
+    /// characters, or anything but letters, digits and `_`) is left out. Says whether it
+    /// changed what is recorded.
+    pub fn remember_os(&mut self, id: &EndpointId, os: &str) -> bool {
+        let os = os.to_ascii_lowercase();
+        if os.is_empty()
+            || os.len() > 32
+            || !os.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !self.peers.iter().any(|p| &p.id == id)
+            || self.os.get(&id.to_string()) == Some(&os)
+        {
+            return false;
+        }
+        self.os.insert(id.to_string(), os);
+        true
+    }
+
+    /// The operating system the allowlisted peer `name` last told, if it told one.
+    pub fn os_of(&self, name: &str) -> Option<&str> {
+        let peer = self.get_by_name(name)?;
+        self.os.get(&peer.id.to_string()).map(String::as_str)
     }
 
     /// Moves the trust and grants of each key the successor statements in `chain` replace
@@ -1089,6 +1119,7 @@ impl TrustStore {
         let key = id.to_string();
         self.control_scopes.remove(&key);
         self.recovery.remove(&key);
+        self.os.remove(&key);
         self.retiring.remove(&key);
         self.retiring.retain(|_, r| &r.successor != id);
         self.others.remove(id);
@@ -1493,6 +1524,28 @@ mod tests {
             github: None,
             agents: Vec::new(),
         }
+    }
+
+    /// The allowlist keeps the operating system each peer's hello last told (#1781): only an
+    /// allowlisted peer's, in lower case, and a name that isn't one is left out; it goes with
+    /// the peer's entry.
+    #[test]
+    fn the_allowlist_keeps_the_operating_system_a_peer_last_told_until_it_leaves() {
+        let mut store = TrustStore::default();
+        let alpha = peer("alpha");
+        let id = alpha.id;
+        assert!(!store.remember_os(&id, "linux"), "not allowlisted");
+        store.peers.push(alpha);
+        assert!(store.remember_os(&id, "Windows"));
+        assert!(!store.remember_os(&id, "windows"), "unchanged");
+        for odd in ["", "win dows", "a/b", &"x".repeat(33)] {
+            assert!(!store.remember_os(&id, odd), "{odd:?}");
+        }
+        assert_eq!(store.os_of("alpha"), Some("windows"));
+        assert!(store.remember_os(&id, "linux"));
+        assert_eq!(store.os_of("alpha"), Some("linux"));
+        assert!(store.remove("alpha"));
+        assert!(store.os.is_empty());
     }
 
     #[test]

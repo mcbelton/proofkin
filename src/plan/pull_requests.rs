@@ -30,12 +30,15 @@ pub(super) fn signoff_steps(
 }
 
 /// Keeps the review criteria for every eligible sign-off, even when delegation is
-/// off: the boss can take it up later while the same approval request is open.
+/// off: the boss can take it up later while the same approval request is open. `sent_back`
+/// is what earlier sign-offs of the step were sent back for (see
+/// [`crate::signoff::Review::sent_back`]).
 pub(super) fn delegated_review(
     plan: &Plan,
     step: &Step,
     earlier: &std::collections::BTreeSet<String>,
     ctx: &RunContext,
+    sent_back: &[String],
 ) -> Option<crate::signoff::Review> {
     let profile = ctx.owner_profile.as_ref()?;
     if plan.delegate_off
@@ -66,6 +69,7 @@ pub(super) fn delegated_review(
         criteria: step.own_text().to_owned(),
         interrupted: false,
         pull_request_ci,
+        sent_back: sent_back.to_vec(),
         earlier: plan
             .steps
             .iter()
@@ -1028,7 +1032,7 @@ mod tests {
         for (pr, expected) in [("ship after final", true), ("ship after inspect", false)] {
             let plan = Plan::parse(&format!("{work}\n{pr} pr @worker:app")).unwrap();
             let earlier = ancestors(&plan, "ok");
-            let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx).unwrap();
+            let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx, &[]).unwrap();
             assert_eq!(review.pull_request_ci, expected);
             assert_eq!(review.earlier.len(), 2);
             let build = &review.earlier[0];

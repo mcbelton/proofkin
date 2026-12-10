@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "EDD-1781-OS-RUNS",
+      "area": "plans",
+      "claim": "The plan check, when a plan is drafted, checked and started, warns of a step whose text asks for runs on an operating system no member of its squad runs, naming the system and the squad; a sign-off whose text asks for such runs is checked against the squads of the steps it runs after. It looks for a request to run there (\"200-run loops on Linux and Windows\", \"run the tests on macOS\"), not any mention of a system's name, and warns only when every member's system is known: a member whose system isn't known might run it.",
+      "tests": [
+        "lib::plan::os_runs::a_plan_asking_for_linux_runs_on_an_all_windows_squad_gets_a_warning_naming_linux_and_the_squad",
+        "lib::plan::os_runs::a_plan_asking_for_linux_runs_gets_no_warning_when_a_member_of_its_squad_runs_linux_or_may",
+        "lib::plan::os_runs::only_a_request_to_run_on_a_system_counts_not_a_mention_of_its_name"
+      ]
+    },
+    {
+      "id": "EDD-1781-PEER-OS",
+      "area": "network",
+      "claim": "Each peer's hello tells the operating system it runs on, an optional field older peers leave out. The boss keeps the last one each allowlisted peer told in its allowlist, also while the peer is offline and after a restart, and forgets it with the peer's entry; a name that isn't one is left out.",
+      "tests": [
+        "lib::protocol::hello_with_addresses_round_trips",
+        "lib::trust::the_allowlist_keeps_the_operating_system_a_peer_last_told_until_it_leaves",
+        "agents::the_boss_keeps_the_operating_system_each_peers_hello_tells"
+      ]
+    }
+  ]
+}

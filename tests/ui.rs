@@ -7764,9 +7764,17 @@ async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
     let (worker, redo) = signoff_worker(&profile, repo.path()).await;
     redo.add_permits(1);
     let note = "In changes.txt write: a line from the delegated review.";
+    let first = "In changes.txt write: a line from the delegated review.\nMissing:\n\
+                 - work: a line from the delegated review in changes.txt";
     let model = Arc::new(SignoffReviewer::new([
-        Ok("CHANGES\nIn changes.txt write: a line from the delegated review."),
-        Ok("CHANGES\nThe changelog still needs more detail."),
+        Ok(
+            "CHANGES\nIn changes.txt write: a line from the delegated review.\nMissing:\n\
+            - work: a line from the delegated review in changes.txt",
+        ),
+        Ok(
+            "CHANGES\nThe changelog still needs more detail.\nMissing:\n\
+            - work: more detail in the changelog",
+        ),
     ]));
     let (page, server) =
         signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
@@ -7780,11 +7788,16 @@ async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
     let added = "+a line from the delegated review.";
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains(note) && prompts[1].contains(added));
+    // The next review is told what the first sent the sign-off back for.
+    assert!(prompts[1].contains(
+        "<external_content source=\"earlier send-backs\">\n\
+         - a line from the delegated review in changes.txt\n</external_content>"
+    ));
     let shown = get_signoff_changes(&page, &approval).await;
     assert!(shown["steps"][0]["patch"].as_str().unwrap().contains(added));
     let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
     assert_eq!(audit.len(), 1, "only the first answer was used: {audit:?}");
-    assert_eq!(audit[0].approval_note.as_deref(), Some(note));
+    assert_eq!(audit[0].approval_note.as_deref(), Some(first));
     assert!(
         audit[0]
             .origin
@@ -7831,8 +7844,10 @@ async fn restarting_a_pending_sign_off_does_not_restore_spent_change_rounds() {
     profile.set_delegate_signoffs(true).unwrap();
     let gate = Arc::new(Semaphore::new(0));
     let mut model = SignoffReviewer::new([
-        Ok("CHANGES\nAdd more detail in changes.txt."),
-        Ok("CHANGES\nThere still isn't enough detail."),
+        Ok(
+            "CHANGES\nAdd more detail in changes.txt.\nMissing:\n- work: more detail in changes.txt",
+        ),
+        Ok("CHANGES\nThere still isn't enough detail.\nMissing:\n- work: enough detail"),
     ]);
     model.gate = Some(gate.clone());
     let (page, server) =
@@ -7847,8 +7862,141 @@ async fn restarting_a_pending_sign_off_does_not_restore_spent_change_rounds() {
     );
     assert_eq!(
         entries[0].approval_note.as_deref(),
-        Some("Add more detail in changes.txt.")
+        Some("Add more detail in changes.txt.\nMissing:\n- work: more detail in changes.txt")
     );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+/// A sign-off whose results say what it asks for couldn't be produced where the workers run
+/// (#1781): the boss's delegated judgment doesn't send it back, it leaves it to the owner with
+/// what is missing and why, where the owner answers it.
+#[tokio::test]
+async fn a_delegated_sign_off_whose_results_report_an_environment_limit_waits_for_the_owner() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(1);
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "CHANGES\n1. Run the 200-run loop on Linux.\nMissing:\n\
+         - environment: the 200-run loop on Linux | why: impl reports WSL returned \
+         Wsl/E_ACCESSDENIED, and no member of the squad runs Linux\n\
+         Checked:\nThe Windows loop's results.",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=2 Run the 200-run loops \
+         on Linux and Windows.",
+    )
+    .await;
+    let approval = delegated_handoff(&page, "the workers can't produce where they run").await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    let reason = state["approvals"][0]["delegation_error"].as_str().unwrap();
+    assert!(
+        reason.contains(
+            "the 200-run loop on Linux (why: impl reports WSL returned Wsl/E_ACCESSDENIED, and \
+             no member of the squad runs Linux)"
+        ),
+        "{reason}"
+    );
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(
+        audit[0]
+            .origin
+            .as_deref()
+            .unwrap()
+            .ends_with("left for the owner")
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    let run = proofkin::runs::RunRecord::load(&profile.runs_dir(), runs[0]["id"].as_str().unwrap())
+        .unwrap();
+    let proofkin::plan::StepState::Done { output, .. } = &run.steps[1].state else {
+        panic!(
+            "the owner's approval ends the sign-off: {:?}",
+            run.steps[1].state
+        );
+    };
+    assert!(output.starts_with("Approved by boss"), "{output}");
+    // It wasn't sent back: the work wasn't done again, and the model was asked once.
+    assert_eq!(redo.available_permits(), 1);
+    assert_eq!(model.prompts.lock().unwrap().len(), 1);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+/// The boss's delegated judgment sends a sign-off back once for a missing item (#1781): when a
+/// later sign-off of the step finds the same item still missing, even after the boss restarted,
+/// it goes to the owner, saying so.
+#[tokio::test]
+async fn a_second_delegated_send_back_for_the_same_item_goes_to_the_owner_after_a_restart() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(1);
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("CHANGES\n1. Add the Linux loop's results.\nMissing:\n\
+            - work: the 200-run loop results on Linux\nChecked:\nfeature.txt"),
+        Err("fake model is offline"),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=3 Review it",
+    )
+    .await;
+    delegated_handoff(&page, "fake model is offline").await;
+    let told = "<external_content source=\"earlier send-backs\">\n\
+                - the 200-run loop results on Linux\n</external_content>";
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains(told) && prompts[1].contains(told));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "CHANGES\n1. Add the Linux loop's results.\nMissing:\n\
+         - work: The 200-run loop results on Linux.\nChecked:\nchanges.txt",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    let approval = delegated_handoff(
+        &page,
+        "it was sent back once for this, and the same thing is still missing: The 200-run loop \
+         results on Linux",
+    )
+    .await;
+    assert!(model.prompts.lock().unwrap()[0].contains(told));
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    assert!(
+        audit[0]
+            .origin
+            .as_deref()
+            .unwrap()
+            .ends_with("asked for changes")
+            && audit[1]
+                .origin
+                .as_deref()
+                .unwrap()
+                .ends_with("left for the owner"),
+        "{audit:?}"
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
     worker.shutdown().await;

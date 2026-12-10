@@ -40,6 +40,12 @@ const MAX_NOTE_CHARS: usize = 8_000;
 const CUT: &str = "\n\nSome excerpts were omitted or shortened; read the full files above.";
 const TRUNCATED: &str = "\n[... truncated]";
 const CHECKED: &str = "\nChecked:\n";
+/// The line before a CHANGES answer's list of what is missing (see [`Missing`]).
+const MISSING: &str = "Missing:";
+/// How much of each missing item, and of why, the note to the owner quotes.
+const MAX_ITEM_CHARS: usize = 300;
+/// The longest note the boss leaves the owner when it doesn't send a sign-off back.
+const MAX_OWNER_NOTE_CHARS: usize = 2_000;
 /// What the boss's delegated judgment does with the owner's decisions, which it reads pinned
 /// first, before the work (see [`decisions`]): in a review of a sign-off, and of declined pull
 /// request comments.
@@ -59,7 +65,161 @@ pub(crate) struct Review {
     pub(crate) interrupted: bool,
     pub(crate) earlier: Vec<ReviewStep>,
     pub(crate) pull_request_ci: bool,
+    /// What the delegated judgment sent earlier sign-offs of this step back for: the work
+    /// items of its answers that asked for changes (see [`sent_back_items`]), kept with the
+    /// run. One still missing leaves the sign-off to the owner instead.
+    pub(crate) sent_back: Vec<String>,
 }
+
+/// One thing a CHANGES answer says is missing or wrong, under its `Missing:` line: `- work:
+/// <what>` when doing the work again can give it, or `- environment: <what> | why: <why>` when
+/// the steps' results say the environment is why it couldn't be produced (an OS, a tool or an
+/// access the members that run the steps don't have).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub(crate) item: String,
+    /// Why the workers can't produce it; none when it is the work that is missing.
+    pub(crate) environment: Option<String>,
+}
+
+/// The missing items of a CHANGES note: the lines after its `Missing:` line, up to `Checked:`.
+/// None when it has no such list, or a line isn't `- work: <what>` or `- environment: <what>
+/// | why: <why>`.
+pub(crate) fn missing_items(note: &str) -> Option<Vec<Missing>> {
+    let lines: Vec<&str> = note.lines().map(str::trim).collect();
+    let start = lines
+        .iter()
+        .rposition(|line| line.eq_ignore_ascii_case(MISSING))?;
+    let mut items = Vec::new();
+    for line in &lines[start + 1..] {
+        if line.eq_ignore_ascii_case(CHECKED.trim()) {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let line = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))?;
+        let (kind, rest) = line.split_once(':')?;
+        let missing = match kind.trim().to_ascii_lowercase().as_str() {
+            "work" => Missing {
+                item: rest.trim().to_owned(),
+                environment: None,
+            },
+            "environment" => {
+                let (item, why) = rest.split_once("| why:")?;
+                let why = why.trim();
+                if why.is_empty() {
+                    return None;
+                }
+                Missing {
+                    item: item.trim().to_owned(),
+                    environment: Some(why.to_owned()),
+                }
+            }
+            _ => return None,
+        };
+        if missing.item.is_empty() {
+            return None;
+        }
+        items.push(missing);
+    }
+    (!items.is_empty()).then_some(items)
+}
+
+/// What the boss's delegated judgment sent a sign-off back for, from its signed note: the work
+/// items of its `Missing:` list (see [`missing_items`]); none for a note without one.
+pub(crate) fn sent_back_items(note: &str) -> Vec<String> {
+    missing_items(note)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|missing| missing.environment.is_none())
+        .map(|missing| missing.item)
+        .collect()
+}
+
+/// Whether two missing items are the same: the same words in the same order, whatever their
+/// case, spacing, punctuation (a full stop, backticks, quotes, "200-run" or "200 run") or
+/// articles.
+fn same_item(left: &str, right: &str) -> bool {
+    let key = |item: &str| {
+        item.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .filter(|word| !matches!(word.as_str(), "a" | "an" | "the"))
+            .collect::<Vec<_>>()
+    };
+    let left = key(left);
+    !left.is_empty() && left == key(right)
+}
+
+/// Why a CHANGES answer that names `missing` goes to the owner rather than back to the
+/// workers, if it does: an item the workers can't produce where they run (the environment),
+/// or one an earlier sign-off of the step was already sent back for (`sent_back`). Sending
+/// either back would only repeat the round.
+fn left_for_owner(missing: &[Missing], sent_back: &[String]) -> Option<String> {
+    // The model's words, as the owner's card shows them: redacted, on one line, like the
+    // reply quoted when a review is unreadable.
+    let quote = |text: &str| {
+        let text = clean_excerpt(text, usize::MAX);
+        cut_text(text.trim_end_matches('.'), MAX_ITEM_CHARS)
+    };
+    let environment: Vec<String> = missing
+        .iter()
+        .filter_map(|m| {
+            let why = m.environment.as_deref()?;
+            Some(format!("{} (why: {})", quote(&m.item), quote(why)))
+        })
+        .collect();
+    let note = if !environment.is_empty() {
+        let mut note = format!(
+            "the review found missing what the workers can't produce where they run: {}. \
+             Sending it back would only repeat the same round.",
+            environment.join("; ")
+        );
+        let work: Vec<String> = missing
+            .iter()
+            .filter(|m| m.environment.is_none())
+            .map(|m| quote(&m.item))
+            .collect();
+        if !work.is_empty() {
+            note += &format!(" It also found this work missing: {}.", work.join("; "));
+        }
+        note
+    } else {
+        let again: Vec<String> = missing
+            .iter()
+            .filter(|m| sent_back.iter().any(|earlier| same_item(earlier, &m.item)))
+            .map(|m| quote(&m.item))
+            .collect();
+        if again.is_empty() {
+            return None;
+        }
+        format!(
+            "it was sent back once for this, and the same thing is still missing: {}. Sending \
+             it back again would only repeat the same round.",
+            again.join("; ")
+        )
+    };
+    Some(cut_text(&note, MAX_OWNER_NOTE_CHARS))
+}
+
+/// A delegated review whose answer would send the sign-off back for what the workers can't
+/// produce, or for the same thing again: the sign-off waits for the owner, with why.
+#[derive(Debug)]
+struct LeftForOwner {
+    reason: String,
+    verdict: Verdict,
+}
+
+impl std::fmt::Display for LeftForOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for LeftForOwner {}
 
 pub(crate) struct ReviewStep {
     pub(crate) id: String,
@@ -73,6 +233,7 @@ pub(crate) struct ReviewInput {
     prompt: String,
 }
 
+#[derive(Debug)]
 pub(crate) struct Verdict {
     pub(crate) answer: Answer,
     pub(crate) note: String,
@@ -84,6 +245,15 @@ pub(crate) struct Verdict {
 
 impl Verdict {
     pub(crate) fn record(&self, review: &Review, name: &str, id: &EndpointId, task_id: u64) {
+        let verb = if self.answer == Answer::Approve {
+            "approved"
+        } else {
+            "asked for changes"
+        };
+        self.record_as(review, verb, name, id, task_id);
+    }
+
+    fn record_as(&self, review: &Review, verb: &str, name: &str, id: &EndpointId, task_id: u64) {
         let mut entry = AuditEntry::from_result(
             name,
             id,
@@ -93,11 +263,6 @@ impl Verdict {
             Ok(()),
             self.started,
         );
-        let verb = if self.answer == Answer::Approve {
-            "approved"
-        } else {
-            "asked for changes"
-        };
         entry.share.clear();
         entry.origin = Some(format!("{}: {verb}", review.origin));
         entry.model = Some(self.model.clone());
@@ -139,10 +304,15 @@ impl Review {
             self.pull_request_ci,
             &files,
             &decisions,
+            &self.sent_back,
         )?;
         Ok(ReviewInput { folder, prompt })
     }
 
+    /// The model's answer to the sign-off. One that asks for changes leaves the sign-off to
+    /// the owner instead (a [`LeftForOwner`] error) when what it found missing is what the
+    /// workers can't produce, or what an earlier sign-off of the step was sent back for (see
+    /// [`left_for_owner`]); else it needs a change round left (`changes`).
     pub(crate) async fn verdict(
         &self,
         profile: Profile,
@@ -165,15 +335,15 @@ impl Review {
             run.task.provider,
             &mut run,
             &ctx,
-            |executor, run, ctx| Box::pin(run.ask(executor, ctx, changes)),
+            |executor, run, ctx| Box::pin(run.ask(executor, ctx)),
         )
         .await;
         let model = run
             .model
             .or_else(|| run.task.model.clone())
             .unwrap_or_else(|| "default model".to_owned());
-        let (answer, note) = match result {
-            Ok(verdict) => verdict,
+        let reply = match result {
+            Ok(reply) => reply,
             Err(error) => {
                 let last = error.downcast_ref::<UnreadableReply>();
                 let Some(unreadable) = last.or(run.first_unreadable.as_ref()) else {
@@ -190,14 +360,22 @@ impl Review {
                 .into());
             }
         };
-        Ok(Verdict {
-            answer,
-            note,
+        let owner = left_for_owner(&reply.missing, &self.sent_back);
+        let verdict = Verdict {
+            answer: reply.answer,
+            note: reply.note,
             model,
             task: run.task,
             started,
             usage: run.usage,
-        })
+        };
+        if let Some(reason) = owner {
+            return Err(LeftForOwner { reason, verdict }.into());
+        }
+        if verdict.answer == Answer::Changes && !changes {
+            bail!("the model asked for changes, but no change rounds are left");
+        }
+        Ok(verdict)
     }
 
     pub(crate) fn record_failure(
@@ -207,6 +385,11 @@ impl Review {
         id: &EndpointId,
         task_id: u64,
     ) -> Option<String> {
+        if let Some(left) = error.downcast_ref::<LeftForOwner>() {
+            left.verdict
+                .record_as(self, "left for the owner", name, id, task_id);
+            return Some(left.reason.clone());
+        }
         let failure = error.downcast_ref::<UnreadableReview>()?;
         let mut entry = AuditEntry::from_result(
             name,
@@ -472,13 +655,17 @@ struct ReviewRun {
     first_unreadable: Option<UnreadableReply>,
 }
 
+/// The model's answer to a sign-off, as read (see [`read`]).
+#[derive(Debug)]
+struct Reply {
+    answer: Answer,
+    note: String,
+    /// What a CHANGES answer says is missing (see [`missing_items`]); none for APPROVE.
+    missing: Vec<Missing>,
+}
+
 impl ReviewRun {
-    async fn ask(
-        &mut self,
-        executor: &dyn Executor,
-        ctx: &TaskContext,
-        changes: bool,
-    ) -> Result<(Answer, String)> {
+    async fn ask(&mut self, executor: &dyn Executor, ctx: &TaskContext) -> Result<Reply> {
         if self.task.effort.is_none() {
             self.task.effort = review_effort(executor, &self.task).await;
         }
@@ -488,7 +675,7 @@ impl ReviewRun {
                 .execute(&self.task, ctx)
                 .await
                 .context("the model couldn't review the sign-off")?;
-            let result = read(&ran, self.task.provider, changes);
+            let result = read(&ran, self.task.provider);
             self.model = ran.model;
             self.usage = Usage::sum(self.usage.iter().chain(ran.usage.iter()));
             if self.first_unreadable.is_none()
@@ -624,9 +811,11 @@ fn clean_excerpt(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn read(ran: &Ran, provider: Provider, changes: bool) -> Result<(Answer, String)> {
+fn read(ran: &Ran, provider: Provider) -> Result<Reply> {
     const INVALID: &str =
         "the model didn't answer APPROVE or CHANGES on its first line followed by a note";
+    const NO_MISSING: &str = "the model asked for changes without a Missing: list saying, for \
+        each item, whether the work or the environment is why it is missing";
     if provider == Provider::Copilot && ran.output.trim() == COPILOT_BLOCKED {
         let blocked = "the model's answer was blocked by Copilot's content filtering";
         return Err(UnreadableReply::new(blocked, &ran.output).into());
@@ -643,16 +832,33 @@ fn read(ran: &Ran, provider: Provider, changes: bool) -> Result<(Answer, String)
     }
     let answer = match decision.trim() {
         "APPROVE" => Answer::Approve,
-        "CHANGES" if changes => Answer::Changes,
-        "CHANGES" => bail!("the model asked for changes, but no change rounds are left"),
+        "CHANGES" => Answer::Changes,
         "INCOMPLETE" => bail!("the model couldn't read all the review files: {note}"),
         _ => return Err(invalid()),
     };
+    let missing = if answer == Answer::Changes {
+        let required = note.split_once(CHECKED).map_or(note.as_str(), |(r, _)| r);
+        missing_items(required)
+            .ok_or_else(|| anyhow::Error::from(UnreadableReply::new(NO_MISSING, &ran.output)))?
+    } else {
+        Vec::new()
+    };
+    let note = fit_note(answer, note)?;
+    Ok(Reply {
+        answer,
+        note,
+        missing,
+    })
+}
+
+/// A model's `note` cut to [`MAX_NOTE_CHARS`]: an approval's end, or a list of changes'
+/// checked details; a list of changes itself must fit whole.
+fn fit_note(answer: Answer, note: String) -> Result<String> {
     if note.chars().count() <= MAX_NOTE_CHARS {
-        return Ok((answer, note));
+        return Ok(note);
     }
     if answer == Answer::Approve {
-        return Ok((answer, cut_text(&note, MAX_NOTE_CHARS - TRUNCATED.len())));
+        return Ok(cut_text(&note, MAX_NOTE_CHARS - TRUNCATED.len()));
     }
     let (required, checked) = note.split_once(CHECKED).unwrap_or((&note, ""));
     let required = required.trim_end();
@@ -667,14 +873,16 @@ fn read(ran: &Ran, provider: Provider, changes: bool) -> Result<(Answer, String)
     } else {
         required.to_owned()
     };
-    Ok((answer, note))
+    Ok(note)
 }
 
 /// The prompt that asks the boss's model to review a sign-off's work against `criteria`: what
 /// it is asked, then the owner's decisions pinned first (`decisions`: their section, see
-/// [`decisions::section`], empty for none), what earlier steps ran, the review `files`, and
-/// excerpts of the request and the work. The decisions and the excerpts are inside the
+/// [`decisions::section`], empty for none), what earlier steps ran, the review `files`, what
+/// earlier sign-offs of the step were sent back for (`sent_back`), and excerpts of the request
+/// and the work. The decisions, the items sent back for and the excerpts are inside the
 /// external-content envelope.
+#[allow(clippy::too_many_arguments)]
 fn prompt(
     criteria: &str,
     ask: &ApprovalAsk,
@@ -683,6 +891,7 @@ fn prompt(
     pull_request_ci: bool,
     files: &str,
     decisions: &str,
+    sent_back: &[String],
 ) -> Result<String> {
     let mut text = String::from(
         "Review the completed work for the owner, against the sign-off's review list. \
@@ -693,7 +902,12 @@ fn prompt(
          read all the files, answer INCOMPLETE on its own line followed by why. \
          If the work meets the criteria, answer APPROVE on its own line followed by what you \
          checked. Otherwise, answer CHANGES on its own line, then a numbered list of what must \
-         change, citing files and functions where applicable. Only after that list, put \
+         change, citing files and functions where applicable. After that list, put 'Missing:' \
+         on its own line, followed by one line for each thing that is missing or wrong: \
+         '- work: <what>' when doing the work again can give it, or \
+         '- environment: <what> | why: <why>' when the steps' results say it couldn't be \
+         produced because of the environment (an OS, a tool or an access the members that run \
+         the steps don't have), saying why they can't. Only after that, put \
          'Checked:' on its own line, followed by what was checked. Keep the required changes \
          within 8,000 characters. Never reject.",
     );
@@ -723,6 +937,11 @@ fn prompt(
             }
         }
     }
+    if !sent_back.is_empty() {
+        text += "\n\nEarlier sign-offs of this step were sent back for the items in the \
+                 'earlier send-backs' excerpt below. If one of them is still missing, name it \
+                 in the Missing list in exactly the same words.";
+    }
     if !files.is_empty() {
         text += "\n\n## Full review files\n";
         text += files.trim_end();
@@ -731,7 +950,12 @@ fn prompt(
         text.len() + DIRECTIVE.len() + CUT.len() + RETRY.len() < MAX_PROMPT_BYTES,
         "the file list and review instructions are too long for the review prompt"
     );
-    let mut fits = add_excerpt(&mut text, "sign-off review list", criteria, 4_000, 1);
+    let mut fits = true;
+    if !sent_back.is_empty() {
+        let items: Vec<String> = sent_back.iter().map(|item| format!("- {item}")).collect();
+        fits &= add_excerpt(&mut text, "earlier send-backs", &items.join("\n"), 4_000, 1);
+    }
+    fits &= add_excerpt(&mut text, "sign-off review list", criteria, 4_000, 1);
     for step in earlier {
         fits &= add_excerpt(
             &mut text,
@@ -876,6 +1100,7 @@ mod tests {
             false,
             &files,
             "",
+            &[],
         )
         .unwrap();
         assert!(text.starts_with(crate::boundary::DIRECTIVE));
@@ -915,6 +1140,7 @@ mod tests {
             false,
             &files,
             "",
+            &[],
         )
         .unwrap();
         assert!(text.len() <= MAX_PROMPT_BYTES);
@@ -957,12 +1183,14 @@ mod tests {
             false,
             "",
             "",
+            &[],
         )
         .unwrap();
         let decision = text.find("CHANGES on its own line").unwrap();
         let changes = text.find("numbered list of what must change").unwrap();
+        let missing = text.find("put 'Missing:' on its own line").unwrap();
         let checked = text.find("followed by what was checked").unwrap();
-        assert!(decision < changes && changes < checked);
+        assert!(decision < changes && changes < missing && missing < checked);
         assert!(text.contains("citing files and functions"));
     }
 
@@ -981,6 +1209,7 @@ mod tests {
             true,
             "",
             "",
+            &[],
         )
         .unwrap();
         assert!(text.contains("full test suite and the claims check in CI"));
@@ -1013,6 +1242,7 @@ mod tests {
             interrupted: false,
             earlier: Vec::new(),
             pull_request_ci: false,
+            sent_back: Vec::new(),
         };
         let patch = "diff --git a/src/lib.rs b/src/lib.rs\n+fn parse() {}\n";
         let steps = vec![("build".into(), signed_work("built it", patch.into()))].into();
@@ -1085,6 +1315,7 @@ mod tests {
             interrupted: false,
             earlier: Vec::new(),
             pull_request_ci: false,
+            sent_back: Vec::new(),
         };
         let input = review
             .prepare(&ApprovalAsk::default(), &Vec::new().into())
@@ -1112,14 +1343,17 @@ mod tests {
     #[test]
     fn the_redo_note_keeps_both_required_changes_before_cutting_checks() {
         let required = format!(
-            "1. In src/lib.rs, fix parse(). {}\n2. In tests/parser.rs, add a regression test.",
+            "1. In src/lib.rs, fix parse(). {}\n2. In tests/parser.rs, add a regression test.\n\
+             {MISSING}\n- work: a parse() that keeps quotes\n- work: a regression test",
             "Explanation. ".repeat(170).trim_end()
         );
         for length in [5_000, MAX_NOTE_CHARS] {
             let checks = "x".repeat(length);
             let response = format!("CHANGES\n{required}{CHECKED}{checks}");
-            let (answer, note) = read(&Ran::from(response), Provider::Copilot, true).unwrap();
-            assert_eq!(answer, Answer::Changes);
+            let reply = read(&Ran::from(response), Provider::Copilot).unwrap();
+            assert_eq!(reply.answer, Answer::Changes);
+            assert_eq!(reply.missing.len(), 2);
+            let note = reply.note;
             let (items, checked) = note.split_once(CHECKED).unwrap();
             assert_eq!(items, required);
             if length == 5_000 {
@@ -1130,14 +1364,187 @@ mod tests {
             }
         }
         let response = format!(
-            "CHANGES\n1. {}{CHECKED}Nothing more.",
+            "CHANGES\n1. {}\n{MISSING}\n- work: all of it{CHECKED}Nothing more.",
             "x".repeat(MAX_NOTE_CHARS)
         );
-        let error = read(&Ran::from(response), Provider::Copilot, true).unwrap_err();
+        let error = read(&Ran::from(response), Provider::Copilot).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("list of required changes is over 8,000")
         );
+    }
+
+    /// A model that answers each review in turn, and keeps what it was asked.
+    struct Answers {
+        replies: std::sync::Mutex<Vec<String>>,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Answers {
+        fn new(replies: &[&str]) -> Self {
+            Self {
+                replies: std::sync::Mutex::new(
+                    replies.iter().rev().map(|r| (*r).to_owned()).collect(),
+                ),
+                prompts: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for Answers {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+            self.prompts.lock().unwrap().push(task.prompt.clone());
+            let reply = self.replies.lock().unwrap().pop().expect("one more reply");
+            Ok(Ran::new(reply, Some("boss-reviewer".into())))
+        }
+    }
+
+    /// The delegated review of a sign-off of step `ok`, which earlier sign-offs of it were
+    /// sent back for `sent_back`, and its profile (signed in to Copilot).
+    fn sign_off_review(home: &Path, sent_back: &[&str]) -> (Review, Profile) {
+        let mut profile = Profile::open_in(home, "boss").unwrap();
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let review = Review {
+            profile: profile.clone(),
+            origin: "Delegated sign-off ok of run test".into(),
+            criteria: "Run the 200-run loops on Linux and Windows.".into(),
+            interrupted: false,
+            earlier: Vec::new(),
+            pull_request_ci: false,
+            sent_back: sent_back.iter().map(|item| (*item).to_owned()).collect(),
+        };
+        (review, profile)
+    }
+
+    /// The review's answer to a sign-off whose work `fix` reported.
+    async fn judged(review: &Review, profile: Profile, model: &Answers) -> Result<Verdict> {
+        let steps = vec![(
+            "fix".into(),
+            StepState::Done {
+                peer: "worker".into(),
+                output: "Ran the loop 200 times on Windows: 0 failures. Couldn't run Linux: WSL \
+                         returned Wsl/E_ACCESSDENIED."
+                    .into(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+            },
+        )]
+        .into();
+        let input = review.prepare(&ApprovalAsk::default(), &steps).unwrap();
+        review.verdict(profile, Some(model), input, true).await
+    }
+
+    #[tokio::test]
+    async fn a_sign_off_whose_results_report_an_environment_limit_goes_to_the_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let (review, profile) = sign_off_review(home.path(), &[]);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let reply = format!(
+            "CHANGES\n1. Run the 200-run loop on Linux.\n2. Add a changelog line.\nMissing:\n\
+             - environment: the 200-run loop on Linux | why: fix reports WSL returned \
+             Wsl/E_ACCESSDENIED, and no member of the squad runs Linux\n\
+             - work: a changelog line\n\
+             - environment: the nightly logs | why: fix's token {token} has no access\n\
+             Checked:\nThe Windows loop's results."
+        );
+        let model = Answers::new(&[&reply]);
+        let error = judged(&review, profile.clone(), &model).await.unwrap_err();
+        let key = iroh::SecretKey::generate();
+        let reason = review
+            .record_failure(&error, "boss", &key.public(), 7)
+            .expect("a reason for the owner");
+        assert!(
+            reason.contains(
+                "can't produce where they run: the 200-run loop on Linux (why: fix \
+                 reports WSL returned Wsl/E_ACCESSDENIED, and no member of the squad runs Linux)"
+            ),
+            "{reason}"
+        );
+        // The owner also learns the work it found missing, and the card never shows a secret
+        // the model quoted.
+        assert!(
+            reason.ends_with("It also found this work missing: a changelog line."),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(&token) && reason.contains("[REDACTED:"),
+            "{reason}"
+        );
+        let entries = AuditLog::read(&profile.audit_path(), 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].origin.as_deref(),
+            Some("Delegated sign-off ok of run test: left for the owner")
+        );
+        assert!(
+            entries[0]
+                .approval_note
+                .as_deref()
+                .is_some_and(|note| note.contains("Run the 200-run loop on Linux."))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_send_back_for_the_same_missing_item_goes_to_the_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let earlier = "the 200-run loop results on Linux";
+        let (review, profile) = sign_off_review(home.path(), &[earlier]);
+        let model = Answers::new(&["CHANGES\n1. Add the Linux loop's results.\nMissing:\n\
+             - work: The `200 run` loop results on  Linux.\nChecked:\nThe results."]);
+        let error = judged(&review, profile, &model).await.unwrap_err();
+        let reason = error.to_string();
+        assert!(
+            reason.starts_with(
+                "it was sent back once for this, and the same thing is still missing: The \
+                 `200 run` loop results on Linux. Sending it back again"
+            ),
+            "{reason}"
+        );
+        let prompt = &model.prompts.lock().unwrap()[0];
+        let told = format!(
+            "<external_content source=\"earlier send-backs\">\n- {earlier}\n</external_content>"
+        );
+        assert!(prompt.contains(&told), "{prompt}");
+        assert!(prompt.contains("name it in the Missing list in exactly the same words"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_send_back_where_the_work_is_incomplete_still_asks_for_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let (review, profile) =
+            sign_off_review(home.path(), &["the 200-run loop results on Windows"]);
+        let note = "1. Add the Linux loop's results.\nMissing:\n\
+                    - work: the 200-run loop results on Linux\nChecked:\nThe results.";
+        let model = Answers::new(&[&format!("CHANGES\n{note}")]);
+        let verdict = judged(&review, profile, &model).await.unwrap();
+        assert_eq!(verdict.answer, Answer::Changes);
+        assert_eq!(verdict.note, note);
+        assert_eq!(
+            sent_back_items(&verdict.note),
+            ["the 200-run loop results on Linux"]
+        );
+
+        // Without saying what is missing and why, the answer can't be routed: it is asked again.
+        let home = tempfile::tempdir().unwrap();
+        let (review, profile) = sign_off_review(home.path(), &[]);
+        let model = Answers::new(&[
+            "CHANGES\n1. Add the Linux loop's results.",
+            "CHANGES\n1. Add the Linux loop's results.\nMissing:\n- work: the Linux results",
+        ]);
+        let verdict = judged(&review, profile, &model).await.unwrap();
+        assert_eq!(verdict.answer, Answer::Changes);
+        assert_eq!(model.prompts.lock().unwrap().len(), 2);
     }
 }

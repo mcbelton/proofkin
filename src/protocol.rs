@@ -95,6 +95,12 @@ pub enum Message {
         /// one a peer tells it. Absent when its owner made none, and on older peers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<iroh::EndpointId>,
+        /// The operating system the sender runs on, as Rust names it (`linux`, `windows`,
+        /// `macos`): the receiver keeps the last one each peer tells, and its plan check warns
+        /// of steps asking for runs on one no member of their squad runs (#1781). Absent on
+        /// older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        os: Option<String>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -2691,6 +2697,7 @@ mod tests {
             images: true,
             reviews: Vec::new(),
             recovery: None,
+            os: Some("linux".into()),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -2711,6 +2718,7 @@ mod tests {
             .replace(r#","check_runs":true"#, "")
             .replace(r#","repo_links":true"#, "")
             .replace(r#","images":true"#, "")
+            .replace(r#","os":"linux""#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -2730,6 +2738,7 @@ mod tests {
             repo_links,
             images,
             version,
+            os,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
@@ -2749,6 +2758,7 @@ mod tests {
                 && !repo_links
                 && !images
                 && version.is_none()
+                && os.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");

@@ -1098,6 +1098,8 @@ pub fn preflight(
         }
     }
     problems.extend(machine_budget_warnings(plan, peers, squads));
+    // Steps asking for runs on a system no peer they may run on runs (#1781).
+    problems.extend(super::os_runs::warnings(plan, peers, squads, recipients));
     problems
 }
 

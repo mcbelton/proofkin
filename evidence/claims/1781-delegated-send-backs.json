@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "EDD-1781-ENVIRONMENT",
+      "area": "evidence",
+      "claim": "The boss's delegated judgment answers CHANGES with a Missing: list naming each missing item as work, or as environment with why the workers can't produce it (an OS, a tool or an access the members that run the steps don't have, as the steps report it). A rule in code leaves a sign-off whose answer names an environment item to the owner instead of sending it back: the sign-off waits where the owner answers it, its card saying what is missing and why, and any work the review also found missing, quoted redacted, and the audit log records the model's note as left for the owner. An answer that asks for changes without the list is unreadable and asked once more. Any other send-back, where the work is incomplete, still asks for changes.",
+      "tests": [
+        "lib::signoff::a_sign_off_whose_results_report_an_environment_limit_goes_to_the_owner",
+        "lib::signoff::an_ordinary_send_back_where_the_work_is_incomplete_still_asks_for_changes",
+        "ui::a_delegated_sign_off_whose_results_report_an_environment_limit_waits_for_the_owner"
+      ]
+    },
+    {
+      "id": "EDD-1781-REPEAT",
+      "area": "evidence",
+      "claim": "The work items a delegated send-back named are kept with the run, in the journal of the step's sign-off, and given to the review of the step's next sign-off, after a restart too. When that review names an item it was already sent back for (the same words in the same order, whatever their case, spacing, punctuation or articles), the sign-off goes to the owner instead, saying it was sent back once and the same thing is still missing.",
+      "tests": [
+        "lib::signoff::a_second_send_back_for_the_same_missing_item_goes_to_the_owner",
+        "ui::a_second_delegated_send_back_for_the_same_item_goes_to_the_owner_after_a_restart",
+        "ui::delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up"
+      ]
+    }
+  ]
+}

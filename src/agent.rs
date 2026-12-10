@@ -2624,6 +2624,25 @@ impl Inner {
         }
     }
 
+    /// Keeps the operating system an allowlisted peer's hello tells, when it changed (see
+    /// [`TrustStore::remember_os`]), live and in the saved allowlist (#1781).
+    fn remember_os(&self, id: EndpointId, os: &str) {
+        if !self.trust.lock().unwrap().remember_os(&id, os) {
+            return;
+        }
+        if let Some(profile) = self.key_profile.clone() {
+            let os = os.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = profile.update_trust(|trust| {
+                    trust.remember_os(&id, &os);
+                    Ok(())
+                }) {
+                    eprintln!("could not save a peer's operating system: {error:#}");
+                }
+            });
+        }
+    }
+
     /// Warns this agent's owner when the requester `id` (`name`, with its limit of
     /// `per_hour` tasks an hour) delegates unusually: its tasks an hour, or the `access`
     /// they use, well above its usual (see [`crate::unusual`]).
