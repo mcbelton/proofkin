@@ -619,6 +619,16 @@ const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
     They are kept as written.\n\n  **How to reproduce**\n  *to confirm*\n\n  **Impact**\n  \
     *to confirm*\n```";
 
+/// What the prompt asks of a plan's priority (#1839): a `priority:` line only when the owner's
+/// goal or the issue says how much the work matters.
+const PRIORITY: &str = "## How much it matters\n\n\
+    Write a `priority:` line, with the `kind:` and `about:` lines before the claims and steps, \
+    only when the goal or the issue says how much the work matters: `priority: urgent` when it \
+    says the work is urgent or a hotfix (\"urgent\", \"hotfix\", \"asap\", \"production is \
+    down\"), `priority: high` when it says the work goes before other work, `priority: low` \
+    when it says the work can wait. Otherwise leave it out: the plan is normal, and its owner \
+    can change its priority while it runs.";
+
 /// What the prompt asks of a step's text about files (#1171): what the step changes, apart
 /// from what it reads, as the overlap warnings count only the files a step changes.
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
@@ -742,6 +752,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "```\n\n",
     );
     text += DESCRIBE;
+    text += "\n\n";
+    text += PRIORITY;
     text += "\n\n";
     text += STEP_FILES;
     text += "\n\n## What you may use\n\n";

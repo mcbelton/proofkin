@@ -66,6 +66,7 @@ mod ops;
 mod peers;
 mod plan_controls;
 mod plan_images;
+mod plan_priority;
 mod plan_runs;
 mod plan_start;
 mod plan_view;
@@ -214,6 +215,7 @@ const RESUME_JS: &str = include_str!("../ui/resume.js");
 const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
 const TASK_ASK_AGAIN_JS: &str = include_str!("../ui/task-ask-again.js");
 const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
+const PLAN_PRIORITY_JS: &str = include_str!("../ui/plan-priority.js");
 const PLANS_GRAPH_JS: &str = include_str!("../ui/plans-graph.js");
 const PLANS_VIEW_JS: &str = include_str!("../ui/plans-view.js");
 const M365_JS: &str = include_str!("../ui/m365.js");
@@ -625,6 +627,9 @@ struct Shared {
     /// start (see [`plan_runs::check_start`]), they hold no other plan. Held while that check
     /// runs, so that the checks run one at a time.
     starting: Mutex<BTreeSet<u64>>,
+    /// The line of the work its plans' steps wait for room in (#1839): they take room in its
+    /// order (see [`crate::plan::priority`]).
+    line: crate::plan::Line,
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
@@ -721,6 +726,9 @@ struct PlanControl {
     waits_for: Vec<u64>,
     /// The plans' tracker repository its `wait: #N` lines name issues of.
     wait_repo: Option<String>,
+    /// Its priority, its place among the plans waiting to start and its steps' waits in line
+    /// (#1839).
+    order: crate::plan::RunOrder,
 }
 
 type AppState = Arc<Shared>;
@@ -1028,6 +1036,9 @@ impl Shared {
                     // what it removed, in numbers (#1614). None from older agents.
                     "housekeeping": housekeeping.get(&p.id),
                     "mine": self.agent.pending_to(p.id),
+                    // This agent's tasks waiting in its queue for a slot, in the order they
+                    // start, each with its place there and the plan step it is (#1839).
+                    "queue": self.agent.queue_at(&p.id),
                     // Its providers' default models and the ones tasks may ask for, and
                     // the models its accounts offer that they may (with their efforts).
                     "models": p.models,
@@ -1528,6 +1539,7 @@ async fn start_inner(
         plans: Mutex::default(),
         ending: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
+        line: crate::plan::Line::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
         event_seq: Mutex::new(0),
@@ -1565,6 +1577,8 @@ async fn start_inner(
     let retries = automatic_resumes(&shared);
     let _ = shared.auto_resumes.set(retries.clone());
     watch_keep_awake(&shared);
+    // Before the plans resume, so their steps' places in line show from the start (#1839).
+    plan_priority::watch_line(&shared);
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
@@ -1993,6 +2007,10 @@ async fn start_inner(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
+        .route(
+            "/api/plans/raise-after",
+            get(plan_priority::raise_after_setting).put(plan_priority::change_raise_after_setting),
+        )
         .route("/api/schedules", get(list_schedules).post(add_schedule))
         .route(
             "/api/schedules/{name}",
@@ -2016,10 +2034,22 @@ async fn start_inner(
         .route("/api/plans/{id}/resume", post(resume_plan_route))
         .route("/api/plans/{id}/move", post(move_plan_steps_route))
         .route(
+            "/api/plans/{id}/priority",
+            post(plan_priority::change_priority_route),
+        )
+        .route(
+            "/api/plans/{id}/order",
+            post(plan_priority::move_plan_route),
+        )
+        .route(
             "/api/plans/{id}/waits",
             post(add_wait_route).delete(stop_waiting_route),
         )
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/order",
+            post(plan_priority::move_step_route),
+        )
         .route(
             "/api/plans/{id}/steps/{step}/move",
             get(step_so_far_route).post(move_step_route),
@@ -2515,6 +2545,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
         )
         .route(
+            "/plan-priority.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLAN_PRIORITY_JS) }),
+        )
+        .route(
             "/plans-graph.js",
             get(|| async { asset("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
         )
@@ -2829,6 +2863,10 @@ struct PlanProgress {
     /// Where its steps were moved before they started (#1050): they stay moved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     moves: crate::plan::Moves,
+    /// Its priority as its owner changed it, its place among the plans waiting to start and
+    /// its steps' waits in line (#1839): they stay so across restarts.
+    #[serde(default, skip_serializing_if = "crate::plan::Order::is_unset")]
+    order: crate::plan::Order,
     /// Its running steps, each with its peer and what that last said it does (without the
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

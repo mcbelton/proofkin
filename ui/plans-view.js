@@ -11,17 +11,22 @@
 // - An arrow per wait, in wait order, from the plan that works on what it waits for to the line
 //   of the waiting plan's card that says so ("Waits for #1399 to merge"): its label. A wait no
 //   plan will meet is a card of its own, flagged as holding its chain, with its arrows.
-// - Over the plans, a row of the squad's peers, each with the plan steps it runs now and its
-//   free slots.
+// - Over the plans, a row of the squad's peers, each with the plan steps it runs now, its free
+//   slots and this agent's tasks in its queue, next first (#1839).
+// - A plan's card shows its priority while it hasn't ended, urgent and high on a badge, and each
+//   of its steps that waits for room with its place ("fix: 2nd in line on belton-devbox") and
+//   whether it moved up a priority for waiting long (#1839).
 // Every card is focusable and named for screen readers, the arrows said in the names of the
 // cards they go to, as the plan view's are. Hovering or focusing a card lights up its arrows,
 // the cards at their other ends and the peers its steps run on. Tab goes through the peers,
 // then the plans chain by chain; the arrow keys follow the arrows; + and − zoom. Drawn in the
 // page (the Plans button in Tasks), a plan's card does what its card in Tasks does: it is a
 // button that opens its plan view, as a step's card in the plan view shows its task, and its
-// buttons, offered as its status allows, pause or resume it and start it now (the page asks
-// first). Plain JavaScript, no library; text goes in with textContent only, and times through
-// stamp().
+// buttons, offered as its status allows, pause or resume it, start it now (the page asks
+// first) and change its priority (Priority, a menu the page opens). A plan waiting to start, and
+// a step waiting for room, move up, down or to the top within their priority with buttons of
+// their own, or Alt+Up, Alt+Down and Alt+Shift+Up (#1839). Plain JavaScript, no library; text
+// goes in with textContent only, and times through stamp().
 "use strict";
 
 const plansView = (() => {
@@ -74,23 +79,47 @@ const plansView = (() => {
   /// What activating a plan's card does, said at the end of its name.
   const OPEN = "Open its plan view";
   /// The buttons a plan's card offers, as its card in Tasks does: what each says, and says while
-  /// its request runs, its accessible name, what it does (its tooltip), and its place on the
-  /// card. Pause plan and Resume plan share a place, as in Tasks: one turns into the other there,
-  /// keeping the focus.
+  /// its request runs, its accessible name (`name(node, step)`, and `busyName` while its request
+  /// runs), what it does (its tooltip), and its place on the card. Pause plan and Resume plan share
+  /// a place, as in Tasks: one turns into the other there, keeping the focus. Priority opens a
+  /// menu. Move up, Move down and Move to top move a plan waiting to start, or one of its steps
+  /// that waits for room (`step`), within its priority; `keys` is each one's shortcut (#1839).
   const ACTIONS = {
     pause: {
-      slot: "pause", label: "Pause plan", busy: "Pausing…", name: (id) => `Pause plan ${id}`,
+      slot: "pause", label: "Pause plan", busy: "Pausing…", name: (n) => `Pause plan ${n.id}`,
       title: "No step that hasn't started starts until you resume the plan",
     },
     resume: {
-      slot: "pause", label: "Resume plan", busy: "Resuming…", name: (id) => `Resume plan ${id}`,
+      slot: "pause", label: "Resume plan", busy: "Resuming…", name: (n) => `Resume plan ${n.id}`,
       title: "Go on where the plan left off",
     },
     start: {
-      slot: "start", label: "Start now", busy: "Starting…", name: (id) => `Start plan ${id} now`,
+      slot: "start", label: "Start now", busy: "Starting…", name: (n) => `Start plan ${n.id} now`,
       title: "Start the plan's steps now, without waiting for what it waits for (it asks first)",
     },
+    priority: {
+      slot: "priority", label: "Priority", busy: "Saving…", menu: true, name: (n) => `Priority for plan ${n.id}`,
+      busyName: (n) => `Saving priority for plan ${n.id}…`,
+      title: "Change the plan's priority: its work that waits for room starts in that order, and its steps that run go on",
+    },
+    up: {
+      slot: "up", label: "Move up", busy: "Moving…", keys: "Alt+ArrowUp", name: (n, step) => `Move up: ${movedOf(n, step)}`,
+      title: "Before the one ahead of it at its priority (Alt+Up)",
+    },
+    down: {
+      slot: "down", label: "Move down", busy: "Moving…", keys: "Alt+ArrowDown", name: (n, step) => `Move down: ${movedOf(n, step)}`,
+      title: "After the one behind it at its priority (Alt+Down)",
+    },
+    top: {
+      slot: "top", label: "Move to top", busy: "Moving…", keys: "Alt+Shift+ArrowUp", name: (n, step) => `Move to top: ${movedOf(n, step)}`,
+      title: "First at its priority (Alt+Shift+Up)",
+    },
   };
+  /// The ways a plan or a step moves within its priority, by their keys: Alt+Up, Alt+Down and
+  /// Alt+Shift+Up.
+  const MOVES = ["up", "down", "top"];
+  /// What a move button moves, in its name: "plan 644", or "step fix of plan 752".
+  const movedOf = (n, step) => (step == null ? `plan ${n.id}` : `step ${step} of plan ${n.id}`);
   /// A card's buttons: the font of their words (none under 12 px), their height (a target 24 px
   /// square at least), the room each side of their words, the gaps between them, and the room
   /// over them, under the card's lines.
@@ -169,6 +198,16 @@ const plansView = (() => {
   /// A plan's running step and the peer it runs on: "impl: running on belton-devbox".
   const runningText = (r) => `${r.step}: running${r.peer ? ` on ${r.peer}` : ""}`;
 
+  /// A plan's step that waits for room, its place and whether it moved up (#1839): "fix: 2nd in
+  /// line on belton-devbox, moved up to high for waiting long".
+  const queuedText = (q) => `${q.step}: ${q.text}${q.raisedText ? `, ${q.raisedText}` : ""}`;
+
+  /// Plan node `n`'s priority, in words (#1839): "Urgent priority".
+  const priorityText = (n) => `${String(n.priority ?? "normal").replace(/^./, (c) => c.toUpperCase())} priority`;
+
+  /// A badge shows a plan's priority on its card when it is urgent or high (#1839).
+  const BADGED = new Set(["urgent", "high"]);
+
   /// What wait node `h` holds: "Holds its chain: plans 761 and 762".
   const holdsText = (h) => `Holds its chain: ${plansWords(h.held)}`;
 
@@ -191,11 +230,13 @@ const plansView = (() => {
   }
 
   /// Plan node `n` as the layout reads a card (`names`: each node's, by key): its name, title
-  /// and status, then what it waits for (each wait a line of its own, where its arrows end),
-  /// what holds its chain, room for its progress strip and its steps counted by status, its
-  /// running steps with their peers, the plan whose run it resumes, its issue, and `room` px
-  /// for its buttons (none without).
-  function planStep(n, names, room = 0) {
+  /// and status, its priority while it hasn't ended, then what it waits for (each wait a line of
+  /// its own, where its arrows end), what holds its chain, room for its progress strip and its
+  /// steps counted by status, its running steps with their peers, its steps that wait for room
+  /// with their places (each with room under it for its buttons, `rooms[queued-<i>-acts]` px), the
+  /// plan whose run it resumes, its issue, and `rooms.actions` px for its own buttons (none
+  /// without).
+  function planStep(n, names, rooms = {}) {
     return {
       id: names.get(n.key),
       kind: "plan",
@@ -204,23 +245,37 @@ const plansView = (() => {
       status: statusOf(n),
       statusText: stateText(n),
       lines: [
+        n.live ? { role: "priority", text: priorityText(n) } : null,
         ...waitsShown(n).map((w, i) => ({ role: `wait-${i}`, text: waitText(n, w) })),
         n.heldBy.length ? { role: "held", text: heldText(n, names) } : null,
         n.total ? { role: "strip", space: STRIP } : null,
         { role: "counts", text: countsText(n) },
         ...n.running.map((r) => ({ role: "running", text: runningText(r) })),
+        ...(n.queued ?? []).flatMap((q, i) => [
+          { role: `queued-${i}`, text: queuedText(q) },
+          rooms[`queued-${i}-acts`] > 0 ? { role: `queued-${i}-acts`, space: rooms[`queued-${i}-acts`] } : null,
+        ]),
         n.resumes != null ? { role: "resumes", text: `Resumes plan ${n.resumes}` } : null,
         n.issue?.number != null ? { role: "issue", text: `Issue #${n.issue.number}` } : null,
-        room > 0 ? { role: "actions", space: room } : null,
+        rooms.actions > 0 ? { role: "actions", space: rooms.actions } : null,
       ].filter(Boolean),
     };
   }
 
   /// The buttons plan node `n`'s card offers, as its card in Tasks does: while it runs, waits or
-  /// is paused, Pause plan, or Resume plan once paused, and Start now while waits hold it; none
-  /// for a team run this agent leads for a peer, nor once it ended.
+  /// is paused, Pause plan, or Resume plan once paused, Start now while waits hold it, and
+  /// Priority; and while it waits to start with others at its priority, Move up, Move down and
+  /// Move to top (#1839). None for a team run this agent leads for a peer, nor once it ended.
   const actionsOf = (n) => (n.type !== "plan" || !n.live || n.lead ? []
-    : [n.paused ? "resume" : "pause", ...(n.holding.length ? ["start"] : [])]);
+    : [n.paused ? "resume" : "pause", ...(n.holding.length ? ["start"] : []), "priority", ...(n.moves ?? [])]);
+
+  /// Plan node `n`'s groups of buttons, each under a line of its card: its own (`actionsOf`'s,
+  /// under its lines), and each of its steps that waits for room's moves, under that step's
+  /// line (#1839): { role (its room's), step (null for the plan's own), actions }.
+  const actGroups = (n) => [
+    { role: "actions", step: null, actions: actionsOf(n) },
+    ...(n.queued ?? []).map((q, i) => ({ role: `queued-${i}-acts`, step: q.step, actions: n.live && !n.lead ? q.moves ?? [] : [] })),
+  ];
 
   /// The room `rows` rows of a card's buttons take under its lines.
   const actsRoom = (rows) => (rows > 0 ? ACT.top + rows * ACT.h + (rows - 1) * ACT.gapY : 0);
@@ -270,9 +325,11 @@ const plansView = (() => {
     };
   }
 
-  /// Peer `p` as the layout reads a card: its name, its state, its free slots and the plan
-  /// steps it runs now.
+  /// Peer `p` as the layout reads a card: its name, its state, its free slots, the plan steps it
+  /// runs now and this agent's tasks in its queue, next first (#1839), under a line that says so
+  /// when it starts its queue first in, first out (an older peer).
   function peerStep(p) {
+    const queue = p.queue?.tasks ?? [];
     return {
       id: p.name,
       kind: "peer",
@@ -281,9 +338,14 @@ const plansView = (() => {
       lines: [
         { role: "slots", text: slotsText(p) },
         ...p.steps.map((s) => ({ role: "step", text: `plan ${s.plan}: ${s.step}` })),
-      ],
+        queue.length && !p.queue.ranked ? { role: "queue-note", text: FIFO } : null,
+        ...queue.map((q, i) => ({ role: `queue-${i}`, text: q.text })),
+      ].filter(Boolean),
     };
   }
+
+  /// What an older peer's card says of its queue, which it starts first in, first out (#1839).
+  const FIFO = "Its queue: first in, first out (an older release)";
 
   /// Plan node `n`'s accessible name: what its card says, in sentences, each wait with where its
   /// arrows come from, as the plan view's cards say what they run after.
@@ -292,10 +354,12 @@ const plansView = (() => {
       `Plan ${n.id}${n.title ? `: ${n.title}` : ""}`,
       n.issue?.number != null ? `For issue #${n.issue.number}` : null,
       stateText(n).replaceAll(" · ", ", "),
+      n.live ? priorityText(n) : null,
       ...waitsShown(n).map((w) => waitSaid(n, w, names)),
       heldText(n, names),
       countsText(n),
       ...n.running.map(runningText),
+      ...(n.queued ?? []).map(queuedText),
       n.resumes != null ? `Resumes plan ${n.resumes}` : null,
     ].filter(Boolean).map(sentence).join(". ");
   }
@@ -306,11 +370,16 @@ const plansView = (() => {
     .filter(Boolean).map(sentence).join(". ");
 
   /// Peer `p`'s accessible name: "Peer w1. Runs 2 plan steps: step impl of plan 752 and step
-  /// get of plan 718. 2 of 4 slots free".
+  /// get of plan 718. 2 of 4 slots free", then this agent's tasks in its queue, next first: "In
+  /// its queue: plan 668: graph, 2nd in line, urgent; plan 644: table, 4th in line" (#1839).
   function describePeer(p) {
     const steps = p.steps.map((s) => `step ${s.step} of plan ${s.plan}`);
-    return [`Peer ${p.name}`, `${peerState(p).replaceAll(" · ", ", ")}${steps.length ? `: ${andList(steps)}` : ""}`, slotsText(p)]
-      .map(sentence).join(". ");
+    const queue = p.queue?.tasks ?? [];
+    return [
+      `Peer ${p.name}`, `${peerState(p).replaceAll(" · ", ", ")}${steps.length ? `: ${andList(steps)}` : ""}`, slotsText(p),
+      queue.length && !p.queue.ranked ? FIFO : null,
+      queue.length ? `In its queue: ${queue.map((q) => q.text.replaceAll(" · ", ", ")).join("; ")}` : null,
+    ].filter(Boolean).map(sentence).join(". ");
   }
 
   /// Plan node `n`'s progress strip in the room its card's line `l` gives it: a segment per
@@ -365,7 +434,8 @@ const plansView = (() => {
   /// along the gap beside it and under its row (down the drawing's left margin past rows
   /// between), into the gap beside the card it goes to, and into that card's left side at its
   /// label, the line that says what that plan waits for. With `actions`, a plan's card has room
-  /// under its lines for the buttons it offers (actionsOf), wrapping like words. It gives
+  /// for the buttons it offers, wrapping like words: its own under its lines (actionsOf), and
+  /// each step's that waits for room under that step's line (#1839). It gives
   /// - `width`, `height` (the canvas, at 100%: `scale` is always 1), `heads` (the sections'
   ///   headings) and `empty` (what it says with no plan), lines as the layout's are;
   /// - `peers`, then `cards` (the plans and the waits no plan will meet, chain by chain), in
@@ -373,7 +443,8 @@ const plansView = (() => {
   ///   lines, label (its accessible name), ended, flagged, strip (a plan's segments: { step,
   ///   task, status, x, y, w, h } from its corner), link (its issue's { href, label }), waits
   ///   (the lines its arrows end at: { role, wait, state, label }), acts (its buttons: { action,
-  ///   slot, x, y, w, h } from its corner), keys (the card each arrow key goes to, by key), node
+  ///   slot (its place on the card, `<slot>:<step>` for a step's), step (none for the plan's
+  ///   own), x, y, w, h } from its corner), keys (the card each arrow key goes to, by key), node
   ///   or peer };
   /// - `arrows`, as the graph's (by the card they go to, in its wait order): { from, to, wait,
   ///   label, state, flagged, port (the role of the line it ends at), points, d };
@@ -416,16 +487,17 @@ const plansView = (() => {
     let arrows = [];
     if (nodes.length) {
       const oy = top + HEAD;
-      // A card's buttons wrap in its width, which the layout gives: laid out with a row of them
-      // each, then again should some need more (the cards' width stays the same).
-      const offered = nodes.map((n) => (actions ? actionsOf(n) : []));
-      let actRows = offered.map((list) => (list.length ? 1 : 0));
-      const steps = () => nodes.map((n, i) => (n.type === "plan" ? planStep(n, names, actsRoom(actRows[i])) : holdStep(n, names)));
+      // A card's buttons wrap in its width, which the layout gives: laid out with a row of each
+      // group of them, then again should some need more (the cards' width stays the same).
+      const groups = nodes.map((n) => (actions && n.type === "plan" ? actGroups(n) : []));
+      let actRows = groups.map((list) => list.map((g) => (g.actions.length ? 1 : 0)));
+      const rooms = (i) => Object.fromEntries(groups[i].map((g, k) => [g.role, actsRoom(actRows[i][k])]));
+      const steps = () => nodes.map((n, i) => (n.type === "plan" ? planStep(n, names, rooms(i)) : holdStep(n, names)));
       const lay = () => planLayout.layout(steps(), { width, measure, sideBySide: true });
       let laid = lay();
-      const flowed = offered.map((list) => flowActs(list, laid.cardWidth - SIZE.cardX - SIZE.cardRight, measure));
-      if (flowed.some((f, i) => f.rows !== actRows[i])) {
-        actRows = flowed.map((f) => f.rows);
+      const flowed = groups.map((list) => list.map((g) => flowActs(g.actions, laid.cardWidth - SIZE.cardX - SIZE.cardRight, measure)));
+      if (flowed.some((list, i) => list.some((f, k) => f.rows !== actRows[i][k]))) {
+        actRows = flowed.map((list) => list.map((f) => f.rows));
         laid = lay();
       }
       cards = laid.cards.map((c) => {
@@ -435,7 +507,14 @@ const plansView = (() => {
           return Object.assign(card, { label: describeHold(n), ended: false, flagged: true, strip: [], link: null, waits: [], acts: [] });
         }
         const strip = c.lines.find((l) => l.role === "strip");
-        const room = c.lines.find((l) => l.role === "actions");
+        // Each group's buttons in the room its line gives them; a step's in places of their own.
+        const acts = groups[c.index].flatMap((g, k) => {
+          const room = c.lines.find((l) => l.role === g.role);
+          return room ? flowed[c.index][k].acts.map((a) => ({
+            ...a, slot: g.step == null ? a.slot : `${a.slot}:${g.step}`, step: g.step,
+            x: round(room.x + a.x), y: round(room.top + ACT.top + a.y),
+          })) : [];
+        });
         return Object.assign(card, {
           label: describePlan(n, names),
           ended: !n.live,
@@ -443,7 +522,7 @@ const plansView = (() => {
           strip: strip ? stripOf(n, strip) : [],
           link: n.issue?.url ? { href: n.issue.url, label: `Plan ${n.id}'s issue, #${n.issue.number}` } : null,
           waits: waitsShown(n).map((w, i) => ({ role: `wait-${i}`, wait: w.wait, state: w.state, label: w.label })),
-          acts: room ? flowed[c.index].acts.map((a) => ({ ...a, x: round(room.x + a.x), y: round(room.top + ACT.top + a.y) })) : [],
+          acts,
         });
       });
 
@@ -566,6 +645,7 @@ const plansView = (() => {
     title: "pg-line pg-title",
     status: "pg-line pg-status-line",
     held: "pg-line pv-held",
+    priority: "pg-line pv-priority",
   };
   const classOf = (role) => (role.startsWith("wait-") ? "pg-line pv-wait" : hasOwn(CARD_TEXT, role) ? CARD_TEXT[role] : "pg-line");
 
@@ -591,8 +671,11 @@ const plansView = (() => {
       acting
         ? "Tab moves through the peers, then the plans chain by chain, each with its issue and its buttons; Enter on a plan opens its plan view;"
         : "Tab moves through the peers, then the plans chain by chain, and each plan's issue;",
+      typeof opts.onAction === "function"
+        ? "on a plan waiting to start, Alt+Up and Alt+Down move it among the plans waiting at its priority and Alt+Shift+Up to the top, and on the buttons of a step that waits for room they move that step;"
+        : null,
       "the arrow keys follow the arrows (Right to a plan that waits for this one, Left to what it waits for; Up and Down move in a stack of plans); + and − zoom, and 0 goes back to 100%.",
-    ].join(" ");
+    ].filter(Boolean).join(" ");
   }
 
   /// Builds the view's frame in `box` once: its zoom, the canvas its drawing scrolls in, the
@@ -722,18 +805,23 @@ const plansView = (() => {
   }
 
   /// The SVG of card `c` (a peer's, a plan's or a wait's): a focusable group, named for screen
-  /// readers, with its box, its status stripe, icon and words, its lines and a plan's progress
-  /// strip; then a plan's issue, a link of its own, and its buttons, each a button of its own.
-  /// A plan's card is a button that opens its plan view when the page gives one (opts.onOpen),
-  /// as a step's card in the plan view shows its task; any other card is an image. Hovering or
-  /// focusing it, or one of its buttons, traces it.
+  /// readers, with its box, its status stripe, icon and words, its lines (a plan's priority on a
+  /// badge when it is urgent or high) and a plan's progress strip; then a plan's issue, a link
+  /// of its own, and its buttons, each a button of its own. A plan's card is a button that opens
+  /// its plan view when the page gives one (opts.onOpen), as a step's card in the plan view shows
+  /// its task, and says its shortcuts when it moves within its priority; any other card is an
+  /// image. Hovering or focusing it, or one of its buttons, traces it.
   function drawCard(st, c) {
     const status = c.lines.find((l) => l.role === "status");
     const linked = (l) => c.link != null && l.role === "issue";
     const states = new Map(c.waits.map((w) => [w.role, w.state]));
     const opens = c.type === "plan" && typeof st.opts.onOpen === "function";
+    const priority = c.type === "plan" ? c.node.priority : null;
+    const badge = BADGED.has(priority) ? c.lines.find((l) => l.role === "priority") : null;
+    const moves = c.acts.filter((a) => a.step == null && MOVES.includes(a.action)).map((a) => ACTIONS[a.action].keys);
     const g = svg("g", {
       class: "pg-node pv-node", tabindex: "0", role: opens ? "button" : "img", "aria-label": opens ? `${c.label}. ${OPEN}` : c.label,
+      "aria-keyshortcuts": moves.length ? moves.join(" ") : null,
       "data-key": c.key, "data-kind": c.kind, "data-status": c.status,
       "data-ended": c.ended ? "true" : null, "data-flagged": c.flagged ? "true" : null,
       transform: `translate(${c.x} ${c.y})`,
@@ -741,9 +829,15 @@ const plansView = (() => {
     svg("rect", { class: "pg-box", width: c.w, height: c.h, rx: 8 }),
     svg("rect", { class: "pg-bar", x: 4, y: 8, width: 6, height: Math.max(0, c.h - 16), rx: 3 }),
     status ? statusIcon(c.status, status.x - planLayout.SIZE.statusIcon, status.top + (status.lineHeight - 12) / 2) : null,
+    // Its words on a pill of its priority's color, as the page's badges are.
+    badge ? svg("rect", {
+      class: "pv-badge", "data-priority": priority, x: badge.x - 4, y: badge.top,
+      width: round(planGraph.measure(badge.text, badge) + 8), height: badge.lineHeight, rx: badge.lineHeight / 2,
+    }) : null,
     ...c.lines.filter((l) => !l.space && !linked(l)).map((l) => {
       const t = textOf(l, classOf(l.role));
       if (states.has(l.role)) t.setAttribute("data-state", states.get(l.role));
+      if (l.role === "priority") t.setAttribute("data-priority", priority);
       return t;
     }),
     c.strip.length ? svg("g", { class: "pv-strip", "aria-hidden": "true" }, ...c.strip.map((s) => svg("rect", {
@@ -765,21 +859,28 @@ const plansView = (() => {
     return [g, link, acts].filter(Boolean);
   }
 
-  /// Button `a` of plan card `c`: its words (what it does, or, while its request runs, that it
-  /// runs: then it does nothing, aria-disabled), named with the plan, and what it does as its
-  /// tooltip, as its card in Tasks has them.
+  /// Button `a` of plan card `c` (or of its step `a.step`): its words (what it does, or, while its
+  /// request runs, that it runs: then it does nothing, aria-disabled), named with the plan (and
+  /// step), what it does as its tooltip, as its card in Tasks has them, and its shortcut. Priority
+  /// says it opens a menu, and that it is closed until the page opens it. While another move of
+  /// the same plan or step runs, a move button keeps its words and does nothing.
   function drawAct(st, c, a) {
     const def = ACTIONS[a.action];
-    const going = st.opts.busy?.(c.node, a.action) || null;
+    const step = a.step ?? null;
+    const going = st.opts.busy?.(c.node, a.action, step) || null;
     // The page says which request runs (Pausing… while the plan already shows as paused).
-    const words = !going ? def.label : SAYS[def.slot].includes(going) ? going : def.busy;
+    const says = typeof going !== "string" ? null : SAYS[def.slot].includes(going) ? going : def.busy;
+    const words = says ?? def.label;
+    const busyName = def.busyName?.(c.node, step) ?? `${words.replace(/…$/, "")} ${step == null ? "" : `step ${step} of `}plan ${c.node.id}…`;
     const tip = svg("title");
     tip.textContent = def.title;
     const b = svg("g", {
       class: "pv-act", role: "button", tabindex: "0",
-      "aria-label": going ? `${words.replace(/…$/, "")} plan ${c.node.id}…` : def.name(c.node.id),
+      "aria-label": says ? busyName : def.name(c.node, step),
       "aria-disabled": going ? "true" : null,
-      "data-act-of": c.key, "data-action": a.action, "data-slot": a.slot,
+      "aria-haspopup": def.menu ? "menu" : null, "aria-expanded": def.menu ? "false" : null,
+      "aria-keyshortcuts": def.keys ?? null,
+      "data-act-of": c.key, "data-action": a.action, "data-slot": a.slot, "data-step": step,
       transform: `translate(${a.x} ${a.y})`,
     }, tip,
     svg("rect", { class: "pv-act-box", width: a.w, height: a.h, rx: 6 }),
@@ -832,21 +933,38 @@ const plansView = (() => {
     trace(st);
   }
 
+  /// The way Alt+Up, Alt+Down or Alt+Shift+Up moves a plan or a step within its priority (#1839):
+  /// "up", "down" or "top"; null for any other key.
+  function moveKey(e) {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return null;
+    if (e.key === "ArrowUp") return e.shiftKey ? "top" : "up";
+    return e.key === "ArrowDown" && !e.shiftKey ? "down" : null;
+  }
+
   /// The keys: + and − zoom and 0 goes back to 100%; on a card, Enter or Space opens a plan's
   /// plan view, the arrow keys follow its arrows (Right to the first plan that waits for it,
   /// Left to the first it waits for) and move in its layer's stack (Up, Down) or along the
   /// peers' row, and Home and End go to the first and last cards; on a plan's button, Enter or
-  /// Space presses it.
+  /// Space presses it. Alt+Up, Alt+Down and Alt+Shift+Up move a plan waiting to start (on its card
+  /// or its buttons), or a step that waits for room (on its buttons), as its buttons do (#1839).
   function onKey(st, e) {
     if (e.key === "+" || e.key === "=") zoomBy(st, 1);
     else if (e.key === "-" || e.key === "_" || e.key === "−") zoomBy(st, -1);
     else if (e.key === "0") setZoom(st, ZOOMS[0]);
     else {
       const button = e.target.closest?.(".pv-act");
+      const move = moveKey(e);
+      if (move) {
+        // Taken, whether or not it moves anything, so it never moves the focus as an arrow does.
+        e.preventDefault();
+        const key = button?.getAttribute("data-act-of") ?? e.target.closest?.(".pv-node")?.getAttribute("data-key");
+        if (key != null) act(st, key, move, button?.getAttribute("data-step") ?? null);
+        return;
+      }
       if (button) {
         if (e.key !== "Enter" && e.key !== " ") return;
         e.preventDefault();
-        act(st, button.getAttribute("data-act-of"), button.getAttribute("data-action"));
+        press(st, button);
         return;
       }
       const key = e.target.closest?.(".pv-node")?.getAttribute("data-key");
@@ -870,7 +988,7 @@ const plansView = (() => {
   function onClick(st, e) {
     const button = e.target.closest?.(".pv-act");
     if (button) {
-      act(st, button.getAttribute("data-act-of"), button.getAttribute("data-action"));
+      press(st, button);
       return;
     }
     const key = e.target.closest?.(".pv-node")?.getAttribute("data-key");
@@ -886,13 +1004,18 @@ const plansView = (() => {
     return true;
   }
 
-  /// Presses button `action` of plan card `key` with the page's opts.onAction(node, action):
-  /// nothing while its request runs, or once its card no longer offers it.
-  function act(st, key, action) {
+  /// Presses `button`, one of a plan card's buttons (see act).
+  const press = (st, button) => act(st, button.getAttribute("data-act-of"), button.getAttribute("data-action"),
+    button.getAttribute("data-step"), button);
+
+  /// Presses button `action` of plan card `key` (of its step `step`, if any) with the page's
+  /// opts.onAction(node, action, { step, element }), `element` the button pressed (Priority's
+  /// menu opens under it): nothing while its request runs, or once its card no longer offers it.
+  function act(st, key, action, step = null, element = null) {
     const card = st.laid?.cards.find((c) => c.key === key);
-    if (!card?.acts.some((a) => a.action === action) || typeof st.opts.onAction !== "function") return;
-    if (st.opts.busy?.(card.node, action)) return;
-    st.opts.onAction(card.node, action);
+    if (!card?.acts.some((a) => a.action === action && (a.step ?? null) === step) || typeof st.opts.onAction !== "function") return;
+    if (st.opts.busy?.(card.node, action, step)) return;
+    st.opts.onAction(card.node, action, { step, element });
   }
 
   /// What the arrows, statuses and marks mean, and what each card says.
@@ -915,21 +1038,26 @@ const plansView = (() => {
       plans.some((c) => c.ended)
         ? html("li", {}, html("span", { class: "pv-swatch", "aria-hidden": "true" }), "Dimmed: a plan that ended in the last day")
         : null,
-      plans.length ? html("li", { text: "Each plan: its status, what it waits for, a strip with a segment per step in its status's color and the steps counted by status, its running steps with their peers, and its issue" }) : null,
-      plans.length && typeof st.opts.onOpen === "function"
-        ? html("li", { text: "A plan's card opens its plan view; its buttons do what they do on its card in Tasks: Pause plan or Resume plan, and Start now, which asks first" })
+      plans.some((c) => BADGED.has(c.node.priority) && !c.ended)
+        ? html("li", {}, html("span", { class: "pv-badge-swatch", "aria-hidden": "true" }), "Badge: an urgent or high priority plan, whose work that waits for room starts first")
         : null,
-      laid.peers.length ? html("li", { text: "Each peer: the plan steps it runs now and its free slots" }) : null,
+      plans.length ? html("li", { text: "Each plan: its status, its priority while it hasn't ended, what it waits for, a strip with a segment per step in its status's color and the steps counted by status, its running steps with their peers, its steps that wait for room with their place in line, and its issue" }) : null,
+      plans.length && typeof st.opts.onOpen === "function"
+        ? html("li", { text: "A plan's card opens its plan view; its buttons do what they do on its card in Tasks: Pause plan or Resume plan, Start now, which asks first, and Priority, a menu. Move up, Move down and Move to top move a plan waiting to start, or a step that waits for room, within its priority" })
+        : null,
+      laid.peers.length ? html("li", { text: "Each peer: the plan steps it runs now, its free slots and your steps in its queue, next first" }) : null,
     ].filter(Boolean));
   }
 
   /// Draws `graph` (plansGraph.of's) in `box`, or draws it again there as the plans move on:
   /// its zoom and the focused card, link or button stay. `opts`: label (the drawing's name,
   /// "Plans" by default); onOpen(node, card) (a plan's card is a button that opens its plan
-  /// view, `card` its element, to focus again as that closes); onAction(node, action) (a plan's
-  /// card offers its buttons, actionsOf's, which call it: "pause", "resume" or "start"); and
-  /// busy(node, action) (truthy while the request of that button runs: the words the page shows
-  /// for it, such as "Pausing…").
+  /// view, `card` its element, to focus again as that closes); onAction(node, action, { step,
+  /// element }) (a plan's card offers its buttons, actionsOf's and its steps' moves, which call
+  /// it: "pause", "resume", "start", "priority" (its menu opens under `element`), "up", "down" or
+  /// "top", for `step` when it moves one of its steps); and busy(node, action, step) (truthy while
+  /// the request of that button runs: the words the page shows for it, such as "Pausing…"; true
+  /// while another move of the same plan or step runs, its words unchanged).
   function show(box, graph, opts = {}) {
     let st = shown.get(box);
     if (!st || !box.contains(st.root)) {
@@ -958,9 +1086,10 @@ const plansView = (() => {
     return Boolean(first);
   }
 
-  /// The element of card `key` in the view in `box`: its button in place `slot` ("pause" or
-  /// "start") when it has one there, else the card; null without that card. Where the focus
-  /// goes back to, once the view was drawn again since it left.
+  /// The element of card `key` in the view in `box`: its button in place `slot` ("pause",
+  /// "start", "priority", or a step's, "up:fix") when it has one there, else the card; null
+  /// without that card. Where the focus goes back to, once the view was drawn again since it
+  /// left.
   function elementOf(box, key, slot = null) {
     const st = shown.get(box);
     if (!st?.nodesG) return null;

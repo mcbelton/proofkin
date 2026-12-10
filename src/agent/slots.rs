@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,10 @@ use super::{
     TASK_QUEUE, queue_full_refusal,
 };
 use crate::check_slots::{MACHINE_FULL, Machine, RunningTask};
-use crate::protocol::{MachineInfo, Message, Phase, Progress, ResourceLimits, WaitCounts};
+use crate::plan::Priority;
+use crate::protocol::{
+    MachineInfo, Message, Phase, Progress, QueuedTask, Rank, ResourceLimits, WaitCounts,
+};
 use crate::shares::ShareStore;
 use crate::trust::TrustStore;
 
@@ -62,6 +66,9 @@ struct WaitingTask {
     /// What its reports say waits, when that needs naming: a pull request step's round, as
     /// its card names it ("CI fix 1 of 3", #1670).
     what: Option<String>,
+    /// When it joined the queue, counted: among tasks of its priority, the one that arrived
+    /// first starts first (#1839).
+    arrived: u64,
     ready: oneshot::Sender<()>,
 }
 
@@ -78,9 +85,15 @@ pub(super) enum WaitKind {
 
 #[derive(Default)]
 pub(super) struct Slots {
+    /// The tasks waiting for a slot, in the order they start (see [`Slots::order_queue`]).
     queue: VecDeque<WaitingTask>,
     holding: HashMap<TaskId, HeldTask>,
     waiting: HashMap<TaskId, WaitKind>,
+    /// The rank of each task served here, as its requester last gave it (#1839): its place in
+    /// the queue whenever it waits for a slot, a pull request step's rounds too.
+    ranks: HashMap<TaskId, Rank>,
+    /// How many tasks joined the queue so far.
+    arrivals: u64,
     pub(super) machine: Option<MachineInfo>,
     machine_load_failed: bool,
     /// Why the next task waits with a slot free: the machine is short of resources.
@@ -111,6 +124,90 @@ impl Slots {
         changed
     }
 
+    /// Adds task `id` to the queue, in its turn (see [`Slots::order_queue`]).
+    fn enqueue(
+        &mut self,
+        id: TaskId,
+        folder: Option<String>,
+        what: Option<String>,
+        ready: oneshot::Sender<()>,
+    ) {
+        self.arrivals += 1;
+        self.queue.push_back(WaitingTask {
+            id,
+            folder,
+            what,
+            arrived: self.arrivals,
+            ready,
+        });
+        self.order_queue();
+    }
+
+    /// Puts the queue in the order its tasks start (#1839): the higher priority first, then the
+    /// one that arrived first. A requester's tasks of one priority that have a place take the
+    /// turns those tasks hold among the others' in the order of their places, so no
+    /// requester's order puts its task ahead of another requester's. A task without a rank,
+    /// as an older requester sends it, is normal and has no place.
+    fn order_queue(&mut self) {
+        let ranks = &self.ranks;
+        let rank = |task: &WaitingTask| ranks.get(&task.id).copied().unwrap_or_default();
+        let mut tasks: Vec<WaitingTask> = std::mem::take(&mut self.queue).into();
+        tasks.sort_by_key(|task| (Reverse(rank(task).priority), task.arrived));
+        let mut placed: HashMap<(EndpointId, Priority), Vec<usize>> = HashMap::new();
+        for (turn, task) in tasks.iter().enumerate() {
+            let rank = rank(task);
+            if rank.place.is_some() {
+                placed
+                    .entry((task.id.0, rank.priority))
+                    .or_default()
+                    .push(turn);
+            }
+        }
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        for turns in placed.into_values() {
+            let mut theirs = turns.clone();
+            theirs.sort_by_key(|&at| (rank(&tasks[at]).place, tasks[at].arrived));
+            for (turn, at) in turns.into_iter().zip(theirs) {
+                order[turn] = at;
+            }
+        }
+        let mut tasks: Vec<Option<WaitingTask>> = tasks.into_iter().map(Some).collect();
+        self.queue = order
+            .into_iter()
+            .filter_map(|at| tasks[at].take())
+            .collect();
+    }
+
+    /// Its requester gives task `id`, served here, rank `rank` (#1839): whether the queue is
+    /// in a new order. Nothing for a task that isn't served here.
+    fn rerank(&mut self, id: TaskId, rank: Rank) -> bool {
+        match self.ranks.get_mut(&id) {
+            Some(was) if *was != rank => {
+                *was = rank;
+                let queued = self.queue.iter().any(|task| task.id == id);
+                if queued {
+                    self.order_queue();
+                }
+                queued
+            }
+            _ => false,
+        }
+    }
+
+    /// Requester `peer`'s tasks in the queue, in the order they start, each with its place in
+    /// the whole queue (#1839).
+    fn queue_of(&self, peer: &EndpointId) -> Vec<QueuedTask> {
+        self.queue
+            .iter()
+            .zip(1u32..)
+            .filter(|(task, _)| task.id.0 == *peer)
+            .map(|(task, place)| QueuedTask {
+                task_id: task.id.1,
+                place,
+            })
+            .collect()
+    }
+
     fn blocked_folder<'a>(&self, task: &'a WaitingTask, shares: &ShareStore) -> Option<&'a str> {
         let folder = task.folder.as_deref()?;
         let limit = shares.get(folder)?.task_limit?;
@@ -125,7 +222,8 @@ impl Slots {
     fn fill(&mut self, shares: &ShareStore, machine: Option<&Machine>) {
         self.held = None;
         while self.holding.len() < self.task_slots() {
-            // Take the oldest runnable task without reserving a slot for a blocked folder.
+            // Take the first runnable task in the queue's order without reserving a slot for a
+            // blocked folder.
             let Some(index) = self
                 .queue
                 .iter()
@@ -257,6 +355,7 @@ impl Slots {
             machine_withheld: false,
             folders: None,
             housekeeping: self.housekeeping,
+            queue: self.queue_of(peer),
         }
     }
 
@@ -381,7 +480,8 @@ impl Inner {
     }
 
     /// Queues a task for an agent slot and, for editing work, room in its folder; the
-    /// receiver fires when it has them. Its reports name `what` waits, if given. With
+    /// receiver fires when it has them. It waits in its turn by the rank its requester gave it
+    /// (#1839, see [`Slots::order_queue`]). Its reports name `what` waits, if given. With
     /// `bounded`, refuses a task that would wait past a full queue (`proofkin agent limits
     /// --queue`).
     pub(super) fn queue_task(
@@ -396,12 +496,12 @@ impl Inner {
         let (ready, wait) = oneshot::channel();
         let mut full = None;
         self.update_slots(|slots| {
-            slots.queue.push_back(WaitingTask {
+            slots.enqueue(
                 id,
-                folder: folder.map(str::to_owned),
-                what: what.map(str::to_owned),
+                folder.map(str::to_owned),
+                what.map(str::to_owned),
                 ready,
-            });
+            );
             if !bounded {
                 return;
             }
@@ -419,6 +519,26 @@ impl Inner {
             }));
         }
         Ok((Place { inner: self, id }, wait))
+    }
+
+    /// Task `id` is served here at rank `rank`, as its request gives it (#1839): normal, with
+    /// no place, from an older requester.
+    pub(super) fn rank_served(&self, id: TaskId, rank: Rank) {
+        self.slots.lock().unwrap().ranks.insert(id, rank);
+    }
+
+    /// Its requester gives task `id`, served here, rank `rank` (#1839): waiting for a slot, it
+    /// takes its new turn, and the requesters of the tasks waiting are told their places.
+    pub(super) fn rerank(&self, id: TaskId, rank: Rank) {
+        let reordered = self.slots.lock().unwrap().rerank(id, rank);
+        if reordered {
+            self.update_slots(|_| {});
+        }
+    }
+
+    /// Task `id` is no longer served here.
+    pub(super) fn forget_rank(&self, id: &TaskId) {
+        self.slots.lock().unwrap().ranks.remove(id);
     }
 
     pub(super) fn update_slots(&self, change: impl FnOnce(&mut Slots)) {
@@ -708,12 +828,7 @@ mod tests {
 
     fn queued(slots: &mut Slots, id: TaskId) -> oneshot::Receiver<()> {
         let (ready, started) = oneshot::channel();
-        slots.queue.push_back(WaitingTask {
-            id,
-            folder: None,
-            what: None,
-            ready,
-        });
+        slots.enqueue(id, None, None, ready);
         started
     }
 
@@ -781,12 +896,7 @@ mod tests {
         slots.holding.insert((other, 1), held(Some("proofkin")));
         slots.holding.insert((boss, 2), held(None));
         let (ready, _started) = oneshot::channel();
-        slots.queue.push_back(WaitingTask {
-            id: (boss, 3),
-            folder: Some("proofkin".into()),
-            what: None,
-            ready,
-        });
+        slots.enqueue((boss, 3), Some("proofkin".into()), None, ready);
         let folders = slots.folder_tasks(&["proofkin".into(), "docs".into()], &boss);
         assert_eq!(
             folders["proofkin"],
@@ -1026,12 +1136,12 @@ mod tests {
         slots.fill(&shares, None);
         assert!(running.iter_mut().all(|task| task.try_recv().is_ok()));
         let (ready, _round) = oneshot::channel();
-        slots.queue.push_back(WaitingTask {
-            id: (peer, 3),
-            folder: Some("app".into()),
-            what: Some("CI fix 1 of 3".into()),
+        slots.enqueue(
+            (peer, 3),
+            Some("app".into()),
+            Some("CI fix 1 of 3".into()),
             ready,
-        });
+        );
         let _task = queued(&mut slots, (peer, 4));
         assert_eq!(
             slots.queue_reports(&shares, "worker"),
@@ -1046,5 +1156,87 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Issue #1839: a worker starts the tasks waiting for its slots by priority, then by
+    /// arrival; a task from an older boss, whose request has no rank, is normal. A boss's tasks
+    /// of one priority take the turns they hold in the order of its places, never ahead of
+    /// another boss's task. A new rank takes effect at once, only from the task's own boss, and
+    /// each boss's load says where its tasks are in the whole queue.
+    #[test]
+    fn a_peers_queue_starts_by_priority_then_arrival() {
+        let shares = ShareStore::default();
+        let (boss, older) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let mut slots = Slots::default();
+        slots.set_limits(&ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        });
+        let mut running = queued(&mut slots, (boss, 1));
+        slots.fill(&shares, None);
+        assert!(running.try_recv().is_ok());
+
+        let old =
+            r#"{"type":"task_request","task_id":3,"task":{"provider":"copilot","prompt":"p"}}"#;
+        let Message::TaskRequest { rank: unranked, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("a task request");
+        };
+        assert_eq!(unranked, Rank::default(), "an older boss's task is normal");
+        let rank = |priority, place| Rank { priority, place };
+        let newer = serde_json::json!({ "priority": "critical", "place": 4 });
+        assert_eq!(
+            serde_json::from_value::<Rank>(newer).unwrap(),
+            rank(Priority::Normal, Some(4)),
+            "a priority from a newer boss that this one doesn't know"
+        );
+        let mut started = BTreeMap::new();
+        for (id, rank) in [
+            ((boss, 2), rank(Priority::Normal, Some(20))),
+            ((older, 3), unranked),
+            ((boss, 4), rank(Priority::Low, Some(5))),
+            ((boss, 5), rank(Priority::Urgent, Some(30))),
+            ((boss, 6), rank(Priority::Normal, Some(10))),
+            ((older, 7), unranked),
+            ((boss, 8), rank(Priority::High, None)),
+        ] {
+            slots.ranks.insert(id, rank);
+            started.insert(id.1, queued(&mut slots, id));
+        }
+        let order = |slots: &Slots| slots.queue.iter().map(|task| task.id.1).collect::<Vec<_>>();
+        // Task 6, placed before task 2 by its boss, takes task 2's turn: still after task 3,
+        // the older boss's, which arrived before it.
+        assert_eq!(order(&slots), [5, 8, 6, 3, 2, 7, 4]);
+        let told = |slots: &Slots, peer: &EndpointId| match slots.load_for(peer, true, false) {
+            Message::Load { queue, .. } => queue
+                .iter()
+                .map(|task| (task.task_id, task.place))
+                .collect::<Vec<_>>(),
+            other => panic!("a load report: {other:?}"),
+        };
+        assert_eq!(
+            told(&slots, &boss),
+            [(5, 1), (8, 2), (6, 3), (2, 5), (4, 7)]
+        );
+        assert_eq!(told(&slots, &older), [(3, 4), (7, 6)]);
+
+        // Its boss raises task 4 to urgent: it starts next, before task 5, placed after it.
+        let urgent = rank(Priority::Urgent, Some(5));
+        assert!(slots.rerank((boss, 4), urgent));
+        assert!(!slots.rerank((boss, 4), urgent), "unchanged");
+        assert!(
+            !slots.rerank((boss, 3), urgent),
+            "task 3 is the older boss's"
+        );
+        assert_eq!(order(&slots), [4, 5, 8, 6, 3, 2, 7]);
+        slots.holding.remove(&(boss, 1));
+        slots.fill(&shares, None);
+        let ran: Vec<u64> = started
+            .iter_mut()
+            .filter_map(|(id, task)| task.try_recv().is_ok().then_some(*id))
+            .collect();
+        assert_eq!(ran, [4]);
     }
 }

@@ -601,6 +601,10 @@ pub struct ProfileConfig {
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// How many minutes a plan step waits for room before it moves up one priority (#1839):
+    /// none is two hours ([`crate::plan::priority::DEFAULT_RAISE_AFTER`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_raise_after_minutes: Option<u32>,
     /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
     /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
     /// when no member elsewhere can run it; such a step waits and says why.
@@ -712,6 +716,14 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
+    /// How long a plan step waits for room before it moves up one priority (#1839).
+    pub fn plan_raise_after(&self) -> std::time::Duration {
+        self.plan_raise_after_minutes
+            .map_or(crate::plan::priority::DEFAULT_RAISE_AFTER, |minutes| {
+                std::time::Duration::from_secs(u64::from(minutes) * 60)
+            })
+    }
+
     /// How many ready pull requests of a repository the strict merge queue tests together.
     pub fn merge_batch(&self) -> u32 {
         self.plan_merge_queue_batch
@@ -1412,6 +1424,20 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_checks = mode;
+        profile.write_config()
+    }
+
+    /// How many minutes a plan step waits for room before it moves up one priority (see
+    /// [`ProfileConfig::plan_raise_after_minutes`]): at least one.
+    pub fn set_plan_raise_after(&self, minutes: u32) -> Result<()> {
+        if minutes == 0 {
+            bail!("a step waits at least 1 minute before it moves up one priority");
+        }
+        let default = crate::plan::priority::DEFAULT_RAISE_AFTER.as_secs() / 60;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_raise_after_minutes =
+            (u64::from(minutes) != default).then_some(minutes);
         profile.write_config()
     }
 

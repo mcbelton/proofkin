@@ -561,6 +561,7 @@ pub enum AuditRecord {
     PeerAccount(Box<PeerAccountRecord>),
     KnowledgeShare(Box<KnowledgeShareRecord>),
     Conversation(ConversationRecord),
+    PlanPriority(PlanPriorityRecord),
 }
 
 /// What became of one of the owner's chat conversations (#1744, see [`crate::chats`]): it was
@@ -613,6 +614,32 @@ impl ConversationRecord {
             (ConversationEvent::Purged, _) => "removed for good, with its images",
         };
         format!("Chat conversation {} {what}", self.id)
+    }
+}
+
+/// That its owner changed a running or waiting plan's priority (#1839): to what, from what, and
+/// who.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPriorityRecord {
+    pub ts_ms: u64,
+    /// Its priority now.
+    pub plan_priority: crate::plan::Priority,
+    /// Its priority before.
+    pub was: crate::plan::Priority,
+    /// The plan, by its id on this agent.
+    pub plan: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub by: String,
+}
+
+impl PlanPriorityRecord {
+    /// In words: "Plan 12's priority set to urgent (was normal) by you".
+    pub fn describe(&self) -> String {
+        format!(
+            "Plan {}'s priority set to {} (was {}) by {}",
+            self.plan, self.plan_priority, self.was, self.by
+        )
     }
 }
 
@@ -960,6 +987,14 @@ impl AuditLog {
     /// Notes what became of one of the owner's chat conversations, by its id only (see
     /// [`ConversationRecord`]).
     pub fn record_conversation(&self, mut record: ConversationRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a change to a plan's priority (see [`PlanPriorityRecord`]).
+    pub fn record_plan_priority(&self, mut record: PlanPriorityRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

@@ -76,20 +76,29 @@ function menuButton({ id, label, ariaLabel, title, items, className = "btn small
     },
     ontoggle: (event) => {
       if (event.newState === "open") {
-        const items = menuItems(pop);
-        const enabled = items.filter((item) => item.getAttribute("aria-disabled") !== "true");
-        (items.find((item) => item.getAttribute("aria-checked") === "true") ?? enabled[0] ?? items[0])?.focus();
+        focusMenuChoice(pop);
         return;
       }
       const focused = document.activeElement === button;
-      const renders = [...menuDeferred];
-      menuDeferred.clear();
-      for (const render of renders) render();
+      runDeferredRenders();
       // A redraw replaced the button that had focus: its new one gets it.
       if (focused && !button.isConnected) document.getElementById(id)?.focus();
     },
     onkeydown: (event) => menuKeys(event, pop),
-  }, list.map((item) => el("button", {
+  }, list.map((item) => menuItemButton(item, choices, () => pop)));
+  button = el("button", {
+    type: "button", id, class: `${className} menu-btn`, popovertarget: popId,
+    "aria-haspopup": "menu", "aria-expanded": "false", "aria-controls": popId,
+    "aria-label": ariaLabel, title, disabled,
+  }, label);
+  return el("span", { class: "menu-wrap" }, button, pop);
+}
+
+/** A menu's item `item` (see menuButton): a menuitem, or among `choices` a menuitemradio whose
+ * mark shows when it is checked; choosing it closes its menu (`popOf()`) first, and a disabled
+ * one does nothing. */
+function menuItemButton(item, choices, popOf) {
+  return el("button", {
     type: "button", class: `menu-item${item.danger ? " danger" : ""}`,
     role: choices ? "menuitemradio" : "menuitem",
     "aria-checked": choices ? String(Boolean(item.checked)) : null,
@@ -97,18 +106,73 @@ function menuButton({ id, label, ariaLabel, title, items, className = "btn small
     tabindex: "-1",
     onclick: (event) => {
       if (item.disabled) return undefined;
-      pop.hidePopover();
+      popOf().hidePopover();
       return item.onclick(event);
     },
   },
   choices ? el("span", { class: "menu-check", "aria-hidden": "true", text: item.checked ? "✓" : "" }) : null,
   el("span", { class: "menu-text" },
     el("span", { text: item.text }),
-    item.hint ? el("span", { class: "menu-hint", text: item.hint }) : null))));
-  button = el("button", {
-    type: "button", id, class: `${className} menu-btn`, popovertarget: popId,
-    "aria-haspopup": "menu", "aria-expanded": "false", "aria-controls": popId,
-    "aria-label": ariaLabel, title, disabled,
-  }, label);
-  return el("span", { class: "menu-wrap" }, button, pop);
+    item.hint ? el("span", { class: "menu-hint", text: item.hint }) : null));
+}
+
+/** Focuses the item of open menu `pop` that is checked, else its first enabled one. */
+function focusMenuChoice(pop) {
+  const items = menuItems(pop);
+  const enabled = items.filter((item) => item.getAttribute("aria-disabled") !== "true");
+  (items.find((item) => item.getAttribute("aria-checked") === "true") ?? enabled[0] ?? items[0])?.focus();
+}
+
+/** Runs the renders put off while a menu was open (deferWhileMenuOpen). */
+function runDeferredRenders() {
+  const renders = [...menuDeferred];
+  menuDeferred.clear();
+  for (const render of renders) render();
+}
+
+/** Opens a menu of `items` (as menuButton's) for `anchor`, a control the page draws itself rather
+ * than a menuButton's button (a plan card's Priority in the Plans view's SVG drawing, #1839): in
+ * `container`, inside the anchor's dialog (which leaves the rest of the page inert), placed under
+ * the anchor, its checked or first item focused, the anchor saying it is expanded while it shows.
+ * Arrow keys, Home and End move between its items; Escape, Tab, a click elsewhere or a choice
+ * close it, and the focus goes back to what `back()` finds (the anchor, or the same control drawn
+ * again since) unless it went elsewhere. Renders put off while it was open then run; opening it
+ * again replaces it. Returns the menu. */
+function openMenuAt({ id, anchor, ariaLabel, items, container, back = () => anchor }) {
+  document.getElementById(id)?.remove();
+  const list = items.filter(Boolean);
+  const choices = list.some((item) => item.checked !== undefined);
+  const expanded = (open) => {
+    for (const control of new Set([anchor, back()])) control?.setAttribute("aria-expanded", String(open));
+  };
+  const pop = el("div", {
+    id, class: "menu-pop", popover: "auto", role: "menu", "aria-label": ariaLabel,
+    ontoggle: (event) => {
+      if (event.newState === "open") return;
+      const active = document.activeElement;
+      const inside = !active || active === document.body || pop.contains(active);
+      expanded(false);
+      pop.remove();
+      runDeferredRenders();
+      if (inside) back()?.focus();
+    },
+    onkeydown: (event) => {
+      // Tab closes it, the focus back on its control, where Tab goes on from.
+      if (event.key === "Tab") {
+        event.preventDefault();
+        pop.hidePopover();
+        return;
+      }
+      menuKeys(event, pop);
+    },
+  }, list.map((item) => menuItemButton(item, choices, () => pop)));
+  container.append(pop);
+  anchor.setAttribute("aria-controls", id);
+  expanded(true);
+  pop.showPopover();
+  placeMenu(pop, anchor);
+  // Measured once it shows, before it's painted.
+  requestAnimationFrame(() => placeMenu(pop, anchor));
+  focusMenuChoice(pop);
+  return pop;
 }

@@ -27,6 +27,7 @@
   <script src="/task-clear.js?v={{version}}" defer></script>
   <script src="/task-ask-again.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
+  <script src="/plan-priority.js?v={{version}}" defer></script>
   <script src="/plans-graph.js?v={{version}}" defer></script>
   <script src="/plans-view.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
@@ -2248,7 +2249,9 @@
           <button type="button" class="btn small" id="plans-close" data-icon="close">Close</button>
         </span>
       </div>
-      <p class="muted small" id="plans-dialog-desc">Every plan running, waiting or paused here, and each that ended in the last day, as one graph, with the squad's peers over it. An arrow goes from a plan to each plan that waits for it, ending at the line that says what it waits for; a wait no plan will meet is a flagged card of its own. A plan's card opens its plan view, and its buttons pause or resume it, or start it now without waiting, as its card in Tasks does.</p>
+      <p class="muted small" id="plans-dialog-desc">Every plan running, waiting or paused here, and each that ended in the last day, as one graph, with the squad's peers over it and your steps in their queues. An arrow goes from a plan to each plan that waits for it, ending at the line that says what it waits for; a wait no plan will meet is a flagged card of its own. A plan's card opens its plan view, and its buttons pause or resume it, start it now without waiting, or change its priority, as its card in Tasks does. A plan waiting to start, and a step that waits for room, move up, down or to the top among those at its priority: that is the order they start in.</p>
+      <p class="muted small" id="plans-said" role="status"></p>
+      <p class="form-error" id="plans-error" role="alert"></p>
       <div id="plans-dialog-view"></div>
     </div>
   </dialog>

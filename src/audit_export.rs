@@ -208,6 +208,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
         // The owner's own conversation: they archived or deleted it, or their settings did.
         AuditRecord::Conversation(_) => Asker::Owner,
+        // The owner changed their own plan's priority (#1839).
+        AuditRecord::PlanPriority(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

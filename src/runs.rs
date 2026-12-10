@@ -780,6 +780,7 @@ impl RunRecord {
             about: None,
             checks: None,
             waits: Vec::new(),
+            priority: None,
         };
         let state = StepState::from_delivered(peer.to_owned(), &step, delivered);
         let states = BTreeMap::from([("task".to_owned(), state)]);

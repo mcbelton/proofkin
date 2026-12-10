@@ -15,6 +15,9 @@ const menu = fs.readFileSync(path.join(ui, "menu.js"), "utf8");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const menuButton = /^function menuButton\([\s\S]*?\r?\n\}\r?\n/m.exec(menu);
 assert.ok(menuButton, "menu.js defines menuButton");
+// It builds its items with menuItemButton.
+const menuItemButton = /^function menuItemButton\([\s\S]*?\r?\n\}\r?\n/m.exec(menu);
+assert.ok(menuItemButton, "menu.js defines menuItemButton");
 
 mount(index, "section", 'class="card" aria-labelledby="peers-h"');
 mount(index, "section", 'class="card" aria-labelledby="trust-h"');
@@ -32,7 +35,7 @@ const sandbox = Object.assign(loadApp({}), {
   renderTaskOptions() {},
   syncEditorModels() {},
 });
-vm.runInContext(["\"use strict\";", menuButton[0],
+vm.runInContext(["\"use strict\";", menuButton[0], menuItemButton[0],
   slice("const peerUpgradePending =", "function resolvedRefusal(")].join("\n"), sandbox, { filename: "app.js" });
 
 const hex = (c) => c.repeat(64);

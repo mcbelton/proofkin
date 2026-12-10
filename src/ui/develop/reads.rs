@@ -679,6 +679,7 @@ mod tests {
                 written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let written = "about: Fix the login page\nbuild @worker:app Build it";

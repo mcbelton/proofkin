@@ -42,6 +42,7 @@ mod peer_reviews;
 mod peer_upgrade;
 mod pull_requests;
 mod pull_rounds;
+mod queues;
 mod repo_links;
 mod slots;
 mod tasks;
@@ -62,6 +63,7 @@ pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
 pub use peer_upgrade::{UpgradeActivity, UpgradeWait};
+pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
 
 #[cfg(test)]
@@ -782,6 +784,12 @@ struct PeerHandle {
     repo_links: bool,
     /// Its runners take the images sent with a turn or task (#1401).
     images: bool,
+    /// It starts the tasks waiting for its slots by their rank, and takes `task_rank`
+    /// (#1839); older peers start them first in, first out.
+    ranks: bool,
+    /// This agent's tasks waiting for its slots, in the order they start, as its load last
+    /// said (#1839); none from older peers.
+    queue: Vec<crate::protocol::QueuedTask>,
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
@@ -802,6 +810,10 @@ struct PendingTask {
     progress: Option<mpsc::UnboundedSender<Progress>>,
     /// A restarted plan step has not yet been sent over a connection.
     rejoining: bool,
+    /// Its peer last said it waits in its queue for a slot: for an older peer, which doesn't
+    /// say where, this agent's tasks queued there are taken in the order they were sent
+    /// (#1839).
+    queued: bool,
 }
 
 impl PendingTask {

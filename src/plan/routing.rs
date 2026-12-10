@@ -153,7 +153,7 @@ pub(super) fn held_by_machine(progress: &Progress) -> bool {
 
 /// Whether `peer` can start a step now (#1286): see [`start_refusal`]. Placement already left
 /// out members whose folder is busy.
-fn starts_now(peer: &PeerInfo) -> bool {
+pub(super) fn starts_now(peer: &PeerInfo) -> bool {
     start_refusal(peer).is_none()
 }
 

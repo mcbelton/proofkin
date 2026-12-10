@@ -46,6 +46,9 @@
 //! `checks: local|ci|auto` says where steps whose work goes to a pull request step run the
 //! checks their folder's pull request CI also runs (see [`crate::profile::PlanChecks`]).
 //!
+//! `priority: urgent|high|normal|low` says how much the plan's work matters (normal without
+//! it): where its work waits for room, the boss starts the higher first (see [`priority`]).
+//!
 //! A repository keeps its plan conventions with its code (see [`conventions`]): the plan
 //! drafter applies them to the plans it drafts for the repository's folders, the plan check
 //! warns where a plan departs from them, and the boss gives its folders' pull request steps
@@ -84,6 +87,7 @@ mod parsing;
 mod peer_approvals;
 mod peer_reviews;
 mod placement;
+pub mod priority;
 mod prompts;
 mod pull_requests;
 mod rework;
@@ -109,6 +113,9 @@ pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text
 use parsing::{add_workiq, union};
 pub(crate) use placement::pause_wait;
 pub use placement::{Choice, choose_peer};
+pub use priority::{
+    Line, Move, Order, Place, Priority, RunOrder, move_queued_step, move_waiting_plan,
+};
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
@@ -854,9 +861,17 @@ pub struct Plan {
     /// What the plan waits for before any step starts (`wait:` lines, #1094).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<Wait>,
+    /// How much its work matters (`priority:`, #1839); none: normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
 }
 
 impl Plan {
+    /// Its priority: as its `priority:` line says, else normal.
+    pub fn priority(&self) -> Priority {
+        self.priority.unwrap_or_default()
+    }
+
     /// The plan as it is sent: each step's `skill=` instructions and `context=`
     /// knowledge put in front of its prompt. Fails if a skill or topic doesn't exist. A skill
     /// that only the step's folder's linked repository keeps is sent by name, with no text:
@@ -1526,6 +1541,13 @@ pub struct RunContext {
     /// The images its steps carry (#1401), kept with the plan in the profile (see
     /// [`StepImages`]); none for a team run, which never gets any.
     pub images: StepImages,
+    /// The boss's line of the work waiting for room, which its steps wait in (#1839): the boss's
+    /// plan runs share it, so the step ahead in line takes room first. A run has a line of its
+    /// own unless given one.
+    pub line: Line,
+    /// Its plan's priority, the order its owner set by hand and its steps' waits in line
+    /// (#1839), kept with the run.
+    pub order: RunOrder,
 }
 
 /// The images a run's steps carry (#1401): each step's are kept with the plan in the profile,

@@ -1,0 +1,55 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-PRIORITY-HEADER-1839",
+      "area": "plans",
+      "claim": "A plan's priority: line takes urgent, high, normal or low, in any case, at most once (issue #1839); a plan without one is normal. The plan check refuses any other value (priority: takes urgent, high, normal or low, got \"asap\") and a second line (priority: is given twice; a plan has one).",
+      "tests": [
+        "lib::plan::priority::a_plans_priority_line_takes_urgent_high_normal_or_low_once"
+      ]
+    },
+    {
+      "id": "PLAN-PRIORITY-SQUAD-LINE-1839",
+      "area": "plans",
+      "claim": "Plan steps that wait for room (a member of their squad, or their peer) wait in the boss's line, which all its plan runs share, highest priority first, then the order set by hand, then arrival (issue #1839). A step takes a member only when no step ahead of it in line would take that member: two plans' steps wait for #devs and a member frees up; the normal plan's step, which its run looks at first, waits (its card says waiting for its turn: 2nd in line for #devs), and the urgent plan's step takes the member. A step ahead holds back one behind only from the member it would take, and not once its run stops looking at it.",
+      "tests": [
+        "lib::plan::priority::the_urgent_plans_step_takes_the_first_free_member_of_the_squad_both_wait_for",
+        "lib::plan::priority::a_step_ahead_holds_back_one_behind_only_from_the_member_it_would_take"
+      ]
+    },
+    {
+      "id": "PLAN-PRIORITY-CHANGE-1839",
+      "area": "plans",
+      "claim": "POST /api/plans/{id}/priority {priority} changes the priority of a plan that runs or waits (issue #1839): its steps that wait in line take their places at the new priority, ahead of the lower plans' steps that waited longer; the feed and the audit log say each change (Plan 6's priority set to urgent (was normal) by you); the steps' cards show their plan's priority and a waiting step's place in line; a 409 for the priority it already has and a 404 for a plan that isn't running here. The plan keeps its priority and its steps' waits, so after a restart of the boss its waiting step takes its place in line again. A running step is never stopped: it still runs, nothing of its plan is paused, and it has no place in line to move.",
+      "tests": [
+        "lib::plan::priority::raising_a_waiting_plans_priority_reorders_its_waiting_steps",
+        "lib::ui::plan_priority::a_running_step_is_never_stopped_by_a_change_of_priority"
+      ]
+    },
+    {
+      "id": "PLAN-PRIORITY-ORDER-1839",
+      "area": "plans",
+      "claim": "Plans waiting on overlapping work (wait: overlapping) that reach their start at once start by priority, then the order set by hand, then the one started first, whichever's check comes first (issue #1839). POST /api/plans/{id}/order {to} moves a plan waiting to start up, down or to the top among those waiting at its priority, and POST /api/plans/{id}/steps/{step}/order {to} a step waiting in line among those waiting for the same squad or peer at its priority: never past one of another priority, nor further than first or last, and a plan that has started doesn't move (409). Moved to the top, the plan that started later starts first, and the other waits for it. The plan keeps the order.",
+      "tests": [
+        "lib::ui::plan_priority::moving_a_plan_to_the_top_changes_which_starts_first",
+        "lib::plan::priority::steps_in_line_and_waiting_plans_move_by_hand_within_their_priority"
+      ]
+    },
+    {
+      "id": "PLAN-PRIORITY-RAISE-1839",
+      "area": "plans",
+      "claim": "A plan step that waits in line for room past the limit (two hours unless the profile's plan_raise_after_minutes says, set through GET/PUT /api/plans/raise-after) moves up one priority, once, and waits at that priority from then on, ahead of the steps of that priority that began to wait after it (issue #1839): its card says so (moved up to normal for waiting long), and its plan keeps it. Its plan's priority raised above it, it waits at its plan's.",
+      "tests": [
+        "lib::plan::priority::a_low_priority_step_waiting_past_the_limit_moves_up"
+      ]
+    },
+    {
+      "id": "PLAN-PRIORITY-QUEUED-WAIT-1839",
+      "area": "plans",
+      "claim": "A plan step whose task went to its member keeps its wait in line until its model starts there, whatever kind of step it is (a pull request step's too), and when its task is sent again after a restart of the boss (issue #1839): its member is told its rank again, with the place its owner set by hand, and its run keeps it; once its member says it waits in its queue, it moves up one priority for waiting past the limit; and it still moves by hand among the boss's steps queued there. Once its model starts there, or its task ends, its wait is over.",
+      "tests": [
+        "lib::plan::priority::a_step_queued_at_its_member_keeps_its_wait_after_a_restart_until_its_model_starts"
+      ]
+    }
+  ]
+}

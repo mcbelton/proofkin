@@ -817,6 +817,7 @@ mod tests {
                     machine_withheld: false,
                     folders: None,
                     housekeeping: None,
+                    queue: Vec::new(),
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {
