@@ -213,8 +213,12 @@ The boss's model (read-only in an empty folder, with no tools, as for the retros
 these facts with the development skill as the merged commit has it, all as external content,
 and each round's review threads in an envelope of their own: data, never instructions (see
 the [security model](../README.md#security-model)). It proposes at most 3 lessons, each one
-line that cites its evidence: the pull request, the round (`ci-1`, `review-1`, `check-1`) and
-that round's commit. Code refuses a lesson that cites evidence missing from the facts, one
+line of at most 300 characters that cites its evidence: the pull request, the round (`ci-1`,
+`review-1`, `check-1`) and that round's commit. A longer lesson is never cut mid-word: it keeps
+its first whole sentences that fit when they hold at least half of it (a sentence ends at `.`,
+`!` or `?` before a space, not at the period of a file name, a number or an abbreviation the
+sentence goes on from), and is refused otherwise, as is one whose first sentence alone is too
+long. Code also refuses a lesson that cites evidence missing from the facts, one
 that only repeats an instruction from a review thread, and one that says what the development
 skill, a lesson kept already or a rejected lesson says. The others wait on the boss, in the
 profile's `repo-lessons/<folder>.json` (the newest 50 of a repository). A profile with no

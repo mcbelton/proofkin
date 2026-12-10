@@ -569,7 +569,8 @@ function renderPeers() {
     // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
     // view the columns stand side by side.
     if (!row.peer) {
-      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row));
+      const mine = row.id && row.id === state.me?.machine ? `Same machine as ${state.me.name} (this agent)` : null;
+      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row, mine));
       list.append(el("li", { class: "machine-column" }, into));
       continue;
     }
@@ -605,10 +606,11 @@ function renderPeers() {
     const open = peerDetailsOpen.has(p.id);
     const detailsId = `peer-details-${p.id}`;
     into.append(el("li", { class: "peer" },
-      avatar({ id: p.id, kind: p.owner ? "worker" : "agent" }, !p.availability?.standby),
+      avatar({ id: p.id }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: p.name, title: p.name }),
+          machineMark(p.machine?.id, sameMachineAs(p.machine?.id, p.id)),
           loadBadge(p),
           peerReviewsBadge(p),
           peerApprovesBadge(p),
@@ -663,11 +665,15 @@ function renderPeers() {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
   }
   for (const t of state.trusted) {
+    // The machine a connected peer reports, and who else is on it (#1816).
+    const machine = t.connected ? state.peers.find((p) => p.id === t.id)?.machine?.id : null;
+    const same = sameMachineAs(machine, t.id);
     trust.append(el("li", { class: "peer" },
       avatar({ id: t.id }, t.connected),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
           el("span", { class: "name", text: t.name, title: t.name }),
+          machineMark(machine, same),
           t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
           t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
           t.paused || t.hold
@@ -679,7 +685,7 @@ function renderPeers() {
               text: "paused",
             })
             : null),
-        el("span", { class: "peer-meta", text: t.connected ? "Connected" : "Offline" }),
+        el("span", { class: "peer-meta" }, ...wholeWords([t.connected ? "Connected" : "Offline", same].filter(Boolean).join(" · "))),
         // What it may ask of this agent, when it may run tasks here (the note above the list
         // says the rest only chat).
         t.can_delegate
@@ -994,11 +1000,15 @@ function machineWarnings(m) {
   return warnings;
 }
 
-function machineGroupRow(group) {
+/** A machine's row in the connected peers list: its heading with its mark (#1816), that this
+ * agent is on it too (`same`), its numbers, warnings, charts, check costs, notes and proposals. */
+function machineGroupRow(group, same) {
   const costs = group.costs ?? [];
   const notes = group.notes ?? [];
   return el("li", { class: "machine-group" },
-    el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null }),
+    el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null },
+      machineMark(group.id)),
+    same ? el("span", { class: "machine-same" }, ...wholeWords(same)) : null,
     group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
     group.warnings.length ? el("span", { class: "machine-warnings" },
       group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null,

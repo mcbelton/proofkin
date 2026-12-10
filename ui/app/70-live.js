@@ -304,6 +304,8 @@ function applyEvent(msg) {
     // The last hour of each machine, dated by the boss's clock at `now_ms`.
     state.machineHistory = msg.machine_history ?? {};
     state.machineHistoryNow = msg.now_ms ?? Date.now();
+    // This agent's avatar: whether it is a boss, and who shares its machine, go by its peers.
+    renderMeAvatar();
     renderPeers();
     renderSquads();
     if (typeof renderProjects === "function") renderProjects();

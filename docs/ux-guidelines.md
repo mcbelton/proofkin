@@ -159,9 +159,16 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   gradient of two near hues. An agent's key is its endpoint id, so its avatar is the same in
   every agent's web UI and a name can't copy it; a chat message's avatar is the key it came
   from. The shape says what it is: circles for agents, hexagons for digital workers and
-  factory agents, rounded squares for squads. It is decorative (`aria-hidden`): the name is
-  always beside it, and presence is also said in words. Its presence dot sits in its corner;
-  a small avatar's (18 px) stays inside its box. Never an image from a peer.
+  factory agents, rounded squares for squads. A corner badge marks the boss (a crown), another
+  person's peer (a person), a digital worker (a robot), a custom agent (a spark) and a squad (a
+  group); your own peers keep the plain circle. The kind comes only from what this agent knows
+  (`agentMark()`, [docs/avatars.md](avatars.md)), never from a name a peer gives itself. The
+  picture is decorative (`aria-hidden`): an avatar with a kind says it in words, its tooltip
+  and a visually hidden text, and the name is always beside it; presence is also said in
+  words. The badge takes the theme's colors and the system's in forced colors; the small
+  avatar (18 px) leaves it out, keeping the words, and its presence dot stays inside its box.
+  A machine's mark (`machineMark()`), a screen drawn from the machine id its agents report,
+  sits after the name of each agent on that machine. Never an image from a peer.
 - **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
   a line saying what they do (a peer's or digital worker's **Availability**). The button
   names the setting, not its value; the menu checks the current choice, disables the ones

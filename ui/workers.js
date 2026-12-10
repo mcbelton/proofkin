@@ -32,8 +32,8 @@ async function loadWorkers(accounts = false) {
     folders: w.folders,
   });
   renderWorkers();
-  // Whether an agent is a digital worker gives its avatar's shape: this agent's, and the
-  // peers' and squad members' this agent owns.
+  // Whether an agent is a digital worker gives its avatar's shape and mark: this agent's (a
+  // boss's has digital workers), and the peers' and squad members' this agent owns.
   renderMeAvatar();
   if (state.me) {
     renderPeers();
@@ -101,7 +101,10 @@ function workerNode(w) {
   const restarting = phase === "exited" && p.restart_at_ms != null;
   const release = w.release;
   return el("li", { class: "worker", "data-worker": w.name },
-    avatar({ id: w.id, key: w.id ?? `worker:${w.name}`, kind: "worker" }, workerOnline(w)),
+    avatar({
+      id: w.id, key: w.id ?? `worker:${w.name}`, kind: "worker",
+      text: workerState.profile ? `digital worker of ${workerState.profile}` : undefined,
+    }, workerOnline(w)),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `status ${kind}`, text })),
       workerOnline(w) && w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,

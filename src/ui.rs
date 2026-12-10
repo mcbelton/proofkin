@@ -1074,6 +1074,9 @@ impl Shared {
                     // own unless marked as another person's (see `TrustStore::owns`).
                     "owners_own": allowlist.owns(&owners, &t.id)
                         && allowlist.proved_own_account(&owners, &t.id),
+                    // Whether it is the owner's own by the one rule (#1325), or another
+                    // person's peer: its avatar's mark says which (#1816).
+                    "own_peer": allowlist.owns(&owners, &t.id),
                     "hold": hold,
                     "paused": t.paused,
                     "can_upgrade": listing.upgrade_grants.contains(&t.id),
@@ -1234,6 +1237,9 @@ impl Shared {
             "name": self.agent.name(),
             "id": self.agent.id().to_string(),
             "boss": self.agent.owner_id().map(|id| id.to_string()),
+            // The machine it runs on, as it reports it to its peers: the page marks the agents
+            // that share it (#1816).
+            "machine": self.agent.machine_id(),
             "can_invite": self.can_invite,
             "short": self.agent.id().fmt_short().to_string(),
             "profile": self.info.profile.name,

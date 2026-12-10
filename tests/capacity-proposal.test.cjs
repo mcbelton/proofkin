@@ -8,6 +8,8 @@ const vmApi = loadApp({}, slice("function machineGib(", "function machineResourc
   slice("function spanText(", "function progressTime("), slice("function peerRows(", "function resolvedRefusal("));
 Object.assign(vmApi, {
   el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
+  // What avatar() is asked to draw: a machine's mark (#1816), drawn in tests/avatars.test.cjs.
+  avatar: (who) => ({ tag: "avatar", attrs: { ...who }, children: [] }),
   stamp: (ms) => `at ${ms}`,
 });
 const plain = (value) => JSON.parse(JSON.stringify(value));
