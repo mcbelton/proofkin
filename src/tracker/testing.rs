@@ -89,6 +89,12 @@ pub(super) struct Fake {
     pub(super) read_failures: Mutex<std::collections::VecDeque<bool>>,
     /// GitHub refuses to make an issue assigned to someone, refusing the assignee.
     pub(super) refuse_assignee: bool,
+    /// GitHub makes and links the issue that gives a parent its 100th sub-issue, but answers
+    /// it as refused, the parent being full, with no issue (#1774).
+    pub(super) refuse_filling: bool,
+    /// GitHub makes the issues it refuses as their parent is full, without the parent, and
+    /// answers each with it beside the refusal (#1774).
+    pub(super) full_unlinked: bool,
 }
 
 /// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
@@ -258,8 +264,10 @@ impl Fake {
             _ => None,
         };
         // GitHub refuses an issue a 101st sub-issue.
-        let full =
-            parent.is_some_and(|p| issues.values().filter(|i| i.parent == Some(p)).count() >= 100);
+        fn subs(issues: &BTreeMap<u64, FakeIssue>, parent: u64) -> usize {
+            issues.values().filter(|i| i.parent == Some(parent)).count()
+        }
+        let full = parent.is_some_and(|p| subs(&issues, p) >= 100);
         let refused = self
             .refuse_titles
             .iter()
@@ -272,7 +280,7 @@ impl Fake {
             "createIssue" if self.refuse_marks && marked => {
                 json!({ "__error": "Resource not accessible by integration" })
             }
-            "createIssue" if full => {
+            "createIssue" if full && !self.full_unlinked => {
                 json!({ "__error": FULL, "__data": { "issue": null } })
             }
             "createIssue" if refused.is_some() => {
@@ -295,7 +303,7 @@ impl Fake {
                         title: s("title"),
                         open: true,
                         body: s("body"),
-                        parent,
+                        parent: parent.filter(|_| !full),
                         labels,
                         issue_type: input
                             .get("issueTypeId")
@@ -304,6 +312,13 @@ impl Fake {
                         ..FakeIssue::default()
                     },
                 );
+                let made = json!({ "issue": { "id": format!("I{number}"), "number": number, "url": format!("https://github.com/acme/app/issues/{number}") } });
+                if full {
+                    return json!({ "__error": FULL, "__data": made });
+                }
+                if self.refuse_filling && parent.is_some_and(|p| subs(&issues, p) == 100) {
+                    return json!({ "__error": FULL, "__data": { "issue": null } });
+                }
                 let failed = self
                     .failed_titles
                     .iter()
@@ -311,7 +326,7 @@ impl Fake {
                 if let Some((_, why)) = failed {
                     return json!({ "__error": why, "__data": { "issue": null } });
                 }
-                json!({ "issue": { "id": format!("I{number}"), "number": number, "url": format!("https://github.com/acme/app/issues/{number}") } })
+                made
             }
             "addSubIssue" if self.refuse_foreign_link => {
                 json!({ "__error": "issues must have the same owner" })

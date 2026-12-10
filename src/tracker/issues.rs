@@ -507,7 +507,8 @@ impl Tracker {
     /// unless GitHub made or held back some of the others; `.1` says why GitHub refused the
     /// labels and types when it did. One GitHub refuses each way fails with [`Refused`],
     /// saying why; one it refuses because its parent is full isn't tried again (see
-    /// [`Tracker::place`]). Nor is one GitHub refuses for a secondary rate limit
+    /// [`Tracker::place`]), and one it made but answered that its parent is full fails with
+    /// [`Unlinked`], carrying it. Nor is one GitHub refuses for a secondary rate limit
     /// ([`api::RateLimited`]), or one the pacer holds back ([`HeldBack`]): GitHub made none of
     /// them, so they can be made later as they are. Nor is one GitHub didn't answer for
     /// ([`Unanswered`]: a transport error, a timeout, an error for the whole request, or only
@@ -588,6 +589,13 @@ impl Tracker {
                 body: new.body.clone(),
                 ..Issue::default()
             })
+            .and_then(|issue| {
+                // GitHub made it, but not under its parent (#1774).
+                if new.parent.is_some() && answer.own && parent_is_full(&answer.error) {
+                    return Err(Unlinked(issue).into());
+                }
+                Ok(issue)
+            })
         };
         // Someone who can't be assigned in the repository still gets the issues, and so
         // do issues GitHub won't label or type.
@@ -618,7 +626,7 @@ impl Tracker {
             // same, and GitHub's limit for creating content holds them back all the same.
             let again = !tried.iter().any(|r| match r {
                 Ok(_) => true,
-                Err(e) => refused_as_full(e) || held_back(e),
+                Err(e) => refused_as_full(e) || held_back(e) || e.is::<Unlinked>(),
             });
             let mut next = Vec::new();
             for (i, result) in trying.iter().zip(tried) {
@@ -643,10 +651,15 @@ impl Tracker {
 
     /// Makes `new` issues and links the existing issues `link` (by node id) as sub-issues
     /// of the last issue of `chain`, waiting for the account's [`Pacer`] as `wait` says.
-    /// Those GitHub refuses because that issue has its [`MAX_SUB_ISSUES`] go under the issue
-    /// that continues it instead, which `chain` gets (see [`Tracker::continue_chain`]).
-    /// `problems` say what couldn't be linked, but for the links the pacer held back, which
-    /// [`Placed::held`] has.
+    /// When GitHub answers that issue has its [`MAX_SUB_ISSUES`], `chain` gets the issue that
+    /// continues it (see [`Tracker::continue_chain`]), and the links it refused go there, as
+    /// do the issues GitHub made but left without their parent (see [`Unlinked`]): those are
+    /// linked there, not made again. The issues GitHub refused as that issue is full aren't
+    /// made again here: GitHub may have made the one that filled it all the same (#1774), so
+    /// the caller looks for them under it first, then makes the missing ones under the last
+    /// issue of `chain` (see [`Placed::continued`]). `problems` say what couldn't be linked,
+    /// but for the links the pacer held back, which [`Placed::held`] and
+    /// [`Placed::held_made`] have.
     pub(super) async fn place(
         &self,
         chain: &mut Vec<Issue>,
@@ -658,67 +671,111 @@ impl Tracker {
         let mut made: Vec<Result<Issue>> =
             new.iter().map(|_| Err(anyhow!("it wasn't made"))).collect();
         let mut unlinked: BTreeMap<usize, String> = BTreeMap::new();
-        let mut held = Vec::new();
-        let mut making: Vec<usize> = (0..new.len()).collect();
+        let mut unlinked_made: BTreeMap<usize, String> = BTreeMap::new();
+        let (mut held, mut held_made) = (Vec::new(), Vec::new());
         let mut linking: Vec<usize> = (0..link.len()).collect();
+        // The issues GitHub made without their parent, by position in `new`: they are linked
+        // under the issue that continues it.
+        let mut relinking: Vec<usize> = Vec::new();
+        let mut left_out: Vec<usize> = Vec::new();
         let mut refused = None;
+        // Whether GitHub refused some of `new` as the parent is full, and whether `chain` was
+        // continued for them since.
+        let (mut full, mut refill, mut continued) = (false, false, false);
         for round in 1..=PLACING_ROUNDS {
             let Some(parent) = chain.last().map(|i| i.id.clone()) else {
                 break;
             };
-            let batch: Vec<NewIssue> = making
-                .iter()
-                .map(|i| NewIssue {
-                    parent: Some(parent.clone()),
-                    ..new[*i].clone()
-                })
-                .collect();
-            let (results, why) = self.create_by(&batch, wait).await;
-            refused = refused.or(why);
-            let mut full = Vec::new();
-            for (i, result) in making.iter().zip(results) {
-                if result.as_ref().is_err_and(refused_as_full) {
-                    full.push(*i);
+            if round == 1 && !new.is_empty() {
+                let batch: Vec<NewIssue> = new
+                    .iter()
+                    .map(|issue| NewIssue {
+                        parent: Some(parent.clone()),
+                        ..issue.clone()
+                    })
+                    .collect();
+                let (results, why) = self.create_by(&batch, wait).await;
+                refused = why;
+                for (i, result) in results.into_iter().enumerate() {
+                    made[i] = match result.map_err(anyhow::Error::downcast::<Unlinked>) {
+                        Ok(issue) => Ok(issue),
+                        Err(Ok(Unlinked(issue))) => {
+                            left_out.push(i);
+                            Ok(issue)
+                        }
+                        Err(Err(e)) => {
+                            full |= refused_as_full(&e);
+                            Err(e)
+                        }
+                    };
                 }
-                made[*i] = result;
+                refill = full;
             }
-            let ops: Vec<Op> = linking
+            // Each link to make: whether it is of an issue made here, its position, its id.
+            let targets: Vec<(bool, usize, String)> = linking
                 .iter()
-                .map(|i| Op {
+                .map(|i| (false, *i, link[*i].1.id.clone()))
+                .chain(relinking.iter().filter_map(|i| {
+                    let issue = made[*i].as_ref().ok()?;
+                    Some((true, *i, issue.id.clone()))
+                }))
+                .collect();
+            let ops: Vec<Op> = targets
+                .iter()
+                .map(|(_, _, sub)| Op {
                     field: "addSubIssue",
                     input_type: "AddSubIssueInput",
-                    input: json!({ "issueId": parent, "subIssueId": link[*i].1.id }),
+                    input: json!({ "issueId": parent, "subIssueId": sub }),
                     select: "subIssue { id }",
                 })
                 .collect();
-            let mut full_links = Vec::new();
+            let (mut full_links, mut full_relinks) = (Vec::new(), Vec::new());
             let answers = self.answer_ops("SubIssues", ops, wait).await;
-            for (i, answer) in linking.iter().zip(answers) {
+            for ((own, i, _), answer) in targets.into_iter().zip(answers) {
+                let (reasons, pending, again) = if own {
+                    (&mut unlinked_made, &mut held_made, &mut full_relinks)
+                } else {
+                    (&mut unlinked, &mut held, &mut full_links)
+                };
                 let why = match answer {
                     Ok(a) if a.data.pointer("/subIssue/id").is_some() => {
-                        unlinked.remove(i);
+                        reasons.remove(&i);
                         continue;
                     }
                     Err(e) if e.is::<HeldBack>() => {
-                        unlinked.remove(i);
-                        held.push(*i);
+                        reasons.remove(&i);
+                        pending.push(i);
                         continue;
                     }
                     Ok(a) => a.error,
                     Err(e) => format!("{e:#}"),
                 };
                 if parent_is_full(&why) {
-                    full_links.push(*i);
+                    again.push(i);
                 }
-                unlinked.insert(*i, why);
+                reasons.insert(i, why);
             }
-            (making, linking) = (full, full_links);
-            if (making.is_empty() && linking.is_empty())
-                || round == PLACING_ROUNDS
-                || !self.continue_chain(chain, problems).await
-            {
+            (linking, relinking) = (full_links, full_relinks);
+            relinking.append(&mut left_out);
+            if !refill && linking.is_empty() && relinking.is_empty() {
                 break;
             }
+            if round == PLACING_ROUNDS || !self.continue_chain(chain, problems).await {
+                continued = false;
+                break;
+            }
+            (continued, refill) = (true, false);
+            if linking.is_empty() && relinking.is_empty() {
+                break;
+            }
+        }
+        for i in relinking {
+            unlinked_made.entry(i).or_insert_with(|| {
+                format!(
+                    "GitHub made it without its parent, which has GitHub's maximum of \
+                     {MAX_SUB_ISSUES} sub-issues"
+                )
+            });
         }
         for (index, why) in unlinked {
             let (step, issue) = link[index];
@@ -731,10 +788,19 @@ impl Tracker {
                 problems.push(format!("linking the issues: {why}"));
             }
         }
+        for (index, why) in unlinked_made {
+            if let Ok(issue) = &made[index]
+                && !why.to_lowercase().contains("already")
+            {
+                problems.push(format!("linking #{} as a sub-issue: {why}", issue.number));
+            }
+        }
         Placed {
             made,
             refused,
             held,
+            held_made,
+            continued: full && continued,
         }
     }
 }

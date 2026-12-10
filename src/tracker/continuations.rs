@@ -435,4 +435,153 @@ mod tests {
         assert_eq!(later.tracked.issue.as_ref().unwrap().number, 212);
         assert_eq!(later.tracked.continues, Some(10));
     }
+
+    /// GitHub may make and link the step issue that gives the run's issue its 100th
+    /// sub-issue, yet answer it as refused, the issue being full; and it may make those it
+    /// refuses after it without their parent, answering each with it (#1774). With 98
+    /// sub-issues and 5 steps, the run looks for the refused ones under the full issue before
+    /// it makes them again: it takes the one GitHub made there, links those GitHub left
+    /// without a parent under the issue continuing it, and makes only the missing ones there.
+    /// Each step gets one issue, linked once: two under the full issue, three under the one
+    /// continuing it.
+    #[tokio::test]
+    async fn a_run_issue_filling_up_mid_batch_gives_each_step_one_issue_linked_once() {
+        let text = "track: #10\n\
+                    gate @worker Check the gate\n\
+                    docs @worker Write the docs\n\
+                    review @worker Review the change\n\
+                    ship @worker Ship it\n\
+                    notes @worker Write the notes";
+        let plan = Plan::parse(text).unwrap();
+        for (repo, unlinked) in [("acme/filling", false), ("acme/filling-unlinked", true)] {
+            let issues = full_issue(10, 11..=108);
+            let fake = Arc::new(Fake {
+                issues: std::sync::Mutex::new(issues.into_iter().map(|i| (i.number, i)).collect()),
+                refuse_filling: true,
+                full_unlinked: unlinked,
+                ..Fake::default()
+            });
+            // A repository of its own, without a board: claims are per process, and tests run
+            // at once.
+            let tracker = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            assert!(
+                problems(&tracking).is_empty(),
+                "{repo}: {:?}",
+                problems(&tracking)
+            );
+            assert_eq!(tracking.tracked.continues, Some(10), "{repo}");
+            let continued = tracking.tracked.issue.as_ref().unwrap().number;
+            let issues = fake.issues.lock().unwrap();
+            // #10, its 98 sub-issues, the issue continuing it and the 5 step issues.
+            assert_eq!(issues.len(), 105, "{repo}");
+            let mut parents = Vec::new();
+            for step in &plan.steps {
+                let marked: Vec<&FakeIssue> = issues
+                    .values()
+                    .filter(|i| i.body.contains(&step_marker(&step.id)))
+                    .collect();
+                assert_eq!(marked.len(), 1, "{repo}: step {}", step.id);
+                let n = marked[0].number;
+                assert_eq!(tracking.tracked.steps[&step.id].number, n, "{repo}");
+                parents.push((step.id.as_str(), marked[0].parent));
+            }
+            let (full, next) = (Some(10), Some(continued));
+            let want = [
+                ("gate", full),
+                ("docs", full),
+                ("review", next),
+                ("ship", next),
+                ("notes", next),
+            ];
+            assert_eq!(parents, want, "{repo}");
+            // Each of the last three is linked once under the continuing issue: made there,
+            // or linked there when GitHub made it without a parent.
+            let late = ["review", "ship", "notes"].map(|s| tracking.tracked.steps[s].number);
+            let linked: Vec<(Value, Value)> = fake
+                .calls("addSubIssue")
+                .iter()
+                .map(|c| (c["issueId"].clone(), c["subIssueId"].clone()))
+                .collect();
+            let made_there: Vec<Value> = fake
+                .calls("createIssue")
+                .into_iter()
+                .filter(|c| c["parentIssueId"] == format!("I{continued}"))
+                .map(|c| c["title"].clone())
+                .collect();
+            if unlinked {
+                let want: Vec<(Value, Value)> = late
+                    .iter()
+                    .map(|n| (json!(format!("I{continued}")), json!(format!("I{n}"))))
+                    .collect();
+                assert_eq!(linked, want, "{repo}");
+                assert!(made_there.is_empty(), "{repo}: {made_there:?}");
+            } else {
+                assert!(linked.is_empty(), "{repo}: {linked:?}");
+                let titles = ["Review the change", "Ship it", "Write the notes"];
+                assert_eq!(made_there, titles.map(Value::from), "{repo}");
+            }
+        }
+    }
+
+    /// Step issues GitHub's limit held back when the run started are made later under the
+    /// run's issue as it fills up (#1774), and the one GitHub made but answered as refused
+    /// is found there, not made again: each step gets one issue.
+    #[tokio::test(start_paused = true)]
+    async fn late_step_issues_filling_the_run_issue_give_each_step_one_issue() {
+        let text = "track: #10\n\
+                    gate @worker Check the gate\n\
+                    docs @worker Write the docs\n\
+                    review @worker Review the change";
+        let plan = Plan::parse(text).unwrap();
+        let issues = full_issue(10, 11..=108);
+        // GitHub refuses the first request for them as submitted too quickly.
+        let wait = Duration::from_secs(10);
+        let fake = Arc::new(Fake {
+            issues: std::sync::Mutex::new(issues.into_iter().map(|i| (i.number, i)).collect()),
+            refuse_filling: true,
+            too_quick: std::sync::Mutex::new([(0, Some(wait))].into()),
+            ..Fake::default()
+        });
+        // A repository of its own, without a board: claims are per process, and tests run at
+        // once.
+        let tracker = TrackerConfig {
+            repo: "acme/filling-late".into(),
+            project: None,
+            ..config()
+        };
+        let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert!(tracking.tracked.steps.is_empty());
+        tokio::time::sleep(6 * wait).await;
+        let mut states = BTreeMap::new();
+        for step in &plan.steps {
+            tracking.update(&step.id, &done("worker", None));
+            states.insert(step.id.clone(), done("worker", None));
+        }
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        let issues = fake.issues.lock().unwrap();
+        let mut parents = Vec::new();
+        for step in &plan.steps {
+            let marked: Vec<&FakeIssue> = issues
+                .values()
+                .filter(|i| i.body.contains(&step_marker(&step.id)))
+                .collect();
+            assert_eq!(marked.len(), 1, "step {}", step.id);
+            assert_eq!(tracked.steps[&step.id].number, marked[0].number);
+            parents.push(marked[0].parent);
+        }
+        let next = parents[2].filter(|n| *n > 108);
+        assert!(next.is_some(), "{parents:?}");
+        assert_eq!(parents, [Some(10), Some(10), next]);
+    }
 }

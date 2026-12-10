@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "TRK-STEP-ISSUES-FULL-MID-BATCH-1774",
+      "area": "tracking",
+      "claim": "A step never gets two issues when its run's issue reaches GitHub's 100 sub-issue limit in the middle of a batch (issue #1774). GitHub may make and link the step issue that gives the run's issue its 100th sub-issue yet answer it as refused because the parent is full, and it may make those it refuses after it without their parent, answering each with it. The run doesn't make a step issue GitHub refused as full again until it has looked for that step's issue (the step's marker and the run named in its text) among the sub-issues of the full issue and of each issue continuing it, as it does when GitHub doesn't answer (#1658). It uses an issue it finds there, and makes only the missing ones under the issue continuing the full one. A step issue GitHub made without its parent is linked under the continuing issue, not made again. Each step issue is linked once. With 98 sub-issues and 5 steps, the run has exactly 5 step issues: 2 under the full issue and 3 under the one continuing it, both when the step issues are made at the start and when GitHub's limit held them back until later. When GitHub doesn't answer that look, the issues it didn't answer for wait as #1658 made them do, and those it refused as full are made again at once under the continuing issue.",
+      "tests": [
+        "lib::tracker::continuations::a_run_issue_filling_up_mid_batch_gives_each_step_one_issue_linked_once",
+        "lib::tracker::continuations::late_step_issues_filling_the_run_issue_give_each_step_one_issue"
+      ]
+    }
+  ]
+}

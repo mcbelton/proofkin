@@ -255,33 +255,44 @@ impl Run {
                 .collect(),
             ..Late::default()
         };
-        // GitHub may have made some of those it didn't answer for (see [`Unanswered`]): the
-        // run looks among the sub-issues of the issues it asked for them under for those it
-        // made, takes them, and makes only the missing ones again. Those GitHub still doesn't
-        // answer for, or the pacer holds back, are made later too, looked for again first, as
-        // are all of them when it can't look.
+        // GitHub may have made some of those it didn't answer for (see [`Unanswered`]), and
+        // the one it refused as the issue they went under was full may be the one that
+        // filled it (#1774): the run looks among the sub-issues of the issues it asked for
+        // them under for those it made, takes them, and makes only the missing ones again,
+        // those refused as full under the issue that continues the full one. Those GitHub
+        // still doesn't answer for, or the pacer holds back, are made later too, looked for
+        // again first, as are all those it didn't answer for when it can't look; those
+        // refused as full are then made again at once.
         let mut making = new;
         // Why GitHub didn't answer for some of them the last time, and for which steps.
         let (mut unsure_why, mut unsure_steps) = (None, Vec::new());
-        for look in [true, false] {
+        for round in 1..=PLACING_ROUNDS {
             if let Some(why) = &placed.refused {
                 let note = unmarked(plan.kind, why);
                 if !problems.contains(&note) {
                     problems.push(note);
                 }
             }
-            let mut unsure = Vec::new();
-            for ((step, mut issue), result) in making.into_iter().zip(placed.made) {
+            // Those refused as full are made again while the issues continuing it have room.
+            let again = placed.continued && round < PLACING_ROUNDS;
+            let (mut unsure, mut full) = (Vec::new(), Vec::new());
+            let results = making.into_iter().zip(placed.made).enumerate();
+            for (i, ((step, mut issue), result)) in results {
+                if result.is_err() && placed.refused.is_some() {
+                    // GitHub refused them for the others: these go without them too.
+                    (issue.labels, issue.issue_type) = (Vec::new(), None);
+                }
                 match result {
                     Ok(issue) => {
                         claim.take(&issue);
+                        // GitHub made it without its parent: it is linked later.
+                        if placed.held_made.contains(&i) {
+                            late.links.push((step.clone(), issue.clone()));
+                        }
                         steps.insert(step, issue);
                     }
+                    Err(e) if again && refused_as_full(&e) => full.push((step, issue)),
                     Err(e) if held_back(&e) || unanswered(&e) => {
-                        if placed.refused.is_some() {
-                            // GitHub refused them for the others: these go without them too.
-                            (issue.labels, issue.issue_type) = (Vec::new(), None);
-                        }
                         if unanswered(&e) {
                             if unsure.is_empty() {
                                 unsure_why = Some(format!("{e:#}"));
@@ -298,12 +309,13 @@ impl Run {
                     Err(e) => problems.push(format!("step {step} has no issue: {e:#}")),
                 }
             }
-            if unsure.is_empty() {
+            if unsure.is_empty() && full.is_empty() {
                 break;
             }
+            // Those GitHub didn't answer for are looked for once; then they wait.
             let parents = chain.get(first_parent..).unwrap_or_default();
             let found = match parents.first() {
-                Some(first) if look => {
+                Some(first) if round == 1 || !full.is_empty() => {
                     tokio::time::sleep(LOOKUP_PAUSE).await;
                     let numbers: Vec<u64> = parents.iter().map(|i| i.number).collect();
                     let read = tracker.issues_in(&first.repo, &numbers).await;
@@ -311,15 +323,16 @@ impl Run {
                 }
                 _ => None,
             };
-            let Some(subs) = found else {
+            if !unsure.is_empty() && (found.is_none() || round > 1) {
                 late.at = late.at.max(Some(tokio::time::Instant::now() + LATE_RETRY));
                 late.why = unsure_why.as_deref().map(unanswered_note);
-                late.issues.extend(unsure);
-                break;
-            };
+                late.issues.append(&mut unsure);
+            }
             making = Vec::new();
-            for (step, issue) in unsure {
-                let found = step_issue_in(&subs, run_id, &step, &mut claim);
+            for (step, issue) in unsure.into_iter().chain(full) {
+                let found = found
+                    .as_deref()
+                    .and_then(|subs| step_issue_in(subs, run_id, &step, &mut claim));
                 let Some((sub, earlier)) = found else {
                     making.push((step, issue));
                     continue;
@@ -1034,7 +1047,9 @@ impl Run {
     /// it didn't answer, else an open one with the step's marker that no run at the same time
     /// works on, as when a later run tracks the same steps. Only the steps without one get a
     /// new issue, with the assignee, labels and type they would have had; when those issues
-    /// can't be read, none does. The tasks sent from then on carry each issue found or made,
+    /// can't be read, none does. Those GitHub refuses as the run's issue is full are looked
+    /// for again under it before they are made under the issue that continues it (#1774).
+    /// The tasks sent from then on carry each issue found or made,
     /// the run keeps it for a restart (see [`Run::share`]), and it follows its step (see
     /// [`Run::follow_late`]).
     async fn make_late(&mut self, plan: &Plan, wait: Wait) {
@@ -1072,50 +1087,97 @@ impl Run {
         }
         let links = std::mem::take(&mut self.late.links);
         let link: Vec<(&str, &Issue)> = links.iter().map(|(s, i)| (s.as_str(), i)).collect();
-        let issues: Vec<NewIssue> = new.iter().map(|(_, issue)| issue.clone()).collect();
         let mut chain = vec![run_issue];
         let mut problems = Vec::new();
-        let placed = self
-            .tracker
-            .place(&mut chain, &issues, &link, &mut problems, wait)
-            .await;
-        self.late.links = placed.held.iter().map(|i| links[*i].clone()).collect();
-        // Those that went under the issues continuing the run's, once it was full, are looked
-        // for there too.
-        for parent in &chain[1..] {
-            if !self.late.under.contains(&parent.number) {
-                self.late.under.push(parent.number);
-            }
-        }
-        if let Some(why) = &placed.refused {
-            problems.push(unmarked(plan.kind, why));
-        }
         let unpaced = self.tracker.pacer.is_none();
-        for ((step, mut issue), result) in new.into_iter().zip(placed.made) {
-            match result {
-                Ok(made) => {
-                    self.claim.take(&made);
-                    self.steps.insert(step.clone(), StepIssue::from(&made));
-                    fresh.push(step);
+        let mut making = new;
+        // GitHub may have made the one it refused as the issue they went under was full that
+        // filled it (#1774): those refused as full are looked for there first, and only the
+        // missing ones are made again under the issue that continues it (all of them when
+        // those issues can't be read).
+        for round in 1..=PLACING_ROUNDS {
+            let issues: Vec<NewIssue> = making.iter().map(|(_, issue)| issue.clone()).collect();
+            let linking: &[(&str, &Issue)] = if round == 1 { &link } else { &[] };
+            let placed = self
+                .tracker
+                .place(&mut chain, &issues, linking, &mut problems, wait)
+                .await;
+            if round == 1 {
+                self.late.links = placed.held.iter().map(|i| links[*i].clone()).collect();
+            }
+            // Those that went under the issues continuing the run's, once it was full, are
+            // looked for there too.
+            for parent in &chain[1..] {
+                if !self.late.under.contains(&parent.number) {
+                    self.late.under.push(parent.number);
                 }
-                Err(e) if held_back(&e) || unanswered(&e) => {
-                    if unanswered(&e) {
-                        // GitHub may have made it: it is looked for again first.
-                        let retry = tokio::time::Instant::now() + LATE_RETRY;
-                        self.late.at = self.late.at.max(Some(retry));
-                        self.late.why = Some(unanswered_note(&format!("{e:#}")));
-                    } else if unpaced {
-                        self.late.at = self.late.at.max(Some(retry_at(&e)));
+            }
+            if let Some(why) = &placed.refused {
+                let note = unmarked(plan.kind, why);
+                if !problems.contains(&note) {
+                    problems.push(note);
+                }
+            }
+            // Those refused as full are made again while the issues continuing it have room.
+            let again = placed.continued && round < PLACING_ROUNDS;
+            let mut full = Vec::new();
+            let results = making.into_iter().zip(placed.made).enumerate();
+            for (i, ((step, mut issue), result)) in results {
+                if result.is_err() && placed.refused.is_some() {
+                    (issue.labels, issue.issue_type) = (Vec::new(), None);
+                }
+                match result {
+                    Ok(made) => {
+                        self.claim.take(&made);
+                        // GitHub made it without its parent: it is linked later.
+                        if placed.held_made.contains(&i) {
+                            self.late.links.push((step.clone(), made.clone()));
+                        }
+                        self.steps.insert(step.clone(), StepIssue::from(&made));
+                        fresh.push(step);
                     }
-                    if placed.refused.is_some() {
-                        (issue.labels, issue.issue_type) = (Vec::new(), None);
+                    Err(e) if again && refused_as_full(&e) => full.push((step, issue)),
+                    Err(e) if held_back(&e) || unanswered(&e) => {
+                        if unanswered(&e) {
+                            // GitHub may have made it: it is looked for again first.
+                            let retry = tokio::time::Instant::now() + LATE_RETRY;
+                            self.late.at = self.late.at.max(Some(retry));
+                            self.late.why = Some(unanswered_note(&format!("{e:#}")));
+                        } else if unpaced {
+                            self.late.at = self.late.at.max(Some(retry_at(&e)));
+                        }
+                        self.late.issues.push((step, issue));
                     }
-                    self.late.issues.push((step, issue));
+                    Err(e) => {
+                        self.late.states.remove(&step);
+                        problems.push(format!("step {step} has no issue: {e:#}"));
+                    }
                 }
-                Err(e) => {
-                    self.late.states.remove(&step);
-                    problems.push(format!("step {step} has no issue: {e:#}"));
+            }
+            if full.is_empty() {
+                break;
+            }
+            tokio::time::sleep(LOOKUP_PAUSE).await;
+            let numbers: Vec<u64> = chain.iter().map(|i| i.number).collect();
+            let read = self.tracker.issues_in(&self.issue.repo, &numbers).await;
+            let subs = read.ok().map(|mut found| sub_issues(&mut found, &numbers));
+            making = Vec::new();
+            for (step, issue) in full {
+                let found = subs
+                    .as_deref()
+                    .and_then(|subs| step_issue_in(subs, &self.run_id, &step, &mut self.claim));
+                let Some((sub, earlier)) = found else {
+                    making.push((step, issue));
+                    continue;
+                };
+                if earlier {
+                    taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
                 }
+                self.steps.insert(step.clone(), StepIssue::from(sub));
+                fresh.push(step);
+            }
+            if making.is_empty() {
+                break;
             }
         }
         for problem in problems {

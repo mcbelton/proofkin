@@ -6542,7 +6542,12 @@ maximum of 100 sub-issues.*, and comments on #12 that it is *Continued in #M*. T
 new sub-issues go under that issue and the run is tracked there; the feed says *Tracking
 the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
 `track: #12` finds the continuation before it makes any issue. Like #12, it stays open
-when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
+when a run passes. GitHub may make the step issue that fills #12 and still answer that
+#12 is full, or make the ones after it without a parent (#1774). So before the run makes a
+refused step issue again under the continuation, it looks for it among the sub-issues of
+#12 and of each issue continuing it, as it does when GitHub doesn't answer (below). An
+issue GitHub made without a parent is linked under the continuation, not made again, so no
+step gets two issues. An issue GitHub refuses to make is left out, and the run's tracking
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status, and says how many items are
