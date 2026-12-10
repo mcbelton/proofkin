@@ -15,6 +15,12 @@ use crate::llm::LlmTask;
 use crate::protocol::{Message, Origin, Progress, Rank};
 use crate::shares::ShareInfo;
 
+/// How a task sent to a peer counts as this agent's work while a restart waits (#1800): a
+/// plan step as a step on a peer; any other is part of work that counts already, such as a
+/// chat question or a check run.
+fn step_on_peer(origin: Option<&Origin>) -> Option<peer_upgrade::WorkKind> {
+    is_plan_step(origin).then_some(peer_upgrade::WorkKind::StepOnPeer)
+}
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
 /// the result arrives (and withdraws a local approval request).
 pub(super) struct CancelOnDrop {
@@ -399,10 +405,8 @@ impl Agent {
         let work = self
             .inner
             .upgrades
-            .work
-            .clone()
-            .try_read_owned()
-            .map_err(|_| anyhow!("{}", peer_upgrade::UPGRADING))?;
+            .try_work(step_on_peer(origin.as_ref()))
+            .ok_or_else(|| anyhow!("{}", peer_upgrade::UPGRADING))?;
         ensure!(!self.standby(), "{}", peer_control::STANDBY);
         if !is_plan_step(origin.as_ref()) {
             self.inner.controls.admit_new_work()?;
@@ -485,7 +489,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer,
-                _work: Some(work),
+                work: Some(work),
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
@@ -567,7 +571,7 @@ impl Agent {
             pause: None,
             hand_over: None,
         };
-        let work = match self.try_work_in_progress() {
+        let work = match self.admit_work(step_on_peer(origin.as_ref())) {
             Ok(work) => work,
             Err(error) => {
                 let _ = reply.send(Err(error.to_string()));
@@ -592,7 +596,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer,
-                _work: Some(work),
+                work: Some(work),
                 reply,
                 request: Some(request.clone()),
                 progress: Some(progress_tx),

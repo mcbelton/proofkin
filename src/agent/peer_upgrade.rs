@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,157 @@ const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const HISTORY_LIMIT: usize = 100;
 const COMMAND_WAIT: Duration = Duration::from_secs(5);
 pub(super) const UPGRADING: &str = "This agent is installing a Proofkin upgrade; try again shortly";
+/// What new work is told while a restart its owner asked for waits (see [`Restarting`]).
+pub const RESTARTING: &str =
+    "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+/// How long a section of a plan run that starts while a restart waits waits for it (see
+/// [`Agent::run_section`]).
+const SECTION_GATE: Duration = Duration::from_secs(30);
+
+/// Why new work was refused: a restart its owner asked for (`proofkin --upgrade`) waits for
+/// the work already running to end, and admits none (#1800). Not a failure: the work can be
+/// asked for again once this agent is back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restarting;
+
+impl std::fmt::Display for Restarting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RESTARTING)
+    }
+}
+
+impl std::error::Error for Restarting {}
+
+/// What holds this agent busy (see [`Agent::work_in_progress`]), as a restart its owner asked
+/// for says it waits for it (#1800).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkKind {
+    /// A question asked through Chat: of this agent, a peer or one of its digital workers.
+    ChatQuestion,
+    /// A plan its own model drafts, or the changes it suggests to one.
+    PlanDraft,
+    /// A Develop session's turn.
+    DevelopTurn,
+    /// Checks its owner runs, here or on a peer.
+    Check,
+    /// A task its owner gave it.
+    Task,
+    /// A plan run that a restart would lose, held from start to end, or one that starts.
+    PlanRun,
+    /// A section of a plan run kept for a restart (see [`Agent::run_section`]).
+    RunSection,
+    /// A task it runs for a peer.
+    PeerTask,
+    /// A plan step it waits for on a peer.
+    StepOnPeer,
+}
+
+impl WorkKind {
+    /// `n` of this kind, in words: "1 chat question", "2 plan drafts".
+    fn counted(self, n: usize) -> String {
+        let (one, many) = match self {
+            Self::ChatQuestion => ("chat question", "chat questions"),
+            Self::PlanDraft => ("plan draft", "plan drafts"),
+            Self::DevelopTurn => ("Develop turn", "Develop turns"),
+            Self::Check => ("check run", "check runs"),
+            Self::Task => ("task", "tasks"),
+            Self::PlanRun => ("plan run", "plan runs"),
+            Self::RunSection => ("plan run update", "plan run updates"),
+            Self::PeerTask => ("task for a peer", "tasks for peers"),
+            Self::StepOnPeer => ("step on a peer", "steps on peers"),
+        };
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+}
+
+/// The work holding this agent busy, by kind.
+#[derive(Default)]
+struct Busy(Mutex<BTreeMap<WorkKind, usize>>);
+
+impl Busy {
+    fn has(&self, kind: WorkKind) -> bool {
+        self.0.lock().unwrap().contains_key(&kind)
+    }
+
+    /// Each kind of work, counted in words.
+    fn counted(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(kind, n)| kind.counted(*n))
+            .collect()
+    }
+}
+
+/// Counts a piece of work in [`Busy`] until dropped.
+struct Held {
+    kind: WorkKind,
+    busy: Arc<Busy>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut busy = self.busy.0.lock().unwrap();
+        if let Some(n) = busy.get_mut(&self.kind) {
+            *n -= 1;
+            if *n == 0 {
+                busy.remove(&self.kind);
+            }
+        }
+    }
+}
+
+/// Holds this agent busy (see [`Agent::work_in_progress`]) until it is dropped: no upgrade
+/// installs and no restart happens meanwhile. It is counted by its kind, as a restart that
+/// waits says (none: work that other work it is part of counts).
+#[must_use = "the work ends when it is dropped"]
+pub struct Work {
+    // The lock goes first: while it is held, the work is counted.
+    _work: OwnedRwLockReadGuard<()>,
+    _held: Option<Held>,
+}
+
+/// A restart its owner asked for (`proofkin --upgrade`, through the sign-in service) that
+/// waits for this agent to be idle: the release it restarts to, and what it waits for, by
+/// kind (#1800).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartWait {
+    pub version: String,
+    /// The work it waits for, counted by kind ("1 chat question"); none once it restarts.
+    pub waits_for: Vec<String>,
+}
+
+impl RestartWait {
+    /// What it says: "Will restart to v1.2.3 when idle; waiting for 1 chat question".
+    pub fn text(&self) -> String {
+        match self.waits_for.as_slice() {
+            [] => format!("Will restart to v{} in a moment", self.version),
+            [only] => format!(
+                "Will restart to v{} when idle; waiting for {only}",
+                self.version
+            ),
+            [rest @ .., last] => format!(
+                "Will restart to v{} when idle; waiting for {} and {last}",
+                self.version,
+                rest.join(", ")
+            ),
+        }
+    }
+
+    /// The restart that profile `profile`'s running agent waits for, as it saved it.
+    pub fn read(profile: &Profile) -> Option<Self> {
+        if !profile.is_running() {
+            return None;
+        }
+        let bytes = fs::read(restart_wait_path(profile)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+fn restart_wait_path(profile: &Profile) -> PathBuf {
+    profile.dir.join("restart-wait.json")
+}
 
 pub(super) struct IdleDeadline {
     instant: Instant,
@@ -67,6 +218,10 @@ pub(super) struct Upgrades {
     attempts: Mutex<Attempts>,
     runtime: Handle,
     pub(super) restarting: watch::Sender<bool>,
+    /// The work holding this agent busy, by kind.
+    busy: Arc<Busy>,
+    /// A restart its owner asked for that waits for this agent to be idle (#1800).
+    restart_wait: watch::Sender<Option<RestartWait>>,
 }
 
 /// Who an upgrade this agent waits to install is for: a peer's request, or the latest
@@ -83,6 +238,14 @@ struct Pending {
     installing: bool,
     /// Upgrade now: the tasks running here stop, and no new ones start.
     now: bool,
+}
+
+/// A section of a plan run that a restart would cut short (#1800), such as saving its record,
+/// posting to GitHub, merging or starting a step: this agent doesn't restart, nor install an
+/// upgrade, until it is dropped (see [`Agent::run_section`]).
+#[must_use = "the section ends when it is dropped"]
+pub struct RunSection {
+    _work: Work,
 }
 
 /// Holds the upgrade lock for the pending upgrade, and forgets it before releasing the lock.
@@ -229,7 +392,44 @@ impl Upgrades {
             attempts: Mutex::new(attempts),
             runtime: Handle::current(),
             restarting: watch::Sender::new(false),
+            busy: Arc::default(),
+            restart_wait: watch::Sender::new(None),
         }
+    }
+
+    /// `work`, counted as `kind` (none: not counted).
+    fn hold(&self, kind: Option<WorkKind>, work: OwnedRwLockReadGuard<()>) -> Work {
+        let held = kind.map(|kind| {
+            *self.busy.0.lock().unwrap().entry(kind).or_default() += 1;
+            Held {
+                kind,
+                busy: self.busy.clone(),
+            }
+        });
+        Work {
+            _work: work,
+            _held: held,
+        }
+    }
+
+    /// Holds this agent busy with work of `kind`, unless an upgrade or a restart holds it
+    /// idle.
+    pub(super) fn try_work(&self, kind: Option<WorkKind>) -> Option<Work> {
+        let work = self.work.clone().try_read_owned().ok()?;
+        Some(self.hold(kind, work))
+    }
+
+    /// A restart its owner asked for waits for this agent to be idle.
+    pub(super) fn restart_waits(&self) -> bool {
+        self.restart_wait.borrow().is_some()
+    }
+
+    /// While a restart waits, the plan runs' sections and the peers' tasks that would start
+    /// now wait for it, or are refused, so those that keep starting don't hold it off for good
+    /// (#1800); unless a plan run that a restart would lose holds it off anyway, which needs
+    /// them to go on.
+    pub(super) fn holds_new_work_off(&self) -> bool {
+        self.restart_waits() && !self.busy.has(WorkKind::PlanRun)
     }
 
     fn reserve_installation(
@@ -262,6 +462,15 @@ impl Upgrades {
             .unwrap()
             .as_ref()
             .is_some_and(|pending| pending.now)
+    }
+
+    /// An upgrade is being installed: once it is, this agent restarts.
+    pub(super) fn installing(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|pending| pending.installing)
     }
 
     /// Do not queue a writer: accepted work can still need to take another read lock.
@@ -441,29 +650,122 @@ impl Agent {
         let _ = restarting.wait_for(|restarting| *restarting).await;
     }
 
-    /// Held through local task execution and plan bookkeeping, not just model calls.
-    pub async fn work_in_progress(&self) -> OwnedRwLockReadGuard<()> {
+    /// Held through local task execution and plan bookkeeping, not just model calls; counted
+    /// as `kind`.
+    pub async fn work_in_progress(&self, kind: WorkKind) -> Work {
         loop {
             self.wait_online().await;
             let work = self.inner.upgrades.work.clone().read_owned().await;
             if !self.standby() {
-                return work;
+                return self.inner.upgrades.hold(Some(kind), work);
             }
         }
     }
 
+    /// Holds this agent busy, as [`Agent::work_in_progress`] does, for a section of a plan run
+    /// that a restart would cut short (#1800), until the [`RunSection`] is dropped. The run's
+    /// work is already admitted, so it doesn't wait for standby: a run that stops for it still
+    /// saves its record. It waits while an upgrade or a restart holds this agent idle, and
+    /// once this agent restarts it never returns: nothing starts that the restart would cut
+    /// short. While a restart its owner asked for waits, it waits for that too, for a while
+    /// (it may start while another section holds this agent busy), so sections that keep
+    /// starting don't hold the restart off for good. What the run already received is taken
+    /// in with [`Agent::take_in`], which doesn't wait for the restart.
+    pub async fn run_section(&self) -> RunSection {
+        let deadline = Instant::now() + SECTION_GATE;
+        while self.inner.upgrades.holds_new_work_off() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.section(WorkKind::RunSection).await
+    }
+
+    /// Holds this agent busy, as [`Agent::run_section`] does, while a plan run takes in what
+    /// came to it, such as a step's result, a sign-off or its own end, until it is saved
+    /// (#1800). It doesn't wait for a restart its owner asked for: that would lose what came.
+    /// It waits only while an upgrade or a restart holds this agent idle, and once this agent
+    /// restarts it never returns.
+    pub async fn take_in(&self) -> RunSection {
+        self.section(WorkKind::RunSection).await
+    }
+
+    /// Holds this agent busy for a plan run that a restart would lose (it isn't kept for one),
+    /// from start to end, as [`Agent::run_section`] does for a section, but without waiting
+    /// for a restart: the run's own sections go on meanwhile.
+    pub async fn whole_run(&self) -> RunSection {
+        self.section(WorkKind::PlanRun).await
+    }
+
+    async fn section(&self, kind: WorkKind) -> RunSection {
+        let work = self.inner.upgrades.work.clone().read_owned().await;
+        if self.restarting() {
+            drop(work);
+            return std::future::pending().await;
+        }
+        RunSection {
+            _work: self.inner.upgrades.hold(Some(kind), work),
+        }
+    }
+
+    /// [`Agent::run_section`] without waiting, for a section that starts while the run holds
+    /// one already, such as a job it hands its work to: none only while an upgrade or a
+    /// restart holds this agent idle.
+    pub fn try_run_section(&self) -> Option<RunSection> {
+        if self.restarting() {
+            return None;
+        }
+        let work = self.inner.upgrades.try_work(Some(WorkKind::RunSection))?;
+        Some(RunSection { _work: work })
+    }
+
     /// Keep a starting task from racing the swap, without waiting behind it.
-    pub fn try_work_in_progress(&self) -> Result<OwnedRwLockReadGuard<()>> {
+    pub fn try_work_in_progress(&self) -> Result<Work> {
+        self.try_work(WorkKind::Task)
+    }
+
+    /// [`Agent::try_work_in_progress`], counted as `kind`.
+    pub fn try_work(&self, kind: WorkKind) -> Result<Work> {
+        self.admit_work(Some(kind))
+    }
+
+    pub(super) fn admit_work(&self, kind: Option<WorkKind>) -> Result<Work> {
         ensure!(!self.inner.upgrades.installing_now(), "{UPGRADING}");
         let work = self
             .inner
             .upgrades
-            .work
-            .clone()
-            .try_read_owned()
-            .map_err(|_| anyhow::anyhow!("{UPGRADING}"))?;
+            .try_work(kind)
+            .ok_or_else(|| anyhow::anyhow!("{UPGRADING}"))?;
         self.inner.controls.admit_new_work()?;
         Ok(work)
+    }
+
+    /// New work its owner asks for, such as a chat question, a plan draft or a Develop turn,
+    /// as [`Agent::try_work`] admits it; while a restart its owner asked for waits, it is
+    /// refused at once with [`Restarting`], and the work already running finishes first
+    /// (#1800).
+    pub fn try_new_work(&self, kind: WorkKind) -> Result<Work> {
+        let restarting = || self.inner.upgrades.restart_waits();
+        if restarting() {
+            return Err(Restarting.into());
+        }
+        // The restart may have just taken this agent idle.
+        self.try_work(kind).map_err(|error| {
+            if restarting() {
+                Restarting.into()
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The restart its owner asked for that waits for this agent to be idle, if one does,
+    /// with what it waits for (#1800).
+    pub fn restart_wait(&self) -> Option<RestartWait> {
+        self.inner.upgrades.restart_wait.borrow().clone()
+    }
+
+    /// Whether a restart its owner asked for waits for this agent to be idle.
+    pub fn restart_waits(&self) -> bool {
+        self.inner.upgrades.restart_waits()
     }
 }
 
@@ -1151,27 +1453,88 @@ impl Inner {
         Ok(())
     }
 
+    /// Takes a restart its owner asked for (`proofkin --upgrade`, through the sign-in service)
+    /// once this agent is idle. Until then it waits, and says for what (#1800).
     fn service_restart_when_idle(
         &self,
         profile: &Profile,
     ) -> Result<Option<OwnedRwLockWriteGuard<()>>> {
         if !crate::service::restart_requested(profile, self.service)? {
+            self.set_restart_wait(profile, None);
             return Ok(None);
         }
+        let requested = crate::service::requested_restart(profile)?;
+        let release = match requested.as_deref().map(str::trim).map(version) {
+            None => {
+                self.set_restart_wait(profile, None);
+                return Ok(None);
+            }
+            Some(Some(release)) if release.to_string() != self.upgrades.version => release,
+            // One for the release it runs, or one it can't read, waits for nothing: it is
+            // taken, and dropped, at once.
+            Some(_) => {
+                self.set_restart_wait(profile, None);
+                crate::service::take_restart_request(profile, &self.upgrades.version)?;
+                return Ok(None);
+            }
+        };
+        let wait = |waits_for| RestartWait {
+            version: release.to_string(),
+            waits_for,
+        };
         let Some(exclusive) = self.upgrades.try_idle() else {
+            let mut waits_for = self.upgrades.busy.counted();
+            if waits_for.is_empty() {
+                waits_for.push("other work".to_owned());
+            }
+            self.set_restart_wait(profile, Some(wait(waits_for)));
             return Ok(None);
         };
         if crate::service::take_restart_request(profile, &self.upgrades.version)? {
+            self.set_restart_wait(profile, Some(wait(Vec::new())));
             Ok(Some(exclusive))
         } else {
+            self.set_restart_wait(profile, None);
             Ok(None)
         }
+    }
+
+    /// Says, to the page, the terminal and `proofkin peers list`, what a restart its owner
+    /// asked for waits for, if one does (#1800).
+    fn set_restart_wait(&self, profile: &Profile, wait: Option<RestartWait>) {
+        let begun = wait.is_some() && !self.upgrades.restart_waits();
+        let changed = self.upgrades.restart_wait.send_if_modified(|now| {
+            if *now == wait {
+                return false;
+            }
+            now.clone_from(&wait);
+            true
+        });
+        if !changed {
+            return;
+        }
+        let path = restart_wait_path(profile);
+        let kept = match &wait {
+            Some(wait) => serde_json::to_vec(wait)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| crate::store::write_atomic_private(&path, &bytes)),
+            None => match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            },
+        };
+        if let Err(error) = kept {
+            eprintln!("could not keep what the restart waits for: {error:#}");
+        }
+        let _ = self.events.send(Event::RestartWait { wait, begun });
     }
 
     pub(super) async fn watch_peer_upgrades(self: Arc<Self>) {
         let Some(profile) = self.upgrades.profile.as_ref() else {
             return;
         };
+        // What a restart waited for before this agent started is over.
+        let _ = fs::remove_file(restart_wait_path(profile));
         let mut shutdown = self.shutdown.subscribe();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut next_release_check = None;

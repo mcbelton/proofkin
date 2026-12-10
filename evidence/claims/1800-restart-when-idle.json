@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "RESTART-WAITS-FOR-CHAT-1800",
+      "area": "upgrades",
+      "claim": "A restart its owner asked for (`proofkin --upgrade`'s request to the agent's sign-in service) waits while a chat question runs, and the agent's status, which the web UI reads, says it will restart to the new release when idle and what it waits for, counted by kind (\"1 chat question\"). Once the question is answered, the agent restarts, having cut nothing short (#1800).",
+      "tests": [
+        "lib::ui::chat::a_requested_restart_waits_for_a_running_chat_question_then_restarts"
+      ]
+    },
+    {
+      "id": "RESTART-REFUSES-NEW-CHAT-1800",
+      "area": "upgrades",
+      "claim": "While a restart its owner asked for waits, a new chat question is refused at once, with an answer the web UI tells apart from a failure (503 and `restarting`) that says the agent is restarting in a moment and to ask again once it's back. The question isn't taken to be cancelled later: no task and no model run; the question already running is answered first (#1800).",
+      "tests": [
+        "lib::ui::chat::a_chat_question_asked_while_a_restart_waits_is_refused_at_once_not_cancelled_later"
+      ]
+    },
+    {
+      "id": "RESTART-PROPOSES-NO-NEXT-STEPS-1800",
+      "area": "upgrades",
+      "claim": "While a restart its owner asked for waits, an answer that comes to the chat question it waits for is kept, but this agent's model proposes no next steps in Microsoft 365 for it: that would be new work for the restart to wait for. The restart goes ahead once the question is answered (#1800).",
+      "tests": [
+        "chat_actions::an_answer_that_comes_while_a_restart_waits_gets_no_next_steps_and_the_restart_goes_on"
+      ]
+    }
+  ]
+}

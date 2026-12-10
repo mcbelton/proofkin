@@ -49,7 +49,7 @@ use super::{
     SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog, ancestors, merge_queue,
     merges, notices, peer_approvals, peer_reviews, save_knowledge, work_context,
 };
-use crate::agent::{Agent, Delivered, PeerGone, PeerInfo, PeerPaused};
+use crate::agent::{Agent, Delivered, PeerGone, PeerInfo, PeerPaused, RunSection};
 use crate::check_history::CheckHistory;
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, union_labels};
@@ -115,12 +115,17 @@ impl ReadyRun {
     /// Runs it (tracked on GitHub if the profile has a tracker), then saves its
     /// evidence record and the knowledge its verified steps produced. Returns the run
     /// (saved unless saving failed, which is printed, like tracking problems).
+    ///
+    /// It isn't kept for a restart, as the web UI's runs are: a restart would lose all of it,
+    /// so it holds this agent busy from start to end (see [`run_plan_reporting`], #1800).
     pub async fn run(
         self,
         agent: &Agent,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> crate::runs::RunRecord {
-        let _work = agent.work_in_progress().await;
+        let _work = agent
+            .work_in_progress(crate::agent::WorkKind::PlanRun)
+            .await;
         let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
@@ -779,8 +784,26 @@ async fn change_availability(
     })
 }
 
-/// What a step's work gives when it ends: the step's id, its peer and its result.
-type StepEnd = (String, String, Result<Delivered>);
+/// What a step's work gives when it ends: the step's id, its peer and its result, with the
+/// section held from when the result came until the run has taken it in (#1800).
+type StepEnd = (String, String, Result<Delivered>, RunSection);
+
+/// `work`'s result, as it ends, and a section held from then until the run has taken it in:
+/// a restart doesn't lose a result that came (#1800). `held`, the section the work holds while
+/// it runs if it holds one, such as the boss's own Microsoft 365 changes, goes on as that
+/// section; else one is taken at once, without waiting for a restart that waits.
+async fn taken_in(
+    agent: Agent,
+    held: Option<RunSection>,
+    work: impl Future<Output = Result<Delivered>>,
+) -> (Result<Delivered>, RunSection) {
+    let result = work.await;
+    let section = match held {
+        Some(held) => held,
+        None => agent.take_in().await,
+    };
+    (result, section)
+}
 
 /// What ended a plan run's wait (see [`run_plan_reporting`]). The run waits in a future of its
 /// own, on the heap, to keep the run's future small (#1532).
@@ -803,6 +826,15 @@ enum Woke {
     Progress(String, Progress),
 }
 
+impl Woke {
+    /// Whether it is something that came to the run, which a restart would lose until the run
+    /// takes it in (#1800): a step's result, a merge attempt or a peer's job that ended, or its
+    /// stop. A pause, a move or a look its timers asked for is kept, or comes again.
+    fn came(&self) -> bool {
+        !matches!(self, Self::Changed | Self::Progress(..))
+    }
+}
+
 /// The future `make` makes, made and kept on the heap. In a debug build, a future made in
 /// [`run_plan_reporting`] itself takes its whole size in that function's stack frame, which is
 /// on the stack whenever the run is polled (#1532).
@@ -812,6 +844,15 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
 
 /// Reports a change request with the updates to the sign-off and each step it needs
 /// to see again. Callers using that information don't need the old progress lines.
+///
+/// A run kept for a restart (it has a journal, see [`RunContext::journal`]) holds this agent
+/// busy only while it does something a restart would cut short (#1800): from the moment
+/// something wakes it (a step's result, a sign-off, a merge attempt that ended, a pause or a
+/// `wait:` that changed) until what it took in is saved and what that starts is done, such as
+/// saving its record, sending a step or starting a merge. It holds none while it waits for
+/// steps on peers, for CI, for sign-offs or on its timers, so a restart its owner asked for
+/// goes ahead meanwhile, and the run goes on after it. A run that isn't kept would lose all of
+/// it to a restart: it holds this agent busy from start to end.
 pub(crate) async fn run_plan_reporting(
     agent: &Agent,
     squads: &SquadStore,
@@ -820,6 +861,13 @@ pub(crate) async fn run_plan_reporting(
     legacy_review_progress: bool,
     mut on_update: impl FnMut(&str, &StepState, Option<&ReviewRound>),
 ) -> BTreeMap<String, StepState> {
+    let sections = ctx.journal.is_some();
+    // A run a restart would lose holds this agent busy from start to end, as a plan run.
+    let mut section = Some(if sections {
+        Box::pin(agent.run_section()).await
+    } else {
+        Box::pin(agent.whole_run()).await
+    });
     let mut interruption = agent.work_interruption();
     // A caller can run a parsed plan without prepare(); routing and dispatch both need
     // its defaults. A prepared plan already has them and needs no copy.
@@ -954,7 +1002,7 @@ pub(crate) async fn run_plan_reporting(
     // Which of the plan's sign-offs are approved, for the pull requests the boss watches
     // without their peers: each waits for those that hold its merge (#1510).
     let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
-    let mut running: JoinSet<(String, String, Result<Delivered>)> = JoinSet::new();
+    let mut running: JoinSet<StepEnd> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
     let mut routes: Box<HashMap<String, StepRoute>> = Box::default();
@@ -1302,7 +1350,8 @@ pub(crate) async fn run_plan_reporting(
                             report,
                         );
                         let work = within_pauses(clock, pauses, id.clone(), false, work);
-                        (id, peer, work.await)
+                        let (result, section) = taken_in(agent.clone(), None, work).await;
+                        (id, peer, result, section)
                     }));
                     continue;
                 }
@@ -1421,7 +1470,11 @@ pub(crate) async fn run_plan_reporting(
                     };
                     clocks.insert(id.clone(), clock.clone());
                     let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), !step.pr, work);
-                    running.spawn(async move { (id, peer_name, work.await) });
+                    let agent = agent.clone();
+                    running.spawn(async move {
+                        let (result, section) = taken_in(agent, None, work).await;
+                        (id, peer_name, result, section)
+                    });
                     continue;
                 }
                 let deps: Vec<Earlier> = step
@@ -1466,6 +1519,9 @@ pub(crate) async fn run_plan_reporting(
                 // Its timeout's clock (#1629): work the boss does itself counts from its start;
                 // a task sent to a member, from when the member says it runs there.
                 let mut clock = StepClock::running(step.timeout);
+                // The section the boss's own work holds while it runs, which a restart would
+                // cut short, until the run takes its result in (#1800).
+                let mut holds: Option<RunSection> = None;
                 let (peer_name, work): (
                     String,
                     std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>,
@@ -1583,7 +1639,9 @@ pub(crate) async fn run_plan_reporting(
                             };
                             asked_texts.insert(step.id.clone(), ask.text.clone());
                             // One that waits for you is also told in Microsoft 365, in the
-                            // background, when the profile turned that on.
+                            // background, when the profile turned that on. Telling it holds
+                            // this agent busy until it is sent: it isn't told again after a
+                            // restart (#1800).
                             let notice = match &ctx.notices {
                                 Some(notices) if approver.is_none() => {
                                     let notice = SignOff {
@@ -1593,7 +1651,7 @@ pub(crate) async fn run_plan_reporting(
                                         step: Some(step.id.clone()),
                                         task: None,
                                     };
-                                    Some((notices.clone(), notice))
+                                    Some((notices.clone(), notice, agent.try_run_section()))
                                 }
                                 _ => None,
                             };
@@ -1605,10 +1663,13 @@ pub(crate) async fn run_plan_reporting(
                             (
                                 name,
                                 on_heap(move || async move {
-                                    if let Some((notices, notice)) = notice {
+                                    if let Some((notices, notice, section)) = notice {
                                         let (told, title) = (agent.clone(), notice.title.clone());
+                                        // The send keeps this closure, and so its section,
+                                        // until it ends.
                                         notices.spawn(notice, move |error| {
                                             told.notice_failed(&title, &error);
+                                            drop(section);
                                         });
                                     }
                                     agent
@@ -1677,6 +1738,9 @@ pub(crate) async fn run_plan_reporting(
                                     },
                                 );
                             }
+                            // The changes it makes hold this agent busy: none is made again
+                            // after a restart.
+                            holds = agent.try_run_section();
                             (
                                 step.workiq_name(),
                                 Box::pin(apply_changes(ctx, step, proposer, list, digest)),
@@ -1711,6 +1775,8 @@ pub(crate) async fn run_plan_reporting(
                         }
                         None => prompt,
                     };
+                    // The question it asks Work IQ holds this agent busy until it is answered.
+                    holds = agent.try_run_section();
                     (
                         step.workiq_name(),
                         Box::pin(ask_workiq(ctx, step, crate::boundary::guard(&question))),
@@ -2326,7 +2392,9 @@ pub(crate) async fn run_plan_reporting(
                             },
                         };
                         if let Some(journal) = &ctx.journal {
-                            agent.keep_on_exit(delegation.task_id());
+                            // Kept for a restart, it doesn't keep this agent from restarting
+                            // while it waits on its peer (#1800).
+                            agent.keep_through_restart(delegation.task_id());
                             (journal.0)(&step.id, &sent);
                         }
                         merges.watch(ctx, step, &sent);
@@ -2411,9 +2479,11 @@ pub(crate) async fn run_plan_reporting(
                 let stoppable = !step.pr && step.applies_changes().is_none();
                 clocks.insert(id.clone(), clock.clone());
                 let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), stoppable, work);
+                let agent = agent.clone();
                 running.spawn(async move {
                     let _label = label;
-                    (id, peer_name, work.await)
+                    let (result, section) = taken_in(agent, holds, work).await;
+                    (id, peer_name, result, section)
                 });
             }
         }
@@ -2736,8 +2806,14 @@ pub(crate) async fn run_plan_reporting(
             }
         }
         let ticking = clocks.values().any(StepClock::ticking);
-        let woke = Box::pin(async {
-            tokio::select! {
+        // What it took in is saved and what it started is done: while it waits, a restart
+        // its owner asked for may go ahead, unless the restart would lose the run (#1800).
+        if sections {
+            section = None;
+        }
+        let free = section.is_none();
+        let (woke, taken) = Box::pin(async {
+            let woke = tokio::select! {
                 biased;
                 _ = ctx.cancellation.cancelled() => Woke::Stopped,
                 () = interruption.wait() => Woke::Stopped,
@@ -2759,14 +2835,27 @@ pub(crate) async fn run_plan_reporting(
                     Woke::Approved(job)
                 }
                 Some((id, progress)) = progress_rx.recv() => Woke::Progress(id, progress),
-            }
+            };
+            // What woke it is taken in, and what that starts is done, before a restart: at once
+            // for what came to it, which a restart would lose; after a restart that waits for a
+            // look its timers, a pause or a peer's progress asked for, which loses nothing.
+            let taken = if !free {
+                None
+            } else if woke.came() {
+                Some(agent.take_in().await)
+            } else {
+                Some(agent.run_section().await)
+            };
+            (woke, taken)
         })
         .await;
+        section = section.or(taken);
         match woke {
             Woke::Stopped => break,
             Woke::Changed => {}
             Woke::Ended(joined) => {
-                let Some(Ok((id, peer, result))) = joined else {
+                // The section its result came with ends once the run has taken it in.
+                let Some(Ok((id, peer, result, _taken_in))) = joined else {
                     continue;
                 };
                 machine_waits.remove(&id);

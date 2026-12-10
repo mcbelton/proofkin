@@ -4944,6 +4944,190 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+/// Issue #1800: a restart its owner asked for (`proofkin --upgrade`'s request to the agent's
+/// sign-in service) goes ahead at once while a plan run only waits for its step on a peer. The
+/// run goes on after the restart as the same run: its step is waited for again, not sent
+/// again, and the run is saved once, when it ends.
+#[tokio::test]
+async fn a_requested_restart_goes_ahead_while_a_plan_waits_on_a_peer_and_the_run_goes_on() {
+    let home = tempfile::tempdir().unwrap();
+    let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+    let trust = |name: &str, key: &SecretKey, delegate: bool| TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate: delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 100,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    };
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let worked = Arc::new(Gated {
+        gates: [("build".to_owned(), gate.clone())].into(),
+        started: Default::default(),
+        ended: Default::default(),
+        stopped: Default::default(),
+    });
+    let mut worker = AgentConfig::new("worker", worker_key.clone());
+    worker.network = Network::Local;
+    worker.bind = Some("127.0.0.1:0".parse().unwrap());
+    worker.trust.allow(trust("boss", &boss_key, true));
+    worker.executor = Some(worked.clone());
+    worker.shares = ShareStore::with_data(home.path().join("data"));
+    let (worker, _we) = Agent::bind(worker).await.unwrap();
+
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile.save().unwrap();
+    let in_progress = profile.runs_in_progress_dir();
+    // Its sign-in service runs the boss.
+    let service = json!({ "args": [], "working_dir": home.path() });
+    std::fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
+    // The boss, and the same boss again after it restarted (its key and profile).
+    let start_boss = || {
+        let (key, home, worker_key, worker) = (
+            boss_key.clone(),
+            home.path().to_owned(),
+            worker_key.clone(),
+            worker.clone(),
+        );
+        async move {
+            let profile = Profile::open_in(&home, "boss").unwrap();
+            let mut config = AgentConfig::new("boss", key);
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.trust.allow(trust("worker", &worker_key, false));
+            config.task_ids = Some(profile.task_ids_path());
+            config.task_grace = Duration::from_secs(3600);
+            config.upgrade_profile = Some(profile.clone());
+            config.service = true;
+            let (boss, events) = Agent::bind(config).await.unwrap();
+            let info = UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.clone(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            };
+            let server = ui::start(
+                boss.clone(),
+                events,
+                info,
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            boss.connect(worker.addr()).await.unwrap();
+            let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+            let (port, token) = rest.split_once("/#t=").unwrap();
+            (boss, port.parse::<u16>().unwrap(), token.to_owned())
+        }
+    };
+    let state = |port: u16, token: String| async move {
+        let host = format!("127.0.0.1:{port}");
+        request(port, "GET", "/api/state", &host, Some(&token), None)
+            .await
+            .json()
+    };
+    let kept = || {
+        std::fs::read_dir(&in_progress)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .collect::<Vec<_>>()
+    };
+
+    let (boss, port, token) = start_boss().await;
+    let host = format!("127.0.0.1:{port}");
+    while boss.peers().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = json!({ "text": "build @worker build" }).to_string();
+    let started = request(port, "POST", "/api/plans", &host, Some(&token), Some(&text)).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    // The step runs on the worker, which holds it, and the run is kept for a restart.
+    let run_id = tokio::time::timeout(wait(), async {
+        loop {
+            let sent = kept()
+                .pop()
+                .filter(|file| file["sent"]["build"].is_object());
+            if let Some(file) = sent
+                && worked.started.lock().unwrap().contains(&"build".to_owned())
+            {
+                return file["run_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the step started on the worker");
+
+    // `proofkin --upgrade` asks the boss to restart: it does at once, while its plan waits.
+    std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), boss.wait_restarting())
+        .await
+        .expect("the boss restarts while its plan waits for the worker");
+    assert!(
+        !profile.dir.join("service-restart").exists(),
+        "the request was taken"
+    );
+    // It stops, as its process does to restart, and its service starts it again.
+    boss.shutdown().await;
+    let (boss, port, token) = start_boss().await;
+    let host = format!("127.0.0.1:{port}");
+    let feed = state(port, token.clone()).await["feed"].to_string();
+    assert!(
+        feed.contains(&format!(
+            "Plan run {run_id} goes on after the restart: 0 of 1 steps had ended"
+        )),
+        "{feed}"
+    );
+    // The worker ends the step it kept running: the run ends, as the same run.
+    gate.add_permits(1);
+    let (p, t) = (port, token.clone());
+    let done = tokio::time::timeout(wait(), async {
+        loop {
+            let now = state(p, t.clone()).await;
+            let tasks = now["tasks"].as_array().unwrap().clone();
+            if tasks
+                .iter()
+                .all(|t| t["status"] == "done" && t["run"].is_string())
+            {
+                return tasks;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run ended");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["run"], run_id.as_str());
+    assert_eq!(
+        done[0]["output"].as_str().unwrap().lines().next(),
+        Some("echo: build")
+    );
+    assert_eq!(*worked.started.lock().unwrap(), ["build"], "sent once");
+    let runs = request(port, "GET", "/api/runs", &host, Some(&token), None)
+        .await
+        .json();
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1, "saved once");
+    assert_eq!(runs["runs"][0]["id"], run_id.as_str());
+    assert!(kept().is_empty(), "nothing kept once it ended");
+    boss.shutdown().await;
+}
+
 /// A worker running [`Gated`] tasks, and a boss with the web UI that sends it plans, for the
 /// pause tests (#1035). The boss can stop and start again on the same profile. With a second
 /// worker, `worker2`, steps move between them (#1309).
@@ -18626,7 +18810,8 @@ fn the_peers_card_badges_peers_that_approve_automatically_or_by_asking() {
 }
 
 /// A peer's request to approve a pull request waits in the owner's Approvals (#1128) with
-/// what code checked and a link to it, answered with Approve or Decline, a note optional.
+/// what code checked and a link to it, answered with Approve or Decline, a note optional. An
+/// answer the agent refuses because it restarts in a moment shows as a notice (#1800).
 #[test]
 fn approval_requests_from_peers_wait_in_approvals_for_approve_or_decline() {
     peer_approval_ui_cases("approvals");

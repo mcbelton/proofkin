@@ -64,4 +64,23 @@ state.me.service = true;
 renderMe();
 assert.match(text($("#facts")), /The sign-in service runs this agent/);
 assert.doesNotMatch(text($("#facts")), /proofkin service install/);
-console.log("ok: peer cards and Settings show the sign-in service");
+
+// A restart its owner asked for waits for the agent to be idle (#1800): the banner under the top
+// bar and Settings › This agent say to what release and what it waits for, in the agent's words.
+assert.equal($("#restart-banner").hidden, true, "no restart waits");
+state.me.restart = { version: "9.9.9", waits_for: ["1 chat question"], text: "Will restart to v9.9.9 when idle; waiting for 1 chat question" };
+renderMe();
+assert.equal($("#restart-banner").hidden, false);
+assert.equal($("#restart-message").textContent, "Will restart to v9.9.9 when idle; waiting for 1 chat question");
+assert.match(text($("#facts")), /Restart Will restart to v9\.9\.9 when idle; waiting for 1 chat question/);
+// As what it waits for changes, so do they.
+state.me.restart = { version: "9.9.9", waits_for: [], text: "Will restart to v9.9.9 in a moment" };
+renderMe();
+assert.equal($("#restart-message").textContent, "Will restart to v9.9.9 in a moment");
+// Back from the restart, its status has none: both go.
+delete state.me.restart;
+renderMe();
+assert.equal($("#restart-banner").hidden, true);
+assert.equal($("#restart-message").textContent, "");
+assert.doesNotMatch(text($("#facts")), /Restart/);
+console.log("ok: peer cards and Settings show the sign-in service, and a restart that waits");

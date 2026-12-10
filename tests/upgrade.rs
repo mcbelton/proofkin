@@ -18,7 +18,9 @@ use chrono::{DateTime, Local};
 use data_encoding::{BASE64, HEXLOWER};
 use iroh::SecretKey;
 use iroh::endpoint::presets;
-use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
+use proofkin::plan::{
+    Journal, Plan, RunContext, SentStep, SquadStore, StepState, run_plan, run_plan_with,
+};
 use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
 use proofkin::upgrade::attestation::{TrustRoot, WORKFLOW};
 use proofkin::upgrade::{
@@ -1990,6 +1992,168 @@ async fn a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_
     assert_eq!(pending[0].run, run.id);
     assert_eq!(pending[0].reason, format!("ship stopped on worker: {why}"));
     boss.shutdown().await;
+}
+
+/// A boss its sign-in service runs, and restarts when asked (#1800), on profile `boss` in
+/// `home`, with its events.
+async fn service_boss(
+    home: &Path,
+) -> (
+    Agent,
+    Profile,
+    tokio::sync::mpsc::UnboundedReceiver<proofkin::agent::Event>,
+) {
+    let profile = Profile::open_in(home, "boss").unwrap();
+    profile.save().unwrap();
+    let mut config = peer_config("boss", PEER_UPGRADE);
+    config.upgrade_profile = Some(profile.clone());
+    config.service = true;
+    let service = json!({ "args": [], "working_dir": home });
+    fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
+    let (boss, events) = Agent::bind(config).await.unwrap();
+    (boss, profile, events)
+}
+
+/// A plan run of `boss`, kept for a restart with `journal`, whose one step is its owner's
+/// sign-off.
+fn sign_off_run(
+    boss: &Agent,
+    journal: Journal,
+) -> tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>> {
+    let boss = boss.clone();
+    tokio::spawn(async move {
+        let plan = Plan::parse("ok approve @me Ship it?").unwrap();
+        let ctx = RunContext {
+            journal: Some(journal),
+            ..RunContext::default()
+        };
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}).await
+    })
+}
+
+/// The id of the sign-off `boss` asks its owner for, once it asks.
+async fn asked_sign_off(boss: &Agent) -> u64 {
+    tokio::time::timeout(PEER_WAIT, async {
+        loop {
+            if let Some(asked) = boss.approvals().first() {
+                return asked.id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run asks for its sign-off")
+}
+
+/// Issue #1800: a plan run kept for a restart holds a restart its owner asked for back while
+/// it does something the restart would cut short, here saving its record of the sign-off it
+/// asks for (which the test holds up), and not while it then waits for that sign-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requested_restart_waits_while_a_run_saves_its_record_not_while_it_waits() {
+    let home = tempfile::tempdir().unwrap();
+    let (boss, profile, _events) = service_boss(home.path()).await;
+    // The run's record of each step it starts is saved once the test lets it.
+    let (saving, mut saves) = tokio::sync::mpsc::unbounded_channel();
+    let (save, saved) = std::sync::mpsc::channel::<()>();
+    let saved = Mutex::new(saved);
+    let journal = Journal(Arc::new(move |step: &str, _: &SentStep| {
+        saving.send(step.to_owned()).unwrap();
+        tokio::task::block_in_place(|| saved.lock().unwrap().recv_timeout(PEER_WAIT * 2))
+            .expect("the test lets the record be saved");
+    }));
+    let run = sign_off_run(&boss, journal);
+    let step = tokio::time::timeout(PEER_WAIT, saves.recv()).await.unwrap();
+    assert_eq!(step.as_deref(), Some("ok"));
+
+    // `proofkin --upgrade` asks for a restart: it waits while the run saves its record...
+    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !boss.restarting(),
+        "it restarted while the run saved its record"
+    );
+    assert!(
+        profile.dir.join("service-restart").exists(),
+        "not taken yet"
+    );
+    // ...and goes ahead once it is saved, while the run waits for its sign-off.
+    save.send(()).unwrap();
+    tokio::time::timeout(PEER_WAIT, boss.wait_restarting())
+        .await
+        .expect("the boss restarts while its run waits for the sign-off");
+    assert!(!run.is_finished(), "the run still waits for its sign-off");
+    assert!(!profile.dir.join("service-restart").exists(), "taken");
+    boss.shutdown().await;
+    run.abort();
+}
+
+/// Issue #1800: a sign-off its owner answers while a requested restart waits, here for a chat
+/// question that ends at once, is taken in by its run before the restart goes ahead: the
+/// restart doesn't lose it, to ask for it again after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_off_answered_while_a_restart_waits_is_taken_in_before_the_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let (boss, profile, _events) = service_boss(home.path()).await;
+    let run = sign_off_run(&boss, Journal(Arc::new(|_: &str, _: &SentStep| {})));
+    let id = asked_sign_off(&boss).await;
+    // A chat question runs as `proofkin --upgrade` asks for a restart: the restart waits for it.
+    let question = boss
+        .try_work(proofkin::agent::WorkKind::ChatQuestion)
+        .unwrap();
+    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    tokio::time::timeout(PEER_WAIT, async {
+        while !boss.restart_waits() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restart waits for the question");
+
+    // Its owner signs off, and the question ends at once.
+    boss.answer_approval(id, true, "").await.unwrap();
+    drop(question);
+    // The run took the sign-off in: a restart before would have left it waiting for good.
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the run took the sign-off in before the restart")
+        .unwrap();
+    match &states["ok"] {
+        StepState::Done { output, .. } => assert_eq!(output, "Approved by boss"),
+        other => panic!("{other:?}"),
+    }
+    tokio::time::timeout(PEER_WAIT, boss.wait_restarting())
+        .await
+        .expect("the boss restarts once idle");
+    boss.shutdown().await;
+}
+
+/// Issue #1800: once a requested restart holds the boss idle, its owner's answer to its run's
+/// sign-off would be lost with it: the answer is refused, saying to answer again once the boss
+/// is back, and the sign-off stays open, as the run asks for it again after the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_once_a_restart_holds_the_boss_idle_is_refused_and_the_sign_off_stays_open() {
+    let home = tempfile::tempdir().unwrap();
+    let (boss, profile, _events) = service_boss(home.path()).await;
+    let run = sign_off_run(&boss, Journal(Arc::new(|_: &str, _: &SentStep| {})));
+    let id = asked_sign_off(&boss).await;
+    // The run only waits for its sign-off: a requested restart goes ahead at once.
+    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    tokio::time::timeout(PEER_WAIT, boss.wait_restarting())
+        .await
+        .expect("the boss restarts while its run waits");
+
+    let refused = boss.answer_approval(id, true, "").await.unwrap_err();
+    assert!(refused.is::<proofkin::agent::Restarting>(), "{refused:#}");
+    assert_eq!(
+        refused.to_string(),
+        "This agent is restarting in a moment to finish its upgrade. Answer again once it's \
+         back: it asks you again then."
+    );
+    let open: Vec<u64> = boss.approvals().iter().map(|asked| asked.id).collect();
+    assert_eq!(open, [id], "the sign-off stays open");
+    assert!(!run.is_finished(), "the run took no answer in");
+    boss.shutdown().await;
+    run.abort();
 }
 
 async fn start_idle_release_agent(profile: &Profile, updater: Arc<FakePeerUpdater>) -> Agent {

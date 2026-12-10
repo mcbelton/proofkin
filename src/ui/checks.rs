@@ -67,7 +67,7 @@ pub(super) async fn run_checks(
     let check_runs = s.agent.check_run_peers().contains(&peer.id);
     let task = task_for(&peer, check_runs, body.share.trim(), &checks, branch)
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let active = super::new_work(&s.agent, crate::agent::WorkKind::Check)?;
     let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let origin = crate::protocol::Origin {
         task: Some(id),
@@ -245,6 +245,8 @@ pub(super) async fn try_checks(
         .cloned()
         .ok_or_else(|| no_share(&name))?;
     let checks = valid_checks(body.checks).map_err(err400)?;
+    // Here or on a peer, they hold this agent busy until they end (#1800).
+    let _work = super::new_work(&s.agent, crate::agent::WorkKind::Check)?;
     let worker = body
         .worker
         .as_deref()
@@ -291,7 +293,6 @@ pub(super) async fn try_checks(
     }
     let check_runs = s.agent.check_run_peers().contains(&peer.id);
     let task = task_for(&peer, check_runs, &name, &names, None).map_err(err400)?;
-    let _work = s.agent.try_work_in_progress().map_err(bad_request)?;
     let delegation = s
         .agent
         .send_task(peer.id, task.clone(), None)

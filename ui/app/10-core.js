@@ -419,6 +419,19 @@ async function api(path, options = {}) {
   return body;
 }
 
+/** Whether `err` is the agent's refusal of new work while it restarts in a moment to finish
+ * its upgrade (#1800): not a failure; it can be asked again once the agent is back. */
+function isRestarting(err) {
+  return err?.status === 503 && err.body?.restarting === true;
+}
+
+/** Shows `err` in form error `node`, in the agent's words: a refusal because the agent is
+ * restarting (see isRestarting) shows as a notice, not as a failure. */
+function showRequestError(node, err) {
+  if (isRestarting(err)) node.replaceChildren(el("span", { class: "restarting-notice", text: err.message }));
+  else node.textContent = err.message;
+}
+
 /// Sends a change with `send(confirm)`. If it would let another person's peer act with your
 /// accounts, the agent answers 409 with what each would get (`confirm`): the page asks, in
 /// those words, and sends it again confirmed. Resolves null when the owner says no.

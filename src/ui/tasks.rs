@@ -491,7 +491,12 @@ pub(super) fn start_task_with(
             task.m365 = labels;
         }
     }
-    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let kind = if chat {
+        crate::agent::WorkKind::ChatQuestion
+    } else {
+        crate::agent::WorkKind::Task
+    };
+    let active = super::new_work(&s.agent, kind)?;
     let id = s.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = match &route {
         Route::Local(_) => "this agent".to_owned(),

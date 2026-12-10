@@ -498,10 +498,14 @@ pub(super) async fn answer_approval(
             "say why you reject it"
         }));
     }
-    s.agent
-        .answer(id, answer, &body.note)
-        .await
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    // Refused once a restart holds the agent idle: the request comes back with it (#1800).
+    s.agent.answer(id, answer, &body.note).await.map_err(|e| {
+        if e.is::<crate::agent::Restarting>() {
+            super::restarting(&e)
+        } else {
+            bad_request(format!("{e:#}"))
+        }
+    })?;
     s.system(
         "info",
         match answer {

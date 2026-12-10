@@ -43,6 +43,13 @@ impl RunCancellation {
         self.0.borrow().is_some()
     }
 
+    /// Runs `then` unless cancellation was requested, and holds a request off until it
+    /// returns: what it does comes before any request, or not at all.
+    pub(super) fn unless_requested<T>(&self, then: impl FnOnce() -> T) -> Option<T> {
+        let asked = self.0.borrow();
+        asked.is_none().then(then)
+    }
+
     pub(crate) async fn cancelled(&self) {
         let _ = self.0.subscribe().wait_for(Option::is_some).await;
     }

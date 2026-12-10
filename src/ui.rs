@@ -843,6 +843,32 @@ fn bad_request(msg: impl ToString) -> ApiError {
     )
 }
 
+/// Admits new work of `kind` its owner asks for on the page (see
+/// [`crate::agent::Agent::try_new_work`]). While a restart waits, it is refused with an answer
+/// the page tells apart from a failure (see [`restarting`]).
+fn new_work(
+    agent: &crate::agent::Agent,
+    kind: crate::agent::WorkKind,
+) -> Result<crate::agent::Work, ApiError> {
+    agent.try_new_work(kind).map_err(|error| {
+        if error.is::<crate::agent::Restarting>() {
+            restarting(&error)
+        } else {
+            bad_request(error)
+        }
+    })
+}
+
+/// A request refused because the agent restarts in a moment (see
+/// [`crate::agent::Restarting`]), as the page tells it apart from a failure: 503, `restarting`,
+/// and words that say to ask again once the agent is back (#1800).
+fn restarting(error: &anyhow::Error) -> ApiError {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": error.to_string(), "restarting": true })),
+    )
+}
+
 impl Shared {
     fn send(&self, mut msg: Value) {
         // Sequence assignment and publication must happen in the same order.
@@ -1305,6 +1331,12 @@ impl Shared {
             "serving": self.info.serving,
             "paused": self.agent.paused(),
             "standby": self.agent.standby(),
+            // A restart its owner asked for that waits for it to be idle, and for what (#1800).
+            "restart": self.agent.restart_wait().map(|wait| json!({
+                "version": wait.version,
+                "waits_for": wait.waits_for,
+                "text": wait.text(),
+            })),
             "service": self.agent.service(),
             "service_configured": crate::service::configured(&self.info.profile),
             "access": self.info.access,
@@ -1801,6 +1833,12 @@ async fn start_inner(
                         }
                     }
                     pump.broadcast_peers();
+                }
+                Event::RestartWait { wait, begun } => {
+                    if let Some(wait) = wait.filter(|_| begun) {
+                        pump.system("info", wait.text());
+                    }
+                    pump.broadcast_me();
                 }
                 Event::Catalog { name, entries, .. } => {
                     if entries > 0 {

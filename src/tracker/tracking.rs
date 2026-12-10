@@ -2,12 +2,27 @@
 //! keeping what may hold Microsoft 365 content off GitHub.
 
 use super::*;
+use crate::agent::RunSection;
 
 /// What a run's tracking is told: a step's state, what its owner paused, and the run's end.
 pub(super) enum Msg {
-    Step(String, Box<StepState>),
+    /// A step's state, with the section the run was in when it told it (#1800): held until
+    /// it is on GitHub, or on Azure Boards for a run tracked there.
+    Step(String, Box<StepState>, Option<RunSection>),
     Paused(Box<crate::plan::Paused>),
-    Finish(Box<RunRecord>),
+    Finish(Box<RunRecord>, Option<RunSection>),
+}
+
+/// The agent whose plan run is tracked, once its run says so (see [`Tracking::hold_with`]):
+/// what the tracking posts to GitHub or Azure Boards holds it busy (#1800).
+type Holder = Arc<std::sync::OnceLock<crate::agent::Agent>>;
+
+/// A section of the run that `holder` names, if it names one (see [`Holder`]).
+async fn hold(holder: &Holder) -> Option<RunSection> {
+    match holder.get() {
+        Some(agent) => Some(agent.run_section().await),
+        None => None,
+    }
 }
 
 /// Tells a tracked run's plan record what its owner paused (see [`Tracking::pauses`]); it
@@ -39,12 +54,16 @@ pub struct Tracking {
     pub tracked: TrackedRun,
     /// The issues as they are now, and what keeps them for a restart.
     kept: Kept,
+    /// The agent that runs it, for what posting to GitHub or Azure Boards holds busy.
+    holder: Holder,
 }
 
 impl Tracking {
     /// The tracking of a run tracked outside GitHub (see [`super::boards`]), whose `task`
     /// follows what `tx` tells it and ends with where the run is tracked: it was `tracked` when
-    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue.
+    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue. Once
+    /// [`Tracking::hold_with`] names the run's agent, a step's update and the run's end come
+    /// with a section of the run, for `task` to hold until they are tracked (#1800).
     pub(super) fn following(
         tx: tokio::sync::mpsc::UnboundedSender<Msg>,
         task: tokio::task::JoinHandle<TrackedRun>,
@@ -58,15 +77,33 @@ impl Tracking {
             texts: HashMap::new(),
             tracked,
             kept,
+            holder: Holder::default(),
         }
     }
 
     pub fn update(&self, step: &str, state: &StepState) {
         if !matches!(state, StepState::Waiting | StepState::WaitingForPeer { .. }) {
+            let section = self.section();
             let _ = self
                 .tx
-                .send(Msg::Step(step.to_owned(), Box::new(state.clone())));
+                .send(Msg::Step(step.to_owned(), Box::new(state.clone()), section));
         }
+    }
+
+    /// Has what it posts to GitHub hold `agent` busy, as the run's own sections do (see
+    /// [`crate::agent::Agent::run_section`], #1800): a step's update from when the run tells
+    /// it until it is on GitHub, as well as the plan record's edits and the issues it makes
+    /// later; for a run tracked in Azure Boards, a step's update and the run's end until they
+    /// are on its work items. A restart between them loses nothing and posts nothing twice.
+    pub fn hold_with(&self, agent: &crate::agent::Agent) {
+        let _ = self.holder.set(agent.clone());
+    }
+
+    /// The section of the run, which holds one as it tells the tracking what changed.
+    fn section(&self) -> Option<RunSection> {
+        self.holder
+            .get()
+            .and_then(crate::agent::Agent::try_run_section)
     }
 
     /// Where to tell the plan record what its owner paused, while it is tracked.
@@ -85,7 +122,8 @@ impl Tracking {
     /// where it is tracked, with every problem.
     pub async fn finish(self, run: &RunRecord) -> TrackedRun {
         let mut fallback = self.kept.now();
-        let _ = self.tx.send(Msg::Finish(Box::new(run.clone())));
+        let section = self.section();
+        let _ = self.tx.send(Msg::Finish(Box::new(run.clone()), section));
         drop(self.tx);
         match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
             Ok(Ok(tracked)) => tracked,
@@ -499,7 +537,9 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let texts = run.texts.clone();
     let tracked = run.tracked();
     let plan = plan.clone();
+    let holder = Holder::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let held_by = holder.clone();
     let task = tokio::spawn(async move {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();
@@ -512,10 +552,12 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
             let msg = tokio::select! {
                 msg = rx.recv() => msg,
                 () = until(edit) => {
+                    let _section = hold(&held_by).await;
                     run.edit_record().await;
                     continue;
                 }
                 () = until(late) => {
+                    let _section = hold(&held_by).await;
                     run.catch_up(&plan, Wait::Paced).await;
                     continue;
                 }
@@ -524,7 +566,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
                 break;
             };
             match msg {
-                Msg::Step(id, state) => {
+                Msg::Step(id, state, _section) => {
                     if let Some(step) = plan.steps.iter().find(|s| s.id == id) {
                         let m365 = holds_m365(&plan, step, &state, &held);
                         if m365 && state.finished() {
@@ -539,7 +581,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
                         run.record.changed = true;
                     }
                 }
-                Msg::Finish(record) => {
+                Msg::Finish(record, _section) => {
                     run.end_late(&plan).await;
                     run.finish(&record).await;
                 }
@@ -547,6 +589,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
         }
         if run.record.changed {
             tokio::time::sleep_until(run.record.edited + RECORD_EDIT_GAP).await;
+            let _section = hold(&held_by).await;
             run.edit_record().await;
         }
         run.tracked()
@@ -558,6 +601,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
         texts,
         tracked,
         kept,
+        holder,
     }
 }
 

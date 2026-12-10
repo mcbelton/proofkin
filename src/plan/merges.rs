@@ -10,8 +10,10 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::merge_queue::{self, Batch, BatchEnd, Done, Ended, Entry, Member, Outcome, Stage, Turn};
-use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
-use crate::agent::{Agent, Delivered};
+use super::{
+    HoldTold, Journal, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState,
+};
+use crate::agent::{Agent, Delivered, RunSection};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
@@ -359,6 +361,9 @@ pub(super) struct Attempt {
     task: u64,
     kind: AttemptKind,
     note: String,
+    /// What the boss did that a restart would cut short (#1800), such as a merge or a reply
+    /// on GitHub, holds this agent busy until the run has taken in how it went.
+    section: Option<RunSection>,
 }
 
 enum AttemptKind {
@@ -667,6 +672,7 @@ impl Merges {
             }
             tell_hold(
                 &mut self.jobs,
+                agent,
                 ctx,
                 profile,
                 &step.id,
@@ -692,6 +698,9 @@ impl Merges {
                     pull.sent.clone(),
                 );
                 let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
+                // Its model and its replies on GitHub hold this agent busy (#1800): a restart
+                // would leave the declines it reserved to its owner.
+                let section = agent.try_run_section();
                 self.jobs.spawn(async move {
                     let note = try_review(
                         &agent,
@@ -715,6 +724,7 @@ impl Merges {
                         task: sent.task_id,
                         kind: AttemptKind::Review(batch.pull),
                         note,
+                        section,
                     }
                 });
                 continue;
@@ -809,11 +819,13 @@ impl Merges {
                         let note = watch_left(&agent, &current, &sent, &ready)
                             .await
                             .unwrap_or_default();
+                        // It only reads what the head changes: a restart has it read again.
                         Attempt {
                             step,
                             task: sent.task_id,
                             kind: AttemptKind::Paths(ready.head),
                             note,
+                            section: None,
                         }
                     });
                 }
@@ -863,6 +875,7 @@ impl Merges {
                     {
                         update_through_github(
                             &mut self.jobs,
+                            agent,
                             ctx,
                             &step.id,
                             pull.sent.task_id,
@@ -894,11 +907,13 @@ impl Merges {
                             let (step, task) = (step.id.clone(), pull.sent.task_id);
                             self.jobs.spawn(async move {
                                 lead.run().await;
+                                // What it did is in the queues, kept in its own sections.
                                 Attempt {
                                     step,
                                     task,
                                     kind: AttemptKind::Queue,
                                     note: String::new(),
+                                    section: None,
                                 }
                             });
                         }
@@ -911,6 +926,7 @@ impl Merges {
                             let (profile, path) = (current.clone(), path.clone());
                             let (repo, slug) = (entry.repo.clone(), entry.slug.clone());
                             let (step, task) = (step.id.clone(), pull.sent.task_id);
+                            let section = agent.try_run_section();
                             self.jobs.spawn(async move {
                                 check_batch_trigger(&profile, &path, &repo, &slug).await;
                                 Attempt {
@@ -918,6 +934,7 @@ impl Merges {
                                     task,
                                     kind: AttemptKind::Queue,
                                     note: String::new(),
+                                    section,
                                 }
                             });
                         }
@@ -939,11 +956,14 @@ impl Merges {
             let (step, ready) = (step.id.clone(), ready.clone());
             let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
             let (run, wait) = (ctx.run_id.clone(), ctx.merge_checks);
-            // Reserve the head before contacting GitHub, including across a boss restart.
-            pull.sent
-                .merge_attempts
-                .insert(ready.head.clone(), MERGE_INTERRUPTED.into());
-            keep(ctx, &step, &pull.sent);
+            // The head is reserved once its CI passed, as the boss merges it (see [`Reserve`]).
+            let mut reserve = Reserve {
+                journal: ctx.journal.clone(),
+                step: step.clone(),
+                sent: pull.sent.clone(),
+                stopped: stopped.clone(),
+                section: None,
+            };
             pull.checking = true;
             let sent = pull.sent.clone();
             self.jobs.spawn(async move {
@@ -960,6 +980,7 @@ impl Merges {
                     strict,
                     stopped,
                     cancelled,
+                    &mut reserve,
                 )
                 .await;
                 let (kind, note) = match result {
@@ -1001,6 +1022,7 @@ impl Merges {
                     task: sent.task_id,
                     kind,
                     note,
+                    section: reserve.section,
                 }
             });
         }
@@ -1118,11 +1140,13 @@ impl Merges {
         states: &mut BTreeMap<String, StepState>,
         attempt: Attempt,
     ) -> Option<String> {
+        // Held until how it went is kept with the run (#1800).
         let Attempt {
             step,
             task,
             kind,
             note,
+            section: _taken_in,
         } = attempt;
         if matches!(kind, AttemptKind::Told | AttemptKind::Queue) {
             return None;
@@ -1342,6 +1366,40 @@ fn keep(ctx: &RunContext, step: &str, sent: &SentStep) {
     }
 }
 
+/// The ready head a merge attempt reserves in the run's record as the boss merges it, once
+/// its CI passed, not while the boss waits for that CI (#1800): a restart meanwhile loses
+/// nothing, and the boss checks and merges it after the restart. After a stop that cut the
+/// merge short, the boss doesn't merge again but leaves it to its owner.
+struct Reserve {
+    journal: Option<Journal>,
+    step: String,
+    /// The step's work as the run keeps it.
+    sent: SentStep,
+    /// Requested once the step ended: its work is no longer the run's to keep.
+    stopped: RunCancellation,
+    /// Held from the reservation until the run has taken in how the merge went.
+    section: Option<RunSection>,
+}
+
+impl Reserve {
+    /// Holds this agent busy for the merge of `head`, and reserves it, before the boss asks
+    /// GitHub to merge it; fails once the step ended, without keeping anything.
+    async fn merging(&mut self, agent: &Agent, head: &str) -> Result<()> {
+        self.section = Some(agent.run_section().await);
+        self.sent
+            .merge_attempts
+            .insert(head.to_owned(), MERGE_INTERRUPTED.into());
+        let (journal, step, sent) = (&self.journal, &self.step, &self.sent);
+        self.stopped
+            .unless_requested(|| {
+                if let Some(journal) = journal {
+                    (journal.0)(step, sent);
+                }
+            })
+            .context("the step ended before the boss could merge")
+    }
+}
+
 /// Audits that step `step`'s merge was held (or with `held` false, released) by `by`, and
 /// says so in the activity (#1125).
 pub(super) fn report_hold(
@@ -1378,9 +1436,11 @@ const RELEASE_COMMENT: &str =
 
 /// Comments on step `step`'s pull request once per change of its merge hold (#1125): a
 /// pull request never held hears nothing. What it was told is kept with the run's pauses,
-/// so a restart doesn't comment again.
+/// so a restart doesn't comment again; the comment holds this agent busy, so a restart
+/// doesn't cut it short either (#1800).
 fn tell_hold(
     jobs: &mut JoinSet<Attempt>,
+    agent: &Agent,
     ctx: &RunContext,
     profile: &Profile,
     step: &str,
@@ -1414,6 +1474,7 @@ fn tell_hold(
         return;
     };
     let (profile, step) = (profile.clone(), step.to_owned());
+    let section = agent.try_run_section();
     jobs.spawn(async move {
         let body = if held { HOLD_COMMENT } else { RELEASE_COMMENT };
         let commented = async {
@@ -1441,6 +1502,7 @@ fn tell_hold(
             task,
             kind: AttemptKind::Told,
             note: String::new(),
+            section,
         }
     });
 }
@@ -1463,9 +1525,11 @@ fn agent_cannot_update(agent: &Agent, peer: Option<&str>) -> Option<String> {
 }
 
 /// Asks GitHub, as the boss, to merge the base branch into the branch of the queued pull
-/// request `ready` names, in the repository of its queue entry `entry` (#1164).
+/// request `ready` names, in the repository of its queue entry `entry` (#1164). It holds this
+/// agent busy until the run has taken in what GitHub did (#1800).
 fn update_through_github(
     jobs: &mut JoinSet<Attempt>,
+    agent: &Agent,
     ctx: &RunContext,
     step: &str,
     task: u64,
@@ -1478,6 +1542,7 @@ fn update_through_github(
         .split_once('/')
         .map_or_else(String::new, |(host, _)| host.to_owned());
     let (slug, step, ready) = (entry.slug.clone(), step.to_owned(), ready.clone());
+    let section = agent.try_run_section();
     jobs.spawn(async move {
         let outcome = async {
             let profile = profile.context("the plan has no boss profile")?.reload()?;
@@ -1494,6 +1559,7 @@ fn update_through_github(
                 outcome,
             },
             note: String::new(),
+            section,
         }
     });
 }
@@ -1819,6 +1885,7 @@ async fn try_merge(
     strict: bool,
     stopped: RunCancellation,
     cancelled: RunCancellation,
+    reserve: &mut Reserve,
 ) -> Result<MergeOutcome> {
     let profile = profile?;
     let started = SystemTime::now();
@@ -1875,6 +1942,8 @@ async fn try_merge(
         PlanMergeCheck::Reran(check) => return Ok(MergeOutcome::Reran { check }),
         PlanMergeCheck::LabeledMissing(note) => return Ok(MergeOutcome::LabeledMissing { note }),
     };
+    // Its CI passed: the merge holds this agent busy from its reserved head on (#1800).
+    reserve.merging(agent, &ready.head).await?;
     let merge = MergeFor {
         agent,
         profile: &profile,
@@ -2380,7 +2449,8 @@ impl MergeFor<'_> {
 }
 
 /// Takes what a batch did with the step's pull request (#1174): the plan records a merge the
-/// batch made as it records its own, and a merge it left to its owner says why.
+/// batch made as it records its own, and a merge it left to its owner says why. It holds this
+/// agent busy until the run has taken that in (#1800).
 fn spawn_outcome(
     jobs: &mut JoinSet<Attempt>,
     agent: &Agent,
@@ -2392,6 +2462,7 @@ fn spawn_outcome(
 ) {
     let (agent, profile) = (agent.clone(), profile.clone());
     let (step, sent) = (step.to_owned(), sent.clone());
+    let section = agent.try_run_section();
     jobs.spawn(async move {
         let note = match &outcome.done {
             Done::Merged => {
@@ -2406,6 +2477,7 @@ fn spawn_outcome(
             task: sent.task_id,
             kind: AttemptKind::Merge(outcome.head),
             note,
+            section,
         }
     });
 }
@@ -2497,12 +2569,17 @@ struct BatchLead {
 
 impl BatchLead {
     /// Leads the batch, then deletes its branch and ends it in the queues: its pull requests
-    /// that didn't merge take their turns again, alone after an error.
+    /// that didn't merge take their turns again, alone after an error. Its merges hold this
+    /// agent busy from the first on, and so does its end (#1800).
     async fn run(self) {
         let batch = &self.batch;
+        let mut section = None;
         let led = match self.profile.github() {
             Ok(creds) => {
-                let led = self.lead(&creds).await;
+                let led = self.lead(&creds, &mut section).await;
+                if section.is_none() {
+                    section = Some(self.agent.run_section().await);
+                }
                 let branch = batch.branch();
                 if let Err(error) = creds.delete_batch_branch(&batch.slug, &branch).await {
                     eprintln!("could not delete {branch}: {error:#}");
@@ -2511,6 +2588,9 @@ impl BatchLead {
             }
             Err(error) => Err(error),
         };
+        if section.is_none() {
+            section = Some(self.agent.run_section().await);
+        }
         let end = led.unwrap_or_else(|error| {
             if self.cancelled.requested() || self.stopped.requested() {
                 return BatchEnd::default();
@@ -2527,9 +2607,15 @@ impl BatchLead {
         if let Err(error) = merge_queue::end_batch(&self.path, batch, &end) {
             eprintln!("could not update the merge queue: {error:#}");
         }
+        drop(section);
     }
 
-    async fn lead(&self, creds: &GithubCredentials) -> Result<BatchEnd> {
+    /// Leads the batch: `merging` holds this agent busy from its first merge on (#1800).
+    async fn lead(
+        &self,
+        creds: &GithubCredentials,
+        merging: &mut Option<RunSection>,
+    ) -> Result<BatchEnd> {
         let batch = &self.batch;
         let slug = batch.slug.as_str();
         let host = batch
@@ -2567,6 +2653,8 @@ impl BatchLead {
             .map(|member| (member.number, member.head.as_str()))
             .collect();
         let branch = batch.branch();
+        // Building its branch holds this agent busy (#1800); waiting for its CI doesn't.
+        let building = self.agent.run_section().await;
         let build = creds.build_batch(slug, &branch, &base_head, &heads);
         let head = match self.unless_stopped(build).await?? {
             BatchBuild::Built(head) => head,
@@ -2576,6 +2664,7 @@ impl BatchLead {
         if self.keep(Stage::Testing)?.is_err() {
             return Ok(BatchEnd::default());
         }
+        drop(building);
         let since = Instant::now();
         loop {
             let waited = since.elapsed();
@@ -2612,6 +2701,7 @@ impl BatchLead {
                 return Ok(BatchEnd::default());
             }
         }
+        *merging = Some(self.agent.run_section().await);
         if self.keep(Stage::Merging)?.is_err() {
             return Ok(BatchEnd::default());
         }
@@ -2860,7 +2950,9 @@ pub(super) async fn watch_without_peer(
     // The heads whose merge its owner asked the boss to try again: theirs to decide, whatever
     // they change (#1814).
     let mut released: BTreeSet<String> = BTreeSet::new();
-    let (merged, by_boss, creds) = loop {
+    // A merge holds this agent busy from its reserved head on, and once it merged, until the
+    // run has taken the step's result in (#1800).
+    let (merged, by_boss, creds, _merging) = loop {
         let started = SystemTime::now();
         // Its owner asked the boss to try a merge it left to them again (#1132).
         if ctx.pauses.take_merge_retry(&step.id) {
@@ -2900,8 +2992,8 @@ pub(super) async fn watch_without_peer(
             }
         };
         match checked {
-            Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds),
-            Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds),
+            Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds, None),
+            Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds, None),
             Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why, Waiting::Github, false),
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze)) => {
                 // The sign-offs that hold its merge as the run knows them now, not as they
@@ -2932,6 +3024,7 @@ pub(super) async fn watch_without_peer(
                     keep(ctx, &step.id, &sent);
                     waiting(note, Waiting::Person, true);
                 } else {
+                    let merging = agent.run_section().await;
                     sent.merge_attempts.insert(
                         ready.head.clone(),
                         "the boss's previous merge attempt was interrupted; the merge is left to \
@@ -2965,7 +3058,7 @@ pub(super) async fn watch_without_peer(
                         MergeDone::ByOther => Ok(false),
                         MergeDone::Behind { base } => bail!("{base} moved since its CI ran"),
                     }) {
-                        Ok(by_boss) => break (true, by_boss, creds),
+                        Ok(by_boss) => break (true, by_boss, creds, Some(merging)),
                         Err(error) => {
                             let note = format!(
                                 "the boss left the merge to you: {}",

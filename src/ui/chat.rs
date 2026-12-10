@@ -515,7 +515,7 @@ async fn ask_workiq(
     if going_on.is_none() {
         super::chats::check_room(app)?;
     }
-    let work = app.agent.try_work_in_progress().map_err(bad_request)?;
+    let work = super::new_work(&app.agent, crate::agent::WorkKind::ChatQuestion)?;
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = body.target;
     let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), target.clone(), None);
@@ -697,5 +697,231 @@ mod tests {
         let update: Value = serde_json::from_str(update).unwrap();
         assert_eq!(update["id"], 2);
         assert_eq!(update["text"], "two");
+    }
+
+    /// The question [`restart_waiting_on_a_question`] asks, held until its gate opens.
+    const HELD: &str = "When does Osprey launch?";
+
+    /// Answers chat questions here, holding [`HELD`] until its gate opens; notes each it
+    /// starts, and each stopped before it ended.
+    struct Answers {
+        gate: tokio::sync::Semaphore,
+        started: std::sync::Mutex<Vec<String>>,
+        stopped: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Default for Answers {
+        fn default() -> Self {
+            Self {
+                gate: tokio::sync::Semaphore::new(0),
+                started: Default::default(),
+                stopped: Default::default(),
+            }
+        }
+    }
+
+    /// Notes a question in `stopped` when its answer is dropped before it ends.
+    struct NoteStop<'a>(&'a std::sync::Mutex<Vec<String>>, Option<String>);
+
+    impl Drop for NoteStop<'_> {
+        fn drop(&mut self) {
+            if let Some(prompt) = self.1.take() {
+                self.0.lock().unwrap().push(prompt);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Answers {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            task: &crate::llm::LlmTask,
+            _: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            self.started.lock().unwrap().push(task.prompt.clone());
+            let mut stop = NoteStop(&self.stopped, Some(task.prompt.clone()));
+            if task.prompt == HELD {
+                self.gate.acquire().await.unwrap().forget();
+            }
+            stop.1 = None;
+            Ok(crate::llm::Ran::new(format!("echo: {}", task.prompt), None))
+        }
+    }
+
+    /// Asks `prompt` of this agent through Chat: the reply, or the refusal's status and body.
+    async fn ask_here(app: &AppState, prompt: &str) -> Result<Value, (u16, Value)> {
+        let body = json!({
+            "target": "local", "provider": "copilot", "prompt": prompt, "lookup_context": false,
+        });
+        let body = serde_json::from_value(body).unwrap();
+        match ask(State(app.clone()), Ok(Json(body))).await {
+            Ok(reply) => {
+                let body = reply.into_response().into_body();
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                Ok(serde_json::from_slice(&bytes).unwrap())
+            }
+            Err((status, Json(body))) => Err((status.as_u16(), body)),
+        }
+    }
+
+    /// Waits until `ready` holds.
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        let waited = async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), waited)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// Task `id`'s status and output, as Tasks shows it.
+    fn task_of(app: &AppState, id: u64) -> (&'static str, Option<String>) {
+        let tasks = app.tasks.lock().unwrap();
+        let task = tasks.iter().find(|t| t.id == id).unwrap();
+        (task.status, task.output.clone())
+    }
+
+    /// An agent with the web UI that its sign-in service runs, answering chat questions itself
+    /// with `answers` (#1800), its page's state and its profile. It is answering [`HELD`], task
+    /// `id`, when `proofkin --upgrade` asks it to restart, and the restart waits for it, as its
+    /// status says.
+    async fn restart_waiting_on_a_question(
+        root: &std::path::Path,
+        answers: Arc<Answers>,
+    ) -> (crate::agent::Agent, AppState, crate::profile::Profile, u64) {
+        use crate::agent::{Agent, AgentConfig, Network};
+        let profile = crate::profile::Profile::open_in(root, "boss").unwrap();
+        profile.save().unwrap();
+        let service = json!({ "args": [], "working_dir": root });
+        std::fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.upgrade_profile = Some(profile.clone());
+        config.service = true;
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = super::super::UiInfo {
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: false,
+            access: crate::llm::Access::ReadOnly,
+            workspace: root.to_path_buf(),
+            providers: vec![Provider::Copilot],
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let server = super::super::start(
+            agent.clone(),
+            events,
+            info,
+            Some(answers.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = server.shared.clone();
+        let asked = ask_here(&app, HELD).await.expect("the question is asked");
+        let id = asked["id"].as_u64().unwrap();
+        until("the question is being answered", || {
+            !answers.started.lock().unwrap().is_empty()
+        })
+        .await;
+
+        // This is the version request that --upgrade writes after replacing the executable.
+        std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+        until("the status says the agent will restart", || {
+            !app.me_json()["restart"].is_null()
+        })
+        .await;
+        assert_eq!(
+            app.me_json()["restart"]["text"],
+            "Will restart to v999.0.0 when idle; waiting for 1 chat question"
+        );
+        assert!(!agent.restarting(), "it waits for the question");
+        assert!(
+            profile.dir.join("service-restart").exists(),
+            "not taken yet"
+        );
+        (agent, app, profile, id)
+    }
+
+    /// Issue #1800: a restart its owner asked for (`proofkin --upgrade`'s request to the
+    /// agent's sign-in service) waits while a chat question runs, and the agent's status says
+    /// so; once the question is answered, the agent restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requested_restart_waits_for_a_running_chat_question_then_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Answers::default());
+        let (agent, app, profile, id) =
+            restart_waiting_on_a_question(root.path(), answers.clone()).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!agent.restarting(), "it still waits for the question");
+
+        answers.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(20), agent.wait_restarting())
+            .await
+            .expect("the agent restarts once the question is answered");
+        assert_eq!(task_of(&app, id), ("done", Some(format!("echo: {HELD}"))));
+        assert!(
+            !profile.dir.join("service-restart").exists(),
+            "the request was taken"
+        );
+        assert!(
+            answers.stopped.lock().unwrap().is_empty(),
+            "nothing cut short"
+        );
+        agent.shutdown().await;
+    }
+
+    /// Issue #1800: while a restart its owner asked for waits, a chat question asked is refused
+    /// at once, with an answer the page tells apart from a failure (503, `restarting`) that says
+    /// the agent restarts in a moment and to ask again after. It isn't taken, to be cancelled by
+    /// the restart later: no task, no model run. The question that was running is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_question_asked_while_a_restart_waits_is_refused_at_once_not_cancelled_later() {
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Answers::default());
+        let (agent, app, _profile, id) =
+            restart_waiting_on_a_question(root.path(), answers.clone()).await;
+
+        let (status, refused) = ask_here(&app, "Is it Tuesday?").await.unwrap_err();
+        assert_eq!(status, 503, "{refused}");
+        assert_eq!(refused["restarting"], true, "{refused}");
+        assert_eq!(
+            refused["error"],
+            "This agent is restarting in a moment to finish its upgrade. Ask again once it's back."
+        );
+        let tasks = || {
+            app.tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tasks(), [id], "the refused question is no task");
+
+        answers.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(20), agent.wait_restarting())
+            .await
+            .expect("the agent restarts once the question that ran is answered");
+        assert_eq!(task_of(&app, id).0, "done");
+        assert_eq!(tasks(), [id], "nothing of the refused question");
+        assert_eq!(
+            *answers.started.lock().unwrap(),
+            [HELD],
+            "it was never asked"
+        );
+        assert!(
+            answers.stopped.lock().unwrap().is_empty(),
+            "nothing cut short"
+        );
+        agent.shutdown().await;
     }
 }

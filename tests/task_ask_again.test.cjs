@@ -158,6 +158,24 @@ async function cardCases() {
   assert.ok(!button(6).disabled);
   assert.equal(document.activeElement, button(6));
   assert.equal(sandbox.state.tasks.find((t) => t.id === 6).asked_again, undefined);
+
+  // The agent turns it away because it restarts in a moment to finish its upgrade (#1800): its
+  // words show on the card as a notice to ask again once it's back, not as a failure, and Ask
+  // again stays.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+  answer = () => ({ status: 503, body: { error: restarting, restarting: true } });
+  await fire(button(6), "click");
+  const notice = card(6).querySelector(".form-error .restarting-notice");
+  assert.ok(notice, "a notice, not an error");
+  assert.equal(text(notice), restarting);
+  assert.equal(text(button(6)), "Ask again");
+  assert.ok(!button(6).disabled);
+  assert.equal(document.activeElement, button(6));
+  // A refusal for another reason is an error again.
+  answer = () => ({ status: 503, body: { error: refusal } });
+  await fire(button(6), "click");
+  assert.equal(card(6).querySelector(".restarting-notice"), null);
+  assert.equal(text(card(6).querySelector(".form-error")), refusal);
 }
 
 (async () => {

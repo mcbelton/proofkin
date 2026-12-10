@@ -662,6 +662,10 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             let advertised = profile.peer_pause_reports()?;
             let trust = profile.trust()?;
             let owners = proofkin::trust::Own::of(&profile);
+            // What a restart its owner asked for waits for, while its agent runs (#1800).
+            if let Some(wait) = proofkin::agent::RestartWait::read(&profile) {
+                println!("profile '{}': {}", profile.name, wait.text());
+            }
             if trust.peers.is_empty() {
                 println!("profile '{}' has no allowlisted peers", profile.name);
             }

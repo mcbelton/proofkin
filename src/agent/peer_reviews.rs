@@ -24,6 +24,59 @@ pub(super) struct ReviewWait {
     pub reply: oneshot::Sender<ReviewAnswer>,
 }
 
+/// What a review this agent runs for a peer reviews: the peer that asks, the pull request
+/// (`host/owner/repo` in lower case, and its number) and its head.
+pub(super) type ReviewKey = (EndpointId, String, u64, String);
+
+/// A review this agent runs, or posted, for a peer (see [`Inner::review_for`]).
+pub(super) enum Reviewed {
+    /// Running: the asks for the same review that wait for its answer too.
+    Running(Vec<oneshot::Sender<ReviewAnswer>>),
+    /// Posted, when, with its answer.
+    Posted(tokio::time::Instant, ReviewAnswer),
+}
+
+/// A review [`Inner::review_for`] runs, until it ends: then the asks that wait for it get its
+/// answer, and one it posted is kept. Dropped before it ends, it is forgotten.
+struct Running<'a> {
+    inner: &'a Inner,
+    key: Option<ReviewKey>,
+}
+
+impl Running<'_> {
+    fn end(mut self, answer: &ReviewAnswer) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut reviewed = self.inner.reviewed.lock().unwrap();
+        if let Some(Reviewed::Running(waiting)) = reviewed.remove(&key) {
+            for wait in waiting {
+                let _ = wait.send(answer.clone());
+            }
+        }
+        let posted = matches!(
+            answer.outcome,
+            ReviewOutcome::Commented
+                | ReviewOutcome::ChangesRequested
+                | ReviewOutcome::CopilotRequested
+        );
+        if posted {
+            reviewed.insert(
+                key,
+                Reviewed::Posted(tokio::time::Instant::now(), answer.clone()),
+            );
+        }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.inner.reviewed.lock().unwrap().remove(&key);
+        }
+    }
+}
+
 /// What a peer announces it reviews, without what isn't plain, bounded words.
 pub(super) fn clean_reviews(reviews: Vec<ReviewerInfo>) -> Vec<ReviewerInfo> {
     reviews
@@ -101,12 +154,56 @@ impl Inner {
     }
 
     /// Reviews `ask`'s pull request for `peer`, if this agent's owner opted in for it: the
-    /// answer to send back. The feed and the audit log record it.
+    /// answer to send back. The feed and the audit log record it. The same head asked for again
+    /// by `peer`, as by a boss back from a restart that lost the answer (#1800), gets the
+    /// review this agent runs or posted for it, not a second one: while it is kept, as long as
+    /// a plan step's result (see [`super::AgentConfig::step_retention`]). One that failed or
+    /// was refused is tried again.
     pub(super) async fn review_for(
         self: Arc<Self>,
         peer: EndpointId,
         ask: ReviewAsk,
     ) -> ReviewAnswer {
+        let Some(head) = ask.head.clone() else {
+            return self.clone().review_now(peer, ask).await;
+        };
+        let pull = format!("{}/{}", ask.host, ask.repo).to_ascii_lowercase();
+        let key = (peer, pull, ask.number, head);
+        let joined = {
+            let mut reviewed = self.reviewed.lock().unwrap();
+            reviewed.retain(|_, review| match review {
+                Reviewed::Running(_) => true,
+                Reviewed::Posted(at, _) => at.elapsed() < self.step_retention,
+            });
+            match reviewed.get_mut(&key) {
+                Some(Reviewed::Posted(_, answer)) => return answer.clone(),
+                Some(Reviewed::Running(waiting)) => {
+                    let (reply, answer) = oneshot::channel();
+                    waiting.push(reply);
+                    Some(answer)
+                }
+                None => {
+                    reviewed.insert(key.clone(), Reviewed::Running(Vec::new()));
+                    None
+                }
+            }
+        };
+        if let Some(answer) = joined {
+            return answer.await.unwrap_or_else(|_| {
+                ReviewAnswer::refused("the review it joined stopped before it ended")
+            });
+        }
+        let running = Running {
+            inner: &self,
+            key: Some(key),
+        };
+        let answer = self.clone().review_now(peer, ask).await;
+        running.end(&answer);
+        answer
+    }
+
+    /// [`Inner::review_for`], a new review.
+    async fn review_now(self: Arc<Self>, peer: EndpointId, ask: ReviewAsk) -> ReviewAnswer {
         let name = self.peer_name(&peer);
         let requester = name.clone().unwrap_or_else(|| peer.fmt_short().to_string());
         let checked = match self.account_hold(&peer) {
@@ -281,5 +378,135 @@ impl Agent {
                 (!infos.is_empty()).then_some((id, name, infos))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use iroh::SecretKey;
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::agent::{AgentConfig, Network};
+    use crate::llm::Access;
+    use crate::pulls::peer_review::{PeerReviewer, ResolvedOffer};
+    use crate::shares::ShareStore;
+    use crate::trust::TrustedPeer;
+
+    /// Ada's reviews with her GitHub account, each posted once its gate opens; how many she
+    /// started.
+    struct Gated {
+        gate: Semaphore,
+        started: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl PeerReviewer for Gated {
+        fn account(&self) -> Option<(String, String)> {
+            Some(("github.com".into(), "ada-bot".into()))
+        }
+
+        async fn review(&self, _: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+            *self.started.lock().unwrap() += 1;
+            self.gate.acquire().await.unwrap().forget();
+            ReviewAnswer {
+                outcome: ReviewOutcome::Commented,
+                url: Some(format!("{}#pullrequestreview-{}", ask.url, ask.round)),
+                findings: 2,
+                head: ask.head.clone(),
+                login: Some("ada-bot".into()),
+                ..ReviewAnswer::default()
+            }
+        }
+    }
+
+    /// Boss's ask to review acme/app#7 at `head`, in round `round`.
+    fn ask(head: &str, round: u32) -> ReviewAsk {
+        ReviewAsk {
+            url: "https://github.com/acme/app/pull/7".into(),
+            host: "github.com".into(),
+            repo: "acme/app".into(),
+            number: 7,
+            base: "main".into(),
+            head: Some(head.into()),
+            paths: Vec::new(),
+            owners: Vec::new(),
+            evidence: None,
+            deadline_ms: now_ms() + 600_000,
+            round,
+        }
+    }
+
+    /// Issue #1800: a boss back from a restart asks its peers again for the reviews it asked
+    /// before, whose answers the restart lost. The same head asked again gets the review that
+    /// runs, or that was posted, not a second review on GitHub; a new head gets its own.
+    #[tokio::test]
+    async fn a_review_asked_again_for_the_same_head_gets_the_one_running_or_posted_not_a_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = AgentConfig::new("ada", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust.allow(TrustedPeer {
+            name: "boss".into(),
+            id: boss,
+            addrs: Default::default(),
+            can_delegate: true,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 10,
+            access: Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        });
+        let mut shares = ShareStore::with_data(dir.path().join("data"));
+        shares
+            .set_reviews("acme/app", true, &["boss".to_owned()], None, None)
+            .unwrap();
+        config.shares = shares;
+        let reviewer = Arc::new(Gated {
+            gate: Semaphore::new(0),
+            started: Mutex::new(0),
+        });
+        config.reviewer = Some(reviewer.clone());
+        let (ada, _events) = Agent::bind(config).await.unwrap();
+        let started = || *reviewer.started.lock().unwrap();
+        let review = |ask: ReviewAsk| tokio::spawn(ada.inner.clone().review_for(boss, ask));
+
+        let first = review(ask("abc123", 0));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while started() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ada reviews");
+        // Asked again while it runs, as after the boss's restart: a new request, counting its
+        // rounds again.
+        let again = review(ask("abc123", 2));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(started(), 1, "the review that runs is joined");
+        reviewer.gate.add_permits(1);
+        let (first, again) = (first.await.unwrap(), again.await.unwrap());
+        assert_eq!(first.outcome, ReviewOutcome::Commented, "{first:?}");
+        assert_eq!(again, first);
+        // Asked again once posted: the same review.
+        let later = review(ask("abc123", 0)).await.unwrap();
+        assert_eq!(later, first);
+        assert_eq!(started(), 1, "no second review of the same head");
+
+        // A new head is reviewed again.
+        reviewer.gate.add_permits(1);
+        let moved = review(ask("def456", 1)).await.unwrap();
+        assert_eq!(moved.head.as_deref(), Some("def456"));
+        assert_eq!(started(), 2);
+        ada.shutdown().await;
     }
 }

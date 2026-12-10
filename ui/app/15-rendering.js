@@ -76,6 +76,16 @@ function renderMe() {
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
     }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
+  // A restart its owner asked for (`proofkin --upgrade`) that waits for it to be idle (#1800).
+  // The banner stays while the agent restarts: the state read once it is back clears it.
+  if (me.restart) fact("Restart", el("span", { text: me.restart.text }));
+  const restartBanner = $("#restart-banner");
+  if (restartBanner) {
+    restartBanner.hidden = !me.restart;
+    const message = $("#restart-message");
+    const said = me.restart?.text ?? "";
+    if (message.textContent !== said) message.textContent = said;
+  }
   const model = list("#facts-models");
   const shared = list("#facts-shares");
   if (me.providers.length) {
@@ -1618,8 +1628,8 @@ async function submitChecksRun(e) {
     if (dialog.open) dialog.close();
     toast(`${peerShown(peer.name)} is running ${checks.join(", ")}: task #${task.id} shows their output`);
   } catch (err) {
-    if (dialog.open) error.textContent = err.message;
-    else toast(err.message, "error");
+    if (dialog.open) showRequestError(error, err);
+    else toast(err.message, isRestarting(err) ? "" : "error");
   } finally {
     button.disabled = false;
     button.textContent = "Run checks";

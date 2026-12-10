@@ -628,6 +628,20 @@ const planDesigner = (() => {
     control.focus();
   }
 
+  /// Whether `err` is the agent's refusal of a model's draft or suggestions while it restarts
+  /// in a moment to finish its upgrade (503, `restarting`, #1800): a notice to ask again once it
+  /// is back, not a failure, and nothing wrong with what was typed.
+  function restarting(err) {
+    return err?.status === 503 && err.body?.restarting === true;
+  }
+
+  /// Shows request error `err` on the form: a restart's refusal as a notice (see restarting),
+  /// else as formError does, on `control`.
+  function requestError(parts, err, control) {
+    if (restarting(err)) parts.error.replaceChildren(html("span", { class: "restarting-notice", text: err.message }));
+    else formError(parts, err.message, control);
+  }
+
   /// Describe a workflow: what the owner says, a model drafts as a plan (opts.describe), which
   /// replaces this one on the graph, undoably.
   function describeForm(d) {
@@ -651,7 +665,7 @@ const planDesigner = (() => {
       try {
         drafted = await busy(p.go, "Drafting…", () => d.opts.describe(words));
       } catch (err) {
-        if (d.flow === "describe") formError(p, err.message, goal);
+        if (d.flow === "describe") requestError(p, err, goal);
         return;
       }
       if (d.flow !== "describe") return;
@@ -685,7 +699,7 @@ const planDesigner = (() => {
       try {
         got = await busy(p.go, "Suggesting…", () => d.opts.improve(text));
       } catch (err) {
-        if (d.flow === "improve") formError(p, err.message);
+        if (d.flow === "improve") requestError(p, err);
         return;
       }
       if (d.flow !== "improve") return;

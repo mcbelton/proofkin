@@ -217,6 +217,16 @@ pub(crate) fn restart_requested(profile: &Profile, supervised: bool) -> Result<b
     Ok(restart_path(profile).try_exists()? && (supervised || is_supervising(profile)?))
 }
 
+/// The release a restart request asks for, as written, if one waits (see [`request_restart`]).
+pub(crate) fn requested_restart(profile: &Profile) -> Result<Option<String>> {
+    let path = restart_path(profile);
+    match fs::read_to_string(&path) {
+        Ok(requested) => Ok(Some(requested)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 pub(crate) fn take_restart_request(profile: &Profile, current: &str) -> Result<bool> {
     let path = restart_path(profile);
     let _lock = FileLock::acquire(&settings_path(profile))?;

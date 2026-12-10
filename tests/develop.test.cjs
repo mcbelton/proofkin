@@ -474,6 +474,28 @@ async function approvalCases() {
   assert.equal(link.getAttribute("aria-label"), "Issue #812, Add X, on GitHub (opens a new tab)");
   assert.equal(chip.querySelector(".badge").textContent, "open");
   assert.equal(feed.querySelectorAll(".develop-tools summary").at(-1).textContent, "What was done");
+
+  // Approved while the agent waits to restart (#1800): the lead's next turn is turned away, and
+  // that shows as a notice in the agent's words, not as a failure.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+  const third = { ...request, id: "r3" };
+  const asked3 = lead("Filing another.", 340, { approval: third });
+  const base3 = D.developState.open.messages;
+  D.developShow(view({ mode: "ask_first", messages: [...base3, asked3], waiting: third }));
+  routes = {
+    "POST /api/develop/approvals/r3": () => ({ body: {
+      outcome: "approved", next_turn: restarting, restarting: true,
+      session: view({ mode: "ask_first", messages: [...base3, { ...asked3, approval: { ...third, state: "approved", decided_ms: 350 } }, owner("I approved your request.", 350, { answers: "r3" })] }),
+    } }),
+    "GET /api/tracker/issues/812?repo=acme%2Fapi": () => ({ body: { repo: "acme/api", issue: { number: 812, open: true } } }),
+  };
+  await fire(button(cards().at(-1), "Approve"), "click");
+  assert.equal(cards().at(-1).querySelector("h3").textContent, "Approved: File an issue");
+  const notice = $("#develop-error").querySelector(".restarting-notice");
+  assert.ok(notice, "a notice, not an error");
+  assert.equal(notice.textContent, `The lead couldn't answer yet: ${restarting}`);
+  await tick();
+  D.developShow(view({ mode: "ask_first", messages: base3 }));
 }
 
 async function planCases() {

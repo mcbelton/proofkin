@@ -1211,7 +1211,18 @@ async fn run_connection(
                 } => {
                     let task = *task;
                     let key = (peer_id, task_id);
-                    let Ok(work) = inner.upgrades.work.clone().try_read_owned() else {
+                    // While a restart its owner asked for waits, no new task starts (#1800): one
+                    // already served is sent again only on a new connection, and is answered.
+                    let known = {
+                        let served = inner.served.lock().unwrap();
+                        served.running.contains_key(&key) || served.recent.contains_key(&key)
+                    };
+                    let work = if inner.upgrades.holds_new_work_off() && !known {
+                        None
+                    } else {
+                        inner.upgrades.try_work(Some(peer_upgrade::WorkKind::PeerTask))
+                    };
+                    let Some(work) = work else {
                         // A machine stop: a plan step waits for this agent to come back (#1264).
                         let _ = tx.send(Message::TaskResult {
                             task_id,
@@ -1296,6 +1307,13 @@ async fn run_connection(
                     prototype,
                     changes,
                 } => {
+                    // One it answered already, asked for again by its requester back from a
+                    // restart, gets the same answer: one the requester lost, or missed while it
+                    // was away, isn't asked of this agent's user a second time (#1800).
+                    if let Some(answer) = inner.kept_answer(&peer_id, task_id) {
+                        let _ = tx.send(answer);
+                        continue;
+                    }
                     if preview.is_empty() {
                         preview = prototype
                             .into_iter()

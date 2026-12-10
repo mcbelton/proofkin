@@ -385,9 +385,10 @@ pub(super) async fn unless_moved(
 
 /// The work of `step`, sent before this agent restarted, waited for again (see
 /// [`Resume`]): who it went to, and its result to come. It is left running if this
-/// agent stops again. A pull request step's (`pull`: the run's pauses, and the stop that
-/// hands on a round in progress) goes as [`pausing_rounds`] says. Its task's peer tells
-/// `clock` when the task runs there (see [`StepClock::at_member`]).
+/// agent stops again, and a task doesn't keep this agent from restarting while it waits. A
+/// pull request step's (`pull`: the run's pauses, and the stop that hands on a round in
+/// progress) goes as [`pausing_rounds`] says. Its task's peer tells `clock` when the task runs
+/// there (see [`StepClock::at_member`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
@@ -408,6 +409,8 @@ pub(super) fn rejoin(
     let work: Work = match (sent.work, peer) {
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
+            // It doesn't keep this agent from restarting again while it waits (#1800).
+            agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
             let report = clock.clone().reporting(report);
             match pull {

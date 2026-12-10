@@ -267,6 +267,8 @@ pub(super) async fn draft_plan_route(
         serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
     let by = factory::owner(&s);
+    // The draft holds this agent busy until it is written (#1800).
+    let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     // What the owner attached in the Plan box, read here before the model is asked (#1840).
     let attached = super::tasks::gather(&s, std::mem::take(&mut ask.attachments)).await?;
     draft_plan_attached(&s, ask, &by, false, attached)
@@ -391,6 +393,7 @@ pub(super) async fn improve_plan(
     let ask: plan_improve::Ask =
         serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     let profile = s.profile_now();
     let provider = plan_draft::provider_for(&profile, ask.provider).map_err(|e| {
         (

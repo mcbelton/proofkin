@@ -394,7 +394,8 @@ pub(super) fn proposes(message: &Message) -> Option<u64> {
 
 /// Has this agent's model propose, in the background, the next steps the answer to task
 /// `task` in conversation `id` points to: only with Work IQ signed in (without it, nothing
-/// changes) and a model on this agent.
+/// changes) and a model on this agent, and not while a restart its owner asked for waits
+/// (#1800).
 pub(super) fn propose_after(s: &AppState, id: &str, task: u64) {
     if s.executor.is_none() || s.profile_now().workiq_account().is_err() {
         return;
@@ -504,7 +505,8 @@ async fn propose_turn(s: &AppState, id: &str, task: u64, turn: &Turn, others: bo
     let Some((provider, model)) = proposer(s, &executor.providers(), task) else {
         return;
     };
-    let Ok(_work) = s.agent.try_work_in_progress() else {
+    // New work: while a restart its owner asked for waits, none is proposed (#1800).
+    let Ok(_work) = s.agent.try_new_work(crate::agent::WorkKind::ChatQuestion) else {
         return;
     };
     let _label = s
