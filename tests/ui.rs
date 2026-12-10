@@ -17917,7 +17917,7 @@ fn the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_rese
 /// On ui/index.html's own layout: the kept layout comes back; each pane and card has a button
 /// with aria-expanded, aria-controls and a name, and the borders are separators with their
 /// size; clicks, arrow keys, drags and the narrow screen's tabs change, show and keep the
-/// layout; Skip to message box shows it; Reset layout clears what was kept.
+/// layout; Skip to composer shows it; Reset layout clears what was kept.
 #[test]
 fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");

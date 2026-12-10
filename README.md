@@ -8461,10 +8461,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
   heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
   move onto a line under its heading, aligned to the right, instead of running over it; a
-  button's label never breaks. Under the feed, **Message box** hides the message box
-  so the feed grows, and the border above it resizes the split between the feed and the
-  message box the same way. The layout is kept in this browser; **Reset layout** in the
-  header returns every pane, card and the message box to the default. On phones the panes
+  button's label never breaks. Under the feed, **Composer** hides the composer (where
+  you write for **Chat**, **Run task**, **Plan** and **Develop**) so the feed grows, and the
+  border above it resizes the split between the feed and the composer the same way. The
+  layout is kept in this browser; **Reset layout** in the header returns every pane, card
+  and the composer to the default. On phones the panes
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
@@ -8472,7 +8473,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-  message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
+    composer and the tasks. Its sections are **This agent** (name and identity, the ticket,
   pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks

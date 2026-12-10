@@ -234,7 +234,7 @@ function applyLayout() {
   const composerToggle = $("#composer-toggle");
   composerToggle?.setAttribute("aria-expanded", String(!composer.collapsed));
   composerToggle?.setAttribute("title", composer.collapsed
-    ? "Show the message box" : "Hide the message box so the feed takes its room");
+    ? "Show the composer" : "Hide the composer so the feed takes its room");
   for (const split of LAYOUT_SPLITS) {
     const handle = document.getElementById(split.id);
     if (!handle) continue;
@@ -373,9 +373,9 @@ function initLayout(storage) {
   layoutTabs();
   $("#layout-reset")?.addEventListener("click", () => {
     setLayout(layoutReset(storage), false);
-    if (typeof toast === "function") toast("Layout reset: every pane, card and the message box are back to their defaults");
+    if (typeof toast === "function") toast("Layout reset: every pane, card and the composer are back to their defaults");
   });
-  // Skip to message box: the message box shows first, in the conversation's tab.
+  // Skip to composer: the composer shows first, in the conversation's tab.
   $(".skip-link")?.addEventListener("click", () => {
     if (paneLayout.composer.collapsed) setLayout(layoutToggleComposer(paneLayout));
     if (paneLayout.tab !== "main") setLayout(layoutTab(paneLayout, "main"));
