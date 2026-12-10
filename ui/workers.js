@@ -210,7 +210,7 @@ function renderWorkerProviders() {
   const preferred = accounts.find((a) => a.active && a.host === "github.com") ?? accounts.find((a) => a.active) ?? accounts[0];
   const pick = el("select", { id: "worker-gh", "aria-label": "GitHub account for Copilot" },
     ...accounts.map((a) => el("option", { value: `${a.login}@${a.host}`, selected: a === preferred || undefined, text: `${a.login}@${a.host}` })));
-  const button = el("button", { type: "button", class: "btn small", onclick: (e) => signInCopilot(pick, e.currentTarget) }, "Sign in to Copilot");
+  const button = el("button", { "data-icon": "sign-in", type: "button", class: "btn small", onclick: (e) => signInCopilot(pick, e.currentTarget) }, "Sign in to Copilot");
   box.append(el("div", { class: "worker-signin" },
     el("span", { class: "small", text: `Sign ${workerState.profile} in to Copilot with an account of the GitHub CLI:` }),
     el("div", { class: "worker-signin-row" }, pick, button)), terminal);

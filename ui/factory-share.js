@@ -44,7 +44,7 @@ function factoryWatchForm(agent, w) {
   const failAfter = el("input", { type: "number", min: "1", max: "10", step: "1", inputmode: "numeric", class: "factory-number", value: String(w?.fail_after ?? 2) });
   const error = el("p", { class: "form-error", role: "alert" });
   const save = el("button", { type: "submit", class: "btn primary", id: "factory-watch-btn" }, !w ? "Watch it" : w.enabled ? "Save" : "Resume");
-  const pause = w?.enabled ? el("button", { type: "button", class: "btn", id: "factory-watch-pause" }, "Pause") : null;
+  const pause = w?.enabled ? el("button", { "data-icon": "pause", type: "button", class: "btn", id: "factory-watch-pause" }, "Pause") : null;
   const form = el("form", { class: "factory-inline", novalidate: true },
     el("h3", { text: "Drift watch" }),
     el("div", { class: "factory-grid" },

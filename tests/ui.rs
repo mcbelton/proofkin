@@ -3848,7 +3848,10 @@ async fn the_page_and_its_assets_match_the_agents_version() {
     assert!(page.body.contains(&meta));
     assert!(page.body.contains(r#"id="update-banner" hidden>"#));
     assert!(page.body.contains(r#"id="update-message" role="status">"#));
-    assert!(page.body.contains(r#"id="update-reload">Reload</button>"#));
+    assert!(
+        page.body
+            .contains(r#"id="update-reload" data-icon="refresh">Reload</button>"#)
+    );
     let app = format!("/app.js?v={version}");
     let script_tag = format!(r#"<script src="{app}" defer>"#);
     assert!(page.body.contains(&script_tag));
@@ -16771,6 +16774,26 @@ fn avatars_are_unique_per_key_and_shaped_by_kind() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Buttons that do a common action show its icon (#1874): every data-icon the web UI uses names
+/// an icon ui/app.css draws as a 24 × 24 SVG mask in the text's color, every icon is used, the
+/// header's, the Documents dialog's and every dialog's Close carry theirs, and Cancel, OK, Done
+/// and Skip have words only (tests/button_icons.test.cjs, run in node).
+#[test]
+fn buttons_with_an_icon_name_one_the_stylesheet_draws() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/button_icons.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the button icon tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Documents view (#1040) lists a shared design package's documents, README first,
 /// and serves them only inside the documents sandbox: an opaque origin (no
 /// allow-same-origin) with no network, under its own content security policy. The page
@@ -17616,7 +17639,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
         r#"<span class="muted small" id="resume-note-hint">Told to the steps done again"#,
         r#"<p class="form-error" id="resume-error" role="alert"></p>"#,
         r#"<button type="button" class="btn" id="resume-cancel">Cancel</button>"#,
-        r#"<button type="submit" class="btn primary" id="resume-submit">Resume run</button>"#,
+        r#"<button type="submit" class="btn primary" id="resume-submit" data-icon="run">Resume run</button>"#,
     ] {
         assert!(dialog.contains(words), "{words}: {dialog}");
     }
@@ -21133,7 +21156,9 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
     let kb = at(r#"<section class="runs-panel" aria-labelledby="kb-h">"#);
     let section = &page[kb..kb + page[kb..].find("</section>").unwrap()];
     assert!(
-        section.contains(r#"id="kb-import-btn">Import from Microsoft 365</button>"#),
+        section.contains(
+            r#"id="kb-import-btn" data-icon="download">Import from Microsoft 365</button>"#
+        ),
         "{section}"
     );
     let start = at(r#"<dialog id="kb-import-dialog""#);
@@ -21149,7 +21174,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
         r#"<p class="small" id="kb-import-result" role="status"></p>"#,
         r#"<p class="form-error" id="kb-import-error" role="alert"></p>"#,
         r#"<button type="button" class="btn" id="kb-import-cancel">Cancel</button>"#,
-        r#"<button type="submit" class="btn primary" id="kb-import-submit">Import topic</button>"#,
+        r#"<button type="submit" class="btn primary" id="kb-import-submit" data-icon="download">Import topic</button>"#,
     ] {
         assert!(dialog.contains(words), "{words}: {dialog}");
     }

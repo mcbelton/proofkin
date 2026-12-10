@@ -751,7 +751,7 @@ function addInviteRow(kind, opener) {
   const row = el("div", { class: "pair-row" },
     el("label", { class: "field" }, el("span", { text: folder ? "Folder name" : "Check name" }), name),
     el("label", { class: "field" }, el("span", { text: folder ? "Repository" : "Command" }), detail),
-    el("button", { type: "button", class: "btn small", "aria-label": `Remove ${kind} entry`, onclick: () => {
+    el("button", { "data-icon": "trash", type: "button", class: "btn small", "aria-label": `Remove ${kind} entry`, onclick: () => {
       row.remove();
       opener.focus();
     } }, "Remove"));

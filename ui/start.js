@@ -186,7 +186,7 @@ function startProviderAction(data) {
       value: `${a.login}@${a.host}`, selected: a === preferred || undefined, text: `${a.login} on ${a.host}`,
     })));
   const error = el("p", { class: "form-error", id: "start-provider-error", role: "alert" });
-  const button = el("button", { type: "button", class: "btn primary", onclick: (e) => startSignInCopilot(pick, e.currentTarget, error) },
+  const button = el("button", { "data-icon": "sign-in", type: "button", class: "btn primary", onclick: (e) => startSignInCopilot(pick, e.currentTarget, error) },
     "Sign in to Copilot");
   return el("div", { class: "start-action" },
     el("label", { for: "start-copilot-account", text: "GitHub account with Copilot" }),
@@ -438,7 +438,7 @@ function startMachineAction(data) {
     type: "button", class: f.here ? "btn" : "btn primary", id: "start-here",
     onclick: (e) => startChooseHere(!f.here, e.currentTarget, error),
   }, f.here ? "Stop running work here" : "Run work on this machine");
-  const invite = el("button", { type: "button", class: "btn", id: "start-invite", onclick: (e) => startInvite(e.currentTarget) },
+  const invite = el("button", { "data-icon": "invite", type: "button", class: "btn", id: "start-invite", onclick: (e) => startInvite(e.currentTarget) },
     "Invite a worker…");
   return el("div", { class: "start-action" },
     el("p", { class: "small" }, el("strong", { text: "This machine: " }), f.limits),
@@ -890,7 +890,7 @@ function startGuideRender(force = false) {
       el("h2", { id: "setup-guide-h", tabindex: "-1", text: `Set up ${cap.name}` }),
       el("div", { class: "setup-guide-actions" },
         el("a", { class: "btn small", id: "setup-guide-back", href: "#start", text: "Back to Get started" }),
-        el("button", { type: "button", class: "btn small", id: "setup-guide-close", onclick: () => startGuideClose() }, "Close"))),
+        el("button", { "data-icon": "close", type: "button", class: "btn small", id: "setup-guide-close", onclick: () => startGuideClose() }, "Close"))),
     el("p", { class: "small", id: "setup-guide-status" },
       ...(now ? [el("strong", { text: now.done ? "Set up: " : "Not set up: " }), ...wholeWords(now.detail)] : ["Reading its settings…"]),
       now && !now.done && now.needs.length ? `; it needs ${startList(now.needs)}` : ""),

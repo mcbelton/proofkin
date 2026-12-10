@@ -575,6 +575,7 @@ function renderProjects() {
         onclick: () => developOnProject(p.name),
       }, "Develop"),
       el("button", {
+        "data-icon": "documents",
         type: "button", class: "btn small", "aria-label": `Documents of project ${p.name}`,
         onclick: (e) => docsView.open({ project: p.name }, e.currentTarget),
       }, "Documents"),
@@ -734,7 +735,7 @@ function approvalChanges(id, details) {
 
 function openApprovalPatch(step, opener) {
   const files = diffFileNodes(diffSections(step.patch));
-  const close = el("button", { type: "button", class: "btn small", onclick: () => dialog.close() }, "Close");
+  const close = el("button", { "data-icon": "close", type: "button", class: "btn small", onclick: () => dialog.close() }, "Close");
   const dialog = el("dialog", { class: "wide", "aria-labelledby": "approval-patch-h" },
     el("div", { class: "dialog-body" },
       el("div", { class: "card-head" },
@@ -819,7 +820,7 @@ function renderApprovals() {
       noteBox,
       error,
       el("div", { class: "approval-actions" },
-        el("button", { type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
+        el("button", { "data-icon": "approve", type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
         a.changes
           ? el("button", {
             type: "button", class: "btn small",
@@ -827,7 +828,7 @@ function renderApprovals() {
             onclick: (e) => answer("changes", e.currentTarget),
           }, "Ask for changes")
           : null,
-        el("button", { type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, pull ? "Decline" : "Reject")));
+        el("button", { "data-icon": "reject", type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, pull ? "Decline" : "Reject")));
   }));
 }
 
