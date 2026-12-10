@@ -79,6 +79,7 @@ mod forecast;
 mod m365;
 pub mod merge_queue;
 mod merges;
+mod os_runs;
 mod parsing;
 mod peer_approvals;
 mod peer_reviews;
@@ -1632,6 +1633,11 @@ pub enum SentWork {
         /// The last request was answered with changes, but a new one wasn't sent yet.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         superseded: bool,
+        /// What the boss's delegated judgment sent earlier sign-offs of the step back for
+        /// (see [`crate::signoff::Review::sent_back`]): kept so that after a restart it still
+        /// leaves the sign-off to its owner when the same thing is missing again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sent_back: Vec<String>,
     },
     /// A `@workiq apply=` step's Microsoft 365 changes, being made: after a restart they
     /// aren't made again (see [`rejoin`]).

@@ -26,12 +26,12 @@ function getStartedNode() {
           grantOpener = e.currentTarget;
         } }, "Add peer")),
       canOwn ? step(3, false, "No teammate yet? Create a digital worker", "An agent of yours, running on your own Copilot sign-in.",
-        el("button", { type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
+        el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: openWorkerDialog }, "New worker")) : null,
       step(canOwn ? 4 : 3, false, "Starting an app? Make its repository", "A new GitHub repository from a starter, with its checks and CI, linked here or on your worker.",
-        el("button", { type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
+        el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: openRepoNewDialog }, "New repository")),
       step(canOwn ? 5 : 4, (state.projects ?? []).length > 0, "An app of several repositories? Make it a project",
         "Its web app, API and infrastructure planned together: each step goes to its repository, and the pull requests merge in order.",
-        el("button", { type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project")),
+        el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: (e) => openProjectDialog(null, e.currentTarget) }, "New project")),
       noCi ? step(canOwn ? 6 : 5, mergesOnChecks, `${noCi.name} has no CI`,
         mergesOnChecks ? "The boss merges its pull requests on this agent's signed checks. Add CI to run them on GitHub too."
           : noCi.pull_requests ? "Its pull requests don't merge by themselves: add a workflow that runs its checks, or let the boss merge them on this agent's signed checks."
@@ -372,6 +372,8 @@ function stepRetryNode(t, choice) {
   return el("div", { class: "task-actions" },
     el("button", {
       type: "button", class: "btn small", disabled: busy, title,
+      // Each asks for its work again (#1874), but addressing review comments, which isn't a retry.
+      "data-icon": reviews ? null : "refresh",
       onclick: () => retryStep(t, choice),
     }, label),
     el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }));
@@ -660,6 +662,7 @@ function taskNode(t, planGoing = false) {
   if (addressNode) node.append(addressNode);
   if (paused && t.plan && !t.for_peer) {
     node.append(el("button", {
+      "data-icon": "run",
       type: "button", class: "btn small", title: "Resume this plan on another peer or squad",
       onclick: (event) => resumeWaitingStep(t, event.currentTarget),
     }, "Resume…"));
@@ -923,6 +926,7 @@ function planNode(planId, steps, plans = null) {
       ...planIssueLinks(steps),
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
       el("button", {
+        "data-icon": "plans",
         type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
         onclick: (e) => openPlanGraph(planId, e.currentTarget),
       }, "View graph"),
@@ -1012,7 +1016,7 @@ function planWaitParts(planId, steps) {
     el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
     `${w.text}.`,
     i === waits.length - 1 ? waitButton(planId, null, {
-      label: "Start without waiting", busy: "Starting…",
+      label: "Start without waiting", busy: "Starting…", icon: "run",
       title: "Start the plan's steps now, without waiting for what it waits for",
     }) : null));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
@@ -1076,11 +1080,11 @@ const waitRequests = new Map();
 
 /** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
  * one, start without waiting. */
-function waitButton(planId, wait, { label, busy, title }) {
+function waitButton(planId, wait, { label, busy, title, icon: iconName = null }) {
   const key = `${planId}:${wait ?? ""}`;
   const going = waitRequests.get(key);
   return el("button", {
-    type: "button", class: "btn small", "data-wait-for": key, title,
+    type: "button", class: "btn small", "data-wait-for": key, title, "data-icon": iconName,
     "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
     disabled: going ? true : undefined,
     onclick: () => setWait(planId, wait, busy),
@@ -1134,6 +1138,8 @@ function pauseButton(planId, step, { pause, label, busy, title, stop = false, me
   return el("button", {
     type: "button", class: "btn small", "data-pause": key, title,
     "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
+    // Pause and Hold pause it, Resume runs it (#1874); Stop keeps its own stop icon.
+    "data-icon": stop ? null : pause ? "pause" : "run",
     disabled: going ? true : undefined,
     onclick: () => setPause(planId, step, { pause, busy, stop, merge, round }),
   }, stop ? icon(ICONS.stop) : null, going ?? label);

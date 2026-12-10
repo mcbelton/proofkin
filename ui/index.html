@@ -82,7 +82,7 @@
       <p class="form-error" id="github-signin-error" role="alert"></p>
       <div class="github-actions">
         <button type="button" class="btn" id="github-signin-cancel" hidden>Cancel</button>
-        <button type="button" class="btn primary" id="github-signin-start">Sign in with GitHub</button>
+        <button type="button" class="btn primary" id="github-signin-start" data-icon="sign-in">Sign in with GitHub</button>
       </div>
     </div>
   </section>
@@ -90,7 +90,7 @@
 
   <div class="update-banner" id="update-banner" hidden>
     <span id="update-message" role="status"></span>
-    <button type="button" class="btn" id="update-reload">Reload</button>
+    <button type="button" class="btn" id="update-reload" data-icon="refresh">Reload</button>
   </div>
   <header class="topbar">
     <div class="brand">
@@ -106,12 +106,12 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
-    <button type="button" class="btn small" id="docs-open" title="Read the Markdown documents and diagrams of a run's result, a shared folder or a linked repository">Documents</button>
-    <a class="btn small" id="start-open" href="#start" title="The steps from a model sign-in to the first plan on your repository" hidden>Get started</a>
+    <button type="button" class="btn small" id="docs-open" title="Read the Markdown documents and diagrams of a run's result, a shared folder or a linked repository" data-icon="documents">Documents</button>
+    <a class="btn small" id="start-open" href="#start" title="The steps from a model sign-in to the first plan on your repository" hidden data-icon="start">Get started</a>
     <a class="btn small settings-link" id="settings-open" href="#settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg>Settings
     </a>
-    <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the composer again at their default sizes">Reset layout</button>
+    <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the composer again at their default sizes" data-icon="reset">Reset layout</button>
     <div class="theme-switch" role="radiogroup" aria-label="Color theme">
       <button type="button" role="radio" data-theme-choice="system" aria-checked="true" title="Follow system theme">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg><span>System</span>
@@ -175,7 +175,7 @@
         <div class="chat-columns">
           <section class="chat-list" id="chat-list" aria-labelledby="chat-list-h" hidden>
             <h2 id="chat-list-h">Conversations</h2>
-            <button type="button" class="btn small primary chat-new" id="chat-new">New conversation</button>
+            <button type="button" class="btn small primary chat-new" id="chat-new" data-icon="add">New conversation</button>
             <form class="chat-search" id="chat-search-form" role="search">
               <label for="chat-search">Search conversations</label>
               <input id="chat-search" type="search" maxlength="200" placeholder="e.g. launch plan…" autocomplete="off" aria-describedby="chat-search-hint">
@@ -204,7 +204,7 @@
         <div class="develop-columns">
           <section class="develop-list" id="develop-list" aria-labelledby="develop-list-h">
             <h2 id="develop-list-h">Lead sessions</h2>
-            <button type="button" class="btn small primary develop-new" id="develop-new">New session</button>
+            <button type="button" class="btn small primary develop-new" id="develop-new" data-icon="add">New session</button>
             <form class="develop-search" id="develop-search-form" role="search">
               <label for="develop-search">Search sessions</label>
               <input id="develop-search" type="search" maxlength="200" placeholder="e.g. parser tabs…" autocomplete="off" aria-describedby="develop-search-hint">
@@ -289,15 +289,15 @@
           </div>
           <div class="task-opts" id="playbook-opts" hidden>
             <button type="button" class="btn small" id="playbook-pick" aria-haspopup="dialog"
-                    title="Ready-made plans for the lifecycle: see what each does, then fill in who and where">Start from a playbook…</button>
+                    title="Ready-made plans for the lifecycle: see what each does, then fill in who and where" data-icon="book">Start from a playbook…</button>
             <button type="button" class="btn small" id="plan-draft-open" aria-haspopup="dialog"
-                    title="Say what the plan should do, or name an issue: your profile's model writes the plan, for you to review and run">Draft with a model…</button>
+                    title="Say what the plan should do, or name an issue: your profile's model writes the plan, for you to review and run" data-icon="sparkle">Draft with a model…</button>
             <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
-                    title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text">From an issue…</button>
+                    title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text" data-icon="issue">From an issue…</button>
             <button type="button" class="btn small" id="plan-expand"
-                    title="Edit the plan in a large editor, with peers, folders, skills and checks to insert">Open editor</button>
+                    title="Edit the plan in a large editor, with peers, folders, skills and checks to insert" data-icon="edit">Open editor</button>
             <button type="button" class="btn small" id="schedule-open"
-                    title="Run this plan on its own at set times (e.g. weekdays 09:00)">Schedule…</button>
+                    title="Run this plan on its own at set times (e.g. weekdays 09:00)" data-icon="schedule">Schedule…</button>
           </div>
         </div>
         <section id="develop-pane" class="develop-pane" aria-labelledby="develop-h" hidden>
@@ -326,7 +326,8 @@
                 </div>
                 <div class="develop-field">
                   <label for="develop-where">Runs on</label>
-                  <select id="develop-where"><option value="local">This agent</option></select>
+                  <select id="develop-where" aria-describedby="develop-where-why"><option value="local">This agent</option></select>
+                  <p class="muted small" id="develop-where-why" hidden></p>
                 </div>
                 <div class="develop-field">
                   <label for="develop-model">Model</label>
@@ -360,7 +361,7 @@
           </div>
           <fieldset class="develop-group develop-follow" id="develop-follow" hidden>
             <legend>Follow-through</legend>
-            <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint">Pause follow-through</button>
+            <button type="button" class="btn small" id="develop-follow-toggle" aria-describedby="develop-follow-hint" data-icon="pause">Pause follow-through</button>
             <p class="muted small" id="develop-follow-now" aria-live="polite"></p>
           </fieldset>
           <div class="develop-made" id="develop-made" hidden>
@@ -372,7 +373,7 @@
               <span class="spinner" id="develop-turn-spinner" aria-hidden="true" hidden></span>
               <span id="develop-turn-status" role="status"></span>
               <span class="muted small" id="develop-turn-since"></span>
-              <button type="button" class="btn small" id="develop-cancel" hidden>Cancel turn</button>
+              <button type="button" class="btn small" id="develop-cancel" hidden data-icon="stop">Cancel turn</button>
             </p>
             <div id="develop-turn-activity"></div>
           </div>
@@ -390,7 +391,7 @@
           </select>
           <fieldset id="chat-recipients" hidden>
             <legend>Private recipients</legend>
-            <button type="button" class="btn small" id="chat-select-all">Select All</button>
+            <button type="button" class="btn small" id="chat-select-all" data-icon="select">Select All</button>
             <p class="muted small">Select All selects the peers connected now that support private chat.</p>
             <div class="mcp-options" id="chat-recipient-options"></div>
           </fieldset>
@@ -496,7 +497,7 @@
         <div class="card-head panel-head">
           <h2 id="ideas-h">From an idea</h2>
           <span class="head-actions">
-            <button type="button" class="btn small" id="idea-new-btn">New from an idea…</button>
+            <button type="button" class="btn small" id="idea-new-btn" data-icon="idea">New from an idea…</button>
             <span class="count" id="ideas-count"></span>
           </span>
         </div>
@@ -507,18 +508,18 @@
         <div class="card-head panel-head">
           <h2 id="tasks-h" tabindex="-1">Tasks</h2>
           <span class="head-actions">
-            <button type="button" class="btn small" id="plans-btn" title="Every plan running, waiting or paused here, and each that ended in the last day, as one graph">Plans</button>
+            <button type="button" class="btn small" id="plans-btn" title="Every plan running, waiting or paused here, and each that ended in the last day, as one graph" data-icon="plans">Plans</button>
             <span class="muted small" id="task-failed-count" hidden></span>
-            <button type="button" class="btn small" id="select-failed-head-btn" hidden>Select failed</button>
-            <button type="button" class="btn small" id="clear-tasks-btn" aria-describedby="clear-tasks-why">Clear finished</button>
+            <button type="button" class="btn small" id="select-failed-head-btn" hidden data-icon="select">Select failed</button>
+            <button type="button" class="btn small" id="clear-tasks-btn" aria-describedby="clear-tasks-why" data-icon="trash">Clear finished</button>
             <span class="visually-hidden" id="clear-tasks-why"></span>
             <span class="count" id="task-count"></span>
           </span>
         </div>
         <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
-          <button type="button" class="btn small" id="select-failed-btn">Select failed</button>
-          <button type="button" class="btn small" id="select-finished-btn">Select all finished</button>
-          <button type="button" class="btn small danger" id="clear-selected-btn">Clear selected</button>
+          <button type="button" class="btn small" id="select-failed-btn" data-icon="select">Select failed</button>
+          <button type="button" class="btn small" id="select-finished-btn" data-icon="select">Select all finished</button>
+          <button type="button" class="btn small danger" id="clear-selected-btn" data-icon="trash">Clear selected</button>
           <p class="form-error" id="task-clear-error" role="alert"></p>
           <p class="muted small" id="task-clear-kept" hidden></p>
         </div>
@@ -541,7 +542,7 @@
         <div class="card-head panel-head">
           <h2 id="kb-h">Knowledge</h2>
           <span class="head-actions">
-            <button type="button" class="btn small" id="kb-import-btn">Import from Microsoft 365</button>
+            <button type="button" class="btn small" id="kb-import-btn" data-icon="download">Import from Microsoft 365</button>
             <span class="count" id="kb-count"></span>
           </span>
         </div>
@@ -590,7 +591,7 @@
   <section class="settings-page" id="settings" aria-labelledby="settings-title" hidden>
     <div class="settings-top">
       <h1 id="settings-title">Settings</h1>
-      <a class="btn small" id="settings-close" href="#">Back to the conversation</a>
+      <a class="btn small" id="settings-close" href="#" data-icon="back">Back to the conversation</a>
     </div>
     <div class="settings-find">
       <label for="settings-search">Find a setting</label>
@@ -648,7 +649,7 @@
               <p class="form-error" id="plan-keep-awake-error" role="alert"></p>
               <div class="form-actions">
                 <button type="button" class="btn small" id="plan-keep-awake-cancel" disabled>Cancel</button>
-                <button type="submit" class="btn small primary" id="plan-keep-awake-save" disabled>Save</button>
+                <button type="submit" class="btn small primary" id="plan-keep-awake-save" disabled data-icon="save">Save</button>
               </div>
             </form>
           </section>
@@ -659,7 +660,7 @@
             <div id="agent-limits-boss" hidden>
               <ul class="small" id="agent-limits-boss-list"></ul>
               <p class="muted small">A boss you let control this agent changed these, within your ranges. Saving your own limits replaces its changes.</p>
-              <button type="button" class="btn small" id="agent-limits-reset-boss">Reset to my values</button>
+              <button type="button" class="btn small" id="agent-limits-reset-boss" data-icon="reset">Reset to my values</button>
             </div>
             <div id="agent-limits-proposals" hidden>
               <p class="muted small">A boss you let control this agent proposes these from what it saw of this machine. Apply one to make it your own limits.</p>
@@ -731,7 +732,7 @@
               <p class="form-error" id="agent-limits-error" role="alert"></p>
               <div class="form-actions">
                 <button type="button" class="btn small" id="agent-limits-cancel" disabled>Cancel</button>
-                <button type="submit" class="btn small primary" id="agent-limits-save" disabled>Save limits</button>
+                <button type="submit" class="btn small primary" id="agent-limits-save" disabled data-icon="save">Save limits</button>
               </div>
             </form>
           </section>
@@ -864,7 +865,7 @@
             <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
               <div class="card-head">
                 <h3 id="invites-h">Open invites</h3>
-                <button type="button" class="btn small" id="invite-open">Invite a machine…</button>
+                <button type="button" class="btn small" id="invite-open" data-icon="invite">Invite a machine…</button>
               </div>
               <ul class="list" id="invite-list" aria-labelledby="invites-h">
                 <li class="empty">Loading open invites…</li>
@@ -922,8 +923,8 @@
             <div class="card-head">
               <h3 id="github-h">GitHub</h3>
               <span class="head-actions">
-                <button type="button" class="btn small" id="connect-repo-btn">Connect a repository</button>
-                <button type="button" class="btn small" id="new-repo-btn" hidden>New repository</button>
+                <button type="button" class="btn small" id="connect-repo-btn" data-icon="link">Connect a repository</button>
+                <button type="button" class="btn small" id="new-repo-btn" hidden data-icon="add">New repository</button>
                 <button type="button" class="btn small" id="link-repo-btn" hidden>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Link repo
                 </button>
@@ -935,7 +936,7 @@
           <section class="card" aria-labelledby="tracker-h" data-setting="tracker">
             <div class="card-head">
               <h3 id="tracker-h">Tracker</h3>
-              <button type="button" class="btn small" id="tracker-btn" hidden>Link</button>
+              <button type="button" class="btn small" id="tracker-btn" hidden data-icon="link">Link</button>
             </div>
             <div class="setting-about"></div>
             <div id="tracker"></div>
@@ -1006,14 +1007,14 @@
                 <span class="count" id="standin-queue-count"></span>
               </div>
               <div class="head-actions">
-                <button type="button" class="btn small" id="standin-toggle" hidden>Turn on</button>
-                <button type="button" class="btn small" id="standin-open">Set up…</button>
+                <button type="button" class="btn small" id="standin-toggle" hidden data-icon="power">Turn on</button>
+                <button type="button" class="btn small" id="standin-open" data-icon="settings">Set up…</button>
               </div>
             </div>
             <div class="setting-about"></div>
             <div id="standin"><p class="muted small">Loading…</p></div>
             <p class="form-error field-error" id="standin-card-error" role="alert"></p>
-            <button type="button" class="btn small" id="standin-try-open">Try a question…</button>
+            <button type="button" class="btn small" id="standin-try-open" data-icon="chat">Try a question…</button>
             <div class="standin-part">
               <h3 id="standin-queue-h">Waiting for you</h3>
               <ul class="list standin-entries" id="standin-queue" role="list" aria-labelledby="standin-queue-h" tabindex="-1">
@@ -1041,7 +1042,7 @@
               <ul class="list standin-entries" id="standin-log" role="list" aria-labelledby="standin-log-h" tabindex="-1">
                 <li class="empty muted small">Loading…</li>
               </ul>
-              <button type="button" class="btn small" id="standin-log-more" hidden>Show more</button>
+              <button type="button" class="btn small" id="standin-log-more" hidden data-icon="more">Show more</button>
               <p class="form-error field-error" id="standin-log-error" role="alert"></p>
             </div>
           </section>
@@ -1096,7 +1097,7 @@
           <section class="card" aria-labelledby="tools-h" data-setting="tools">
             <div class="card-head">
               <h3 id="tools-h">Plugins &amp; tools</h3>
-              <button type="button" class="btn small" id="tools-open">Manage</button>
+              <button type="button" class="btn small" id="tools-open" data-icon="settings">Manage</button>
             </div>
             <div class="setting-about"></div>
             <p class="muted small" id="tools-summary">Skills, MCP servers and plugins for your agents and your peers' tasks.</p>
@@ -1104,7 +1105,7 @@
           <section class="card" aria-labelledby="connect-h" data-setting="connect">
             <div class="card-head">
               <h3 id="connect-h">Connect other agents</h3>
-              <button type="button" class="btn small" id="connect-toggle" hidden>Turn on</button>
+              <button type="button" class="btn small" id="connect-toggle" hidden data-icon="power">Turn on</button>
             </div>
             <div class="setting-about"></div>
             <div id="connect"></div>
@@ -1121,7 +1122,7 @@
             <div class="card-head"><h3 id="setting-standin-retention-h">Stand-in log retention</h3></div>
             <div class="setting-about"></div>
             <p class="muted small" id="settings-retention-hint">Opens the stand-in's settings at the log's retention, on their General tab.</p>
-            <button type="button" class="btn small" id="settings-retention-open" aria-describedby="settings-retention-hint">Change…</button>
+            <button type="button" class="btn small" id="settings-retention-open" aria-describedby="settings-retention-hint" data-icon="edit">Change…</button>
           </section>
           <section class="card setting" aria-labelledby="setting-chat-retention-h" data-setting="chat-retention">
             <div class="card-head"><h3 id="setting-chat-retention-h">Chat conversation retention</h3></div>
@@ -1153,7 +1154,7 @@
   <section class="start-page" id="start" aria-labelledby="start-title" hidden>
     <div class="start-top">
       <h1 id="start-title" tabindex="-1">Get started</h1>
-      <a class="btn small" id="start-close" href="#">Back to the conversation</a>
+      <a class="btn small" id="start-close" href="#" data-icon="back">Back to the conversation</a>
     </div>
     <p class="muted">From a model sign-in to the first plan on your repository. Each step says whether it's done or what's missing, and nothing is signed in, linked or chosen until you click. Leave whenever you like: Get started at the top brings you back.</p>
     <p class="small" id="start-summary" role="status"></p>
@@ -1271,7 +1272,7 @@
         <p class="form-error" id="add-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="add-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="add-submit">Add peer</button>
+          <button type="submit" class="btn primary" id="add-submit" data-icon="add">Add peer</button>
         </div>
       </div>
     </form>
@@ -1289,13 +1290,13 @@
       <fieldset class="field" aria-describedby="invite-folders-hint">
         <legend>Folders on the new machine</legend>
         <div class="pair-rows" id="invite-folders"></div>
-        <button type="button" class="btn small" id="invite-add-folder">Add folder</button>
+        <button type="button" class="btn small" id="invite-add-folder" data-icon="add">Add folder</button>
         <span class="muted small" id="invite-folders-hint">Use a GitHub repository such as <span class="mono">acme/shop</span>, or leave the repository blank to create an empty folder.</span>
       </fieldset>
       <fieldset class="field" aria-describedby="invite-checks-hint">
         <legend>Checks</legend>
         <div class="pair-rows" id="invite-checks"></div>
-        <button type="button" class="btn small" id="invite-add-check">Add check</button>
+        <button type="button" class="btn small" id="invite-add-check" data-icon="add">Add check</button>
         <span class="muted small" id="invite-checks-hint">Each command can run in every invited folder, with the rights of the person running Proofkin on that machine.</span>
       </fieldset>
       <label class="field">
@@ -1318,7 +1319,7 @@
         <p class="form-error" id="invite-error" role="alert" tabindex="-1"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="invite-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="invite-submit">Create invite</button>
+          <button type="submit" class="btn primary" id="invite-submit" data-icon="add">Create invite</button>
         </div>
       </div>
     </form>
@@ -1332,7 +1333,7 @@
       <p class="form-error" id="invite-copy-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="submit" class="btn">Done</button>
-        <button type="button" class="btn primary" id="invite-copy" aria-label="Copy join command">Copy</button>
+        <button type="button" class="btn primary" id="invite-copy" aria-label="Copy join command" data-icon="copy">Copy</button>
       </div>
     </form>
   </dialog>
@@ -1388,7 +1389,7 @@
       <p class="form-error" id="schedule-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="schedule-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="schedule-submit">Schedule</button>
+        <button type="submit" class="btn primary" id="schedule-submit" data-icon="schedule">Schedule</button>
       </div>
     </form>
   </dialog>
@@ -1472,7 +1473,7 @@
           <p class="form-error" id="plan-draft-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="plan-draft-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="plan-draft-submit" disabled>Draft plan</button>
+            <button type="submit" class="btn primary" id="plan-draft-submit" disabled data-icon="sparkle">Draft plan</button>
           </div>
         </form>
       </div>
@@ -1501,8 +1502,8 @@
           <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
           <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
         </div>
-        <button type="button" class="btn" id="plan-editor-schedule">Schedule…</button>
-        <button type="button" class="btn primary" id="plan-editor-run">Run plan</button>
+        <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
+        <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
       </div>
     </div>
   </dialog>
@@ -1511,7 +1512,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="tools-dialog-h">Plugins &amp; tools</h2>
-        <button type="button" class="btn small" id="tools-close">Close</button>
+        <button type="button" class="btn small" id="tools-close" data-icon="close">Close</button>
       </div>
       <div class="tabs" role="tablist" aria-label="Plugins and tools">
         <button type="button" role="tab" id="tab-plugins" data-tab="plugins" aria-controls="panel-plugins" aria-selected="true">Plugins</button>
@@ -1530,7 +1531,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="standin-dialog-h">Stand-in</h2>
-        <button type="button" class="btn small" id="standin-close">Close</button>
+        <button type="button" class="btn small" id="standin-close" data-icon="close">Close</button>
       </div>
       <p class="muted small">Your stand-in answers questions people ask you while you're away, only on the topics you give it, and every reply says it is an AI. Otherwise it takes a message for you.</p>
       <div class="tabs" role="tablist" aria-label="Stand-in settings" id="standin-tabs">
@@ -1595,7 +1596,7 @@
           <p class="form-error field-error" id="standin-general-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-general-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-general-submit">Save changes</button>
+            <button type="submit" class="btn primary" id="standin-general-submit" data-icon="save">Save changes</button>
           </div>
         </form>
       </section>
@@ -1655,7 +1656,7 @@
           <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-topic-submit">Add topic</button>
+            <button type="submit" class="btn primary" id="standin-topic-submit" data-icon="add">Add topic</button>
           </div>
         </form>
       </section>
@@ -1687,7 +1688,7 @@
           <p class="form-error field-error" id="standin-listening-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-listening-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-listening-submit">Save changes</button>
+            <button type="submit" class="btn primary" id="standin-listening-submit" data-icon="save">Save changes</button>
           </div>
         </form>
         <div class="tool-section">
@@ -1707,7 +1708,7 @@
             </div>
             <p class="form-error field-error" id="standin-find-error" role="alert"></p>
             <div class="dialog-actions">
-              <button type="submit" class="btn primary" id="standin-find-submit">Search</button>
+              <button type="submit" class="btn primary" id="standin-find-submit" data-icon="search">Search</button>
             </div>
           </form>
           <p class="muted small" id="standin-find-status" role="status" aria-live="polite"></p>
@@ -1734,7 +1735,7 @@
               <p class="form-error field-error" id="standin-never-subject-error" role="alert"></p>
             </div>
             <div class="dialog-actions">
-              <button type="submit" class="btn primary" id="standin-never-submit">Add subject</button>
+              <button type="submit" class="btn primary" id="standin-never-submit" data-icon="add">Add subject</button>
             </div>
           </form>
         </div>
@@ -1792,7 +1793,7 @@
           <p class="form-error field-error" id="standin-rules-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-rules-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-rules-submit">Save changes</button>
+            <button type="submit" class="btn primary" id="standin-rules-submit" data-icon="save">Save changes</button>
           </div>
         </form>
       </section>
@@ -1816,7 +1817,7 @@
           <p class="form-error field-error" id="standin-try-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-try-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-try-submit">Try question</button>
+            <button type="submit" class="btn primary" id="standin-try-submit" data-icon="run">Try question</button>
           </div>
         </form>
         <div class="standin-result" id="standin-try-result" role="status" aria-live="polite"></div>
@@ -1859,7 +1860,7 @@
       <p class="form-error field-error" id="standin-answer-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="standin-answer-submit">Send to asker</button>
+        <button type="submit" class="btn primary" id="standin-answer-submit" data-icon="send">Send to asker</button>
       </div>
     </form>
   </dialog>
@@ -1911,7 +1912,7 @@
       <p class="form-error" id="monitor-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="monitor-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="monitor-submit">Add monitor</button>
+        <button type="submit" class="btn primary" id="monitor-submit" data-icon="add">Add monitor</button>
       </div>
     </form>
   </dialog>
@@ -1931,7 +1932,7 @@
       <p class="form-error" id="squad-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="squad-cancel">Cancel</button>
-        <button type="submit" class="btn primary">Save squad</button>
+        <button type="submit" class="btn primary" data-icon="save">Save squad</button>
       </div>
     </form>
   </dialog>
@@ -1957,7 +1958,7 @@
       <p class="form-error" id="project-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="project-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="project-submit">Save project</button>
+        <button type="submit" class="btn primary" id="project-submit" data-icon="save">Save project</button>
       </div>
     </form>
   </dialog>
@@ -1992,9 +1993,9 @@
       </label>
       <p class="form-error" id="team-error" role="alert"></p>
       <div class="dialog-actions">
-        <button type="button" class="btn danger" id="team-remove">Remove team plan</button>
+        <button type="button" class="btn danger" id="team-remove" data-icon="trash">Remove team plan</button>
         <button type="button" class="btn" id="team-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="team-save">Save team plan</button>
+        <button type="submit" class="btn primary" id="team-save" data-icon="save">Save team plan</button>
       </div>
     </form>
   </dialog>
@@ -2010,7 +2011,7 @@
       <p class="form-error" id="share-tasks-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="share-tasks-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="share-tasks-save">Save task limit</button>
+        <button type="submit" class="btn primary" id="share-tasks-save" data-icon="save">Save task limit</button>
       </div>
     </form>
   </dialog>
@@ -2029,9 +2030,9 @@
       <div class="dialog-footer">
         <p class="form-error" id="checks-detect-error" role="alert"></p>
         <div class="dialog-actions">
-          <button type="button" class="btn" id="checks-detect-try">Try checks</button>
+          <button type="button" class="btn" id="checks-detect-try" data-icon="run">Try checks</button>
           <button type="button" class="btn" id="checks-detect-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="checks-detect-save">Save checks</button>
+          <button type="submit" class="btn primary" id="checks-detect-save" data-icon="save">Save checks</button>
         </div>
       </div>
     </form>
@@ -2050,7 +2051,7 @@
         <p class="form-error" id="models-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="models-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="models-save">Save models</button>
+          <button type="submit" class="btn primary" id="models-save" data-icon="save">Save models</button>
         </div>
       </div>
     </form>
@@ -2087,7 +2088,7 @@
       <p class="form-error" id="worker-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="worker-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="worker-submit">Create worker</button>
+        <button type="submit" class="btn primary" id="worker-submit" data-icon="add">Create worker</button>
       </div>
     </form>
   </dialog>
@@ -2115,7 +2116,7 @@
         <p class="form-error" id="factory-new-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="factory-new-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="factory-new-submit">Create draft</button>
+          <button type="submit" class="btn primary" id="factory-new-submit" data-icon="sparkle">Create draft</button>
         </div>
       </div>
     </form>
@@ -2125,7 +2126,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="factory-agent-h">Agent</h2>
-        <button type="button" class="btn small" id="factory-agent-close">Close</button>
+        <button type="button" class="btn small" id="factory-agent-close" data-icon="close">Close</button>
       </div>
       <div class="tabs" role="tablist" aria-label="Agent">
         <button type="button" role="tab" id="ftab-overview" data-tab="overview" aria-controls="fpanel-overview" aria-selected="true">Overview</button>
@@ -2166,7 +2167,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="factory-catalog-h">Agents from peers</h2>
-        <button type="button" class="btn small" id="factory-catalog-close">Close</button>
+        <button type="button" class="btn small" id="factory-catalog-close" data-icon="close">Close</button>
       </div>
       <section class="factory-catalog-part" aria-labelledby="factory-catalog-to-h">
         <h3 id="factory-catalog-to-h">Published to you</h3>
@@ -2187,9 +2188,9 @@
         <h2 id="run-h">Evidence run</h2>
         <span class="head-actions">
           <button type="button" class="btn small" id="run-download" hidden
-                  title="Save its run.json: anyone can check its signatures with proofkin runs verify --file">Download</button>
-          <button type="button" class="btn small danger" id="run-delete-topic" hidden>Delete topic</button>
-          <button type="button" class="btn small" id="run-close">Close</button>
+                  title="Save its run.json: anyone can check its signatures with proofkin runs verify --file" data-icon="download">Download</button>
+          <button type="button" class="btn small danger" id="run-delete-topic" hidden data-icon="trash">Delete topic</button>
+          <button type="button" class="btn small" id="run-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="form-error" id="run-delete-error" role="alert"></p>
@@ -2225,7 +2226,7 @@
       <div class="card-head">
         <h2 id="graph-dialog-h">Plan graph</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="graph-close">Close</button>
+          <button type="button" class="btn small" id="graph-close" data-icon="close">Close</button>
         </span>
       </div>
       <div id="graph-dialog-graph"></div>
@@ -2237,7 +2238,7 @@
       <div class="card-head">
         <h2 id="plans-dialog-h">Plans</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="plans-close">Close</button>
+          <button type="button" class="btn small" id="plans-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="muted small" id="plans-dialog-desc">Every plan running, waiting or paused here, and each that ended in the last day, as one graph, with the squad's peers over it. An arrow goes from a plan to each plan that waits for it, ending at the line that says what it waits for; a wait no plan will meet is a flagged card of its own. A plan's card opens its plan view, and its buttons pause or resume it, or start it now without waiting, as its card in Tasks does.</p>
@@ -2261,7 +2262,7 @@
       <p class="form-error" id="pull-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="pull-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="pull-submit">Ask to open it</button>
+        <button type="submit" class="btn primary" id="pull-submit" data-icon="pull-request">Ask to open it</button>
       </div>
     </form>
   </dialog>
@@ -2281,7 +2282,7 @@
         <p class="form-error" id="resume-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="resume-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="resume-submit">Resume run</button>
+          <button type="submit" class="btn primary" id="resume-submit" data-icon="run">Resume run</button>
         </div>
       </div>
     </form>
@@ -2306,8 +2307,8 @@
         <p class="form-error" id="move-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="move-cancel">Cancel</button>
-          <button type="button" class="btn" id="move-now" aria-describedby="move-now-does" hidden>Move now</button>
-          <button type="submit" class="btn primary" id="move-submit" aria-describedby="move-submit-does">Move step</button>
+          <button type="button" class="btn" id="move-now" aria-describedby="move-now-does" hidden data-icon="next">Move now</button>
+          <button type="submit" class="btn primary" id="move-submit" aria-describedby="move-submit-does" data-icon="next">Move step</button>
         </div>
       </div>
     </form>
@@ -2332,8 +2333,8 @@
         <p class="form-error" id="playbook-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="playbook-cancel">Cancel</button>
-          <button type="button" class="btn" id="playbook-back" hidden>Back</button>
-          <button type="submit" class="btn primary" id="playbook-submit">Next: who and where</button>
+          <button type="button" class="btn" id="playbook-back" hidden data-icon="back">Back</button>
+          <button type="submit" class="btn primary" id="playbook-submit" data-icon="next">Next: who and where</button>
         </div>
       </div>
     </form>
@@ -2352,12 +2353,12 @@
           <label class="check"><input type="checkbox" id="github-new-workflow" checked><span><span class="mono">workflow</span>: changes to GitHub Actions workflows</span></label>
         </div>
         <label class="field"><span>Host <span class="muted">(GitHub Enterprise: its host name)</span></span><input id="github-new-host" type="text" value="github.com" spellcheck="false" autocomplete="off"></label>
-        <button type="button" class="btn small" id="github-new-btn">Sign in another account</button>
+        <button type="button" class="btn small" id="github-new-btn" data-icon="sign-in">Sign in another account</button>
       </fieldset>
       <p class="form-error" id="github-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="github-cancel">Cancel</button>
-        <button type="submit" class="btn primary">Sign in</button>
+        <button type="submit" class="btn primary" data-icon="sign-in">Sign in</button>
       </div>
     </form>
   </dialog>
@@ -2368,8 +2369,8 @@
       <p id="gh-flow-what"></p>
       <div class="device-code-row">
         <code id="gh-flow-code" class="device-code"></code>
-        <button type="button" class="btn small" id="gh-flow-copy">Copy code</button>
-        <a id="gh-flow-open" class="btn small primary" href="https://github.com/login/device" target="_blank" rel="noopener">Open GitHub</a>
+        <button type="button" class="btn small" id="gh-flow-copy" data-icon="copy">Copy code</button>
+        <a id="gh-flow-open" class="btn small primary" href="https://github.com/login/device" target="_blank" rel="noopener" data-icon="external">Open GitHub</a>
       </div>
       <p class="muted small" id="gh-flow-note"></p>
       <p class="small gh-flow-status" id="gh-flow-status" role="status" aria-live="polite"></p>
@@ -2397,13 +2398,13 @@
         <p>Your organization's own app (the hosted connection) signs in from a terminal instead, with its tenant and app id:</p>
         <p class="workiq-command">
           <code class="mono" id="workiq-hosted-command">proofkin auth login workiq --profile &lt;name&gt; --tenant &lt;id-or-domain&gt; --client-id &lt;app-id&gt; --device-code</code>
-          <button type="button" class="btn small" id="workiq-hosted-copy">Copy command</button>
+          <button type="button" class="btn small" id="workiq-hosted-copy" data-icon="copy">Copy command</button>
         </p>
       </div>
       <p class="form-error" id="workiq-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="workiq-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="workiq-submit">Sign in</button>
+        <button type="submit" class="btn primary" id="workiq-submit" data-icon="sign-in">Sign in</button>
       </div>
     </form>
   </dialog>
@@ -2425,7 +2426,7 @@
       <p class="form-error" id="workiq-budget-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="workiq-budget-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="workiq-budget-submit">Save budget</button>
+        <button type="submit" class="btn primary" id="workiq-budget-submit" data-icon="save">Save budget</button>
       </div>
     </form>
   </dialog>
@@ -2474,7 +2475,7 @@
       <p class="form-error" id="peer-limits-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="peer-limits-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="peer-limits-submit">Save limits</button>
+        <button type="submit" class="btn primary" id="peer-limits-submit" data-icon="save">Save limits</button>
       </div>
     </form>
   </dialog>
@@ -2514,7 +2515,7 @@
       <p class="form-error" id="peer-caps-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="peer-caps-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="peer-caps-submit">Save caps</button>
+        <button type="submit" class="btn primary" id="peer-caps-submit" data-icon="save">Save caps</button>
       </div>
     </form>
   </dialog>
@@ -2540,7 +2541,7 @@
       <p class="form-error" id="checks-run-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="checks-run-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="checks-run-submit">Run checks</button>
+        <button type="submit" class="btn primary" id="checks-run-submit" data-icon="run">Run checks</button>
       </div>
     </form>
   </dialog>
@@ -2584,7 +2585,7 @@
         </div>
         <div class="dialog-actions">
           <button type="button" class="btn" id="kb-import-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="kb-import-submit">Import topic</button>
+          <button type="submit" class="btn primary" id="kb-import-submit" data-icon="download">Import topic</button>
         </div>
       </div>
     </form>
@@ -2608,7 +2609,7 @@
       <p class="form-error" id="repo-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="repo-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="repo-submit">Link</button>
+        <button type="submit" class="btn primary" id="repo-submit" data-icon="link">Link</button>
       </div>
     </form>
   </dialog>
@@ -2677,7 +2678,7 @@
       <p class="form-error" id="repo-new-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="repo-new-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="repo-new-submit">Review and create…</button>
+        <button type="submit" class="btn primary" id="repo-new-submit" data-icon="add">Review and create…</button>
       </div>
     </form>
     <div class="dialog-body" id="repo-new-done" hidden>
@@ -2685,8 +2686,8 @@
       <p class="small" id="repo-new-made"></p>
       <p><a id="repo-new-link" href="https://github.com" target="_blank" rel="noopener noreferrer">Open it on GitHub</a></p>
       <div class="dialog-actions">
-        <button type="button" class="btn" id="repo-new-close">Close</button>
-        <button type="button" class="btn" id="repo-new-idea">New from an idea…</button>
+        <button type="button" class="btn" id="repo-new-close" data-icon="close">Close</button>
+        <button type="button" class="btn" id="repo-new-idea" data-icon="idea">New from an idea…</button>
         <button type="button" class="btn primary" id="repo-new-develop">Open Develop</button>
       </div>
     </div>
@@ -2724,7 +2725,7 @@
       <p class="form-error" id="repo-connect-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="repo-connect-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="repo-connect-submit">Connect and review…</button>
+        <button type="submit" class="btn primary" id="repo-connect-submit" data-icon="link">Connect and review…</button>
       </div>
     </form>
     <div class="dialog-body" id="repo-connect-run" hidden>
@@ -2739,7 +2740,7 @@
       </section>
       <p class="form-error" id="repo-connect-stage-error" role="alert"></p>
       <div class="dialog-actions">
-        <button type="button" class="btn" id="repo-connect-close">Close</button>
+        <button type="button" class="btn" id="repo-connect-close" data-icon="close">Close</button>
         <button type="button" class="btn" id="repo-connect-skip">Skip: change nothing</button>
         <button type="button" class="btn primary" id="repo-connect-ok">OK</button>
       </div>
@@ -2764,7 +2765,7 @@
         <span class="muted small" id="repo-skill-name-hint"></span>
       </label>
       <div class="repo-skill-ask">
-        <button type="button" class="btn" id="repo-skill-draft">Draft a skill</button>
+        <button type="button" class="btn" id="repo-skill-draft" data-icon="sparkle">Draft a skill</button>
         <span class="muted small" id="repo-skill-progress" role="status"></span>
       </div>
       <label class="field">
@@ -2784,10 +2785,10 @@
       <div class="dialog-footer">
         <p class="form-error" id="repo-skill-error" role="alert"></p>
         <div class="dialog-actions">
-          <button type="button" class="btn danger" id="repo-skill-remove">Stop using the skill</button>
-          <button type="button" class="btn danger" id="repo-skill-discard">Discard the draft</button>
+          <button type="button" class="btn danger" id="repo-skill-remove" data-icon="trash">Stop using the skill</button>
+          <button type="button" class="btn danger" id="repo-skill-discard" data-icon="trash">Discard the draft</button>
           <button type="button" class="btn" id="repo-skill-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="repo-skill-save">Save the skill</button>
+          <button type="submit" class="btn primary" id="repo-skill-save" data-icon="save">Save the skill</button>
         </div>
       </div>
     </form>
@@ -2797,7 +2798,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="repo-lessons-h">Development lessons</h2>
-        <span class="head-actions"><button type="button" class="btn small" id="repo-lessons-close">Close</button></span>
+        <span class="head-actions"><button type="button" class="btn small" id="repo-lessons-close" data-icon="close">Close</button></span>
       </div>
       <p class="muted small">Lessons your model drew from this repository's merged pull requests: what would have prevented a failed check or a review comment. Each cites its evidence: the pull request, the round and that round's commit. Nothing applies them: once 5 wait, or one has waited a week, the boss opens one pull request that adds them to the repository's development skill, for you to review, edit and merge.</p>
       <div class="merge-part">
@@ -2824,7 +2825,7 @@
       <p class="form-error" id="tracker-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="tracker-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="tracker-submit">Link</button>
+        <button type="submit" class="btn primary" id="tracker-submit" data-icon="link">Link</button>
       </div>
     </form>
   </dialog>
@@ -2833,7 +2834,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="tracker-items-h">Board items</h2>
-        <span class="head-actions"><button type="button" class="btn small" id="tracker-items-close">Close</button></span>
+        <span class="head-actions"><button type="button" class="btn small" id="tracker-items-close" data-icon="close">Close</button></span>
       </div>
       <p class="muted small" id="tracker-items-desc"></p>
       <p class="muted small" id="tracker-items-fresh" role="status"></p>
@@ -2859,9 +2860,9 @@
       <div class="card-head">
         <h2 id="result-h">Result</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="result-copy">Copy</button>
-          <button type="button" class="btn small" id="result-download" title="Save it as a Markdown file">Download</button>
-          <button type="button" class="btn small" id="result-close">Close</button>
+          <button type="button" class="btn small" id="result-copy" data-icon="copy">Copy</button>
+          <button type="button" class="btn small" id="result-download" title="Save it as a Markdown file" data-icon="download">Download</button>
+          <button type="button" class="btn small" id="result-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="muted small" id="result-desc"></p>
@@ -2873,7 +2874,7 @@
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="branch-h">Review changes</h2>
-        <span class="head-actions"><button type="button" class="btn small" id="branch-close">Close</button></span>
+        <span class="head-actions"><button type="button" class="btn small" id="branch-close" data-icon="close">Close</button></span>
       </div>
       <p class="muted small mono" id="branch-desc"></p>
       <p class="small" id="branch-status"></p>
@@ -2882,8 +2883,8 @@
       <div class="review-body" id="branch-changes"></div>
       <p class="form-error" id="branch-error" role="alert"></p>
       <div class="dialog-actions">
-        <button type="button" class="btn danger" id="branch-delete">Delete branch…</button>
-        <button type="button" class="btn primary" id="branch-pr">Open pull request…</button>
+        <button type="button" class="btn danger" id="branch-delete" data-icon="trash">Delete branch…</button>
+        <button type="button" class="btn primary" id="branch-pr" data-icon="pull-request">Open pull request…</button>
       </div>
     </div>
   </dialog>
@@ -2903,7 +2904,7 @@
       <p class="form-error" id="pr-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="pr-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="pr-submit">Push and open</button>
+        <button type="submit" class="btn primary" id="pr-submit" data-icon="pull-request">Push and open</button>
       </div>
     </form>
   </dialog>
@@ -3012,8 +3013,8 @@
       <p class="form-error" id="idea-new-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="idea-new-cancel">Cancel</button>
-        <button type="button" class="btn" id="idea-new-back" hidden>Back</button>
-        <button type="submit" class="btn primary" id="idea-new-submit">Next: preview the stages</button>
+        <button type="button" class="btn" id="idea-new-back" hidden data-icon="back">Back</button>
+        <button type="submit" class="btn primary" id="idea-new-submit" data-icon="next">Next: preview the stages</button>
       </div>
     </form>
   </dialog>
@@ -3023,9 +3024,9 @@
       <div class="card-head">
         <h2 id="idea-h" tabindex="-1">From an idea</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="idea-graph">Flow graph</button>
-          <button type="button" class="btn small" id="idea-pause">Pause</button>
-          <button type="button" class="btn small" id="idea-close">Close</button>
+          <button type="button" class="btn small" id="idea-graph" data-icon="plans">Flow graph</button>
+          <button type="button" class="btn small" id="idea-pause" data-icon="pause">Pause</button>
+          <button type="button" class="btn small" id="idea-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="small" id="idea-summary" role="status"></p>
@@ -3049,7 +3050,7 @@
       <div class="card-head">
         <h2 id="image-view-h">Image</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="image-view-close">Close</button>
+          <button type="button" class="btn small" id="image-view-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="muted small" id="image-view-about"></p>
@@ -3063,9 +3064,9 @@
       <div class="card-head">
         <h2 id="docs-h">Documents</h2>
         <span class="head-actions">
-          <button type="button" class="btn small" id="docs-full" aria-pressed="false" title="Let the documents take the whole window">Full screen</button>
-          <button type="button" class="btn small" id="docs-tab" hidden title="Open these documents in a sandboxed tab of their own">Open in a new tab</button>
-          <button type="button" class="btn small" id="docs-close">Close</button>
+          <button type="button" class="btn small" id="docs-full" aria-pressed="false" title="Let the documents take the whole window" data-icon="fullscreen">Full screen</button>
+          <button type="button" class="btn small" id="docs-tab" hidden title="Open these documents in a sandboxed tab of their own" data-icon="external">Open in a new tab</button>
+          <button type="button" class="btn small" id="docs-close" data-icon="close">Close</button>
         </span>
       </div>
       <p class="muted small" id="docs-desc">The Markdown documents of spec/, design/, review/, docs/ and the README, with their Mermaid diagrams. They are drawn in a sandbox with no network, apart from this page.</p>
@@ -3090,7 +3091,7 @@
           <span class="muted small" id="docs-at-hint">A branch's name, or # and a pull request's number. Empty: the branch it tracks. Read through GitHub with this profile's account.</span>
         </label>
         <div class="dialog-actions">
-          <button type="submit" class="btn primary" id="docs-submit">Show documents</button>
+          <button type="submit" class="btn primary" id="docs-submit" data-icon="documents">Show documents</button>
         </div>
       </form>
       <p class="form-error" id="docs-error" role="alert"></p>
@@ -3108,15 +3109,15 @@
             </label>
             <p class="muted small" id="docs-review-hint">A peer's model reads the documents with the code and the spec, and writes review/ai-review.md: findings with their severity, where they are and a suggested change, and the diagrams checked against the code. Next you choose the peer and its folder.</p>
             <div class="dialog-actions">
-              <button type="button" class="btn" id="docs-review-start">Review with a model…</button>
+              <button type="button" class="btn" id="docs-review-start" data-icon="sparkle">Review with a model…</button>
             </div>
             <fieldset class="docs-findings" id="docs-findings" aria-describedby="docs-findings-hint" hidden>
               <legend>Findings of the review</legend>
               <p class="muted small" id="docs-findings-hint">Pick the findings to apply. Improve asks for your approval first, then changes the documents, or the code where a finding says the product should change, and opens a pull request.</p>
               <ul class="docs-findings-list" id="docs-findings-list"></ul>
               <div class="dialog-actions">
-                <button type="button" class="btn small" id="docs-findings-all">Pick all</button>
-                <button type="button" class="btn primary" id="docs-improve">Improve…</button>
+                <button type="button" class="btn small" id="docs-findings-all" data-icon="select">Pick all</button>
+                <button type="button" class="btn primary" id="docs-improve" data-icon="sparkle">Improve…</button>
               </div>
             </fieldset>
             <p class="form-error" id="docs-review-error" role="alert"></p>

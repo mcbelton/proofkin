@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-BUTTON-ICONS-1874",
+      "area": "ui",
+      "claim": "Buttons that do a common action show its icon before their label (issue #1874): a .btn with data-icon names one of the icons ui/app.css draws, each a 24 x 24 SVG of stroked paths in a data: URL the page's policy allows, as a mask in the text's color, so it follows the theme and the button's states and stays when code rewrites the label; in forced colors it takes the system color of its button's text (ButtonText, LinkText on a link, GrayText when disabled). Every name the page and its scripts use is drawn, and every icon drawn is used. The header's Documents, Get started and Reset layout, the Documents dialog's Full screen (its corners turn in while it is pressed), Open in a new tab, Show documents and Close, and every dialog's Close carry theirs; Cancel, OK, Done and Skip, link-styled buttons and buttons with an inline icon of their own carry none.",
+      "tests": [
+        "ui::buttons_with_an_icon_name_one_the_stylesheet_draws"
+      ]
+    }
+  ]
+}

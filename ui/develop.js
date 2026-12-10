@@ -25,6 +25,8 @@ const developState = {
   // peers when they were listed.
   peers: [],
   peersKey: "",
+  // Whether a lead runs on this agent, as the agent said (`here`; developHere), or null.
+  here: null,
   settings: null,
   // The open session as the agent sends it (with its messages and running turn), or null:
   // a new session, started by the first message.
@@ -147,36 +149,64 @@ function developProviders(providers) {
   return (providers ?? []).map((p) => ({ value: p, usable: p !== "codex", why: p === "codex" ? DEVELOP_NO_CODEX : "" }));
 }
 
-/** The lead's choices, as Run task lists them: the providers (this agent's, then those of the
- * peers in `peers`, as the agent lists those a lead may run on), the one chosen (`provider`
- * if it may lead, else the first that may); where it may run with it (`developTargets`),
- * the one chosen (`where` if listed and ready, else the first that is: never a peer paused
- * or offline); and the folders there, linked to a repository, the tracker's first choice.
- * `local`: this agent's providers; `known`: the page's peers. */
-function developLead({ provider, where, local, peers, known, repos, trackerRepo }) {
-  const names = [...(local ?? [])];
+/** Whether a lead runs on this agent (#1813), as the agent says in `here` of
+ * GET /api/develop/sessions: `available`, with the `providers` it runs one with (Copilot and
+ * Claude, those the profile is signed in to or this agent serves, whether or not it serves
+ * tasks), else `why` and the command that signs the profile in (`sign_in`). Until the agent
+ * says, as this agent's providers (`local`) say, with no why. */
+function developHere(here, local) {
+  if (here) return { ...here, providers: here.available ? here.providers ?? [] : [] };
+  const providers = (local ?? []).filter((p) => p === "copilot" || p === "claude");
+  return { available: providers.length > 0, providers };
+}
+
+/** Why a lead can't run on this agent, and the command that signs the profile in. */
+function developSignInWords(here) {
+  const why = here.why.charAt(0).toUpperCase() + here.why.slice(1);
+  return here.sign_in ? `${why}. To sign it in to Copilot, run: ${here.sign_in}` : `${why}.`;
+}
+
+/** The lead's choices, as Run task lists them: the providers (those a lead runs with on this
+ * agent, then the rest of this agent's, then those of the peers in `peers`, as the agent lists
+ * those a lead may run on), the one chosen (`provider` if it may lead, else the first that
+ * may); where it may run with it (`developTargets`), the one chosen (`where` if listed and
+ * ready, else the first that is: never a peer paused or offline, nor this agent when the
+ * profile isn't signed in); and the folders there, linked to a repository, the tracker's
+ * first choice. `here`: whether a lead runs on this agent, as the agent said
+ * (`developHere`); `local`: this agent's providers; `known`: the page's peers. */
+function developLead({ provider, where, here, local, peers, known, repos, trackerRepo }) {
+  const mine = developHere(here, local);
+  const names = [...mine.providers];
+  for (const name of local ?? []) if (!names.includes(name)) names.push(name);
   for (const p of peers ?? []) for (const name of p.providers ?? []) if (!names.includes(name)) names.push(name);
   const providers = developProviders(names);
   const chosen = providers.find((p) => p.usable && p.value === provider) ?? providers.find((p) => p.usable);
-  const targets = developTargets(chosen?.value ?? "", local, peers, known);
+  const targets = developTargets(chosen?.value ?? "", mine, peers, known);
   const ready = targets.filter((t) => !t.disabled);
   const target = ready.find((t) => t.value === where) ?? ready[0];
   const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
   const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.repo })) : repos;
   return {
-    providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
+    here: mine, providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
     ...developFolders(linked, trackerRepo),
   };
 }
 
-/** Where a lead with `provider` may run, as Run task's Run on lists it: This agent when it
- * runs the provider (`local`), then each peer of `peers` (those that run lead turns, and those
- * sessions ran on) that serves it and shares with this agent a folder linked to a repository;
- * a peer paused or offline (as `known`, the page's peers, says now, else as the agent said)
- * is marked so, and can't be chosen: it takes no lead turn. */
-function developTargets(provider, local, peers, known) {
-  if (!provider) return [];
-  const targets = (local ?? []).includes(provider) ? [{ value: "local", text: "This agent" }] : [];
+/** Where a lead with `provider` may run, as Run task's Run on lists it: first This agent, when
+ * a lead runs on it with the provider (`here`, as `developHere` says it), or marked "not
+ * signed in", with why and the sign-in command, and not to be chosen, when the agent said
+ * the profile is signed in to neither Copilot nor Claude; then each peer of `peers` (those
+ * that run lead turns, and those sessions ran on) that serves it and shares with this agent a
+ * folder linked to a repository; a peer paused or offline (as `known`, the page's peers, says
+ * now, else as the agent said) is marked so, and can't be chosen: it takes no lead turn. */
+function developTargets(provider, here, peers, known) {
+  const targets = [];
+  if (here.available && here.providers.includes(provider)) {
+    targets.push({ value: "local", text: "This agent" });
+  } else if (!here.available && here.why) {
+    targets.push({ value: "local", text: "This agent (not signed in)", disabled: true, why: developSignInWords(here) });
+  }
+  if (!provider) return targets;
   for (const p of peers ?? []) {
     if (!(p.providers ?? []).includes(provider)) continue;
     const now = developPeerState(p, known);
@@ -322,13 +352,15 @@ function developPlanStatus(plan, tasks) {
 }
 
 /** Why the owner can't send to the lead now, in plain words; "" when they can. `where`: where
- * the lead may run with the provider chosen ("" nowhere), `peer` if on a peer. */
-function developBlocked({ session, folders, providers, where = "local", peer = null }) {
+ * the lead may run with the provider chosen ("" nowhere), `peer` if on a peer; `here`: whether
+ * a lead runs on this agent (`developHere`). */
+function developBlocked({ session, folders, providers, where = "local", peer = null, here = null }) {
   if (session?.turn) return "The lead is answering. Wait for its reply, or cancel the turn.";
   if (session?.waiting) return "The lead waits for your answer to its request: approve or reject it first.";
   if (session?.archived_ms) return "This session is archived: restore it in the list to talk to its lead again.";
   if (session) return "";
   if (!providers.some((p) => p.usable)) {
+    if (here?.why) return developSignInWords(here);
     return "To start a session, sign this agent in to Copilot or Claude: a lead runs on one of them.";
   }
   if (!where) {
@@ -488,6 +520,7 @@ async function loadDevelop() {
     developState.kept = list.kept ?? null;
     developState.limits = list.limits;
     developState.peers = list.peers ?? [];
+    developState.here = list.here ?? null;
     developState.settings = settings;
     developState.chosen = true;
     developState.open = open;
@@ -776,14 +809,19 @@ function renderDevelopLead() {
     const where = $("#develop-where");
     const want = developState.want ?? {};
     const lead = developLead({
-      provider: want.provider ?? $("#develop-provider").value, where: want.where ?? where.value,
+      provider: want.provider ?? $("#develop-provider").value, where: want.where ?? where.value, here: developState.here,
       local: state.me?.providers, peers: developState.peers ?? [], known: state.peers, repos: github?.repos,
       trackerRepo: tracker?.linked ? tracker.tracker?.repo : null,
     });
     developState.lead = lead;
     developSetText($("#develop-lead-hint"), lead.peer ? developHintOn(lead.peer) : DEVELOP_HINT_HERE);
+    // This agent, listed but not to be chosen: why, and the command that signs it in.
+    const unsigned = lead.targets.find((t) => t.value === "local" && t.disabled);
+    const whereWhy = $("#develop-where-why");
+    whereWhy.hidden = !unsigned;
+    developSetText(whereWhy, unsigned?.why ?? "");
     const agent = developAgents(lead.where)[0];
-    const key = JSON.stringify([lead, state.me?.model_lists?.listing ?? [], agent?.models?.[lead.provider] ?? null,
+    const key = JSON.stringify([lead, developListing(), agent?.models?.[lead.provider] ?? null,
       agent?.offers?.[lead.provider] ?? null]);
     if (key !== developState.leadKey) {
       developState.leadKey = key;
@@ -828,8 +866,23 @@ function renderDevelopLead() {
 /** The agent a lead runs on, as the page knows it, to list its models: this agent ("local")
  * or a peer, by name; none when it runs nowhere. */
 function developAgents(where) {
-  if (where === "local") return state.me ? [state.me] : [];
+  if (where === "local") return state.me ? [developLocalAgent(state.me, developState.here)] : [];
   return (state.peers ?? []).filter((p) => where && p.name === where);
+}
+
+/** This agent as its lead's Model and Reasoning list it: the models set for its providers and
+ * those its accounts offer, as the page knows them now (`me`), else as the agent said for a
+ * lead (`here`), whose providers it may not serve tasks with. */
+function developLocalAgent(me, here) {
+  if (!here) return me;
+  const offers = { ...(here.offers ?? {}) };
+  for (const [p, list] of Object.entries(me.offers ?? {})) if (list?.length) offers[p] = list;
+  return { ...me, models: { ...(here.models ?? {}), ...(me.models ?? {}) }, offers };
+}
+
+/** The providers whose models this agent's accounts are still listing. */
+function developListing() {
+  return [...new Set([...(state.me?.model_lists?.listing ?? []), ...(developState.here?.model_lists?.listing ?? [])])];
 }
 
 /** The new session's Project (#1158): the profile's projects, shown once it has one. */
@@ -889,7 +942,7 @@ function developRenderModels() {
   // offers, and the offers still being listed.
   const local = where === "local";
   developState.picker?.render(developAgents(where), provider, local,
-    local && Boolean(state.me?.model_lists?.listing?.includes(provider)));
+    local && developListing().includes(provider));
   // The model and reasoning the last session started with, with the provider they were for.
   const pick = developState.want?.pick;
   if (pick && pick.provider === provider) developState.picker?.choose(pick);
@@ -904,6 +957,8 @@ function renderDevelopFollow() {
   const busy = developState.following;
   developSetText(toggle, busy === "pausing" ? "Pausing…" : busy === "resuming" ? "Resuming…"
     : session.follow.paused ? "Resume follow-through" : "Pause follow-through");
+  // Its icon says what it does, as its words do (#1874).
+  toggle.setAttribute("data-icon", session.follow.paused ? "run" : "pause");
   toggle.disabled = Boolean(busy);
   developSetText($("#develop-follow-now"), developFollowWords(session));
 }
@@ -1191,7 +1246,7 @@ function developRewordNodes(head, tool, words) {
   });
   input.value = words;
   const cancel = el("button", { type: "button", class: "btn small" }, "Cancel");
-  const send = el("button", { type: "submit", class: "btn small primary" }, "Approve as edited");
+  const send = el("button", { "data-icon": "approve", type: "submit", class: "btn small primary" }, "Approve as edited");
   const form = el("form", { class: "develop-reword", id: `${head}-reword`, novalidate: true, hidden: true },
     el("label", { for: `${head}-decision` }, tool === "update" ? "Change it to" : "Decision"),
     input,
@@ -1283,15 +1338,15 @@ function developApprovalNode(approval, session) {
     return card;
   }
   const error = el("p", { class: "form-error", id: `${head}-error`, role: "alert" });
-  const approve = el("button", { type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
+  const approve = el("button", { "data-icon": "approve", type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
   const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
   const edit = approval.tool === "run_plan"
-    ? el("button", { type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
+    ? el("button", { "data-icon": "edit", type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
   const words = approval.tool === "remember" ? args.decision : approval.tool === "update" ? args.to : null;
   const reword = typeof words === "string" ? developRewordNodes(head, approval.tool, words) : null;
   const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
   const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
-  const sendReject = el("button", { type: "button", class: "btn small primary" }, "Reject");
+  const sendReject = el("button", { "data-icon": "reject", type: "button", class: "btn small primary" }, "Reject");
   const rejectForm = el("div", { class: "develop-reject", id: `${head}-reject`, hidden: true },
     el("label", { for: `${head}-note` }, "Note for the lead (optional)"),
     note,

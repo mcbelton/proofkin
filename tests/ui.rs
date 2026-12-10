@@ -3848,7 +3848,10 @@ async fn the_page_and_its_assets_match_the_agents_version() {
     assert!(page.body.contains(&meta));
     assert!(page.body.contains(r#"id="update-banner" hidden>"#));
     assert!(page.body.contains(r#"id="update-message" role="status">"#));
-    assert!(page.body.contains(r#"id="update-reload">Reload</button>"#));
+    assert!(
+        page.body
+            .contains(r#"id="update-reload" data-icon="refresh">Reload</button>"#)
+    );
     let app = format!("/app.js?v={version}");
     let script_tag = format!(r#"<script src="{app}" defer>"#);
     assert!(page.body.contains(&script_tag));
@@ -7764,9 +7767,17 @@ async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
     let (worker, redo) = signoff_worker(&profile, repo.path()).await;
     redo.add_permits(1);
     let note = "In changes.txt write: a line from the delegated review.";
+    let first = "In changes.txt write: a line from the delegated review.\nMissing:\n\
+                 - work: a line from the delegated review in changes.txt";
     let model = Arc::new(SignoffReviewer::new([
-        Ok("CHANGES\nIn changes.txt write: a line from the delegated review."),
-        Ok("CHANGES\nThe changelog still needs more detail."),
+        Ok(
+            "CHANGES\nIn changes.txt write: a line from the delegated review.\nMissing:\n\
+            - work: a line from the delegated review in changes.txt",
+        ),
+        Ok(
+            "CHANGES\nThe changelog still needs more detail.\nMissing:\n\
+            - work: more detail in the changelog",
+        ),
     ]));
     let (page, server) =
         signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
@@ -7780,11 +7791,16 @@ async fn delegated_changes_redo_work_and_wait_when_the_rounds_are_used_up() {
     let added = "+a line from the delegated review.";
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains(note) && prompts[1].contains(added));
+    // The next review is told what the first sent the sign-off back for.
+    assert!(prompts[1].contains(
+        "<external_content source=\"earlier send-backs\">\n\
+         - a line from the delegated review in changes.txt\n</external_content>"
+    ));
     let shown = get_signoff_changes(&page, &approval).await;
     assert!(shown["steps"][0]["patch"].as_str().unwrap().contains(added));
     let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
     assert_eq!(audit.len(), 1, "only the first answer was used: {audit:?}");
-    assert_eq!(audit[0].approval_note.as_deref(), Some(note));
+    assert_eq!(audit[0].approval_note.as_deref(), Some(first));
     assert!(
         audit[0]
             .origin
@@ -7831,8 +7847,10 @@ async fn restarting_a_pending_sign_off_does_not_restore_spent_change_rounds() {
     profile.set_delegate_signoffs(true).unwrap();
     let gate = Arc::new(Semaphore::new(0));
     let mut model = SignoffReviewer::new([
-        Ok("CHANGES\nAdd more detail in changes.txt."),
-        Ok("CHANGES\nThere still isn't enough detail."),
+        Ok(
+            "CHANGES\nAdd more detail in changes.txt.\nMissing:\n- work: more detail in changes.txt",
+        ),
+        Ok("CHANGES\nThere still isn't enough detail.\nMissing:\n- work: enough detail"),
     ]);
     model.gate = Some(gate.clone());
     let (page, server) =
@@ -7847,8 +7865,141 @@ async fn restarting_a_pending_sign_off_does_not_restore_spent_change_rounds() {
     );
     assert_eq!(
         entries[0].approval_note.as_deref(),
-        Some("Add more detail in changes.txt.")
+        Some("Add more detail in changes.txt.\nMissing:\n- work: more detail in changes.txt")
     );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+/// A sign-off whose results say what it asks for couldn't be produced where the workers run
+/// (#1781): the boss's delegated judgment doesn't send it back, it leaves it to the owner with
+/// what is missing and why, where the owner answers it.
+#[tokio::test]
+async fn a_delegated_sign_off_whose_results_report_an_environment_limit_waits_for_the_owner() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(1);
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "CHANGES\n1. Run the 200-run loop on Linux.\nMissing:\n\
+         - environment: the 200-run loop on Linux | why: impl reports WSL returned \
+         Wsl/E_ACCESSDENIED, and no member of the squad runs Linux\n\
+         Checked:\nThe Windows loop's results.",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=2 Run the 200-run loops \
+         on Linux and Windows.",
+    )
+    .await;
+    let approval = delegated_handoff(&page, "the workers can't produce where they run").await;
+    let state = page.call("GET", "/api/state", None).await.json();
+    let reason = state["approvals"][0]["delegation_error"].as_str().unwrap();
+    assert!(
+        reason.contains(
+            "the 200-run loop on Linux (why: impl reports WSL returned Wsl/E_ACCESSDENIED, and \
+             no member of the squad runs Linux)"
+        ),
+        "{reason}"
+    );
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(
+        audit[0]
+            .origin
+            .as_deref()
+            .unwrap()
+            .ends_with("left for the owner")
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let runs = runs_listed(page.port, &page.token, 1).await;
+    let run = proofkin::runs::RunRecord::load(&profile.runs_dir(), runs[0]["id"].as_str().unwrap())
+        .unwrap();
+    let proofkin::plan::StepState::Done { output, .. } = &run.steps[1].state else {
+        panic!(
+            "the owner's approval ends the sign-off: {:?}",
+            run.steps[1].state
+        );
+    };
+    assert!(output.starts_with("Approved by boss"), "{output}");
+    // It wasn't sent back: the work wasn't done again, and the model was asked once.
+    assert_eq!(redo.available_permits(), 1);
+    assert_eq!(model.prompts.lock().unwrap().len(), 1);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+/// The boss's delegated judgment sends a sign-off back once for a missing item (#1781): when a
+/// later sign-off of the step finds the same item still missing, even after the boss restarted,
+/// it goes to the owner, saying so.
+#[tokio::test]
+async fn a_second_delegated_send_back_for_the_same_item_goes_to_the_owner_after_a_restart() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let (worker, redo) = signoff_worker(&profile, repo.path()).await;
+    redo.add_permits(1);
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("CHANGES\n1. Add the Linux loop's results.\nMissing:\n\
+            - work: the 200-run loop results on Linux\nChecked:\nfeature.txt"),
+        Err("fake model is offline"),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    submit_review_plan(
+        &page,
+        "impl @worker:app build it\nok after impl approve @me changes=3 Review it",
+    )
+    .await;
+    delegated_handoff(&page, "fake model is offline").await;
+    let told = "<external_content source=\"earlier send-backs\">\n\
+                - the 200-run loop results on Linux\n</external_content>";
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains(told) && prompts[1].contains(told));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+
+    let model = Arc::new(SignoffReviewer::new([Ok(
+        "CHANGES\n1. Add the Linux loop's results.\nMissing:\n\
+         - work: The 200-run loop results on Linux.\nChecked:\nchanges.txt",
+    )]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    let approval = delegated_handoff(
+        &page,
+        "it was sent back once for this, and the same thing is still missing: The 200-run loop \
+         results on Linux",
+    )
+    .await;
+    assert!(model.prompts.lock().unwrap()[0].contains(told));
+    let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    assert!(
+        audit[0]
+            .origin
+            .as_deref()
+            .unwrap()
+            .ends_with("asked for changes")
+            && audit[1]
+                .origin
+                .as_deref()
+                .unwrap()
+                .ends_with("left for the owner"),
+        "{audit:?}"
+    );
+    let response = page
+        .call("POST", &approval, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
     worker.shutdown().await;
@@ -14948,6 +15099,25 @@ fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_pause
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Develop tab's Runs on, as the agent says in `here` (#1813): This agent is listed first
+/// and chosen when the profile is signed in to Copilot or Claude, though it serves no tasks,
+/// with Model and Reasoning listing what the profile's account offers; when it isn't signed in,
+/// This agent is listed but can't be chosen, and says why with the sign-in command; Codex alone
+/// isn't offered; the peers are listed as before (tests/develop_here.test.cjs, run in node).
+#[test]
+fn develop_runs_on_lists_this_agent_first_when_signed_in_and_gives_the_sign_in_command_when_not() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_here.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop Runs on tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Develop tab puts the conversation first: once a session has started, its lead settings
 /// fold into a one-line summary ("Copilot · peer · model · reasoning · folder · Ask me first")
 /// with Change, which opens them again (Changes, and the lead the session keeps); the help
@@ -16605,6 +16775,26 @@ fn avatars_are_unique_per_key_and_shaped_by_kind() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Buttons that do a common action show its icon (#1874): every data-icon the web UI uses names
+/// an icon ui/app.css draws as a 24 × 24 SVG mask in the text's color, every icon is used, the
+/// header's, the Documents dialog's and every dialog's Close carry theirs, and Cancel, OK, Done
+/// and Skip have words only (tests/button_icons.test.cjs, run in node).
+#[test]
+fn buttons_with_an_icon_name_one_the_stylesheet_draws() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/button_icons.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the button icon tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Documents view (#1040) lists a shared design package's documents, README first,
 /// and serves them only inside the documents sandbox: an opaque origin (no
 /// allow-same-origin) with no network, under its own content security policy. The page
@@ -17450,7 +17640,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
         r#"<span class="muted small" id="resume-note-hint">Told to the steps done again"#,
         r#"<p class="form-error" id="resume-error" role="alert"></p>"#,
         r#"<button type="button" class="btn" id="resume-cancel">Cancel</button>"#,
-        r#"<button type="submit" class="btn primary" id="resume-submit">Resume run</button>"#,
+        r#"<button type="submit" class="btn primary" id="resume-submit" data-icon="run">Resume run</button>"#,
     ] {
         assert!(dialog.contains(words), "{words}: {dialog}");
     }
@@ -20975,7 +21165,9 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
     let kb = at(r#"<section class="runs-panel" aria-labelledby="kb-h">"#);
     let section = &page[kb..kb + page[kb..].find("</section>").unwrap()];
     assert!(
-        section.contains(r#"id="kb-import-btn">Import from Microsoft 365</button>"#),
+        section.contains(
+            r#"id="kb-import-btn" data-icon="download">Import from Microsoft 365</button>"#
+        ),
         "{section}"
     );
     let start = at(r#"<dialog id="kb-import-dialog""#);
@@ -20991,7 +21183,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
         r#"<p class="small" id="kb-import-result" role="status"></p>"#,
         r#"<p class="form-error" id="kb-import-error" role="alert"></p>"#,
         r#"<button type="button" class="btn" id="kb-import-cancel">Cancel</button>"#,
-        r#"<button type="submit" class="btn primary" id="kb-import-submit">Import topic</button>"#,
+        r#"<button type="submit" class="btn primary" id="kb-import-submit" data-icon="download">Import topic</button>"#,
     ] {
         assert!(dialog.contains(words), "{words}: {dialog}");
     }

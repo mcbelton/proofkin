@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DEVELOP-RUNS-ON-HERE-1813",
+      "area": "lead sessions",
+      "claim": "The Develop tab's Runs on follows what GET /api/develop/sessions says in here: This agent is listed first, before the peers, and a new session chooses it, when the profile is signed in to Copilot or Claude, whether or not this agent serves tasks with the provider, and Model and Reasoning list the models and reasoning levels the profile's account offers. When the profile is signed in to neither, This agent is still listed, marked not signed in, and can't be chosen: Runs on says why, with the sign-in command (proofkin auth login copilot --profile <profile>), and Send says so when no peer can take the lead. Codex alone isn't offered, and the peers are listed, marked and chosen as before.",
+      "tests": [
+        "ui::develop_runs_on_lists_this_agent_first_when_signed_in_and_gives_the_sign_in_command_when_not"
+      ]
+    }
+  ]
+}

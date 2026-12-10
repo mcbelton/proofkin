@@ -9,7 +9,7 @@ async function loadGithub() {
   $("#new-repo-btn").hidden = !signedIn;
   if (!signedIn) {
     box.append(el("p", { class: "muted small", text: "Sign in to clone your repositories, let agents work on them on their own branches, and open pull requests." }),
-      el("button", { type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
+      el("button", { "data-icon": "sign-in", type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
       githubCopilotReview());
     return;
   }
@@ -47,9 +47,10 @@ async function loadGithub() {
           text: "No CI",
         }) : null),
       el("div", { class: "repo-actions" },
-        el("button", { type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
+        el("button", { "data-icon": "refresh", type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
         r.no_ci ? addCiButton(r.name) : null,
         el("button", {
+          "data-icon": "documents",
           type: "button", class: "btn small", "aria-label": `Documents of ${r.slug}`,
           title: "Read its Markdown documents and diagrams at a branch or a pull request, through GitHub",
           onclick: (e) => docsView.open({ repo: r.name }, e.currentTarget),

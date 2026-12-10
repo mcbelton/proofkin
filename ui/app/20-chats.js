@@ -389,6 +389,7 @@ function askTurnNode(turn, announce = false) {
     node.append(el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }));
     if (retry) {
       node.append(el("div", { class: "task-actions" }, el("button", {
+        "data-icon": "refresh",
         type: "button", class: "btn small", title: "Ask this question again",
         id: task.id == null ? null : `ask-retry-${task.id}`,
         onclick: () => retryWorkiqAsk(turn),

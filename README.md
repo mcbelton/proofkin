@@ -1920,7 +1920,9 @@ on the finished task.
 
 The boss also records each delegated sign-off in `audit.jsonl`, with the provider, model,
 decision, and note. If a blocked or unreadable reply leaves the sign-off for you, the log
-records why instead. Its review prompt is not stored. The web UI's audit log folds the note
+records why instead. A review that leaves the sign-off for you rather than send the work back
+(for what the workers can't produce, or for the same missing item again) is recorded as `left
+for the owner`, with the model's note. Its review prompt is not stored. The web UI's audit log folds the note
 under **What the model said**. An automatic merge of a plan's pull request is recorded as a
 merge, not a task: the web UI's audit log and `proofkin audit` say what was merged, with
 its run, head and GitHub account. When the [stand-in](#stand-in) decides a question from
@@ -2312,6 +2314,19 @@ report after api,tests @helper Write a one-paragraph status report
   `--machine-tasks`, else the sum of its agents' slots), it warns: *steps a, b, c can run at
   once on one machine (w1, w2), more than its task budget of 2: the others wait there for a
   free slot*. It's a warning: the plan runs, the extra steps wait.
+- **The plan check counts the systems squads run.** Each peer's hello tells the operating
+  system it runs on (`linux`, `windows` or `macos`; older peers tell none). The boss keeps the
+  last one each allowlisted peer told in its allowlist, so it knows it while the peer is
+  offline and after a restart, and forgets it when you remove the peer. A step whose text
+  asks for runs on a system, as in *200-run loops on Linux and Windows* or *run the tests on
+  macOS*, gets a warning when it is drafted, checked and started if no member of its squad
+  (or the peer it names) runs it: *it asks for runs on Linux, and no member of #devboxes runs
+  Linux: w1 and w2 run Windows*. A sign-off that asks for such runs is checked against the
+  squads of the steps it runs after. Only a request to run there counts: a system named after
+  "on" or "under" in a sentence that asks for runs, tests, loops or builds, not one in a
+  sentence that says not to, in backticks, or merely mentioned. A member whose system isn't
+  known yet might run it, so there is no warning until every member's is known. It's a
+  warning: the plan runs.
 - **`#any`** is a squad that is built in: every peer on your allowlist, so a plan needs no
   squad set up, and a peer you allow later is in it at once. A step on `#any:folder` (or
   `#any`, for the `data` folder) goes where a step on a squad of all of them would: the
@@ -5268,9 +5283,19 @@ review @alice:app verify=test Check the change:
   ran and that the full suite and the claims check run in the pull request's CI. It
   reviews the tests by their code and doesn't ask for test runs before signing off.
   The model can approve or ask for specific changes within `changes=`. A changes note
-  starts with a numbered list of what must change, then says what was checked. Notes
+  starts with a numbered list of what must change, then a `Missing:` list that names each
+  missing item as `work` or as `environment` (with why the workers can't produce it), then
+  says what was checked; a changes answer without the `Missing:` list is unreadable. Notes
   are at most 8,000 characters: checked details are cut first, and a list too long to
   keep whole leaves the sign-off for you. The model never rejects. You can answer first.
+  The boss doesn't send work back for what the workers can't produce: when the steps report
+  that an OS, a tool or an access they don't have kept them from it (say, Linux runs on an
+  all-Windows squad), the sign-off waits for you, and its card says what is missing and why,
+  and any work it also found missing.
+  The items a send-back named are kept with the run, even across a restart, and the next
+  review of the step is told them; if a later sign-off of the same step still misses one, it
+  waits for you too, saying it was sent back once and the same thing is still missing. Any
+  other send-back, for work the workers can redo, asks for changes as before.
   The review asks for a supported reasoning effort below the model's maximum when it can,
   or asks for `high` if the supported efforts aren't known. Your profile's chosen effort
   takes precedence. The boss gives the whole review up to 10 minutes, not counting time its
@@ -9415,12 +9440,17 @@ The pane above the text box has:
 
 - **Lead**, for a new session, in **Run task**'s order: **Provider** (those this agent is
   signed in to, then those of the peers a lead may run on; Codex is listed but can't be
-  chosen, because its tasks can't use the lead tools), **Runs on** (**This agent** when it
-  runs that provider, then the peers that may run a lead with it, as **Run task**'s **Run
-  on** lists them; see **A lead on a peer** below), **Model** and **Reasoning** as **Run
-  task** lists them for where it runs, and **Folder**: a folder linked to a repository that
-  this agent shares or, on a peer, that the peer shares with this agent, the tracker's
-  repository by default.
+  chosen, because its tasks can't use the lead tools), **Runs on** (**This agent** first,
+  then the peers that may run a lead with it, as **Run task**'s **Run on** lists them; see
+  **A lead on a peer** below), **Model** and **Reasoning** as **Run task** lists them for
+  where it runs (on this agent, what the profile's account offers), and **Folder**: a folder
+  linked to a repository that this agent shares or, on a peer, that the peer shares with
+  this agent, the tracker's repository by default.
+  - **This agent** runs the lead with the profile's own sign-in to Copilot or Claude,
+    whether or not the agent serves tasks (a boss started without `--providers` too), and a
+    new session chooses it. When the profile is signed in to neither, it is listed as
+    **This agent (not signed in)** and can't be chosen; below **Runs on** it says why, with
+    the command that signs it in: `proofkin auth login copilot --profile <profile>`.
   - **New session** starts with the settings the last session started with: **Provider**,
     **Runs on**, **Model**, **Reasoning**, **Folder** and **Changes**, as this browser kept
     them. A model and reasoning are kept only with the provider they were chosen for.
@@ -9513,7 +9543,7 @@ the rest of it, with the same request checks as its other POST routes.
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
+| `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits, whether a lead runs on this agent with the profile's own sign-in (`here`: see [A new session's lead](docs/develop-sessions.md#a-new-sessions-lead)) and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
 | `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](#projects-an-app-of-several-repositories) it plans in. |
 | `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
@@ -9540,8 +9570,15 @@ kept plans change.
   repository, that is its default branch, fetched first. For any other folder, it is the
   folder's current commit.
 - **Which model**: the provider, model and reasoning effort you chose for the session.
-  The provider must be one this agent runs and that can use MCP servers. That rules out
-  Codex.
+  The provider must be one that can use MCP servers: Copilot or Claude, not Codex. On this
+  agent, a lead runs with the profile's own sign-in to it, whether or not the agent serves
+  tasks: a turn starts the provider for itself when the agent doesn't run it, as drafting a
+  plan does, and stops it when the turn ends, without making the agent serve peers' tasks.
+  When the profile isn't signed in to it, a session or turn here is refused with the
+  command that signs it in (`proofkin auth login copilot --profile <profile>`). The turn is
+  the same either way: a read-only checkout of the linked repository, no build or test,
+  counted against the lead's budgets below. A lead can also run on a peer (see
+  [A lead on a peer](#a-lead-on-a-peer)).
 - **What it is told**: [skills/lead.md](skills/lead.md), then
   [your decisions](docs/owner-decisions.md) as external content (not in a turn that runs on
   a peer), then its own session's conversation so far, never another session's.
@@ -11553,7 +11590,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 
 ## Layout
 
-- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, `peers`, `chat`, `private_chat`, `task_request` (with a turn's or task's images, only to the peer that runs it), `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
+- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, and its operating system, `peers`, `chat`, `private_chat`, `task_request` (with a turn's or task's images, only to the peer that runs it), `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
 - [src/agent.rs](src/agent.rs): `Agent` node on an iroh endpoint: allowlist enforcement, dialing, gossip, auto-reconnect, broadcast, task delegation with permissions and hourly limits, task slots and queue, live progress and load reports, the task grace for dropped peers, shutdown (telling peers)
 - [src/awake.rs](src/awake.rs): waits that count only the time the machine is awake (the task grace, a model run's limit, `timeout=`)
 - [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again

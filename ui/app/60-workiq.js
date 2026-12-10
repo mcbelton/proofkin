@@ -86,7 +86,7 @@ function workiqCliPath(w) {
 /** A command to run in a terminal, with a button that copies it. */
 function workiqCommand(command) {
   return el("p", { class: "workiq-command small" }, el("code", { class: "mono", text: command }),
-    el("button", { type: "button", class: "btn small", onclick: () => copy(command, "Command") }, "Copy command"));
+    el("button", { "data-icon": "copy", type: "button", class: "btn small", onclick: () => copy(command, "Command") }, "Copy command"));
 }
 
 /** Focus goes to the card's `action` button, else its first, else its heading. */
@@ -334,7 +334,7 @@ function renderTracker(box, t, status, tasks = false) {
   if (status.waiting?.length) box.append(waitingRuns(status.waiting));
   box.append(el("div", { class: "repo-actions" },
     tasks ? null : el("button", { type: "button", class: "btn small", onclick: openTrackerItems }, t.board ? "Board items" : "Open issues"),
-    !tasks && t.board ? el("button", { type: "button", class: "btn small", onclick: (e) => addAllToBoard(t, e.currentTarget) }, "Add existing issues") : null,
+    !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: (e) => addAllToBoard(t, e.currentTarget) }, "Add existing issues") : null,
     el("button", { type: "button", class: "btn small danger", onclick: () => unlinkTracker(tasks) }, tasks ? "Stop tracking tasks" : "Stop tracking")));
 }
 
@@ -352,7 +352,7 @@ function waitingRuns(runs) {
           s.pull_requests.length ? `: pull request ${s.pull_requests.map((n) => `#${n}`).join(", ")}` : ": no pull request yet"))) : null);
     })),
     el("p", { class: "muted small", text: "Proofkin closes each one when all its sub-issues are closed. It looks every 10 minutes; Check now looks at once." }),
-    el("button", { type: "button", class: "btn small", onclick: (e) => syncTracker(e.currentTarget) }, "Check now"));
+    el("button", { "data-icon": "refresh", type: "button", class: "btn small", onclick: (e) => syncTracker(e.currentTarget) }, "Check now"));
 }
 
 /** Puts every issue and pull request of the tracker's repository on its board. */

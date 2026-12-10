@@ -1134,11 +1134,15 @@ async fn run_plan_here(
                     let mut kept = progress.lock().unwrap();
                     if let Some(sent) = kept.sent.get_mut(step)
                         && let crate::plan::SentWork::Approval {
-                            round, superseded, ..
+                            round,
+                            superseded,
+                            sent_back,
+                            ..
                         } = &mut sent.work
                     {
                         *round = review.round;
                         *superseded = true;
+                        sent_back.clone_from(&review.sent_back);
                         kept.save(&dir);
                     }
                 } else {
