@@ -211,6 +211,7 @@ const MODELS_JS: &str = include_str!("../ui/models.js");
 const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
 const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
+const TASK_ASK_AGAIN_JS: &str = include_str!("../ui/task-ask-again.js");
 const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
 const PLANS_GRAPH_JS: &str = include_str!("../ui/plans-graph.js");
 const PLANS_VIEW_JS: &str = include_str!("../ui/plans-view.js");
@@ -375,6 +376,12 @@ struct TaskView {
     /// [`images`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<crate::images::ShownImage>,
+    /// For a question sent through Chat: what it asked, so Tasks can ask it again (#1808).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<chat::ChatAsk>,
+    /// The task that asked this question again (#1808).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked_again: Option<u64>,
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -1479,7 +1486,7 @@ async fn start_inner(
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
-    let (tasks, stopped, kept_id) = load_tasks(&info.profile.tasks_path());
+    let (tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path());
     // The images of tasks that weren't kept across the restart went with them.
     forget_images_of_others(&info.profile.task_images(), &tasks);
     // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
@@ -1549,20 +1556,10 @@ async fn start_inner(
     let _ = shared.auto_resumes.set(retries.clone());
     watch_keep_awake(&shared);
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
-    let stopped = stopped.saturating_sub(resume_plans(&shared));
+    stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
-    if stopped > 0 {
-        let (were, they, them) = if stopped == 1 {
-            ("task was", "it", "it")
-        } else {
-            ("tasks were", "they", "them")
-        };
-        shared.system(
-            "warn",
-            format!(
-                "{stopped} {were} cancelled because the agent stopped before {they} finished; run {them} again if you still need {them}"
-            ),
-        );
+    if let Some(note) = stopped.note() {
+        shared.system("warn", note);
         // Kept as cancelled from now on.
         shared.unsaved.notify_one();
     }
@@ -2463,6 +2460,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
         )
         .route(
+            "/task-ask-again.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
+        )
+        .route(
             "/layout.js",
             get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
         )
@@ -3054,6 +3055,8 @@ mod tests {
             card: StepCard::default(),
             plan_run: PlanRunView::default(),
             images: Vec::new(),
+            chat: None,
+            asked_again: None,
         }
     }
 }

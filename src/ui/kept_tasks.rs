@@ -65,6 +65,10 @@ struct StoredTask {
     plan_run: PlanRunView,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<crate::images::ShownImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<chat::ChatAsk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_again: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -119,6 +123,8 @@ impl From<&TaskView> for StoredTask {
             card: t.card.clone(),
             plan_run: t.plan_run.clone(),
             images: t.images.clone(),
+            chat: t.chat.clone(),
+            asked_again: t.asked_again,
         }
     }
 }
@@ -187,13 +193,80 @@ impl StoredTask {
             card,
             plan_run: self.plan_run,
             images: self.images,
+            chat: self.chat,
+            asked_again: self.asked_again,
         }
     }
 }
 
+/// The kept tasks the agent stopped in the middle, by kind: their note in the feed says how
+/// each goes on (see [`stopped_note`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stopped {
+    /// Questions sent through Chat: **Ask again** on their card.
+    pub(super) questions: usize,
+    /// Plan steps: their plan goes on, or resumes with **Resume…**.
+    pub(super) steps: usize,
+    /// Other tasks.
+    pub(super) others: usize,
+}
+
+/// What the feed says of the tasks a restart cancelled, by kind; None when there are none.
+impl Stopped {
+    pub(super) fn note(self) -> Option<String> {
+        let Self {
+            questions,
+            steps,
+            others,
+        } = self;
+        let all = questions + steps + others;
+        let (were, they, them) = if all == 1 {
+            ("task was", "it", "it")
+        } else {
+            ("tasks were", "they", "them")
+        };
+        let one =
+            |n: usize, single: &'static str, many: &'static str| if n == 1 { single } else { many };
+        let mut ways = Vec::new();
+        if questions > 0 {
+            ways.push(format!(
+                "ask {} again with Ask again on {} in Tasks",
+                one(questions, "the chat question", "the chat questions"),
+                one(questions, "its card", "their cards"),
+            ));
+        }
+        if steps > 0 {
+            ways.push(format!(
+                "resume {} with Resume… on {}",
+                one(steps, "the plan step's plan", "the plan steps' plans"),
+                one(steps, "the plan's card", "their plans' cards"),
+            ));
+        }
+        if others > 0 {
+            ways.push(if all == others {
+                format!("run {them} again")
+            } else {
+                format!(
+                    "run {} again",
+                    one(others, "the other task", "the other tasks")
+                )
+            });
+        }
+        let ways = match &ways[..] {
+            [] => return None,
+            [only] => only.clone(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        };
+        Some(format!(
+            "{all} {were} cancelled because the agent stopped before {they} finished; \
+         if you still need {them}, {ways}"
+        ))
+    }
+}
+
 /// The tasks kept from before the agent last stopped (none if there are none or the
-/// file can't be read), how many of them it stopped, and the next ID it kept.
-pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize, u64) {
+/// file can't be read), those of them it stopped, and the next ID it kept.
+pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, Stopped, u64) {
     let file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<TaskFile>(&bytes)
             .with_context(|| format!("parsing {}", path.display())),
@@ -202,17 +275,25 @@ pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, usize, u64) 
     };
     match file {
         Ok(file) => {
-            let stopped = file
-                .tasks
-                .iter()
-                .filter(|t| matches!(t.status.as_str(), "running" | "waiting"))
-                .count();
+            let mut stopped = Stopped::default();
+            for t in &file.tasks {
+                if !matches!(t.status.as_str(), "running" | "waiting") {
+                    continue;
+                }
+                if t.plan.is_some() {
+                    stopped.steps += 1;
+                } else if t.chat.is_some() {
+                    stopped.questions += 1;
+                } else {
+                    stopped.others += 1;
+                }
+            }
             let tasks = file.tasks.into_iter().map(StoredTask::into_view).collect();
             (tasks, stopped, file.next_id)
         }
         Err(e) => {
             eprintln!("the tasks from before are not shown: {e:#}");
-            (Vec::new(), 0, 0)
+            (Vec::new(), Stopped::default(), 0)
         }
     }
 }
@@ -278,6 +359,83 @@ pub(super) fn keep_tasks(shared: &AppState) {
 mod tests {
     use super::super::plan_start::step_target;
     use super::*;
+
+    /// A chat question the agent stopped in the middle comes back cancelled with what it
+    /// asked, so Tasks still offers Ask again after a restart, and the links between a
+    /// question and the one that asked it again are kept (#1808).
+    #[test]
+    fn a_chat_questions_choices_and_links_are_kept_after_a_restart() {
+        let asked = chat::ChatAsk {
+            target: "local".into(),
+            provider: Some(Provider::Copilot),
+            model: Some("echo-other".into()),
+            effort: Some("high".into()),
+            repeats: Some(3),
+        };
+        let mut task = super::super::tasks::standalone_task(
+            7,
+            Provider::Copilot,
+            "When does Osprey launch?".into(),
+            "this agent".into(),
+            None,
+        );
+        task.chat = Some(asked.clone());
+        task.asked_again = Some(9);
+        let file = TaskFile {
+            tasks: vec![StoredTask::from(&task)],
+            next_id: 10,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let (tasks, stopped, _) = load_tasks(&path);
+        assert_eq!(
+            stopped,
+            Stopped {
+                questions: 1,
+                ..Stopped::default()
+            }
+        );
+        let [restored] = &tasks[..] else {
+            panic!("one task: {}", tasks.len());
+        };
+        assert_eq!(restored.status, "cancelled");
+        assert_eq!(restored.chat.as_ref(), Some(&asked));
+        assert_eq!(restored.asked_again, Some(9));
+    }
+
+    /// The feed's note on the tasks a restart cancelled says where each goes on: a chat
+    /// question with Ask again in Tasks, a plan step with its plan's Resume… (#1808).
+    #[test]
+    fn the_note_on_cancelled_tasks_says_where_each_kind_goes_on() {
+        let note = |questions, steps, others| {
+            Stopped {
+                questions,
+                steps,
+                others,
+            }
+            .note()
+        };
+        assert_eq!(note(0, 0, 0), None);
+        let start = "1 task was cancelled because the agent stopped before it finished; \
+                     if you still need it, ";
+        assert_eq!(
+            note(1, 0, 0).unwrap(),
+            format!("{start}ask the chat question again with Ask again on its card in Tasks")
+        );
+        assert_eq!(
+            note(0, 1, 0).unwrap(),
+            format!("{start}resume the plan step's plan with Resume… on the plan's card")
+        );
+        assert_eq!(note(0, 0, 1).unwrap(), format!("{start}run it again"));
+        assert_eq!(
+            note(2, 1, 1).unwrap(),
+            "4 tasks were cancelled because the agent stopped before they finished; if you \
+             still need them, ask the chat questions again with Ask again on their cards in \
+             Tasks, resume the plan step's plan with Resume… on the plan's card and run the \
+             other task again"
+        );
+    }
 
     #[test]
     fn a_plan_steps_card_carries_what_its_graph_node_shows_and_keeps_it_saved() {

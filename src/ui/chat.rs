@@ -174,6 +174,105 @@ pub(super) struct AskBody {
     /// context source (see [`super::images`]).
     #[serde(default)]
     images: Vec<crate::images::NewImage>,
+    /// The task of the question this one asks again, from **Ask again** in Tasks (#1808).
+    repeats: Option<u64>,
+}
+
+/// What a question sent through Chat asked, as its task keeps it, so Tasks can ask it again
+/// (#1808).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ChatAsk {
+    /// The responder as Chat names it: `local`, a peer's endpoint ID, `workiq` or
+    /// `workiq:<agent id>`.
+    pub(super) target: String,
+    /// None for Microsoft 365, which answers without a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort: Option<String>,
+    /// The task of the question it asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repeats: Option<u64>,
+}
+
+impl ChatAsk {
+    fn of(body: &AskBody) -> Self {
+        let chosen = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            target: body.target.clone(),
+            provider: body.provider,
+            model: chosen(&body.model),
+            effort: chosen(&body.effort).map(|e| e.to_ascii_lowercase()),
+            repeats: body.repeats,
+        }
+    }
+}
+
+/// Checks that `ask` may ask again the question it repeats, as `prompt`: a question sent
+/// through Chat (never a plan step) that failed or was cancelled, wasn't asked again yet and
+/// had no images, asked of the same responder with the same choices.
+fn check_repeat(app: &Shared, ask: &ChatAsk, prompt: &str) -> Result<(), ApiError> {
+    let Some(id) = ask.repeats else {
+        return Ok(());
+    };
+    let tasks = app.tasks.lock().unwrap();
+    let Some(old) = tasks.iter().find(|t| t.id == id) else {
+        return Err(bad_request(format!("Task #{id} is no longer in Tasks.")));
+    };
+    let Some(asked) = old.chat.as_ref().filter(|_| old.plan.is_none()) else {
+        return Err(bad_request(format!(
+            "Task #{id} wasn't asked through Chat: only a question can be asked again."
+        )));
+    };
+    if !matches!(old.status, "failed" | "cancelled") {
+        return Err(bad_request(format!(
+            "Task #{id} is {}: only a question that failed or was cancelled can be asked again.",
+            old.status
+        )));
+    }
+    if let Some(again) = old.asked_again {
+        return Err(bad_request(format!(
+            "Task #{id} was already asked again (#{again})."
+        )));
+    }
+    if !old.images.is_empty() {
+        return Err(bad_request(IMAGES_ASK_FROM_CHAT));
+    }
+    let same = ChatAsk {
+        repeats: None,
+        ..asked.clone()
+    } == ChatAsk {
+        repeats: None,
+        ..ask.clone()
+    };
+    if !same || old.prompt != prompt.trim() {
+        return Err(bad_request(format!(
+            "Ask again asks task #{id}'s responder the same question, with the same provider, \
+             model and effort."
+        )));
+    }
+    Ok(())
+}
+
+/// Why a question with images isn't asked again from Tasks.
+const IMAGES_ASK_FROM_CHAT: &str =
+    "This question had images, which aren't kept to ask it again: ask it again from Chat.";
+
+/// Links the question `ask` repeats to `id`, the task that asks it again.
+fn link_repeat(app: &Shared, ask: &ChatAsk, id: u64) {
+    if let Some(old) = ask.repeats {
+        app.update_task(old, |t| {
+            t.asked_again.get_or_insert(id);
+        });
+    }
 }
 
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
@@ -184,8 +283,10 @@ pub(super) async fn ask(
     body: Result<Json<AskBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
+    let asked = ChatAsk::of(&body);
+    check_repeat(&app, &asked, &body.prompt)?;
     if body.target == "workiq" || body.target.starts_with("workiq:") {
-        return ask_workiq(&app, body).await.map(no_store);
+        return ask_workiq(&app, body, asked).await.map(no_store);
     }
     if body.conversation.is_some() {
         return Err(bad_request(
@@ -226,7 +327,8 @@ pub(super) async fn ask(
         attempts: None,
         images: body.images,
     };
-    let task = start_task_with(&app, body, None, true)?;
+    let task = start_task_with(&app, body, None, Some(asked.clone()))?;
+    link_repeat(&app, &asked, task.id);
     let hits = if lookup {
         app.agent
             .lookup_chat_context(&task.prompt, responder, previewed.as_deref())
@@ -277,7 +379,11 @@ pub(super) fn workiq_stopped(shared: &Shared, by: &str) -> String {
 /// Starts a Microsoft 365 ask as a running task and returns it at once. What Work IQ reports
 /// while it answers updates the task over the page's live stream; `DELETE /api/tasks/{id}`
 /// stops it. The conversation keeps a turn only once its answer is in.
-async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiError> {
+async fn ask_workiq(
+    app: &AppState,
+    body: AskBody,
+    asked: ChatAsk,
+) -> Result<Json<Value>, ApiError> {
     if body.provider.is_some()
         || body.model.is_some()
         || body.effort.is_some()
@@ -320,7 +426,9 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
     let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), body.target, None);
     task.workiq = true;
+    task.chat = Some(asked.clone());
     app.add_task(&task);
+    link_repeat(app, &asked, id);
 
     let shared = app.clone();
     let handle = tokio::spawn(async move {
