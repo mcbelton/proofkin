@@ -183,11 +183,14 @@ jobs:
           fi
 
   # Closes report-failure's issue once the tests and the image pass on main again. Never for a
-  # pull request or another branch.
+  # pull request or another branch. Not success(): image needs changes, which runs only for
+  # pull requests, and success() counts every job before this one, so it would be false on
+  # every push to main (#1896). It checks its needs' results instead.
   close-failure-issue:
     needs: [test, image]
     if: >-
-      success() && github.ref == 'refs/heads/main'
+      !cancelled() && needs.test.result == 'success' && needs.image.result == 'success'
+      && github.ref == 'refs/heads/main'
       && (github.event_name == 'push' || github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
