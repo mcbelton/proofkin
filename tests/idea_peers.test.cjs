@@ -64,6 +64,7 @@ const qa = { name: "qa", members: [member("office")] };
 const state = { peers, squads: [any, devboxes, m365] };
 const sandbox = Object.assign(loadApp({}), { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
 Object.assign(sandbox, { api, toast, state });
+vm.runInContext(read("menu.js"), sandbox, { filename: "menu.js" });
 vm.runInContext(read("idea.js"), sandbox, { filename: "idea.js" });
 vm.runInContext("initIdeas()", sandbox);
 

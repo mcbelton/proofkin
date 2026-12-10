@@ -240,6 +240,7 @@ mod tests {
             &self,
             text: String,
             _images: BTreeMap<String, Vec<NewImage>>,
+            _attached: BTreeMap<String, Vec<crate::attachments::AttachedText>>,
         ) -> std::result::Result<(u64, String), String> {
             self.asked.lock().unwrap().push("start");
             self.started.lock().unwrap().push(text);

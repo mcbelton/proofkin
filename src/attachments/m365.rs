@@ -1,0 +1,210 @@
+//! Word and PDF files the owner picks from Microsoft 365 to attach to a message (#1840), through
+//! Work IQ with the profile's account: found by what they are about ([`find`]), told before
+//! they are sent ([`crate::workiq::document::picked`]), and read when the message is
+//! ([`read`]). Their text is read on this agent as a sent document's is (see [`super::read`]),
+//! and they keep their sensitivity label, so they follow the rules of imported knowledge: no
+//! peer whose grant lacks the label gets one (see [`super::refusal`]), and one can't be saved
+//! as a topic shared beyond it (see [`super::topic`]).
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use super::{AttachedText, NewDocument};
+use crate::workiq::audit::{CallContext, Purpose};
+use crate::workiq::content::{Audience, UNKNOWN};
+use crate::workiq::context::WorkContext;
+
+/// The most files a search offers.
+const MAX_FOUND: usize = 25;
+/// How much of a search's result text is looked through for files, in characters: only their
+/// names, links and labels are kept.
+const SEARCH_CAP: usize = 64_000;
+
+/// A Word or PDF file on SharePoint or OneDrive Work IQ found, for the owner to pick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Found {
+    pub name: String,
+    pub url: String,
+    /// Its sensitivity label as Work IQ reports it (`unlabeled`, or `no label information`).
+    pub label: String,
+}
+
+/// The Word and PDF files on SharePoint and OneDrive Work IQ finds for `query`, with the
+/// profile's account, for the owner to pick from: by name, link and label, never their text.
+pub async fn find(work: &dyn WorkContext, query: &str) -> Result<Vec<Found>> {
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() {
+        bail!("say what the file is about, or part of its name");
+    }
+    let query: String = query
+        .chars()
+        .take(crate::plan::WORKIQ_QUERY_CHARS)
+        .collect();
+    let call = CallContext::local(Purpose::Attachment);
+    let files = ["OneDriveAndSharePoint"];
+    let result = crate::workiq::context::retrieve_with_fallback(
+        work,
+        &call,
+        &query,
+        "grounding",
+        &files,
+        |_| {},
+    )
+    .await?;
+    let section = crate::workiq::content::retrieval_section_keeping(
+        &result,
+        &Audience::Local,
+        SEARCH_CAP,
+        Some(MAX_FOUND),
+    )?;
+    Ok(section
+        .sources
+        .into_iter()
+        .filter_map(|source| {
+            let url = source.link?;
+            let path = reqwest::Url::parse(&url).ok()?.path().to_ascii_lowercase();
+            let picked = path.ends_with(".docx") || path.ends_with(".pdf");
+            (picked && crate::workiq::document::share_path(&url).is_ok()).then_some(Found {
+                name: source.title,
+                url,
+                label: source.label,
+            })
+        })
+        .collect())
+}
+
+/// The Word or PDF file at the SharePoint or OneDrive link `url`, read through `work` and turned
+/// into text on this agent as a sent document is (see [`super::read`]), with its sensitivity
+/// label: `unknown` when Work IQ gave no label information, which no peer may have.
+pub async fn read(work: &dyn WorkContext, url: &str) -> Result<AttachedText> {
+    let (picked, bytes) = crate::workiq::document::picked_content(work, url).await?;
+    let label = picked.label.clone().unwrap_or_else(|| UNKNOWN.to_owned());
+    let document = NewDocument::new(picked.name.clone(), bytes);
+    let mut read =
+        tokio::task::spawn_blocking(move || super::read(std::slice::from_ref(&document)))
+            .await
+            .context("reading the file stopped")??;
+    let attached = read
+        .pop()
+        .with_context(|| format!("{} gave no text", picked.name))?;
+    Ok(attached.with_labels(vec![label]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use data_encoding::BASE64;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::docx::tests::{docx, para};
+    use crate::workiq::client::ToolResult;
+
+    const WORD: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const LINK: &str = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Board.docx";
+
+    /// Work IQ with one file: `fetch` tells it (with its label, if it has one) and `fetch_blob`
+    /// gives its content. It keeps the tools called.
+    #[derive(Debug)]
+    struct OneFile {
+        mime: &'static str,
+        label: Option<&'static str>,
+        bytes: Vec<u8>,
+        called: Mutex<Vec<&'static str>>,
+    }
+
+    fn answer(structured: Value) -> ToolResult {
+        ToolResult {
+            content: Vec::new(),
+            structured_content: Some(structured),
+            is_error: false,
+            ids: Default::default(),
+        }
+    }
+
+    #[async_trait]
+    impl WorkContext for OneFile {
+        async fn retrieve(
+            &self,
+            _: &CallContext,
+            _: &str,
+            _: &str,
+            _: &[&str],
+        ) -> Result<ToolResult> {
+            bail!("this Work IQ searches nothing")
+        }
+
+        async fn fetch(&self, context: &CallContext, _: &[&str]) -> Result<ToolResult> {
+            assert_eq!(context.purpose, Purpose::Attachment);
+            self.called.lock().unwrap().push("fetch");
+            let mut data = json!({
+                "name": "Board.docx",
+                "size": self.bytes.len(),
+                "file": { "mimeType": self.mime },
+            });
+            if let Some(label) = self.label {
+                data["sensitivityLabel"] = json!({ "displayName": label });
+            }
+            Ok(answer(
+                json!({ "results": [{ "statusCode": 200, "data": data }] }),
+            ))
+        }
+
+        async fn fetch_blob(&self, _: &CallContext, _: &str) -> Result<ToolResult> {
+            self.called.lock().unwrap().push("fetch_blob");
+            Ok(answer(json!({
+                "statusCode": 200,
+                "blobName": "Board.docx",
+                "contentType": self.mime,
+                "sizeBytes": self.bytes.len(),
+                "base64Content": BASE64.encode(&self.bytes),
+            })))
+        }
+    }
+
+    fn board(mime: &'static str, label: Option<&'static str>) -> OneFile {
+        OneFile {
+            mime,
+            label,
+            bytes: docx(&[para("Title", "Board"), para("", "Revenue is up.")].concat()),
+            called: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A Word file picked from Microsoft 365 is read as a sent document is, keeping its
+    /// sensitivity label, or `unknown` when Work IQ gives no label information; a file of
+    /// another type is refused before its content is fetched, and so is a link that isn't a
+    /// SharePoint or OneDrive one, before any call.
+    #[tokio::test]
+    async fn a_picked_file_is_read_as_a_document_keeping_its_sensitivity_label() {
+        let labeled = board(WORD, Some("Confidential"));
+        let read = read(&labeled, LINK).await.unwrap();
+        assert_eq!(read.source, super::super::Source::Document);
+        assert_eq!(read.name, "Board.docx");
+        assert_eq!(read.text, "# Board\n\nRevenue is up.\n");
+        assert_eq!(read.labels, Some(vec!["Confidential".to_owned()]));
+        assert_eq!(*labeled.called.lock().unwrap(), ["fetch", "fetch_blob"]);
+
+        let unlabeled = board(WORD, None);
+        let read = super::read(&unlabeled, LINK).await.unwrap();
+        assert_eq!(read.labels, Some(vec![UNKNOWN.to_owned()]));
+
+        let sheet = board("application/vnd.ms-excel", Some("General"));
+        let error = super::read(&sheet, LINK).await.unwrap_err().to_string();
+        assert!(error.contains("is not a Word or PDF file"), "{error}");
+        assert_eq!(*sheet.called.lock().unwrap(), ["fetch"]);
+
+        let elsewhere = board(WORD, None);
+        let error = super::read(&elsewhere, "https://example.com/Board.docx")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is not a SharePoint or OneDrive link"),
+            "{error}"
+        );
+        assert!(elsewhere.called.lock().unwrap().is_empty());
+    }
+}

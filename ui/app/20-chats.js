@@ -207,7 +207,10 @@ function askTurnsOf(conversation) {
       }
     }
     const live = (state.tasks ?? []).find((t) => t.id === question.task) ?? null;
-    const asked = { id: question.task, prompt: question.text, started_ms: question.at_ms, images: question.images ?? [] };
+    const asked = {
+      id: question.task, prompt: question.text, started_ms: question.at_ms, images: question.images ?? [],
+      attachments: question.attachments ?? [],
+    };
     let task;
     if (answer) {
       const workiq = isWorkiqResponder(answer.by ?? "");
@@ -218,7 +221,10 @@ function askTurnsOf(conversation) {
           ? { sources: answer.sources ?? [], withheld: answer.withheld ?? 0 } : null,
       };
     } else if (live) {
-      task = { ...live, prompt: question.text, images: asked.images.length ? asked.images : live.images ?? [] };
+      task = {
+        ...live, prompt: question.text, images: asked.images.length ? asked.images : live.images ?? [],
+        attachments: asked.attachments.length ? asked.attachments : live.attachments ?? [],
+      };
     } else {
       task = { ...asked, status: conversation.answering ? "running" : "unanswered", output: null };
     }
@@ -324,11 +330,12 @@ function askAnswerNode(task) {
 }
 
 /** Draws the Ask conversation's turns where it was read: at its end, or where it was scrolled
- * to, the control that had the focus focused again. */
+ * to, the control that had the focus focused again (a field with its caret where it was). */
 function renderAskConversation() {
   const log = $("#ask-feed");
   const active = document.activeElement;
   const focused = active && log.contains(active) ? active.id : "";
+  const caret = focused ? chatCaret(active) : null;
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const top = log.scrollTop;
   log.replaceChildren(...chat.thread.turns.map((turn) => askTurnNode(turn)));
@@ -337,7 +344,9 @@ function renderAskConversation() {
       : "Ask a question to start a new conversation. It is kept with its answers, in the list of conversations." }));
   }
   log.scrollTop = atEnd || !top ? log.scrollHeight : top;
-  if (focused) document.getElementById(focused)?.focus();
+  const again = focused ? document.getElementById(focused) : null;
+  again?.focus();
+  if (again && caret) again.setSelectionRange?.(...caret);
 }
 
 /** The Ask conversation's question still waiting for Microsoft 365, if any. */
@@ -346,8 +355,9 @@ function pendingWorkiqTurn() {
 }
 
 /** One turn: the question, then while its responder answers what it is doing and Stop, then
- * the answer, or why there is none (with Try again for Microsoft 365). `announce` reads out an
- * ending that just happened. */
+ * the answer with the next steps in Microsoft 365 it points to (ui/app/22-chat-actions.js), or
+ * why there is none (with Try again for Microsoft 365). `announce` reads out an ending that just
+ * happened. */
 function askTurnNode(turn, announce = false) {
   const { task, name } = turn;
   const node = el("article", { class: "ask-turn" },
@@ -355,6 +365,7 @@ function askTurnNode(turn, announce = false) {
     el("p", { class: "ask-question", text: task.prompt }),
     task.images?.length
       ? imageShownList(task.images, "Images sent with this question", task.id == null ? null : `ask-image-${task.id}`) : null,
+    task.attachments?.length ? attachmentShownList(task.attachments, "Attached to this question") : null,
     el("p", { class: "meta" }, ...wholeWords(name)));
   turn.view = { node };
   if (askRunning(task)) {
@@ -377,6 +388,8 @@ function askTurnNode(turn, announce = false) {
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
+    const steps = chatActionsNode(turn);
+    if (steps) node.append(steps);
   } else if (task.status === "unanswered") {
     node.append(el("p", { class: "muted", text: "No answer was kept for this question." }));
   } else {
@@ -498,7 +511,10 @@ function syncAskTurn(task) {
   const turn = chat.thread.turns.find((t) => t.task.id === task.id);
   if (!turn) return;
   const was = turn.task;
-  turn.task = { ...task, prompt: was.prompt ?? task.prompt, images: was.images?.length ? was.images : task.images };
+  turn.task = {
+    ...task, prompt: was.prompt ?? task.prompt, images: was.images?.length ? was.images : task.images,
+    attachments: was.attachments?.length ? was.attachments : task.attachments,
+  };
   if (askRunning(was)) settleAskTurn(turn, !askRunning(task));
 }
 
@@ -1754,6 +1770,7 @@ function forgetChatList() {
     conversations: [], kept: null, shelf: null, found: null, undo: null, renaming: null, listError: "",
   });
   chat.privateShown = null;
+  forgetChatActions();
   $("#chat-conversations").replaceChildren();
   $("#chat-shelf-list").replaceChildren();
   $("#chat-undo").replaceChildren();

@@ -197,6 +197,11 @@ pub(super) struct AskBody {
     /// context source (see [`super::images`]).
     #[serde(default)]
     images: Vec<crate::images::NewImage>,
+    /// The documents, topics and links attached to the question (#1840): read here first, and
+    /// given in its prompt only to the responder's runner, never to a context source (see
+    /// [`crate::attachments`]).
+    #[serde(default)]
+    attachments: crate::attachments::Attachments,
     /// The task of the question this one asks again, from **Ask again** in Tasks (#1808).
     repeats: Option<u64>,
 }
@@ -266,7 +271,7 @@ fn check_repeat(app: &Shared, ask: &ChatAsk, prompt: &str) -> Result<(), ApiErro
             "Task #{id} was already asked again (#{again})."
         )));
     }
-    if !old.images.is_empty() {
+    if !old.images.is_empty() || !old.attachments.is_empty() {
         return Err(bad_request(IMAGES_ASK_FROM_CHAT));
     }
     let same = ChatAsk {
@@ -285,9 +290,9 @@ fn check_repeat(app: &Shared, ask: &ChatAsk, prompt: &str) -> Result<(), ApiErro
     Ok(())
 }
 
-/// Why a question with images isn't asked again from Tasks.
-const IMAGES_ASK_FROM_CHAT: &str =
-    "This question had images, which aren't kept to ask it again: ask it again from Chat.";
+/// Why a question with images or attachments isn't asked again from Tasks.
+const IMAGES_ASK_FROM_CHAT: &str = "This question had images or attachments, which aren't kept \
+                                    to ask it again: ask it again from Chat.";
 
 /// Links the question `ask` repeats to `id`, the task that asks it again.
 fn link_repeat(app: &Shared, ask: &ChatAsk, id: u64) {
@@ -318,10 +323,17 @@ pub(super) async fn ask(
     State(app): State<AppState>,
     body: Result<Json<AskBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Json(body) = body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
+    let Json(mut body) =
+        body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
     let asked = ChatAsk::of(&body);
     check_repeat(&app, &asked, &body.prompt)?;
     if body.target == "workiq" || body.target.starts_with("workiq:") {
+        if !body.attachments.is_empty() {
+            return Err(bad_request(
+                "Microsoft 365 answers from your Microsoft 365 content: ask it without \
+                 attachments.",
+            ));
+        }
         return ask_workiq(&app, body, asked).await.map(no_store);
     }
     let going_on = match &body.conversation {
@@ -358,8 +370,11 @@ pub(super) async fn ask(
     if going_on.is_none() {
         super::chats::check_room(&app)?;
     }
+    // Read here before anything is sent: only the responder's runner gets them (#1840).
+    let attached = super::tasks::gather(&app, std::mem::take(&mut body.attachments)).await?;
     let target = body.target.clone();
     let images = body.images.clone();
+    let kept = attached.clone();
     let body = TaskBody {
         target: body.target,
         provider,
@@ -371,11 +386,14 @@ pub(super) async fn ask(
         checks: Vec::new(),
         attempts: None,
         images: body.images,
+        attachments: Default::default(),
     };
-    let task = start_task_with(&app, body, None, Some(asked.clone()))?;
+    let task = start_task_with(&app, body, None, Some(asked.clone()), attached)?;
     link_repeat(&app, &asked, task.id);
-    // A peer's agent that offers its owner Work IQ may answer with Microsoft 365 content.
-    let m365 = responder.is_some_and(|peer| app.agent.chat_workiq_peers().contains(&peer));
+    // A peer's agent that offers its owner Work IQ may answer with Microsoft 365 content, and
+    // so may any responder given an attachment that holds some (#1840).
+    let m365 = responder.is_some_and(|peer| app.agent.chat_workiq_peers().contains(&peer))
+        || !crate::attachments::labels(&kept).is_empty();
     let (conversation, archived) = super::chats::keep_question(
         &app,
         going_on.as_ref(),
@@ -385,6 +403,7 @@ pub(super) async fn ask(
             question: &task.prompt,
             task: task.id,
             images: &images,
+            attached: &kept,
             m365,
         },
     );
@@ -513,6 +532,7 @@ async fn ask_workiq(
             question: &prompt,
             task: id,
             images: &[],
+            attached: &[],
             m365: true,
         },
     );

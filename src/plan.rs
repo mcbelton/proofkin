@@ -1595,6 +1595,16 @@ impl StepImages {
         }
         Ok(images)
     }
+
+    /// The text of the documents, topics and links step `step` carries (#1840: an idea's, on
+    /// the steps that start a stage's plan from it), kept beside its images; none when it
+    /// carries none.
+    pub fn attached(&self, step: &str) -> Result<Vec<crate::attachments::AttachedText>> {
+        match (&self.store, self.keys.get(step)) {
+            (Some(store), Some(key)) => store.attached(key),
+            _ => Ok(Vec::new()),
+        }
+    }
 }
 
 /// A step's work as it was sent: a run keeps it to go on after its agent restarts,

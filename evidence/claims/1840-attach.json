@@ -1,0 +1,70 @@
+{
+  "claims": [
+    {
+      "id": "ATTACH-SEND-1840-1",
+      "area": "message attachments",
+      "claim": "Chat's Ask an agent, Run task, the Plan box's draft, Develop and From an idea take a message's attachments beside its images (`attachments`: documents, Word and PDF files picked from Microsoft 365 by their SharePoint or OneDrive links, knowledge topics and links): at most 5 documents and Microsoft 365 files together, 5 topics and 5 links. They are checked and read into text on this agent before anything is sent: a topic as the knowledge base has it, a link only when it names an issue, pull request or file of a repository the profile links, on the host of its GitHub account, read with that account (no other repository or address is read), with an issue's or pull request's first comments; a file of at most 1 MB that is text. Each is cut, redacted and wrapped as external content as a document is.",
+      "tests": [
+        "lib::attachments::links::a_link_names_an_issue_pull_request_or_file_and_only_a_linked_repositorys_is_read",
+        "lib::attachments::links::a_linked_issue_or_file_is_read_as_text_with_its_secrets_redacted"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-2",
+      "area": "message attachments",
+      "claim": "Only the runner of the turn or task a message asks for gets its attachments, in its prompt as external content after the rule for it, never a context source or another peer. A peer gets a knowledge topic only within the topic's sharing scope for it as the knowledge base has it then (a private topic goes to no peer), and Microsoft 365 content (a picked file, or a topic made from such content) only when its grant covers the content's labels (content without label information goes to none); otherwise the message is refused before anything of it is kept or sent, naming the attachment and why, never its text. A task to a squad is refused unless every connected member it may move to may have them, and never moves to a member that may not (one connected since it started too). The task tells the peer the labels of the Microsoft 365 content it holds.",
+      "tests": [
+        "lib::attachments::a_peer_gets_no_topic_beyond_its_scope_nor_a_label_beyond_its_grant",
+        "lib::ui::develop::turns::an_attached_document_reaches_the_lead_turn_as_external_content_and_no_peer_gets_it",
+        "ui::ui_runs_plans_and_shows_squads"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-3",
+      "area": "message attachments",
+      "claim": "A message's attachments are kept with it in the owner-only store that keeps its images (a task's, a lead session's message's, a kept chat conversation's question's, an idea's flow's), as the text a model got, and removed with the message: when it is removed, let go, saved again without them, or its session, conversation or flow is deleted. Only what is told of them leaves the store: their kind, name, size and SHA-256, never their text. The evidence run kept of a task that carried them records the task as it was asked, without their text, and a lead session keeps only which attachment a read_attachment call read.",
+      "tests": [
+        "lib::images::removing_a_message_removes_its_documents_with_its_images",
+        "lib::develop::a_messages_attachments_are_kept_beside_it_and_go_with_its_session",
+        "lib::chats::a_questions_attachments_are_kept_beside_it_and_go_with_its_conversation",
+        "lib::ui::develop::turns::an_attached_document_reaches_the_lead_turn_as_external_content_and_no_peer_gets_it",
+        "ui::ui_runs_plans_and_shows_squads"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-4",
+      "area": "message attachments",
+      "claim": "A lead turn gets the documents, topics and links of the owner's message as external content after it; later turns are told their names only, and read one again with the read_attachment lead tool, which reads the turn's own session only (another session's turn can't), and for a turn on a peer only what that peer may have then.",
+      "tests": [
+        "lib::ui::develop::turns::an_attached_document_reaches_the_lead_turn_as_external_content_and_no_peer_gets_it",
+        "lib::develop::a_messages_attachments_are_kept_beside_it_and_go_with_its_session"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-5",
+      "area": "message attachments",
+      "claim": "A plan draft gets the Plan box's attachments in its prompt as external content, with the knowledge topic each document or link would be saved as. The plan's steps get none of them unless a step names that topic in context=: the drafting check counts an offered topic as there, warns that the owner saves it first, and the draft offers to save it; Run plan's check refuses the plan until the owner saves it as a knowledge topic with a sharing scope of theirs (POST /api/attachments/topic), and its steps then get it within that scope only. Only the owner's own draft in the Plan box takes attachments: the lead's and other agents' drafts are refused any.",
+      "tests": [
+        "lib::plan_draft::attachments_reach_the_drafter_as_external_content_and_no_step_gets_one_unsaved"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-6",
+      "area": "message attachments",
+      "claim": "From an idea passes its problem's attachments on as it passes its images: kept with the flow, and given to the steps that start each stage's plan from the idea only, never in the plan's text, so never posted to the tracker; each such step's peer gets them only as far as it may have them when the step is sent, else the step fails saying why.",
+      "tests": [
+        "lib::idea::an_ideas_attachments_go_with_the_turns_that_plan_from_it_only"
+      ]
+    },
+    {
+      "id": "ATTACH-SEND-1840-7",
+      "area": "message attachments",
+      "claim": "A Word or PDF file the owner picks from Microsoft 365 is told before it is sent and read when the message is, through Work IQ with the profile's account (audited as attachment): another type, a file over 4 MB or one whose label's protection encrypts it is refused before its content is fetched. Its text is read as a sent document's, and it keeps its sensitivity label (unknown without label information), so it follows the rules of imported knowledge: no peer whose grant lacks the label gets it, and saved as a knowledge topic it is marked with its label, refused (writing nothing) with a scope that would share it beyond the label: any, or one that takes a peer whose grant lacks it.",
+      "tests": [
+        "lib::attachments::m365::a_picked_file_is_read_as_a_document_keeping_its_sensitivity_label",
+        "lib::attachments::topic::a_labeled_microsoft_365_document_cant_be_saved_as_a_topic_shared_beyond_its_label",
+        "lib::attachments::a_peer_gets_no_topic_beyond_its_scope_nor_a_label_beyond_its_grant"
+      ]
+    }
+  ]
+}

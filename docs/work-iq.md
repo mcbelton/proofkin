@@ -217,7 +217,10 @@ Browser answers are kept under **Tasks** and in their conversation in the owner'
 (section 10), not in the activity feed or a run's evidence.
 The current question and a bounded transcript of previous turns go directly to `ask`;
 only the current question is hashed in the audit (`chat-ask`). No content goes through
-a local model, a peer or its shared-notes lookup.
+a peer or its shared-notes lookup. Once a browser answer is kept, that question and the
+filtered answer, with its citations in the external-content envelope, go to this agent's own
+model, which proposes the answer's next steps ([Actions from chat](#actions-from-chat));
+nothing else of the conversation does.
 
 ### 4. Data boundary
 
@@ -331,9 +334,11 @@ token:
   In the CLI, repeat `--tool` for
   the subset you want, for example `--workiq --tool fetch --tool search_paths`, or
   `--workiq --changes --tool fetch --tool do_action`. These settings apply to
-  task MCP sessions, not direct Work IQ chat or `@workiq` steps. A selected tool
+  task MCP sessions, not to Chat or `@workiq` steps. A selected tool
   is available only if Work IQ offers it for the connection and the task's policy
-  permits it.
+  permits it. A chat question's responder gets no change tools, but an answer in Chat may
+  offer next steps in Microsoft 365, which the owner makes from their cards, each once,
+  without a folder's server ([Actions from chat](#actions-from-chat)).
 - For each task the agent opens `http://127.0.0.1:<port>/mcp/workiq/<task>` with a random
   per-task bearer, closed when the task ends. The model's MCP config points there and the
   gateway adds the owner's fresh token, so long tasks keep working and the model never sees
@@ -371,8 +376,10 @@ token:
 
 ### 7. Changes in Microsoft 365
 
-A step's model never changes Microsoft 365 itself. In a plan, a step proposes changes, you
-sign them off, and a step with no model makes exactly those, once:
+A step's model never changes Microsoft 365 itself, nor does a chat's responder: in Chat, an
+answer offers its next steps as cards, and your click on one makes exactly its change, once
+([Actions from chat](#actions-from-chat)). In a plan, a step proposes changes, you sign them
+off, and a step with no model makes exactly those, once:
 
 ```text
 draft @worker:app mcp=workiq Draft the replies to this week's open escalations from their threads
@@ -519,6 +526,142 @@ in Proofkin: in the web UI, or with `/approve` in the agent's terminal.
   #N)` instead of the run and step. The title is cut to 200 characters, redacted, and
   stripped of control characters (and of characters that change how text around them shows).
 
+#### Actions from chat
+
+An answer in **Chat › Ask an agent** can offer the owner's next steps in Microsoft 365 that it
+points to, as cards under it headed **Next steps in Microsoft 365**
+([#1745](https://github.com/mcbelton/proofkin/issues/1745); `src/chat_actions.rs`, the routes
+in `src/ui/chat_actions.rs`, the cards in `ui/app/22-chat-actions.js`). A model only proposes
+them: each change is made by the owner's click on its card, which signs off exactly that
+change, once.
+
+- **Which answers.** An answer kept in its conversation from a responder on the owner's own
+  agent: this agent's model, Microsoft 365 Copilot or a Work IQ agent. Never a peer's agent's
+  answer (a digital worker's that uses Work IQ included), a question that failed or was
+  stopped, or the terminal's `/ask-m365`. Only with Work IQ signed in for the profile and a
+  model provider on this agent: without them no card is proposed.
+- **Proposed by this agent's model, at most 6.** Once the answer is kept, this agent's model
+  (the one asked, when it gave the answer, else its first provider's default) gets, in the
+  background: the kinds below, what the owner's Work IQ change tools can do (from
+  `tools/list`), the owner's question, and the answer with its sources in the
+  external-content envelope (`chat:answer`). It runs question-only, in an empty folder, read
+  only, for at most 5 minutes. It writes at most 6 steps in one fenced `m365-actions` block,
+  one JSON object a line: `kind`, `target` (what it acts on), `summary` (one line),
+  `because` (the words of the question or the answer it comes from), `webUrl` (the item's
+  link, optional) and `change`, the exact change in the `m365-changes` form: `tool`, `path`,
+  `body` and, for an update, the ETag as `ifMatch`. Meanwhile the page says it is looking for
+  the next steps (`proposing` in the conversation's API). Nothing else of the conversation
+  goes to the model, and none of it to a peer.
+- **Checked, else dropped.** Each step is held to the rules of every change (**Proposing**,
+  above) and to its kind's: its tool, a path of its shape with the ids Microsoft Graph gives
+  and no query, and its body (at most 32 KB of JSON; words at most 16,000 characters; at most
+  50 recipients). A step that breaks a rule, isn't one of the kinds, lacks a target or a
+  summary, or repeats another is dropped, and so is any past the sixth. With none left, the
+  answer shows no card.
+- **The kinds**, and nothing that deletes: actions are made only with `create_entity`,
+  `update_entity` and `do_action`, never `delete_entity`.
+
+  | Kind | Button | Change |
+  | --- | --- | --- |
+  | `teams_reply` | Send | `create_entity` on `/chats/{id}/messages`, or a channel message's `/replies` |
+  | `mail_send` | Send | `do_action` on `/me/sendMail` |
+  | `mail_reply`, `mail_reply_all` | Send | `do_action` on `/me/messages/{id}/reply` or `/replyAll` |
+  | `meeting_accept`, `meeting_tentative`, `meeting_decline` | Accept, Tentatively accept, Decline | `do_action` on `/me/events/{id}/accept`, `/tentativelyAccept` or `/decline`, with an optional note |
+  | `meeting_new_time` | Propose | `do_action` on `/tentativelyAccept` or `/decline`, with `proposedNewTime` |
+  | `event_show_as` | Change | `update_entity` on `/me/events/{id}`: free, tentative, busy, out of office or working elsewhere |
+  | `event_time` | Move | `update_entity` on `/me/events/{id}`: a new start and end, only for an event the owner organizes |
+  | `event_create` | Create | `create_entity` on `/me/events` |
+  | `reminder_create` | Create | `create_entity` on `/me/events`: a reminder, with no attendees |
+
+  Before an `event_time` change is made, Work IQ's `fetch` reads the event's `isOrganizer`;
+  one the owner doesn't organize ends *failed*, saying to propose a new time instead.
+- **Quoted content adds nothing (#1213).** What the answer quotes (its `>` lines, fenced
+  blocks and external-content envelopes: mail, messages, files, tool results) is data, never
+  instructions. A step is kept only when its `because` is in the owner's question or the
+  answer's own words; one that only quoted words point to is dropped. A recipient only quoted
+  content names is left out of the change, and the card says so (*Left out: …*); a step left
+  without the recipients it needs is dropped. A `webUrl` is kept only when the answer cites
+  that link or its own words give it. The model is told the same rule; the check doesn't
+  rely on it.
+- **A flagged recipient.** A recipient (a mail's to, cc or bcc, or an event's attendees) that
+  neither the question nor the answer names is flagged on the card: *Check the recipients:
+  … isn't named in your question or the answer*, with **Remove** for each.
+- **A draft first.** Each card shows its kind, target and one-line summary, and exactly what
+  its change is: a mail's recipients, subject and first lines (a reply's, without recipients
+  of its own, are those of the mail it answers: its sender, or for a reply all everyone on it,
+  and its subject); a meeting's title, time, response, any new time and the note; an event's
+  title and time, and a new one's attendees, location and reminder; any other change's verb,
+  path and the start of its body. **Exact change** unfolds the tool, path,
+  ETag and body as they are sent, with the change's SHA-256. The owner can **Edit** the
+  draft's words, subject and recipients, remove a recipient, or **Dismiss** it. An edit is
+  held to its kind's rules again, with secrets redacted.
+- **The item, as Microsoft 365 has it.** A change has only its item's id, so once the steps
+  are proposed, one Work IQ `fetch` reads the items they act on, when Work IQ offers `fetch`:
+  a meeting or event's `subject,start,end`, and the `subject,from,toRecipients,ccRecipients`
+  of the mail a reply answers (the owner's own address left out). It is kept on the card
+  (`item`), never sent nor given to a model, and nothing of an answer Work IQ marks other
+  than `allowed` is kept. A card whose item wasn't read says so (*Not read from Microsoft
+  365*), and the target the model wrote says which it is.
+- **Signed off by its digest.** The button names what it does (Send, Accept, Tentatively
+  accept, Decline, Propose, Change, Move, Create) and signs off exactly the change the card
+  shows: the page sends the card's digest, the SHA-256 of the change over its canonical JSON
+  (as a sign-off above shows it), and the agent makes the change only while the draft's
+  change still has that digest. An edit changes the digest and clears any sign-off, so a
+  click on what the card showed before it sends nothing (409: *this draft changed since its
+  card showed it: check it, then sign it off again*) and the card asks for a new sign-off.
+- **Made once.** Before it is sent, the action is kept in its conversation as being made,
+  with its sign-off, under the conversation's lock, so a second click, a reload, another
+  tab or a restart can't send it again (409). It is made once, through the owner's audited
+  Work IQ client, exactly as signed off. A conversation an action is being made in isn't
+  archived meanwhile. An action still being made when the agent stopped is kept as *outcome
+  unknown* when it starts again, and never sent again.
+- **How a card says it ended**, kept in its conversation: *Done*, with **Open the item** (the
+  item's link Work IQ gives, else the answer's link for it); *Done: Microsoft 365 accepted it
+  and finishes it shortly* (202); *Refused by policy*, with Work IQ's words, who can fix it
+  (you, an admin of your tenant, or support) and how; *Failed*, with the classified error
+  (a 4xx status); *Outcome unknown* (a status of 500 or more, or a timeout after it was
+  sent: check in Microsoft 365 before trying again); or *Dismissed*.
+- **When it can be made.** Cards are offered whenever the answer points to a step, but the
+  button works only when Work IQ is signed in (a digital worker may use its owner's), changes
+  are on for the profile whose account it uses (`proofkin workiq changes on`), and Work IQ
+  offers the kind's tool to the account, which the tenant's Work IQ MCP policy decides
+  (Microsoft 365 admin center, Agents, Tools). A folder's `--changes` and the sign-off wait
+  don't apply: the click is the sign-off. Otherwise the button is disabled and the card says
+  what is missing and who can fix it: the sign-in and its fix; *Microsoft 365 changes are off
+  for profile 'NAME': turn them on with `proofkin workiq changes on --profile NAME`*; or
+  *Work IQ doesn't offer TOOL to your account: the tenant's Work IQ MCP policy blocks this
+  change. An admin can change it in the Microsoft 365 admin center (Agents, Tools, Work IQ
+  MCP); it takes up to 24 hours to apply*. The agent checks again on the click (400 with
+  `missing`). Such a card, and one that was refused, failed or ended unknown, offers **Copy
+  draft** (who gets it, the subject, the time, then the words, as plain text) and **Open the
+  item** at its `webUrl`, so the owner can take the step in Microsoft 365 themselves.
+- **Audited without text.** Each Work IQ call for the cards (the read of their items, the
+  change, and an `event_time` change's `isOrganizer` read) is a line in `workiq-audit.jsonl`
+  with purpose `chat-action` (section 9): its path's SHA-256 and length, never its body.
+  Each change that ended also writes a line in the profile's `audit.jsonl` with its kind,
+  tool, path, how it ended (`done`, `refused`, `failed` or `uncertain`) and the ids of its
+  conversation and action, never its words or recipients. `proofkin audit` and the web UI's
+  audit log say it in words:
+  `Chat action 0123456789abcdef (teams_reply) in conversation fedcba9876543210: create_entity
+  /chats/19:…/messages, done`.
+- **Within the Work IQ budget.** Each of those calls counts against the profile's daily
+  budget (section 9); a card's change is in no run, so the per-run budget doesn't apply. A
+  call over the budget isn't sent: the card stays a draft, without its sign-off, and the
+  click says which budget is used up and how to raise it.
+- **Kept with their conversation (#1744).** The actions are kept in their conversation's file
+  (at most 60 a conversation; past that, the oldest not being made go), so they come back
+  after a reload or a restart, and go when it is purged. Once a conversation is archived or
+  deleted, its actions can't be made any more, nor, after it is restored or brought back
+  with **Undo**, those it offered before: their cards say so, and offer **Copy draft** and
+  **Open the item** instead.
+- **Only for the owner.** As the conversations' routes, these answer only the owner's web UI
+  session: `GET /api/chat/conversations/{id}` gives `actions` (the cards) and `proposing`;
+  `POST /api/chat/conversations/{id}/actions/{action}` edits a draft;
+  `…/actions/{action}/make` with `{"digest"}` signs it off and makes it;
+  `…/actions/{action}/dismiss` dismisses it. The page is told a conversation changed by its
+  id alone. The README's [Next steps from an answer](../README.md#next-steps-from-an-answer)
+  has the fields.
+
 ### 8. Plugins and enterprise skills
 
 Adding Microsoft's Work IQ plugin (`microsoft/work-iq`, `plugins/workiq`) keeps its skills
@@ -537,7 +680,9 @@ unpacks the ZIP, and reviews and imports it as it would a plugin folder.
 ### 9. Audit, usage and budgets
 
 Every call is a line in `<profile>/workiq-audit.jsonl`: time, tool, purpose (a run's step,
-knowledge import, a gateway task, doctor, a sign-off's notice), audience, the query's SHA-256
+knowledge import, a gateway task, doctor, a chat question (`chat-ask`), a chat answer's
+card, the read of its item or its change (`chat-action`, see
+[Actions from chat](#actions-from-chat)), a sign-off's notice), audience, the query's SHA-256
 and length (not its text; for a change, its path's), outcome class, results and withheld
 counts, labels, request and correlation ids, and duration. If a tool's answer has a status
 of 400 or more, the audit records its error class (for example `denied-by-policy` for 403 or
@@ -592,7 +737,10 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
   a Work IQ agent, or a peer's agent that offers Work IQ for the owner's questions (a digital
   worker marked **uses Microsoft 365 (Work IQ)**) has answered in it. No conversation is sent
   anywhere: each question goes alone to the responder asked, and a private message only to
-  its members. Asked in an `m365` conversation, a peer's agent gets the question alone, and
+  its members. An answer from a responder on the owner's agent goes, with its question, to
+  this agent's model, which proposes its next steps (see
+  [Actions from chat](#actions-from-chat)). Asked in an `m365` conversation, a peer's agent
+  gets the question alone, and
   the web UI says why. Nothing of a conversation goes to the activity feed, the shared-notes
   lookup, a run's evidence or GitHub.
 - **Redacted.** Secrets are redacted (`redact`) from each message, the title, and the
@@ -608,7 +756,8 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
   Archiving, deleting and purging a conversation each write a line in the profile's
   `audit.jsonl` with what became of it (`archived`, `deleted` or `purged`), its `id`, and
   `why` when the owner didn't ask for it (`room`: archived to make room, or `retention`),
-  never its title or messages.
+  never its title or messages. A change made from an answer's card is audited without its
+  words too (see [Actions from chat](#actions-from-chat)).
 - **Kept, then gone.** At most 50 conversations at hand, of at most 200 messages each; past
   that, the least recently active one that isn't pinned or answering is archived (at most
   1,000), not dropped. A deleted one can be brought back for ten minutes, then is purged
@@ -629,6 +778,7 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
 | Retry storms, repeated changes | Classified errors; denials and changes never retried; the server's delays honored |
 | A plan making Microsoft 365 changes you didn't mean | Off unless the profile allows them; a model only proposes; your own signed approval covers the request showing the list and its SHA-256, which the step with no model checks before it makes exactly that list, once and in order; a change is never sent again, even after a restart; neither the proposal nor the outcome goes on GitHub |
 | A task's model making Microsoft 365 changes you didn't mean | Off unless both the profile and the folder's `workiq` server allow them; only a digital worker's task for its owner, never a plan step's or a peer's; each call is checked, then waits for your own signed approval of a request showing exactly that change and its SHA-256, and is withdrawn when you don't answer in time; made once and never sent again; the task's signed result names each change |
+| A chat answer's next step making a change you didn't mean | A model only proposes, at most 6 an answer, each held to its kind's rules, none that deletes; words in quoted content add no step and name no recipient; recipients neither your question nor the answer names are flagged; only your click makes one, off unless the profile allows changes, signing off exactly the change shown by its SHA-256; made once, never again after a click, a reload or a restart; audited without its words |
 | A sign-off notice leaking what you sign off | Off unless you opt in; it holds only the sign-off's title (cut, redacted, plain text), its run and step or task, the agent and how to answer; it goes only to your account's own address or a Teams chat Microsoft Graph says you are a member of; sent once, audited |
 | Stale or wrong context taken as truth | Cited, dated and marked unverified; claims are proven only by checks |
 

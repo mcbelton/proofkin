@@ -1,7 +1,8 @@
 // ---------- images with a message (#1401) ----------
 // Every box whose message a model answers (Chat's Ask an agent, Run task, Plan, Develop, From an
-// idea, the stand-in's Try it) takes images with it: Attach image, a paste in its text box or a
-// drop on the box adds them, each a thumbnail with Remove (imageAttacher). The box refuses a
+// idea, the stand-in's Try it) takes images with it: Attach image (Image in the + menu of the
+// boxes that attach documents, topics and links too, ui/app/63-attach.js), a paste in its text
+// box or a drop on the box adds them, each a thumbnail with Remove (imageAttacher). The box refuses a
 // file the agent would refuse before anything is sent, saying why: the agent's limits, checked
 // as src/images.rs checks them, by the file's content rather than its name. It says before
 // sending when the chosen provider or model can't take images (GET /api/images/takes), and
@@ -77,8 +78,10 @@ function imageFilesOf(data) {
  * thumbnails each with Remove, why a file was refused, and the notice that the images can't go
  * with the box's choice, with a button that sends the message without them (onSend). A paste in
  * one of the box's text boxes (watch) and a drop on the box (dropOn) add images too. Its node
- * goes in the box, under its text box. */
-function imageAttacher(id) {
+ * goes in the box, under its text box. With `attach`, a + button (ui/app/63-attach.js) takes
+ * Attach image's place: its menu attaches documents, knowledge topics and links too, and a paste
+ * or a drop adds documents as well as images. */
+function imageAttacher(id, { attach = false } = {}) {
   const limits = imageLimits();
   const images = [];
   // What GET /api/images/takes is asked for the box's choice (null: nothing, the agent decides
@@ -93,11 +96,15 @@ function imageAttacher(id) {
   let send = null;
   let busy = false;
   const file = el("input", { type: "file", id: `${id}-file`, accept: limits.accept, multiple: true, hidden: true, tabindex: "-1" });
-  const add = el("button", {
+  const more = attach ? attachmentBox(id, { image: () => file.click(), files: (picked) => take(picked), busy: () => busy }) : null;
+  const add = more ? more.button : el("button", {
     type: "button", class: "btn small image-add", id: `${id}-add`, "aria-describedby": `${id}-hint`,
     onclick: () => file.click(),
   }, "Attach image");
-  const hint = el("span", { class: "muted small", id: `${id}-hint`, text: `${limits.text}. You can paste or drop them here too.` });
+  const hint = el("span", {
+    class: "muted small", id: `${id}-hint`,
+    text: more ? "You can paste or drop images and documents here too." : `${limits.text}. You can paste or drop them here too.`,
+  });
   const note = el("p", { class: "muted small image-note", id: `${id}-note`, hidden: true });
   const list = el("ul", { class: "image-thumbs", id: `${id}-list`, role: "list", "aria-label": "Images to send", hidden: true });
   const error = el("p", { class: "form-error", id: `${id}-error`, role: "alert" });
@@ -108,7 +115,8 @@ function imageAttacher(id) {
   }, "Send without images");
   const notice = el("div", { class: "image-notice", id: `${id}-notice`, "aria-live": "polite", hidden: true }, why, withoutButton);
   const node = el("div", { class: "image-attach", id },
-    el("div", { class: "image-attach-bar" }, add, hint), file, note, list, error, notice);
+    el("div", { class: "image-attach-bar" }, more ? more.wrap : add, hint), file, more?.docFile ?? null, note, list,
+    more?.list ?? null, more?.pick ?? null, error, notice);
 
   function showNotice() {
     const reason = !without && images.length && answer && !answer.takes
@@ -148,10 +156,21 @@ function imageAttacher(id) {
     (buttons[Math.min(at, buttons.length - 1)] ?? add).focus();
   }
 
-  /** Adds `files` that keep to the limits; says why each other one wasn't added. */
+  /** Adds `files` that keep to the limits; says why each other one wasn't added. With `attach`,
+   * a document goes with the documents. */
   async function take(files) {
     const refused = [];
     for (const f of files) {
+      const route = more ? await more.route(f) : "image";
+      if (route === "document") {
+        const why = await more.take(f);
+        if (why) refused.push(why);
+        continue;
+      }
+      if (route !== "image") {
+        refused.push(route);
+        continue;
+      }
       if (images.length >= limits.count) {
         refused.push(`${f.name || "An image"} wasn't added: a message carries at most 5 images.`);
         continue;
@@ -281,12 +300,14 @@ function imageAttacher(id) {
       showNotice();
       (withoutButton.hidden ? add : withoutButton).focus();
     },
-    /** The message was sent: its images went with it, or it went without them. */
+    /** The message was sent: its images went with it, or it went without them; so did what is
+     * attached. */
     sent() {
       images.length = 0;
       refusal = "";
       without = false;
       error.textContent = "";
+      more?.clear();
       draw();
     },
     /** The message was sent and its images stay in the box, to send again (Try it). */
@@ -299,13 +320,15 @@ function imageAttacher(id) {
      * box then says, in the agent's words, with Send without images. */
     failed(err) {
       without = false;
-      const theirs = images.length > 0 && /without its images|without them|a message may carry/.test(err?.message ?? "");
+      const theirs = images.length > 0 && /without its images|without them|a message may carry PNG/.test(err?.message ?? "");
       refusal = theirs ? err.message : "";
       showNotice();
       return theirs;
     },
     show(on) {
       node.hidden = !on;
+      // The + button may be beside the text box, out of the box (the composer's).
+      if (more) more.wrap.hidden = !on;
     },
     shown() {
       return !node.hidden;
@@ -313,16 +336,44 @@ function imageAttacher(id) {
     count() {
       return images.length;
     },
+    /** The + button's menu, with `attach` (null without): a box may put it beside its text box. */
+    plus: more?.wrap ?? null,
+    /** What is attached besides images, as the message's request takes it (`attachments`): null
+     * for none. */
+    attachments() {
+      return more?.payload() ?? null;
+    },
+    /** What was attached besides images, each with what the agent tells of it ({ source, name })
+     * and the request's `attachments` that sends it alone again (`again`). */
+    attachedItems() {
+      return more?.attached() ?? [];
+    },
+    /** Says why the box's choice takes nothing but images (`reason`, "" when it takes all). */
+    attachable(reason) {
+      more?.allow(reason);
+    },
+    /** Why what is attached besides images can't go with the message now ("" when it can). */
+    attachBlocked() {
+      return more?.blocked() ?? "";
+    },
+    /** Says why what is attached can't go, and moves to its first Remove. */
+    pointAttachments() {
+      const why = more?.blocked();
+      if (!why) return;
+      error.textContent = `${why}: remove the documents, knowledge topics and links to send this message.`;
+      (more.list.querySelector("button") ?? add).focus();
+    },
     /** A line under Attach image about where the images go ("" for none). */
     note(text) {
       if (note.textContent !== text) note.textContent = text;
       note.hidden = !text;
     },
-    /** While the message is sent, nothing changes its images. */
+    /** While the message is sent, nothing changes its images or what is attached. */
     disable(on) {
       busy = Boolean(on);
       add.disabled = busy;
       for (const button of list.querySelectorAll("button")) button.disabled = busy;
+      more?.disable(busy);
       showNotice();
     },
   };

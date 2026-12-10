@@ -6,6 +6,10 @@
 //! `spec-import`, held to the profile's budgets. What the document holds is external
 //! content: its text is redacted here, and it leaves only as a knowledge topic marked with
 //! its label. The task gateway shares the conversion and also reads PDFs as text.
+//!
+//! A Word or PDF file the owner picks to attach to a message (#1840) is read the same way, as
+//! `attachment` ([`picked`], [`picked_content`]): it keeps its sensitivity label, and its text
+//! is read on this agent as a sent document's is (see [`crate::attachments::m365`]).
 
 use std::ffi::OsStr;
 use std::process::Stdio;
@@ -238,6 +242,113 @@ pub async fn read(work: &dyn WorkContext, url: &str) -> Result<Document> {
         label,
         markdown,
     })
+}
+
+/// What [`picked`] takes from Microsoft 365, in words.
+const TYPES_PICKED: &str = "only Word (.docx) and PDF files are attached from Microsoft 365";
+
+/// A Word or PDF file on SharePoint or OneDrive the owner picked to attach to a message
+/// (#1840), as Work IQ's `fetch` tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    /// Its file name, on one line, ending as its type does (`.docx` or `.pdf`).
+    pub name: String,
+    /// The link it was picked by.
+    pub url: String,
+    /// Its sensitivity label's name; `None` when Work IQ gave no label information.
+    pub label: Option<String>,
+    /// Its size in bytes, when Microsoft 365 says.
+    pub size: Option<u64>,
+    /// A PDF, else a Word document.
+    pub pdf: bool,
+}
+
+/// The Word or PDF file at the SharePoint or OneDrive link `url`, as Work IQ's `fetch` tells
+/// it on the owner's behalf: refused for another type, one larger than [`MAX_DOCUMENT`], or
+/// one whose sensitivity label's protection encrypts it. A link that isn't one is refused
+/// before any call.
+pub async fn picked(work: &dyn WorkContext, url: &str) -> Result<Picked> {
+    let url = url.trim();
+    let share = share_path(url)?;
+    let context = CallContext::local(Purpose::Attachment);
+    let item = format!("{share}/driveItem?$select={SELECT}");
+    let result = work
+        .fetch(&context, &[item.as_str()])
+        .await
+        .map_err(|e| tool_failed("fetch", e))?;
+    let item = fetched(&result)?;
+    let name: String = file_name(item.get("name")).chars().take(120).collect();
+    let mime = item
+        .pointer("/file/mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(kind) =
+        Type::of_file(mime, &name).filter(|kind| matches!(kind, Type::Word | Type::Pdf))
+    else {
+        bail!("{name} is not a Word or PDF file: {TYPES_PICKED}");
+    };
+    let size = number(item.get("size"));
+    if let Some(size) = size
+        && size > MAX_DOCUMENT
+    {
+        return Err(too_big(&name, Some(size)));
+    }
+    let label = item
+        .pointer("/sensitivityLabel/displayName")
+        .and_then(Value::as_str)
+        .map(one_line)
+        .filter(|label| !label.is_empty());
+    if item.pointer("/sensitivityLabel/protectionEnabled") == Some(&Value::Bool(true)) {
+        let label = label.map(|label| format!(" {label}")).unwrap_or_default();
+        bail!(
+            "{name} is protected by its sensitivity label{label}: its content is encrypted, so \
+             it can't be read. Attach a copy without protection"
+        );
+    }
+    let pdf = kind == Type::Pdf;
+    let ending = if pdf { ".pdf" } else { ".docx" };
+    let name = if name.to_ascii_lowercase().ends_with(ending) {
+        name
+    } else {
+        format!("{name}{ending}")
+    };
+    Ok(Picked {
+        name,
+        url: url.to_owned(),
+        label,
+        size,
+        pdf,
+    })
+}
+
+/// [`picked`], with the file's content as Work IQ's `fetch_blob` gives it: refused unless it
+/// gives the same type of file.
+pub async fn picked_content(work: &dyn WorkContext, url: &str) -> Result<(Picked, Vec<u8>)> {
+    let picked = picked(work, url).await?;
+    let share = share_path(&picked.url)?;
+    let context = CallContext::local(Purpose::Attachment);
+    let path = format!("{share}/driveItem/content");
+    let blob = work
+        .fetch_blob(&context, &path)
+        .await
+        .map_err(|e| tool_failed("fetch_blob", e))?;
+    if blob.is_error {
+        return Err(reported("fetch_blob", &reported_text(&blob.content)));
+    }
+    let fields = blob_fields(&blob)?;
+    check_status("fetch_blob", fields, &blob.ids, true)?;
+    let content_type = blob_type(fields);
+    let kind = if picked.pdf { Type::Pdf } else { Type::Word };
+    if Type::of_file(content_type, &picked.name) != Some(kind) {
+        bail!(
+            "Work IQ gave {} as {:?}, not as the {} it is: {TYPES_PICKED}",
+            picked.name,
+            one_line(content_type),
+            if picked.pdf { "PDF" } else { "Word document" }
+        );
+    }
+    let bytes = blob_bytes(fields, &picked.name)?;
+    Ok((picked, bytes))
 }
 
 /// The driveItem `fetch` gave (`structuredContent.results[0].data`), if its `statusCode`

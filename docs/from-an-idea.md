@@ -11,7 +11,7 @@ detail; this page walks through it in order.
 ## 1. The idea
 
 Write the problem it solves (its first sentence names the flow), and, if you like, its users
-and its constraints. [Images](../README.md#images-in-a-message) of the problem stay with the
+and its constraints. [Images](../README.md#attachments-in-a-message) of the problem stay with the
 flow and go to the steps that plan from it, never to the tracker.
 
 ## 2. Who does the work, and where it goes

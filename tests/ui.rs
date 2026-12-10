@@ -11184,6 +11184,67 @@ async fn ui_runs_plans_and_shows_squads() {
         404
     );
 
+    // #1840: a task's attachments reach the worker in its prompt, as external content, and its
+    // evidence run records the task as it was asked: their text stays with the task.
+    let doc = "Albums hold at most 500 photos.";
+    let attached = serde_json::json!({
+        "provider": "copilot", "target": worker_id, "prompt": "check the albums spec",
+        "checks": ["spec:spec"],
+        "attachments": { "documents": [
+            { "name": "albums.md", "data": data_encoding::BASE64.encode(doc.as_bytes()) },
+        ] },
+    });
+    let started = post("/api/tasks", attached.to_string()).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(started["attachments"][0]["name"], "albums.md", "{started}");
+    assert!(!started.to_string().contains(doc), "{started}");
+    let id = started["id"].clone();
+    let done = tokio::time::timeout(wait(), async {
+        loop {
+            let state = request(port, "GET", "/api/state", &host, Some(token), None)
+                .await
+                .json();
+            let task = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id && t["run"].is_string())
+                .cloned();
+            if let Some(task) = task {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the task's run was saved");
+    let output = done["output"].as_str().unwrap();
+    assert!(
+        output.contains(&format!(
+            "<external_content source=\"document:albums.md\">\n{doc}\n</external_content>"
+        )),
+        "{output}"
+    );
+    let run_id = done["run"].as_str().unwrap();
+    let run = runs()
+        .await
+        .into_iter()
+        .find(|r| r["id"] == run_id)
+        .unwrap();
+    assert_eq!(
+        run["title"],
+        "spec:spec passes after: check the albums spec"
+    );
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join("boss/runs").join(run_id).join("run.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["steps"][0]["step"]["prompt"], "check the albums spec");
+    let plan_text = saved["plan_text"].as_str().unwrap();
+    assert!(!plan_text.contains(doc), "{plan_text}");
+
     let removed = request(port, "DELETE", "/api/squads/qa", &host, Some(token), None).await;
     assert_eq!(removed.status, 200);
     boss.shutdown().await;
@@ -15237,7 +15298,9 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
 /// for entries from before merges were flagged; a chat conversation's line says what became
-/// of it in the agent's words, not as a peer's task (tests/audit_panel.test.cjs, run in node).
+/// of it in the agent's words, not as a peer's task, and a change made from an answer's card
+/// in Chat says what was made, not as a conversation's line (tests/audit_panel.test.cjs, run in
+/// node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
@@ -22287,6 +22350,30 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Under an answer in Ask an agent, the next steps in Microsoft 365 it points to (#1745) are
+/// cards, at most 6, none when no step can be taken, and a line says while they are proposed.
+/// Each shows its kind, target and summary, and exactly its change: a mail's recipients, subject
+/// and first lines, a meeting's response and any new time it proposes, any other change's verb,
+/// path and the start of its body. The owner edits a draft's words and recipients in its card and
+/// removes a recipient the card flags. The button names the action and signs off exactly the
+/// change shown, by its digest, once; a draft edited since needs a new sign-off; being made and
+/// after, after a reload too, nothing sends it again. The card says how it ended or what it
+/// lacks, with its draft to copy and its item to open (tests/chat_action_cards.test.cjs, run in
+/// node).
+#[test]
+fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_action_cards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat's next steps tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,
@@ -22619,8 +22706,15 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
     for said in [asked, "moved to May", "Launch plan"] {
         assert!(!sent.contains(said), "the peer got {said:?}: {sent}");
     }
-    // Titled here: no model, the owner's or the peer's, was asked to name it.
-    assert!(here.calls.lock().unwrap().is_empty());
+    // Titled here: no model, the owner's or the peer's, was asked to name it. The owner's own
+    // model is asked only for the next steps in Microsoft 365 the answer points to (#1745).
+    let asked_here = here.calls.lock().unwrap().clone();
+    assert!(
+        asked_here
+            .iter()
+            .all(|call| call.prompt.contains("## Next steps in Microsoft 365")),
+        "{asked_here:?}"
+    );
 
     // The peer keeps none of it, and its own web UI lists, reads and finds nothing of it.
     let theirs = Profile::open_in(home.path(), "teammate").unwrap().dir;
@@ -29414,6 +29508,30 @@ fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the message image tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1840: the message boxes that take images (Chat's Ask an agent, Run task, Plan's draft,
+/// Develop, From an idea) have a + button beside their text box, named and reached by keyboard,
+/// whose menu (arrow keys move, Enter picks, Escape closes it back on the button) attaches an
+/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in),
+/// a knowledge topic or a link. Each shows by name with Remove; a file of another kind, over
+/// 10 MB or a sixth document is refused before anything is sent, naming it; the agent's refusal
+/// of a link shows in its words. Run task and Develop send them as `attachments`, Run plan takes
+/// images only, a sent message shows them by name, and a plan draft shows the drafter's offers
+/// to save one as a knowledge topic, saved or declined (tests/message_attachments.test.cjs, run
+/// in node).
+#[test]
+fn message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_attachments.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message attachment tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

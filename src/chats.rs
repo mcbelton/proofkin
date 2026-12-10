@@ -16,7 +16,8 @@
 //! of a conversation goes to a model or a peer: a question asked in it goes on its own, and
 //! only a Work IQ responder gets its own earlier turns as context (see
 //! [`Conversation::workiq_turns`]), as before they were kept. One that holds Microsoft 365
-//! content is marked so ([`Conversation::m365`]).
+//! content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365 its answers
+//! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]).
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
+use crate::chat_actions::{Action, MAX_KEPT, Status};
 use crate::develop::{check_title, cut, snippet, title_of};
 use crate::images::{ImageRef, ImageStore, NewImage};
 use crate::profile::{Profile, WorkIqAccount};
@@ -82,7 +84,8 @@ pub struct Conversation {
     #[serde(default)]
     pub messages: Vec<Message>,
     /// It holds Microsoft 365 content: an answer from Microsoft 365 Copilot, a Work IQ agent,
-    /// or a peer's agent that offers its owner Work IQ.
+    /// or a peer's agent that offers its owner Work IQ, or one to a question whose attachments
+    /// hold some (#1840).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub m365: bool,
     /// The owner pinned it: it is never archived to make room, nor deleted by the retention.
@@ -97,6 +100,10 @@ pub struct Conversation {
     /// When the owner last brought it back (restored or undeleted it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_ms: Option<u64>,
+    /// The next steps in Microsoft 365 its answers offer (#1745, see [`crate::chat_actions`]),
+    /// oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 /// Who gave a conversation its title.
@@ -184,6 +191,10 @@ pub struct Message {
     /// [`Conversations::images`]) by the message's place in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// What is told of the documents, topics and links attached to the owner's question
+    /// (#1840), whose text is kept beside its images; never their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::Told>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -211,6 +222,7 @@ impl Message {
             account: None,
             m365: false,
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -378,6 +390,7 @@ impl Conversation {
             archived_ms: None,
             deleted_ms: None,
             restored_ms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -569,6 +582,38 @@ impl Conversation {
         let since = self.archived_ms.map_or(active, |at| at.min(active));
         let since = since.max(self.restored_ms.unwrap_or_default());
         Some(since.saturating_add(u64::from(days) * DAY_MS))
+    }
+
+    /// The owner's question asked as task `task`, and the answer it got, when it got one.
+    pub fn turn(&self, task: u64) -> Option<(&Message, &Message)> {
+        let (at, answer) =
+            self.messages.iter().enumerate().rev().find(|(_, m)| {
+                m.role == Role::Answer && m.ended.is_none() && m.task == Some(task)
+            })?;
+        let (_, question) = self.question_before(at, task)?;
+        Some((question, answer))
+    }
+
+    /// Adds `actions`, the next steps an answer offers; past [`MAX_KEPT`], the oldest that
+    /// aren't being made go.
+    pub fn add_actions(&mut self, actions: Vec<Action>) {
+        self.actions.extend(actions);
+        while self.actions.len() > MAX_KEPT {
+            let Some(oldest) = self.actions.iter().position(|a| a.state != Status::Making) else {
+                break;
+            };
+            self.actions.remove(oldest);
+        }
+    }
+
+    /// Whether `action` can still be made here: the conversation is at hand, and wasn't
+    /// archived or deleted since the action was proposed (then brought back).
+    pub fn still_offers(&self, action: &Action) -> bool {
+        self.archived_ms.is_none()
+            && self.deleted_ms.is_none()
+            && self
+                .restored_ms
+                .is_none_or(|restored| restored < action.proposed_ms)
     }
 }
 
@@ -786,12 +831,28 @@ impl Conversations {
         question: Message,
         images: &[NewImage],
     ) -> Result<Option<Conversation>> {
+        self.ask_with(id, with, question, images, &[])
+    }
+
+    /// [`Conversations::ask`], keeping the text of the documents, topics and links attached to
+    /// the question (#1840, see [`crate::attachments`]) beside its images, and what is told of
+    /// them (never their text) with it: they go when it is purged, as its images do.
+    pub fn ask_with(
+        &self,
+        id: &str,
+        with: With,
+        question: Message,
+        images: &[NewImage],
+        attached: &[crate::attachments::AttachedText],
+    ) -> Result<Option<Conversation>> {
         let store = self.images(id)?;
         let asked = self.shelves.update(id, |conversation| {
             let at = conversation.messages.len();
             conversation.ask(with, question)?;
-            if !images.is_empty() {
-                conversation.messages[at].images = store.save(&at.to_string(), images)?;
+            if !images.is_empty() || !attached.is_empty() {
+                let told = store.save_with(&at.to_string(), images, attached)?;
+                conversation.messages[at].images = told;
+                conversation.messages[at].attachments = crate::attachments::told(attached);
             }
             Ok(())
         })?;
@@ -804,6 +865,28 @@ impl Conversations {
     pub fn answered(&self, id: &str, message: Message) -> Result<Option<(Conversation, bool)>> {
         self.shelves
             .update_any(id, |conversation| Ok(conversation.answered(message)))
+    }
+
+    /// Changes conversation `id`, only at hand, with `change` under the folder's lock, and
+    /// saves it unless `change` fails. Returns it and what `change` returned; none if there is
+    /// no such conversation at hand. Its actions change so (see [`crate::chat_actions`]): an
+    /// archived or deleted conversation's can't be made.
+    pub fn update_at_hand<V>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> Result<V>,
+    ) -> Result<Option<(Conversation, V)>> {
+        self.shelves.update(id, change)
+    }
+
+    /// As [`Conversations::update_at_hand`], for one at hand or archived: how an action that
+    /// was being made ended is kept, wherever its conversation went meanwhile.
+    pub fn update_kept<V>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> Result<V>,
+    ) -> Result<Option<(Conversation, V)>> {
+        self.shelves.update_any(id, change)
     }
 
     /// Keeps a private `message` to `members` (their keys, sorted, this agent's among them)
@@ -1265,6 +1348,42 @@ mod tests {
                 (ConversationEvent::Purged, gone.id.as_str()),
             ]
         );
+    }
+
+    /// #1840: the text of the documents, topics and links attached to a question is kept
+    /// owner-only beside its conversation, as its images are; the conversation tells them by
+    /// name, size and hash, never their text, and they go when it is purged.
+    #[test]
+    fn a_questions_attachments_are_kept_beside_it_and_go_with_its_conversation() {
+        use crate::attachments::{AttachedText, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let (conversation, _) = store.start(local(), 1, |_| false).unwrap();
+        let spec = AttachedText::new(Source::Document, "albums.md", "Albums hold 500 photos.");
+        let question = Message::question("Is this spec complete?", 1, 2);
+        let attached = std::slice::from_ref(&spec);
+        let asked = store
+            .ask_with(&conversation.id, local(), question, &[], attached)
+            .unwrap()
+            .unwrap();
+        let told = &asked.messages[0].attachments;
+        assert_eq!((told[0].name.as_str(), told[0].chars), ("albums.md", 23));
+        let file = dir
+            .path()
+            .join("chats")
+            .join(format!("{}.json", conversation.id));
+        let file = std::fs::read_to_string(file).unwrap();
+        assert!(
+            file.contains("albums.md") && !file.contains("500 photos"),
+            "{file}"
+        );
+        let kept = store.images(&conversation.id).unwrap();
+        assert_eq!(kept.attached("0").unwrap(), [spec]);
+
+        assert!(store.delete(&conversation.id, 10).unwrap());
+        assert_eq!(store.purge_deleted(10 + UNDO_MS).unwrap(), None);
+        assert_eq!(kept.attached("0").unwrap(), []);
+        assert!(!kept.dir().exists(), "its documents went with it");
     }
 
     /// A search finds conversations at hand and archived by their title or messages,
