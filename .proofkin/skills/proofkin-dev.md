@@ -92,3 +92,11 @@ A new gate names the release that will ship it. The release then gets at least t
 ## Report
 End with the files you changed, the tests you added and what each proves, and anything left
 to do.
+
+## Lessons
+
+- When you change how src/pulls.rs or src/agent/pull_requests.rs counts a pull request step's review and CI-fix rounds, or how it words the 'waiting for a person' status, search tests/pull_reviews.rs for tests that wait for that exact status text and run them by name. Those tests time out instead of failing fast when the text changes. (evidence: #1719 check-1 29d8642942b0)
+- In src/tracker, when a read of existing GitHub issues fails (the result is None or unknown), do not create issues as a fallback on any path, including the start and continuation paths. Treat an unreadable state as 'make nothing now', as the function's own doc says, or an issue GitHub already created is made twice. (evidence: #1801 review-1 f18c35e2f28c)
+- When you add a field to a saved profile store that a background task writes, such as an agent's OS written by remember_os through spawn_blocking into the trust store, look for tests in tests/agents.rs that compare the whole store with assert_eq. Change them to compare only the fields they test, so the background write of the new field can't make them fail now and then. (evidence: #1812 review-1 e91691c3f7f5)
+- When you change a web UI screen's CSS or script, such as the Conversations screen in ui/app.css or ui/app/, make sure it still passes the 'ux' CI check. That check opens each screen at several widths in both light and dark themes and fails on any UX problem it finds, including at a width as common as 1024 px. (evidence: #1837 ci-1 27d436d4263c)
+- Any new API request a screen sends when it opens must succeed against the seeded e2e agent, or handle a missing feature quietly. A failed request shows an error toast, and that toast makes the 'ux' check fail on many screens, for example on the axe color-contrast rule in the dark theme. Fix the failing request, never the toast's colors. (evidence: #1837 review-1 608e0020d21d)
