@@ -2960,7 +2960,10 @@ requests that pass at the same time can conflict or break main.
   to 4 of them together, from the front of the queue: it builds a branch
   `proofkin/queue/<n>` from main with each one merged in, in queue order, and CI runs on it
   once. If CI passes, the boss merges them in that order, each pinned to the head CI tested,
-  so main ends with exactly the tree CI tested; then it deletes the branch. Change the size
+  so main ends with exactly the tree CI tested; then it deletes the branch. Each plan
+  comments on its pull request's merge and audits it, as for a merge the boss makes alone,
+  even when the step saw the merge and ended before GitHub answered the boss: the run then
+  goes on until the batch says it merged it (#1878). Change the size
   with `proofkin plans merge-queue strict --batch <n> --profile boss`; `--batch 1` keeps one
   at a time. A pull request that conflicts with main or with those before it in the batch
   takes its turn alone (below), and so does one GitHub refuses to merge, with those after

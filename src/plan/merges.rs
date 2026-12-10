@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::merge_queue::{self, Batch, BatchEnd, Done, Entry, Member, Outcome, Stage, Turn};
+use super::merge_queue::{self, Batch, BatchEnd, Done, Ended, Entry, Member, Outcome, Stage, Turn};
 use super::{HoldTold, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState};
 use crate::agent::{Agent, Delivered};
 use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
@@ -67,6 +67,10 @@ pub(super) struct Merges {
     /// The repository each step works in, as far as the plan has seen: a step whose peer
     /// disconnects keeps its place in the project's order.
     repos: BTreeMap<String, String>,
+    /// Steps that ended while a batch merged their pull requests, before the batch said so:
+    /// the plan records each merge once the batch says what it did, and the run goes on until
+    /// then (#1878).
+    ended: HashMap<String, SentStep>,
 }
 
 /// Who a step's `merge=hold` held its merge for (#1125).
@@ -317,14 +321,14 @@ impl Queue {
         self.change("update", |queues, run| queues.take_outcome(run, step, head))
     }
 
-    /// Takes a merge a batch made for the step, at any head: its step ended before the plan
-    /// took it.
-    fn take_merged(&mut self, step: &str) -> Option<Outcome> {
+    /// What batches did with the pull requests of `steps`, whose steps ended (see
+    /// [`merge_queue::Queues::ended`]), in their order. Those of `leaving` leave their queues in
+    /// the same change, so no batch merges one of them after it unless it was merging it then.
+    fn ended(&mut self, steps: &[&str], leaving: &[&str]) -> Vec<Ended> {
         self.change("update", |queues, run| {
-            let at = queues.outcomes.iter().position(|outcome| {
-                outcome.run == run && outcome.step == step && outcome.done == Done::Merged
-            })?;
-            Some(queues.outcomes.remove(at))
+            let ended = steps.iter().map(|step| queues.ended(run, step)).collect();
+            queues.leave(run, leaving);
+            ended
         })
     }
 
@@ -429,43 +433,79 @@ impl Merges {
     }
 
     pub(super) fn stop(&mut self, agent: &Agent, ctx: &RunContext, step: &str) {
-        if let Some(pull) = self.pulls.remove(step) {
-            pull.stopped.request("the pull request step ended");
-            // A batch merged it before the plan took the merge: the plan records it.
-            if let Some(outcome) = self.queue.take_merged(step)
-                && let Some(profile) = &ctx.owner_profile
-            {
-                let run = ctx.run_id.clone();
-                spawn_outcome(
-                    &mut self.jobs,
-                    agent,
-                    profile,
-                    run,
-                    step,
-                    &pull.sent,
-                    outcome,
-                );
+        self.end(agent, ctx, step, "the pull request step ended");
+    }
+
+    /// Stops following the step's pull request, which leaves its merge queue. A merge a batch
+    /// made for it, or makes now, is recorded (see [`Self::record_ended`]).
+    fn end(&mut self, agent: &Agent, ctx: &RunContext, step: &str, why: &str) {
+        let Some(pull) = self.pulls.remove(step) else {
+            return;
+        };
+        pull.stopped.request(why);
+        let leaving: &[&str] = if pull.queued.is_some() { &[step] } else { &[] };
+        let ended = self.queue.ended(&[step], leaving).pop().unwrap_or_default();
+        self.record_ended(agent, ctx, step, pull.sent, ended);
+    }
+
+    /// Records the merge a batch made for step `step`, which ended: at once if the batch said
+    /// so before the plan took it, or once it does if it merges the step's pull request now.
+    /// GitHub's merge is what ends the step, so its agent may see it before GitHub answers the
+    /// boss (#1878).
+    fn record_ended(
+        &mut self,
+        agent: &Agent,
+        ctx: &RunContext,
+        step: &str,
+        sent: SentStep,
+        ended: Ended,
+    ) {
+        match ended {
+            Ended::Merged(outcome) => {
+                if let Some(profile) = &ctx.owner_profile {
+                    let run = ctx.run_id.clone();
+                    spawn_outcome(&mut self.jobs, agent, profile, run, step, &sent, outcome);
+                }
             }
-            if pull.queued.is_some() {
-                self.queue.leave(&[step]);
+            Ended::Merging => {
+                self.ended.insert(step.to_owned(), sent);
+            }
+            Ended::Nothing => {}
+        }
+    }
+
+    /// Records the merges of the steps that ended while a batch merged their pull requests,
+    /// for those whose batch said what it did since (#1878).
+    fn settle_ended(&mut self, agent: &Agent, ctx: &RunContext) {
+        if self.ended.is_empty() {
+            return;
+        }
+        let steps: Vec<String> = self.ended.keys().cloned().collect();
+        let names: Vec<&str> = steps.iter().map(String::as_str).collect();
+        let found = self.queue.ended(&names, &[]);
+        for (step, ended) in steps.iter().zip(found) {
+            if ended != Ended::Merging
+                && let Some(sent) = self.ended.remove(step)
+            {
+                self.record_ended(agent, ctx, step, sent, ended);
             }
         }
     }
 
-    pub(super) async fn finish(&mut self) {
-        let queued: Vec<String> = self
-            .pulls
-            .iter()
-            .filter(|(_, pull)| pull.queued.is_some())
-            .map(|(step, _)| step.clone())
-            .collect();
-        self.queue
-            .leave(&queued.iter().map(String::as_str).collect::<Vec<_>>());
-        for (_, pull) in self.pulls.drain() {
-            pull.stopped.request("the plan ended");
+    /// Ends the plan's work on its pull requests. A merge a batch of this plan made for one of
+    /// them, or makes now, is recorded before the run ends: the batch's job says what it did
+    /// before it ends. Only a plan stopped while another plan's batch merges one of them leaves
+    /// that merge unrecorded; otherwise the run went on until the batch said so.
+    pub(super) async fn finish(&mut self, agent: &Agent, ctx: &RunContext) {
+        let steps: Vec<String> = self.pulls.keys().cloned().collect();
+        for step in steps {
+            self.end(agent, ctx, &step, "the plan ended");
         }
         self.leading.request("the plan ended");
         // Abort verification, but let a merge request already sent to GitHub report its result.
+        while self.jobs.join_next().await.is_some() {}
+        self.settle_ended(agent, ctx);
+        self.ended.clear();
         while self.jobs.join_next().await.is_some() {}
     }
 
@@ -477,9 +517,15 @@ impl Merges {
 
     /// Whether the plan looks at the merge queues and the profile's merge freeze every
     /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
-    /// be released.
+    /// be released, or a step ended while a batch merged its pull request.
     pub(super) fn polls(&self) -> bool {
-        self.frozen_waiting || self.queued()
+        self.frozen_waiting || self.queued() || self.recording()
+    }
+
+    /// Whether a step ended while a batch merged its pull request, and the batch is yet to say
+    /// what it did: the run goes on until it does, to record the merge (#1878).
+    pub(super) fn recording(&self) -> bool {
+        !self.ended.is_empty()
     }
 
     /// Takes a queued pull request out of its queue when its step's progress shows it no
@@ -526,6 +572,8 @@ impl Merges {
         let Some(profile) = &ctx.owner_profile else {
             return changed;
         };
+        // A batch said what it did with a pull request whose step ended meanwhile (#1878).
+        self.settle_ended(agent, ctx);
         if self.pulls.is_empty() || ctx.cancellation.requested() {
             return changed;
         }

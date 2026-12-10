@@ -2314,12 +2314,14 @@ pub(crate) async fn run_plan_reporting(
         let waiting = states
             .values()
             .any(|state| matches!(state, StepState::WaitingForPeer { .. }));
-        // A paused plan, or one with a held step, goes on until its owner resumes it.
+        // A paused plan, or one with a held step, goes on until its owner resumes it. One whose
+        // step ended while a batch merged its pull request goes on until the batch says so, to
+        // record the merge (#1878).
         let held = ctx.pauses.any()
             && states
                 .values()
                 .any(|state| matches!(state, StepState::Waiting));
-        if running.is_empty() && !waiting && !held {
+        if running.is_empty() && !waiting && !held && !merges.recording() {
             break;
         }
         // A squad step held back on its member's machine for long moves, if another can run it.
@@ -3137,7 +3139,7 @@ pub(crate) async fn run_plan_reporting(
             }
         }
     }
-    merges.finish().await;
+    merges.finish(agent, ctx).await;
     peer_reviewing.finish().await;
     peer_approving.finish().await;
     for (id, state) in states.iter() {
