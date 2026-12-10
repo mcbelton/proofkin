@@ -19,6 +19,7 @@ folder the worker shares. Use your own names.
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [When GitHub fails during a round](#when-github-fails-during-a-round)
 - [A peer's GitHub warning](#a-peers-github-warning)
+- [A peer whose provider refuses the model](#a-peer-whose-provider-refuses-the-model)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
 - [A tracked run's step issues](#a-tracked-runs-step-issues)
 - [Slow work and overload](#slow-work-and-overload)
@@ -798,6 +799,63 @@ time waits for a person (#1600):
 The time comes from the peer's clock, so a peer whose clock is off shows it shifted. A peer on
 an older release gives no time: it asks GitHub again only every hour, and its chips ask for
 `proofkin doctor` whatever failed. Upgrade it.
+
+## A peer whose provider refuses the model
+
+A worker's provider can refuse the model a step asks for when its session starts, before the
+model does any work: Copilot says `Model "claude-opus-5.5" is not available` when it creates
+the session, or the task fails at once with `400 The requested model is not supported`. This
+happens when the account behind the peer lost the model (its sign-in or its Copilot plan
+changed), even while the peer's model list still offers it. The worker sends this back as a
+refusal of the model, not as a failure, and the boss (#1963):
+
+- counts it as neither one of the step's attempts nor the model's failure, so even a step with
+  one attempt doesn't fail;
+- keeps the peer as unable to run that model for 30 minutes
+  (`proofkin plans model-refusal <minutes> --profile boss` changes it): a squad or `#any` step
+  goes at once to a member that can run it, a step pinned with `or #squad` to its squad, and
+  one pinned without waits for its peer, saying why, and goes there again when the 30 minutes
+  end. With no member that can run the model, a squad step waits too, rather than fail or go
+  back and forth. Automatic resumes place steps by the same rules;
+- skips a member whose model list lacks the model or is empty, but not one whose list it never
+  read;
+- asks the peer to list its models again, so a stale list is corrected;
+- keeps a warning on the peer until it runs that model again: its **Peers** card says
+  `· Copilot refused claude-opus-5.5`, and its **Details** say since when, in the provider's
+  words, what to check and until when placement skips it (`model_warnings` in
+  `GET /api/state`). While placement skips it, the card of a squad step that needs the model
+  names it (`skipped w1: Copilot refused claude-opus-5.5 at 09:05`), and a step pinned to it
+  says why it waits, when its progress doesn't say so already.
+
+A failure once the model has worked, such as a model call that times out, stays an ordinary
+failure.
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `moved here: w1: Copilot refused claude-opus-5.5 at 09:05` | The step's member refused its model when the session started; the step moved to another member. | Nothing for the step. Check w1 (below). |
+| `on w2: w1 skipped: Copilot refused claude-opus-5.5 at 09:05` | Placement left out w1 for the 30 minutes after its refusal. | As above. |
+| `w1 skipped: its Copilot model list is empty`, `w1 skipped: its Copilot model list doesn't offer claude-opus-5.5` | w1's Copilot account offers no model, or not that one, as it last listed them. | Check w1's sign-in and plan, or change the step's `model=`. |
+| `waiting: Copilot refused claude-opus-5.5 at 09:05 on w1: "…"; it goes to w1 again at 09:35, or move it (Move to…)` | The step is pinned to w1, which refused its model. | Fix w1's Copilot, or [move the step](#moving-a-step-to-another-peer). |
+| `waiting for a member of #qa that can run claude-opus-5.5: …` | No member of the squad can run the model now. | Fix a member's Copilot, add a member that can run the model, or change the step's `model=`. |
+
+On the peer's machine, check:
+
+- its sign-in: `proofkin auth status --profile <its profile>`;
+- its Copilot plan: that the account it signs in with still includes the model (an
+  organization's policy can turn a model off);
+- the models it offers: `proofkin models list --profile <its profile>` lists what the
+  account may use. If the model isn't there, sign in with an account that has it, or change
+  the step's `model=`.
+
+Pause the peer meanwhile if other work keeps going to it (**Availability** on its row, or
+`POST /api/peers/{id}/control` with `paused`).
+
+The warning clears once the peer runs that model for the boss, in any task of the boss's:
+for example when a step goes there after the wait ends, or a task you send it asks for that
+model. Running another model leaves it. The boss keeps refusals only while it runs, so restarting it clears them
+too. Once the wait ends, placement sends the peer steps that need the model again, even
+while its warning stays; changing `proofkin plans model-refusal` also changes the wait of
+refusals already kept.
 
 ## Why is my pull request waiting in the merge queue?
 

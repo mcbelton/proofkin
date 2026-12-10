@@ -52,6 +52,7 @@ pub mod llm;
 pub mod mcp;
 mod mcp_client;
 pub mod mcp_preset;
+pub mod model_refusals;
 pub mod models;
 pub mod network;
 pub mod ops;

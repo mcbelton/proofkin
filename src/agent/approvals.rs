@@ -595,6 +595,7 @@ impl Agent {
                     model,
                     usage: None,
                     round: None,
+                    model_refused: None,
                 }),
             );
         } else {
@@ -609,6 +610,7 @@ impl Agent {
                 model: None,
                 usage: None,
                 round: None,
+                model_refused: None,
             };
             self.inner.deliver(request.requester, msg).await;
         }

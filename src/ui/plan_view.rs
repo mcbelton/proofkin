@@ -852,6 +852,7 @@ mod tests {
                     offered("gpt-5.1-mini", "low"),
                 ],
             )]),
+            refusals: Vec::new(),
         }
     }
 

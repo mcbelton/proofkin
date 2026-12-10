@@ -946,6 +946,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let app = ShareInfo {
             name: "app".into(),

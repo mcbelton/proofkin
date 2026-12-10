@@ -537,6 +537,37 @@ function taskActivityNode(activity) {
   return [line, el("p", { class: "task-note", title: "What its model said last", text: activity.note })];
 }
 
+/** Why plan step `t`, which runs a model, isn't on peers whose provider refused that model a
+ * short while ago (#1963), from the warnings the boss keeps on its connected peers: for a squad
+ * step, each member its placement skips ("skipped w1: Copilot refused claude-opus-5.5 at
+ * 09:05"); for a step pinned to such a peer, that it waits for it. Leaves out what `shown`, its
+ * progress as its card shows it, says already. */
+function stepModelSkips(t, shown, nowMs = Date.now()) {
+  const card = t.card ?? {};
+  const model = card.model?.name;
+  if (t.plan == null || !model || !["model", "squad"].includes(card.kind)) return [];
+  if (!["running", "waiting"].includes(t.status)) return [];
+  const refused = (p) => (p?.model_warnings ?? []).find((w) => w.provider === t.provider
+    && String(w.model).toLowerCase() === model.toLowerCase() && w.skipped_until_ms > nowMs);
+  const said = String(shown ?? "");
+  const saysSkipped = (name) => said.split(/[;:]\s*/).some((part) => part.trim().startsWith(`${name} skipped`));
+  const why = (w) => `${providerLabel(w.provider)} refused ${w.model} at ${stamp(w.since_ms)}`;
+  if (card.kind === "squad") {
+    const squad = String(t.squad ?? card.who ?? "").replace(/^#/, "").split(":")[0];
+    const members = (state.squads ?? []).find((s) => s.name === squad)?.members?.map((m) => m.name);
+    return (state.peers ?? [])
+      .filter((p) => p.name !== card.peer && (!members || members.includes(p.name)) && !saysSkipped(p.name))
+      .map((p) => [p.name, refused(p)])
+      .filter(([, w]) => w)
+      .map(([name, w]) => `skipped ${name}: ${why(w)}`);
+  }
+  if (t.status !== "waiting") return [];
+  const name = card.peer ?? String(t.target ?? "").split(":")[0].replace(/^@/, "");
+  const w = refused((state.peers ?? []).find((p) => p.name === name));
+  if (!w || said.includes(`refused ${w.model}`)) return [];
+  return [`waiting: ${name}'s ${why(w)}; it goes to ${name} again at ${stamp(w.skipped_until_ms)}, or move it (Move to…)`];
+}
+
 function taskNode(t, planGoing = false) {
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
@@ -630,6 +661,12 @@ function taskNode(t, planGoing = false) {
   // waiting long (#1839).
   const inLine = t.plan != null && typeof stepInLineNode === "function" ? stepInLineNode(t) : null;
   if (inLine) node.append(inLine);
+  // The peers it isn't on because their provider refused its model (#1963), unless its
+  // progress above says so.
+  const modelSkips = stepModelSkips(t, t.status === "running" || paused ? t.progress?.text : null);
+  if (modelSkips.length) {
+    node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
+  }
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {

@@ -71,6 +71,16 @@ pub(super) enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// For how many minutes, after a peer's provider refused a model when a step's session
+    /// started there, placement skips that peer for steps that need that model (30 by
+    /// default).
+    ModelRefusal {
+        /// Minutes (1 or more).
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        minutes: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Install new Proofkin releases when idle (off by default).
     InstallReleases {
         #[arg(value_enum)]
@@ -440,6 +450,15 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 ),
                 None => println!("Upgrade drains are off for '{}'.", profile.name),
             }
+        }
+        PlanCommand::ModelRefusal { minutes, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            profile.set_model_refusal_wait(minutes)?;
+            println!(
+                "For '{}', a peer whose provider refused a model gets no steps that need it for \
+                 {minutes} minutes.",
+                profile.name
+            );
         }
         PlanCommand::InstallReleases { setting, profile } => {
             let profile = Profile::open(&profile.name)?;

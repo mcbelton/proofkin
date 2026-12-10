@@ -43,6 +43,7 @@ mod peer_upgrade;
 mod pull_requests;
 mod pull_rounds;
 mod queues;
+mod refusals;
 mod repo_links;
 mod slots;
 mod tasks;
@@ -208,6 +209,10 @@ pub struct AgentConfig {
     pub step_replay_grace: Duration,
     /// How much awake time to wait for a peer running a plan step to come back.
     pub step_task_grace: Duration,
+    /// How long its plans' placement skips a peer for a model the peer's provider refused
+    /// (#1963): [`crate::model_refusals::DEFAULT_WAIT`], unless its upgrade profile says
+    /// (`proofkin plans model-refusal`) or tests make it shorter.
+    pub model_refusal_wait: Duration,
     /// Where the next id for the tasks it gives peers is kept, so ids go on after a
     /// restart (none: they start at 1). A peer still running a task from before must
     /// never take a new task for it, nor a plan resumed after a restart a new one's.
@@ -315,6 +320,7 @@ impl AgentConfig {
             step_retention: STEP_RETENTION,
             step_replay_grace: STEP_REPLAY_GRACE,
             step_task_grace: STEP_TASK_GRACE,
+            model_refusal_wait: crate::model_refusals::DEFAULT_WAIT,
             task_ids: None,
             pull_retries: None,
             memory: None,
@@ -572,6 +578,9 @@ pub struct Delivered {
     /// A pull request step's review or CI-fix round in progress when its requester stopped it
     /// to move the step (#1600): what the round changed and hadn't committed, handed on.
     pub round: Option<Box<crate::pulls::MovedRound>>,
+    /// The task never ran: its provider refused the model when its session started (#1963).
+    /// The peer is kept as unable to run that model for a while (see [`PeerInfo::refusals`]).
+    pub model_refused: Option<crate::model_refusals::Refusal>,
 }
 
 /// The first id for the tasks an agent gives peers: the one kept at `path` (see
@@ -709,8 +718,14 @@ pub struct PeerInfo {
     /// say, as older peers don't, or any model).
     pub models: crate::models::Models,
     /// The models its accounts offer that tasks may ask for, with the reasoning efforts
-    /// each supports (empty: it lists none, as older peers and Claude and Codex don't).
+    /// each supports (none for a provider: it lists none, as older peers and Claude and Codex
+    /// don't, or it wasn't listed yet; an empty list of Copilot's: its account offers none it
+    /// may run, #1963).
     pub offers: crate::models::Offers,
+    /// The models its providers refused when a session of this agent's tasks started there
+    /// (#1963), until it runs each again: placement skips it for a step that needs one while
+    /// [`crate::model_refusals::Refusal::recent`].
+    pub refusals: Vec<crate::model_refusals::Refusal>,
 }
 
 impl PeerInfo {
@@ -1026,6 +1041,12 @@ struct Inner {
     /// The models its accounts offer, as last listed (see [`Agent::set_offers`]).
     offers: Mutex<crate::models::Offers>,
     offer_listings: Mutex<OfferListings>,
+    /// The models peers' providers refused when sessions of this agent's tasks started there
+    /// (#1963), by peer, until each runs the model again: see [`PeerInfo::refusals`].
+    model_refusals: Mutex<HashMap<EndpointId, Vec<crate::model_refusals::Refusal>>>,
+    /// How long placement skips a peer for a model its provider refused (see
+    /// [`AgentConfig::model_refusal_wait`]); its profile's setting once it changes.
+    model_refusal_wait: Mutex<Duration>,
     task_log: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
     pending: Mutex<HashMap<u64, PendingTask>>,
     served: Mutex<ServedTasks>,
@@ -1211,6 +1232,14 @@ impl Agent {
         let (events, rx) = mpsc::unbounded_channel();
         let known_own = config.owner_id.into_iter().collect::<Vec<_>>();
         config.trust.upgrade_peer_owners(&config.shares, &known_own);
+        // The profile's setting, as its plans' placement goes by it (#1963).
+        let model_refusal_wait = config
+            .upgrade_profile
+            .as_ref()
+            .filter(|profile| profile.config.plan_model_refusal_minutes.is_some())
+            .map_or(config.model_refusal_wait, |profile| {
+                profile.config.model_refusal_wait()
+            });
         let inner = Arc::new(Inner {
             name: config.name,
             upgrades: peer_upgrade::Upgrades::new(
@@ -1277,6 +1306,8 @@ impl Agent {
             models: Mutex::new(config.models),
             offers: Mutex::new(crate::models::Offers::new()),
             offer_listings: Mutex::new(OfferListings::default()),
+            model_refusals: Mutex::default(),
+            model_refusal_wait: Mutex::new(model_refusal_wait),
             task_log: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             served: Mutex::default(),
@@ -1568,6 +1599,8 @@ impl Agent {
 
     pub fn peers(&self) -> Vec<PeerInfo> {
         let trust = self.inner.trust.lock().unwrap();
+        let refusals = self.inner.model_refusals.lock().unwrap();
+        let wait = *self.inner.model_refusal_wait.lock().unwrap();
         let mut peers: Vec<_> = self
             .inner
             .peers
@@ -1591,8 +1624,19 @@ impl Agent {
                 machine: p.machine.clone(),
                 models: p.models.clone(),
                 offers: p.offers.clone(),
+                // Skipped for as long as the boss's setting says now.
+                refusals: refusals
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|refusal| crate::model_refusals::Refusal {
+                        until: refusal.at.saturating_add(wait.as_secs()),
+                        ..refusal.clone()
+                    })
+                    .collect(),
             })
             .collect();
+        drop(refusals);
         drop(trust);
         // Reports from one machine can arrive at different times. Use the busier report
         // until they agree, never the sum, so its peers get the same machine load.

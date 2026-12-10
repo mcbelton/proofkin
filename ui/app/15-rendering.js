@@ -601,6 +601,7 @@ function renderPeers() {
         }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
     ].filter(Boolean);
     const upgradeWait = peerUpgradeWaitText(p);
+    const modelRefused = peerModelRefused(p);
     // Compact: its name and what it's doing, then its version and status. What it is, its
     // machine, its footprint, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
@@ -618,6 +619,11 @@ function renderPeers() {
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
           p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
+          modelRefused ? el("span", {
+            class: "warn-text peer-model-refused",
+            title: "Details say since when, in its provider's words, and what to check",
+            text: ` · ${modelRefused}`,
+          }) : null,
           upgradeWait ? el("span", {
             class: p.upgrade_wait.draining ? "warn-text" : null,
             title: p.upgrade_wait.draining
@@ -641,6 +647,7 @@ function renderPeers() {
           machineLine(p),
           peerToolchainWarnings(p),
           peerGithubWarnings(p),
+          peerModelWarnings(p),
           peerHousekeeping(p),
           p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
             ? "Upgrading when idle" : "Installing upgrade" }) : null,
@@ -1072,6 +1079,33 @@ function githubWarningText(w) {
   const text = `${w.share}: ${w.text}`;
   if (w.again_at_ms == null) return text;
   return w.again_at_ms > Date.now() ? `${text}; checking again at ${stamp(w.again_at_ms)}` : `${text}; checking again now`;
+}
+
+/** A warning chip for each model a peer's provider refused when this agent's tasks started
+ * there (#1963), as the boss keeps it until the peer runs that model again: since when, then
+ * the boss's words (the model, the provider's own words and to check its sign-in and plan), and
+ * under them until when steps that need it skip the peer. Null when there is none. */
+function peerModelWarnings(p, nowMs = Date.now()) {
+  const warnings = p.model_warnings ?? [];
+  if (!warnings.length) return null;
+  const until = Math.max(...warnings.map((w) => w.skipped_until_ms ?? 0));
+  const skips = until > nowMs
+    ? `Squad and #any steps that need ${warnings.length === 1 ? "it" : "them"} skip ${p.name} until ${stamp(until)}.`
+    : `Steps that need ${warnings.length === 1 ? "it" : "them"} go to ${p.name} again.`;
+  return el("span", { class: "peer-models" },
+    el("span", { class: "machine-warnings" },
+      warnings.map((w) => el("span", { class: "badge warn", text: `Since ${stamp(w.since_ms)}: ${w.text}` }))),
+    el("span", { class: "muted small",
+      text: `${skips} On its machine, proofkin auth status --profile <its profile> checks its sign-in. This warning goes once it runs the model again.` }));
+}
+
+/** What a peer's provider refused, short, for its card's compact line (#1963): "Copilot
+ * refused claude-opus-5.5". Null when it refused none. */
+function peerModelRefused(p) {
+  const warnings = p.model_warnings ?? [];
+  if (!warnings.length) return null;
+  const providers = [...new Set(warnings.map((w) => providerLabel(w.provider)))].join(" and ");
+  return `${providers} refused ${warnings.map((w) => w.model).join(", ")}`;
 }
 
 /** What a peer's work keeps on disk and its last cleanup, as its agent last reported them

@@ -1817,6 +1817,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         }
     }
 
@@ -2309,6 +2310,7 @@ review after impl @w:app apply=impl check it";
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let peers = [peer("w1"), peer("w2"), peer("w3")];
         let preview = resumed.preview(&peers, &SquadStore::default(), |_| Vec::new());

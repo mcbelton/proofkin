@@ -20,7 +20,13 @@ type OfferReady = watch::Receiver<Option<OfferResult>>;
 pub(super) struct OfferListings {
     active: BTreeMap<Provider, OfferReady>,
     errors: BTreeMap<Provider, String>,
+    /// When a peer last had a provider's models listed again (see
+    /// [`Agent::relist_for_peer`]).
+    relisted: BTreeMap<Provider, tokio::time::Instant>,
 }
+
+/// How often peers may have this agent list a provider's models again (#1963).
+const RELIST_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct OfferListStatus {
@@ -132,7 +138,9 @@ impl Agent {
                 let _ = self.inner.events.send(Event::ModelsChanged);
                 return;
             }
-            if offered.is_empty() {
+            // An empty list of a provider that lists its models says its account offers none
+            // (#1963); Claude's and Codex's say nothing.
+            if offered.is_empty() && !crate::models::lists_models(provider) {
                 offers.remove(&provider);
             } else {
                 offers.insert(provider, offered);
@@ -209,6 +217,34 @@ impl Agent {
             }
         }
         failed
+    }
+
+    /// Lists the models `provider` offers this agent's account again, because a peer asks
+    /// (`models_request`): a task of the peer's found its provider refusing a model (#1963).
+    /// Connected peers learn the new list (see [`Agent::set_offers`]). At most once a minute,
+    /// whoever asks, and only for a provider it serves that lists its models.
+    pub(super) fn relist_for_peer(&self, provider: Provider) {
+        let Some(executor) = self.inner.executor.clone() else {
+            return;
+        };
+        if !crate::models::lists_models(provider) || !executor.providers().contains(&provider) {
+            return;
+        }
+        {
+            let mut listings = self.inner.offer_listings.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            if listings
+                .relisted
+                .get(&provider)
+                .is_some_and(|at| now.duration_since(*at) < RELIST_EVERY)
+            {
+                return;
+            }
+            listings.relisted.insert(provider, now);
+        }
+        if let Some((_, Some(run))) = self.begin_offer_listing(provider, false) {
+            tokio::spawn(async move { run.finish(executor.list_models(provider).await) });
+        }
     }
 
     /// Applies `profile`'s models (with its owner's, for a digital worker) whenever its
@@ -318,7 +354,7 @@ impl Inner {
                 let choice = crate::models::choice(&models, *p);
                 (*p, crate::models::for_peers(list, &choice))
             })
-            .filter(|(_, list)| !list.is_empty())
+            .filter(|(p, list)| !list.is_empty() || crate::models::lists_models(*p))
             .collect()
     }
 

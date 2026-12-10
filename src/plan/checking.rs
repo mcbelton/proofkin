@@ -1437,6 +1437,7 @@ mod tests {
             machine: None,
             models,
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let problems = preflight(
             &plan,
@@ -1527,6 +1528,7 @@ mod tests {
                 },
             )]),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let check = |text: &str| {
             preflight(
@@ -1632,6 +1634,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let peers = vec![
             peer("alice", vec![share("app", Access::Full, &["test"], true)]),
@@ -2404,6 +2407,7 @@ ship after build pr #any:app",
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let mut trust = TrustStore::default();
         trust.allow(crate::trust::TrustedPeer {
@@ -2503,6 +2507,7 @@ ship after build pr #any:app",
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let peers = vec![peer("open"), peer("plain"), peer("wide"), peer("helper")];
         let grants = [
@@ -2650,6 +2655,7 @@ ship after build pr #any:app",
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let granted = |labels: &[&str]| {
             Some(M365Grant {

@@ -32,6 +32,7 @@ pub(super) fn any_peer(name: &str, providers: Vec<Provider>, shares: &[&str]) ->
         machine: None,
         models: Default::default(),
         offers: Default::default(),
+        refusals: Vec::new(),
     }
 }
 

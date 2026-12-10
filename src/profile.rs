@@ -636,6 +636,11 @@ pub struct ProfileConfig {
     /// none is two hours ([`crate::plan::priority::DEFAULT_RAISE_AFTER`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_raise_after_minutes: Option<u32>,
+    /// How many minutes this boss's placement skips a peer for a model the peer's provider
+    /// refused when a session started there (`proofkin plans model-refusal`, #1963): none is
+    /// 30 ([`crate::model_refusals::DEFAULT_WAIT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_model_refusal_minutes: Option<u32>,
     /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
     /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
     /// when no member elsewhere can run it; such a step waits and says why.
@@ -764,6 +769,14 @@ impl ProfileConfig {
         self.plan_raise_after_minutes
             .map_or(crate::plan::priority::DEFAULT_RAISE_AFTER, |minutes| {
                 std::time::Duration::from_secs(u64::from(minutes) * 60)
+            })
+    }
+
+    /// How long this boss's placement skips a peer for a model its provider refused (#1963).
+    pub fn model_refusal_wait(&self) -> std::time::Duration {
+        self.plan_model_refusal_minutes
+            .map_or(crate::model_refusals::DEFAULT_WAIT, |minutes| {
+                std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60)
             })
     }
 
@@ -1195,6 +1208,19 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.upgrade_drain_minutes = Some(minutes.unwrap_or(0));
+        profile.write_config()
+    }
+
+    /// Has this boss's placement skip a peer for `minutes` after its provider refused a model
+    /// (see [`ProfileConfig::model_refusal_wait`]).
+    pub fn set_model_refusal_wait(&self, minutes: u32) -> Result<()> {
+        ensure!(
+            minutes >= 1,
+            "the time a refused model's peer is skipped is at least 1 minute"
+        );
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_model_refusal_minutes = Some(minutes);
         profile.write_config()
     }
 

@@ -501,7 +501,8 @@ impl CopilotBackend {
                 self.client
                     .create_session(options(None, tier.as_ref()))
                     .await
-                    .context("creating Copilot session")?
+                    .context("creating Copilot session")
+                    .map_err(|e| refused_at_start(task, e, false))?
             }
             // A CLI that doesn't take the tier: the model's normal window.
             Err(e) if tier.is_some() && format!("{e:#}").to_ascii_lowercase().contains("tier") => {
@@ -513,9 +514,13 @@ impl CopilotBackend {
                 self.client
                     .create_session(options(effort.as_deref(), None))
                     .await
-                    .context("creating Copilot session")?
+                    .context("creating Copilot session")
+                    .map_err(|e| refused_at_start(task, e, false))?
             }
-            Err(e) => return Err(e).context("creating Copilot session"),
+            Err(e) => {
+                let error = anyhow::Error::from(e).context("creating Copilot session");
+                return Err(refused_at_start(task, error, false));
+            }
         };
         let session = Arc::new(session);
         // Its log stays while it runs, in this process's housekeeping or another's, and while
@@ -622,7 +627,11 @@ impl CopilotBackend {
         let mut used = models.lock().unwrap().clone();
         let mut used_efforts = efforts.lock().unwrap().clone();
         let mut used_window = *window.lock().unwrap();
-        if used.is_empty() && reply.is_ok() {
+        // A task that failed as if its model were refused: whether the model worked first.
+        let refusal_like = reply
+            .as_ref()
+            .is_err_and(|e| crate::model_refusals::says_refused(&format!("{e:#}")));
+        if used.is_empty() && (reply.is_ok() || refusal_like) {
             // Missed while the subscription lagged: the session's history has them.
             if let Ok(history) = session.get_raw_events().await {
                 for event in &history {
@@ -639,7 +648,9 @@ impl CopilotBackend {
             }
         }
         let _ = session.disconnect().await;
-        let event = reply.context("Copilot task failed")?;
+        let event = reply
+            .context("Copilot task failed")
+            .map_err(|e| refused_at_start(task, e, !used.is_empty()))?;
         let text = event
             .as_ref()
             .and_then(|e| e.data.get("content"))
@@ -664,6 +675,21 @@ impl CopilotBackend {
             .with_effort(used_efforts.pop().or(effort))
             .with_context(context)
             .with_usage(usage))
+    }
+}
+
+/// `error`, as Copilot refusing `task`'s model when it says so and the model did no work in
+/// the session yet (`started` false, see [`crate::model_refusals::at_session_start`]): the
+/// step that asked for it uses up no attempt.
+fn refused_at_start(task: &LlmTask, error: anyhow::Error, started: bool) -> anyhow::Error {
+    match crate::model_refusals::at_session_start(
+        Provider::Copilot,
+        task.model.as_deref(),
+        &error,
+        started,
+    ) {
+        Some(refused) => refused.into(),
+        None => error,
     }
 }
 

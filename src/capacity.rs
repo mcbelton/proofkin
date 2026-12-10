@@ -745,6 +745,7 @@ mod tests {
             }),
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         }
     }
 

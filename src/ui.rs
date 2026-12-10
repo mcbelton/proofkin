@@ -1003,6 +1003,23 @@ impl Shared {
                         "steps_left": self.agent.pending_steps_to(p.id),
                     })
                 });
+                // The models its providers refused when this agent's tasks started there
+                // (#1963): since when, in their words, and what to check, until it runs each
+                // again.
+                let model_warnings: Vec<Value> = p
+                    .refusals
+                    .iter()
+                    .map(|refusal| {
+                        json!({
+                            "provider": refusal.provider,
+                            "model": refusal.model(),
+                            "since_ms": refusal.at.saturating_mul(1000),
+                            "said": refusal.said,
+                            "skipped_until_ms": refusal.until.saturating_mul(1000),
+                            "text": refusal.warning(&p.name),
+                        })
+                    })
+                    .collect();
                 json!({
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
@@ -1053,6 +1070,7 @@ impl Shared {
                     // the models its accounts offer that they may (with their efforts).
                     "models": p.models,
                     "offers": p.offers,
+                    "model_warnings": model_warnings,
                 })
             })
             .collect();

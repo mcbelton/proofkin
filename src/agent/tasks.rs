@@ -1757,6 +1757,20 @@ Your task:
                         .await;
                     continue;
                 }
+                // Its provider refused the model before the model did any work (#1963): no
+                // attempt is used, and its requester places the step where the model runs.
+                Err(error)
+                    if used == 1
+                        && !resolving
+                        && tried.len() == 1
+                        && error.is::<crate::model_refusals::ModelRefused>() =>
+                {
+                    let mut refused = error
+                        .downcast::<crate::model_refusals::ModelRefused>()
+                        .expect("a model refusal");
+                    refused.default = task.model.is_none();
+                    return Err(refused.into());
+                }
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
                 Err(e) if used < attempts => {

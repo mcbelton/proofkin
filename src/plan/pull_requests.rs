@@ -663,6 +663,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         assert!(
             unable(pr, &bob(false, Access::Full))

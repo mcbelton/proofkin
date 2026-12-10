@@ -1261,6 +1261,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let kb = crate::knowledge::KnowledgeBase::new(dir.path().join("kb"));
         let check = |kb: &crate::knowledge::KnowledgeBase| {
@@ -1343,6 +1344,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         }
     }
 

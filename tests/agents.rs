@@ -17511,3 +17511,203 @@ async fn improving_the_documents_from_their_review_changes_nothing_without_the_a
     let record = RunRecord::new("boss", "b", &text, &plan, &states, 0);
     assert!(record.passed(), "{}", record.render_markdown());
 }
+
+/// A Copilot whose account lost model `model` (#1963): while `refuses`, a session asking for it
+/// is refused before the model does any work, as Copilot said on belton-devbox-ai2. Any other
+/// model, or that one once it runs again, answers. Asked to list its models, it lists another.
+struct RefusingCopilot {
+    model: &'static str,
+    refuses: Arc<AtomicBool>,
+    /// How many tasks it was given.
+    asked: Arc<AtomicUsize>,
+}
+
+impl RefusingCopilot {
+    /// A worker named `name` with this Copilot, refusing `fake-big` until `refuses` is false.
+    fn node(name: &'static str, refuses: &Arc<AtomicBool>, asked: &Arc<AtomicUsize>) -> Node {
+        let mut node = Node::new(name);
+        node.executor = Some(Arc::new(Self {
+            model: "fake-big",
+            refuses: refuses.clone(),
+            asked: asked.clone(),
+        }));
+        node
+    }
+}
+
+#[async_trait]
+impl Executor for RefusingCopilot {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.refuses.load(Ordering::SeqCst) && task.model.as_deref() == Some(self.model) {
+            return Err(proofkin::model_refusals::ModelRefused {
+                provider: Provider::Copilot,
+                model: self.model.into(),
+                default: false,
+                said: format!(
+                    "creating Copilot session: RPC error -32603: Request session.create failed \
+                     with message: session construction failed: Model \"{}\" is not available.",
+                    self.model
+                ),
+            }
+            .into());
+        }
+        Ok(Ran::new(
+            format!("ran on {}", task.model.as_deref().unwrap_or("its default")),
+            task.model.clone(),
+        ))
+    }
+
+    async fn list_models(
+        &self,
+        _provider: Provider,
+    ) -> anyhow::Result<Vec<proofkin::models::Offered>> {
+        Ok(vec![proofkin::models::Offered {
+            id: "fake-small".into(),
+            name: "FAKE-SMALL".into(),
+            ..Default::default()
+        }])
+    }
+}
+
+/// Issue #1963: a squad step whose model its member's provider refused when the session
+/// started goes at once to another member, which runs it with the one attempt it has: the
+/// refusal is neither an attempt nor the model's failure. The boss keeps a warning on the
+/// member that refused, with the provider's words, asks it to list its models again (its list
+/// is corrected), and clears the warning when the member runs the model again.
+#[tokio::test]
+async fn a_model_refused_at_session_start_moves_a_squad_step_on_without_using_an_attempt() {
+    let refuses = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (boss, workers) = boss_with(vec![
+        RefusingCopilot::node("w1", &refuses, &asked),
+        Node::new("w2").serving(vec![Provider::Copilot]),
+    ])
+    .await;
+    let mut squads = SquadStore::default();
+    squads.set("sq", vec!["w1".into(), "w2".into()]).unwrap();
+    // No checks: the step has one attempt.
+    let plan = Plan::parse("build #sq model=fake-big hello").unwrap();
+
+    let mut log = Vec::new();
+    let states = run_plan(&boss, &squads, &plan, |id, state| {
+        log.push((id.to_owned(), state.clone()));
+    })
+    .await;
+    let StepState::Done { peer, output, .. } = &states["build"] else {
+        panic!("the step runs on another member: {:?}", states["build"]);
+    };
+    assert_eq!(peer, "w2");
+    assert!(
+        output.starts_with("copilot did: hello") && output.contains("**Model** `fake-big`"),
+        "w2 ran it on the model w1 refused: {output}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "w1 refused it once");
+    assert!(
+        log.iter().any(|(_, state)| matches!(
+            state,
+            StepState::Running { peer, progress: Some(progress) }
+                if peer == "w2" && progress.text.contains("moved here: w1: Copilot refused fake-big at ")
+        )),
+        "its card says why it moved: {log:?}"
+    );
+
+    // The warning on w1, in the provider's own words.
+    let w1 = |boss: &Agent| boss.peers().into_iter().find(|p| p.name == "w1").unwrap();
+    let refusals = w1(&boss).refusals;
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        (refusals[0].provider, refusals[0].model.as_str()),
+        (Provider::Copilot, "fake-big")
+    );
+    assert!(
+        refusals[0]
+            .said
+            .ends_with("Model \"fake-big\" is not available."),
+        "{}",
+        refusals[0].said
+    );
+    let warning = refusals[0].warning("w1");
+    assert!(
+        warning.starts_with("Copilot refused fake-big on w1: \"creating Copilot session: ")
+            && warning.contains("Check w1's Copilot sign-in and its Copilot plan"),
+        "{warning}"
+    );
+    // Its model list is read again: it no longer offers the model.
+    timeout(wait(), async {
+        loop {
+            let offers = w1(&boss).offers;
+            if let Some(list) = offers.get(&Provider::Copilot) {
+                let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+                assert_eq!(ids, ["fake-small"]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("w1 lists its models again");
+
+    // It runs the model again: the warning clears.
+    refuses.store(false, Ordering::SeqCst);
+    let mut task = LlmTask::new(Provider::Copilot, "hello again");
+    task.model = Some("fake-big".into());
+    let ran = boss.delegate_verified(workers[0].id(), task).await.unwrap();
+    assert!(ran.ok && ran.model_refused.is_none(), "{ran:?}");
+    assert!(w1(&boss).refusals.is_empty(), "the warning clears");
+}
+
+/// Issue #1963: a step pinned to a peer whose provider refused its model waits for that peer at
+/// the boss, its card saying why and when it goes there again, rather than fail; once the
+/// refusal's wait is over it goes there again and runs.
+#[tokio::test]
+async fn a_step_pinned_to_a_peer_that_refused_its_model_waits_with_the_reason() {
+    let refuses = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (boss, _workers) = boss_with(vec![RefusingCopilot::node("w1", &refuses, &asked)]).await;
+    boss.set_model_refusal_wait(Duration::from_secs(2));
+    let plan = Plan::parse("build @w1 model=fake-big hello").unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let squads = SquadStore::default();
+    let run = run_plan(&boss, &squads, &plan, move |id, state| {
+        let _ = tx.send((id.to_owned(), state.clone()));
+    });
+    let waited = async {
+        loop {
+            let (_, state) = rx.recv().await.expect("the run goes on");
+            match state {
+                StepState::WaitingForPeer { progress } => {
+                    // Its peer's Copilot can run it again.
+                    refuses.store(false, Ordering::SeqCst);
+                    return progress.text;
+                }
+                StepState::Failed { error, .. } => panic!("it waits rather than fail: {error}"),
+                _ => {}
+            }
+        }
+    };
+    let (states, text) = timeout(wait(), async { tokio::join!(run, waited) })
+        .await
+        .expect("the step runs once the refusal's wait is over");
+    assert!(
+        text.starts_with("waiting: Copilot refused fake-big at ")
+            && text.contains(" on w1: \"creating Copilot session: ")
+            && text.contains("Model \"fake-big\" is not available.\"; it goes to w1 again at ")
+            && text.ends_with(", or move it (Move to…)"),
+        "{text}"
+    );
+    let StepState::Done { peer, .. } = &states["build"] else {
+        panic!("it runs there: {:?}", states["build"]);
+    };
+    assert_eq!(peer, "w1");
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "refused once, then run");
+    assert!(
+        boss.peers()[0].refusals.is_empty(),
+        "it ran the model again"
+    );
+}

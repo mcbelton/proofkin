@@ -358,6 +358,7 @@ mod tests {
             machine: None,
             models: Default::default(),
             offers: Default::default(),
+            refusals: Vec::new(),
         };
         let squads = SquadStore::default();
         let check = |text: &str| {

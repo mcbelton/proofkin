@@ -1854,6 +1854,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default) |
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
+| `proofkin plans model-refusal <minutes> --profile P` | For how long placement skips a peer for a model its provider refused when a step's session started there (30 minutes by default; [more](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)) |
 | `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
@@ -2226,6 +2227,22 @@ report after api,tests @helper Write a one-paragraph status report
   run or use **Resume…** to move an unfinished step where the plan permits, reusing finished
   steps. Automatic resumes also wait for paused peers. **Run task** and `/delegate` tell
   you why when the requested peer is paused.
+- A squad, including `#any`, also skips a peer that can't run the step's model now: its
+  provider refused the model when a step's session started there (Copilot's
+  `Model "claude-opus-5.5" is not available`, or `400 The requested model is not supported`),
+  in the last 30 minutes (`proofkin plans model-refusal <minutes> --profile boss` changes
+  this), or its model list lacks the model or is empty (a peer whose list the boss never read
+  isn't skipped). Such a refusal uses up no attempt and isn't the model's failure, even for a
+  step with one attempt: the step moves at once to a member that can run the model, a step
+  pinned with `or #squad` goes to its squad, and one pinned without waits for its peer, with
+  the reason on its card, until the 30 minutes end. With no member that can run the model,
+  the step waits. The step's progress names each peer skipped
+  (`w1 skipped: Copilot refused claude-opus-5.5 at 09:05`), and while the refusal lasts its
+  card adds the line when its progress doesn't say it already
+  (`skipped w1: Copilot refused claude-opus-5.5 at 09:05`). The boss asks the peer to list its
+  models again, and its **Peers** card warns of the refusal (the model, since when, the
+  provider's words and what to check) until the peer runs that model again
+  ([A peer whose provider refuses the model](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)).
 - Peers using the same Proofkin home share the check slots and a random machine ID kept
   in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
   list and `/peers` show which connected peers share a machine and its running tasks,
@@ -3011,10 +3028,17 @@ A dropped connection alone doesn't stop a step: the boss gives the worker up to 
 of awake time to reconnect before failing the step. The boss waits five minutes before
 the first resume and twenty before the second. A squad step goes to another able member,
 using the least loaded machine first; a named peer has up to an hour from the stop to
-reconnect. Each resume's reason and try number are in the feed (on the terminal, in the
-output) and the evidence run. After two automatic resumes
-the boss tells the owner if the plan stops again. Checks that ran and failed, rejected
-sign-offs, cancelled runs, and work a model says it can't do wait for the owner.
+reconnect. A resume places steps as a run does: a squad or `#any` step doesn't go to a
+member whose provider refused its model at session start in the last 30 minutes
+(`proofkin plans model-refusal <minutes> --profile boss` changes this), or whose model list
+lacks the model or is empty, and a step pinned to a peer that refused its model waits for it,
+saying why on its card
+([A peer whose provider refuses the model](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)).
+Such a refusal uses up no attempt and never stops a run, so it starts no resume. Each
+resume's reason and try number are in the feed (on the terminal, in the output) and the
+evidence run. After two automatic resumes the boss tells the owner if the plan stops again.
+Checks that ran and failed, rejected sign-offs, cancelled runs, and work a model says it
+can't do wait for the owner.
 
 Automatic resumes are on by default. Change this in the **Plans** card or with
 `proofkin plans auto-resume on|off --profile boss`. To turn them off for one plan, add
