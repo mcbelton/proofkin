@@ -15096,6 +15096,25 @@ fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_pause
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Develop tab's Runs on, as the agent says in `here` (#1813): This agent is listed first
+/// and chosen when the profile is signed in to Copilot or Claude, though it serves no tasks,
+/// with Model and Reasoning listing what the profile's account offers; when it isn't signed in,
+/// This agent is listed but can't be chosen, and says why with the sign-in command; Codex alone
+/// isn't offered; the peers are listed as before (tests/develop_here.test.cjs, run in node).
+#[test]
+fn develop_runs_on_lists_this_agent_first_when_signed_in_and_gives_the_sign_in_command_when_not() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_here.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop Runs on tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Develop tab puts the conversation first: once a session has started, its lead settings
 /// fold into a one-line summary ("Copilot · peer · model · reasoning · folder · Ask me first")
 /// with Change, which opens them again (Changes, and the lead the session keeps); the help

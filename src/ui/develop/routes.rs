@@ -20,13 +20,23 @@ fn no_codex(provider: Provider) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// This agent's executor for a lead with `provider`.
-pub(super) fn executor_for(s: &Shared, provider: Provider) -> Result<Arc<dyn Executor>, ApiError> {
+/// What runs a lead's turn with `provider` on this agent: its executor, if it serves it, else
+/// one started for the turn with the profile's own sign-in to it (see [`here`]). Refused,
+/// with the sign-in command, when the profile isn't signed in to it.
+pub(super) fn executor_for(s: &Shared, provider: Provider) -> Result<here::Runner, ApiError> {
     no_codex(provider)?;
-    s.executor
+    if let Some(executor) = s
+        .executor
         .clone()
         .filter(|e| e.providers().contains(&provider))
-        .ok_or_else(|| bad_request(format!("{provider} is not enabled on this agent")))
+    {
+        return Ok(here::Runner::Own(executor));
+    }
+    let profile = s.profile_now();
+    if crate::plan_draft::signed_in(&profile).contains(&provider) {
+        return Ok(here::Runner::Start(provider));
+    }
+    Err(bad_request(here::refusal(&profile, provider)))
 }
 
 /// Peer `name`, connected, which runs lead turns with `provider` in folder `folder` it shares
@@ -179,7 +189,8 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 
 /// `GET /api/develop/sessions`: the sessions at hand, the latest changed first, each with
 /// whether it is answering or waiting for the owner's approval (`state`), and how sessions
-/// are kept (`kept`: those past the most at hand are archived, and how many are).
+/// are kept (`kept`: those past the most at hand are archived, and how many are); whether a
+/// lead runs on this agent (`here`: see [`here::view`]) and the peers it may run on.
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let kept = store.kept(now()).map_err(internal)?;
@@ -192,6 +203,7 @@ pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>
     Ok(Json(json!({
         "sessions": listed,
         "kept": kept,
+        "here": here::view(&s),
         "peers": lead_peers(&s, &sessions),
         "limits": {
             "sessions": develop::MAX_SESSIONS,
@@ -705,7 +717,9 @@ pub(in crate::ui) async fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{fixture, refused_after, request_of, trusted};
+    use super::super::tests::{
+        fixture, fixture_serving_nothing, refused_after, request_of, trusted,
+    };
     use super::*;
 
     #[tokio::test]
@@ -739,9 +753,11 @@ mod tests {
             error["error"].as_str().unwrap().contains("Codex"),
             "{error}"
         );
+        // Neither this agent's executor nor the profile's sign-ins run Claude.
         let (_, Json(error)) = made("app", Provider::Claude).await.unwrap_err();
+        let error = error["error"].as_str().unwrap();
         assert!(
-            error["error"].as_str().unwrap().contains("not enabled"),
+            error.contains("a lead can't run here with it: proofkin auth login claude --profile"),
             "{error}"
         );
 
@@ -1033,6 +1049,183 @@ mod tests {
             peers().await,
             json!([{ "name": "worker", "providers": ["copilot"], "folders": [], "state": "offline" }])
         );
+        f.agent.shutdown().await;
+    }
+
+    /// The profile's Copilot sign-in, as `proofkin auth login copilot` keeps it.
+    fn copilot(profile: &mut Profile) {
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".to_owned(),
+        });
+    }
+
+    /// A session with `provider` in this agent's folder app.
+    fn here_in_app(provider: Provider) -> Json<CreateBody> {
+        Json(CreateBody {
+            folder: "app".to_owned(),
+            provider,
+            model: None,
+            effort: None,
+            title: None,
+            mode: Mode::AskFirst,
+            peer: None,
+            project: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_copilot_sign_in_leads_here_on_a_started_executor_offering_peers_the_same() {
+        let f = fixture_serving_nothing().await;
+        let w = f.worker(false).await;
+        // What the worker knows of this agent: the providers it serves, their models and
+        // offers, and whether it runs lead turns for peers.
+        let offered = async || {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(me) = w.agent.peers().into_iter().find(|p| p.name == "boss") {
+                        let leads = w.agent.lead_turn_peers().contains(&me.id);
+                        return (me.capabilities, me.models, me.offers, leads);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the worker sees this agent")
+        };
+        let before = offered().await;
+        assert!(before.0.is_empty() && !before.3, "{before:?}");
+
+        f.sign_in(copilot);
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        let here = &listed["here"];
+        assert_eq!(here["available"], true, "{here}");
+        assert_eq!(here["providers"], json!(["copilot"]));
+        assert_eq!(here["provider"], "copilot");
+        assert!(here["sign_in"].is_null(), "{here}");
+        assert_eq!(
+            listed["peers"],
+            json!([{
+                "name": "worker",
+                "providers": ["copilot"],
+                "folders": [{ "name": "app", "repo": "acme/app" }],
+                "state": "ready",
+            }]),
+            "the peers are listed as before"
+        );
+
+        let Json(made) = create(State(f.shared()), here_in_app(Provider::Copilot))
+            .await
+            .unwrap();
+        let id = made["id"].as_str().unwrap().to_owned();
+        let _ = f.ask(&id, "Where is issue 7?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        assert_eq!(
+            session["messages"][1]["text"], "Issue 7 is open, with one open sub-issue.",
+            "{session}"
+        );
+        // A read-only checkout (the fake lead refuses other access), counted in the budgets.
+        assert!(f.lead.seen.lock().unwrap().checkout);
+        assert_eq!(*f.start.started.lock().unwrap(), [Provider::Copilot]);
+        assert_eq!(
+            f.start.stopped.load(Ordering::SeqCst),
+            1,
+            "stopped when it ended"
+        );
+        let Json(budgets) = settings(State(f.shared())).await.unwrap();
+        assert_eq!(budgets["turns_today"], 1);
+
+        assert!(f.server.shared.info.providers.is_empty());
+        assert_eq!(
+            offered().await,
+            before,
+            "what peers learn of this agent changed"
+        );
+        w.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_lead_turn_stops_the_executor_started_for_it() {
+        let f = fixture_serving_nothing().await;
+        f.sign_in(copilot);
+        let id = f.session().await;
+        f.lead.hang.store(true, Ordering::SeqCst);
+        let _ = f.ask(&id, "Take your time").await.unwrap();
+        f.lead.started.notified().await;
+        assert_eq!(f.start.stopped.load(Ordering::SeqCst), 0);
+
+        let _ = cancel(State(f.shared()), Path(id.clone())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.start.stopped.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancelled turn's executor is stopped");
+        assert_eq!(f.start.stopped.load(Ordering::SeqCst), 1);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_profile_not_signed_in_gets_this_agent_unavailable_with_the_sign_in_command() {
+        let f = fixture_serving_nothing().await;
+        let command = "proofkin auth login copilot --profile boss";
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        let here = &listed["here"];
+        assert_eq!(here["available"], false, "{here}");
+        assert_eq!(here["providers"], json!([]));
+        assert!(here["provider"].is_null(), "{here}");
+        assert_eq!(here["sign_in"], command);
+        assert!(
+            here["why"]
+                .as_str()
+                .unwrap()
+                .contains("profile 'boss' isn't signed in to Copilot or Claude"),
+            "{here}"
+        );
+        let (_, Json(error)) = create(State(f.shared()), here_in_app(Provider::Copilot))
+            .await
+            .unwrap_err();
+        assert!(
+            error["error"].as_str().unwrap().ends_with(command),
+            "{error}"
+        );
+
+        // A session started while it was signed in: its next turn is refused the same way.
+        f.sign_in(copilot);
+        let id = f.session().await;
+        f.sign_in(|profile| profile.config.copilot = None);
+        let (_, Json(error)) = f.ask(&id, "Where is issue 7?").await.unwrap_err();
+        assert!(
+            error["error"].as_str().unwrap().ends_with(command),
+            "{error}"
+        );
+        assert!(f.start.started.lock().unwrap().is_empty());
+        let Json(budgets) = settings(State(f.shared())).await.unwrap();
+        assert_eq!(budgets["turns_today"], 0);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_profile_signed_in_to_codex_alone_isnt_offered_this_agent_for_a_lead() {
+        let f = fixture_serving_nothing().await;
+        f.sign_in(|profile| profile.config.codex = Some(crate::profile::CodexAuth::Login));
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        let here = &listed["here"];
+        assert_eq!(here["available"], false, "{here}");
+        assert_eq!(here["providers"], json!([]));
+        assert_eq!(
+            here["sign_in"],
+            "proofkin auth login copilot --profile boss"
+        );
+        let (_, Json(error)) = create(State(f.shared()), here_in_app(Provider::Codex))
+            .await
+            .unwrap_err();
+        assert!(
+            error["error"].as_str().unwrap().contains("Codex"),
+            "{error}"
+        );
+        assert!(f.start.started.lock().unwrap().is_empty());
         f.agent.shutdown().await;
     }
 }

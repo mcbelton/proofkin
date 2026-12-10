@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-HERE-1813",
+      "area": "lead sessions",
+      "claim": "A lead's turns run on this agent with the profile's own sign-in to Copilot or Claude even when the agent serves no tasks (no --providers): the turn runs on an executor started for it with that sign-in, as drafting and the delegated judgment of sign-offs start theirs, and stopped when it ends (cancelled too), reading a read-only checkout of the folder and counted in the lead's turns. Starting it doesn't change what the agent offers peers: its hello's providers, models and offers, and whether it runs lead turns for them, stay as they were. GET /api/develop/sessions says in here whether a lead runs on this agent, with which providers (the first chosen), the models set for them and those the profile's accounts offer, and lists the peers as before. A profile signed in to neither Copilot nor Claude (Codex alone included) gets here unavailable, saying why, with the sign-in command (proofkin auth login copilot --profile <profile>); starting a session or a turn there is refused with that command, before the turn counts.",
+      "tests": [
+        "lib::ui::develop::routes::a_copilot_sign_in_leads_here_on_a_started_executor_offering_peers_the_same",
+        "lib::ui::develop::routes::a_cancelled_lead_turn_stops_the_executor_started_for_it",
+        "lib::ui::develop::routes::a_profile_not_signed_in_gets_this_agent_unavailable_with_the_sign_in_command",
+        "lib::ui::develop::routes::a_profile_signed_in_to_codex_alone_isnt_offered_this_agent_for_a_lead",
+        "lib::ui::develop::routes::a_lead_session_needs_a_shared_git_folder_and_a_provider_that_takes_mcp"
+      ]
+    }
+  ]
+}

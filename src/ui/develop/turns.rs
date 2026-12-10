@@ -37,7 +37,7 @@ pub(super) fn begin_with(
             Place::Peer(Box::new(peer))
         }
         None => {
-            let executor = executor_for(s, session.provider)?;
+            let runner = executor_for(s, session.provider)?;
             let share = s.agent.shares().get(&session.folder).cloned().ok_or_else(|| {
                 bad_request(format!(
                     "this agent doesn't share folder {} any more: start a session in a folder it \
@@ -45,7 +45,7 @@ pub(super) fn begin_with(
                     session.folder
                 ))
             })?;
-            Place::Here(executor, share.path)
+            Place::Here(runner, share.path)
         }
     };
     let active = s.agent.try_work_in_progress().map_err(bad_request)?;
@@ -129,11 +129,26 @@ pub(super) fn begin_with(
             asked.title, asked.provider
         ));
         let (end, calls, pending) = match place {
-            Place::Here(executor, share) => {
-                run_turn(
-                    &shared, &asked, &share, &turn_id, executor, &question, &settings, attached,
-                )
-                .await
+            Place::Here(runner, share) => {
+                if matches!(runner, here::Runner::Start(_)) {
+                    let starting =
+                        format!("Starting {} with this profile's sign-in", asked.provider);
+                    set_status(&shared, &asked.id, &turn_id, &starting);
+                }
+                match runner.executor(&shared).await {
+                    Ok((executor, started)) => {
+                        let ran = run_turn(
+                            &shared, &asked, &share, &turn_id, executor, &question, &settings,
+                            attached,
+                        )
+                        .await;
+                        if let Some(started) = started {
+                            started.stop().await;
+                        }
+                        ran
+                    }
+                    Err(e) => (TurnEnd::Failed(e), Vec::new(), None),
+                }
             }
             Place::Peer(peer) => {
                 run_peer_turn(
@@ -275,10 +290,10 @@ fn project_text(s: &Shared, session: &Session) -> Option<String> {
     Some(crate::project::prompt_text(project, &s.agent.peers()))
 }
 
-/// Where a turn runs: on this agent, with its executor in a folder it shares (at the path), or
-/// on a peer that runs lead turns.
+/// Where a turn runs: on this agent, with its executor or one started for the turn (see
+/// [`here`]) in a folder it shares (at the path), or on a peer that runs lead turns.
 enum Place {
-    Here(Arc<dyn Executor>, std::path::PathBuf),
+    Here(here::Runner, std::path::PathBuf),
     Peer(Box<PeerInfo>),
 }
 

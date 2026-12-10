@@ -619,6 +619,7 @@ textarea { resize: vertical; }
 .develop-field > label { font-size: 13px; font-weight: 600; }
 .develop-field select { max-width: 100%; text-overflow: ellipsis; }
 .develop-field .model-name { width: 22ch; max-width: 100%; }
+.develop-field > p { margin: 0; max-width: 36ch; }
 .develop-group { min-width: 0; margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .develop-group[hidden] { display: none; }
 .develop-group legend { font-size: 13px; font-weight: 600; }
