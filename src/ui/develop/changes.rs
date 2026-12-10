@@ -39,6 +39,9 @@ pub(super) enum Change {
     /// A change to the owner's decisions (see [`remember`]): it always asks the owner first,
     /// and only their answer makes it.
     Decisions(remember::Proposal),
+    /// A change that keeps what the boss runs going (see [`upkeep`]): a step moved, paused or
+    /// resumed, a check re-run, an issue closed.
+    Upkeep(upkeep::Upkeep),
 }
 
 /// The most line comments a review may carry.
@@ -75,10 +78,14 @@ impl Review {
         let changes = match args.get("event").and_then(Value::as_str).map(str::trim) {
             None | Some("") | Some("comment") => false,
             Some("request_changes") => true,
-            Some("approve") => bail!(
-                "a lead never approves (nor merges) a pull request: post a comment or \
-                 request_changes, and leave approving to the owner"
-            ),
+            Some(event)
+                if event.eq_ignore_ascii_case("approve") || event.eq_ignore_ascii_case("merge") =>
+            {
+                bail!(
+                    "a lead never approves (nor merges) a pull request: post a comment or \
+                     request_changes, and leave approving to the owner"
+                )
+            }
             Some(other) => bail!("give the event as comment or request_changes, not {other:?}"),
         };
         let body = text_arg(args, "body")?;
@@ -279,6 +286,9 @@ impl Change {
             name if release::TOOLS.contains(&name) => {
                 release::Release::parse(name, args).map(Self::Release)
             }
+            name if upkeep::TOOLS.contains(&name) => {
+                upkeep::Upkeep::parse(name, args).map(Self::Upkeep)
+            }
             other => bail!("{other} makes no change"),
         }
     }
@@ -350,6 +360,7 @@ impl Change {
             }
             Self::Release(release) => release.summary(),
             Self::Decisions(proposal) => proposal.summary(),
+            Self::Upkeep(upkeep) => upkeep.summary(),
         }
     }
 }
@@ -377,16 +388,20 @@ fn run_arg(args: &Value) -> Result<String> {
     Ok(run)
 }
 
-/// A change tool's call: a plan is checked first (refused with its errors). Then it is made
-/// at once when the session lets the lead act on its own (never a release tool's, a change to
-/// the owner's decisions, nor a plan that runs on another person's peers: those always ask);
-/// else the owner is asked, which ends the turn.
+/// A change tool's call: refused first when the session keeps watch and the change is one it
+/// never makes (see [`never`]), whatever its mode; a plan is checked (refused with its errors).
+/// Then it is made at once when the session lets the lead act on its own (never a release
+/// tool's, a change to the owner's decisions, nor a plan that runs on another person's peers:
+/// those always ask); else the owner is asked, which ends the turn.
 pub(super) async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
     change: Change,
     args: &Value,
 ) -> Result<Value> {
+    if let Some(why) = never::refused(s, &tools.session, &change) {
+        bail!("{why}");
+    }
     let plan = match &change {
         Change::RunPlan(text) | Change::RunPlanAfter(text, _) => Some(text.as_str()),
         Change::Release(release) => release.plan(),
@@ -410,6 +425,10 @@ pub(super) async fn change_or_ask(
     if on_its_own && others.is_empty() {
         let done = carry_out(s, &tools.origin, &change, args).await?;
         return Ok(json!({ "done": done.text, "result": done.result }));
+    }
+    // The owner isn't asked for what couldn't be made now.
+    if let Change::Upkeep(upkeep) = &change {
+        upkeep.check(s, &tools.origin).await?;
     }
     let mut pending = tools.pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_some() {
@@ -461,9 +480,9 @@ pub(super) async fn change_or_ask(
 }
 
 /// The peers `change` would run a plan on that are another person's (see
-/// [`crate::plan::Recipients::others_peers`]): its plan's, or those of the steps that run
-/// again when it resumes a run. None for other changes, or for a run that can't be resumed
-/// (carrying it out says why).
+/// [`crate::plan::Recipients::others_peers`]): its plan's, those of the steps that run
+/// again when it resumes a run, or those a step moves from and to. None for other changes, or
+/// for a run that can't be resumed (carrying it out says why).
 fn others_peers(s: &Shared, change: &Change) -> Vec<String> {
     let profile = s.profile_now();
     let steps = match change {
@@ -479,6 +498,11 @@ fn others_peers(s: &Shared, change: &Change) -> Vec<String> {
                 Ok(resumed) => resumed.running_plan().steps,
                 Err(_) => return Vec::new(),
             }
+        }
+        Change::Upkeep(moved @ upkeep::Upkeep::Move { .. }) => {
+            let squads = s.squads.lock().unwrap().clone();
+            let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+            return recipients.others_at(&moved.peers(s), &squads);
         }
         _ => return Vec::new(),
     };
@@ -497,6 +521,7 @@ fn tool_of(change: &Change) -> &'static str {
         Change::ReviewPullRequest { .. } => "review_pull_request",
         Change::Release(release) => release.tool(),
         Change::Decisions(proposal) => proposal.tool(),
+        Change::Upkeep(upkeep) => upkeep.tool(),
     }
 }
 
@@ -645,6 +670,7 @@ pub(super) async fn carry_out(
             (None, outcome)
         }
         Change::Release(release) => release::carry_out(s, origin, release, arguments).await,
+        Change::Upkeep(upkeep) => upkeep::carry_out(s, origin, upkeep).await,
     };
     record(s, origin, change, arguments, task_id, &outcome);
     outcome
@@ -687,6 +713,11 @@ pub(super) fn record(
         }
     };
     s.system(kind, line.clone());
+    // The session keeping watch lists what it did (#1814).
+    if let Ok(done) = outcome {
+        let link = super::watch::link(&done.result, &origin.session);
+        follow::did(s, &origin.session, &done.text, link);
+    }
     let mut task = LlmTask::new(origin.provider, arguments.to_string());
     task.share = Some(origin.folder.clone());
     let failed = error.map(|e| anyhow!(e));

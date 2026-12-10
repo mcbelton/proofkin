@@ -15136,6 +15136,26 @@ fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_op
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #1814: the Develop tab shows keeping watch: what a session wakes on (What it made or
+/// Everything the boss runs) under Change, with where its turns run and its turns a day; the
+/// agent's refusal of a second session keeping watch in its words, with Open for the one that
+/// does; Pause watch, Resume watch and Stop keeping watch; its turns today, and once spent when
+/// it goes on; what it did, each with its link; and the upkeep tools' asks as cards, as the
+/// lead's other changes ask (tests/develop_watch.test.cjs, run in node).
+#[test]
+fn develop_shows_keeping_watch_its_turns_what_it_did_and_the_upkeep_tools_asks() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_watch.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Develop keeping watch tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Each Develop turn's cost line says, beside its tokens in and out, what a premium request is
 /// for its model (its multiplier, or that Proofkin doesn't know it) and the session's total so
 /// far (tests/develop_cost.test.cjs, run in node).

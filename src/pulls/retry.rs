@@ -334,6 +334,36 @@ pub fn request_address_reviews(profile: &Profile, pr: &str) -> Result<PullRef> {
     Ok(receipt.pull)
 }
 
+/// Whether a pull request step of this boss's plans opened or followed the pull request at
+/// `url` (its HTTPS address, its owner and name in any case): the boss keeps which run follows
+/// each, even once the run stopped (see [`Watching`]).
+pub fn kept(profile: &Profile, url: &str) -> Result<bool> {
+    let Some((wanted, number)) = pull_url(url) else {
+        return Ok(false);
+    };
+    let dir = profile.pull_retries_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("reading the profile's pull request steps"),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let receipt: Receipt = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("reading pull request step in {}", path.display()))?;
+        if receipt.pull.number == number
+            && pull_url(&receipt.pull.url)
+                .is_some_and(|(saved, _)| saved.as_str().eq_ignore_ascii_case(wanted.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The latest step kept for pull request `pr`, and whether it is live.
 fn latest(profile: &Profile, pr: &str) -> Result<(bool, Receipt)> {
     let pr = pr.trim();

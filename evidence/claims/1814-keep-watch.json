@@ -1,0 +1,57 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-WATCH-1",
+      "area": "lead sessions",
+      "claim": "A lead session may keep watch over everything the boss runs (issue #1814): POST /api/develop/sessions/{id}/scope with {\"scope\": \"everything\"} sets its scope, and a step of a run no session started (it failed, timed out, was cancelled, paused, waits for a person or a sign-off, its pull request's check was cancelled, it has conflicts or its rounds ran out) and that run's end wake it as follow-through does, gathered and at most 12 times an hour, with a prompt saying it keeps watch and never approves or merges a pull request, answers a sign-off, changes .proofkin/ or acts on a peer the owner doesn't own. A session whose scope is what it made hears nothing of that run. By default its turns run on this agent with the profile's own sign-in, so they take no worker's slot.",
+      "tests": [
+        "lib::ui::develop::a_run_no_session_started_wakes_the_session_keeping_watch_not_one_that_follows",
+        "lib::ui::develop::follow::the_session_keeping_watch_hears_of_sign_offs_people_cancelled_checks_and_conflicts"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-2",
+      "area": "lead sessions",
+      "claim": "Every 30 minutes the session keeping watch sweeps for what makes no event: a step queued on a busy peer while a member of its squad is idle (proposing to move it to that member, and only once it has waited five minutes and the member is connected, not paused, idle, serving its provider and sharing its folder), a step far past its timeout, a plan its wait: lines have held long, step issues left open after their pull request merged and an issue whose sub-issues are all closed. A finding is told once, again only once it changes or comes back, and a sweep that couldn't look for a kind keeps what it told of it.",
+      "tests": [
+        "lib::ui::develop::watch::a_sweep_proposes_moving_a_step_queued_on_a_busy_peer_to_an_idle_member_of_its_squad",
+        "lib::develop::a_sweep_finding_is_told_once_until_it_changes_or_comes_back"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-3",
+      "area": "lead sessions",
+      "claim": "The session keeping watch takes its own turns a day (100 by default, a share of the lead's, refused past the lead's). Once they are spent, what happens waits: the session's watch says it is spent and when it goes on (the start of the next day, UTC), the feed says so once that day, and the next day it wakes with what waited.",
+      "tests": [
+        "lib::ui::develop::a_watch_whose_turns_are_spent_waits_for_the_next_day_and_says_when",
+        "lib::develop::a_watchs_spent_turns_hold_it_until_the_next_day_within_the_leads"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-4",
+      "area": "lead sessions",
+      "claim": "The session keeping watch goes on after the boss restarts: GET /api/develop/sessions names it as watching, and its first sweep tells it when the boss restarted and when it last noted that it ran, waking it with what happened since.",
+      "tests": [
+        "lib::ui::develop::after_a_restart_the_session_keeping_watch_goes_on_told_what_happened_meanwhile"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-5",
+      "area": "lead sessions",
+      "claim": "Only one session of a profile keeps watch: a second is refused (409, naming the session that keeps watch) until the first stops ({\"scope\": \"made\"}), after which the first follows what it made again. The session keeping watch is never archived, by the owner or to make room, and one brought back while another keeps watch stops keeping it. The owner chooses where its turns run on this agent (sign_in or executor) and its turns a day.",
+      "tests": [
+        "lib::ui::develop::a_second_session_is_refused_keeping_watch_until_the_first_stops",
+        "lib::develop::only_one_session_keeps_watch_and_it_is_never_archived"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-6",
+      "area": "lead sessions",
+      "claim": "The session keeping watch lists each change it made, newest first, each with its link (an issue's or review's GitHub address, else its plan, run or task on the page), and a decision of the owner's it proposed once they approved it, without the decision's words; a session that doesn't keep watch lists none.",
+      "tests": [
+        "lib::ui::develop::the_session_keeping_watch_lists_what_it_did_with_a_link",
+        "lib::ui::develop::remember::a_decision_approved_in_the_session_keeping_watch_is_on_what_it_did"
+      ]
+    }
+  ]
+}

@@ -6,7 +6,7 @@ use super::*;
 /// The lead tools that change something: they ask the owner first, unless the session lets
 /// the lead act on its own (the release tools and those of the owner's decisions ask first even
 /// then).
-const CHANGE_TOOLS: [&str; 14] = [
+const CHANGE_TOOLS: [&str; 19] = [
     "file_issue",
     "run_plan",
     "run_plan_after",
@@ -21,6 +21,11 @@ const CHANGE_TOOLS: [&str; 14] = [
     "release_bump",
     "release_publish",
     "upgrade_peers",
+    "move_step",
+    "pause_step",
+    "resume_step",
+    "rerun_check",
+    "close_issue",
 ];
 
 const MAX_REQUEST: usize = 256 * 1024;
@@ -554,6 +559,7 @@ pub(super) fn tools_list() -> Vec<Value> {
     ]
     .into_iter()
     .chain(release::tools())
+    .chain(upkeep::tools())
     .collect()
 }
 
@@ -656,9 +662,9 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("remember", _) => "Proposing a decision of yours to remember".to_owned(),
         ("update", _) => "Proposing a change to a decision of yours".to_owned(),
         ("forget", _) => "Proposing to forget a decision of yours".to_owned(),
-        (name, _) => match release::doing(name) {
+        (name, number) => match release::doing(name) {
             Some(doing) => doing.to_owned(),
-            None => format!("Calling {name}"),
+            None => upkeep::doing(name, number).unwrap_or_else(|| format!("Calling {name}")),
         },
     }
 }

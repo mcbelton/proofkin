@@ -605,11 +605,17 @@ fn set_problem(s: &Shared, id: &str, problem: Option<String>) {
     }
 }
 
-/// Starts waiting plan `plan`, its issue or pull request being in `state`.
+/// Starts waiting plan `plan`, its issue or pull request being in `state`; not when its session
+/// keeps watch and the plan has become one it never runs (see [`super::never`]), as on a squad
+/// that has another person's peer now.
 async fn start(s: &AppState, plan: &WaitingPlan, state: ItemState) {
     s.agent.settle_peers().await;
     let (change, arguments) = plan.change();
     let item = plan.after.what();
+    if let Some(why) = super::never::refused(s, &plan.origin.session, &change) {
+        not_started(s, plan, &format!("{item} {}, but {why}", state.how()), true);
+        return;
+    }
     let session = Some(plan.origin.session.as_str());
     match crate::ui::start_plan_for(s, plan.plan.clone(), Some(VIA), session).await {
         Ok(started) => {

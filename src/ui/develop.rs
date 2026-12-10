@@ -17,8 +17,10 @@
 //! signs the turn's answer as it does a task's. Both agents' audits name the session.
 //!
 //! The change tools (file an issue, run a plan now or once an issue or pull request closes,
-//! cancel a task, resume a run, cancel an automatic resume, review a pull request) ask the
-//! owner first: the call ends the turn with a request the owner approves or rejects (`POST
+//! cancel a task, resume a run, cancel an automatic resume, review a pull request, and those
+//! that keep what the boss runs going, see [`upkeep`]: move a step that hasn't started, pause
+//! or resume a step, re-run a failed or cancelled check, close an issue whose work merged) ask
+//! the owner first: the call ends the turn with a request the owner approves or rejects (`POST
 //! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
 //! the lead act on its own instead. The release tools (see [`release`]: the notes since the
 //! last release, the version bump's plan, publishing the release, upgrading peers with the
@@ -30,9 +32,13 @@
 //! (see [`Settings`]). A review never approves a pull request, and no tool merges one.
 //!
 //! A session follows through on what it made (see [`follow`]): what happens to its plans,
-//! their pull requests and its issues gives its lead a turn of its own. Plans waiting for an
-//! issue or a pull request, and a release's live checks waiting for its peers to upgrade, are
-//! kept and started by [`after`].
+//! their pull requests and its issues gives its lead a turn of its own. One session may keep
+//! watch over everything the boss runs instead (see [`watch`]): every run, pull request and
+//! issue wakes it, and a sweep tells it what makes no event. What it never does (approve or
+//! merge a pull request, answer a sign-off, change `.proofkin/`, act on a peer the owner doesn't
+//! own) its tools refuse, whatever its mode (see [`never`]). Plans waiting for an issue or a
+//! pull request, and a release's live checks waiting for its peers to upgrade, are kept and
+//! started by [`after`].
 
 pub(super) mod after;
 mod changes;
@@ -41,12 +47,15 @@ pub(super) mod follow;
 mod github;
 mod here;
 pub(super) mod kept;
+mod never;
 mod reads;
 mod release;
 mod remember;
 mod routes;
 mod tools;
 mod turns;
+mod upkeep;
+pub(super) mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -107,8 +116,9 @@ use turns::{begin, begin_with, set_status};
 /// The name a turn's model knows the lead tools by.
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change (those of the
-/// owner's decisions last), then the release tools.
-const TOOLS: [&str; 24] = [
+/// owner's decisions last), then the release tools, then those that keep what the boss runs
+/// going (see [`upkeep`]).
+const TOOLS: [&str; 29] = [
     "state",
     "get_plan",
     "capacity",
@@ -133,6 +143,11 @@ const TOOLS: [&str; 24] = [
     "release_bump",
     "release_publish",
     "upgrade_peers",
+    "move_step",
+    "pause_step",
+    "resume_step",
+    "rerun_check",
+    "close_issue",
 ];
 /// How tasks and plans the lead started say who asked for them, as they are stored: still the
 /// tab's name before it was Lead, so that tasks from before and after read the same (the page
@@ -162,6 +177,8 @@ pub(super) struct Leads {
     turn_limit: OnceLock<Duration>,
     /// What the sessions follow through on, and when their leads wake.
     follow: follow::Follow,
+    /// What the session keeping watch looks at besides (see [`watch`]).
+    watch: watch::Watcher,
     /// How the plans waiting for an issue or pull request are checked.
     after: after::After,
     /// Told when a session is deleted, to forget it when its undo time ends (see
@@ -369,12 +386,18 @@ pub(in crate::ui) mod tests {
     }
 
     /// GitHub as the lead tools read it, with the issues they filed, the reviews they posted
-    /// and how its issues and pull requests are (open, unless set).
+    /// and how its issues and pull requests are (open, unless set); the checks of its pull
+    /// requests' heads (by number) and those re-run; its issues as read_issue reads them, where
+    /// set, and those closed, with their comment.
     #[derive(Default)]
     pub(super) struct FakeGithub {
         pub(super) filed: Mutex<Vec<IssueToFile>>,
         pub(super) reviews: Mutex<Vec<(Option<String>, Review)>>,
-        items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        pub(super) items: Mutex<HashMap<(after::ItemKind, u64), after::ItemState>>,
+        pub(super) checks: Mutex<HashMap<u64, github::CheckRun>>,
+        pub(super) reran: Mutex<Vec<github::CheckRun>>,
+        pub(super) issues: Mutex<HashMap<u64, Value>>,
+        pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         release: Arc<FakeReleases>,
     }
 
@@ -600,7 +623,51 @@ pub(in crate::ui) mod tests {
             Ok(json!({ "items": [], "notes": [] }))
         }
 
+        async fn main_runs(&self, _: &Profile) -> Result<Vec<github::MainRun>> {
+            Ok(Vec::new())
+        }
+
+        async fn check_run(
+            &self,
+            _: &Profile,
+            _: &str,
+            _: Option<&str>,
+            number: u64,
+            check: &str,
+        ) -> Result<github::CheckRun> {
+            let checks = self.checks.lock().unwrap();
+            checks
+                .get(&number)
+                .filter(|run| run.name == check)
+                .cloned()
+                .with_context(|| format!("pull request acme/app#{number} has no check {check:?}"))
+        }
+
+        async fn rerun_check(&self, _: &Profile, run: &github::CheckRun) -> Result<()> {
+            self.reran.lock().unwrap().push(run.clone());
+            Ok(())
+        }
+
+        async fn close_issue(
+            &self,
+            _: &Profile,
+            repo: Option<&str>,
+            number: u64,
+            comment: &str,
+        ) -> Result<String> {
+            let repo = repo.unwrap_or("acme/app").to_owned();
+            let url = format!("https://github.com/{repo}/issues/{number}");
+            self.closed
+                .lock()
+                .unwrap()
+                .push((repo, number, comment.to_owned()));
+            Ok(url)
+        }
+
         async fn read_issue(&self, _: &Profile, repo: Option<&str>, number: u64) -> Result<Value> {
+            if let Some(issue) = self.issues.lock().unwrap().get(&number) {
+                return Ok(issue.clone());
+            }
             Ok(json!({
                 "repo": repo.unwrap_or("acme/app"),
                 "number": number,
@@ -1538,6 +1605,423 @@ pub(in crate::ui) mod tests {
         assert_eq!(kinds(&session["messages"][0]), ["pull_opened"], "{session}");
         assert_eq!(session["messages"][1]["text"], "Done.");
         assert_eq!(session["follow"]["plans"], 1);
+        f.agent.shutdown().await;
+    }
+
+    /// Signs a profile in to Copilot, which a session keeping watch runs with by default.
+    pub(super) fn copilot(profile: &mut Profile) {
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".to_owned(),
+        });
+    }
+
+    /// Sets session `id`'s scope as `POST /api/develop/sessions/{id}/scope` does with `body`.
+    pub(super) async fn scope(f: &Fixture, id: &str, body: Value) -> Result<Json<Value>, ApiError> {
+        watch::set_scope(
+            State(f.shared()),
+            Path(id.to_owned()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+    }
+
+    /// Session `id` keeps watch, its turns running as they do by default.
+    pub(super) async fn keep_watch(f: &Fixture, id: &str) {
+        let _ = scope(f, id, json!({ "scope": "everything" }))
+            .await
+            .unwrap();
+    }
+
+    /// Plan `plan` running here as `text` has it (no peer needed), each of `steps` (its name,
+    /// task and card's target) a task waiting to start; its pauses and moves.
+    pub(super) fn plan_running_here(
+        s: &Shared,
+        plan: u64,
+        text: &str,
+        steps: &[(&str, u64, &str)],
+    ) -> (crate::plan::RunPauses, crate::plan::RunMoves) {
+        let parsed = Plan::parse(text).unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        let moves = crate::plan::RunMoves::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            plan,
+            crate::ui::PlanControl {
+                pauses: pauses.clone(),
+                moves: moves.clone(),
+                plan: Arc::new(parsed.clone()),
+                steps: steps
+                    .iter()
+                    .map(|(step, task, _)| ((*step).to_owned(), *task))
+                    .collect(),
+                run: format!("run-{plan}"),
+                resumes: None,
+                title: "Build the page".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(parsed),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let mut tasks = s.tasks.lock().unwrap();
+        for (step, id, target) in steps {
+            let mut task = crate::ui::tests::task(*id, "waiting", Some(plan));
+            task.step = Some((*step).to_owned());
+            task.target = (*target).to_owned();
+            tasks.push(task);
+        }
+        (pauses, moves)
+    }
+
+    /// The lead tools of a turn of session `id` on this agent, its changes made under `mode`.
+    pub(super) fn tools_of(f: &Fixture, id: &str, mode: Mode) -> ToolSession {
+        let session = Sessions::of(&f.server.shared.info.profile)
+            .get(id)
+            .unwrap()
+            .unwrap();
+        ToolSession {
+            bearer: String::new(),
+            session: id.to_owned(),
+            turn: develop::new_id(),
+            folder: session.folder.clone(),
+            origin: Origin::of(&session),
+            mode,
+            here: true,
+            limit: 50,
+            made: AtomicUsize::new(0),
+            calls: Mutex::default(),
+            pending: Mutex::default(),
+            asked: Notify::new(),
+        }
+    }
+
+    /// Calls lead tool `name` with `arguments` in `tools`' turn, as its model does: whether it
+    /// failed, and what it said.
+    pub(super) async fn use_tool(
+        f: &Fixture,
+        tools: &ToolSession,
+        name: &str,
+        arguments: Value,
+    ) -> (bool, String) {
+        let params = json!({ "name": name, "arguments": arguments });
+        let result = call(&f.shared(), tools, &params).await;
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        (result["isError"] == true, text.to_owned())
+    }
+
+    /// Saves the request for approval `tools`' turn made in its session, as the turn's end
+    /// does, and approves it as the owner does; what came of it. The lead's next turn answers
+    /// "Done.".
+    pub(super) async fn approve_asked(f: &Fixture, tools: &ToolSession) -> Value {
+        let approval = tools
+            .pending
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the turn asks the owner to approve a change");
+        let request = approval.id.clone();
+        let calls = std::mem::take(&mut *tools.calls.lock().unwrap());
+        let (asked, ()) = Sessions::of(&f.server.shared.info.profile)
+            .update(&tools.session, |session| {
+                session.answer(Message::asking(approval, calls, now()));
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        f.script(vec![vec![]]);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert!(reply.get("next_turn").is_none(), "{reply}");
+        // The owner's answer, then the lead's next turn.
+        f.messages(&tools.session, asked.messages.len() + 2).await;
+        reply
+    }
+
+    /// Issue #1814: what happens in a run no session started wakes the session keeping watch,
+    /// on this agent with the profile's own sign-in (no worker's slot), told that it keeps
+    /// watch and what it never does; a session that follows only what it made hears nothing.
+    #[tokio::test]
+    async fn a_run_no_session_started_wakes_the_session_keeping_watch_not_one_that_follows() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        gather_for(&f, Duration::from_millis(300));
+        let s = f.shared();
+        let made = f.session().await;
+        let watching = f.session().await;
+        let Json(started) = scope(&f, &watching, json!({ "scope": "everything" }))
+            .await
+            .unwrap();
+        let watch = &started["watch"];
+        assert_eq!(
+            (&watch["scope"], &watch["keeping"], &watch["runs_on"]),
+            (&json!("everything"), &json!(true), &json!("sign_in")),
+            "{watch}"
+        );
+        assert_eq!(
+            watch["budget"]["turns_per_day"],
+            develop::WATCH_TURNS_PER_DAY
+        );
+        f.script(vec![vec![]]);
+        let paused = crate::plan::Paused {
+            steps: [(
+                "build".to_owned(),
+                crate::plan::Pause {
+                    by: "you".to_owned(),
+                    at: 1_796_115_600,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        // Told once, however often its pauses change.
+        follow::pauses_changed(&s, "run-9", 9, &paused);
+        follow::pauses_changed(&s, "run-9", 9, &paused);
+        let broke = crate::plan::StepState::failed(Some("zed".to_owned()), "it broke".to_owned());
+        follow::step_changed(&s, "run-9", 9, "build", &broke);
+        follow::plan_ended(&s, "run-9", 9, "failed", None);
+
+        let session = f.messages(&watching, 2).await;
+        assert_eq!(
+            kinds(&session["messages"][0]),
+            ["step_paused", "step_failed", "plan_done"],
+            "{session}"
+        );
+        let text = session["messages"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "- Plan 9, step build was paused by the owner at 2026-12-01 09:00:00 UTC\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(session["messages"][1]["text"], "Done.");
+        assert_eq!(session["watch"]["budget"]["turns_today"], 1);
+        assert_eq!(*f.start.started.lock().unwrap(), [Provider::Copilot]);
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        for said in [
+            "## What happened in what the boss runs\n\nThe owner sent no message: you keep watch",
+            "You never approve or merge a pull request (the boss merges), never answer a \
+             sign-off",
+        ] {
+            assert!(prompt.contains(said), "{said}\n\n{prompt}");
+        }
+        let Json(other) = get(State(s.clone()), Path(made.clone())).await.unwrap();
+        assert!(other["messages"].as_array().unwrap().is_empty(), "{other}");
+        assert_eq!(other["follow"]["pending"], 0);
+        assert_eq!(other["watch"]["scope"], "made");
+        assert_eq!(other["watch"]["watching"], watching.as_str());
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #1814: the session keeping watch lists each change it made, with its link; a
+    /// session that doesn't keep watch lists none.
+    #[tokio::test]
+    async fn the_session_keeping_watch_lists_what_it_did_with_a_link() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        let s = f.shared();
+        let id = f.session().await;
+        let other = f.session().await;
+        keep_watch(&f, &id).await;
+        let args = json!({
+            "title": "The sign-in page fails",
+            "body": "Signing in shows an error.\n\nDone when: signing in works.",
+            "kind": "bug",
+        });
+        let change = Change::parse("file_issue", &args).unwrap();
+        for session in [&id, &other] {
+            let origin = Origin::of(&find(&s, session).unwrap());
+            carry_out(&s, &origin, &change, &args).await.unwrap();
+        }
+        let Json(session) = get(State(s.clone()), Path(id.clone())).await.unwrap();
+        let did = &session["watch"]["did"];
+        assert_eq!(did.as_array().unwrap().len(), 1, "{session}");
+        assert_eq!(did[0]["text"], "filed #42 \"The sign-in page fails\"");
+        assert_eq!(did[0]["link"], "https://github.com/acme/app/issues/42");
+        assert!(did[0]["at_ms"].is_u64(), "{did}");
+        let Json(session) = get(State(s.clone()), Path(other)).await.unwrap();
+        assert_eq!(session["watch"]["did"], json!([]), "{session}");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #1814: once the session keeping watch has taken its turns for the day, what
+    /// happens waits: the session says it is spent and when it goes on, the feed says so once,
+    /// and the next day it wakes with what waited.
+    #[tokio::test]
+    async fn a_watch_whose_turns_are_spent_waits_for_the_next_day_and_says_when() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        gather_for(&f, Duration::from_millis(200));
+        let s = f.shared();
+        let id = f.session().await;
+        let _ = scope(
+            &f,
+            &id,
+            json!({ "scope": "everything", "turns_per_day": 1 }),
+        )
+        .await
+        .unwrap();
+        f.script(vec![vec![]]);
+        let broke = crate::plan::StepState::failed(None, "it broke".to_owned());
+        follow::step_changed(&s, "run-1", 1, "build", &broke);
+        let session = f.messages(&id, 2).await;
+        assert_eq!(session["watch"]["budget"]["spent"], true, "{session}");
+
+        follow::step_changed(&s, "run-2", 2, "build", &broke);
+        let warned = |s: &AppState| {
+            s.feed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["text"].as_str().map(str::to_owned))
+                .filter(|text| text.contains("keeps watch, but it took its 1 turn"))
+                .collect::<Vec<_>>()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while warned(&s).is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the feed says the watch's turns are spent");
+        let tomorrow = develop::next_day_ms(now());
+        let said = warned(&s);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].ends_with(&format!(
+                "it goes on at {} UTC, with what happened meanwhile",
+                crate::runs::utc(tomorrow / 1000)
+            )),
+            "{said:?}"
+        );
+        let Json(session) = get(State(s.clone()), Path(id.clone())).await.unwrap();
+        assert_eq!(
+            session["messages"].as_array().unwrap().len(),
+            2,
+            "{session}"
+        );
+        assert_eq!(session["follow"]["pending"], 1);
+        let budget = &session["watch"]["budget"];
+        assert_eq!(
+            (&budget["spent"], &budget["goes_on_ms"]),
+            (&json!(true), &json!(tomorrow)),
+            "{budget}"
+        );
+
+        // The next day (its turns counted the day before), it wakes with what waited.
+        Sessions::of(&s.info.profile)
+            .update(&id, |session| {
+                let watch = session.watch.as_mut().unwrap();
+                watch.day -= 1;
+                Ok(())
+            })
+            .unwrap();
+        f.script(vec![vec![]]);
+        follow::after_turn(&s, &id);
+        let session = f.messages(&id, 4).await;
+        assert_eq!(kinds(&session["messages"][2]), ["step_failed"], "{session}");
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #1814: after the boss restarts, the session keeps watch: its first sweep tells it
+    /// what happened meanwhile, with what a run no session started did since.
+    #[tokio::test]
+    async fn after_a_restart_the_session_keeping_watch_goes_on_told_what_happened_meanwhile() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        let id = f.session().await;
+        keep_watch(&f, &id).await;
+        f.server.shared.develop.follow.stop();
+        let Fixture {
+            _root: root,
+            agent,
+            server,
+            ..
+        } = f;
+        agent.shutdown().await;
+        drop(server);
+
+        let f = fixture_in(root, false, vec![vec![]], |_| {}).await;
+        gather_for(&f, Duration::from_millis(300));
+        let s = f.shared();
+        let Json(listed) = list(State(s.clone())).await.unwrap();
+        assert_eq!(listed["watching"], id.as_str());
+        watch::sweep(&s).await;
+        let broke = crate::plan::StepState::failed(None, "it broke".to_owned());
+        follow::step_changed(&s, "run-7", 7, "build", &broke);
+        let session = f.messages(&id, 2).await;
+        assert_eq!(
+            kinds(&session["messages"][0]),
+            ["restarted", "step_failed"],
+            "{session}"
+        );
+        let text = session["messages"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("- The boss restarted at "), "{text}");
+        assert_eq!(session["messages"][1]["text"], "Done.");
+        assert_eq!(session["watch"]["keeping"], true);
+        assert!(session["watch"]["swept_ms"].is_u64(), "{session}");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #1814: only one session of a profile keeps watch: a second is refused with a 409
+    /// naming the first, until the first stops; its turns a day are a share of the lead's.
+    #[tokio::test]
+    async fn a_second_session_is_refused_keeping_watch_until_the_first_stops() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        let first = f.session().await;
+        let second = f.session().await;
+        keep_watch(&f, &first).await;
+        let (status, Json(error)) = scope(&f, &second, json!({ "scope": "everything" }))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["watching"], first.as_str());
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("only one session keeps watch"),
+            "{error}"
+        );
+        let Json(listed) = list(State(f.shared())).await.unwrap();
+        assert_eq!(listed["watching"], first.as_str());
+        let scope_of = |id: &str| {
+            let sessions = listed["sessions"].as_array().unwrap();
+            let listed = sessions.iter().find(|s| s["id"] == id).unwrap();
+            listed["scope"].clone()
+        };
+        assert_eq!(
+            (scope_of(&first), scope_of(&second)),
+            (json!("everything"), json!("made"))
+        );
+
+        let Json(stopped) = scope(&f, &first, json!({ "scope": "made" })).await.unwrap();
+        assert_eq!(stopped["watch"]["scope"], "made");
+        assert!(stopped["watch"]["stopped_ms"].is_u64(), "{stopped}");
+        let Json(watching) = scope(
+            &f,
+            &second,
+            json!({ "scope": "everything", "runs_on": "executor", "turns_per_day": 20 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(watching["watch"]["runs_on"], "executor");
+        assert_eq!(watching["watch"]["budget"]["turns_per_day"], 20);
+        let (status, Json(error)) = scope(
+            &f,
+            &second,
+            json!({ "scope": "everything", "turns_per_day": 201 }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("share of the lead's 200"),
+            "{error}"
+        );
         f.agent.shutdown().await;
     }
 

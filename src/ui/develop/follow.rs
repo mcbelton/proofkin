@@ -8,6 +8,12 @@
 //! [`develop::BATCH_MS`], then give the lead a turn of its own (at most
 //! [`develop::MAX_WAKES_PER_HOUR`] an hour) with what happened as its message. They are kept
 //! in the session's file, so a restart wakes the lead with them; the owner may pause it.
+//!
+//! The session that keeps watch (#1814, see [`super::watch`]) is told the same of every run,
+//! pull request and issue the boss tracks, whoever started it, and more: a step paused or
+//! waiting for a person, a sign-off waiting, a check cancelled, conflicts, rounds run out, an
+//! automatic resume coming, and the feed's warnings about peers, upgrades and capacity. Its
+//! wakes count in its own turns a day: once they are spent it waits for the next day.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -22,6 +28,7 @@ use tokio::task::AbortHandle;
 use super::{begin, find, not_found, now};
 use crate::develop::{self, Ended, EventKind, Message, Session, Sessions};
 use crate::plan::StepState;
+use crate::protocol::Waiting;
 use crate::retro::RoundKind;
 use crate::tracker::TrackedRun;
 use crate::ui::{ApiError, AppState, Shared, internal};
@@ -36,17 +43,21 @@ pub(in crate::ui) struct Follow {
     pub(super) batch: OnceLock<Duration>,
 }
 
-/// The sessions following each run and issue, and the events each was told of.
+/// The sessions following each run and issue, the session keeping watch, and the events each
+/// was told of.
 #[derive(Default)]
 struct Index {
     runs: HashMap<String, BTreeSet<String>>,
     /// By lowercase `owner/repo` and number.
     issues: HashMap<(String, u64), BTreeSet<String>>,
     seen: HashMap<String, HashSet<String>>,
+    /// The session that keeps watch over everything the boss runs (#1814).
+    watching: Option<String>,
 }
 
 impl Index {
-    /// Takes in `session` as it is saved now: what it follows and was told of.
+    /// Takes in `session` as it is saved now: what it follows and was told of, and whether it
+    /// keeps watch.
     fn put(&mut self, session: &Session) {
         self.remove(&session.id);
         for run in &session.follow.runs {
@@ -65,6 +76,9 @@ impl Index {
             let seen = session.follow.seen.iter().cloned().collect();
             self.seen.insert(session.id.clone(), seen);
         }
+        if session.keeps_watch() {
+            self.watching = Some(session.id.clone());
+        }
     }
 
     fn remove(&mut self, id: &str) {
@@ -74,6 +88,9 @@ impl Index {
         self.runs.retain(|_, sessions| !sessions.is_empty());
         self.issues.retain(|_, sessions| !sessions.is_empty());
         self.seen.remove(id);
+        if self.watching.as_deref() == Some(id) {
+            self.watching = None;
+        }
     }
 
     fn of_run(&self, run: &str) -> Vec<String> {
@@ -143,7 +160,11 @@ fn index<R>(s: &Shared, f: impl FnOnce(&mut Index) -> R) -> R {
 
 /// Changes session `id` with `change`, and keeps the index up to date; none if there is no
 /// such session, or it couldn't be saved (which the feed says).
-fn update<T>(s: &Shared, id: &str, change: impl FnOnce(&mut Session) -> T) -> Option<(Session, T)> {
+pub(super) fn update<T>(
+    s: &Shared,
+    id: &str,
+    change: impl FnOnce(&mut Session) -> T,
+) -> Option<(Session, T)> {
     match Sessions::of(&s.info.profile).update(id, |session| Ok(change(session))) {
         Ok(Some((session, value))) => {
             index(s, |index| index.put(&session));
@@ -163,6 +184,21 @@ fn update<T>(s: &Shared, id: &str, change: impl FnOnce(&mut Session) -> T) -> Op
     }
 }
 
+/// The session that keeps watch over everything the boss runs, if one does (#1814).
+pub(super) fn watching(s: &Shared) -> Option<String> {
+    index(s, |index| index.watching.clone())
+}
+
+/// `sessions`, and the session keeping watch (once).
+fn with_watching(s: &Shared, mut sessions: Vec<String>) -> Vec<String> {
+    if let Some(watching) = watching(s)
+        && !sessions.contains(&watching)
+    {
+        sessions.push(watching);
+    }
+    sessions
+}
+
 /// Session `session` follows run `run` of plan `plan`, which it ran (before the run starts,
 /// so it misses nothing).
 pub(in crate::ui) fn follow_run(s: &Shared, session: &str, plan: u64, run: &str) {
@@ -177,7 +213,8 @@ pub(super) fn follow_issue(s: &Shared, session: &str, repo: &str, number: u64) {
 }
 
 /// Run `run` of plan `plan` resumes run `earlier` (on its own, when `automatic` says why):
-/// the sessions following `earlier` follow it too, and are told of a resume on its own.
+/// the sessions following `earlier` follow it too, and they and the session keeping watch are
+/// told of a resume on its own.
 pub(in crate::ui) fn follow_resumed(
     s: &AppState,
     earlier: &str,
@@ -186,9 +223,6 @@ pub(in crate::ui) fn follow_resumed(
     automatic: Option<&str>,
 ) {
     let sessions = index(s, |index| index.of_run(earlier));
-    if sessions.is_empty() {
-        return;
-    }
     for id in &sessions {
         update(s, id, |session| session.follow.follow_run(plan, run));
     }
@@ -197,12 +231,14 @@ pub(in crate::ui) fn follow_resumed(
             "Run {earlier} stopped and resumed on its own as plan {plan} (run {run}): {why}"
         );
         let key = format!("resumed:{run}");
-        happened(s, &sessions, EventKind::AutoResumed, &text, Some(key));
+        let told = with_watching(s, sessions);
+        happened(s, &told, EventKind::AutoResumed, &text, Some(key));
     }
 }
 
 /// Step `step` of plan `plan` (run `run`) is in `state` now: the sessions following the run
-/// are told what it means.
+/// are told what it means, and the session keeping watch is told that and more (see
+/// [`watch_events`]).
 pub(in crate::ui) fn step_changed(
     s: &AppState,
     run: &str,
@@ -210,13 +246,124 @@ pub(in crate::ui) fn step_changed(
     step: &str,
     state: &StepState,
 ) {
+    let (mut followers, watching) = index(s, |index| (index.of_run(run), index.watching.clone()));
     let events = step_events(plan, step, state);
-    if events.is_empty() {
-        return;
+    if let Some(watching) = &watching {
+        followers.retain(|id| id != watching);
     }
-    let sessions = index(s, |index| index.of_run(run));
-    for (kind, text, key) in events {
-        happened(s, &sessions, kind, &text, key);
+    if !followers.is_empty() {
+        for (kind, text, key) in &events {
+            happened(s, &followers, *kind, text, key.clone());
+        }
+    }
+    if let Some(watching) = watching {
+        let signoff = matches!(state, StepState::Running { .. })
+            .then(|| signoff_of(s, plan, step))
+            .flatten();
+        let mut told = events;
+        told.extend(watch_events(run, plan, step, state, signoff.as_ref()));
+        for (kind, text, key) in told {
+            happened(s, std::slice::from_ref(&watching), kind, &text, key);
+        }
+    }
+}
+
+/// A sign-off step as the session keeping watch is told of it: whose it is, and what it
+/// approves.
+struct Signoff {
+    owner: bool,
+    title: String,
+}
+
+/// Step `step` of plan `plan`, if it is a sign-off.
+fn signoff_of(s: &Shared, plan: u64, step: &str) -> Option<Signoff> {
+    let tasks = s.tasks.lock().unwrap_or_else(|e| e.into_inner());
+    let task = tasks
+        .iter()
+        .find(|t| t.plan == Some(plan) && t.step.as_deref() == Some(step))?;
+    task.approval.then(|| Signoff {
+        owner: task.owner_approval,
+        title: crate::llm::title_of(&task.prompt),
+    })
+}
+
+/// A short, steady key for `text`, to tell what it says once.
+fn digest(text: &str) -> String {
+    crate::evidence::sha256_hex(text.as_bytes())[..16].to_owned()
+}
+
+/// What the session keeping watch is told of step `step` of plan `plan` (run `run`) being in
+/// `state`, besides what a session following the run is (see [`step_events`]): a sign-off
+/// that waits (`signoff`: the step is one), a step that waits for a person, its pull
+/// request's check cancelled, its conflicts or its rounds run out. Each is told once as it
+/// says it.
+fn watch_events(
+    run: &str,
+    plan: u64,
+    step: &str,
+    state: &StepState,
+    signoff: Option<&Signoff>,
+) -> Vec<StepEvent> {
+    let at = format!("Plan {plan}, step {step}");
+    match (state, signoff) {
+        (StepState::Running { peer, progress }, Some(signoff)) => {
+            let who = if signoff.owner {
+                "the owner's".to_owned()
+            } else {
+                format!("{peer}'s")
+            };
+            let said = progress.as_ref().map(|p| p.text.as_str()).unwrap_or("");
+            let key = format!("signoff:{run}:{step}:{}", digest(&format!("{peer}{said}")));
+            vec![(
+                EventKind::SignoffWaits,
+                format!("{at} waits for {who} sign-off: {}", signoff.title),
+                Some(key),
+            )]
+        }
+        (StepState::WaitingForPeer { progress }, _)
+            if progress.waiting == Some(Waiting::Signoff) =>
+        {
+            let key = format!("signoff:{run}:{step}:{}", digest(&progress.text));
+            vec![(
+                EventKind::SignoffWaits,
+                format!(
+                    "{at} waits for a sign-off: {}",
+                    crate::runs::one_line(&progress.text)
+                ),
+                Some(key),
+            )]
+        }
+        (
+            StepState::Running {
+                progress: Some(progress),
+                ..
+            },
+            None,
+        ) => {
+            let said = crate::runs::one_line(&progress.text);
+            // How a pull request step says a check was cancelled with no other run replacing
+            // it (see `crate::pulls::CancelledCheck`).
+            let kind = if said.contains("cancelled on `") {
+                EventKind::CiCancelled
+            } else if progress.waiting != Some(Waiting::Person) && !progress.retry {
+                return Vec::new();
+            } else if said.contains("rounds are used up") {
+                EventKind::RoundsRanOut
+            } else if said.to_ascii_lowercase().contains("conflict") {
+                EventKind::Conflict
+            } else {
+                EventKind::PersonNeeded
+            };
+            let what = match kind {
+                EventKind::CiCancelled => "a check of its pull request was cancelled",
+                EventKind::RoundsRanOut => "its pull request's rounds ran out",
+                EventKind::Conflict => "its pull request has conflicts",
+                _ => "it waits for a person",
+            };
+            let key = format!("person:{run}:{step}:{}", digest(&said));
+            vec![(kind, format!("{at}: {what}: {said}"), Some(key))]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -326,7 +473,7 @@ fn timed_out(text: &str) -> bool {
 }
 
 /// Run `run` of plan `plan` ended (`verdict`, in plain words): the sessions following it are
-/// told, and follow the issue it is `tracked` on.
+/// told, and follow the issue it is `tracked` on; so is the session keeping watch.
 pub(in crate::ui) fn plan_ended(
     s: &AppState,
     run: &str,
@@ -335,9 +482,6 @@ pub(in crate::ui) fn plan_ended(
     tracked: Option<&TrackedRun>,
 ) {
     let sessions = index(s, |index| index.of_run(run));
-    if sessions.is_empty() {
-        return;
-    }
     if let Some(tracked) = tracked
         && let Some(issue) = &tracked.issue
         && let Some(repo) = tracked.repo.clone().or_else(|| repo_of(&issue.url))
@@ -348,13 +492,17 @@ pub(in crate::ui) fn plan_ended(
             });
         }
     }
+    let told = with_watching(s, sessions);
+    if told.is_empty() {
+        return;
+    }
     let text = format!("Plan {plan} (run {run}) ended: {verdict}");
     let key = format!("done:{run}");
-    happened(s, &sessions, EventKind::PlanDone, &text, Some(key));
+    happened(s, &told, EventKind::PlanDone, &text, Some(key));
 }
 
 /// The `owner/repo` of a GitHub issue's `url`.
-fn repo_of(url: &str) -> Option<String> {
+pub(super) fn repo_of(url: &str) -> Option<String> {
     let (_, address) = url.split_once("://")?;
     let (_, path) = address.split_once('/')?;
     let (repo, _) = path.rsplit_once("/issues/")?;
@@ -362,18 +510,120 @@ fn repo_of(url: &str) -> Option<String> {
 }
 
 /// Issues `numbers` of `repo` are closed (`why`, in plain words after "closed"): the
-/// sessions following one are told.
+/// sessions following one are told, and so is the session keeping watch.
 pub(in crate::ui) fn issues_closed(s: &AppState, repo: &str, numbers: &[u64], why: &str) {
     // A plan may wait for one of them.
     super::after::soon(s);
     for number in numbers {
-        let sessions = index(s, |index| index.of_issue(repo, *number));
+        let sessions = with_watching(s, index(s, |index| index.of_issue(repo, *number)));
         if sessions.is_empty() {
             continue;
         }
         let text = format!("Issue {repo}#{number} is closed{why}");
         let key = format!("closed:{}#{number}", repo.to_ascii_lowercase());
         happened(s, &sessions, EventKind::IssueClosed, &text, Some(key));
+    }
+}
+
+/// Run `run` of plan `plan` was saved: if the boss resumes it on its own, the session keeping
+/// watch is told when.
+pub(in crate::ui) fn resume_coming(s: &AppState, run: &str, plan: u64) {
+    let Some(watching) = watching(s) else {
+        return;
+    };
+    let profile = s.profile_now();
+    if profile.config.auto_resume_off || !crate::resume::automatic::pending(&profile, run) {
+        return;
+    }
+    let lists = s.run_lists.now(&profile);
+    let Some(coming) = lists.auto_resumes.iter().find(|r| r.run == run) else {
+        return;
+    };
+    let text = format!(
+        "Plan {plan} (run {run}) stopped, and the boss resumes it on its own at {} UTC (try {} \
+         of {}): {}",
+        crate::runs::utc(coming.due_unix),
+        coming.try_number,
+        coming.tries,
+        crate::runs::one_line(&coming.reason)
+    );
+    let key = format!("coming:{run}");
+    happened(s, &[watching], EventKind::ResumeComing, &text, Some(key));
+}
+
+/// What of run `run` of plan `plan` is paused now (`paused`): the session keeping watch is
+/// told of each pause once.
+pub(in crate::ui) fn pauses_changed(
+    s: &AppState,
+    run: &str,
+    plan: u64,
+    paused: &crate::plan::Paused,
+) {
+    let Some(watching) = watching(s) else {
+        return;
+    };
+    let by = |by: &str| {
+        if by == "you" {
+            "the owner".to_owned()
+        } else {
+            by.to_owned()
+        }
+    };
+    let pauses = paused
+        .plan
+        .iter()
+        .map(|pause| (format!("Plan {plan}"), "(plan)", pause))
+        .chain(
+            paused
+                .steps
+                .iter()
+                .map(|(step, pause)| (format!("Plan {plan}, step {step}"), step.as_str(), pause)),
+        );
+    for (what, which, pause) in pauses {
+        let text = format!(
+            "{what} was paused by {} at {} UTC",
+            by(&pause.by),
+            crate::runs::utc(pause.at)
+        );
+        let key = format!("paused:{run}:{which}:{}", pause.at);
+        happened(
+            s,
+            std::slice::from_ref(&watching),
+            EventKind::StepPaused,
+            &text,
+            Some(key),
+        );
+    }
+}
+
+/// The feed warned (`text`, of `kind`: a peer away for long, an upgrade refused, capacity):
+/// the session keeping watch is told (once by `key`, if it has one).
+pub(in crate::ui) fn feed_warned(s: &AppState, kind: EventKind, text: &str, key: Option<String>) {
+    if let Some(watching) = watching(s) {
+        happened(s, &[watching], kind, text, key);
+    }
+}
+
+/// Session `session` made a change (`text`, seen at `link`): while it keeps watch, its list
+/// of what it did has it.
+pub(super) fn did(s: &Shared, session: &str, text: &str, link: String) {
+    if watching(s).as_deref() != Some(session) {
+        return;
+    }
+    let did = develop::Did {
+        at_ms: now(),
+        text: text.to_owned(),
+        link,
+    };
+    let listed = update(s, session, |session| match session.watch.as_mut() {
+        Some(watch) => {
+            watch.did(did);
+            true
+        }
+        None => false,
+    });
+    if matches!(listed, Some((_, true))) {
+        s.send(json!({ "type": "develop", "session": session }));
     }
 }
 
@@ -440,15 +690,28 @@ enum Woke {
     Not,
     /// The session has no room for another turn: its follow-through is paused.
     Full,
+    /// The session keeps watch and its turns for today are spent (`lead`: the lead's are):
+    /// what happened waits until the next day starts, at `until`. `first`: not said yet today.
+    Spent {
+        until: u64,
+        first: bool,
+        most: u32,
+        lead: bool,
+    },
 }
 
 /// Wakes session `id`'s lead with what happened, if it is due and the lead isn't answering
-/// or waiting for the owner (the end of that turn takes it up, see [`after_turn`]).
+/// or waiting for the owner (the end of that turn takes it up, see [`after_turn`]). A session
+/// keeping watch wakes only within its turns a day, and the lead's: past them it waits for the
+/// next day, and the feed says so once a day.
 fn wake(s: &AppState, id: &str) {
     if s.develop.turns().contains_key(id) {
         return;
     }
     let at = now();
+    let store = Sessions::of(&s.info.profile);
+    let lead = store.settings().unwrap_or_default().turns_per_day;
+    let lead_spent = store.turns_today(at).is_ok_and(|turns| turns >= lead);
     let woke = update(s, id, |session| {
         if session.waiting().is_some() {
             return Woke::Not;
@@ -457,16 +720,64 @@ fn wake(s: &AppState, id: &str) {
             None => Woke::Not,
             Some(due) if due > at => Woke::Later(due),
             Some(_) => {
-                if session.wake(at) {
-                    Woke::Now
-                } else {
-                    Woke::Full
+                let keeps = session.keeps_watch();
+                if let Some(watch) = session.watch.as_mut().filter(|_| keeps) {
+                    let own = watch.spent_until(lead, at);
+                    let until = own.or_else(|| lead_spent.then(|| develop::next_day_ms(at)));
+                    if let Some(until) = until {
+                        return Woke::Spent {
+                            until,
+                            first: watch.tell_spent(at),
+                            most: if own.is_some() {
+                                watch.budget(lead)
+                            } else {
+                                lead
+                            },
+                            lead: own.is_none(),
+                        };
+                    }
                 }
+                if !session.wake(at) {
+                    return Woke::Full;
+                }
+                if let Some(watch) = session.watch.as_mut().filter(|_| keeps) {
+                    watch.take_turn(at);
+                }
+                Woke::Now
             }
         }
     });
     match woke {
         Some((_, Woke::Later(due))) => schedule(s, id, due),
+        Some((
+            session,
+            Woke::Spent {
+                until,
+                first,
+                most,
+                lead,
+            },
+        )) => {
+            schedule(s, id, until);
+            if first {
+                let turns = if most == 1 { "turn" } else { "turns" };
+                let spent = if lead {
+                    format!("the lead had its {most} {turns} for today (UTC)")
+                } else {
+                    format!("it took its {most} {turns} of keeping watch for today (UTC)")
+                };
+                s.system(
+                    "warn",
+                    format!(
+                        "Lead session \"{}\" keeps watch, but {spent}: it goes on at {} UTC, \
+                         with what happened meanwhile",
+                        session.title,
+                        crate::runs::utc(until / 1000)
+                    ),
+                );
+                s.send(json!({ "type": "develop", "session": id }));
+            }
+        }
         Some((session, Woke::Now)) => {
             s.send(json!({ "type": "develop", "session": id }));
             if let Err((_, Json(error))) = begin(s, id, None) {
@@ -569,7 +880,8 @@ pub(in crate::ui) struct FollowBody {
 }
 
 /// `POST /api/develop/sessions/{id}/follow`: pauses the session's follow-through (`paused`:
-/// what waits is dropped, and nothing wakes its lead) or takes it up again.
+/// what waits is dropped, and nothing wakes its lead) or takes it up again. For the session
+/// keeping watch, this is its Pause and resume: resumed, it sweeps at once.
 pub(in crate::ui) async fn set_follow(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -584,8 +896,11 @@ pub(in crate::ui) async fn set_follow(
         .map_err(internal)?
         .ok_or_else(not_found)?
         .0;
+    index(&s, |index| index.put(&session));
     if body.paused {
         s.develop.follow.stop_timer(&id);
+    } else if session.keeps_watch() {
+        super::watch::soon(&s);
     }
     s.send(json!({ "type": "develop", "session": id }));
     Ok(Json(super::view(&s, &session)))
@@ -616,5 +931,89 @@ mod tests {
             Some("acme/app")
         );
         assert_eq!(repo_of("https://github.com/acme/issues/50"), None);
+    }
+
+    /// Issue #1814: the session keeping watch hears of a sign-off waiting (the owner's, or for
+    /// sharing knowledge), a step waiting for a person, a check cancelled, conflicts and rounds
+    /// run out, each told once as it says it; a step waiting for GitHub tells it nothing more.
+    #[test]
+    fn the_session_keeping_watch_hears_of_sign_offs_people_cancelled_checks_and_conflicts() {
+        use crate::protocol::{Phase, Progress};
+
+        let signoff = Signoff {
+            owner: true,
+            title: "Approve the release".to_owned(),
+        };
+        let asked = StepState::Running {
+            peer: "me".to_owned(),
+            progress: None,
+        };
+        let told = watch_events("run-1", 5, "ok", &asked, Some(&signoff));
+        assert_eq!(
+            (told[0].0, told[0].1.as_str()),
+            (
+                EventKind::SignoffWaits,
+                "Plan 5, step ok waits for the owner's sign-off: Approve the release"
+            )
+        );
+        assert!(
+            told[0]
+                .2
+                .as_deref()
+                .unwrap()
+                .starts_with("signoff:run-1:ok:")
+        );
+        let pr = |waiting, retry, text: &str| StepState::Running {
+            peer: "zed".to_owned(),
+            progress: Some(Progress {
+                waiting,
+                retry,
+                ..Progress::new(Phase::PullRequest, text)
+            }),
+        };
+        let kind = |state: &StepState| {
+            watch_events("run-1", 5, "pr", state, None)
+                .first()
+                .map(|event| event.0)
+        };
+        let person = Some(Waiting::Person);
+        let rounds = "a person: its 3 rounds are used up (review rounds 2, CI fixes 1)";
+        assert_eq!(
+            kind(&pr(person, false, rounds)),
+            Some(EventKind::RoundsRanOut)
+        );
+        let conflict = "merging main conflicts: resolve it";
+        assert_eq!(
+            kind(&pr(person, false, conflict)),
+            Some(EventKind::Conflict)
+        );
+        let cancelled =
+            "`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it";
+        assert_eq!(
+            kind(&pr(Some(Waiting::Github), false, cancelled)),
+            Some(EventKind::CiCancelled)
+        );
+        assert_eq!(
+            kind(&pr(None, true, "the CI fix didn't pass")),
+            Some(EventKind::PersonNeeded)
+        );
+        assert_eq!(
+            kind(&pr(Some(Waiting::Github), false, "its checks run")),
+            None
+        );
+        let sharing = StepState::WaitingForPeer {
+            progress: Progress {
+                waiting: Some(Waiting::Signoff),
+                ..Progress::new(Phase::Queued, "waiting for you to approve sharing")
+            },
+        };
+        assert_eq!(kind(&sharing), Some(EventKind::SignoffWaits));
+        let key = |text: &str| {
+            watch_events("run-1", 5, "pr", &pr(None, true, text), None)[0]
+                .2
+                .clone()
+        };
+        assert_eq!(key("a"), key("a"));
+        assert_ne!(key("a"), key("b"));
     }
 }

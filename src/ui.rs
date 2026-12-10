@@ -1568,8 +1568,9 @@ async fn start_inner(
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
-    if let Some(note) = stopped.note() {
-        shared.system("warn", note);
+    let stopped_note = stopped.note();
+    if let Some(note) = &stopped_note {
+        shared.system("warn", note.clone());
         // Kept as cancelled from now on.
         shared.unsaved.notify_one();
     }
@@ -1580,6 +1581,8 @@ async fn start_inner(
     settle_tracked_runs(&shared);
     repo_lessons::watch(&shared);
     develop::follow::resume(&shared);
+    // The session keeping watch goes on, told what happened while the agent was stopped.
+    develop::watch::start(&shared, stopped_note.as_deref());
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
     chats::watch(&shared);
@@ -1710,7 +1713,19 @@ async fn start_inner(
                 }
                 Event::PeerUpgrade(activity) => {
                     if activity.sequence > last_upgrade_event {
+                        // A refused upgrade wakes the session keeping watch (#1814).
+                        let warned = activity
+                            .warn
+                            .then(|| (activity.text.clone(), format!("upgrade:{}", activity.at)));
                         pump.upgrade_feed(activity);
+                        if let Some((text, key)) = warned {
+                            develop::follow::feed_warned(
+                                &pump,
+                                crate::develop::EventKind::UpgradeRefused,
+                                &text,
+                                Some(key),
+                            );
+                        }
                     }
                     pump.broadcast_peers();
                 }
@@ -2374,6 +2389,10 @@ async fn start_inner(
         .route(
             "/api/develop/sessions/{id}/follow",
             post(develop::follow::set_follow),
+        )
+        .route(
+            "/api/develop/sessions/{id}/scope",
+            post(develop::watch::set_scope),
         )
         .route("/api/develop/approvals/{id}", post(develop::approve))
         .route("/api/develop/waiting", get(develop::after::list))

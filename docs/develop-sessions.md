@@ -23,8 +23,8 @@ Under it:
   Escape) leaves it. A title the agent refuses (empty, or over 80 characters) says why under
   it, keeping what you typed.
 - **Pin** keeps a session at the top and never archives it to make room; **Unpin** undoes it.
-- **Archive** moves a session to the archive (not while its lead answers or waits for you);
-  an archived session has **Restore** instead.
+- **Archive** moves a session to the archive (not while its lead answers or waits for you,
+  nor while it keeps watch); an archived session has **Restore** instead.
 - **Delete** removes the session at once. **Undo**, above the list, brings it back where it
   was for ten minutes.
 
@@ -104,7 +104,8 @@ isn't known).
 
 An agent keeps at most 20 sessions at hand: those it lists, and whose lead takes turns.
 Starting one past that archives the session least recently active, so none is dropped. A
-session isn't archived to make room while it is pinned, while its lead is answering, or
+session isn't archived to make room while it is pinned, while it keeps watch (see
+[Keeping watch](../README.md#keeping-watch)), while its lead is answering, or
 while it waits for your approval; if every session at hand is one of those, a new one is
 refused until you unpin, archive or delete one.
 

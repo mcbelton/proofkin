@@ -952,11 +952,12 @@ async fn run_plan_here(
         });
     }
     // Each pause and resume is kept with the run, shown on its steps' cards and told to
-    // its plan record (#1035).
+    // its plan record (#1035), and to the session keeping watch (#1814).
     {
         let (kept, dir, steps) = (progress.clone(), dir.clone(), step_ids.clone());
         let notice = tracking.as_ref().map(crate::tracker::Tracking::pauses);
         let weak = Arc::downgrade(&shared);
+        let watched = run_id.clone();
         let keep = move |paused: &crate::plan::Paused| {
             {
                 let mut kept = kept.lock().unwrap();
@@ -965,6 +966,7 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_pauses(&shared, &steps, paused);
+                develop::follow::pauses_changed(&shared, &watched, plan_id, paused);
             }
             if let Some(notice) = &notice {
                 // The plan record says what its owner paused; waits and overlaps are the card's.
@@ -1310,6 +1312,7 @@ async fn run_plan_here(
         && let Some(retries) = shared.auto_resumes.get()
     {
         retries.saved(&run);
+        develop::follow::resume_coming(&shared, &run.id, plan_id);
     }
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));

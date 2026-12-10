@@ -1117,9 +1117,19 @@ impl Recipients {
         steps: impl IntoIterator<Item = &'a Step>,
         squads: &SquadStore,
     ) -> Vec<String> {
+        self.others_at(steps.into_iter().map(|step| &step.target), squads)
+    }
+
+    /// [`Recipients::others_peers`] of steps that run on `targets`: a peer, or a squad's
+    /// members.
+    pub fn others_at<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Target>,
+        squads: &SquadStore,
+    ) -> Vec<String> {
         let mut names = BTreeSet::new();
-        for step in steps {
-            match &step.target {
+        for target in targets {
+            match target {
                 Target::Peer(name) => {
                     names.insert(name.clone());
                 }
