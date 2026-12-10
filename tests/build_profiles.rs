@@ -283,12 +283,13 @@ fn issue_lookup(job: &str) -> &str {
 }
 
 /// A workflow's close-failure-issue job: once the job `needs` passes on main (a push, the
-/// nightly run or one by hand), it comments on the issue `title` that report-failure opened,
-/// linking the passing run and its commit, and closes it as completed. Runs for a pull
-/// request and runs on other branches never close it.
+/// nightly run or one by hand), as its condition's start `passed` says, it comments on the
+/// issue `title` that report-failure opened, linking the passing run and its commit, and
+/// closes it as completed. Runs for a pull request and runs on other branches never close it.
 fn assert_a_pass_on_main_closes_the_failure_issue(
     workflow: &str,
     needs: &str,
+    passed: &str,
     group: &str,
     title: &str,
 ) {
@@ -303,8 +304,10 @@ fn assert_a_pass_on_main_closes_the_failure_issue(
     );
     assert_eq!(
         job_block(close, "if").join(" "),
-        "success() && github.ref == 'refs/heads/main' && (github.event_name == 'push' \
-         || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+        format!(
+            "{passed} && github.ref == 'refs/heads/main' && (github.event_name == 'push' \
+             || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+        ),
     );
 
     // Only issues: write and no checkout. report-failure's concurrency group: the two jobs
@@ -391,6 +394,7 @@ fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
     assert_a_pass_on_main_closes_the_failure_issue(
         &workflow("windows.yml"),
         "test-windows",
+        "success()",
         "windows-failure-issue",
         "Windows CI is failing on main",
     );
@@ -514,6 +518,7 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
     assert_a_pass_on_main_closes_the_failure_issue(
         &ux,
         "ux",
+        "success()",
         "ux-failure-issue",
         "UX check is failing on main",
     );
@@ -618,9 +623,20 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
         "{report}"
     );
 
+    // Issue #1896: image needs changes, which runs only for pull requests, so on main changes
+    // is skipped. A job-level success() counts every job before it, that one too, and would
+    // never close the issue on main: the close job checks its needs' results instead.
+    assert!(
+        job(&ci, "changes").contains("\n    if: github.event_name == 'pull_request'\n"),
+        "changes runs only for pull requests"
+    );
+    assert!(job(&ci, "image").contains("\n    needs: changes\n"));
+    let close = job(&ci, "close-failure-issue");
+    assert!(!close.contains("success()"), "{close}");
     assert_a_pass_on_main_closes_the_failure_issue(
         &ci,
         "[test, image]",
+        "!cancelled() && needs.test.result == 'success' && needs.image.result == 'success'",
         "ci-failure-issue",
         "CI is failing on main",
     );
