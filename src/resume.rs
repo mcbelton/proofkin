@@ -1653,7 +1653,7 @@ impl ReadyResume {
                 {
                     Ok(tracking) => tracking,
                     Err(e) => {
-                        eprintln!("the run's issues on GitHub aren't taken up: {e:#}");
+                        eprintln!("the run's issues aren't taken up: {e:#}");
                         None
                     }
                 }

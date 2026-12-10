@@ -229,6 +229,10 @@ const plansView = (() => {
     return `${p.free} of ${plural(p.slots, "slot")} free${p.queued ? ` · ${p.queued} queued` : ""}`;
   }
 
+  /// A plan's issue as its card says it: "Issue #1399", or, for a run tracked in Azure Boards
+  /// (#1891), its work item there: "Work item 1399".
+  const issueText = (issue) => (planText.isWorkItem(issue) ? `Work item ${issue.number}` : `Issue #${issue.number}`);
+
   /// Plan node `n` as the layout reads a card (`names`: each node's, by key): its name, title
   /// and status, its priority while it hasn't ended, then what it waits for (each wait a line of
   /// its own, where its arrows end), what holds its chain, room for its progress strip and its
@@ -256,7 +260,7 @@ const plansView = (() => {
           rooms[`queued-${i}-acts`] > 0 ? { role: `queued-${i}-acts`, space: rooms[`queued-${i}-acts`] } : null,
         ]),
         n.resumes != null ? { role: "resumes", text: `Resumes plan ${n.resumes}` } : null,
-        n.issue?.number != null ? { role: "issue", text: `Issue #${n.issue.number}` } : null,
+        n.issue?.number != null ? { role: "issue", text: issueText(n.issue) } : null,
         rooms.actions > 0 ? { role: "actions", space: rooms.actions } : null,
       ].filter(Boolean),
     };
@@ -352,7 +356,7 @@ const plansView = (() => {
   function describePlan(n, names) {
     return [
       `Plan ${n.id}${n.title ? `: ${n.title}` : ""}`,
-      n.issue?.number != null ? `For issue #${n.issue.number}` : null,
+      n.issue?.number != null ? `For ${issueText(n.issue).toLowerCase()}` : null,
       stateText(n).replaceAll(" · ", ", "),
       n.live ? priorityText(n) : null,
       ...waitsShown(n).map((w) => waitSaid(n, w, names)),
@@ -520,7 +524,8 @@ const plansView = (() => {
           ended: !n.live,
           flagged: false,
           strip: strip ? stripOf(n, strip) : [],
-          link: n.issue?.url ? { href: n.issue.url, label: `Plan ${n.id}'s issue, #${n.issue.number}` } : null,
+          link: n.issue?.url ? { href: n.issue.url, label: planText.isWorkItem(n.issue)
+            ? `Plan ${n.id}'s work item, ${n.issue.number}` : `Plan ${n.id}'s issue, #${n.issue.number}` } : null,
           waits: waitsShown(n).map((w, i) => ({ role: `wait-${i}`, wait: w.wait, state: w.state, label: w.label })),
           acts,
         });

@@ -449,6 +449,7 @@ function init() {
   syncEditorKind = planKindChoice("plan-editor-", editor, editorChanged, editingPlan);
   $("#tracker-btn").addEventListener("click", openTrackerDialog);
   $("#tracker-form").addEventListener("submit", submitTracker);
+  for (const id of ["#tracker-repo", "#tracker-tasks-repo"]) $(id).addEventListener("input", syncTrackerFields);
   $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
   $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());

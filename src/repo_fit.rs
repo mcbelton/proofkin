@@ -28,7 +28,7 @@ use crate::profile::Profile;
 use crate::protocol::{ShareTool, ShareToolchain};
 use crate::repo_account::{AzureRepo, RepoAccounts, RepoHost, RepoRef};
 use crate::repo_connect::Workflow;
-use crate::tracker::TrackerConfig;
+use crate::tracker::{BoardsProject, Slot, TrackerConfig};
 
 /// Where a profile keeps what Connect and Doctor read for the fit report.
 pub const FIT_FILE: &str = "repo-fit.json";
@@ -525,6 +525,9 @@ pub struct Seen {
     pub account: Option<String>,
     /// The owner's tracker.
     pub tracker: Option<TrackerConfig>,
+    /// The Azure DevOps project whose Azure Boards the owner's tracker link names instead of a
+    /// GitHub repository (#1891).
+    pub boards: Option<BoardsProject>,
     pub ci: Option<CiSeen>,
     pub rules: Option<RulesSeen>,
     /// The boss may merge its pull requests on the workers' checks without CI.
@@ -627,6 +630,7 @@ pub fn gather(owner: &Profile, input: &str) -> Result<Seen> {
         repo,
         account,
         tracker: TrackerConfig::load(&owner.tracker_path())?,
+        boards: crate::tracker::boards_link(owner, Slot::Main)?.map(|link| link.project),
         ci,
         rules,
         merge_without_ci,
@@ -787,18 +791,20 @@ fn host_row(seen: &Seen, on: &Host) -> Row {
 }
 
 fn tracker_row(seen: &Seen, on: &Host) -> Row {
-    let link_tracker = || {
-        fix(
+    if let Some(boards) = &seen.boards {
+        return row(
+            Area::Tracker,
+            Status::WorksFully,
             format!(
-                "Link a GitHub repository as the tracker: proofkin tracker link <owner/repo> \
-                 --profile {}",
-                seen.owner
+                "Azure Boards: each plan run is a work item in Azure DevOps project {} and each \
+                 step a Task under it",
+                boards.name()
             ),
-            format!("{README}tracked-work"),
-        )
-    };
+            None,
+        );
+    }
     match (on, &seen.tracker) {
-        (Host::Github, Some(tracker)) => row(
+        (_, Some(tracker)) => row(
             Area::Tracker,
             Status::WorksFully,
             format!(
@@ -811,28 +817,41 @@ fn tracker_row(seen: &Seen, on: &Host) -> Row {
             Area::Tracker,
             Status::Missing,
             "No tracker: plan runs aren't tracked as GitHub issues".into(),
-            link_tracker(),
-        ),
-        (Host::Azure(_), Some(tracker)) => row(
-            Area::Tracker,
-            Status::WorksPartly,
-            format!(
-                "Azure Boards isn't supported yet: runs are tracked on GitHub, as issues in {}",
-                tracker.repo
-            ),
             fix(
-                "Follow the runs on GitHub; Azure Boards work items aren't made or linked yet",
-                format!("{DOCS}docs/azure-devops.md#not-yet"),
+                format!(
+                    "Link a GitHub repository as the tracker: proofkin tracker link <owner/repo> \
+                     --profile {}",
+                    seen.owner
+                ),
+                format!("{README}tracked-work"),
             ),
         ),
-        (Host::Azure(_), None) => row(
-            Area::Tracker,
-            Status::Missing,
-            "Azure Boards isn't supported yet: runs are tracked on GitHub, or not at all, and \
-             no GitHub tracker is linked"
-                .into(),
-            link_tracker(),
-        ),
+        (Host::Azure(azure), None) => {
+            let project = azure.as_ref().map_or_else(
+                || "ado:<organization>/<project>".to_owned(),
+                |azure| {
+                    let named = format!("ado:{}/{}", azure.organization, azure.project);
+                    if named.contains(' ') {
+                        format!("\"{named}\"")
+                    } else {
+                        named
+                    }
+                },
+            );
+            row(
+                Area::Tracker,
+                Status::Missing,
+                "No tracker: plan runs aren't tracked in Azure Boards or as GitHub issues".into(),
+                fix(
+                    format!(
+                        "Link the project's Azure Boards as the tracker: proofkin tracker link \
+                         {project} --profile {}",
+                        seen.owner
+                    ),
+                    format!("{DOCS}docs/azure-devops.md#tracking-a-run-there"),
+                ),
+            )
+        }
     }
 }
 
@@ -1091,7 +1110,8 @@ fn merge_rules_row(seen: &Seen, on: &Host) -> Row {
             Area::MergeRules,
             Status::NeedsAPerson,
             "Check for linked work items: every Proofkin pull request waits for a person to link \
-             a work item, as Proofkin doesn't use Azure Boards yet"
+             a work item, as Proofkin links none to its pull requests, not even a run's Tasks in \
+             Azure Boards"
                 .into(),
             fix(
                 format!(
@@ -1300,6 +1320,7 @@ mod tests {
             branch: "main".into(),
             account: Some("gh auth account alice".into()),
             tracker: Some(tracker("acme/shop")),
+            boards: None,
             ci: Some(CiSeen {
                 at_ms: 1,
                 workflows: vec![workflow(".github/workflows/ci.yml", true)],
@@ -1412,8 +1433,12 @@ mod tests {
         ));
     }
 
+    /// The tracker row says where plan runs are tracked: as GitHub issues in the tracker's
+    /// repository, on GitHub or Azure Repos alike, or in the Azure Boards of the Azure DevOps
+    /// project the tracker link names (#1891). Without a tracker, its fix links one: a GitHub
+    /// repository for a repository on GitHub, the project's Azure Boards on Azure Repos.
     #[test]
-    fn the_tracker_row_says_azure_boards_isnt_supported_and_when_no_tracker_is_linked() {
+    fn the_tracker_row_names_github_issues_or_azure_boards_and_when_no_tracker_is_linked() {
         assert_eq!(row_of(&github(), Area::Tracker).status, Status::WorksFully);
         let mut seen = github();
         seen.tracker = None;
@@ -1422,18 +1447,38 @@ mod tests {
         assert_eq!(link(&row), format!("{GITHUB}#tracked-work"));
 
         let row = row_of(&azure(), Area::Tracker);
-        assert_eq!(row.status, Status::WorksPartly);
+        assert_eq!(row.status, Status::WorksFully);
         assert_eq!(
             row.why,
-            "Azure Boards isn't supported yet: runs are tracked on GitHub, as issues in acme/shop"
+            "GitHub issues: each plan run is an issue in acme/shop and each step a sub-issue"
         );
         let mut seen = azure();
         seen.tracker = None;
+        seen.boards = Some(BoardsProject::parse("ado:acme/shop").unwrap());
+        let row = row_of(&seen, Area::Tracker);
+        assert_eq!(row.status, Status::WorksFully);
+        assert_eq!(
+            row.why,
+            "Azure Boards: each plan run is a work item in Azure DevOps project acme/shop and \
+             each step a Task under it"
+        );
+        assert_eq!(row.fix, None);
+        seen.boards = None;
         let row = row_of(&seen, Area::Tracker);
         assert_eq!(row.status, Status::Missing);
-        assert!(row.why.starts_with(
-            "Azure Boards isn't supported yet: runs are tracked on GitHub, or not at all"
-        ));
+        assert_eq!(
+            row.why,
+            "No tracker: plan runs aren't tracked in Azure Boards or as GitHub issues"
+        );
+        assert_eq!(
+            row.fix.as_ref().unwrap().text,
+            "Link the project's Azure Boards as the tracker: proofkin tracker link ado:acme/shop \
+             --profile boss"
+        );
+        assert_eq!(
+            link(&row),
+            format!("{GITHUB}/blob/main/docs/azure-devops.md#tracking-a-run-there")
+        );
     }
 
     #[test]
@@ -1890,12 +1935,12 @@ mod tests {
         assert_eq!(by_url, fit);
 
         // On Azure Repos, without Connect's or Doctor's results: each row says so (the tracker
-        // is GitHub's).
+        // is GitHub's, which tracks the runs there too).
         let app = super::fit(&owner, "app").unwrap();
         let statuses: Vec<Status> = app.rows.iter().map(|r| r.status).collect();
         assert_eq!(
             statuses,
-            [Missing, WorksPartly, Missing, Missing, Missing],
+            [Missing, WorksFully, Missing, Missing, Missing],
             "{app:#?}"
         );
         assert!(
@@ -1911,6 +1956,23 @@ mod tests {
             files(tmp.path()),
             before,
             "building the report changed a file"
+        );
+
+        // A tracker link to the project's Azure Boards in its place (#1891): the runs are
+        // tracked there.
+        std::fs::remove_file(owner.tracker_path()).unwrap();
+        std::fs::write(
+            Slot::Main.boards_path(&owner),
+            r#"{"organization": "acme", "project": "app"}"#,
+        )
+        .unwrap();
+        let tracker = &super::fit(&owner, "app").unwrap().rows[1];
+        assert_eq!(tracker.status, WorksFully);
+        assert!(
+            tracker.why.starts_with(
+                "Azure Boards: each plan run is a work item in Azure DevOps project acme/app"
+            ),
+            "{tracker:#?}"
         );
     }
 

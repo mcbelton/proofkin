@@ -123,8 +123,15 @@ impl Plan {
                 let repo = rest.trim();
                 if tracker.is_some() {
                     Err(anyhow!("tracker: is given twice; a plan has one"))
+                } else if crate::tracker::names_boards(repo) {
+                    crate::tracker::BoardsProject::parse(repo)
+                        .map(|project| tracker = Some(project.to_string()))
+                        .map_err(|e| anyhow!("tracker: {e:#}"))
                 } else if !crate::github::valid_repo_slug(repo) {
-                    Err(anyhow!("tracker: needs owner/repo, got {repo:?}"))
+                    Err(anyhow!(
+                        "tracker: needs owner/repo (or ado:<organization>/<project> for Azure \
+                         Boards), got {repo:?}"
+                    ))
                 } else {
                     tracker = Some(repo.to_owned());
                     Ok(())
@@ -287,9 +294,21 @@ impl Plan {
         }
     }
 
-    /// The repository a plan names for the run, before linked tracker defaults.
+    /// The GitHub repository a plan names for the run, before linked tracker defaults: none
+    /// when `tracker:` names an Azure Boards project (see [`Plan::boards_tracker`]).
     pub fn tracking_repo(&self) -> Option<&str> {
-        self.tracker.as_deref().or_else(|| self.run_issue()?.repo())
+        self.tracker
+            .as_deref()
+            .filter(|tracker| !crate::tracker::names_boards(tracker))
+            .or_else(|| self.run_issue()?.repo())
+    }
+
+    /// The Azure DevOps project whose Azure Boards `tracker:` names for the run
+    /// (`ado:<organization>/<project>`), if it names one.
+    pub fn boards_tracker(&self) -> Option<&str> {
+        self.tracker
+            .as_deref()
+            .filter(|tracker| crate::tracker::names_boards(tracker))
     }
 
     /// Whether the plan names existing issues in `track:` or `issue=`.
@@ -298,8 +317,18 @@ impl Plan {
     }
 
     /// With a profile's default repository, also catches bare and qualified references
-    /// to the same issue when the plan itself doesn't name their repository.
+    /// to the same issue when the plan itself doesn't name their repository. A run tracked in
+    /// Azure Boards names no GitHub issue.
     pub(crate) fn check_issues(&self, default_repo: Option<&str>) -> Result<()> {
+        if let Some(project) = self.boards_tracker()
+            && self.names_issues()
+        {
+            bail!(
+                "tracker: {project} tracks the run in Azure Boards, where track: #N and issue= \
+                 can't name GitHub issues: leave them out, or track the run on GitHub with \
+                 tracker: owner/repo"
+            );
+        }
         let run = self.run_issue();
         if let (Some(repo), Some(issue)) = (&self.tracker, run)
             && issue
@@ -668,7 +697,11 @@ with `claims=ID`) prove it.
 - `tracker: owner/repo`: the repository the run and its new step issues are tracked in, \
 at most one. A bare #N in `track:` or `issue=` refers to the run's repository. Without it, \
 the run uses the linked tracker (the tasks tracker for `kind: task` if linked), unless a \
-qualified `track:` names another repository. Neither explicit form needs a linked tracker.
+qualified `track:` names another repository. Neither explicit form needs a linked tracker. \
+`tracker: ado:organization/project` tracks the run in that Azure DevOps project's Azure \
+Boards instead: the run gets a work item of the project's backlog type and each step a Task \
+under it, with the account of a repository connected in that project; such a plan names no \
+GitHub issue (no `track: #N`, `track: owner/repo#N` or `issue=`).
 - `track: #N` (the run works on issue N), `track: owner/repo#N` (also chooses the run's \
 repository, which must match `tracker:` if given), `track: a title` (a new issue with that \
 title), or `track: off` (don't track the run): at most one. Without it, a run with a \

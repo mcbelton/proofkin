@@ -705,47 +705,7 @@ fn carried(run: &RunRecord, step: &str) -> BTreeSet<String> {
 /// aren't asked about again).
 async fn left_open(s: &AppState, now_ms: u64) -> Result<(Vec<Finding>, bool)> {
     let profile = s.profile_now();
-    let dir = profile.runs_dir();
-    let ids = run_ids(&dir)?;
-    let since = (now_ms / 1000).saturating_sub(RECENT_RUN_SECS);
-    let mut candidates: BTreeMap<(String, u64), LeftOpen> = BTreeMap::new();
-    for id in ids.iter().take(RECENT_RUNS) {
-        let Ok(run) = RunRecord::load(&dir, id) else {
-            continue;
-        };
-        let Some(tracked) = run.tracked.as_ref().filter(|t| !t.steps.is_empty()) else {
-            continue;
-        };
-        if run.finished_unix < since {
-            continue;
-        }
-        let merged = run
-            .steps
-            .iter()
-            .filter(|r| r.step.pr && matches!(r.state, StepState::Done { .. }));
-        for record in merged {
-            for step in carried(&run, &record.step.id) {
-                let Some(issue) = tracked.steps.get(&step) else {
-                    continue;
-                };
-                let Some(repo) = tracked.repo.clone().or_else(|| follow::repo_of(&issue.url))
-                else {
-                    continue;
-                };
-                candidates
-                    .entry((repo.to_ascii_lowercase(), issue.number))
-                    .or_insert(LeftOpen {
-                        repo,
-                        number: issue.number,
-                        url: issue.url.clone(),
-                        step,
-                        plan: run.plan,
-                        run: run.id.clone(),
-                        pull: merged_pull(&record.state),
-                    });
-            }
-        }
-    }
+    let candidates = merged_step_issues(&profile.runs_dir(), now_ms)?;
     let github = s.develop.github();
     let mut found = Vec::new();
     let mut asked = 0;
@@ -803,6 +763,61 @@ async fn left_open(s: &AppState, now_ms: u64) -> Result<(Vec<Finding>, bool)> {
     }
     problem(s, "issues", failed);
     Ok((found, all))
+}
+
+/// The GitHub step issues of the latest tracked runs saved in `dir` (of the last
+/// [`RECENT_RUN_SECS`] as of `now_ms`) whose step's work a pull request step of the run merged,
+/// by repository and number: those [`left_open`] asks GitHub about. A run tracked in Azure
+/// Boards (#1891) has none: its Tasks are work items there, which its tracking closes.
+fn merged_step_issues(
+    dir: &std::path::Path,
+    now_ms: u64,
+) -> Result<BTreeMap<(String, u64), LeftOpen>> {
+    let ids = run_ids(dir)?;
+    let since = (now_ms / 1000).saturating_sub(RECENT_RUN_SECS);
+    let mut candidates: BTreeMap<(String, u64), LeftOpen> = BTreeMap::new();
+    for id in ids.iter().take(RECENT_RUNS) {
+        let Ok(run) = RunRecord::load(dir, id) else {
+            continue;
+        };
+        let Some(tracked) = run
+            .tracked
+            .as_ref()
+            .filter(|t| !t.steps.is_empty() && !t.in_boards())
+        else {
+            continue;
+        };
+        if run.finished_unix < since {
+            continue;
+        }
+        let merged = run
+            .steps
+            .iter()
+            .filter(|r| r.step.pr && matches!(r.state, StepState::Done { .. }));
+        for record in merged {
+            for step in carried(&run, &record.step.id) {
+                let Some(issue) = tracked.steps.get(&step) else {
+                    continue;
+                };
+                let Some(repo) = tracked.repo.clone().or_else(|| follow::repo_of(&issue.url))
+                else {
+                    continue;
+                };
+                candidates
+                    .entry((repo.to_ascii_lowercase(), issue.number))
+                    .or_insert(LeftOpen {
+                        repo,
+                        number: issue.number,
+                        url: issue.url.clone(),
+                        step,
+                        plan: run.plan,
+                        run: run.id.clone(),
+                        pull: merged_pull(&record.state),
+                    });
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 /// The open issues on the tracker's board whose sub-issues are all closed: their Done when
@@ -1178,5 +1193,65 @@ mod tests {
         let mut running = step.clone();
         running.progress = Some(Progress::new(Phase::Running, "working"));
         assert!(queued_moves(&[running], &squads, &peers, now).is_empty());
+    }
+
+    /// Issue #1891: a sweep asks GitHub about the step issues of a recent run whose pull
+    /// request merged their work, but never about the Tasks of a run tracked in Azure Boards:
+    /// they are work items there, not GitHub issues, and the run's tracking closes them.
+    #[test]
+    fn a_sweep_asks_github_about_merged_step_issues_but_not_about_tasks_in_azure_boards() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "make @w1:app Add the export\nship after make pr @w1:app";
+        let plan = crate::plan::Plan::parse(text).unwrap();
+        let done = |output: &str| StepState::Done {
+            peer: "w1".into(),
+            output: output.into(),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let states = BTreeMap::from([
+            ("make".to_owned(), done("Added it.")),
+            (
+                "ship".to_owned(),
+                done("Pull request #7 was merged: https://github.com/acme/app/pull/7"),
+            ),
+        ]);
+        let issue = |at: &str, number: u64| crate::tracker::IssueRef {
+            number,
+            url: format!("{at}{number}"),
+        };
+        for (id, repo, at) in [
+            ("r1", "acme/app", "https://github.com/acme/app/issues/"),
+            (
+                "r2",
+                "ado:acme/app",
+                "https://dev.azure.com/acme/app/_workitems/edit/",
+            ),
+        ] {
+            let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            run.id = id.to_owned();
+            run.tracked = Some(crate::tracker::TrackedRun {
+                repo: Some(repo.to_owned()),
+                issue: Some(issue(at, 10)),
+                steps: BTreeMap::from([
+                    ("make".to_owned(), issue(at, 11)),
+                    ("ship".to_owned(), issue(at, 12)),
+                ]),
+                ..Default::default()
+            });
+            run.save(dir.path()).unwrap();
+        }
+
+        let asked: Vec<(String, u64)> = merged_step_issues(dir.path(), now())
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(
+            asked,
+            [("acme/app".to_owned(), 11), ("acme/app".to_owned(), 12)]
+        );
     }
 }

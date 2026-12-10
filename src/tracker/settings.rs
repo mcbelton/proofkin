@@ -21,6 +21,15 @@ impl Slot {
         }
     }
 
+    /// Where its link to an Azure DevOps project is kept (see [`BoardsLink`]): a slot links a
+    /// GitHub repository (see [`Slot::path`]) or an Azure DevOps project, never both.
+    pub fn boards_path(self, profile: &Profile) -> PathBuf {
+        profile.dir.join(match self {
+            Self::Main => "tracker-boards.json",
+            Self::Tasks => "tracker-tasks-boards.json",
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Main => "tracker",
@@ -36,30 +45,46 @@ impl Slot {
         }
     }
 
-    fn ordered(self) -> [Self; 2] {
+    pub(super) fn ordered(self) -> [Self; 2] {
         match self {
             Self::Main => [Self::Main, Self::Tasks],
             Self::Tasks => [Self::Tasks, Self::Main],
         }
     }
 
+    /// The slots whose link tracks a plan of `kind` that names no tracker, in order: the tasks
+    /// tracker's first for a task.
+    pub(super) fn defaults(kind: Option<Kind>) -> &'static [Self] {
+        if kind == Some(Kind::Task) {
+            &[Self::Tasks, Self::Main]
+        } else {
+            &[Self::Main]
+        }
+    }
+
+    /// The linked GitHub tracker that would track `plan`'s run, which names none: none when
+    /// the first linked slot links an Azure DevOps project (see [`super::boards::for_plan`]).
     pub(super) fn default_for_plan(
         profile: &Profile,
         plan: &Plan,
     ) -> Result<Option<(PathBuf, TrackerConfig)>> {
-        let slots: &[_] = if plan.kind == Some(Kind::Task) {
-            &[Self::Tasks, Self::Main]
-        } else {
-            &[Self::Main]
-        };
-        Self::find(profile, slots, |_| true)
+        for slot in Self::defaults(plan.kind) {
+            if slot.boards_path(profile).is_file() {
+                return Ok(None);
+            }
+            let path = slot.path(profile);
+            if let Some(config) = TrackerConfig::load(&path)? {
+                return Ok(Some((path, config)));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn for_plan(
         profile: &Profile,
         plan: &Plan,
     ) -> Result<Option<(OpenRuns, TrackerConfig)>> {
-        if plan.track == Some(Track::Off) {
+        if plan.track == Some(Track::Off) || plan.boards_tracker().is_some() {
             return Ok(None);
         }
         if let Some(repo) = plan.tracking_repo() {

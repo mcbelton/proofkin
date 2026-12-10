@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-BOARDS-UI-TRACKER-LINK",
+      "area": "web-ui",
+      "claim": "The tracker link in Settings takes an Azure DevOps project (`ado:<organization>/<project>`) as well as a GitHub repository, for the main and the tasks tracker, without a GitHub sign-in. For a project the dialog asks the type of its runs' work items (empty: the process's backlog type) instead of a board, sends no board with it, and says Azure Boards are reached with the repository account of a project's connected repository (linking docs/azure-devops.md), which needs Work Items (Read & write). The Tracker card links the project's Azure Boards and shows that type, the account and why it can't reach them now, with only Stop tracking; From an issue… is hidden. The agent's refusal shows inline and keeps what was typed, and Settings' search finds and sums up the link.",
+      "tests": [
+        "ui::the_tracker_link_in_settings_takes_an_azure_devops_project_with_its_work_item_type"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-UI-RUN-LINKS",
+      "area": "web-ui",
+      "claim": "Where the web UI links a run's issue and its steps' sub-issues, a run tracked in Azure Boards links its work item and its steps' Tasks instead, named so: the evidence run's dialog and its graph, a step's card, its plan's card and the Plans view's card. A wait on a GitHub issue never takes a work item of the same number for it.",
+      "tests": [
+        "ui::a_run_tracked_in_azure_boards_links_its_work_item_and_its_steps_tasks",
+        "ui::the_plans_view_names_a_work_item_and_never_takes_it_for_a_waited_github_issue"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-UI-TRACKING-CHOICE",
+      "area": "web-ui",
+      "claim": "A plan's tracking choice, with the linked tracker or its `tracker:` naming an Azure DevOps project, says what running it makes in that project's Azure Boards (a work item of its type, a Task per step), looks nothing up on GitHub, says when the project isn't `ado:<organization>/<project>`, and that such a run works on no GitHub issue; the Kind note about GitHub's labels and issue types isn't shown for it.",
+      "tests": [
+        "ui::the_plans_tracking_choice_says_what_a_run_tracked_in_azure_boards_gets"
+      ]
+    }
+  ]
+}

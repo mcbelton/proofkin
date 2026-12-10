@@ -1487,15 +1487,15 @@ fn take_over(sub: &str, step: &str, issue: &NewIssue, run: &str, agent: &str) ->
 
 /// A pull request a run's pull request step saw merged: the step, and the pull request's
 /// number and URL.
-struct Merged {
-    step: String,
-    number: u64,
-    url: String,
+pub(super) struct Merged {
+    pub(super) step: String,
+    pub(super) number: u64,
+    pub(super) url: String,
 }
 
 /// The pull requests of `run`'s pull request steps (see [`pull_result`]), if it has some and
 /// each merged.
-fn merged_pulls(run: &RunRecord) -> Option<Vec<Merged>> {
+pub(super) fn merged_pulls(run: &RunRecord) -> Option<Vec<Merged>> {
     let mut pulls = Vec::new();
     for ended in run.steps.iter().filter(|s| s.step.pr) {
         let StepState::Done { output, .. } = &ended.state else {
@@ -1512,7 +1512,7 @@ fn merged_pulls(run: &RunRecord) -> Option<Vec<Merged>> {
 
 /// Those of `pulls` that have step `step`'s work: its own, or those of the pull request steps
 /// whose work it is (see [`crate::plan::pr_sources`]).
-fn pulls_with<'a>(plan: &Plan, step: &str, pulls: &'a [Merged]) -> Vec<&'a Merged> {
+pub(super) fn pulls_with<'a>(plan: &Plan, step: &str, pulls: &'a [Merged]) -> Vec<&'a Merged> {
     let has = |pull: &&Merged| {
         let pr = plan.steps.iter().find(|s| s.id == pull.step);
         pull.step == step

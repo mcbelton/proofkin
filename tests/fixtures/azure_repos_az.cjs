@@ -22,6 +22,12 @@
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
 //
+// Azure Boards (#1891) is `boards`: project acme/app's work items (`items`, each with its `id`,
+// `type`, `title`, `description`, `state`, `parent` and `comments`), its process (`process`:
+// Agile, the default, Scrum, Basic or CMMI), which gives its backlog type and each type's states
+// by category, and what the account may do with work items (`access`: write, the default, read
+// or none). Each work item made or changed adds a line to workitems.jsonl.
+//
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
 // holds state.lock (which holds its process ID) from before it reads state.json until it exits.
@@ -231,9 +237,172 @@ function invokeBuild(route) {
   fail(`unexpected build REST call: ${method} ${resource}`, 2);
 }
 
+// The processes Azure Boards offers: each one's backlog type (its requirement category's
+// default type), and the states of its types, in order, with their categories.
+const PROCESSES = {
+  Agile: {
+    backlog: "User Story",
+    states: {
+      Feature: [
+        ["New", "Proposed"],
+        ["Active", "InProgress"],
+        ["Resolved", "Resolved"],
+        ["Closed", "Completed"],
+        ["Removed", "Removed"],
+      ],
+      "User Story": [
+        ["New", "Proposed"],
+        ["Active", "InProgress"],
+        ["Resolved", "Resolved"],
+        ["Closed", "Completed"],
+        ["Removed", "Removed"],
+      ],
+      Task: [
+        ["New", "Proposed"],
+        ["Active", "InProgress"],
+        ["Closed", "Completed"],
+        ["Removed", "Removed"],
+      ],
+    },
+  },
+  Scrum: {
+    backlog: "Product Backlog Item",
+    states: {
+      "Product Backlog Item": [
+        ["New", "Proposed"],
+        ["Approved", "Proposed"],
+        ["Committed", "InProgress"],
+        ["Done", "Completed"],
+        ["Removed", "Removed"],
+      ],
+      Task: [
+        ["To Do", "Proposed"],
+        ["In Progress", "InProgress"],
+        ["Done", "Completed"],
+        ["Removed", "Removed"],
+      ],
+    },
+  },
+  Basic: {
+    backlog: "Issue",
+    states: {
+      Issue: [
+        ["To Do", "Proposed"],
+        ["Doing", "InProgress"],
+        ["Done", "Completed"],
+      ],
+      Task: [
+        ["To Do", "Proposed"],
+        ["Doing", "InProgress"],
+        ["Done", "Completed"],
+      ],
+    },
+  },
+  CMMI: {
+    backlog: "Requirement",
+    states: {
+      Requirement: [
+        ["Proposed", "Proposed"],
+        ["Active", "InProgress"],
+        ["Resolved", "Resolved"],
+        ["Closed", "Completed"],
+      ],
+      Task: [
+        ["Proposed", "Proposed"],
+        ["Active", "InProgress"],
+        ["Resolved", "Resolved"],
+        ["Closed", "Completed"],
+      ],
+    },
+  },
+};
+
+function boards() {
+  if (!state.boards) fail("TF200016: The following project does not exist: app.");
+  state.boards.items = state.boards.items || [];
+  return state.boards;
+}
+
+function inProject() {
+  inOrganization();
+  if (flag("project") !== "app") fail("TF200016: The following project does not exist: x");
+}
+
+// Fails as Azure DevOps refuses an account without the permission work items need: reading
+// them, or making and changing them (`write`).
+function mayWorkItems(need) {
+  const access = boards().access || "write";
+  if (access === "none") {
+    fail(`TF400813: The user '${state.user}' is not authorized to access this resource.`);
+  }
+  if (need === "write" && access !== "write") {
+    fail("TF237111: The current user does not have permissions to save work items under the specified area path.");
+  }
+}
+
+function statesOf(type) {
+  const process = PROCESSES[boards().process || "Agile"];
+  const states = process.states[type];
+  if (!states) fail(`VS402323: Work item type ${type} does not exist.`);
+  return states;
+}
+
+function workItem(id) {
+  const item = boards().items.find((i) => String(i.id) === String(id).trim());
+  if (!item) fail(`TF401232: Work item ${id} does not exist, or you do not have permissions to read it.`);
+  return item;
+}
+
+// A work item as az shows it.
+function shown(item) {
+  const fields = {
+    "System.TeamProject": "app",
+    "System.WorkItemType": item.type,
+    "System.Title": item.title,
+    "System.State": item.state,
+    "System.Description": item.description,
+  };
+  if (item.parent) fields["System.Parent"] = item.parent;
+  return {
+    id: item.id,
+    rev: item.rev || 1,
+    fields,
+    url: `${ORGANIZATION}/_apis/wit/workItems/${item.id}`,
+    _links: { html: { href: `${ORGANIZATION}/app/_workitems/edit/${item.id}` } },
+  };
+}
+
+// A REST call of Azure Boards' work item tracking API through `az devops invoke`: a category's
+// default work item type, and a work item type's states.
+function invokeWit(route) {
+  if (flag("api-version") !== "7.1-preview") fail("unexpected API version");
+  if (route.project !== "app") fail("TF200016: The following project does not exist: x");
+  const resource = flag("resource");
+  const method = flag("http-method");
+  record("invoked.jsonl", { area: "wit", resource, method, route, body: null });
+  if (method !== "GET") fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
+  mayWorkItems("read");
+  if (resource === "workItemTypeCategories") {
+    if (route.category !== "Microsoft.RequirementCategory") fail(`unexpected category ${route.category}`, 2);
+    const backlog = PROCESSES[boards().process || "Agile"].backlog;
+    return {
+      name: "Requirement Category",
+      referenceName: route.category,
+      defaultWorkItemType: { name: backlog },
+      workItemTypes: [{ name: backlog }],
+    };
+  }
+  if (resource === "workItemTypeStates") {
+    const states = statesOf(route.type).map(([name, category]) => ({ name, color: "b2b2b2", category }));
+    return { count: states.length, value: states };
+  }
+  fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
+}
+
 // A REST call of Azure DevOps' Git API through `az devops invoke`.
 function invoke() {
   inOrganization();
+  if (flag("area") === "wit") return invokeWit(routeParameters());
   if (flag("api-version") !== "7.1") fail("unexpected API version");
   if (flag("area") === "build") return invokeBuild(routeParameters());
   if (flag("area") !== "git") fail("unexpected API area");
@@ -417,6 +586,57 @@ if (command.startsWith("account show")) {
   console.log(JSON.stringify({ id: found.id, name: found.name, process, repository: { name: "app", type: "TfsGit" } }));
 } else if (command === "devops invoke") {
   console.log(JSON.stringify(invoke()));
+} else if (command === "boards work-item create") {
+  inProject();
+  mayWorkItems("write");
+  const type = flag("type");
+  const items = boards().items;
+  const item = {
+    id: items.reduce((max, i) => Math.max(max, i.id), 0) + 1,
+    rev: 1,
+    type,
+    title: flag("title"),
+    description: flag("description") || "",
+    state: statesOf(type)[0][0],
+    parent: null,
+    comments: [],
+  };
+  items.push(item);
+  save();
+  record("workitems.jsonl", { made: item.id, type, title: item.title });
+  console.log(JSON.stringify(shown(item)));
+} else if (command === "boards work-item update") {
+  inOrganization();
+  mayWorkItems("write");
+  const item = workItem(flag("id"));
+  const next = flag("state");
+  if (next !== undefined) {
+    if (!statesOf(item.type).some(([name]) => name === next)) {
+      fail("TF401320: Rule Error for field State. Error code: LimitedToValues.");
+    }
+    item.state = next;
+  }
+  const comment = flag("discussion");
+  if (comment !== undefined) item.comments.push(comment);
+  item.rev = (item.rev || 1) + 1;
+  save();
+  record("workitems.jsonl", { changed: item.id, state: next ?? null, comment: comment ?? null });
+  console.log(JSON.stringify(shown(item)));
+} else if (command === "boards work-item relation add") {
+  inOrganization();
+  mayWorkItems("write");
+  const item = workItem(flag("id"));
+  if ((flag("relation-type") || "").toLowerCase() !== "child") fail("unexpected relation type", 2);
+  const children = (flag("target-id") || "").split(",").map(workItem);
+  for (const child of children) child.parent = item.id;
+  item.rev = (item.rev || 1) + 1;
+  save();
+  record("workitems.jsonl", { linked: item.id, children: children.map((c) => c.id) });
+  console.log(JSON.stringify(shown(item)));
+} else if (command === "boards work-item show") {
+  inOrganization();
+  mayWorkItems("read");
+  console.log(JSON.stringify(shown(workItem(flag("id")))));
 } else {
   fail(`unexpected call: ${args.join(" ")}`, 2);
 }

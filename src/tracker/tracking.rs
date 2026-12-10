@@ -3,7 +3,8 @@
 
 use super::*;
 
-enum Msg {
+/// What a run's tracking is told: a step's state, what its owner paused, and the run's end.
+pub(super) enum Msg {
     Step(String, Box<StepState>),
     Paused(Box<crate::plan::Paused>),
     Finish(Box<RunRecord>),
@@ -41,6 +42,25 @@ pub struct Tracking {
 }
 
 impl Tracking {
+    /// The tracking of a run tracked outside GitHub (see [`super::boards`]), whose `task`
+    /// follows what `tx` tells it and ends with where the run is tracked: it was `tracked` when
+    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue.
+    pub(super) fn following(
+        tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+        task: tokio::task::JoinHandle<TrackedRun>,
+        tracked: TrackedRun,
+        kept: Kept,
+    ) -> Self {
+        Self {
+            tx,
+            task,
+            refs: IssueRefs::default(),
+            texts: HashMap::new(),
+            tracked,
+            kept,
+        }
+    }
+
     pub fn update(&self, step: &str, state: &StepState) {
         if !matches!(state, StepState::Waiting | StepState::WaitingForPeer { .. }) {
             let _ = self
@@ -156,7 +176,8 @@ impl Kept {
 
 /// Starts tracking `plan`'s run `run_id` (by agent `agent`) with `profile`'s tracker
 /// and GitHub account: sets up its issues before its steps start, and posts its plan
-/// record (`info`). None if the plan says `track: off` or the profile has no tracker.
+/// record (`info`). A run tracked in Azure Boards gets its work item and Tasks there instead
+/// (see [`boards`]). None if the plan says `track: off` or the profile has no tracker.
 pub async fn start(
     profile: &Profile,
     plan: &Plan,
@@ -165,6 +186,11 @@ pub async fn start(
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
     check_plan(profile, plan)?;
+    if let Some(link) = boards::for_plan(profile, plan)? {
+        return boards::start(profile, &link, plan, run_id, agent, info)
+            .await
+            .map(Some);
+    }
     let Some((store, config)) = Slot::for_plan(profile, plan)? else {
         return Ok(None);
     };
@@ -229,6 +255,7 @@ pub(super) async fn start_planned(
 /// put on the board again, and the issues of the steps that finished stay as they are. The
 /// step issues it still had to make (see [`TrackedRun::late`]) are made once GitHub's limit
 /// allows it. Its plan record is edited from where it was (or posted, if it had none).
+/// A run tracked in Azure Boards follows its work item and Tasks again (see [`boards`]).
 /// None if the run wasn't tracked.
 pub async fn resume(
     profile: &Profile,
@@ -238,6 +265,11 @@ pub async fn resume(
     tracked: &TrackedRun,
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
+    if tracked.in_boards() {
+        return boards::resume(profile, plan, run_id, agent, tracked, info, false)
+            .await
+            .map(Some);
+    }
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
@@ -301,7 +333,8 @@ async fn resume_with(
 /// resumes it (see [`crate::resume`]): the same run issue, reopened if it was closed and set
 /// In progress, with a new plan record and a comment saying so, and its steps' sub-issues,
 /// which the steps that run again update as a new run's steps do. Nothing is made or linked
-/// again. None if that run wasn't tracked.
+/// again. A run tracked in Azure Boards takes up its work item and Tasks so (see [`boards`]).
+/// None if that run wasn't tracked.
 pub async fn take_up(
     profile: &Profile,
     plan: &Plan,
@@ -310,6 +343,11 @@ pub async fn take_up(
     tracked: &TrackedRun,
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
+    if tracked.in_boards() {
+        return boards::resume(profile, plan, run_id, agent, tracked, info, true)
+            .await
+            .map(Some);
+    }
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };

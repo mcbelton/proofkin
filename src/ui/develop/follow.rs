@@ -488,7 +488,7 @@ pub(in crate::ui) fn plan_ended(
     tracked: Option<&TrackedRun>,
 ) {
     let sessions = index(s, |index| index.of_run(run));
-    if let Some(tracked) = tracked
+    if let Some(tracked) = tracked.filter(|tracked| !tracked.in_boards())
         && let Some(issue) = &tracked.issue
         && let Some(repo) = tracked.repo.clone().or_else(|| repo_of(&issue.url))
     {

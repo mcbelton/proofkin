@@ -31,7 +31,8 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
 
 impl Tracker {
     /// Saves the link, keeping the open runs of the repository it had and, unless
-    /// `plan_details` says, whether plan records show the plan's details.
+    /// `plan_details` says, whether plan records show the plan's details. It replaces the
+    /// slot's link to an Azure DevOps project, if it had one (see [`BoardsLink`]).
     pub fn save_link(
         &mut self,
         profile: &Profile,
@@ -40,16 +41,30 @@ impl Tracker {
     ) -> Result<()> {
         let path = slot.path(profile);
         let _lock = FileLock::acquire(&path)?;
+        let boards = slot.boards_path(profile);
         if let Some(old) = TrackerConfig::load(&path)? {
             self.config.hide_plan_details = old.hide_plan_details;
             if old.same_repo(&self.config) {
                 self.config.open_runs = old.open_runs;
             }
+        } else if let Some(old) = BoardsLink::load(&boards)? {
+            self.config.hide_plan_details = old.hide_plan_details;
         }
         if let Some(shown) = plan_details {
             self.config.hide_plan_details = !shown;
         }
-        self.config.save(&path)
+        self.config.save(&path)?;
+        remove_link(&boards)?;
+        Ok(())
+    }
+}
+
+/// Removes the link kept at `path`; whether there was one.
+pub(super) fn remove_link(path: &Path) -> Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("unlinking {}", path.display())),
     }
 }
 
@@ -65,14 +80,14 @@ pub async fn link(
     Ok(tracker)
 }
 
+/// Unlinks `slot`'s tracker: its GitHub repository or its Azure DevOps project. Whether it
+/// had one.
 pub fn unlink(profile: &Profile, slot: Slot) -> Result<bool> {
     let path = slot.path(profile);
     let _lock = FileLock::acquire(&path)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).with_context(|| format!("unlinking {}", path.display())),
-    }
+    let github = remove_link(&path)?;
+    let boards = remove_link(&slot.boards_path(profile))?;
+    Ok(github || boards)
 }
 
 pub async fn open(profile: &Profile, slot: Slot) -> Result<Option<Tracker>> {
@@ -230,8 +245,11 @@ pub(crate) fn check_issue_destination(plan: &Plan, default_repo: Option<&str>) -
 
 /// The plans' tracker repository of `plan`: the one it names (`tracker:` or `track:`), else
 /// its project's tracker (`project:`), else the linked tracker's that would track it. Its
-/// `wait: #N` lines name issues there.
+/// `wait: #N` lines name issues there. None for a run tracked in Azure Boards.
 pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>> {
+    if plan.boards_tracker().is_some() {
+        return Ok(None);
+    }
     if let Some(repo) = plan.tracking_repo() {
         return Ok(Some(repo.to_owned()));
     }
@@ -242,9 +260,19 @@ pub fn plans_repository(profile: &Profile, plan: &Plan) -> Result<Option<String>
 }
 
 /// Checks issue references without needing to connect to GitHub, and that the project the
-/// plan names (`project:`) is one of the profile's.
+/// plan names (`project:`) is one of the profile's. A run the profile's link tracks in Azure
+/// Boards names no GitHub issue.
 pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
     let project = crate::project::of_plan(profile, plan)?;
+    if plan.names_issues()
+        && let Some(link) = boards::for_plan(profile, plan)?
+    {
+        bail!(
+            "the run is tracked in Azure Boards ({}), where track: #N and issue= can't name \
+             GitHub issues: leave them out, or track the run on GitHub with tracker: owner/repo",
+            link.project
+        );
+    }
     let default = if plan.track != Some(Track::Off)
         && plan.tracking_repo().is_none()
         && plan.names_issues()

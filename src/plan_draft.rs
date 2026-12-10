@@ -389,8 +389,11 @@ impl Available {
     }
 
     /// The plans' tracker repository of `plan`: the one it names, its project's, or the
-    /// linked default.
+    /// linked default; none for a plan tracked in Azure Boards (`tracker: ado:…`).
     fn plans_tracker(&self, plan: &Plan) -> Option<String> {
+        if plan.boards_tracker().is_some() {
+            return None;
+        }
         let project = plan
             .project
             .as_deref()
@@ -528,6 +531,9 @@ impl Available {
     }
 
     fn destination(&self, plan: &Plan) -> Option<&Destination> {
+        if plan.boards_tracker().is_some() {
+            return None;
+        }
         let project = plan
             .project
             .as_deref()
@@ -608,15 +614,31 @@ impl Available {
         {
             text += &format!("\nThis profile's GitHub host: {host}\n");
         }
-        text += &match &self.tracker {
-            Some(tracker) => format!(
+        // A slot linked to an Azure DevOps project tracks runs in its Azure Boards.
+        let boards = |slot: Slot| {
+            self.profile
+                .as_ref()
+                .and_then(|profile| tracker::boards_link(profile, slot).ok().flatten())
+                .map(|link| {
+                    format!(
+                        "Azure DevOps project {} (Azure Boards: a work item per run and a Task \
+                         per step, so its plans name no GitHub issue with track: #N or issue=)",
+                        link.project
+                    )
+                })
+        };
+        text += &match (&self.tracker, boards(Slot::Main)) {
+            (Some(tracker), _) => format!(
                 "\nThe tracker's repository (track:, issue=#N): {}\n",
                 tracker.repo
             ),
-            None => "\nThe tracker's repository (track:, issue=#N): none is linked\n".to_owned(),
+            (None, Some(boards)) => format!("\nThe tracker: {boards}\n"),
+            (None, None) => {
+                "\nThe tracker's repository (track:, issue=#N): none is linked\n".to_owned()
+            }
         };
-        text += &match &self.tasks_tracker {
-            Some(tracker) => format!(
+        text += &match (&self.tasks_tracker, boards(Slot::Tasks)) {
+            (Some(tracker), _) => format!(
                 "The tracker for tasks (kind: task): {}, {}\n",
                 tracker.repo,
                 tracker
@@ -624,9 +646,17 @@ impl Available {
                     .as_deref()
                     .unwrap_or("visibility unknown"),
             ),
-            None => "The tracker for tasks (kind: task): none is linked\n".to_owned(),
+            (None, Some(boards)) => format!("The tracker for tasks (kind: task): {boards}\n"),
+            (None, None) => "The tracker for tasks (kind: task): none is linked\n".to_owned(),
         };
         text
+    }
+
+    /// Whether `slot` links an Azure DevOps project, whose Azure Boards track runs.
+    fn links_boards(&self, slot: Slot) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|profile| slot.boards_path(profile).is_file())
     }
 }
 
@@ -874,6 +904,12 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              in a folder, not sign-offs, `@workiq` or team steps. Don't switch repositories \
              for `kind: task`, `track: off`, or when the owner or issue calls for another \
              tracking destination. Don't put a host in `tracker:`.\n\n\
+             To track the run in an Azure DevOps project's Azure Boards instead, as the owner's \
+             request or the linked tracker says, write `tracker: ado:organization/project` (for \
+             example `tracker: ado:acme/shop`): the run gets a work item there and each step a \
+             Task under it, and the plan names no GitHub issue (no `track: #N`, \
+             `track: owner/repo#N` or `issue=`). What stays off GitHub stays off Azure Boards \
+             too.\n\n\
              Without a `track:` line, the run is tracked as a new issue, with a sub-issue per \
              step and each result commented on its issue, if there is a tracking repository. \
              Results that may hold Microsoft 365 content stay off GitHub anyway. Never put \
@@ -884,7 +920,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              the work draws on private content, such as Microsoft 365 (`workiq=`, `@workiq` steps) \
              or personal data, and would otherwise be tracked in a repository that shouldn't \
              hold it. If you write `track: off`, start the plan with a comment that says why.";
-    if available.tracker.is_none() && available.tasks_tracker.is_none() {
+    if available.tracker.is_none()
+        && available.tasks_tracker.is_none()
+        && !available.links_boards(Slot::Main)
+        && !available.links_boards(Slot::Tasks)
+    {
         text += "\n\nNo tracker is linked. A plan with `tracker: owner/repo` or a qualified \
                  `track: owner/repo#N` can still be tracked with the profile's GitHub account. \
                  If no repository is chosen, leave out `track:` and `issue=`.";
@@ -1666,6 +1706,32 @@ mod tests {
         ] {
             assert!(prompt.contains(said), "{said:?} in {prompt}");
         }
+    }
+
+    /// Issue #1891: a profile whose tracker link names an Azure DevOps project tells the
+    /// drafter its runs are tracked in that project's Azure Boards, where a plan names no
+    /// GitHub issue, rather than that no tracker is linked.
+    #[test]
+    fn a_tracker_linked_to_azure_boards_tells_the_drafter_its_plans_name_no_github_issue() {
+        let mut f = fixture();
+        let profile = Profile::open_in(f.dir.path(), "boss").unwrap();
+        profile.save().unwrap();
+        std::fs::write(
+            Slot::Main.boards_path(&profile),
+            r#"{"organization": "acme", "project": "app"}"#,
+        )
+        .unwrap();
+        f.available.tracker = None;
+        f.available.profile = Some(profile);
+        let prompt = prompt(&Request::default(), &f.available);
+        for said in [
+            "The tracker: Azure DevOps project ado:acme/app (Azure Boards: a work item per run \
+             and a Task per step, so its plans name no GitHub issue with track: #N or issue=)",
+            "write `tracker: ado:organization/project`",
+        ] {
+            assert!(prompt.contains(said), "{said:?} in {prompt}");
+        }
+        assert!(!prompt.contains("No tracker is linked"), "{prompt}");
     }
 
     #[test]

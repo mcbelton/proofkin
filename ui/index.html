@@ -2896,14 +2896,20 @@
 
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
     <form method="dialog" id="tracker-form" novalidate>
-      <h2 id="tracker-dialog-h">Track plan runs on GitHub</h2>
-      <p class="muted small">Each plan run gets an issue in this repository and each step a sub-issue, assigned to your GitHub account. On the project's board their status follows the run, and pull requests from the steps' branches close them.</p>
-      <label class="field"><span>Repository for the issues</span><input id="tracker-repo" type="text" placeholder="owner/repo" spellcheck="false" autocomplete="off"></label>
-      <label class="field"><span>Project board <span class="muted">(optional: its address)</span></span><input id="tracker-project" type="url" placeholder="https://github.com/users/you/projects/1" spellcheck="false" autocomplete="off"></label>
-      <label class="field"><span>Repository for tasks <span class="muted">(optional)</span></span><input id="tracker-tasks-repo" type="text" placeholder="owner/repo" spellcheck="false" autocomplete="off" aria-describedby="tracker-tasks-hint"></label>
-      <p class="muted small" id="tracker-tasks-hint">Use a private repository for task plans, such as a brief from Microsoft 365. Without one, task plans use the main repository unless tracking is off.</p>
-      <label class="field"><span>Project board for tasks <span class="muted">(optional: its address)</span></span><input id="tracker-tasks-project" type="url" placeholder="https://github.com/users/you/projects/2" spellcheck="false" autocomplete="off"></label>
-      <p class="muted small">The board needs the <span class="mono">project</span> scope on your GitHub account's token. Without it, the runs are tracked as issues only, and the Tracker card offers to grant it.</p>
+      <h2 id="tracker-dialog-h">Track plan runs</h2>
+      <p class="muted small">In a GitHub repository, each plan run gets an issue and each step a sub-issue, assigned to your GitHub account. On the project's board their status follows the run, and pull requests from the steps' branches close them. In an Azure DevOps project, each run gets a work item in its Azure Boards and each step a Task under it, whose state follows the step.</p>
+      <label class="field"><span>Repository or Azure DevOps project</span><input id="tracker-repo" type="text" placeholder="owner/repo or ado:organization/project" spellcheck="false" autocomplete="off" aria-describedby="tracker-repo-hint"></label>
+      <p class="muted small" id="tracker-repo-hint">A GitHub repository, or an Azure DevOps project as ado:organization/project to track the runs in its Azure Boards.</p>
+      <label class="field" id="tracker-project-field"><span>Project board <span class="muted">(optional: its address)</span></span><input id="tracker-project" type="url" placeholder="https://github.com/users/you/projects/1" spellcheck="false" autocomplete="off"></label>
+      <label class="field" id="tracker-type-field" hidden><span>Work item type <span class="muted">(optional)</span></span><input id="tracker-type" type="text" placeholder="e.g. Feature…" spellcheck="false" autocomplete="off" aria-describedby="tracker-type-hint"></label>
+      <p class="muted small" id="tracker-type-hint" hidden>The type of each run's work item. Empty: the process's backlog type (User Story, Product Backlog Item, Issue or Requirement).</p>
+      <label class="field"><span>Repository or Azure DevOps project for tasks <span class="muted">(optional)</span></span><input id="tracker-tasks-repo" type="text" placeholder="owner/repo or ado:organization/project" spellcheck="false" autocomplete="off" aria-describedby="tracker-tasks-hint"></label>
+      <p class="muted small" id="tracker-tasks-hint">Use a private repository or project for task plans, such as a brief from Microsoft 365. Without one, task plans use the main one unless tracking is off.</p>
+      <label class="field" id="tracker-tasks-project-field"><span>Project board for tasks <span class="muted">(optional: its address)</span></span><input id="tracker-tasks-project" type="url" placeholder="https://github.com/users/you/projects/2" spellcheck="false" autocomplete="off"></label>
+      <label class="field" id="tracker-tasks-type-field" hidden><span>Work item type for tasks <span class="muted">(optional)</span></span><input id="tracker-tasks-type" type="text" placeholder="e.g. Feature…" spellcheck="false" autocomplete="off" aria-describedby="tracker-tasks-type-hint"></label>
+      <p class="muted small" id="tracker-tasks-type-hint" hidden>Empty: the process's backlog type.</p>
+      <p class="muted small" id="tracker-board-note">The board needs the <span class="mono">project</span> scope on your GitHub account's token. Without it, the runs are tracked as issues only, and the Tracker card offers to grant it.</p>
+      <p class="muted small" id="tracker-boards-note" hidden>Azure Boards are reached with the account of a repository you connected in that project (the repository account, see <a href="https://github.com/mcbelton/proofkin/blob/main/docs/azure-devops.md#the-account" target="_blank" rel="noopener" aria-label="Azure DevOps: the account it uses (opens a new tab)">Azure DevOps</a>), not your GitHub account. It needs Work Items (Read &amp; write) in the project; a token needs the Work Items (Read &amp; write) scope.</p>
       <p class="form-error" id="tracker-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="tracker-cancel">Cancel</button>

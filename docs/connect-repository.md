@@ -175,13 +175,14 @@ report up to date.
 
 **Tracker**: where plan runs are tracked.
 
-- A GitHub repository, with a [tracker](../README.md#tracked-work) linked: **Works fully**.
-  Each plan run is an issue in the tracker's repository, and each step a sub-issue.
+- A [tracker](../README.md#tracked-work) linked, on GitHub or Azure Repos: **Works fully**.
+  With a GitHub repository, each plan run is an issue in it and each step a sub-issue; with an
+  Azure DevOps project, each plan run is a work item in its
+  [Azure Boards](azure-devops.md#azure-boards) and each step a Task under it.
 - No tracker: **Missing** (*Tracker: No tracker: plan runs aren't tracked as GitHub issues*).
-  Fix: `proofkin tracker link <owner/repo> --profile <you>`.
-- Azure Repos: Azure Boards isn't supported yet. With a GitHub tracker linked, runs are
-  tracked there: **Works partly**, and the fix is to follow the runs on GitHub
-  ([Not yet](azure-devops.md#not-yet)). Without one: **Missing**, and the fix is to link one.
+  Fix: `proofkin tracker link <owner/repo> --profile <you>`. On Azure Repos, the fix links the
+  project's Azure Boards instead, `proofkin tracker link ado:<organization>/<project> --profile
+  <you>` ([Tracking a run there](azure-devops.md#tracking-a-run-there)).
 
 **CI**: what runs on its pull requests.
 
@@ -217,8 +218,9 @@ report up to date.
   branch's rules. The link opens the repository's rulesets on GitHub, or the project's
   repository settings on Azure DevOps.
 - Azure Repos' **Check for linked work items**: **Needs a person** (*every Proofkin pull
-  request waits for a person to link a work item, as Proofkin doesn't use Azure Boards yet*).
-  Fix: link a work item to each pull request, or make the branch's work item policy optional.
+  request waits for a person to link a work item, as Proofkin links none to its pull requests,
+  not even a run's Tasks in Azure Boards*). Fix: link a work item to each pull request, or make
+  the branch's work item policy optional.
 - A rule Doctor couldn't read: **Works partly**, as a rule it can't see may hold its pull
   requests. Fix: run `proofkin doctor --profile <worker>` with an account that can read them.
 - Not read yet: **Missing**. Fix: on GitHub, `proofkin doctor --profile <worker>`; on Azure

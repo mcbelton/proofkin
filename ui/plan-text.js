@@ -51,7 +51,7 @@ const planText = (() => {
   const MEANINGS = {
     headers: {
       claim: "a claim the plan proves: its id, then what must be true",
-      tracker: "the repository (owner/repo) the run and its steps' issues are tracked in",
+      tracker: "the repository (owner/repo) or Azure DevOps project (ado:organization/project) the run is tracked in",
       track: "the issue the run works on (#N), the title of a new one, or off: not tracked",
       project: "the project of several repositories the plan is in: its pull requests merge in its order",
       retro: "retro: off writes no planning lessons after the run",
@@ -763,6 +763,35 @@ const planText = (() => {
   const validTrackerRepo = (name) => TRACKER_REPO.test(name) && !/[/][.]{1,2}$/.test(name);
   const sameTrackerRepo = (a, b) => Boolean(a && b && a.toLowerCase() === b.toLowerCase());
 
+  /// Whether `name` names an Azure DevOps project, whose Azure Boards track a run (#1891), rather
+  /// than a GitHub repository: `ado:<organization>/<project>`, as a plan's tracker: and a
+  /// tracker link take it (src/tracker/boards.rs names_boards).
+  const namesBoards = (name) => /^\s*ado:/i.test(name ?? "");
+  const AZURE_ORGANIZATION = /^[A-Za-z0-9][A-Za-z0-9-]{0,49}$/;
+  const AZURE_NOT_IN_NAME = /[/\\:*?"<>|#%@=&+;,{}[\]~`$\p{Cc}]/u;
+
+  /// The Azure DevOps project `name` names ({ organization, project }), as src/tracker/boards.rs
+  /// BoardsProject::parse reads `ado:<organization>/<project>`; null for anything else.
+  function boardsProject(name) {
+    const text = String(name ?? "").trim();
+    if (!namesBoards(text)) return null;
+    const rest = text.slice("ado:".length).trimStart();
+    const at = rest.indexOf("/");
+    if (at < 0) return null;
+    const [organization, project] = [rest.slice(0, at), rest.slice(at + 1)];
+    const projectOk = project.trim() !== "" && [...project].length <= 255 && project !== "." && project !== ".."
+      && !/^[- @]/.test(project) && !project.endsWith(" ") && !AZURE_NOT_IN_NAME.test(project);
+    return AZURE_ORGANIZATION.test(organization) && projectOk ? { organization, project } : null;
+  }
+
+  /// Whether `ref` (an issue's { number, url }, as the agent gives a run's and its steps') is a
+  /// work item in Azure Boards (#1891), as a run tracked there has (its own, and a Task per
+  /// step), rather than a GitHub issue: its link is the work item's page.
+  const WORK_ITEM_URL = /^https:\/\/[^/?#]+\/[^?#]+\/_workitems\/edit\/\d+(?:[/?#]|$)/i;
+  const isWorkItem = (ref) => WORK_ITEM_URL.test(ref?.url ?? "");
+  /// Work item type `type` with its article, as a sentence says it: "a User Story", "an Issue".
+  const withArticle = (type) => `${/^(?:[aeio]|u(?!s|ni))/i.test(type) ? "an" : "a"} ${type}`;
+
   function namedIssue(value) {
     const bare = value.match(/^#?[+]?([0-9]+)$/);
     const qualified = !bare && value.match(/^([^#]+)#([0-9]+)$/);
@@ -908,16 +937,20 @@ const planText = (() => {
     return [linked, state?.tracker, state?.tasks].find((t) => sameTrackerRepo(t?.repo, chosen)) ?? { repo: chosen };
   }
 
-  /// What running the plan does on GitHub, for the line under the tracking choice:
-  /// `track` as trackOf reads it (an issue without a number: its number isn't typed
-  /// yet), `tracker` the linked tracker (repo, repo_url, login, visibility, board) and,
-  /// for an issue it works on, what looking the issue up found: { issue }, { missing },
+  /// What running the plan does on GitHub, or in Azure Boards (boardsNote), for the line under
+  /// the tracking choice: `track` as trackOf reads it (an issue without a number: its number
+  /// isn't typed yet), `tracker` the linked tracker (repo, repo_url, login, visibility, board)
+  /// and, for an issue it works on, what looking the issue up found: { issue }, { missing },
   /// { error }, or nothing yet. Parts are text or links ({ text, href, label }); `warn`
   /// marks a note to read before running.
   function trackNote(track, tracker, found = null) {
     const note = (parts, warn = false) => ({ parts, warn });
-    if (track.kind === "off") return note(["Nothing goes to GitHub: the run is kept under Evidence runs only."]);
+    const inBoards = namesBoards(tracker?.repo);
+    if (track.kind === "off") {
+      return note([`Nothing goes to ${inBoards ? "Azure Boards" : "GitHub"}: the run is kept under Evidence runs only.`]);
+    }
     if (!tracker) return note(["The run isn't tracked until you give a repository."]);
+    if (inBoards) return boardsNote(track, tracker, note);
     const base = tracker.repo_url || `https://${tracker.host || "github.com"}/${tracker.repo}`;
     const repo = { text: tracker.repo, href: `${base}/issues`, label: `${tracker.repo} issues on GitHub` };
     const board = tracker.board
@@ -947,6 +980,25 @@ const planText = (() => {
     return issue.open
       ? note(["Running it works on ", link, " in ", repo, `: ${steps}`, ...after])
       : note([link, " is closed in ", repo, `: running it reopens it, and ${steps}`, ...after], true);
+  }
+
+  /// What running the plan does in an Azure DevOps project's Azure Boards (#1891), for
+  /// trackNote's `note`: `tracker` names the project (the linked tracker also says its runs'
+  /// work item type and its Azure Boards' page). A run there works on no GitHub issue.
+  function boardsNote(track, tracker, note) {
+    const project = boardsProject(tracker.repo);
+    if (!project) return note(["Enter an Azure DevOps project as ado:organization/project."], true);
+    if (track.kind === "issue") {
+      return note(["A run tracked in Azure Boards can't work on a GitHub issue: choose New work item, or give a GitHub repository."], true);
+    }
+    const name = `${project.organization}/${project.project}`;
+    const href = tracker.repo_url
+      || `https://dev.azure.com/${encodeURIComponent(project.organization)}/${encodeURIComponent(project.project)}/_boards`;
+    const boards = { text: name, href, label: `${name}'s Azure Boards` };
+    const type = tracker.work_item_type || "work item";
+    const which = track.title ? `the ${type} “${track.title}”` : withArticle(type);
+    return note([`Running it makes ${which} in the Azure Boards of `, boards, ", with a Task per step under it.",
+      " Each Task's state follows its step, and each result is commented on it (one that may hold Microsoft 365 content stays off Azure Boards)."]);
   }
 
   // ---------- the plan's parts, for its colors and the suggestions as you type ----------
@@ -1264,6 +1316,7 @@ const planText = (() => {
     dependents, needs, isTodo: (text) => blank(text, TODO), isTodoClaim: (text) => blank(text, TODO_CLAIM),
     taskOf, setTask, lineKinds: (text) => linesOf(text).map((l) => ({ kind: l.kind, head: l.head })),
     trackOf, setTrack, namedIssue, issueRef, trackerOf, setTracker, setTrackingRepo, validTrackerRepo, sameTrackerRepo,
+    namesBoards, boardsProject, isWorkItem, withArticle,
     defaultTrackerForPlan, trackerForPlan, trackNote, WORKIQ, WORKIQ_SOURCES, isWorkiq, toggleSource, setTarget,
     modelsOf, setModels, modelSteps, KINDS, planKind, setKind, kindNote,
     tokenize, typingAt, mentionAt, takesOption, partMeaning,

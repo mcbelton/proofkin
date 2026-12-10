@@ -1,0 +1,51 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-BOARDS-TRACKER-NAMED",
+      "area": "tracking",
+      "claim": "`tracker: ado:<organization>/<project>` in a plan, in any case, makes that Azure DevOps project's Azure Boards the run's tracker, and so does the profile's tracker link once it names the project (`proofkin tracker link ado:…`, or Settings' server side): the link takes the place of the slot's GitHub link, whose run issues left open still settle, and keeps its plan details setting.       A plan naming a GitHub repository or saying `track: off` isn't tracked there, a run tracked there names no GitHub issue (`track: #N`, `issue=`), and what can't name a project is refused. Unlinking removes the link. The plan drafter is told when the profile's tracker link names such a project, where its plans name no GitHub issue, rather than that no tracker is linked.",
+      "tests": [
+        "lib::tracker::boards::a_plan_names_an_azure_devops_project_as_its_tracker",
+              "lib::tracker::boards::a_plans_tracker_or_the_tracker_link_names_the_azure_boards_project",
+              "lib::plan_draft::a_tracker_linked_to_azure_boards_tells_the_drafter_its_plans_name_no_github_issue"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-TRACKER-WORK-ITEMS",
+      "area": "tracking",
+      "claim": "A run tracked in Azure Boards gets a work item of the project's backlog type (by default the process's own: User Story, Product Backlog Item, Issue or Requirement; else the link's type) with the run's description, and a child Task per step. Each Task's state follows its step by its type's state categories, so the Agile, Scrum, Basic and CMMI processes all work: in progress while the step runs and while its work waits for a pull request, closed once it is done with nothing to merge or once that pull request merged. The run's work item goes in progress once a step runs, gets a comment with the run's summary and links when the run ends, and resolves once every Task is closed. A run that resumes takes up its work item and Tasks without making them again. No other work item is changed, through the fake az the Azure Repos tests use, which records each call.",
+      "tests": [
+        "lib::tracker::boards::a_tracked_run_makes_its_work_item_and_tasks_moves_them_with_its_steps_and_changes_no_other_work_item",
+        "lib::tracker::boards::work_items_follow_each_process_by_its_backlog_type_and_state_categories",
+        "lib::tracker::boards::a_run_that_resumes_takes_up_its_work_item_and_tasks_without_making_them_again"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-TRACKER-FAILED-AND-PRIVATE",
+      "area": "tracking",
+      "claim": "On Azure Boards, a failed, skipped or cancelled step's Task goes back to its Proposed state saying why, as its sub-issue goes back on GitHub, and the run's work item goes back once the run failed. What the GitHub tracker keeps off GitHub because it may hold Microsoft 365 content stays off Azure Boards too, and what Proofkin writes there is escaped HTML.",
+      "tests": [
+        "lib::tracker::boards::failed_skipped_and_cancelled_steps_go_back_to_new_and_microsoft_365_content_stays_off_azure_boards",
+        "lib::tracker::boards::text::what_goes_on_azure_boards_is_escaped_and_proofkins_own_words_keep_their_marks"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-TRACKER-PERMISSION",
+      "area": "tracking",
+      "claim": "Without Work Items (Read), or (Read & write), in the project, starting a run's tracking in Azure Boards says plainly which permission the repository account lacks in which project, with Azure DevOps' words, and makes nothing; the run then goes on to its end untracked.",
+      "tests": [
+        "lib::tracker::boards::a_missing_work_items_permission_is_refused_plainly_and_nothing_is_made",
+        "azure_repos::without_work_items_permission_a_run_tracked_in_azure_boards_goes_on_untracked"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-TRACKER-NOT-GITHUB-ISSUES",
+      "area": "tracking",
+      "claim": "A run tracked in Azure Boards isn't taken for one tracked on GitHub: the Develop watch's sweep asks GitHub about the step issues of recent runs whose pull requests merged their work, but never about a run's Tasks in Azure Boards, and a plan's work item and Tasks there aren't issues it works on, so a plan that waits for a GitHub issue of the same number isn't told that plan works on it.",
+      "tests": [
+        "lib::ui::develop::watch::a_sweep_asks_github_about_merged_step_issues_but_not_about_tasks_in_azure_boards",
+        "lib::ui::plan_view::a_runs_work_items_in_azure_boards_are_no_issues_another_plans_wait_is_worked_on_by"
+      ]
+    }
+  ]
+}
