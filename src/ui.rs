@@ -141,7 +141,7 @@ use playbooks::{
 use repo_links::{
     add_ci_offer, add_ci_open, branch_changes, branch_proof, delete_task_branch, github_sign_in,
     keep_clones_current, link_repo, linked, linked_clones, new_repo, open_pr, plan_clones,
-    repo_branches, sync_repo, tell_kept_clones, unlink_repo, yes,
+    repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
     approvals_in_running_ui, check_health, freeze_merges_in_running_ui, hold_pull_in_running_ui,
@@ -2219,6 +2219,7 @@ async fn start_inner(
             get(add_ci_offer).post(add_ci_open),
         )
         .route("/api/repos/{name}/proof", get(branch_proof))
+        .route("/api/repos/{name}/fit", get(repo_fit))
         .route("/api/repos/{name}/changes", get(branch_changes))
         .route(
             "/api/repos/{name}/branches",

@@ -124,10 +124,13 @@ const found = {
     detail: { kind: "plan", playbook: "connect-app", description: "First plan", text: "# plan\n" },
   },
 };
-/** The agent: what each stage finds, and its change once confirmed. */
+/** The agent: what each stage finds, and its change once confirmed; and how well Proofkin fits it. */
 function agent(r) {
   if (r.at === "POST /api/repo-connect/accounts") return { body: offered() };
   if (r.at === "POST /api/repo-connect/account") return { body: { repo, reach: { permission: "write", private: true } } };
+  if (r.at === "GET /api/repos/app/fit") {
+    return { body: { folder: "app", repo: "github.com/octo/app", url: "https://github.com/octo/app", rows: [] } };
+  }
   const stage = r.at.slice("POST /api/repo-connect/".length);
   if (r.body.confirm) return { body: { done: { stage, lines: [`${stage}: changed`] } } };
   return { body: { found: found[stage] } };
@@ -188,7 +191,7 @@ function agent(r) {
 
   // Each stage, listed; the clone says what it found and waits for the OK.
   assert.deepEqual(steps(), [
-    "clone: Waits for your OK (shown)", "checks: Waiting", "skill: Waiting", "ci: Waiting", "plan: Waiting",
+    "clone: Waits for your OK (shown)", "checks: Waiting", "skill: Waiting", "ci: Waiting", "plan: Waiting", "fit: Waiting",
   ]);
   assert.equal($("#repo-connect-stage-h").textContent, "Clone it on each worker");
   assert.deepEqual(lines(), found.clone.lines);
@@ -269,15 +272,17 @@ function agent(r) {
   assert.deepEqual(requests.splice(0).map((r) => r.at), ["POST /api/repo-connect/plan"]);
   assert.equal(steps()[3], "ci: Nothing to change");
 
-  // A first plan, left unconfirmed: closing changes nothing.
+  // A first plan, left unconfirmed: closing changes nothing. The last stage only reads how
+  // well Proofkin fits it, from the folder the clone stage found.
   assert.equal($("#repo-connect-text").value, "# plan\n");
   assert.equal(ok.textContent, "Save the plan");
   await fire(skip, "click");
-  assert.deepEqual(requests, []);
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["GET /api/repos/app/fit", null]]);
   assert.equal($("#repo-connect-stage-h").textContent, "Connected");
   assert.deepEqual(lines(), ["2 of 5 stages made their change."]);
   assert.deepEqual(steps(), [
     "clone: Done", "checks: Done", "skill: Skipped: nothing changed", "ci: Nothing to change", "plan: Skipped: nothing changed",
+    "fit: Shown: changes nothing (shown)",
   ]);
   assert.deepEqual(confirmed(), ["POST /api/repo-connect/clone", "POST /api/repo-connect/checks"],
     "only the clone and the checks were confirmed: the skill and the plan weren't saved");

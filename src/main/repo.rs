@@ -133,6 +133,25 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// How well Proofkin fits a connected repository: a row each for its host, tracker, CI,
+    /// merge rules and workers, saying whether it works fully, works partly, needs a person or
+    /// is missing, why, and the fix. It uses what Connect a repository and doctor read, and
+    /// changes nothing.
+    #[command(after_help = "\
+The rows come from what Connect a repository's CI stage found (workflows, pipelines and, on
+Azure Repos, the branch's policies) and what proofkin doctor --profile <worker> found (the
+branch's rulesets and protection on GitHub, and the tools each folder's checks need). A row
+whose results they haven't kept says so, and its fix is to run them.
+
+examples:
+  proofkin repo show shop --profile alice
+  proofkin repo show https://dev.azure.com/acme/shop/_git/shop --profile alice")]
+    Show {
+        /// The folder the repository is linked as, on you or your digital workers, or its URL.
+        name: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Push a task branch and open a pull request into the repository's branch. Its
     /// description closes the issues the branch's commit is for (its `Refs:` lines)
     /// and ends with the proof the commit carries: the record its agent signed (who
@@ -427,6 +446,12 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
                 Err(e) if stage == Stage::Clone => return Err(e),
                 Err(e) => println!("  {e:#}"),
             }
+        }
+        // Its last stage: how well Proofkin fits it, from what the stages and doctor found.
+        println!("\nHow well Proofkin fits it");
+        match proofkin::repo_fit::fit(&me, &request.url) {
+            Ok(report) => print!("{}", report.text()),
+            Err(e) => println!("  {e:#}"),
         }
         Ok(())
     }
@@ -736,6 +761,10 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             }
         }
         RepoCommand::Connect(args) => connect_repo(*args).await?,
+        RepoCommand::Show { name, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            print!("{}", proofkin::repo_fit::fit(&profile, &name)?.text());
+        }
         RepoCommand::Sync { name, profile } => {
             let profile = Profile::open(&profile.name)?;
             let repo = RepoStore::load(&profile.repos_path())?.get(&name)?.clone();

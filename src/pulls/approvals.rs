@@ -729,7 +729,7 @@ fn name_ok(name: &str) -> bool {
 
 /// `branch` for a REST path: anything but letters, digits, `-`, `_`, `.` and `/`
 /// percent-encoded.
-fn branch_path(branch: &str) -> String {
+pub(crate) fn branch_path(branch: &str) -> String {
     let mut path = String::new();
     for byte in branch.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/') {
@@ -741,7 +741,7 @@ fn branch_path(branch: &str) -> String {
     path
 }
 
-fn said(error: &anyhow::Error) -> String {
+pub(crate) fn said(error: &anyhow::Error) -> String {
     let text = crate::redact::redact(&format!("{error:#}")).0;
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -754,7 +754,7 @@ fn count(value: &Value) -> u32 {
 
 /// Adds the `pull_request` rules of the base branch's rulesets (as
 /// `GET /repos/{o}/{r}/rules/branches/{branch}` answers) to `policy`.
-fn add_rules(policy: &mut Policy, rules: &Value) {
+pub(crate) fn add_rules(policy: &mut Policy, rules: &Value) {
     let rules = rules.as_array().into_iter().flatten();
     for rule in rules.filter(|rule| rule["type"] == "pull_request") {
         let p = &rule["parameters"];
@@ -769,7 +769,7 @@ fn add_rules(policy: &mut Policy, rules: &Value) {
 
 /// Adds classic branch protection (as `GET /repos/{o}/{r}/branches/{branch}/protection`
 /// answers) to `policy`.
-fn add_protection(policy: &mut Policy, protection: &Value) {
+pub(crate) fn add_protection(policy: &mut Policy, protection: &Value) {
     let p = &protection["required_pull_request_reviews"];
     if !p.is_object() {
         return;

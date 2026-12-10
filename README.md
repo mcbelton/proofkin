@@ -6376,7 +6376,16 @@ first plan, and each stage asks for your OK before it changes anything. In the w
 ```powershell
 proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
 proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder --az-user alice@example.com --profile alice
+proofkin repo show shop --profile alice   # how well Proofkin fits it
 ```
+
+Its last stage shows how well Proofkin fits the repository, as `proofkin repo show <folder>`
+and `GET /api/repos/{folder}/fit` do at any time: a row each for Host, Tracker, CI, Merge
+rules and Workers, each saying whether it works fully, works partly, needs a person or is
+missing, why (*Merge rules: 2 required reviewers: pull requests wait for people*), and the
+fix, with a link to the setting or the doc. It reads only what Connect a repository and
+`proofkin doctor` read already, and changes nothing. See
+[How well Proofkin fits it](docs/connect-repository.md#how-well-proofkin-fits-it).
 
 #### Repositories without CI
 
@@ -7981,7 +7990,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -12264,6 +12273,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_access.rs](src/repo_access.rs): [linked repositories follow GitHub's permissions](#linked-repositories-follow-githubs-permissions): what other people's peers' proven GitHub accounts may do in the linked repositories shared with them, checked when sharing, before their work and once after the upgrade
 - [src/repo_account.rs](src/repo_account.rs): the account a connected repository uses (gh auth, az login, or a GitHub or Azure DevOps token kept only in the OS credential store), the host its remote names, and the check that it reaches the repository; see [docs/repository-accounts.md](docs/repository-accounts.md)
 - [src/repo_connect.rs](src/repo_connect.rs): [Connect a repository](#connect-a-repository): the URL's host, and each stage (clone on the workers, checks from the build-run-discovery task, the skill, CI, a first plan), what it finds and what the owner's OK changes; its API is [src/ui/repo_connect.rs](src/ui/repo_connect.rs); see [docs/connect-repository.md](docs/connect-repository.md)
+- [src/repo_fit.rs](src/repo_fit.rs): how well Proofkin fits a connected repository (`proofkin repo show`, `GET /api/repos/{folder}/fit`): its Host, Tracker, CI, Merge rules and Workers rows, built from what Connect a repository and `proofkin doctor` kept; see [docs/connect-repository.md](docs/connect-repository.md#how-well-proofkin-fits-it)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
 - [src/repo_lessons.rs](src/repo_lessons.rs) and [src/repo_lessons/proposals.rs](src/repo_lessons/proposals.rs): [development lessons](docs/skills.md#development-lessons): the facts a plan's peers record, the gathering from a merged pull request, the lessons the boss keeps for each linked repository, and the lessons pull request that proposes them to its development skill; their API is [src/ui/repo_lessons.rs](src/ui/repo_lessons.rs)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host

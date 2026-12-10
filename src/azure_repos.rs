@@ -1103,7 +1103,7 @@ async fn az_json(cli: &Cli, account: &RepoAccount, token: &str, args: &[&str]) -
 pub const MAX_PIPELINES: usize = 20;
 
 /// An Azure Pipelines pipeline that builds a repository on Azure Repos.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Pipeline {
     pub id: u64,
     pub name: String,
@@ -1180,6 +1180,59 @@ pub async fn pipelines(
         });
     }
     Ok((found, listed.len()))
+}
+
+/// The policies of branch `branch` of `azure`'s repository, as `account` with `token` sees
+/// them: the repository's ID (`az repos show`), then the branch's policy configurations
+/// (`az repos policy list`), as az answers them. Changes nothing.
+pub async fn branch_policies(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    branch: &str,
+) -> Result<Value> {
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let repository = format!("--repository={}", azure.repository);
+    let shown = az_json(
+        cli,
+        account,
+        token,
+        &[
+            "repos",
+            "show",
+            &organization,
+            &project,
+            &repository,
+            "--output",
+            "json",
+        ],
+    )
+    .await?;
+    let id = shown["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+        .context("az repos show didn't answer the repository's ID")?;
+    let id = format!("--repository-id={id}");
+    let branch = format!("--branch=refs/heads/{branch}");
+    az_json(
+        cli,
+        account,
+        token,
+        &[
+            "repos",
+            "policy",
+            "list",
+            &organization,
+            &project,
+            &id,
+            &branch,
+            "--output",
+            "json",
+        ],
+    )
+    .await
 }
 
 /// `text` as Azure DevOps gave it, on one line and without control characters.
@@ -1327,10 +1380,18 @@ fn status_of(pr: &Value, number: u64) -> Status {
 
 /// Whether a branch policy's configuration counts when Azure DevOps completes a pull request:
 /// unless it says it is optional, disabled or deleted.
-fn blocking(config: &Value) -> bool {
+pub(crate) fn blocking(config: &Value) -> bool {
     config["isBlocking"].as_bool() != Some(false)
         && config["isEnabled"].as_bool() != Some(false)
         && config["isDeleted"].as_bool() != Some(true)
+}
+
+/// Whether a branch policy's configuration is a build validation.
+pub(crate) fn is_build_policy(config: &Value) -> bool {
+    config["type"]["id"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case(BUILD_POLICY))
+        || config["type"]["displayName"].as_str() == Some("Build")
 }
 
 /// How the blocking branch policies stand in their `evaluations` (as
@@ -1372,18 +1433,12 @@ fn builds_of(evaluations: &Value) -> Result<Vec<Build>> {
     let evaluations = evaluations
         .as_array()
         .context("Azure DevOps didn't list the pull request's policy evaluations")?;
-    let is_build = |config: &Value| {
-        config["type"]["id"]
-            .as_str()
-            .is_some_and(|id| id.eq_ignore_ascii_case(BUILD_POLICY))
-            || config["type"]["displayName"].as_str() == Some("Build")
-    };
     Ok(evaluations
         .iter()
         .filter(|evaluation| {
             let config = &evaluation["configuration"];
             blocking(config)
-                && is_build(config)
+                && is_build_policy(config)
                 && evaluation["status"].as_str() != Some("notApplicable")
         })
         .map(|evaluation| {
@@ -1466,7 +1521,7 @@ fn stalled_builds(builds: &[Build], waited: Duration, wait: Duration) -> Vec<Sta
 
 /// A branch policy's name, as the boss's words give it: its kind ("Build", "Required
 /// reviewers"), and the name its configuration gives it, if any.
-fn policy_name(config: &Value) -> String {
+pub(crate) fn policy_name(config: &Value) -> String {
     let kind = config["type"]["displayName"]
         .as_str()
         .filter(|kind| !kind.trim().is_empty())

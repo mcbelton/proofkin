@@ -15,8 +15,9 @@
 // logs a CI round reads are `pipelines`, by build ID: each with its timeline's records
 // (`timeline`) and its logs' lines by log ID (`logs`). The pipelines that build acme/app/app
 // are `definitions` (`az pipelines list`, `az pipelines show`), each with its ID, name and the
-// YAML file it runs (`yamlFilename`; none for a classic pipeline). Each call adds a line to
-// calls.jsonl (its arguments, with the
+// YAML file it runs (`yamlFilename`; none for a classic pipeline). The policies of its branches
+// are `branchPolicies` (`az repos policy list`, by the repository's ID `app-id`). Each call adds
+// a line to calls.jsonl (its arguments, with the
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
@@ -308,7 +309,15 @@ if (command.startsWith("account show")) {
   console.log(JSON.stringify({ accessToken: "fake-aad-token", tokenType: "Bearer" }));
 } else if (command === "repos show") {
   inRepository();
-  console.log(JSON.stringify({ name: "app", project: { name: "app", visibility: "private" } }));
+  console.log(JSON.stringify({ id: "app-id", name: "app", project: { name: "app", visibility: "private" } }));
+} else if (command === "repos policy list") {
+  // The branch policies of acme/app/app (`branchPolicies`), by its ID and a branch.
+  inOrganization();
+  if (flag("project") !== "app" || flag("repository-id") !== "app-id") {
+    fail("TF401019: The Git repository with name or identifier x does not exist or you do not have permissions");
+  }
+  if (!(flag("branch") || "").startsWith("refs/heads/")) fail("unexpected branch");
+  console.log(JSON.stringify(state.branchPolicies || []));
 } else if (command === "repos pr list") {
   inRepository();
   const source = `refs/heads/${flag("source-branch")}`;

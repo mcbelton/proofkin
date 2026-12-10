@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "REPO-FIT-REPORT",
+      "area": "repositories",
+      "claim": "The fit report of a connected repository has five rows in order, Host, Tracker, CI, Merge rules and Workers, each with a status (Works fully, Works partly, Needs a person or Missing), why in one sentence and its fix with a link to the repository's setting or the doc. On GitHub and Azure Repos it covers GitHub Actions and Azure Pipelines build validations, another CI app's commit status or an Azure status check (gates the merge, logs unread), no CI with and without --merge-without-ci, Azure Boards not supported yet, a Check for linked work items policy, the Azure Repos items not supported yet, required reviewers, code owners and comment resolution, a toolchain a worker lacks, and results Connect or Doctor hasn't kept (their fix is to run them). It is built from what Connect's CI stage and proofkin doctor kept in repo-fit.json, reads no host and changes nothing.",
+      "tests": [
+        "lib::repo_fit::the_report_has_its_five_rows_in_order_and_works_fully_when_everything_does",
+        "lib::repo_fit::the_host_row_works_fully_on_github_and_partly_on_azure_repos_and_is_missing_without_an_azure_account",
+        "lib::repo_fit::the_tracker_row_says_azure_boards_isnt_supported_and_when_no_tracker_is_linked",
+        "lib::repo_fit::the_ci_row_on_github_covers_actions_another_ci_apps_status_and_no_ci",
+        "lib::repo_fit::the_ci_row_on_azure_repos_covers_build_validations_status_checks_and_no_ci",
+        "lib::repo_fit::the_merge_rules_row_says_which_rules_need_a_person_on_github",
+        "lib::repo_fit::the_merge_rules_row_on_azure_repos_names_linked_work_items_reviewers_and_comments",
+        "lib::repo_fit::the_workers_row_names_a_toolchain_a_worker_lacks_and_workers_doctor_hasnt_checked",
+        "lib::repo_fit::the_report_is_built_from_what_connect_and_doctor_kept_and_changes_nothing",
+        "lib::repo_fit::the_command_prints_each_row_with_its_status_and_fix"
+      ]
+    },
+    {
+      "id": "REPO-FIT-SOURCES",
+      "area": "repositories",
+      "claim": "The report's inputs come from the reads Connect and Doctor make: GitHub rulesets and classic branch protection (the reads Doctor makes for signed commits) become required reviewers, code owners, conversation resolution and required checks by source app; Azure Repos branch policies (az repos policy list in Connect's CI stage) become minimum and required reviewers, comment requirements, work item linking, build validations and status checks, only the blocking ones. Doctor keeps each GitHub repository's merge rules, and Connect's CI stage keeps its workflows, pipelines and branch policies, for the report.",
+      "tests": [
+        "lib::repo_fit::azure_branch_policies_read_into_merge_rules_and_required_checks",
+        "lib::repo_fit::github_rulesets_and_branch_protection_read_into_merge_rules_and_required_checks",
+        "lib::setup::doctor_keeps_each_github_repositorys_merge_rules_for_the_fit_report",
+        "lib::setup::doctor_reads_each_branchs_rules_once_for_signed_commits_and_the_fit_report"
+      ]
+    },
+    {
+      "id": "REPO-FIT-ROUTE",
+      "area": "repositories",
+      "claim": "GET /api/repos/{folder}/fit answers the fit report's rows as JSON (folder, repo, url, rows with area, title, status, status_label, why and fix), refuses a folder that isn't a linked repository with a JSON error, and proofkin repo show <folder> prints the same rows; neither changes what was kept.",
+      "tests": [
+        "ui::the_fit_report_of_a_linked_repository_is_served_and_printed_without_changing_anything"
+      ]
+    },
+    {
+      "id": "REPO-FIT-CONNECT-STAGE",
+      "area": "repositories",
+      "claim": "Connect a repository's last stage in the web UI shows the fit report of the folder the clone stage found: a row each for Host, Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works partly, Needs a person or Missing) beside its colour, why, and its fix with a link to the doc or the repository's setting. It only reads; Close works while it loads, and a report that can't be loaded is said inline in the server's words while Connect still finishes.",
+      "tests": [
+        "ui::connect_a_repositorys_last_stage_shows_each_fit_row_with_its_status_in_words_and_its_fix"
+      ]
+    }
+  ]
+}

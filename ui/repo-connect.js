@@ -1,10 +1,11 @@
 // Connect a repository (#1396): an existing repository, the account it uses and the digital
 // workers or squad that work on it, then each stage (clone, checks, skill, CI, first plan) over
 // /api/repo-connect. A stage first says what it found and changes nothing; only its owner's OK
-// makes its change. The accounts offered are the ones the agent offers for the URL's host, so a
-// new host's accounts need no change here. Uses app.js's $, el, api and checksDetectRow, and the
-// workers (workerState) and squads (state.squads) the page has. Plain JS; text only through
-// textContent.
+// makes its change. The last stage shows how well Proofkin fits the repository
+// (GET /api/repos/{folder}/fit, #1893) and changes nothing. The accounts offered are the ones the
+// agent offers for the URL's host, so a new host's accounts need no change here. Uses app.js's
+// $, el, api, externalLink and checksDetectRow, and the workers (workerState) and squads
+// (state.squads) the page has. Plain JS; text only through textContent.
 "use strict";
 
 const repoConnect = {
@@ -23,8 +24,23 @@ const repoConnect = {
   rows: [],
   finished: false,
   busy: false,
+  /// The folder the clone stage found it in, on the first worker: the fit report's folder.
+  folder: null,
+  /// The fit report's stage: waiting, finding, shown or unread.
+  fit: "waiting",
   /// Answers older than the last request are dropped.
   seq: 0,
+};
+
+/** The last stage's title: the fit report. */
+const REPO_FIT_TITLE = "How well Proofkin fits it";
+
+/** Each fit report status's badge class: the status is in words too, not by colour alone. */
+const REPO_FIT_BADGES = {
+  works_fully: "ok",
+  works_partly: "neutral",
+  needs_a_person: "warn",
+  missing: "danger",
 };
 
 /** What each stage's OK says, and says while it runs. */
@@ -54,6 +70,8 @@ const REPO_CONNECT_STATES = {
   done: "Done",
   skipped: "Skipped: nothing changed",
   failed: "Failed",
+  shown: "Shown: changes nothing",
+  unread: "Couldn't load it",
 };
 
 /** Opens Connect a repository on its form. `e`'s button gets focus back once it closes. */
@@ -61,7 +79,7 @@ function openRepoConnect(e) {
   repoConnect.seq += 1;
   Object.assign(repoConnect, {
     opener: e?.currentTarget ?? null, offered: null, offeredUrl: "", request: null,
-    stages: [], at: 0, found: null, rows: [], finished: false, busy: false,
+    stages: [], at: 0, found: null, rows: [], finished: false, busy: false, folder: null, fit: "waiting",
   });
   $("#repo-connect-form").reset();
   $("#repo-connect-form").hidden = false;
@@ -244,6 +262,8 @@ async function startRepoConnectStages(request, offered) {
   repoConnect.stages = offered.stages.map((s) => ({ ...s, state: "waiting", lines: [] }));
   repoConnect.at = 0;
   repoConnect.finished = false;
+  repoConnect.folder = null;
+  repoConnect.fit = "waiting";
   $("#repo-connect-form").hidden = true;
   $("#repo-connect-run").hidden = false;
   $("#repo-connect-run-h").textContent = `Connect ${offered.repo.host}/${offered.repo.slug}`;
@@ -274,6 +294,7 @@ async function findRepoConnectStage() {
     const { found } = await api(`/api/repo-connect/${stage.id}`, { method: "POST", body: JSON.stringify(repoConnect.request) });
     if (seq !== repoConnect.seq) return;
     repoConnect.found = found;
+    if (found.detail?.kind === "clone") repoConnect.folder = found.detail.workers?.[0]?.folder ?? null;
     stage.state = found.ask ? "asks" : "nothing";
     renderRepoConnectFound(found);
   } catch (err) {
@@ -401,18 +422,21 @@ async function skipRepoConnectStage() {
 async function nextRepoConnectStage() {
   repoConnect.at += 1;
   if (repoConnect.at < repoConnect.stages.length) return findRepoConnectStage();
-  finishRepoConnect();
+  await finishRepoConnect();
 }
 
-/** All stages are through: what changed, and what didn't. */
-function finishRepoConnect() {
-  repoConnect.seq += 1;
+/** All stages are through: what changed, and what didn't; then the last stage, how well
+ * Proofkin fits the repository. It only reads: when it can't be loaded it says so, and Connect
+ * is done all the same. */
+async function finishRepoConnect() {
+  const seq = ++repoConnect.seq;
   repoConnect.finished = true;
   repoConnect.found = null;
   repoConnect.rows = [];
+  repoConnect.fit = "finding";
   const changed = repoConnect.stages.filter((s) => s.state === "done").length;
   $("#repo-connect-stage-h").textContent = "Connected";
-  $("#repo-connect-progress").textContent = "";
+  $("#repo-connect-progress").textContent = "Reading how well Proofkin fits it…";
   $("#repo-connect-lines").replaceChildren(el("li", {
     text: changed ? `${changed} of ${repoConnect.stages.length} stages made their change.` : "Nothing was changed.",
   }));
@@ -422,18 +446,71 @@ function finishRepoConnect() {
   renderRepoConnectSteps();
   syncRepoConnectButtons();
   $("#repo-connect-ok").focus();
+  const name = repoConnect.folder ?? repoConnect.request?.folder ?? repoConnect.request?.url ?? "";
+  try {
+    const report = await api(`/api/repos/${encodeURIComponent(name)}/fit`);
+    if (seq !== repoConnect.seq) return;
+    repoConnect.fit = "shown";
+    $("#repo-connect-detail").replaceChildren(repoFitReport(report));
+  } catch (err) {
+    if (seq !== repoConnect.seq) return;
+    repoConnect.fit = "unread";
+    $("#repo-connect-stage-error").textContent =
+      `${REPO_FIT_TITLE} couldn't be loaded: ${err.message}. The repository is connected all the same.`;
+  } finally {
+    if (seq === repoConnect.seq) {
+      $("#repo-connect-progress").textContent = "";
+      renderRepoConnectSteps();
+    }
+  }
 }
 
-/** The list of stages, each with its state and, once done, what it changed. */
+/** The fit report: a row each for Host, Tracker, CI, Merge rules and Workers, each with its
+ * status in words, why, and its fix with a link to the setting or the doc. */
+function repoFitReport(report) {
+  return el("section", { class: "repo-fit", "aria-labelledby": "repo-fit-h" },
+    el("h4", { id: "repo-fit-h", text: `${REPO_FIT_TITLE}: ${report.repo}` }),
+    el("ul", { class: "repo-fit-rows" }, ...report.rows.map((row) => el("li", {
+      class: "repo-fit-row", "data-area": row.area,
+    },
+    el("span", { class: "repo-fit-title", text: row.title }),
+    el("span", {
+      class: `badge ${REPO_FIT_BADGES[row.status] ?? "neutral"}`, "data-status": row.status, text: row.status_label,
+    }),
+    el("span", { class: "repo-fit-why", text: row.why }),
+    row.fix ? repoFitFix(row.fix, row.title) : null))));
+}
+
+/** A row's fix: what to do, and its link when it has one, to Proofkin's docs or to the
+ * repository's setting. */
+function repoFitFix(fix, title) {
+  const href = /^https?:\/\//i.test(fix.link ?? "") ? fix.link : null;
+  const text = href?.startsWith("https://github.com/mcbelton/proofkin") ? "Read how" : "Open the setting";
+  const link = href ? externalLink(href, text, `${text} for ${title}`) : null;
+  return el("span", { class: "repo-fit-fix small" }, `Fix: ${fix.text}`, link ? " " : null, link);
+}
+
+/** The list of stages, each with its state and, once done, what it changed; then the last
+ * stage, the fit report, shown once the others are through. */
 function renderRepoConnectSteps() {
-  $("#repo-connect-steps").replaceChildren(...repoConnect.stages.map((s, i) => el("li", {
+  const steps = repoConnect.stages.map((s, i) => el("li", {
     class: `repo-connect-step ${s.state}`,
     "data-stage": s.id,
     "aria-current": i === repoConnect.at && !repoConnect.finished ? "step" : null,
   },
   el("span", { class: "repo-connect-step-title", text: s.title }),
   el("span", { class: "muted small", text: REPO_CONNECT_STATES[s.state] ?? s.state }),
-  s.lines.length ? el("ul", { class: "muted small" }, ...s.lines.map((l) => el("li", { text: l }))) : null)));
+  s.lines.length ? el("ul", { class: "muted small" }, ...s.lines.map((l) => el("li", { text: l }))) : null));
+  if (repoConnect.stages.length) {
+    steps.push(el("li", {
+      class: `repo-connect-step ${repoConnect.fit}`,
+      "data-stage": "fit",
+      "aria-current": repoConnect.finished ? "step" : null,
+    },
+    el("span", { class: "repo-connect-step-title", text: REPO_FIT_TITLE }),
+    el("span", { class: "muted small", text: REPO_CONNECT_STATES[repoConnect.fit] ?? repoConnect.fit })));
+  }
+  $("#repo-connect-steps").replaceChildren(...steps);
 }
 
 /** The buttons say what they do for the shown stage, and are disabled while it is busy. */

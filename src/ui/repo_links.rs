@@ -466,6 +466,21 @@ pub(super) struct ProofQuery {
     branch: String,
 }
 
+/// How well Proofkin fits the repository linked as folder `name` on this profile or one of its
+/// digital workers (see [`crate::repo_fit::fit`]): its rows, from what Connect a repository and
+/// doctor kept. Reads no host and changes nothing.
+pub(super) async fn repo_fit(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let report = tokio::task::spawn_blocking(move || crate::repo_fit::fit(&profile, &name))
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!(report)))
+}
+
 /// Where the work of each of a linked repository's task branches is (see
 /// [`crate::github::branch_states`]), asked of GitHub with the profile's account, against
 /// the repository's branch as GitHub has it now (fetched when the last fetch is a few

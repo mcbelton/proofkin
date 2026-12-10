@@ -76,7 +76,12 @@ lists the stages and shows each one's findings with its question. **OK** makes t
 button says what: Clone it, Save the checks, and so on). **Skip: change nothing** goes on
 without it. The checks stage shows each proposed check to keep, edit or drop, the skill and
 first plan stages show their text to edit, and a stage that fails can be tried again. Closing
-the dialog stops the flow: a stage you haven't OKed changes nothing.
+the dialog stops the flow: a stage you haven't OKed changes nothing. Once the stages are
+through, the last one, **How well Proofkin fits it**, shows the
+[fit report](#how-well-proofkin-fits-it): a row each for Host, Tracker, CI, Merge rules and
+Workers, with its status in words, why, and its fix with a link to the doc or the repository's
+setting. It changes nothing. When the report can't be loaded, the dialog says why, and the
+repository is connected all the same.
 
 ## From the command line
 
@@ -95,6 +100,141 @@ proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder
 Azure DevOps token for an Azure DevOps repository. It is kept in the OS credential store.
 Without any of them, the repository uses the account it was connected to before. `--using`
 picks the provider whose model runs the tasks.
+
+Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it).
+`proofkin repo show` prints it again at any time, for the folder the repository is linked as
+on you or your digital workers, or for its URL:
+
+```powershell
+proofkin repo show shop --profile alice
+proofkin repo show https://dev.azure.com/acme/shop/_git/shop --profile alice
+```
+
+## How well Proofkin fits it
+
+The fit report (issue #1893) says how well Proofkin works with the repository: a row each for
+**Host**, **Tracker**, **CI**, **Merge rules** and **Workers**, in that order. Each row says
+its status in words, why in one sentence, and the fix, with a link to the doc or the
+repository's setting that explains it. A row that works fully has no fix. It shows in three
+places:
+
+- Connect a repository's last stage, **How well Proofkin fits it**, in the web UI and at the
+  end of `proofkin repo connect`;
+- `proofkin repo show <folder>`, at any time;
+- `GET /api/repos/{folder}/fit` (see [The agent API](#the-agent-api)).
+
+```text
+shop (github.com/acme/shop):
+  Host         Works fully     GitHub (github.com, with gh auth account alice): pull requests, checks, CI-fix and review rounds, merge-queue batches and the boss's merge all work
+  Tracker      Works fully     GitHub issues: each plan run is an issue in acme/shop and each step a sub-issue
+  CI           Works fully     GitHub Actions (.github/workflows/ci.yml) runs on pull requests: Proofkin follows its checks, reads a failed job's log in its CI-fix round, and the boss merges once they pass
+  Merge rules  Needs a person  2 required reviewers: pull requests wait for people
+                               fix: Ask people to review Proofkin's pull requests, or change the main branch's rules (https://github.com/acme/shop/settings/rules)
+  Workers      Works fully     builder has the tools its checks need
+```
+
+### What it reads
+
+The report reads only what Connect a repository and `proofkin doctor` read already, as they
+kept it in the profile that read it (`repo-fit.json`):
+
+- Connect's **Find its CI** stage keeps the GitHub Actions workflows, the Azure Pipelines and
+  the pipeline YAML it found and, on Azure Repos, the base branch's policies.
+- `proofkin doctor --profile <worker>` keeps, on GitHub, the base branch's merge rules from the
+  rulesets and classic branch protection it reads for signed commits, and the tools each of the
+  worker's folders' checks need there.
+
+It also reads the repository's link, its account, your tracker and each folder's pull request
+settings from the profiles. It asks no host and changes nothing. A row whose results Connect
+or Doctor hasn't kept yet says so, and its fix is to run them. Run them again to bring the
+report up to date.
+
+### The statuses
+
+| Status | When |
+| --- | --- |
+| **Works fully** | Proofkin does all of it by itself. |
+| **Works partly** | It works, but some of it isn't supported yet, or Proofkin can't see all of it: another CI service's logs, a rule it couldn't read, a worker without the tools another has. |
+| **Needs a person** | Every pull request waits for a person before it merges: required reviewers, code owners, resolved comments or a linked work item. |
+| **Missing** | Something Proofkin needs isn't there (an account, a tracker, CI, a worker with the tools its checks need), or Connect or Doctor hasn't read it yet. |
+
+### The rows and their fixes
+
+**Host**: where the repository is.
+
+- GitHub (github.com or a GitHub Enterprise Server): **Works fully**. Pull requests, checks,
+  CI-fix and review rounds, merge-queue batches and the boss's merge all work.
+- Azure Repos: **Works partly**. Pull requests, CI-fix and review rounds and the boss's merge
+  work; merge-queue batches, Copilot reviews, the boss's fallbacks and pull request labels are
+  GitHub's only, and merged pull requests' evidence doesn't record their builds. The fix links
+  to [what doesn't work on Azure Repos yet](azure-devops.md#not-yet).
+- Azure Repos without an Azure DevOps account connected: **Missing**, as its workers can't push
+  or open pull requests. Fix: connect its account,
+  `proofkin repo connect <url> --worker <worker> --az-user <you> --profile <you>` (or `--token`;
+  see [The account](azure-devops.md#the-account)).
+
+**Tracker**: where plan runs are tracked.
+
+- A GitHub repository, with a [tracker](../README.md#tracked-work) linked: **Works fully**.
+  Each plan run is an issue in the tracker's repository, and each step a sub-issue.
+- No tracker: **Missing** (*Tracker: No tracker: plan runs aren't tracked as GitHub issues*).
+  Fix: `proofkin tracker link <owner/repo> --profile <you>`.
+- Azure Repos: Azure Boards isn't supported yet. With a GitHub tracker linked, runs are
+  tracked there: **Works partly**, and the fix is to follow the runs on GitHub
+  ([Not yet](azure-devops.md#not-yet)). Without one: **Missing**, and the fix is to link one.
+
+**CI**: what runs on its pull requests.
+
+- A GitHub Actions workflow that runs on `pull_request`, or, on Azure Repos, a blocking Azure
+  Pipelines build validation: **Works fully**. Proofkin follows its checks, reads a failed
+  job's log in its CI-fix round, and the boss merges once they pass.
+- A check another service posts that the base branch requires (another GitHub App's check or a
+  commit status, or on Azure Repos a status policy), or Azure Pipelines YAML in a GitHub
+  repository: **Works partly**. It gates the merge, but Proofkin can't read its logs, so a
+  CI-fix round sees only that it failed. Fix: run those checks in GitHub Actions too (on Azure
+  Repos, in an Azure Pipelines build validation), or fix their failures by hand
+  ([CI-fix logs](ci-fix-logs.md), [Azure Pipelines as CI](azure-devops.md#azure-pipelines-as-ci)).
+- No CI (*CI: No CI: it has no GitHub Actions workflow: the boss doesn't merge a plan's pull
+  request by itself*), no workflow that runs on pull requests, or on Azure Repos no build
+  validation in the base branch's policies: **Missing**. Fix:
+  [Add CI](../README.md#repositories-without-ci) (`proofkin repo add-ci <folder>`), run a
+  workflow on `pull_request`, or on Azure Repos add a pipeline to the branch's policies as a
+  build validation (the link opens the project's repository settings); or let the boss merge
+  on the workers' checks, `proofkin share pull-requests <folder> --merge-without-ci`. With
+  that on, the row **Works partly**.
+- Connect hasn't looked for its CI yet: **Missing**. Fix: run its **Find its CI** stage
+  (`proofkin repo connect <url>`). On Azure Repos, when the stage couldn't read the branch's
+  policies, the fix is to run it again with an account that can
+  ([The permissions it needs](azure-devops.md#the-permissions-it-needs)).
+
+**Merge rules**: what a merge waits for on the base branch.
+
+- No rule needs a person: **Works fully** (*No rule on main needs a person: the boss merges
+  once CI passes*).
+- Required reviewers, code owners' review, Azure Repos' required reviewers policies or
+  comment resolution: **Needs a person** (*Merge rules: 2 required reviewers: pull requests
+  wait for people*). Fix: ask people to review Proofkin's pull requests, or change the
+  branch's rules. The link opens the repository's rulesets on GitHub, or the project's
+  repository settings on Azure DevOps.
+- Azure Repos' **Check for linked work items**: **Needs a person** (*every Proofkin pull
+  request waits for a person to link a work item, as Proofkin doesn't use Azure Boards yet*).
+  Fix: link a work item to each pull request, or make the branch's work item policy optional.
+- A rule Doctor couldn't read: **Works partly**, as a rule it can't see may hold its pull
+  requests. Fix: run `proofkin doctor --profile <worker>` with an account that can read them.
+- Not read yet: **Missing**. Fix: on GitHub, `proofkin doctor --profile <worker>`; on Azure
+  Repos, Connect's **Find its CI** stage. The fix links to [What it reads](#what-it-reads).
+
+**Workers**: the digital workers that cloned it.
+
+- Each has the tools its folder's checks need: **Works fully** (*builder has the tools its
+  checks need*).
+- A worker lacks a tool its checks need, or Doctor hasn't checked its tools yet: **Works
+  partly** while another worker has them all, else **Missing**. Fix: the tool's fix on that
+  worker (such as installing the .NET SDK its repository asks for), then
+  `proofkin doctor --profile <worker>` again
+  ([A worker that can't build](troubleshooting.md#a-worker-that-cant-build), which Doctor's
+  fix links to as well).
+- No worker has cloned it: **Missing**. Fix: run Connect's clone stage on your workers.
 
 ## The agent API
 
@@ -118,6 +258,14 @@ The web UI uses these endpoints:
   stage saves `checks` (each name to its command). The skill and plan stages save `text` when
   it is given, else what they found. The checks and skill stages' progress comes as
   `repo-connect` events.
+- `GET /api/repos/{folder}/fit` answers the [fit report](#how-well-proofkin-fits-it) of the
+  repository linked as `folder` on the agent's profile or one of its digital workers, changing
+  nothing: its `folder`, `repo` (`host/slug`, such as `github.com/acme/shop`), `url` and
+  `rows`, in order. Each row has
+  its `area` (`host`, `tracker`, `ci`, `merge_rules` or `workers`), `title`, `status`
+  (`works_fully`, `works_partly`, `needs_a_person` or `missing`), `status_label` (the status in
+  words), `why`, and `fix` (`{text, link}`, or `null` when it works fully). A folder that isn't
+  linked answers 400 with `{"error": ...}`.
 
 ## Left for later
 
