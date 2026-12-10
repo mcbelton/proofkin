@@ -11949,35 +11949,76 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 - **Tests that need loopback run through the checks tool** (issue #1768): the sandbox blocks
   loopback with the rest of the network, so a test that starts a local server or connects to
   `127.0.0.1` fails in the model's shell. Loopback stays blocked because it would let a model
-  reach the agents' own loopback services: their MCP server, A2A and the web UI. Instead, at
+  reach the agents' own loopback services: their MCP server, A2A and the web UI (on Windows,
+  tests that clone a local repository are blocked too: see the next item). Instead, at
   `full` access, a Copilot or Claude model's `run_check` tool (MCP server `proofkin-checks`,
-  see **Checks while it works**) runs, outside the sandbox:
-  - the step's checks with a fixed command (in a CI fix, the round's);
+  see **Checks while it works**) runs, outside the sandbox, for a plan step with checks and
+  for each pull request round (review, CI fix, merge):
+  - the step's checks with a fixed command (in a round, the round's);
   - check `changed` on the workspace as it is now, comparing it with the commit the task
-    started from, as the runtime runs it after the model (not in a CI fix);
+    started from, as the runtime runs it after the model (not in a round);
   - up to 20 tests named in one call. A Rust test goes by its full name (letters, digits,
     `_`, `::` and `-`), and the named ones run together in one run of the folder's test
     command with an exact filter: its `test` check, or else the first check that runs
     `cargo test` or `cargo nextest run` with options only (less `-q`, so the test harness
     says how each test went). A folder without one runs no Rust tests by name, and the tool
-    says so. A test file goes by its path under `tests/`, with
+    says so. With `cargo test`, a test also goes by `TARGET::NAME`, as the claims name it
+    (`pull_reviews::NAME`, `lib::MODULE::NAME`, `bin::NAME`): the tool lists that target's
+    tests first (`-- --list`) and refuses a name it doesn't list, running none of the call's
+    tests. A test file goes by its path under `tests/`, with
     `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, or a file in
     `tests/NAME/` beside its `main.rs`) runs as that whole target, and a Node.js test file
     (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
     before anything runs, and the call isn't counted: a space, a shell character, a
     backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,
-    no names at all, or more than 20.
+    an argument the tool doesn't take, no names at all, or more than 20;
+  - one named test again and again (`repeat`, at most 100), to show how flaky it is: it
+    stops at the call's time limit and says how many runs it made, passed and failed, the
+    slowest, and what the first failure printed.
 
   These run as the checks after the model do: outside the sandbox, with your rights, in the
   workers' check slots, each call one run of at most 30 minutes, at most 10 calls a task:
   a retry, or another model the task falls back to, gets only the calls left.
   They are never evidence: only the checks the runtime runs after the model count. Models are
-  told: a plan step's instructions say that its shell's sandbox blocks loopback and other
-  network access, and to run the tests that need it through `run_check` (check `changed` or
-  named tests); a CI fix's prompt names the tests CI's log says failed (from cargo test,
+  told: the instructions of a plan step, a review round, a CI fix and a merge fix say that its
+  shell's sandbox blocks loopback,
+  other network access and (on Windows) Git's `sh.exe`, and to run the tests that need them
+  through `run_check` (check `changed`, named tests, or a loop of one); a CI fix's prompt
+  names the tests CI's log says failed (from cargo test,
   nextest or `node --test` output, at most 20, and only names the tool would run) and says
   to run them through the tool ([a test the sandbox
   blocked](docs/troubleshooting.md#a-test-the-sandbox-blocked)).
+- **Tests that clone a local repository run through the checks tool too** (Windows, issue
+  #1940): a test whose setup runs `git clone` over a local path can't run in the model's
+  shell. In Proofkin these are the tests in `tests/pull_reviews.rs` and
+  `tests/azure_repos.rs`, and the parts of `tests/agents.rs` that clone. The clone starts
+  Git's MSYS `sh.exe`, and the sandbox denies it
+  `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0…)` (`0xC0000022`), so the test fails in
+  about half a second, before it reaches the code it tests; a fetch or push over a local path
+  fails the same way. No sandbox policy can allow it: a policy grants file paths, and that
+  named object isn't one. Such a test runs through `run_check` above, with a `cargo test`
+  check:
+  - **by name**, as the claims name it: `pull_reviews::NAME`, `azure_repos::NAME` or
+    `agents::NAME`, up to 20 a call. The tool lists each target's tests first, refuses the
+    call if one name isn't listed, and otherwise runs them with `--exact`, in one `cargo test`
+    run per target. A unit test's full name, as CI's log prints it (`ui::tests::NAME`), runs
+    the library's test even beside a `tests/ui.rs`. It answers how each test went and what a
+    failure printed;
+  - **in a loop**, for a stress step: one test with `repeat` N (at most 100) runs N times in
+    a row. The loop stops early at the call's time limit, at a run that doesn't finish, or
+    when the test doesn't run, and the tool answers with the runs it made of the N asked,
+    how many passed and failed, the slowest run and what the first failure printed.
+
+  A call, a whole loop included, is one of the task's 10 runs and takes at most 30 minutes.
+  Nothing else runs outside the sandbox: the tool runs only the folder's own test command,
+  with the target and the names it checked against that target's list, as a program and its
+  arguments with no shell, and the model's own commands stay in the sandbox. Proofkin fixes
+  this in the checks tool rather than in the tests because a stress loop needs the tool
+  anyway, and named runs share its listing and runs; and because the code under test clones,
+  fetches and pushes over local paths too (`src/github/git.rs`, `src/worktree.rs`), as other
+  tests do, so rewriting these tests' setups would leave the next such test blocked
+  ([a test that fails at its git
+  clone](docs/troubleshooting.md#a-test-that-fails-at-its-git-clone-in-the-sandbox)).
 - **The same Node.js as the agent**: a Copilot model's shell finds the Node.js the agent's
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.

@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-TOOL-TARGET-RUNS-1940",
+      "area": "evidence",
+      "claim": "A step whose model's shell runs in the sandbox (full access, checks to run) is told, and its run_check tool says, that on Windows the sandbox also stops the sh.exe Git starts for a clone, fetch or push over a local path, so such tests run through the tool outside the sandbox, named as TARGET::NAME where the folder's test command is cargo test. Named pull_reviews:: and azure_repos:: tests, and a lib:: unit test named as the claims name it (its tests module left out), run outside the sandbox: each target's tests are listed first (cargo test --test TARGET -- --list), then one run of each target with --exact and the names its list has,       and the answer says how each test went, with what the failure printed. A unit test's full name as the test harness prints it (azure_repos::tests::NAME beside a tests/azure_repos.rs) runs the library's test, not a target's test whose name is the same without its tests module (issue #1940).",
+      "tests": [
+              "checks_tool::a_sandboxed_steps_named_runs_of_pull_reviews_and_azure_repos_tests_return_their_results",
+              "checks_tool::a_unit_tests_full_name_runs_the_librarys_test_not_a_targets_of_the_same_name"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-TARGET-REFUSED-1940",
+      "area": "evidence",
+      "claim": "run_check runs only names it has checked: a flag, a name with an argument or a shell character, an argument the tool doesn't take, a repeat that isn't a whole number from 1 to 100, and repeat with a check or more than one test are refused before anything runs, and no run is counted. A TARGET::NAME its target's list doesn't have is refused once the list is read, and none of the call's tests runs (issue #1940).",
+      "tests": [
+        "checks_tool::the_tool_refuses_a_name_its_target_doesnt_list_a_flag_or_an_argument"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-LOOP-1940",
+      "area": "evidence",
+      "claim": "One named test runs up to 100 times in a row in one run_check call (repeat), and the answer says how many runs it made of those asked for, how many passed and failed, the slowest run, and what the first failure printed; it passes only when every run asked for passed (issue #1940).",
+      "tests": [
+        "checks_tool::a_loop_of_a_named_test_reports_its_runs_passes_failures_and_slowest_run"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-LIMITS-1940",
+      "area": "evidence",
+      "claim": "The tool's limits stop named runs and loops: a loop stops when the call's time limit runs out, saying how many runs it made; a named run that outlasts it has no result; and once the task's 10 runs are spent, a named run or a loop is refused and nothing runs. The limit can only be shortened, never made longer than the runtime's 30 minutes (issue #1940).",
+      "tests": [
+        "checks_tool::the_tools_limits_stop_a_run_and_a_loop"
+      ]
+    }
+  ]
+}
