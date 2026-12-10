@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "UI-AVATAR-MARKS-1816",
+      "area": "web ui",
+      "claim": "Each avatar says what it is (issue #1816): a corner badge with a crown for the boss, a person for another person's peer, a robot for a digital worker, a spark for a custom (factory) agent and a group for a squad, beside its shape (circles for agents, the boss and other people's peers included; hexagons for digital workers and factory agents; rounded squares for squads), while your own peers keep the plain circle. The kind comes only from what this agent knows: its own role (a digital worker by its profile; a boss when it has digital workers or a connected peer lets it control or upgrade it), the boss it names (a digital worker's owner's agent by key, or a peer its allowlist lets control or upgrade it), the one rule's verdict on each allowlisted peer (own_peer in /api/state) with the GitHub account it proved or the one typed for it, a peer's reported owner and this agent's digital workers; renaming peers changes no kind and no picture. The picture is decorative: an avatar with a kind says it in words, its tooltip and a visually hidden text (\"boss\", \"digital worker of boss\", \"custom agent\", \"carol's peer\"). The badge takes the theme's colors with its glyph at least 3:1 on it in the light, dark and system dark themes, the system's colors in forced colors, and the 18 px small avatar leaves it out, keeping the words. The browser tab's icon is this agent's avatar with its mark: a boss's a circle with a crown, a digital worker's a hexagon with a robot, a devbox's a plain circle.",
+      "tests": [
+        "ui::avatars_are_unique_per_key_and_shaped_by_kind",
+        "ui::the_allowlist_says_which_peers_are_the_owners_own_by_the_one_rule"
+      ]
+    },
+    {
+      "id": "UI-MACHINE-MARKS-1816",
+      "area": "web ui",
+      "claim": "Agents that report the same machine id share a machine's mark, a screen drawn from that id as avatars are drawn from keys, and different ids give different marks (issue #1816). /api/state gives this agent's own machine id (me.machine), the one its peers on that machine report. The mark sits after this agent's name in the header, after each connected peer's name in Peers, on each machine's heading there, and after a connected peer's name on the allowlist; its tooltip names the machine and who else is on it. The machine this agent runs on says Same machine as <this agent> (this agent) under its heading in Peers, and a connected peer on the allowlist says Connected · same machine as … . Who shares a machine goes by the id each agent reports, never by a name.",
+      "tests": [
+        "ui::avatars_are_unique_per_key_and_shaped_by_kind",
+        "ui::peers_are_grouped_by_machine_with_its_resources_budget_and_warnings",
+        "ui::the_state_says_this_agents_machine_as_its_peers_on_it_report_theirs"
+      ]
+    }
+  ]
+}

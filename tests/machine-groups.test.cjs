@@ -8,13 +8,17 @@ const code = slice("function machineGib(", "function machineResources(")
   + slice("function peerRows(", "function resolvedRefusal(");
 const vmApi = vm.runInContext(
   `${code};({ peerRows, peerMachineGroups, machineGroupRow })`,
-  Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
+  Object.assign(loadApp({}), {
+    el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
+    // What avatar() is asked to draw: a machine's mark (#1816), drawn in tests/avatars.test.cjs.
+    avatar: (who) => ({ tag: "avatar", attrs: { ...who }, children: [] }),
+  }),
 );
 // Values from the vm's realm, as plain data here.
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const peerRows = (peers) => plain(vmApi.peerRows(peers));
 const peerMachineGroups = (peers) => plain(vmApi.peerMachineGroups(peers));
-const machineGroupRow = (group) => plain(vmApi.machineGroupRow(group));
+const machineGroupRow = (group, same) => plain(vmApi.machineGroupRow(group, same));
 
 const GIB = 2 ** 30;
 const roomy = {
@@ -97,6 +101,16 @@ const [heading, stats, chips] = row.children;
 assert.equal(heading.tag, "h3");
 assert.equal(heading.attrs.text, "Machine 01234567");
 assert.equal(heading.attrs.title, `Machine ${devbox}`);
+// After its name, the machine's mark (#1816), drawn from the id its agents report; silent, as the
+// heading beside it says the machine.
+assert.deepEqual(heading.children, [
+  { tag: "avatar", attrs: { key: `machine:${devbox}`, kind: "machine", title: "Machine 01234567", text: null }, children: [] },
+]);
+assert.deepEqual(machineGroupRow(groups[2]).children[0].children, [], "no machine reported, no mark");
+// The machine this agent runs on says so, under its heading.
+const mine = machineGroupRow(groups[0], "Same machine as boss (this agent)");
+assert.deepEqual(mine.children.map((c) => c.attrs.class), ["machine-name", "machine-same", "machine-stats"]);
+assert.equal(mine.children[1].children.join(""), "Same machine as boss (this agent)");
 assert.match(stats.attrs.text, /^CPU 95% · 1\.4 GiB of 16 GiB memory available · /);
 assert.deepEqual(chips.children.map((c) => [c.attrs.class, c.attrs.text]),
   crowded.warnings.map((text) => ["badge warn", text]));

@@ -7889,8 +7889,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   take another's by copying its name. A chat message shows the avatar of the peer it came
   from, and a sender's name that isn't the one you allowlisted it as says so (*belton-devbox
   (allowlisted as worker3)*). Agents are circles, digital workers and factory agents
-  hexagons, squads rounded squares. The header and the browser tab show this agent's own,
-  so tabs of a boss, its workers and a devbox are easy to tell apart.
+  hexagons, squads rounded squares. A corner mark says what each is, from what your agent
+  knows and never from a name: a crown for the boss, a person for another person's peer, a
+  robot for a digital worker, a spark for a custom agent, a group for a squad. Agents on one
+  machine share a machine's mark beside their names ([Avatars](docs/avatars.md)). The header
+  and the browser tab show this agent's own, with its mark, so tabs of a boss, its workers
+  and a devbox are easy to tell apart.
 - **Connected peers** with the providers they serve and how busy they are ("idle",
   "1/2 busy", "2/2 busy · 1 queued", "1/3 busy · 2 of 10 queued" for a peer that reports
   its queue limit, or "waiting on GitHub"), live. Hover for the counts, how many may wait
@@ -7911,10 +7915,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   running there, or waiting for a slot, with every count in its tooltip. A long description
   shows two lines, with **More**.
   Once peers report their machine, the list groups them by machine, each under a heading
-  (**Machine 01234567**, the whole ID in its tooltip) with its CPU use, memory available out
+  (**Machine 01234567**, the whole ID in its tooltip, then the machine's mark that its
+  agents show beside their names) with its CPU use, memory available out
   of total, disk free (the fullest volume), tasks running out of its task budget, checks
   running out of its check slots (and how many wait), and a warning chip for each floor or
-  ceiling crossed (*Disk under its floor: 6 GiB free, the floor is 10 GiB*). Agents that
+  ceiling crossed (*Disk under its floor: 6 GiB free, the floor is 10 GiB*). The machine this
+  agent runs on says **Same machine as boss (this agent)**. Agents that
   report no machine come last, under **Machine not reported**. The headings are real
   headings for screen readers, the chips are text (never colour alone) and their colours
   meet WCAG AA in both themes.
@@ -11705,6 +11711,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
+- [docs/avatars.md](docs/avatars.md) and [ui/avatars.js](ui/avatars.js): avatars, the corner mark that says what each agent is (the boss, another person's peer, a digital worker, a custom agent, a squad) and how the page knows, and the machine's mark beside the names of the agents on one machine
 - [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; and that the model has no `gh` or GitHub credentials
 - [docs/cancelled-checks.md](docs/cancelled-checks.md), [src/github/jobs.rs](src/github/jobs.rs) and [src/pulls/reruns.rs](src/pulls/reruns.rs): cancelled check runs ([#1717](https://github.com/mcbelton/proofkin/issues/1717)): the job a check run runs, directly or through a calling job; a cancelled run that another run of its job replaced counts for nothing, and one that none replaced holds the merge; the step re-runs its job once, saves the re-run on the pull request, and waits for a person, whose Retry re-runs it, if the re-run is cancelled too or GitHub refuses it
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
