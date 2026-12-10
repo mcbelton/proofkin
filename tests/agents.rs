@@ -9237,7 +9237,16 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
         "{error}"
     );
     assert!(!error.contains(&code));
-    assert_eq!(boss_profile.trust().unwrap(), trusted);
+    // The admitted laptop's hello saves its OS in the background (#1781), before or after
+    // `trusted` was read: leave that out.
+    let without_os = |mut trust: TrustStore| {
+        trust.os.clear();
+        trust
+    };
+    assert_eq!(
+        without_os(boss_profile.trust().unwrap()),
+        without_os(trusted.clone())
+    );
     assert!(replay.trust().unwrap().peers.is_empty());
 
     std::fs::write(
