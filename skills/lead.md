@@ -190,11 +190,13 @@ the owner's runbook with the release tools, in order, one a turn:
    repository's clone that takes pull request steps): it writes the notes in the house style
    and chooses the version, the owner signs them off, then it bumps the version and opens
    the bump's pull request, merged once its CI is green. You follow its run.
-3. `release_publish`: once the bump merged and main's CI is green, the `version` (`v1.3.0`)
-   and the accepted `notes`. It tags the merge commit, waits for `release.yml` to build the
-   assets, checks them against `SHA256SUMS` and publishes the notes as the latest release.
+3. `release_publish`: once the bump merged, main's CI is green and the UX check passed on
+   the merge commit, the `version` (`v1.3.0`) and the accepted `notes`. It tags the merge
+   commit, waits for `release.yml` to build the assets, checks them against `SHA256SUMS`
+   and publishes the notes as the latest release.
    It runs in the background: you hear "Release published" or "Release not published" with
-   why. Nothing is tagged when the tag exists or CI isn't green.
+   why. Nothing is tagged when the tag exists, CI isn't green, or the commit has the UX
+   check (`ux.yml`) and its run there is missing or didn't pass.
 4. `upgrade_peers`: the `version` (which this agent must run: the owner upgrades it first),
    the `peers` to upgrade (on the allowlist, letting this agent upgrade them) and the batch's
    **live checks** as `checks`: a plan with a claim for each thing the batch's issues promise

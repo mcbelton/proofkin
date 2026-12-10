@@ -3,8 +3,11 @@
 //! against its `SHA256SUMS` and sets its title, notes and **Latest**.
 //!
 //! The commit is the default branch's head (the version bump's merge commit) unless one is
-//! named, and its CI must be green: GitHub's combined check status on it is a success.
-//! Nothing is tagged when the tag already exists or CI isn't green. The annotated tag is
+//! named, and its CI must be green: GitHub's combined check status on it is a success, which
+//! holds it for a failed or unfinished check run such as the Windows tests' or the UX
+//! check's. A commit that has the UX check's workflow ([`UX_WORKFLOW`]) also needs a run of
+//! it on that commit, and its latest run must have passed (#1753). Nothing is tagged when the
+//! tag already exists, CI isn't green or the UX check hasn't passed. The annotated tag is
 //! made through GitHub's API as the profile's GitHub account, so the workflows run as for
 //! a pushed tag. Everything is read and written with the profile's GitHub sign-in, as the
 //! tracker does ([`crate::tracker::GhApi`]).
@@ -34,8 +37,13 @@ pub const SUMS: &str = "SHA256SUMS";
 /// annotated tag to its commit).
 const TARGET_QUERY: &str = "query ReleaseTarget($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { name nameWithOwner defaultBranchRef { name target { oid } } ref(qualifiedName: $tag) { target { oid ... on Tag { target { oid } } } } } }";
 
-/// A commit and its combined check status.
-const COMMIT_QUERY: &str = "query ReleaseCommit($owner: String!, $name: String!, $rev: String!) { repository(owner: $owner, name: $name) { object(expression: $rev) { oid ... on Commit { statusCheckRollup { state contexts(first: 100) { nodes { ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } }";
+/// The UX check's workflow: a commit that has it is released only once its latest run on the
+/// commit passed, as its CI and the Windows tests must have (#1753).
+pub const UX_WORKFLOW: &str = ".github/workflows/ux.yml";
+
+/// A commit, its combined check status and its [`UX_WORKFLOW`] (`$ux` is `<rev>:<path>`),
+/// null when it has none.
+const COMMIT_QUERY: &str = "query ReleaseCommit($owner: String!, $name: String!, $rev: String!, $ux: String!) { repository(owner: $owner, name: $name) { object(expression: $rev) { oid ... on Commit { statusCheckRollup { state contexts(first: 100) { nodes { ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } ux: object(expression: $ux) { oid } } }";
 
 /// GitHub's GraphQL and REST APIs (the GitHub CLI; a fake in tests).
 #[async_trait]
@@ -164,9 +172,15 @@ pub async fn publish(
     let reply = api
         .graphql(
             COMMIT_QUERY,
-            json!({ "owner": owner, "name": name, "rev": rev }),
+            json!({
+                "owner": owner,
+                "name": name,
+                "rev": rev,
+                "ux": format!("{rev}:{UX_WORKFLOW}"),
+            }),
         )
         .await?;
+    let has_ux = !reply.data["repository"]["ux"].is_null();
     let object = &reply.data["repository"]["object"];
     let Some(commit) = object["oid"].as_str().map(str::to_owned) else {
         return Err(failure(&reply, || format!("{repo} has no commit {rev}")));
@@ -192,6 +206,9 @@ pub async fn publish(
         }
     }
     ci_green(rollup, &branch, &commit)?;
+    if has_ux {
+        ux_passed(api, &repo, &branch, &commit).await?;
+    }
 
     let made = api
         .rest(
@@ -491,6 +508,57 @@ fn ci_green(rollup: &Value, branch: &str, commit: &str) -> Result<()> {
     )
 }
 
+/// Fails, saying why, unless the latest run of [`UX_WORKFLOW`] on `commit` of `repo` passed:
+/// a commit with no run of it isn't released, as one whose run failed or hasn't finished.
+async fn ux_passed(api: &dyn GitHub, repo: &str, branch: &str, commit: &str) -> Result<()> {
+    let answer = api
+        .rest(
+            "GET",
+            &format!("repos/{repo}/actions/runs?head_sha={commit}&per_page=100"),
+            None,
+        )
+        .await?;
+    // GitHub lists the newest run first; a run's path is `<file>@<ref>` when it names one.
+    let latest = answer["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|run| {
+            let path = run["path"].as_str().unwrap_or_default();
+            path.split('@').next() == Some(UX_WORKFLOW)
+        })
+        .reduce(|newest, run| {
+            if run["run_number"].as_u64() > newest["run_number"].as_u64() {
+                run
+            } else {
+                newest
+            }
+        });
+    let Some(run) = latest else {
+        bail!(
+            "ux has no run on commit {} of {branch}: a release waits for the UX check \
+             ({UX_WORKFLOW}) to pass on its commit. Nothing was tagged",
+            short(commit)
+        );
+    };
+    let finished = run["status"] == "completed";
+    if finished && run["conclusion"] == "success" {
+        return Ok(());
+    }
+    bail!(
+        "{} {} on commit {} of {branch} ({}: {}). Nothing was tagged",
+        run_name(run),
+        if finished {
+            "didn't pass"
+        } else {
+            "hasn't finished"
+        },
+        short(commit),
+        run_state(run),
+        run["html_url"].as_str().unwrap_or_default()
+    )
+}
+
 /// `name: state` for a check that didn't pass.
 fn not_green(check: &Value) -> Option<String> {
     let (name, state) = match check["status"].as_str() {
@@ -752,6 +820,179 @@ mod tests {
         (2, "shop-linux.tar.gz"),
         (3, "install.sh"),
     ];
+
+    /// GraphQL for an untagged HEAD with CI `rollup`, which has the UX check's workflow.
+    fn untagged_with_ux(rollup: Value) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        let without = untagged(rollup);
+        move |query, vars| {
+            let mut answer = without(query, vars);
+            if query.starts_with("query ReleaseCommit(") {
+                assert_eq!(vars["ux"], format!("{HEAD}:.github/workflows/ux.yml"));
+                answer["data"]["repository"]["ux"] = json!({ "oid": "uxblob" });
+            }
+            answer
+        }
+    }
+
+    /// Every workflow run on HEAD, which the UX check's gate reads.
+    fn ux_runs_call() -> String {
+        format!("GET repos/acme/shop/actions/runs?head_sha={HEAD}&per_page=100")
+    }
+
+    /// Run `number` of workflow `file` on HEAD, pushed to main.
+    fn workflow_run(file: &str, number: u64, status: &str, conclusion: Option<&str>) -> Value {
+        let name = file.trim_end_matches(".yml");
+        json!({
+            "name": name,
+            "path": format!(".github/workflows/{file}"),
+            "run_number": number,
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": HEAD,
+            "status": status,
+            "conclusion": conclusion,
+            "html_url": format!("https://github.com/acme/shop/actions/runs/{name}-{number}"),
+        })
+    }
+
+    /// `rest`, answering the UX check's gate with `runs` on HEAD.
+    fn with_ux_runs(
+        runs: Value,
+        rest: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    ) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        let ux_call = ux_runs_call();
+        move |call, body| {
+            if call == ux_call {
+                json!({ "workflow_runs": runs.clone() })
+            } else {
+                rest(call, body)
+            }
+        }
+    }
+
+    /// CI, the Windows tests and ux, all passed.
+    fn all_green() -> Value {
+        json!({ "state": "SUCCESS", "contexts": { "nodes": [
+            { "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "test-windows", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "ux", "status": "COMPLETED", "conclusion": "SUCCESS" },
+        ] } })
+    }
+
+    #[tokio::test]
+    async fn publish_goes_ahead_once_ci_the_windows_tests_and_ux_all_passed_on_the_commit() {
+        let runs = json!([
+            workflow_run("ux.yml", 9, "completed", Some("success")),
+            workflow_run("windows.yml", 4, "completed", Some("success")),
+            workflow_run("ci.yml", 12, "completed", Some("success")),
+        ]);
+        let github = Fake::new(
+            untagged_with_ux(all_green()),
+            with_ux_runs(
+                runs,
+                rest_after_tagging(finished("success"), &[(2, "shop-linux.tar.gz")]),
+            ),
+        );
+
+        let published = publish(
+            &github,
+            "acme/shop",
+            &request(None, Duration::from_secs(3600)),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(published.commit, HEAD);
+        let calls = github.calls();
+        assert_eq!(
+            calls[..2],
+            [ux_runs_call(), "POST repos/acme/shop/git/tags".to_owned()],
+            "ux is read before anything is tagged"
+        );
+        assert!(github.called("PATCH repos/acme/shop/releases/7"));
+    }
+
+    #[tokio::test]
+    async fn publish_holds_a_commit_whose_ux_run_is_missing_or_failed_and_tags_nothing() {
+        async fn held(github: Fake) -> String {
+            let request = request(None, Duration::from_secs(60));
+            let err = publish(&github, "acme/shop", &request, &mut |_| {})
+                .await
+                .unwrap_err();
+            assert!(
+                !github.calls().iter().any(|c| c.starts_with("POST")),
+                "tagged: {:?}",
+                github.calls()
+            );
+            format!("{err:#}")
+        }
+        let never = |call: &str, _: &Value| -> Value { panic!("unexpected {call}") };
+        let others = || {
+            vec![
+                workflow_run("ci.yml", 12, "completed", Some("success")),
+                workflow_run("windows.yml", 4, "completed", Some("success")),
+            ]
+        };
+
+        // CI and the Windows tests passed, but ux never ran on the commit.
+        let green = json!({ "state": "SUCCESS", "contexts": { "nodes": [
+            { "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "test-windows", "status": "COMPLETED", "conclusion": "SUCCESS" },
+        ] } });
+        let missing = Fake::new(
+            untagged_with_ux(green.clone()),
+            with_ux_runs(json!(others()), never),
+        );
+        assert_eq!(
+            held(missing).await,
+            "ux has no run on commit 1234567 of main: a release waits for the UX check \
+             (.github/workflows/ux.yml) to pass on its commit. Nothing was tagged"
+        );
+        let none = Fake::new(untagged_with_ux(green), with_ux_runs(json!([]), never));
+        assert!(
+            held(none)
+                .await
+                .starts_with("ux has no run on commit 1234567 of main")
+        );
+
+        // A failed ux check run holds it as a failed Windows one does.
+        let failed = json!({ "state": "FAILURE", "contexts": { "nodes": [
+            { "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "test-windows", "status": "COMPLETED", "conclusion": "SUCCESS" },
+            { "name": "ux", "status": "COMPLETED", "conclusion": "FAILURE" },
+        ] } });
+        assert_eq!(
+            held(Fake::new(untagged_with_ux(failed), never)).await,
+            "main's CI isn't green on commit 1234567: its checks failed (ux: failure). Nothing \
+             was tagged"
+        );
+
+        // ux's latest run on the commit counts: a failed or unfinished one holds it.
+        let mut rerun_failed = others();
+        rerun_failed.push(workflow_run("ux.yml", 7, "completed", Some("success")));
+        rerun_failed.push(workflow_run("ux.yml", 8, "completed", Some("failure")));
+        assert_eq!(
+            held(Fake::new(
+                untagged_with_ux(all_green()),
+                with_ux_runs(json!(rerun_failed), never),
+            ))
+            .await,
+            "ux didn't pass on commit 1234567 of main (failure: \
+             https://github.com/acme/shop/actions/runs/ux-8). Nothing was tagged"
+        );
+        let mut running = others();
+        running.push(workflow_run("ux.yml", 8, "in_progress", None));
+        assert_eq!(
+            held(Fake::new(
+                untagged_with_ux(all_green()),
+                with_ux_runs(json!(running), never),
+            ))
+            .await,
+            "ux hasn't finished on commit 1234567 of main (in progress: \
+             https://github.com/acme/shop/actions/runs/ux-8). Nothing was tagged"
+        );
+    }
 
     #[tokio::test]
     async fn publish_tags_the_head_waits_for_the_release_workflow_checks_assets_and_publishes() {

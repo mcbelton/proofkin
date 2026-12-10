@@ -376,6 +376,8 @@ pub(in crate::ui) mod tests {
     struct FakeReleases {
         calls: Mutex<Vec<(String, Value)>>,
         ci_failing: std::sync::atomic::AtomicBool,
+        /// The runs on HEAD when its commit has the UX check's workflow; none: it hasn't.
+        ux_runs: Mutex<Option<Value>>,
     }
 
     impl FakeReleases {
@@ -407,6 +409,10 @@ pub(in crate::ui) mod tests {
                 "FAILURE"
             } else {
                 "SUCCESS"
+            };
+            let ux = match *self.ux_runs.lock().unwrap() {
+                Some(_) => json!({ "oid": "uxblob" }),
+                None => Value::Null,
             };
             let answer = match name {
                 "ReleaseRepo" => json!({ "data": { "repository": {
@@ -445,17 +451,20 @@ pub(in crate::ui) mod tests {
                     "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },
                     "ref": null,
                 } } }),
-                "ReleaseCommit" => json!({ "data": { "repository": { "object": {
-                    "oid": HEAD,
-                    "statusCheckRollup": {
-                        "state": state,
-                        "contexts": { "nodes": [{
-                            "name": "test",
-                            "status": "COMPLETED",
-                            "conclusion": state,
-                        }] },
+                "ReleaseCommit" => json!({ "data": { "repository": {
+                    "object": {
+                        "oid": HEAD,
+                        "statusCheckRollup": {
+                            "state": state,
+                            "contexts": { "nodes": [{
+                                "name": "test",
+                                "status": "COMPLETED",
+                                "conclusion": state,
+                            }] },
+                        },
                     },
-                } } } }),
+                    "ux": ux,
+                } } }),
                 other => bail!("the fake GitHub has no query {other}"),
             };
             Ok(crate::tracker::Reply::from_value(answer))
@@ -471,7 +480,12 @@ pub(in crate::ui) mod tests {
                 .unwrap()
                 .push((call.clone(), body.unwrap_or_default()));
             let asset = |name: &str, id: u64| json!({ "name": name, "id": id });
+            let ux_runs = self.ux_runs.lock().unwrap().clone();
+            let ux_call = format!("GET repos/acme/app/actions/runs?head_sha={HEAD}&per_page=100");
             Ok(match call.as_str() {
+                ux if ux == ux_call && ux_runs.is_some() => {
+                    json!({ "workflow_runs": ux_runs })
+                }
                 "POST repos/acme/app/git/tags" => json!({ "sha": "tagobject" }),
                 "POST repos/acme/app/git/refs" => json!({}),
                 runs if runs == runs_call() => json!({ "workflow_runs": [{
@@ -2006,6 +2020,59 @@ pub(in crate::ui) mod tests {
                 .iter()
                 .any(|entry| entry.outcome != crate::audit::Outcome::Done),
             "{audit:?}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #1753: the lead's release waits for the UX check as for CI: a commit with no ux
+    /// run is held, and the lead hears why.
+    #[tokio::test]
+    async fn a_release_publish_whose_commit_has_no_ux_run_tags_nothing_and_tells_the_lead() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        let ci = json!({
+            "name": "ci",
+            "path": ".github/workflows/ci.yml",
+            "run_number": 3,
+            "status": "completed",
+            "conclusion": "success",
+        });
+        *f.github.release.ux_runs.lock().unwrap() = Some(json!([ci]));
+        let id = f.session().await;
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "v1.3.0", "notes": "Notes" }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let request = request_of(&session);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["result"]["publishing"], true, "{reply}");
+
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_not_published"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "Release v1.3.0 of acme/app wasn't published: ux has no run on commit abcdef0 \
+                 of main: a release waits for the UX check (.github/workflows/ux.yml) to pass \
+                 on its commit. Nothing was tagged"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            f.github.release.calls(),
+            [
+                "GRAPHQL ReleaseTarget".to_owned(),
+                "GRAPHQL ReleaseCommit".to_owned(),
+                format!("GET repos/acme/app/actions/runs?head_sha={HEAD}&per_page=100"),
+            ],
+            "nothing was tagged"
         );
         f.agent.shutdown().await;
     }

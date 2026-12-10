@@ -4,7 +4,15 @@ name: ux
 # this tree, in a real browser at three widths and in both themes, checked for overflow,
 # misaligned rows, text under 12 px, words broken across lines and serious accessibility
 # issues. Apart from ci.yml: its node tests and evidence don't run it.
+# It runs on every push to main (no paths: a change outside ui/ can change what the screens
+# show, and a release waits for this check on its commit), nightly, by hand, and for pull
+# requests that change the UI or the check. A failure on main opens or updates the issue
+# "UX check is failing on main"; the next pass on main closes it, as windows.yml does.
 on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * *'
   pull_request:
     paths:
       - 'ui/**'
@@ -21,6 +29,8 @@ concurrency:
 
 jobs:
   ux:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -56,3 +66,67 @@ jobs:
           path: e2e/ux-report/
           retention-days: 14
           if-no-files-found: warn
+
+  # A failure on main (a push, the nightly run or a run by hand on main), never on a pull
+  # request (refs/pull/<n>/merge): opens the issue, or comments on it if it is open.
+  report-failure:
+    needs: ux
+    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    concurrency: ux-failure-issue
+    steps:
+      - name: Open or update the UX check issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='UX check is failing on main'
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body="The UX check failed: [UX check run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          body+=" Its \`ux-report\` artifact has the failures by screen and their screenshots."
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+
+  # Closes report-failure's issue once the UX check passes on main again: a push, the nightly
+  # run or a run by hand on main. Never for a pull request or another branch.
+  close-failure-issue:
+    needs: ux
+    if: >-
+      success() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    # report-failure's group: the two never change the issue at once.
+    concurrency: ux-failure-issue
+    steps:
+      - name: Close the UX check issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='UX check is failing on main'
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -z "$issue" ]]; then
+            echo "No open issue titled '$title': nothing to close."
+            exit 0
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body="The UX check passes on main again: [UX check run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed

@@ -431,7 +431,11 @@ release** below).
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
 `Cargo.lock`'s lines for Proofkin) merges once its CI passes. Then `proofkin release
-publish` tags the bump's merge commit, and the tag starts GitHub Actions
+publish` tags the bump's merge commit, but only once CI, the Windows tests and the
+[UX check](#the-ux-check) passed on that commit: a failed or unfinished ux run holds the
+release as a failed CI check does, and when it finds no ux run on that commit it says so
+("ux has no run on commit …") and tags nothing, so nothing is published. The tag starts
+GitHub Actions
 ([.github/workflows/release.yml](.github/workflows/release.yml)), which builds Windows,
 Linux and macOS binaries and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
@@ -453,7 +457,7 @@ the release's title (`Proofkin v0.52.0`), the accepted notes and **Latest**:
 ```powershell
 proofkin release notes --repo mcbelton/proofkin --profile boss | proofkin kb add release-changes - --profile boss
 proofkin playbook show release --set peer=alice --set folder=proofkin > release.plan  # then /plan release.plan in the boss
-# once the bump merged with its CI green, with the accepted notes in notes.md:
+# once the bump merged and CI, the Windows tests and ux passed on its merge commit, with the accepted notes in notes.md:
 proofkin release publish v0.52.0 --notes notes.md --repo mcbelton/proofkin --profile boss
 ```
 
@@ -6767,7 +6771,10 @@ default branch's head (the bump's merge commit), or the commit `--sha` names, wh
 be on the default branch. First it refuses, saying why and tagging nothing, when the tag
 already exists or when the default branch's CI isn't green on that commit (GitHub's
 combined check status on it isn't a success: no checks ran, or it names the checks that
-failed or haven't finished). Then it:
+failed or haven't finished). When that commit has the [UX check](#the-ux-check)
+(`.github/workflows/ux.yml`), it also refuses unless the latest ux run on the commit
+passed: with no ux run there it says so ("ux has no run on commit …"), and a ux run that
+failed or hasn't finished is named with its link. Then it:
 
 1. makes the annotated tag through GitHub's API as your GitHub account, so the tag starts
    the workflows a pushed tag would;
@@ -8652,7 +8659,11 @@ The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a 
 with its fault, and passes the same page without it. The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
-screen (or a failing self-test). It lists every failure in the job's summary, and uploads the
+screen (or a failing self-test). It also runs on every push to `main`, whatever it changes
+(a release waits for it on its commit, see [Releasing](#releasing)), nightly at 04:00 UTC
+and on manual dispatch. Failures on `main` or in the nightly run open or update the issue
+**UX check is failing on main**, and the next pass on `main` closes it with a comment
+linking that run and its commit. It lists every failure in the job's summary, and uploads the
 screenshots and the report as the `ux-report` artifact whether it passes or fails. The node
 tests and the evidence job don't run it.
 
@@ -9608,14 +9619,16 @@ ends the lead's turn, and your answer is its next message (issue
   merges once its CI is green. The session follows the plan.
 - **`release_publish`** publishes `version` with the accepted `notes`, as `proofkin release
   publish` does: it tags the default branch's head (the bump's merge commit, or `sha`), but
-  only when the tag doesn't exist and that commit's CI is green; then it waits for the tag's
+  only when the tag doesn't exist, that commit's CI is green and, when the commit has the
+  UX check (`ux.yml`), its latest ux run there passed; then it waits for the tag's
   release workflow (at most 90 minutes), checks every asset against `SHA256SUMS` and
   publishes the notes as the latest release. It runs in the background: the activity feed
   shows its progress, and the lead wakes with **Release published** (its page, the commit
   and the assets checked) or **Release not published** (why; "Nothing was tagged" when CI
-  wasn't green). One release of a repository is published at a time. Publishing is kept in
-  memory: if the agent restarts while it runs, the lead isn't told, so look at the release
-  on GitHub and finish it with `proofkin release publish` if it needs to be.
+  wasn't green or ux hadn't passed). One release of a repository is published at a time.
+  Publishing is kept in memory: if the agent restarts while it runs, the lead isn't told,
+  so look at the release on GitHub and finish it with `proofkin release publish` if it
+  needs to be.
 - **`upgrade_peers`** asks the chosen peers to run the release this agent runs (`version`),
   through the peer upgrade (`proofkin --upgrade` on the peer). Each must
   be connected, on the allowlist, say which release it runs, and let this agent upgrade it;

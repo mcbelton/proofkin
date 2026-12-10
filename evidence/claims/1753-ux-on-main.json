@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UX-CHECK-ON-MAIN-1753",
+      "area": "evidence",
+      "claim": "ux.yml runs the UX check on every push to main with no paths filter (so every commit on main, a release commit too, gets a ux run), nightly (cron '0 4 * * *') and by hand, and keeps its pull_request paths (ui/, src/ui*, src/test_peers.rs, e2e/ and ux.yml); only a pull request's push cancels a run in progress. When the check fails on main or in the nightly run, never on a pull request (its ref is refs/pull/<n>/merge), its report-failure job, with windows.yml's condition and only issues: write, finds the open issue titled exactly \"UX check is failing on main\" as windows.yml does and comments on it with links to the failed run and its commit, or opens it with them when none is open. When the check passes on main (a push, schedule or workflow_dispatch on refs/heads/main), close-failure-issue comments with links to the passing run and its commit and closes the issue as completed, or stops without a change when none is open; it checks nothing out and shares report-failure's ux-failure-issue concurrency group (issue #1753).",
+      "tests": [
+        "build_profiles::the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_requests",
+        "build_profiles::a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it"
+      ]
+    }
+  ]
+}

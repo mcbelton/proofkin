@@ -24,8 +24,10 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Publishes a release after its version bump merged: refuses when the tag exists or
-    /// the default branch's CI isn't green on the commit; else tags that commit (an
+    /// Publishes a release after its version bump merged: refuses when the tag exists, the
+    /// default branch's CI isn't green on the commit, or the commit has the UX check
+    /// (.github/workflows/ux.yml) and its latest run there is missing or didn't pass; else
+    /// tags that commit (an
     /// annotated tag made through GitHub's API with the profile's GitHub account), waits for
     /// the workflows the tag starts, checks every asset against the release's SHA256SUMS
     /// when it has one, and sets the release's title ("<Repository name> vX.Y.Z"), notes
