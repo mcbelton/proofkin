@@ -1,12 +1,13 @@
 //! The web UI's lead sessions (see [`crate::develop`]): the owner's routes, the turns that
 //! run on this agent, and the lead tools each turn's model reads through.
 //!
-//! A turn is an [`LlmTask`] for this agent's executor, with the session's provider, model and
-//! reasoning, reading a fresh checkout of its folder's default branch (fetched first), with
-//! read-only access. Its model reaches the lead tools as an MCP server of its own: an address
-//! on 127.0.0.1 with a bearer made for the turn, kept only in memory (never the web UI's
-//! token, never written to the checkout), and refused once the turn ends. What the tools read
-//! reaches the model as external content, with secrets redacted.
+//! A turn is an [`LlmTask`] for this agent's executor (or one started for the turn with the
+//! profile's own sign-in, when it serves no tasks with the provider: see [`here`]), with the
+//! session's provider, model and reasoning, reading a fresh checkout of its folder's default
+//! branch (fetched first), with read-only access. Its model reaches the lead tools as an MCP
+//! server of its own: an address on 127.0.0.1 with a bearer made for the turn, kept only in
+//! memory (never the web UI's token, never written to the checkout), and refused once the turn
+//! ends. What the tools read reaches the model as external content, with secrets redacted.
 //!
 //! A session may run its turns on a peer whose hello says it runs them, in a folder it shares
 //! with this agent: the turn is a task sent to it (see [`crate::agent::Agent::send_lead_turn`]),
@@ -38,6 +39,7 @@ mod changes;
 mod cost;
 pub(super) mod follow;
 mod github;
+mod here;
 pub(super) mod kept;
 mod reads;
 mod release;
@@ -146,6 +148,9 @@ pub(super) struct Leads {
     addr: OnceCell<SocketAddr>,
     /// Where the lead tools read GitHub (tests set a fake).
     github: OnceLock<Arc<dyn LeadGithub>>,
+    /// How a turn starts an executor with the profile's own sign-in, for a provider this
+    /// agent's executor doesn't serve (see [`here`]; tests set a fake).
+    starter: OnceLock<Arc<dyn here::StartLead>>,
     /// The requests for approval being answered now, by id.
     deciding: Mutex<HashSet<String>>,
     /// How long a turn may run, instead of [`Settings::turn_minutes`] (tests set a short
@@ -230,6 +235,12 @@ impl Leads {
     fn github(&self) -> Arc<dyn LeadGithub> {
         self.github
             .get_or_init(|| Arc::new(LiveGithub) as Arc<dyn LeadGithub>)
+            .clone()
+    }
+
+    fn starter(&self) -> Arc<dyn here::StartLead> {
+        self.starter
+            .get_or_init(|| Arc::new(here::SdkStart) as Arc<dyn here::StartLead>)
             .clone()
     }
 
@@ -791,6 +802,27 @@ pub(in crate::ui) mod tests {
         pub(super) server: UiServer,
         pub(super) lead: Arc<FakeLead>,
         pub(super) github: Arc<FakeGithub>,
+        /// What starts an executor for a turn with the profile's sign-in: the fake lead.
+        pub(super) start: Arc<FakeStart>,
+    }
+
+    /// Starts the fixture's fake lead for a turn, as [`here::SdkStart`] starts a provider with
+    /// the profile's sign-in, and keeps the providers it started and how many it stopped.
+    pub(super) struct FakeStart {
+        lead: Arc<FakeLead>,
+        pub(super) started: Mutex<Vec<Provider>>,
+        pub(super) stopped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl here::StartLead for FakeStart {
+        async fn start(&self, _: Profile, provider: Provider) -> Result<here::Started> {
+            self.started.lock().unwrap().push(provider);
+            let stopped = self.stopped.clone();
+            Ok(here::Started::new(self.lead.clone(), async move {
+                stopped.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
     }
 
     /// A peer that runs the fixture's lead turns.
@@ -860,6 +892,20 @@ pub(in crate::ui) mod tests {
         fixture_in(tempfile::tempdir().unwrap(), hang, Vec::new(), configure).await
     }
 
+    /// An agent whose web UI serves no tasks (no executor and no providers, as a boss started
+    /// without `--providers`), its profile signed in to nothing until a test signs it in (see
+    /// [`Fixture::sign_in`]).
+    pub(super) async fn fixture_serving_nothing() -> Fixture {
+        fixture_at(
+            tempfile::tempdir().unwrap(),
+            false,
+            Vec::new(),
+            |_| {},
+            false,
+        )
+        .await
+    }
+
     /// An agent on `root` (made by an earlier fixture, or new), its lead's turns making the
     /// tool calls of `script` (see [`Fixture::script`]), its config changed by `configure`.
     async fn fixture_in(
@@ -867,6 +913,18 @@ pub(in crate::ui) mod tests {
         hang: bool,
         script: Vec<Vec<(&'static str, Value)>>,
         configure: impl FnOnce(&mut AgentConfig),
+    ) -> Fixture {
+        fixture_at(root, hang, script, configure, true).await
+    }
+
+    /// [`fixture_in`]; with `serves`, its web UI's executor (serving Copilot) is the fake
+    /// lead, else it has none.
+    async fn fixture_at(
+        root: tempfile::TempDir,
+        hang: bool,
+        script: Vec<Vec<(&'static str, Value)>>,
+        configure: impl FnOnce(&mut AgentConfig),
+        serves: bool,
     ) -> Fixture {
         let share = root.path().join("app");
         if !share.exists() {
@@ -896,11 +954,15 @@ pub(in crate::ui) mod tests {
                 serving: false,
                 access: Access::Full,
                 workspace: root.path().to_path_buf(),
-                providers: vec![Provider::Copilot],
+                providers: if serves {
+                    vec![Provider::Copilot]
+                } else {
+                    Vec::new()
+                },
                 accounts: Vec::new(),
                 workers: None,
             },
-            Some(lead.clone()),
+            serves.then(|| lead.clone() as Arc<dyn Executor>),
             "127.0.0.1:0".parse().unwrap(),
         )
         .await
@@ -908,18 +970,32 @@ pub(in crate::ui) mod tests {
         lead.ui_token.set(server.shared.token.clone()).unwrap();
         let github = Arc::new(FakeGithub::default());
         let _ = server.shared.develop.github.set(github.clone());
+        let start = Arc::new(FakeStart {
+            lead: lead.clone(),
+            started: Mutex::default(),
+            stopped: Arc::default(),
+        });
+        let _ = server.shared.develop.starter.set(start.clone());
         Fixture {
             _root: root,
             agent,
             server,
             lead,
             github,
+            start,
         }
     }
 
     impl Fixture {
         pub(super) fn shared(&self) -> AppState {
             self.server.shared.clone()
+        }
+
+        /// Signs the profile in, or out, as `change` sets its accounts.
+        pub(super) fn sign_in(&self, change: impl FnOnce(&mut Profile)) {
+            let mut profile = self.server.shared.info.profile.reload().unwrap();
+            change(&mut profile);
+            profile.save().unwrap();
         }
 
         pub(super) async fn session(&self) -> String {
