@@ -152,6 +152,9 @@ pub(super) struct Ask<'a> {
     /// The task it runs as, under Tasks.
     pub(super) task: u64,
     pub(super) images: &'a [NewImage],
+    /// The text of the documents, topics and links attached to it (#1840), kept beside its
+    /// images.
+    pub(super) attached: &'a [crate::attachments::AttachedText],
     /// Its answer may hold Microsoft 365 content.
     pub(super) m365: bool,
 }
@@ -183,7 +186,7 @@ pub(super) fn keep_question(
         };
         let question = Message::question(ask.question, ask.task, at);
         store
-            .ask(&id, with, question, ask.images)?
+            .ask_with(&id, with, question, ask.images, ask.attached)?
             .context("the conversation is no longer at hand")?;
         Ok((id, archived))
     })();

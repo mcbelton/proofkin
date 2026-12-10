@@ -549,6 +549,7 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 tree: None,
                 project,
                 images: Vec::new(),
+                attachments: Default::default(),
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,

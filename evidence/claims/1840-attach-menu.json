@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "ATTACH-MENU-1840-1",
+      "area": "message attachments",
+      "claim": "Chat's Ask an agent, Run task, the Plan box's draft, Develop and From an idea (issue #1840) have a + button beside their text box, a button with an accessible name that Tab reaches. It opens a menu that works by keyboard: arrow keys, Home and End move, Enter picks (each item is a button), and Escape closes it and puts focus back on the + button. The menu offers Image, as Attach image did, with paste and drop still adding images; Document (PDF, Word, Markdown or text, also by drop and paste); Document from Microsoft 365 once the agent says Work IQ is signed in (GET /api/attachments, asked when the menu first opens); Knowledge topic, one of the profile's; and Link, a GitHub issue, pull request or file of a repository the profile links. Knowledge topic, Link and Microsoft 365 open a form under the box, label above its field and hint below, Cancel left of its one primary button, that Escape leaves without closing the dialog it is in; the agent checks a link and a Microsoft 365 file as it is added (POST /api/attachments/link, GET and POST /api/attachments/m365), and its refusal shows in the form in its words, keeping what was typed.",
+      "tests": [
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu",
+        "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
+      ]
+    },
+    {
+      "id": "ATTACH-MENU-1840-2",
+      "area": "message attachments",
+      "claim": "Each attachment shows by name, with its kind and its own Remove, which moves focus to the next. A file of another kind (neither an image nor a PDF, Word, Markdown or text document), a document named as a kind its content isn't, one over 10 MB, or a sixth document (Microsoft 365 files count) is refused before anything is sent, with a message naming it and the limits, in the box's alert, as images are. Run task and Develop send what is attached in their requests as `attachments` ({documents: [{name, data}], m365, topics, links}), Chat's Ask an agent, the draft and From an idea too, and the box empties once sent. Run plan and a Microsoft 365 responder take images only: the menu says so on what they can't take, and what is attached stops the message, saying to remove it. A sent task, question, lead message and idea show what was attached by name.",
+      "tests": [
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu"
+      ]
+    },
+    {
+      "id": "ATTACH-MENU-1840-3",
+      "area": "message attachments",
+      "claim": "After a plan draft, the Plan box shows each of the drafter's offers to save an attachment as the knowledge topic a step names in context=, for the owner to accept, with a sharing scope (own peers, any peer or private), or decline. Save sends that one attachment again (POST /api/attachments/topic) and says it was saved, or shows the agent's refusal in its words; Decline saves nothing and says the steps that name the topic won't get it.",
+      "tests": [
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu"
+      ]
+    }
+  ]
+}

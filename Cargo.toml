@@ -13,10 +13,16 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 data-encoding = "2.11.1"
+# Unpacks within a limit: a PDF's streams (src/attachments/pdf.rs), and the release's tar.gz on
+# Unix (src/upgrade.rs). Already locked, through zip and lopdf.
+flate2 = "1.1.11"
 futures-util = "0.3.34"
 copilot-sdk = { version = "2.0.7", default-features = false, features = ["runtime"] }
 iroh = "1.4.1"
 keyring = "4.2.0"
+# Reads the text of a PDF attached to a message (src/attachments/pdf.rs). Pure Rust, MIT; without
+# its default features (dates, rayon), so it loads in one thread.
+lopdf = { version = "0.38", default-features = false }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 # Reads a Word document's text (src/docx.rs); both are already in the tree.
 quick-xml = { version = "0.42.0", default-features = false }
@@ -36,8 +42,7 @@ webpki-roots = "1.0.12"
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
-# Unpack the release's tar.gz (src/upgrade.rs); both are already locked.
-flate2 = "1.1.11"
+# Unpack the release's tar.gz (src/upgrade.rs) with flate2; already locked.
 # Signals a check's process group directly (an external `kill` varies by distro).
 libc = "0.2"
 tar = "0.4.46"

@@ -7,6 +7,7 @@
 pub mod account_proof;
 pub mod add_ci;
 pub mod agent;
+pub mod attachments;
 pub mod audit;
 pub mod audit_export;
 pub mod auth;

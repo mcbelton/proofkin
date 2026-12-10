@@ -1966,6 +1966,58 @@ pub(crate) async fn run_plan_reporting(
                             }
                         }
                     }
+                    // The documents, topics and links it carries (#1840: an idea's, on the steps
+                    // that start a stage's plan from it), in its prompt as external content, to
+                    // this peer only as far as it may have them (a topic within its sharing
+                    // scope, Microsoft 365 content within its grant); never with other steps'
+                    // tasks, nor with its results.
+                    let attached = if step.runs_model() {
+                        let attached = ctx.images.attached(&step.id).and_then(|attached| {
+                            if attached.is_empty() {
+                                return Ok(attached);
+                            }
+                            let Some(profile) = &ctx.owner_profile else {
+                                bail!("a run without its owner's profile carries none");
+                            };
+                            let recipients = fresh_recipients(agent, ctx);
+                            let runner = crate::attachments::Runner {
+                                name: &peer.name,
+                                id: &peer.id,
+                                recipients: &recipients,
+                                squads,
+                            };
+                            match crate::attachments::refusal(
+                                &attached,
+                                &profile.knowledge(),
+                                &runner,
+                            ) {
+                                Some(why) => bail!("{why}"),
+                                None => Ok(attached),
+                            }
+                        });
+                        match attached {
+                            Ok(attached) => attached,
+                            Err(e) => {
+                                let why = format!("its attachments: {e:#}");
+                                let state = StepState::failed(Some(peer.name.clone()), why);
+                                on_update(&step.id, &state, None);
+                                states.insert(step.id.clone(), state);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !attached.is_empty() {
+                        task.prompt = format!(
+                            "{}\n\n## Attached to the idea\n\n{}",
+                            task.prompt,
+                            crate::attachments::prompt(&attached)
+                        );
+                        task.m365 =
+                            union_labels(&task.m365, &crate::attachments::labels(&attached));
+                    }
                     if let Some(share) = &step.share {
                         task = task.in_share(share.clone());
                     }
@@ -2022,7 +2074,7 @@ pub(crate) async fn run_plan_reporting(
                         // Its diff includes any earlier work applied to the stopped task.
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
-                    if rework.is_some() || handoff.is_some() {
+                    if rework.is_some() || handoff.is_some() || !attached.is_empty() {
                         let guarded = crate::boundary::guard(&task.prompt);
                         let shift = guarded.len() - task.prompt.len();
                         for context in &mut task.context {

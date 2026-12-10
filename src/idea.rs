@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::{ApprovalAsk, CHANGES_ASKED, Delivered};
+use crate::attachments::AttachedText;
 use crate::images::NewImage;
 
 pub mod preview;
@@ -645,8 +646,8 @@ impl Ideas {
         Ok(flow)
     }
 
-    /// Deletes flow `id` (one whose first plan couldn't start), with the images sent with its
-    /// problem.
+    /// Deletes flow `id` (one whose first plan couldn't start), with the images and attachments
+    /// sent with its problem.
     pub fn remove(&self, id: &str) -> Result<()> {
         let _held = self.lock.lock().unwrap();
         let path = self.path(id)?;
@@ -655,8 +656,9 @@ impl Ideas {
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
     }
 
-    /// The images sent with the flows' problems, beside them, by flow id: they go when their
-    /// flow does (see [`crate::images`]).
+    /// The images sent with the flows' problems, beside them, by flow id, and the text of the
+    /// documents, topics and links attached to them (#1840): they go when their flow does (see
+    /// [`crate::images`]).
     pub fn images(&self) -> crate::images::ImageStore {
         crate::images::ImageStore::new(self.dir.join("images"))
     }
@@ -684,6 +686,28 @@ impl Ideas {
             .iter()
             .filter(|step| step.after.is_empty() && step.runs_model())
             .map(|step| (step.id.clone(), images.clone()))
+            .collect())
+    }
+
+    /// The documents, topics and links the steps of `flow`'s stage plan `text` carry (#1840),
+    /// by step id, as its images go (see [`Ideas::stage_images`]): those attached to its
+    /// problem, for the steps that start the plan from the idea; none for the others, and none
+    /// at all when it has none. Never in the plan's text, so never posted to the tracker.
+    pub fn stage_attachments(
+        &self,
+        flow: &Flow,
+        text: &str,
+    ) -> Result<BTreeMap<String, Vec<AttachedText>>> {
+        let attached = self.images().attached(&flow.id)?;
+        if attached.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let plan = crate::plan::Plan::parse(text)?;
+        Ok(plan
+            .steps
+            .iter()
+            .filter(|step| step.after.is_empty() && step.runs_model())
+            .map(|step| (step.id.clone(), attached.clone()))
             .collect())
     }
 
@@ -787,12 +811,14 @@ pub struct RunEnd {
 pub trait Host: Send + Sync {
     /// Whether `peer`'s folder `folder` takes pull request steps from this agent.
     fn takes_pull_requests(&self, peer: &str, folder: &str) -> bool;
-    /// Starts plan `text`, whose steps carry `images` (by step id, see
-    /// [`Ideas::stage_images`]): its number and its run's id.
+    /// Starts plan `text`, whose steps carry `images` and `attached` (the text of documents,
+    /// topics and links), by step id (see [`Ideas::stage_images`] and
+    /// [`Ideas::stage_attachments`]): its number and its run's id.
     async fn start(
         &self,
         text: String,
         images: BTreeMap<String, Vec<NewImage>>,
+        attached: BTreeMap<String, Vec<AttachedText>>,
     ) -> std::result::Result<(u64, String), String>;
     /// How run `run` ended, once it is saved.
     fn ended(&self, run: &str) -> Option<RunEnd>;
@@ -825,9 +851,13 @@ pub async fn start_stage(ideas: &Ideas, id: &str, host: &dyn Host) -> Result<(),
     let stage = &flow.stages[at];
     let playbook = STAGES[at].playbooks[stage.part].to_owned();
     let started = match flow.plan_text(at, lands) {
-        Ok(text) => match ideas.stage_images(&flow, &text) {
-            Ok(images) => host.start(text, images).await,
-            Err(e) => Err(format!("its images: {e:#}")),
+        Ok(text) => match (
+            ideas.stage_images(&flow, &text),
+            ideas.stage_attachments(&flow, &text),
+        ) {
+            (Ok(images), Ok(attached)) => host.start(text, images, attached).await,
+            (Err(e), _) => Err(format!("its images: {e:#}")),
+            (_, Err(e)) => Err(format!("its attachments: {e:#}")),
         },
         Err(e) => Err(format!("{e:#}")),
     };
@@ -1040,6 +1070,8 @@ mod tests {
         started: Mutex<Vec<(u64, String, String)>>,
         /// The images each plan started with, by step.
         images: Mutex<Vec<BTreeMap<String, Vec<NewImage>>>>,
+        /// The attachments each plan started with, by step.
+        attached: Mutex<Vec<BTreeMap<String, Vec<AttachedText>>>>,
         ended: Mutex<HashMap<String, RunEnd>>,
         running: Mutex<HashSet<u64>>,
         asked: Mutex<Vec<(u64, ApprovalAsk, bool)>>,
@@ -1103,6 +1135,7 @@ mod tests {
             &self,
             text: String,
             images: BTreeMap<String, Vec<NewImage>>,
+            attached: BTreeMap<String, Vec<AttachedText>>,
         ) -> std::result::Result<(u64, String), String> {
             crate::plan::Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
             let plan = self.next.fetch_add(1, Ordering::Relaxed);
@@ -1110,6 +1143,7 @@ mod tests {
             self.running.lock().unwrap().insert(plan);
             self.started.lock().unwrap().push((plan, run.clone(), text));
             self.images.lock().unwrap().push(images);
+            self.attached.lock().unwrap().push(attached);
             Ok((plan, run))
         }
 
@@ -1614,5 +1648,37 @@ mod tests {
         let design = flow.plan_text(1, true).unwrap();
         let given = ideas.stage_images(&flow, &design).unwrap();
         assert_eq!(given.keys().collect::<Vec<_>>(), ["arch"]);
+    }
+
+    /// #1840: the documents, topics and links attached to an idea's problem are kept beside its
+    /// flow and go as its images do: with the steps that start each stage's plan from the idea
+    /// only, never in the plan's text, which its run's issues are made from. They go when the
+    /// flow is deleted.
+    #[tokio::test]
+    async fn an_ideas_attachments_go_with_the_turns_that_plan_from_it_only() {
+        use crate::attachments::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let ideas = Ideas::new(dir.path().join("ideas"));
+        let host = FakeHost::starting_at(10);
+        let flow = ideas.create(idea()).unwrap();
+        let spec = AttachedText::new(Source::Document, "albums.md", "Albums hold 500 photos.");
+        ideas
+            .images()
+            .save_with(&flow.id, &[], std::slice::from_ref(&spec))
+            .unwrap();
+        start_stage(&ideas, &flow.id, &host).await.unwrap();
+        assert_eq!(
+            host.attached.lock().unwrap()[0],
+            BTreeMap::from([("spec".to_owned(), vec![spec.clone()])])
+        );
+        assert_eq!(host.images.lock().unwrap()[0], BTreeMap::new());
+        let (_, _, text) = &host.starts()[0];
+        assert!(!text.contains("500 photos") && !text.contains("albums.md"));
+        let design = flow.plan_text(1, true).unwrap();
+        let given = ideas.stage_attachments(&flow, &design).unwrap();
+        assert_eq!(given.keys().collect::<Vec<_>>(), ["arch"]);
+
+        ideas.remove(&flow.id).unwrap();
+        assert_eq!(ideas.images().attached(&flow.id).unwrap(), []);
     }
 }

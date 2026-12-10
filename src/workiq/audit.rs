@@ -63,6 +63,8 @@ pub enum Purpose {
     KnowledgeImport,
     /// `proofkin spec import --from`: a spec read from a SharePoint or OneDrive document.
     SpecImport,
+    /// A Word or PDF file the owner picks from Microsoft 365 to attach to a message (#1840).
+    Attachment,
     /// A task of a peer or a worker, through this agent's Work IQ gateway.
     Gateway,
     Doctor,
@@ -88,6 +90,7 @@ impl Purpose {
             Purpose::Step { .. } => "step",
             Purpose::KnowledgeImport => "knowledge-import",
             Purpose::SpecImport => "spec-import",
+            Purpose::Attachment => "attachment",
             Purpose::Gateway => "gateway",
             Purpose::Doctor => "doctor",
             Purpose::ChatAsk => "chat-ask",

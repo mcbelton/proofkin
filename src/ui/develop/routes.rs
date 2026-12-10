@@ -407,6 +407,9 @@ pub(in crate::ui) struct MessageBody {
     /// The images sent with it (see [`crate::ui::images`]).
     #[serde(default)]
     pub(super) images: Vec<crate::images::NewImage>,
+    /// The documents, topics and links attached to it (see [`crate::attachments`]).
+    #[serde(default)]
+    pub(super) attachments: crate::attachments::Attachments,
 }
 
 #[derive(Deserialize)]
@@ -697,7 +700,9 @@ pub(in crate::ui) async fn set_settings(
 /// `POST /api/develop/sessions/{id}/messages`: the owner's message, and the lead's turn
 /// that answers it (one at a time). Images sent with it are kept with it and attached to that
 /// turn by the lead's runner, refused unless its model takes them (see
-/// [`crate::ui::images`]).
+/// [`crate::ui::images`]). The documents, topics and links attached to it are read here first
+/// (see [`crate::attachments::gather`]), kept with it, and go in that turn's prompt as external
+/// content; later turns read one again with the `read_attachment` lead tool.
 pub(in crate::ui) async fn send(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -711,7 +716,15 @@ pub(in crate::ui) async fn send(
             .await
             .map_err(|e| super::super::images::refused(format!("{e:#}")))?;
     }
-    let session = begin_with(&s, &id, Some(&text), &body.images)?;
+    let attached = if body.attachments.is_empty() {
+        Vec::new()
+    } else {
+        find(&s, &id)?;
+        crate::attachments::gather(&s.profile_now(), &body.attachments)
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?
+    };
+    let session = begin_with(&s, &id, Some(&text), &body.images, attached)?;
     Ok(Json(view(&s, &session)))
 }
 

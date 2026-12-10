@@ -1245,7 +1245,7 @@ Not kept: the automatic reply texts, the owner's presence and own status message
 beyond the question, the members of chats, channels and teams (only whether they are all in the
 organization, as above), anything from chats that didn't ask the owner something (except their
 checkpoint), and anything from `proofkin standin ask` or the try-it box, including the
-[images](../README.md#images-in-a-message) attached to a try-it question, which go to the
+[images](../README.md#attachments-in-a-message) attached to a try-it question, which go to the
 stand-in's model only.
 
 Nothing leaves the owner's machine except:

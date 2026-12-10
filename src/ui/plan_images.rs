@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request, internal};
+use crate::attachments::AttachedText;
 use crate::images::{ImageStore, NewImage, ShownImage};
 use crate::llm::LlmTask;
 use crate::plan::{Plan, Step, Target};
@@ -46,6 +47,12 @@ pub(super) struct PlanImages {
     pub(super) images: Vec<NewImage>,
     #[serde(default)]
     pub(super) step_images: BTreeMap<String, Vec<StepImage>>,
+    /// The text of the documents, topics and links steps carry, by step id (#1840): only From
+    /// an idea gives any (its problem's, to the steps that start a stage's plan from it), never
+    /// a request's body. Kept with each step's images, they go in its prompt to its peer only
+    /// as far as that peer may have them (see [`crate::attachments::refusal`]).
+    #[serde(skip)]
+    pub(super) step_attachments: BTreeMap<String, Vec<AttachedText>>,
 }
 
 /// [`PlanImages`] checked: each keeps to the limits under the name it is told by, and each
@@ -54,13 +61,15 @@ pub(super) struct PlanImages {
 pub(super) struct CheckedImages {
     request: Vec<NewImage>,
     steps: BTreeMap<String, Vec<NewImage>>,
+    attached: BTreeMap<String, Vec<AttachedText>>,
 }
 
-/// What a plan and its steps show of the images they keep.
+/// What a plan and its steps show of the images they keep, and of their steps' attachments.
 #[derive(Debug, Default)]
 pub(super) struct KeptImages {
     pub(super) plan: Vec<ShownImage>,
     pub(super) steps: HashMap<String, Vec<ShownImage>>,
+    pub(super) attached: HashMap<String, Vec<crate::attachments::Told>>,
 }
 
 /// Where the images kept with task (or plan) `id` are served.
@@ -136,11 +145,32 @@ pub(super) fn check(s: &Shared, ready: &Plan, images: PlanImages) -> Result<Chec
         }
         steps.insert(id, crate::images::as_told(&images, &told));
     }
-    Ok(CheckedImages { request, steps })
+    let mut attached = BTreeMap::new();
+    for (id, given) in images.step_attachments {
+        if given.is_empty() {
+            continue;
+        }
+        let step = ready
+            .steps
+            .iter()
+            .find(|step| step.id == id)
+            .ok_or_else(|| format!("the plan has no step {id} to give attachments to"))?;
+        if !step.runs_model() {
+            return Err(format!(
+                "step {id} runs no model: only a step a model runs carries attachments"
+            ));
+        }
+        attached.insert(id, given);
+    }
+    Ok(CheckedImages {
+        request,
+        steps,
+        attached,
+    })
 }
 
-/// Keeps `images` with plan `plan`, and each step's with its task (`ids`, by step): what each
-/// shows of them. Should one fail, none is kept.
+/// Keeps `images` with plan `plan`, and each step's with its task (`ids`, by step), its
+/// attachments beside them: what each shows of them. Should one fail, none is kept.
 pub(super) fn keep(
     s: &Shared,
     plan: u64,
@@ -156,12 +186,22 @@ pub(super) fn keep(
             let told = store.save(&plan.to_string(), &images.request)?;
             kept.plan = crate::images::shown(&told, &link(plan));
         }
-        for (step, step_images) in &images.steps {
+        let steps: std::collections::BTreeSet<&String> =
+            images.steps.keys().chain(images.attached.keys()).collect();
+        for step in steps {
             let id = ids[step];
             keys.push(id.to_string());
-            let told = store.save(&id.to_string(), step_images)?;
-            kept.steps
-                .insert(step.clone(), crate::images::shown(&told, &link(id)));
+            let step_images = images.steps.get(step).map_or(&[][..], Vec::as_slice);
+            let attached = images.attached.get(step).map_or(&[][..], Vec::as_slice);
+            let told = store.save_with(&id.to_string(), step_images, attached)?;
+            if !told.is_empty() {
+                kept.steps
+                    .insert(step.clone(), crate::images::shown(&told, &link(id)));
+            }
+            if !attached.is_empty() {
+                kept.attached
+                    .insert(step.clone(), crate::attachments::told(attached));
+            }
         }
         Ok(kept)
     })();
@@ -171,10 +211,12 @@ pub(super) fn keep(
     })
 }
 
-/// Message `from`'s images in `store`, kept again as message `to`'s: what is told of them.
+/// Message `from`'s images and attachments in `store`, kept again as message `to`'s: what is
+/// told of its images.
 fn copy(store: &ImageStore, from: &str, to: &str) -> anyhow::Result<Vec<crate::images::ImageRef>> {
     let told = store.list(from)?;
-    if told.is_empty() {
+    let attached = store.attached(from)?;
+    if told.is_empty() && attached.is_empty() {
         return Ok(told);
     }
     let mut images = Vec::with_capacity(told.len());
@@ -183,7 +225,7 @@ fn copy(store: &ImageStore, from: &str, to: &str) -> anyhow::Result<Vec<crate::i
             images.push(NewImage::new(image.name, data));
         }
     }
-    store.save(to, &images)
+    store.save_with(to, &images, &attached)
 }
 
 /// A run that resumes plan `earlier` (as plan `plan`, its steps' tasks `ids`) keeps its
@@ -291,8 +333,14 @@ pub(super) async fn put_step_images(
     {
         return Err(super::images::refused(why));
     }
+    // The attachments it carries stay with it.
+    let attached = store.attached(&task.to_string()).map_err(internal)?;
     let told = store
-        .save(&task.to_string(), &crate::images::as_told(&images, &told))
+        .save_with(
+            &task.to_string(),
+            &crate::images::as_told(&images, &told),
+            &attached,
+        )
         .map_err(internal)?;
     let shown = crate::images::shown(&told, &link(task));
     s.update_task(task, |t| t.images = shown.clone());
@@ -591,7 +639,7 @@ mod tests {
         let images = s.ideas.stage_images(&flow, &text).unwrap();
         assert_eq!(images.keys().collect::<Vec<_>>(), ["spec"]);
         let (plan, _) = IdeaHost(s.clone())
-            .start(text.clone(), images)
+            .start(text.clone(), images, Default::default())
             .await
             .unwrap();
         let steps: Vec<(String, u64)> = s

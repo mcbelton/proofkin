@@ -1371,6 +1371,7 @@ fn start_delegation(s: &AppState, ask: &Ask, via: &'static str) -> Result<Work, 
             model: ask.model.clone(),
             effort: ask.effort.clone(),
             images: Vec::new(),
+            attachments: Default::default(),
         };
         let view = start_task(s, body, Some(via)).map_err(api_error)?;
         return Ok(Work::Task(view.id));
@@ -1419,6 +1420,7 @@ fn start_delegation(s: &AppState, ask: &Ask, via: &'static str) -> Result<Work, 
         model: ask.model.clone(),
         effort: ask.effort.clone(),
         images: Vec::new(),
+        attachments: Default::default(),
     };
     let view = start_task(s, body, Some(via)).map_err(api_error)?;
     Ok(Work::Task(view.id))
