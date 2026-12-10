@@ -770,6 +770,8 @@ function taskNode(t, planGoing = false) {
     details.addEventListener("toggle", () => openResults.set(t.id, details.open));
     node.append(details);
   }
+  // A chat question that failed or was cancelled is asked again from its card (ui/task-ask-again.js).
+  if (typeof taskAskAgainNodes === "function") node.append(...taskAskAgainNodes(t));
   return node;
 }
 

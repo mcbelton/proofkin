@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "TASK-ASK-AGAIN-API",
+      "area": "chat",
+      "claim": "Ask again on a chat question that failed asks the same responder the same question, with the same provider, model and effort, through POST /api/chat/ask with repeats: the new task keeps what it asked and names the task it repeats, and that task says it was asked again (#N). Only a question sent through Chat that failed or was cancelled is asked again, once, with the same question and choices; anything else is refused in plain words and asks nothing (#1808).",
+      "tests": [
+        "ui::ask_again_asks_a_failed_chat_question_with_the_same_choices_and_links_the_two"
+      ]
+    },
+    {
+      "id": "TASK-ASK-AGAIN-CARD",
+      "area": "web-ui",
+      "claim": "A cancelled or failed chat question's card in Tasks offers Ask again (ui/task-ask-again.js): not on a plan step, which keeps Run it again in Resume…, nor on a running or done task, a task not sent through Chat or one asked again already. It asks once, says Asking… while it runs, then the new card links back to the question it repeats, the old card says Asked again (#N), and focus goes to the new card; a refusal shows on the card in the agent's words. A question with images says to ask it again from Chat (#1808).",
+      "tests": [
+        "ui::ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards"
+      ]
+    },
+    {
+      "id": "TASK-ASK-AGAIN-RESTART",
+      "area": "web-ui",
+      "claim": "A chat question the agent stopped in the middle comes back cancelled after a restart with what it asked and its links to the question it repeats or that asked it again, so Ask again is still offered. The feed's note on the tasks a restart cancelled says where each goes on: a chat question with Ask again on its card in Tasks, a plan step with its plan's Resume…, other tasks by running them again (#1808).",
+      "tests": [
+        "lib::ui::kept_tasks::a_chat_questions_choices_and_links_are_kept_after_a_restart",
+        "lib::ui::kept_tasks::the_note_on_cancelled_tasks_says_where_each_kind_goes_on"
+      ]
+    }
+  ]
+}
