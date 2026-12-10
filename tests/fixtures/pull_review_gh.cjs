@@ -405,6 +405,23 @@ if (artifactsEndpoint) {
   console.log(JSON.stringify({ total_count: artifacts.length, artifacts }));
   process.exit(0);
 }
+// What GitHub keeps of a failed check run of another CI app, which a CI fix reads instead of a
+// job's log (#1892): `state.checkRuns` gives each one's answer (`run`) and its annotations by
+// its ID.
+const checkRunEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/check-runs/"));
+if (checkRunEndpoint) {
+  assert.ok(!boss, "the step's agent reads its failed check run");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const match = checkRunEndpoint.match(/^repos[/]acme[/]app[/]check-runs[/](\d+)([/]annotations[?]per_page=100)?$/);
+  assert.ok(match, checkRunEndpoint);
+  const kept = state.checkRuns?.[match[1]];
+  assert.ok(kept, `no check run ${match[1]}`);
+  record({ op: match[2] ? "CheckRunAnnotations" : "CheckRun", variables: { id: Number(match[1]) } });
+  console.log(JSON.stringify(match[2] ? kept.annotations : kept.run));
+  process.exit(0);
+}
 // GitHub Actions runs: `state.runs` lists them; a run the step cancelled reads as cancelled.
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 // The boss lists them too, to tell which workflow each check run on a head is from (#1646).
