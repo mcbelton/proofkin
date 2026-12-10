@@ -7,7 +7,10 @@
 //! branch (fetched first), with read-only access. Its model reaches the lead tools as an MCP
 //! server of its own: an address on 127.0.0.1 with a bearer made for the turn, kept only in
 //! memory (never the web UI's token, never written to the checkout), and refused once the turn
-//! ends. What the tools read reaches the model as external content, with secrets redacted.
+//! ends. What the tools read reaches the model as external content, with secrets redacted. The
+//! documents, topics and links attached to the owner's message (#1840) reach the turn that
+//! answers it as external content; later turns are told their names, and read one again with
+//! `read_attachment`, from their own session only.
 //!
 //! A session may run its turns on a peer whose hello says it runs them, in a folder it shares
 //! with this agent: the turn is a task sent to it (see [`crate::agent::Agent::send_lead_turn`]),
@@ -108,7 +111,7 @@ use turns::{begin, begin_with, set_status};
 pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change (those of the
 /// owner's decisions last), then the release tools.
-const TOOLS: [&str; 24] = [
+const TOOLS: [&str; 25] = [
     "state",
     "get_plan",
     "capacity",
@@ -117,6 +120,7 @@ const TOOLS: [&str; 24] = [
     "read_pull_request",
     "get_run",
     "lessons",
+    develop::READ_ATTACHMENT,
     "check_plan",
     "draft_plan",
     "file_issue",
@@ -194,6 +198,9 @@ struct ToolSession {
     /// which are private (see [`decisions`]), not even through the plans it drafts, nor proposes
     /// a change to them (see [`remember`]).
     here: bool,
+    /// The peer that runs the turn, by name; none: this agent. It reads again only the
+    /// attachments it may have (see [`crate::attachments::refusal`]).
+    peer: Option<String>,
     /// The most tool calls the turn may make, and how many it made.
     limit: usize,
     made: AtomicUsize,
@@ -1159,12 +1166,23 @@ pub(in crate::ui) mod tests {
         }
 
         pub(super) async fn ask(&self, id: &str, text: &str) -> Result<Json<Value>, ApiError> {
+            self.ask_with(id, text, Default::default()).await
+        }
+
+        /// The owner's message `text` in session `id`, with `attachments` (#1840).
+        pub(super) async fn ask_with(
+            &self,
+            id: &str,
+            text: &str,
+            attachments: crate::attachments::Attachments,
+        ) -> Result<Json<Value>, ApiError> {
             send(
                 State(self.shared()),
                 Path(id.to_owned()),
                 Json(MessageBody {
                     text: text.to_owned(),
                     images: Vec::new(),
+                    attachments,
                 }),
             )
             .await

@@ -26,8 +26,9 @@ const CHANGE_TOOLS: [&str; 14] = [
 const MAX_REQUEST: usize = 256 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// How much of one tool result the model reads, in characters.
-const MAX_TOOL_TEXT: usize = 60_000;
+/// How much of one tool result the model reads, in characters: an attachment read again whole
+/// (at most [`crate::attachments::MAX_TEXT_CHARS`]), with room for its heading.
+const MAX_TOOL_TEXT: usize = crate::attachments::MAX_TEXT_CHARS + 2_000;
 
 /// The lead tools' address, opening their listener on 127.0.0.1 the first time.
 pub(super) async fn listen(s: &Arc<Shared>) -> Result<SocketAddr> {
@@ -244,6 +245,24 @@ pub(super) fn tools_list() -> Vec<Value> {
                             about planning, as the plan drafter reads them. A turn that runs on \
                             a peer gets the lessons only: the owner's decisions are private.",
             "inputSchema": none,
+        }),
+        json!({
+            "name": develop::READ_ATTACHMENT,
+            "description": "A document, knowledge topic or link the owner attached to one of \
+                            their messages in this session, by its name as the conversation \
+                            gives it: its text, as you were given it with that message (cut and \
+                            redacted as it was then). Only this session's attachments: never \
+                            another session's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": text(
+                        "The attachment's name: a document's file name, a topic's name or a \
+                         link's address.",
+                    ),
+                },
+                "required": ["name"],
+            },
         }),
         json!({
             "name": "check_plan",
@@ -606,10 +625,17 @@ pub(super) async fn call(s: &Arc<Shared>, tools: &ToolSession, params: &Value) -
             } else {
                 arguments
             };
+            // An attachment read again stays with its message (#1840): the call's record says
+            // what was read, never its text.
+            let result = if name == develop::READ_ATTACHMENT && !error {
+                text.lines().next().unwrap_or_default().to_owned()
+            } else {
+                develop::cut(&text, develop::MAX_TOOL_RESULT)
+            };
             calls.push(ToolCall {
                 name: name.clone(),
                 arguments,
-                result: develop::cut(&text, develop::MAX_TOOL_RESULT),
+                result,
                 error,
             });
         }
@@ -644,6 +670,7 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("read_pull_request", Some(n)) => format!("Reading pull request #{n}"),
         ("get_run", _) => "Reading a run".to_owned(),
         ("lessons", _) => "Reading the lessons from earlier runs".to_owned(),
+        (develop::READ_ATTACHMENT, _) => "Reading an attachment of yours again".to_owned(),
         ("check_plan", _) => "Checking a plan".to_owned(),
         ("draft_plan", _) => "Drafting a plan".to_owned(),
         ("file_issue", _) => "Filing an issue".to_owned(),
@@ -683,6 +710,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         }
         "get_run" => get_run(s, args),
         "lessons" => Ok(lessons(&profile, tools.here)),
+        develop::READ_ATTACHMENT => read_attachment(s, tools, &profile, args),
         "check_plan" => {
             let plan = text_arg(args, "plan")?;
             s.agent.settle_peers().await;
@@ -701,6 +729,78 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         }
         other => bail!("the lead tools have no tool {other:?}"),
     }
+}
+
+/// The `read_attachment` tool: the text of an attachment of one of the owner's messages in
+/// `tools`' own session, by its name (the latest message's, when several carry one of that
+/// name), as the turn that answered it got it; nothing of another session. A turn that runs on
+/// a peer reads only what that peer may have now (see [`crate::attachments::refusal`]).
+fn read_attachment(
+    s: &Shared,
+    tools: &ToolSession,
+    profile: &Profile,
+    args: &Value,
+) -> Result<Value> {
+    let name = text_arg(args, "name")?;
+    let store = Sessions::of(profile);
+    let session = store
+        .get(&tools.session)?
+        .context("this turn's session is gone")?;
+    let (at, _) = session
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| {
+            message.role == Role::Owner && message.attachments.iter().any(|a| a.name == name)
+        })
+        .with_context(|| {
+            format!("no message of the owner's in this session has an attachment named {name:?}")
+        })?;
+    let attached = store
+        .images(&session.id)?
+        .attached(&at.to_string())?
+        .into_iter()
+        .find(|attached| attached.name == name)
+        .with_context(|| format!("{name} isn't kept with its message any more"))?;
+    if let Some(peer) = &tools.peer {
+        let info = s
+            .agent
+            .peers()
+            .into_iter()
+            .find(|info| &info.name == peer)
+            .with_context(|| format!("{peer}, which runs this turn, isn't connected"))?;
+        let recipients = crate::plan::Recipients::of(&s.agent, profile);
+        let squads = s.squads.lock().unwrap().clone();
+        let runner = crate::attachments::Runner {
+            name: &info.name,
+            id: &info.id,
+            recipients: &recipients,
+            squads: &squads,
+        };
+        if let Some(why) = crate::attachments::refusal(
+            std::slice::from_ref(&attached),
+            &profile.knowledge(),
+            &runner,
+        ) {
+            bail!("{why}");
+        }
+    }
+    let cut = if attached.cut {
+        format!(
+            ", cut after its first {} characters",
+            crate::attachments::MAX_TEXT_CHARS
+        )
+    } else {
+        String::new()
+    };
+    Ok(Value::String(format!(
+        "{} {}, attached to the owner's message {} of this session{cut}:\n\n{}",
+        attached.source.named(),
+        attached.name,
+        at + 1,
+        attached.text
+    )))
 }
 
 /// The `draft_plan` tool: the session's provider and model write it. For a turn that runs on a

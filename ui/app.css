@@ -2952,6 +2952,35 @@ dialog .tool-form .field-inline select { width: auto; }
 .image-view-frame { display: flex; justify-content: center; overflow: auto; margin-top: 8px; }
 .image-view-frame img { max-width: 100%; max-height: calc(100vh - 220px); object-fit: contain; }
 
+/* Documents, knowledge topics and links with a message (#1840, ui/app/63-attach.js): a box's
+   + button and its menu, what is attached with Remove, the form that picks a topic, a link or a
+   Microsoft 365 file, what a sent message carried, and a draft's offers to save one as a topic. */
+.attach-plus { min-width: 32px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
+.attach-plus.menu-btn::after { content: none; }
+.input-row > .menu-wrap { flex: none; display: flex; align-self: flex-end; }
+.input-row > .menu-wrap[hidden] { display: none; }
+.composer[data-mode="plan"] .input-row > .menu-wrap, .input-row:has(> .md-box:not([hidden])) > .menu-wrap { align-self: flex-start; }
+.attach-list, .attach-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.attach-list[hidden], .attach-results[hidden] { display: none; }
+.attach-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.attach-item .btn { flex: none; }
+.attach-name { min-width: 0; overflow-wrap: anywhere; }
+.attach-detail { overflow-wrap: anywhere; }
+.attach-pick {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.attach-pick[hidden] { display: none; }
+.attach-pick p { margin: 0; }
+.attach-shown { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.attach-chip { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 13px; }
+.draft-offers { display: flex; flex-direction: column; gap: 8px; }
+.draft-offers[hidden] { display: none; }
+.draft-offer { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.draft-offer p { margin: 0; overflow-wrap: anywhere; }
+.draft-offer-fields { display: flex; flex-direction: column; gap: 6px; }
+.draft-offer .form-error:empty { display: none; }
+
 @media (max-width: 760px) {
   .editor-shell { padding: 12px; }
   .editor-body { grid-template-columns: 1fr; grid-template-rows: minmax(200px, 1fr) auto; }

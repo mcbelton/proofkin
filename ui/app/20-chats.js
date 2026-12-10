@@ -207,7 +207,10 @@ function askTurnsOf(conversation) {
       }
     }
     const live = (state.tasks ?? []).find((t) => t.id === question.task) ?? null;
-    const asked = { id: question.task, prompt: question.text, started_ms: question.at_ms, images: question.images ?? [] };
+    const asked = {
+      id: question.task, prompt: question.text, started_ms: question.at_ms, images: question.images ?? [],
+      attachments: question.attachments ?? [],
+    };
     let task;
     if (answer) {
       const workiq = isWorkiqResponder(answer.by ?? "");
@@ -218,7 +221,10 @@ function askTurnsOf(conversation) {
           ? { sources: answer.sources ?? [], withheld: answer.withheld ?? 0 } : null,
       };
     } else if (live) {
-      task = { ...live, prompt: question.text, images: asked.images.length ? asked.images : live.images ?? [] };
+      task = {
+        ...live, prompt: question.text, images: asked.images.length ? asked.images : live.images ?? [],
+        attachments: asked.attachments.length ? asked.attachments : live.attachments ?? [],
+      };
     } else {
       task = { ...asked, status: conversation.answering ? "running" : "unanswered", output: null };
     }
@@ -355,6 +361,7 @@ function askTurnNode(turn, announce = false) {
     el("p", { class: "ask-question", text: task.prompt }),
     task.images?.length
       ? imageShownList(task.images, "Images sent with this question", task.id == null ? null : `ask-image-${task.id}`) : null,
+    task.attachments?.length ? attachmentShownList(task.attachments, "Attached to this question") : null,
     el("p", { class: "meta" }, ...wholeWords(name)));
   turn.view = { node };
   if (askRunning(task)) {
@@ -498,7 +505,10 @@ function syncAskTurn(task) {
   const turn = chat.thread.turns.find((t) => t.task.id === task.id);
   if (!turn) return;
   const was = turn.task;
-  turn.task = { ...task, prompt: was.prompt ?? task.prompt, images: was.images?.length ? was.images : task.images };
+  turn.task = {
+    ...task, prompt: was.prompt ?? task.prompt, images: was.images?.length ? was.images : task.images,
+    attachments: was.attachments?.length ? was.attachments : task.attachments,
+  };
   if (askRunning(was)) settleAskTurn(turn, !askRunning(task));
 }
 

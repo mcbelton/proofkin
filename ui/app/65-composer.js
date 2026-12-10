@@ -255,14 +255,16 @@ function updateComposer() {
   planTrack.sync();
 }
 
-/** The composer's images (#1401), for Run task, Plan, Develop and Chat's Ask an agent: made the
- * first time, in place of #composer-images; null on a page without it. */
+/** The composer's images (#1401), for Run task, Plan, Develop and Chat's Ask an agent, and what
+ * else is attached (#1840): made the first time, in place of #composer-images, with its + button
+ * beside the text box; null on a page without it. */
 function composerImages() {
   if (composerImages.box) return composerImages.box;
   const slot = $("#composer-images");
   if (!slot) return null;
-  const box = imageAttacher("composer-images");
+  const box = imageAttacher("composer-images", { attach: true });
   slot.replaceWith(box.node);
+  $("#composer .input-row").prepend(box.plus);
   for (const id of ["#chat-input", "#develop-input", "#composer-input"]) box.watch($(id));
   box.dropOn($("#composer"));
   box.onSend(() => submitComposer());
@@ -282,7 +284,16 @@ function syncComposerImages() {
   box.show(on);
   box.disable(composerBusy);
   box.note(state.mode === "plan" ? "They are kept with the plan and go to each step a model runs." : "");
+  box.attachable(composerAttachable(asking));
   if (on) box.ask(composerImagesQuery());
+}
+
+/** Why the composer's message takes nothing but images now ("" when it takes documents,
+ * knowledge topics and links too): Run plan, and a Microsoft 365 responder. */
+function composerAttachable(asking) {
+  if (state.mode === "plan") return "Run plan takes images only";
+  if (asking && chatAskTargets().get($("#chat-responder").value)?.workiq) return "Microsoft 365 responders take no attachments";
+  return "";
 }
 
 /** What GET /api/images/takes is asked for the composer's choice now: where the task, the
@@ -342,6 +353,13 @@ async function submitComposer(e) {
   const images = composerImagesToSend(imageBox);
   if (!images) return;
   const withImages = images.length ? { images } : {};
+  // What else is attached (#1840), where the message takes it.
+  if (imageBox?.shown() && imageBox.attachBlocked()) {
+    imageBox.pointAttachments();
+    return;
+  }
+  const attachments = imageBox?.shown() ? imageBox.attachments() : null;
+  const withAttachments = attachments ? { attachments } : {};
   if (chosen?.workiq) {
     // The question shows at once and the box clears; the ask runs as a task.
     askWorkiq(chosen, text, input);
@@ -365,6 +383,7 @@ async function submitComposer(e) {
           lookup_context: lookupContext,
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
           ...withImages,
+          ...withAttachments,
           // The open conversation goes on: the responder still gets the question alone.
           ...(thread.id === null ? {} : { conversation: thread.id }),
         };
@@ -392,7 +411,7 @@ async function submitComposer(e) {
         }
       }
     } else if (developing) {
-      await developSend(text, images);
+      await developSend(text, images, attachments);
     } else if (state.mode === "plan") {
       if (!(await checkPlan(text))) {
         toast("Fix the plan's errors first (listed under the plan)", "error");
@@ -421,6 +440,7 @@ async function submitComposer(e) {
           ...taskModelPicker.selected(),
           prompt: text,
           ...withImages,
+          ...withAttachments,
         }),
       });
       upsertTask(task);

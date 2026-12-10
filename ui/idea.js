@@ -321,7 +321,7 @@ function ideaImages() {
   if (ideaImages.box) return ideaImages.box;
   const slot = $("#idea-images");
   if (!slot) return null;
-  const box = imageAttacher("idea-images");
+  const box = imageAttacher("idea-images", { attach: true });
   slot.replaceWith(box.node);
   box.watch($("#idea-problem"));
   box.dropOn($("#idea-new-form"));
@@ -563,6 +563,7 @@ async function ideaStart() {
   $("#idea-new-error").textContent = "";
   if (!ideaReady()) return;
   const sent = ideaImages()?.payload() ?? [];
+  const attachments = ideaImages()?.attachments() ?? null;
   await ideaBusy(async (submit, images) => {
     // The same check as each choice's, which Start on the agent runs too: a choice that
     // can't work stops here, said next to its field. The new repository's name is checked
@@ -612,6 +613,7 @@ async function ideaStart() {
         confirmed: fresh,
         ...(plan !== null ? { plan } : {}),
         ...(sent.length ? { images: sent } : {}),
+        ...(attachments ? { attachments } : {}),
       }),
     });
     $("#idea-new-form").reset();
@@ -658,6 +660,11 @@ function renderIdeaPage() {
   $("#idea-images-h").hidden = !images.length;
   $("#idea-images-shown").hidden = !images.length;
   $("#idea-images-shown").replaceChildren(...(images.length ? [imageShownList(images, "Images sent with the problem", "idea-image")] : []));
+  // What else was attached to it (#1840), by name.
+  const attached = f.attachments ?? [];
+  $("#idea-attachments-h").hidden = !attached.length;
+  $("#idea-attachments-shown").hidden = !attached.length;
+  $("#idea-attachments-shown").replaceChildren(...(attached.length ? [attachmentShownList(attached, "Attached to the problem")] : []));
   const pause = $("#idea-pause");
   const paused = Boolean(f.paused);
   const pausing = ideaState.busy.has("pause");

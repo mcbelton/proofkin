@@ -65,6 +65,8 @@ struct StoredTask {
     plan_run: PlanRunView,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<crate::images::ShownImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<crate::attachments::Told>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<chat::ChatAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +125,7 @@ impl From<&TaskView> for StoredTask {
             card: t.card.clone(),
             plan_run: t.plan_run.clone(),
             images: t.images.clone(),
+            attachments: t.attachments.clone(),
             chat: t.chat.clone(),
             asked_again: t.asked_again,
         }
@@ -193,6 +196,7 @@ impl StoredTask {
             card,
             plan_run: self.plan_run,
             images: self.images,
+            attachments: self.attachments,
             chat: self.chat,
             asked_again: self.asked_again,
         }

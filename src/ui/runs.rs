@@ -399,6 +399,7 @@ pub(super) async fn open_run_pull_request(
         card: StepCard::default(),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        attachments: Vec::new(),
         chat: None,
         asked_again: None,
     };

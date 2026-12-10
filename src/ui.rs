@@ -41,6 +41,7 @@ use crate::trust::{
 };
 use crate::workiq::notice::Notifier;
 
+mod attach;
 mod capacity;
 mod chat;
 mod chats;
@@ -192,6 +193,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/55-github.js"),
     include_str!("../ui/app/60-workiq.js"),
     include_str!("../ui/app/62-images.js"),
+    include_str!("../ui/app/63-attach.js"),
     include_str!("../ui/app/65-composer.js"),
     include_str!("../ui/app/70-live.js"),
 );
@@ -377,6 +379,10 @@ struct TaskView {
     /// [`images`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<crate::images::ShownImage>,
+    /// What is told of the documents, topics and links attached to it (Run task, Chat, a step
+    /// of a plan From an idea, see [`crate::attachments`]): never their text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<crate::attachments::Told>,
     /// For a question sent through Chat: what it asked, so Tasks can ask it again (#1808).
     #[serde(skip_serializing_if = "Option::is_none")]
     chat: Option<chat::ChatAsk>,
@@ -1876,11 +1882,13 @@ async fn start_inner(
 
     // A message's images make its request larger than a request's default limit.
     let message_limit = || DefaultBodyLimit::max(crate::images::MAX_MESSAGE_REQUEST);
+    // And its documents (#1840) larger still, in the boxes that take them.
+    let attached_limit = || DefaultBodyLimit::max(crate::attachments::MAX_MESSAGE_REQUEST);
     let api = Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events_stream))
         .route("/api/chat", post(chat::public))
-        .route("/api/chat/ask", post(chat::ask).layer(message_limit()))
+        .route("/api/chat/ask", post(chat::ask).layer(attached_limit()))
         .route("/api/chat/context-preview", post(chat::context_preview))
         .route("/api/private-chat", get(chat::history).post(chat::private))
         .route("/api/private-chat/events", get(chat::events))
@@ -1912,11 +1920,25 @@ async fn start_inner(
         )
         .route(
             "/api/tasks",
-            post(create_task).layer(message_limit()).delete(clear_tasks),
+            post(create_task)
+                .layer(attached_limit())
+                .delete(clear_tasks),
         )
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/tasks/{id}/images/{at}", get(images::task_image))
         .route("/api/images/takes", get(images::takes))
+        // What a message may attach (#1840): the + menu, its checks, and saving an attachment
+        // as a knowledge topic.
+        .route("/api/attachments", get(attach::options))
+        .route("/api/attachments/link", post(attach::check_link))
+        .route(
+            "/api/attachments/m365",
+            get(attach::find_m365).post(attach::check_m365),
+        )
+        .route(
+            "/api/attachments/topic",
+            post(attach::save_topic).layer(attached_limit()),
+        )
         .route("/api/audit", get(audit))
         .route("/api/peers/upgrade", post(request_peer_upgrade))
         .route("/api/peers/{id}/control", post(request_peer_control))
@@ -1933,7 +1955,7 @@ async fn start_inner(
         .route("/api/plans", post(create_plan_route).layer(message_limit()))
         .route(
             "/api/ideas",
-            get(ideas::list).post(ideas::create).layer(message_limit()),
+            get(ideas::list).post(ideas::create).layer(attached_limit()),
         )
         .route("/api/ideas/check", post(idea_check::route))
         .route(
@@ -2103,7 +2125,7 @@ async fn start_inner(
             "/api/plans/draft",
             get(plan_draft_options)
                 .post(draft_plan_route)
-                .layer(message_limit()),
+                .layer(attached_limit()),
         )
         .route("/api/plans/improve", post(improve_plan))
         .route("/api/github", get(github_state))
@@ -2351,7 +2373,7 @@ async fn start_inner(
         )
         .route(
             "/api/develop/sessions/{id}/messages",
-            post(develop::send).layer(message_limit()),
+            post(develop::send).layer(attached_limit()),
         )
         .route(
             "/api/develop/sessions/{id}/messages/{message}/images/{at}",
@@ -3090,6 +3112,7 @@ mod tests {
             card: StepCard::default(),
             plan_run: PlanRunView::default(),
             images: Vec::new(),
+            attachments: Vec::new(),
             chat: None,
             asked_again: None,
         }

@@ -15,8 +15,8 @@
 //! [`MAX_MESSAGES`] messages each. Starting one past that archives the one least recently
 //! active that isn't pinned (into `develop/archive`, at most [`MAX_ARCHIVED`]), so none is
 //! dropped. A deleted session waits in `develop/deleted` for [`UNDO_MS`], in case the owner
-//! undoes it; then it is removed, with the images sent with its messages (see
-//! [`Sessions::images`]), whether the page is opened again or not (see
+//! undoes it; then it is removed, with the images sent with its messages and the text of their
+//! attachments (see [`Sessions::images`]), whether the page is opened again or not (see
 //! [`Sessions::purge_deleted`]). The lead names a session after its first answer (see
 //! [`take_title`]), unless the owner named it. The folder also holds the lead's [`Settings`]
 //! and how many turns ran today (see [`Sessions::take_turn`]).
@@ -450,6 +450,10 @@ pub struct Message {
     /// [`Sessions::images`], by the message's place in the session).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::images::ImageRef>,
+    /// On the owner's message: what is told of the documents, topics and links attached to it
+    /// (#1840), whose text is kept beside the session with its images; never their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::Told>,
 }
 
 impl Message {
@@ -466,6 +470,7 @@ impl Message {
             answers: None,
             events: Vec::new(),
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -491,6 +496,7 @@ impl Message {
             answers: None,
             events,
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -508,6 +514,7 @@ impl Message {
             answers: None,
             events: Vec::new(),
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -525,6 +532,7 @@ impl Message {
             answers: None,
             events: Vec::new(),
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -545,6 +553,7 @@ impl Message {
             answers: None,
             events: Vec::new(),
             images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -568,7 +577,8 @@ impl Message {
 pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
-    /// What it returned (secrets redacted), cut at [`MAX_TOOL_RESULT`].
+    /// What it returned (secrets redacted), cut at [`MAX_TOOL_RESULT`]; for an attachment read
+    /// again ([`READ_ATTACHMENT`]), only which one it read, never its text.
     pub result: String,
     #[serde(default)]
     pub error: bool,
@@ -721,22 +731,26 @@ impl Session {
         Ok(())
     }
 
-    /// [`Session::ask`], keeping the images sent with the message in `store` (the session's,
-    /// see [`Sessions::images`]) by its place in the session, once they keep to the limits
-    /// (see [`crate::images::check`]); what is told of them is kept with it. When refused, the
-    /// caller drops the session as changed (as [`Sessions::update`] does on an error).
-    pub fn ask_with_images(
+    /// [`Session::ask`], keeping the images sent with the message and the text of the
+    /// documents, topics and links attached to it (see [`crate::attachments`]) in `store` (the
+    /// session's, see [`Sessions::images`]) by its place in the session, once the images keep to
+    /// the limits (see [`crate::images::check`]); what is told of them is kept with it, never
+    /// the attachments' text. When refused, the caller drops the session as changed (as
+    /// [`Sessions::update`] does on an error). What is told of the images.
+    pub fn ask_with(
         &mut self,
         text: &str,
         images: &[crate::images::NewImage],
+        attached: &[crate::attachments::AttachedText],
         store: &crate::images::ImageStore,
         at_ms: u64,
     ) -> Result<Vec<crate::images::ImageRef>> {
         crate::images::check(images)?;
         let at = self.messages.len();
         self.ask(text, at_ms)?;
-        let told = store.save(&at.to_string(), images)?;
+        let told = store.save_with(&at.to_string(), images, attached)?;
         self.messages[at].images = told.clone();
+        self.messages[at].attachments = crate::attachments::told(attached);
         Ok(told)
     }
 
@@ -909,9 +923,10 @@ fn shown(message: &Message) -> String {
             format!("### The owner answered your request\n\n{}", asked(message))
         }
         (Role::Owner, _) => format!(
-            "### The owner\n\n{}{}",
+            "### The owner\n\n{}{}{}",
             message.text,
-            images_note(message, false)
+            images_note(message, false),
+            attachments_note(message, false)
         ),
         (Role::Lead, None) if message.approval.is_some() => format!(
             "### You asked the owner to approve a change\n\n{}",
@@ -941,6 +956,7 @@ pub fn asked(message: &Message) -> String {
     }
     let mut text = message.text.clone();
     text.push_str(&images_note(message, true));
+    text.push_str(&attachments_note(message, true));
     for call in &message.tools {
         text.push_str(&format!(
             "\n\n{}",
@@ -966,6 +982,36 @@ fn images_note(message: &Message, now: bool) -> String {
         "\n\n(The owner sent {} image{} with this message, {given}: {}.)",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+/// The lead tool that reads again an attachment of the owner's earlier message.
+pub const READ_ATTACHMENT: &str = "read_attachment";
+
+/// What the lead is told of the documents, topics and links the owner attached to `message`,
+/// by what each is and its name: given with this turn (`now`), their text after the message as
+/// external content, or with the earlier turn that answered it, which can read one again with
+/// [`READ_ATTACHMENT`]. Empty for none.
+fn attachments_note(message: &Message, now: bool) -> String {
+    if message.attachments.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = message
+        .attachments
+        .iter()
+        .map(|a| format!("{} {}", a.source.named(), a.name))
+        .collect();
+    let given = if now {
+        "their text follows this message, as external content".to_owned()
+    } else {
+        format!(
+            "you were given their text with that message only: read one again with the \
+             {READ_ATTACHMENT} tool, by its name"
+        )
+    };
+    format!(
+        "\n\n(The owner attached to this message {}; {given}.)",
         names.join(", ")
     )
 }
@@ -2050,6 +2096,61 @@ mod tests {
         assert!(store.get(&gone.id).unwrap().is_none());
         assert!(!folder.exists(), "its images went with it");
         assert_eq!(store.images(&kept.id).unwrap().messages().unwrap(), ["0"]);
+    }
+
+    /// #1840: the text of the documents, topics and links attached to the owner's message is
+    /// kept beside the session, which tells them by name, size and hash, never their text; the
+    /// lead is told their names, and they go with the session when it is purged.
+    #[test]
+    fn a_messages_attachments_are_kept_beside_it_and_go_with_its_session() {
+        use crate::attachments::{AttachedText, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let session = store.create(new("app"), 1).unwrap();
+        let spec = AttachedText::new(Source::Document, "albums.md", "Albums hold 500 photos.");
+        let kept = store.images(&session.id).unwrap();
+        let (saved, _) = store
+            .update(&session.id, |session| {
+                session.ask_with(
+                    "Plan the albums",
+                    &[],
+                    std::slice::from_ref(&spec),
+                    &kept,
+                    2,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let told = &saved.messages[0].attachments;
+        assert_eq!(told.len(), 1);
+        assert_eq!((told[0].name.as_str(), told[0].chars), ("albums.md", 23));
+        let file = std::fs::read_to_string(
+            dir.path()
+                .join("develop")
+                .join(format!("{}.json", session.id)),
+        )
+        .unwrap();
+        assert!(!file.contains("500 photos"), "{file}");
+        assert_eq!(kept.attached("0").unwrap(), [spec]);
+        let now = asked(&saved.messages[0]);
+        assert!(
+            now.ends_with(
+                "(The owner attached to this message document albums.md; their text follows \
+                 this message, as external content.)"
+            ),
+            "{now}"
+        );
+        assert!(!now.contains("500 photos"), "{now}");
+        let later = conversation(&saved.messages, CONVERSATION_CHARS);
+        assert!(
+            later.contains("read one again with the read_attachment tool"),
+            "{later}"
+        );
+
+        store.delete(&session.id, 10).unwrap();
+        store.purge_deleted(10 + UNDO_MS).unwrap();
+        assert_eq!(kept.attached("0").unwrap(), []);
+        assert!(!kept.dir().exists(), "its documents went with it");
     }
 
     /// The lead's first answer names the session with its last line, which the owner doesn't

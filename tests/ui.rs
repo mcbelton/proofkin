@@ -11184,6 +11184,67 @@ async fn ui_runs_plans_and_shows_squads() {
         404
     );
 
+    // #1840: a task's attachments reach the worker in its prompt, as external content, and its
+    // evidence run records the task as it was asked: their text stays with the task.
+    let doc = "Albums hold at most 500 photos.";
+    let attached = serde_json::json!({
+        "provider": "copilot", "target": worker_id, "prompt": "check the albums spec",
+        "checks": ["spec:spec"],
+        "attachments": { "documents": [
+            { "name": "albums.md", "data": data_encoding::BASE64.encode(doc.as_bytes()) },
+        ] },
+    });
+    let started = post("/api/tasks", attached.to_string()).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(started["attachments"][0]["name"], "albums.md", "{started}");
+    assert!(!started.to_string().contains(doc), "{started}");
+    let id = started["id"].clone();
+    let done = tokio::time::timeout(wait(), async {
+        loop {
+            let state = request(port, "GET", "/api/state", &host, Some(token), None)
+                .await
+                .json();
+            let task = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id && t["run"].is_string())
+                .cloned();
+            if let Some(task) = task {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the task's run was saved");
+    let output = done["output"].as_str().unwrap();
+    assert!(
+        output.contains(&format!(
+            "<external_content source=\"document:albums.md\">\n{doc}\n</external_content>"
+        )),
+        "{output}"
+    );
+    let run_id = done["run"].as_str().unwrap();
+    let run = runs()
+        .await
+        .into_iter()
+        .find(|r| r["id"] == run_id)
+        .unwrap();
+    assert_eq!(
+        run["title"],
+        "spec:spec passes after: check the albums spec"
+    );
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join("boss/runs").join(run_id).join("run.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["steps"][0]["step"]["prompt"], "check the albums spec");
+    let plan_text = saved["plan_text"].as_str().unwrap();
+    assert!(!plan_text.contains(doc), "{plan_text}");
+
     let removed = request(port, "DELETE", "/api/squads/qa", &host, Some(token), None).await;
     assert_eq!(removed.status, 200);
     boss.shutdown().await;
@@ -29394,6 +29455,30 @@ fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the message image tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1840: the message boxes that take images (Chat's Ask an agent, Run task, Plan's draft,
+/// Develop, From an idea) have a + button beside their text box, named and reached by keyboard,
+/// whose menu (arrow keys move, Enter picks, Escape closes it back on the button) attaches an
+/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in),
+/// a knowledge topic or a link. Each shows by name with Remove; a file of another kind, over
+/// 10 MB or a sixth document is refused before anything is sent, naming it; the agent's refusal
+/// of a link shows in its words. Run task and Develop send them as `attachments`, Run plan takes
+/// images only, a sent message shows them by name, and a plan draft shows the drafter's offers
+/// to save one as a knowledge topic, saved or declined (tests/message_attachments.test.cjs, run
+/// in node).
+#[test]
+fn message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_attachments.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message attachment tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

@@ -778,6 +778,7 @@ mod tests {
             origin: Origin::of(&stored),
             mode: stored.mode,
             here: false,
+            peer: Some("worker".to_owned()),
             limit: 10,
             made: AtomicUsize::new(0),
             calls: Mutex::default(),

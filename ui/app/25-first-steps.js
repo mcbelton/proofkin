@@ -593,6 +593,8 @@ function taskNode(t, planGoing = false) {
     promptNode(t),
     // The images sent with it (#1401), each opening full size.
     t.images?.length ? imageShownList(t.images, `Images sent with ${t.step ? `step ${t.step}` : `task #${t.id}`}`, `task-${t.id}-image`) : null,
+    // What else was attached to it (#1840), by name.
+    t.attachments?.length ? attachmentShownList(t.attachments, `Attached to ${t.step ? `step ${t.step}` : `task #${t.id}`}`) : null,
     meta);
   const review = reviewText(t);
   if (review) {

@@ -1117,6 +1117,7 @@ function developMessageNode(m, session) {
       m.ended ? el("span", { class: "badge danger", text: DEVELOP_ENDED[m.ended] ?? m.ended }) : null,
       el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", chatRefs())),
       m.images?.length ? imageShownList(m.images, mine ? "Images you sent" : "Images") : null,
+      m.attachments?.length ? attachmentShownList(m.attachments, mine ? "What you attached" : "Attached") : null,
       m.tools?.length ? developToolsNode(m) : null,
       m.approval ? developApprovalNode(m.approval, session) : null));
 }
@@ -1435,9 +1436,10 @@ async function developCheckNode(id, plan, box) {
 
 // ---------- doing ----------
 
-/** Sends the owner's message, with its images (`images`, each { name, data }): to the open
- * session, or to a new one with the lead chosen. */
-async function developSend(text, images = []) {
+/** Sends the owner's message, with its images (`images`, each { name, data }) and what else is
+ * attached (`attachments`, as the request takes them, or null): to the open session, or to a
+ * new one with the lead chosen. */
+async function developSend(text, images = [], attachments = null) {
   $("#develop-error").textContent = "";
   let session = developState.open;
   if (!session) {
@@ -1466,7 +1468,7 @@ async function developSend(text, images = []) {
     developShow(session);
   }
   const view = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages`, {
-    method: "POST", body: JSON.stringify({ text, ...(images.length ? { images } : {}) }),
+    method: "POST", body: JSON.stringify({ text, ...(images.length ? { images } : {}), ...(attachments ? { attachments } : {}) }),
   });
   developShow(view);
 }

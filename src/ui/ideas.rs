@@ -56,6 +56,7 @@ impl Host for IdeaHost {
         &self,
         text: String,
         images: BTreeMap<String, Vec<NewImage>>,
+        attached: BTreeMap<String, Vec<crate::attachments::AttachedText>>,
     ) -> Result<(u64, String), String> {
         self.0.agent.settle_peers().await;
         let images = PlanImages {
@@ -64,6 +65,7 @@ impl Host for IdeaHost {
                 .into_iter()
                 .map(|(step, images)| (step, images.into_iter().map(StepImage::New).collect()))
                 .collect(),
+            step_attachments: attached,
         };
         let started = start_plan_with_images(&self.0, text, images).await?;
         Ok((started.plan, started.run))
@@ -141,7 +143,8 @@ pub(super) fn resume(s: &AppState) {
 }
 
 /// Flow `flow` as the page shows it, with the open approval request of its stage, and the
-/// images sent with its problem, each with the link that serves it.
+/// images sent with its problem, each with the link that serves it, and what is told of its
+/// attachments (never their text).
 fn view(s: &Shared, flow: &Flow) -> Value {
     let approvals = s.agent.approvals();
     let mut view = flow.view(|title| approvals.iter().find(|a| a.title == title).map(|a| a.id));
@@ -151,7 +154,41 @@ fn view(s: &Shared, flow: &Flow) -> Value {
         let link = format!("/api/ideas/{}/images", flow.id);
         view["images"] = json!(crate::images::shown(&told, &link));
     }
+    if let Ok(attached) = s.ideas.images().attached(&flow.id)
+        && !attached.is_empty()
+    {
+        view["attachments"] = json!(crate::attachments::told(&attached));
+    }
     view
+}
+
+/// Why `attached` may not go with step `step` to the peers it may run on now (the connected
+/// peer it names, or each connected member of its squad), if it may not (see
+/// [`crate::attachments::refusal`]).
+fn attachments_refusal(
+    s: &Shared,
+    attached: &[crate::attachments::AttachedText],
+    step: &crate::plan::Step,
+) -> Option<String> {
+    let peers = s.agent.peers();
+    let runners: Vec<(iroh::EndpointId, String)> = match &step.target {
+        crate::plan::Target::Peer(name) => peers
+            .iter()
+            .filter(|peer| &peer.name == name)
+            .map(|peer| (peer.id, peer.name.clone()))
+            .collect(),
+        crate::plan::Target::Squad(squad) => s
+            .squads
+            .lock()
+            .unwrap()
+            .online(squad, &peers)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|peer| (peer.id, peer.name.clone()))
+            .collect(),
+        crate::plan::Target::Workiq => Vec::new(),
+    };
+    super::tasks::attachments_refusal(s, attached, &runners)
 }
 
 fn refused(e: anyhow::Error) -> ApiError {
@@ -273,6 +310,11 @@ pub(super) struct NewBody {
     /// the idea.
     #[serde(default)]
     images: Vec<NewImage>,
+    /// The documents, topics and links attached to the problem (#1840): read here before the
+    /// flow is made, kept with it, and given as its images are (see
+    /// [`crate::idea::Ideas::stage_attachments`]).
+    #[serde(default)]
+    attachments: crate::attachments::Attachments,
 }
 
 /// `POST /api/ideas`: a new flow. Its first plan starts now (a plan that can't start
@@ -365,6 +407,21 @@ pub(super) async fn create(
             return Err(super::images::refused(why));
         }
     }
+    // Its attachments, read here, and that the peers its first turns go to may have them now
+    // (#1840); each step's peer is checked again when the step is sent.
+    let attached = super::tasks::gather(&s, body.attachments).await?;
+    if !attached.is_empty() {
+        let text = checked.plan_text(0, false).map_err(refused)?;
+        let plan = crate::plan::Plan::parse(&text).map_err(refused)?;
+        if let Some(why) = plan
+            .steps
+            .iter()
+            .filter(|step| step.after.is_empty() && step.runs_model())
+            .find_map(|step| attachments_refusal(&s, &attached, step))
+        {
+            return Err(bad_request(why));
+        }
+    }
     let mut said = String::new();
     if new_repo {
         if !body.confirmed {
@@ -385,7 +442,7 @@ pub(super) async fn create(
         said = new_repository(&s, &checked, &repo).await.map_err(refused)?;
     }
     let flow = s.ideas.create(new).map_err(refused)?;
-    if let Err(e) = s.ideas.images().save(&flow.id, &images) {
+    if let Err(e) = s.ideas.images().save_with(&flow.id, &images, &attached) {
         let _ = s.ideas.remove(&flow.id);
         return Err(internal(format!("{e:#}")));
     }
