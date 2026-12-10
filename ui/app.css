@@ -423,7 +423,7 @@ textarea { resize: vertical; }
    and the button that makes the conversation fill the page. */
 .feed-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px 0; }
 .feed-bar #main-max { margin-right: auto; }
-.feed-bar:has(+ .feed[hidden]) .feed-filter { display: none; }
+.feed-bar:has(+ .chat-view #feed[hidden]) .feed-filter { display: none; }
 .feed-filter button { padding: 3px 10px; font-size: 12.5px; min-height: 24px; }
 .msg { display: flex; gap: 10px; max-width: 78%; margin: 4px 0; }
 .msg-body { min-width: 0; }
@@ -672,6 +672,70 @@ textarea { resize: vertical; }
   .develop-columns { flex-direction: column; }
   .develop-list { width: auto; max-height: 40%; padding: 10px 18px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
 }
+/* The chat's kept conversations (#1744), beside its feeds as Develop's sessions are beside its
+   conversation: a quarter of the room at most, above the feeds when their room is narrow. The
+   feeds and the list share the view's height, each scrolling in itself. */
+.chat-view { flex: 1; min-height: 0; display: flex; container-type: inline-size; }
+.chat-view[hidden] { display: none; }
+.chat-columns { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.chat-feeds { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.chat-feeds > .feed { min-height: 0; }
+/* In Chat, the message box leaves the list and the feeds 250 px of the conversation's height
+   with the bars above and under them (about 180 px of their own), keeping at least half of it
+   for itself: at 72%, Ask an agent's tall message box left them a strip of 121 px at
+   1024 × 768. Past that it scrolls in itself; resized by its border, it keeps the height it
+   was given. */
+.composer[data-mode="chat"] { max-height: clamp(50%, calc(100% - 250px), 72%); }
+.chat-list {
+  flex: none; width: clamp(180px, 24%, 280px); display: flex; flex-direction: column; gap: 8px; padding: 12px 10px 12px 18px;
+  border-inline-end: 1px solid var(--border); overflow-y: auto; overscroll-behavior: contain;
+}
+.chat-list[hidden], .chat-shelf[hidden] { display: none; }
+.chat-list p { margin: 0; }
+.chat-list h2 { margin: 0; font-size: 14px; }
+.chat-list h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
+.chat-list .chat-new { align-self: stretch; }
+.chat-search, .chat-rename { display: flex; flex-direction: column; gap: 4px; }
+.chat-search label, .chat-rename label { font-size: 13px; font-weight: 600; }
+.chat-search input, .chat-rename input {
+  width: 100%; font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px;
+}
+#chat-kept:empty, #chat-list-error:empty, #chat-found:empty, .chat-undo:empty, .chat-item .form-error:empty { display: none; }
+.chat-undo {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 8px; font-size: 13px;
+  background: var(--surface-2); border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.chat-undo .btn { flex: none; }
+.chat-conversations { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.chat-item {
+  display: flex; flex-direction: column; gap: 2px; padding: 4px 8px;
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+}
+.chat-item:hover { background: var(--surface-2); }
+.chat-item[data-open] { background: var(--accent-soft); border-color: var(--accent); }
+.chat-item-open {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 2px 0;
+  border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer;
+}
+.chat-item-title { font-weight: 600; overflow-wrap: anywhere; }
+.chat-item-meta, .chat-item-found { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.chat-item-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.chat-item-badges:empty { display: none; }
+.chat-item-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.chat-item-actions .btn.link { padding: 0; font-size: 12.5px; }
+.chat-item-actions .btn.link.danger { color: var(--danger); }
+.chat-rename-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+@container (max-width: 640px) {
+  .chat-columns { flex-direction: column; }
+  .chat-list { width: auto; max-height: 40%; padding: 10px 18px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+}
+/* Settings › Data and retention: how long chat conversations are kept. */
+.chat-retention { display: flex; flex-direction: column; gap: 8px; }
+.chat-retention-choice { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.chat-retention-choice legend { padding: 0; margin-bottom: 2px; font-size: 13px; font-weight: 600; }
+.chat-retention-choice .check { min-height: 24px; align-items: center; font-weight: 400; }
+#chat-retention-due:empty, #chat-retention-error:empty { display: none; }
 .develop-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .develop-field > label { font-size: 13px; font-weight: 600; }
 .develop-field select { max-width: 100%; text-overflow: ellipsis; }
@@ -1776,7 +1840,7 @@ dialog form > .dialog-footer {
   .toasts { top: 12px; bottom: auto; left: 12px; right: 12px; max-width: none; align-items: center; }
 }
 .toast { background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; box-shadow: var(--shadow-lg); font-size: 13px; animation: toast-in .18s ease-out; }
-.toast.error { background: var(--danger); color: #fff; }
+.toast.error { background: var(--danger); color: var(--on-danger); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
 
 /* A signed-out tab: the banner stays at the top while
@@ -1876,6 +1940,8 @@ dialog form > .dialog-footer {
   .main { position: static; height: auto; min-height: 75vh; }
   /* The feed scrolls in itself, so the composer stays on the first screen. */
   .main .feed { max-height: 50vh; }
+  /* So does the list of conversations above it: the page has no height to share here. */
+  .chat-list { max-height: 30vh; }
   .msg { max-width: 92%; }
   .composer-top, .task-opts { gap: 8px; }
   /* A shorter composer, so the conversation keeps the room: the conversation picker on one

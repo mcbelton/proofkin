@@ -15216,7 +15216,8 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
-/// for entries from before merges were flagged (tests/audit_panel.test.cjs, run in node).
+/// for entries from before merges were flagged; a chat conversation's line says what became
+/// of it in the agent's words, not as a peer's task (tests/audit_panel.test.cjs, run in node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
@@ -18531,6 +18532,14 @@ fn the_page_draws_no_text_under_12_px() {
 #[test]
 fn a_plan_cards_step_and_peer_names_stay_whole_and_are_never_cut_off() {
     ux_screens_cases("names");
+}
+
+/// A toast, and an error's, meets WCAG AA contrast in the light and dark themes, chosen or by
+/// the system: an error's is the theme's color on its red, never white on the dark theme's
+/// light red (2.76:1), as the UX check found it on the conversation (#1744).
+#[test]
+fn toasts_meet_wcag_aa_contrast_in_light_and_dark() {
+    ux_screens_cases("toasts");
 }
 
 /// Runs one section of tests/start_steps.test.cjs in node: Get started's steps 3 and 4 as the
@@ -22166,6 +22175,31 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
     peer.agent.shutdown().await;
 }
 
+/// The chat lists its kept conversations beside it (#1744), as Develop lists its lead sessions:
+/// each Ask an agent conversation and each private chat, the pinned first, then the latest
+/// active, with its title, who answers and its last activity. Opening one shows all of it as
+/// the agent keeps it, after a reload too (one an answer is coming in comes back running), and
+/// goes on in it; New conversation starts another, the last kept in the list. Rename in place,
+/// pin, archive and restore (an archived one opens read only), delete with an undo, and a
+/// search over titles and messages, archived ones too. In a conversation holding Microsoft 365
+/// content, the line under the box says why a peer gets only the question. The retention, off
+/// by default, is on Settings › Data and retention: it says what it deletes before it is saved,
+/// asks first when it deletes now, and one Undo brings those back
+/// (tests/chat_conversations.test.cjs, run in node).
+#[test]
+fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_conversations.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat conversation list tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,
@@ -22283,6 +22317,514 @@ async fn stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns() {
     let after = task_when(owner.port, &owner.token, &id, |_| true).await;
     assert_eq!(after["status"], "cancelled");
     owner.agent.shutdown().await;
+}
+
+/// [`ui_of`]'s web UI, as a page to call.
+async fn page_of(home: &std::path::Path, name: &str) -> ChatPage {
+    let (agent, port, token) = ui_of(home, name).await;
+    ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    }
+}
+
+/// How many messages a kept conversation, as the web UI shows it, has.
+fn messages_of(conversation: &Value) -> usize {
+    conversation["messages"].as_array().map_or(0, Vec::len)
+}
+
+/// Kept conversation `id` as `page` shows it, once `settled` holds for it.
+async fn conversation_when(page: &ChatPage, id: &str, settled: impl Fn(&Value) -> bool) -> Value {
+    let path = format!("/api/chat/conversations/{id}");
+    tokio::time::timeout(wait(), async {
+        loop {
+            let shown = page.call("GET", &path, None).await;
+            assert_eq!(shown.status, 200, "{}", shown.body);
+            let shown = shown.json();
+            if settled(&shown) {
+                return shown;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("conversation {id} never got there"))
+}
+
+/// Asks model responder `target` `prompt` on `page`, going on in kept conversation
+/// `going_on` unless none: the task it started, and the id of the conversation keeping it.
+async fn ask_in(
+    page: &ChatPage,
+    target: &str,
+    prompt: &str,
+    going_on: Option<&str>,
+) -> (Value, String) {
+    let body = json!({
+        "target": target, "provider": "copilot", "prompt": prompt, "conversation": going_on,
+    });
+    let reply = page.call("POST", "/api/chat/ask", Some(body)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = reply.json();
+    let conversation = reply["conversation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no conversation keeps it: {reply}"))
+        .to_owned();
+    (reply, conversation)
+}
+
+/// A conversation is kept in the owner's profile: after the agent restarts it is listed with
+/// its title, who answers and when it was last active, and read whole, saying how the
+/// question the agent stopped before answering ended; asked in again, it goes on from there.
+#[tokio::test]
+async fn a_conversation_survives_a_restart_and_goes_on() {
+    let home = tempfile::tempdir().unwrap();
+    let kept = Profile::open_in(home.path(), "keeper")
+        .unwrap()
+        .tasks_path();
+    let page = page_of(home.path(), "keeper").await;
+    let first = "Why does the parser fail on tabs?";
+    let (asked, id) = ask_in(&page, "local", first, None).await;
+    let done = task_when(page.port, &page.token, &asked["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    conversation_when(&page, &id, |c| messages_of(c) == 2).await;
+    // Echo never answers "hang": the agent stops while it runs.
+    let (hung, going_on) = ask_in(&page, "local", "hang", Some(&id)).await;
+    assert_eq!(going_on, id);
+    wait_kept(
+        &kept,
+        &format!("{}:done {}:running", asked["id"], hung["id"]),
+    )
+    .await;
+    page.agent.shutdown().await;
+    // Two agents of one profile never run at once: let this one's last save land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let page = page_of(home.path(), "keeper").await;
+    let shown = conversation_when(&page, &id, |c| messages_of(c) == 4).await;
+    let said: Vec<_> = shown["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        said[..3],
+        [
+            ("owner", first),
+            ("answer", "echo: Why does the parser fail on tabs?"),
+            ("owner", "hang"),
+        ]
+    );
+    // It stopped with the agent: as the ask said then (failed, the agent went offline), or as
+    // its task says after the restart (cancelled).
+    let stopped = &shown["messages"][3];
+    assert_eq!(stopped["role"], "answer", "{stopped}");
+    assert!(
+        matches!(stopped["ended"].as_str(), Some("cancelled" | "failed")),
+        "{stopped}"
+    );
+    let listed = page.call("GET", "/api/chat/conversations", None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(listed.headers.contains("cache-control: no-store"));
+    let listed = listed.json();
+    assert_eq!(
+        listed["conversations"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    let summary = &listed["conversations"][0];
+    assert_eq!(summary["id"], id);
+    assert_eq!(
+        (&summary["title"], &summary["named_by"]),
+        (&json!(first), &json!("answer"))
+    );
+    assert_eq!(summary["with"]["kind"], "ask");
+    assert_eq!(summary["with"]["target"], "local");
+    assert_eq!(summary["messages"], 4);
+    assert_eq!(summary["last_activity_ms"], shown["last_activity_ms"]);
+
+    let next = "And on spaces?";
+    let (asked, going_on) = ask_in(&page, "local", next, Some(&id)).await;
+    assert_eq!(going_on, id);
+    assert!(asked["id"].as_u64() > hung["id"].as_u64(), "ids go on");
+    let done = task_when(page.port, &page.token, &asked["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let shown = conversation_when(&page, &id, |c| messages_of(c) == 6).await;
+    assert_eq!(shown["messages"][4]["text"], next);
+    assert_eq!(shown["messages"][5]["text"], "echo: And on spaces?");
+    assert_eq!(shown["title"], first, "titled after its first answer only");
+    page.agent.shutdown().await;
+}
+
+/// A conversation holding Microsoft 365 content stays on its owner's agent: asked in it, a
+/// peer's agent gets the question alone, the conversation is titled here without asking any
+/// model or peer, and the peer keeps, lists, reads and finds none of it.
+#[tokio::test]
+async fn a_work_iq_conversation_never_reaches_a_peer() {
+    let home = tempfile::tempdir().unwrap();
+    let (bin, cli_state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (owner_key, peer_key) = (SecretKey::generate(), SecretKey::generate());
+    let here = Arc::new(ChatResponder::default());
+    let there = Arc::new(ChatResponder::default());
+    let owner = model_chat_page(
+        home.path(),
+        "owner",
+        owner_key.clone(),
+        ("teammate", peer_key.public()),
+        here.clone(),
+    )
+    .await;
+    let peer = model_chat_page(
+        home.path(),
+        "teammate",
+        peer_key,
+        ("owner", owner_key.public()),
+        there.clone(),
+    )
+    .await;
+    connect_chat(&owner, &peer).await;
+    let mut profile = Profile::open_in(home.path(), "owner").unwrap();
+    sign_in_to_fake_workiq(
+        &mut profile,
+        fake_workiq_cli_at(bin.path(), cli_state.path(), "chat"),
+    );
+
+    let asked = "What changed in the launch plan?";
+    let body = json!({ "target": "workiq", "prompt": asked });
+    let reply = owner.call("POST", "/api/chat/ask", Some(body)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = reply.json();
+    let id = reply["conversation"].as_str().unwrap().to_owned();
+    let answered = task_when(owner.port, &owner.token, &reply["id"], ended).await;
+    assert_eq!(answered["status"], "done", "{answered}");
+    let kept = conversation_when(&owner, &id, |c| messages_of(c) == 2).await;
+    assert_eq!(kept["m365"], true, "{kept}");
+    let answer = kept["messages"][1]["text"].as_str().unwrap();
+    assert!(answer.contains("The launch moved to May."), "{answer}");
+    assert!(
+        !answer.contains("ghp_"),
+        "kept with its secrets redacted: {answer}"
+    );
+
+    // The owner asks the peer's agent in it: the peer gets the question alone.
+    let question = "Who reviews it next?";
+    let (task, going_on) = ask_in(&owner, &peer.id(), question, Some(&id)).await;
+    assert_eq!(going_on, id);
+    let done = task_when(owner.port, &owner.token, &task["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let kept = conversation_when(&owner, &id, |c| messages_of(c) == 4).await;
+    // Kept as its task shows it: the peer's answer, signed with the model that gave it.
+    let output = done["output"].as_str().unwrap().trim();
+    assert!(output.starts_with("answer"), "{output}");
+    assert_eq!(kept["messages"][3]["text"], output);
+    assert_eq!(kept["with"]["target"], peer.id());
+    assert_eq!(
+        (&kept["title"], &kept["named_by"]),
+        (&json!(asked), &json!("answer"))
+    );
+    assert_eq!(kept["m365"], true, "{kept}");
+    let calls = there.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].prompt, question);
+    let sent = format!("{calls:?}");
+    for said in [asked, "moved to May", "Launch plan"] {
+        assert!(!sent.contains(said), "the peer got {said:?}: {sent}");
+    }
+    // Titled here: no model, the owner's or the peer's, was asked to name it.
+    assert!(here.calls.lock().unwrap().is_empty());
+
+    // The peer keeps none of it, and its own web UI lists, reads and finds nothing of it.
+    let theirs = Profile::open_in(home.path(), "teammate").unwrap().dir;
+    assert!(!theirs.join("chats").exists(), "{}", theirs.display());
+    let listed = peer.call("GET", "/api/chat/conversations", None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.json()["conversations"], json!([]));
+    let found = peer.call("GET", "/api/chat/search?q=launch", None).await;
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert_eq!(found.json()["found"], json!([]));
+    let read = peer
+        .call("GET", &format!("/api/chat/conversations/{id}"), None)
+        .await;
+    assert_eq!(read.status, 404, "{}", read.body);
+    let state = peer.call("GET", "/api/state", None).await.body;
+    assert!(
+        !state.contains("moved to May") && !state.contains(asked),
+        "{state}"
+    );
+    owner.agent.shutdown().await;
+    peer.agent.shutdown().await;
+}
+
+/// Only the owner's own web UI session lists, reads, searches or changes their kept
+/// conversations: a request without its token, or with the token of an agent connected over
+/// MCP or A2A, gets none of it and changes nothing, and a peer's own web UI knows none of
+/// them.
+#[tokio::test]
+async fn a_peer_cannot_list_read_or_search_the_owners_conversations() {
+    let home = tempfile::tempdir().unwrap();
+    let (owner_key, peer_key) = (SecretKey::generate(), SecretKey::generate());
+    let owner = model_chat_page(
+        home.path(),
+        "owner",
+        owner_key.clone(),
+        ("teammate", peer_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let peer = model_chat_page(
+        home.path(),
+        "teammate",
+        peer_key,
+        ("owner", owner_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    connect_chat(&owner, &peer).await;
+    let text = "Summarize the Osprey merger memo";
+    let (task, id) = ask_in(&owner, "local", text, None).await;
+    let done = task_when(owner.port, &owner.token, &task["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    conversation_when(&owner, &id, |c| messages_of(c) == 2).await;
+
+    let integration = owner.call("POST", "/api/connect", None).await;
+    assert_eq!(integration.status, 200, "{}", integration.body);
+    let integration = integration.json()["token"].as_str().unwrap().to_owned();
+    let one = format!("/api/chat/conversations/{id}");
+    let routes = [
+        ("GET", "/api/chat/conversations".to_owned(), None),
+        ("GET", one.clone(), None),
+        ("GET", "/api/chat/archive".to_owned(), None),
+        ("GET", "/api/chat/search?q=osprey".to_owned(), None),
+        ("GET", "/api/chat/settings".to_owned(), None),
+        ("GET", format!("{one}/messages/0/images/0"), None),
+        (
+            "POST",
+            format!("{one}/title"),
+            Some(json!({ "title": "Taken" })),
+        ),
+        (
+            "POST",
+            format!("{one}/pin"),
+            Some(json!({ "pinned": true })),
+        ),
+        (
+            "POST",
+            format!("{one}/archive"),
+            Some(json!({ "archived": true })),
+        ),
+        (
+            "POST",
+            "/api/chat/settings".to_owned(),
+            Some(json!({ "retention_days": 1 })),
+        ),
+        ("DELETE", one.clone(), None),
+        ("POST", format!("{one}/undelete"), None),
+    ];
+    for token in [None, Some(integration.as_str())] {
+        for (method, path, body) in &routes {
+            let body = body.as_ref().map(Value::to_string);
+            let denied = request(
+                owner.port,
+                method,
+                path,
+                &owner.host,
+                token,
+                body.as_deref(),
+            )
+            .await;
+            assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+            assert!(
+                !denied.body.contains("Osprey"),
+                "{method} {path}: {}",
+                denied.body
+            );
+        }
+    }
+    let kept = conversation_when(&owner, &id, |_| true).await;
+    assert_eq!(kept["title"], text);
+    assert!(
+        kept["pinned"].is_null() && kept["archived_ms"].is_null(),
+        "{kept}"
+    );
+    let settings = owner.call("GET", "/api/chat/settings", None).await.json();
+    assert!(
+        settings["settings"]["retention_days"].is_null(),
+        "{settings}"
+    );
+
+    // A peer's own web UI knows none of the owner's conversations.
+    for path in ["/api/chat/conversations", "/api/chat/archive"] {
+        let listed = peer.call("GET", path, None).await;
+        assert_eq!(listed.status, 200, "{path}: {}", listed.body);
+        assert_eq!(listed.json()["conversations"], json!([]), "{path}");
+    }
+    let found = peer.call("GET", "/api/chat/search?q=osprey", None).await;
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert_eq!(found.json()["found"], json!([]));
+    let read = peer.call("GET", &one, None).await;
+    assert_eq!(read.status, 404, "{}", read.body);
+    let state = peer.call("GET", "/api/state", None).await.body;
+    assert!(!state.contains("Osprey"), "{state}");
+    owner.agent.shutdown().await;
+    peer.agent.shutdown().await;
+}
+
+/// A question the agent stopped before answering says, once the agent starts again, how it
+/// ended, as of when it was cut off: the agent starting isn't activity, so its conversation
+/// keeps its last activity and its place in the list, the latest active first.
+#[tokio::test]
+async fn a_question_cut_off_by_a_restart_ends_without_making_its_conversation_active() {
+    use proofkin::chats::{Conversations, Message, With};
+    let home = tempfile::tempdir().unwrap();
+    let store = Conversations::of(&Profile::open_in(home.path(), "keeper").unwrap());
+    let with = || With::Ask {
+        target: "local".to_owned(),
+        name: "this agent".to_owned(),
+    };
+    let ask = |question: &str, task: u64, at: u64| {
+        let (conversation, _) = store.start(with(), at, |_| false).unwrap();
+        let question = Message::question(question, task, at);
+        store
+            .ask(&conversation.id, with(), question, &[])
+            .unwrap()
+            .unwrap();
+        conversation.id
+    };
+    let hour = 60 * 60 * 1000;
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    // Asked two hours ago as task 7, which the agent stopped before answering and keeps no
+    // more; then another question, answered an hour ago.
+    let cut = ask("Why does the build fail?", 7, now - 2 * hour);
+    let answered = ask("Which tests are slow?", 8, now - hour);
+    let answer = Message::answer("local", "The UI ones.", 8, now - hour + 1);
+    store.answered(&answered, answer).unwrap().unwrap();
+
+    let page = page_of(home.path(), "keeper").await;
+    let ended = conversation_when(&page, &cut, |c| messages_of(c) == 2).await;
+    assert_eq!(ended["messages"][1]["ended"], "cancelled", "{ended}");
+    assert_eq!(ended["last_activity_ms"], now - 2 * hour, "{ended}");
+    let listed = page
+        .call("GET", "/api/chat/conversations", None)
+        .await
+        .json();
+    let order: Vec<_> = listed["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, [answered.as_str(), cut.as_str()], "{listed}");
+    page.agent.shutdown().await;
+}
+
+/// Whether a page is opened again or not, the agent removes a deleted conversation from the
+/// disk, with the images sent with it, once its undo time ends, and when it starts it removes
+/// at once those whose time ended while it was stopped. The owner's retention runs when they
+/// save it and when the agent starts: it deletes the conversations untouched for its days,
+/// each with an audit line saying the retention did, and they can still be brought back.
+#[tokio::test]
+async fn deleted_conversations_leave_the_disk_and_the_retention_runs_with_no_page_opened() {
+    use std::collections::BTreeSet;
+
+    use proofkin::audit::{AuditRecord, ConversationEvent, ConversationWhy};
+    use proofkin::chats::{Conversations, Message, UNDO_MS, With};
+
+    async fn gone(path: &std::path::Path) {
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "{} is still on the disk", path.display());
+    }
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "keeper").unwrap();
+    let store = Conversations::of(&profile);
+    let now = || u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let days = |n: u64| n * 24 * 60 * 60 * 1000;
+    let with = || With::Ask {
+        target: "local".to_owned(),
+        name: "this agent".to_owned(),
+    };
+    // A conversation whose question, sent with an image, was answered at `at`.
+    let asked = |at: u64| {
+        let (conversation, _) = store.start(with(), at, |_| false).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(64, 7);
+        let image = proofkin::images::NewImage::new("screen.png", png);
+        let question = Message::question("What is on this screen?", 1, at);
+        store
+            .ask(&conversation.id, with(), question, &[image])
+            .unwrap()
+            .unwrap();
+        let answer = Message::answer("local", "A chart.", 1, at);
+        store.answered(&conversation.id, answer).unwrap().unwrap();
+        conversation.id
+    };
+    let chats = profile.dir.join("chats");
+    let trashed = |id: &str| chats.join("deleted").join(format!("{id}.json"));
+    let images = |id: &str| store.images(id).unwrap().dir().to_owned();
+
+    let page = page_of(home.path(), "keeper").await;
+    let (soon, later) = (asked(now()), asked(now()));
+    // Deleted almost the undo time ago: its time ends two seconds from now.
+    assert!(store.delete(&soon, now() + 2_000 - UNDO_MS).unwrap());
+    // The owner deletes another, and opens nothing after it.
+    let path = format!("/api/chat/conversations/{later}");
+    let removed = page.call("DELETE", &path, None).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert!(trashed(&soon).exists(), "its undo time hasn't ended yet");
+    gone(&trashed(&soon)).await;
+    assert!(!images(&soon).exists(), "its images went with it");
+    assert!(trashed(&later).exists() && images(&later).exists());
+
+    // Saved, the retention deletes at once the conversations untouched for its days.
+    let old = asked(now() - days(3));
+    let body = json!({ "retention_days": 2 });
+    let saved = page.call("POST", "/api/chat/settings", Some(body)).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json()["deleted"], json!([old]));
+    page.agent.shutdown().await;
+    // Two agents of one profile never run at once: let this one's last save land.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // While the agent is stopped, one deletion's undo time ends, and a conversation is left
+    // untouched past the retention's days.
+    let ended = asked(now());
+    assert!(store.delete(&ended, now() - UNDO_MS - 1_000).unwrap());
+    let stale = asked(now() - days(3));
+    let page = page_of(home.path(), "keeper").await;
+    gone(&trashed(&ended)).await;
+    assert!(!images(&ended).exists(), "its images went with it");
+    gone(&chats.join(format!("{stale}.json"))).await;
+    for id in [&later, &old, &stale] {
+        assert!(trashed(id).exists(), "{id} can still be brought back");
+    }
+    let audited: Vec<_> = AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::Conversation(c) => Some((c.conversation, c.why, c.id)),
+            _ => None,
+        })
+        .collect();
+    let ids = |of: &dyn Fn(ConversationEvent, Option<ConversationWhy>) -> bool| {
+        audited
+            .iter()
+            .filter(|(event, why, _)| of(*event, *why))
+            .map(|(.., id)| id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let by_retention = ids(&|event, why| {
+        event == ConversationEvent::Deleted && why == Some(ConversationWhy::Retention)
+    });
+    assert_eq!(by_retention, BTreeSet::from([old, stale]), "{audited:?}");
+    let purged = ids(&|event, _| event == ConversationEvent::Purged);
+    assert_eq!(purged, BTreeSet::from([soon, ended]), "{audited:?}");
+    page.agent.shutdown().await;
 }
 
 /// A `@workiq` step run from the web UI reads as answered by Microsoft 365 Copilot (or the

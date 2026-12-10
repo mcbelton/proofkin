@@ -3,7 +3,9 @@
 // running plan's card (planNode in ui/app/) in a small fake page and applies ui/app.css's rules
 // to it: each step's and peer's name (draft-login-form, builder-one:app) sits whole in one
 // text, in an element that doesn't wrap, never cut off with an ellipsis, in its chips, its
-// steps' titles, what they wait for and their progress. tests/ui.rs runs this with node.
+// steps' titles, what they wait for and their progress. `toasts` applies ui/app.css's rules to a
+// toast and an error's: each meets WCAG AA contrast in the light and dark themes. tests/ui.rs
+// runs this with node.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { loadApp, statement } = require("./app-loader.cjs");
@@ -140,7 +142,43 @@ function names() {
   }
 }
 
+// A toast, and an error's, as ui/app.css draws them in the light and dark themes (chosen, or
+// by the system before app.js runs): each meets WCAG AA's 4.5:1 at its 13 px. An error's was
+// white on the dark theme's red, 2.76:1, which the UX check found on the conversation.
+function toasts() {
+  const tokens = (selector) => Object.assign({}, ...rules.filter(([s]) => s === selector).map(([, d]) => d));
+  const light = tokens(":root");
+  const themes = {
+    light,
+    dark: { ...light, ...tokens(':root[data-theme="dark"]') },
+    "dark by the system": { ...light, ...tokens(":root:not([data-theme])") },
+  };
+  const luminance = (value, theme) => {
+    let v = value;
+    for (let i = 0; i < 5 && v?.startsWith("var("); i += 1) v = theme[v.slice(4, -1)];
+    assert.match(v ?? "", /^#(?:[0-9a-f]{3}){1,2}$/i, `${value} is a color`);
+    const hex = v.length === 4 ? [...v.slice(1)].map((c) => c + c).join("") : v.slice(1);
+    return hex.match(/../g).map((c) => parseInt(c, 16) / 255)
+      .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+      .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+  };
+  const box = new Node("div");
+  box.className = "toasts";
+  for (const kind of ["", "error"]) {
+    const toast = new Node("div");
+    toast.className = `toast ${kind}`.trim();
+    box.append(toast);
+    const { color, background } = style(toast);
+    for (const [name, theme] of Object.entries(themes)) {
+      const [a, b] = [luminance(color, theme), luminance(background, theme)];
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(ratio >= 4.5, `${name}: ${kind ? "an error's toast" : "a toast"} is ${color} on ${background}: ${ratio.toFixed(2)}:1, under 4.5:1`);
+    }
+  }
+}
+
 if (section === "text") textSizes();
 else if (section === "names") names();
-else assert.fail(`say which section to run: text, names (not ${section})`);
+else if (section === "toasts") toasts();
+else assert.fail(`say which section to run: text, names, toasts (not ${section})`);
 console.log(`ok: ${section}`);

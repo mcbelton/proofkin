@@ -43,6 +43,7 @@ use crate::workiq::notice::Notifier;
 
 mod capacity;
 mod chat;
+mod chats;
 mod checks;
 mod connect;
 mod decisions;
@@ -608,8 +609,10 @@ struct Shared {
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
     private_chat: Mutex<chat::History>,
-    /// Owned by a running Microsoft 365 ask until it ends, so asks don't race the history.
-    workiq_chat: Arc<tokio::sync::Mutex<chat::WorkIqConversations>>,
+    /// Held by a running Microsoft 365 ask until it ends, so asks don't race a conversation.
+    workiq_chat: Arc<tokio::sync::Mutex<()>>,
+    /// The owner's kept chat conversations' answers coming (see [`chats`]).
+    chats: chats::Chats,
     tasks: Mutex<Vec<TaskView>>,
     /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, TaskControl>>,
@@ -1512,6 +1515,7 @@ async fn start_inner(
         next_feed_id: AtomicU64::new(1),
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
+        chats: chats::Chats::default(),
         tasks: Mutex::new(tasks),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -1572,6 +1576,7 @@ async fn start_inner(
     develop::follow::resume(&shared);
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
+    chats::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
     keep_clones_current(&shared);
@@ -1651,9 +1656,7 @@ async fn start_inner(
                 Event::Chat { from, text, peer } => pump.push_feed(json!({
                     "kind": "chat", "from": from, "from_id": peer.to_string(), "text": text, "self": false,
                 })),
-                Event::PrivateChat(message) => {
-                    pump.private_chat.lock().unwrap().push(message);
-                }
+                Event::PrivateChat(message) => chat::received(&pump, message),
                 Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::PeerShares { .. } => {
                     pump.broadcast_peers()
                 }
@@ -1875,6 +1878,32 @@ async fn start_inner(
         .route("/api/chat/context-preview", post(chat::context_preview))
         .route("/api/private-chat", get(chat::history).post(chat::private))
         .route("/api/private-chat/events", get(chat::events))
+        // The owner's kept chat conversations (#1744): never a peer's to list, read or search.
+        .route("/api/chat/conversations", get(chats::list))
+        .route(
+            "/api/chat/conversations/{id}",
+            get(chats::get).delete(chats::delete),
+        )
+        .route(
+            "/api/chat/conversations/{id}/undelete",
+            post(chats::undelete),
+        )
+        .route("/api/chat/conversations/{id}/title", post(chats::rename))
+        .route("/api/chat/conversations/{id}/pin", post(chats::pin))
+        .route(
+            "/api/chat/conversations/{id}/archive",
+            post(chats::set_archived),
+        )
+        .route(
+            "/api/chat/conversations/{id}/messages/{message}/images/{at}",
+            get(chats::image),
+        )
+        .route("/api/chat/archive", get(chats::list_archived))
+        .route("/api/chat/search", get(chats::search))
+        .route(
+            "/api/chat/settings",
+            get(chats::settings).post(chats::set_settings),
+        )
         .route(
             "/api/tasks",
             post(create_task).layer(message_limit()).delete(clear_tasks),

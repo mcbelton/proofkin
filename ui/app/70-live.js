@@ -69,10 +69,11 @@ async function loadState() {
   if (typeof startRender === "function") startRender();
   renderFeed();
   renderTasks();
-  syncWorkiqTurns();
+  syncAskTurns();
   renderApprovals();
   releaseHeldEvents(s.seq);
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+    loadChats(), loadChatSettings(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadDevelop === "function" ? loadDevelop() : null,
@@ -224,7 +225,7 @@ function applyEvent(msg) {
   else if (msg.type === "tasks") {
     state.tasks = msg.tasks;
     renderTasks();
-    syncWorkiqTurns();
+    syncAskTurns();
   }
   else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
   else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
@@ -255,6 +256,7 @@ function applyEvent(msg) {
   else if (msg.type === "invites") loadInvites();
   else if (msg.type === "factory") onFactoryEvent(msg);
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
+  else if (msg.type === "chats") onChatsEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
   else if (msg.type === "repo-connect" && typeof onRepoConnectProgress === "function") onRepoConnectProgress(msg);
@@ -382,13 +384,10 @@ function init() {
     if (!authLost && state.mode === "chat" && chat.active === "ask") renderChatAsk();
   });
   $("#chat-conversation").addEventListener("change", (change) => chooseChat(change.target.value));
-  $("#chat-new-ask").addEventListener("click", newWorkiqConversation);
   for (const id of ["chat-responder", "chat-model", "chat-effort", "chat-lookup"]) {
     $("#" + id).addEventListener("change", () => {
-      if (id === "chat-responder") {
-        showChatContext();
-        resetWorkiqConversation();
-      }
+      // Another responder goes on in the same conversation: it gets the question alone.
+      if (id === "chat-responder") showChatContext();
       $("#chat-error").textContent = "";
       updateChatAudience();
     });
@@ -661,6 +660,7 @@ function init() {
     "#standin-answer-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog"]) guardDialog($(id));
   initDevelop();
+  initChatList();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();

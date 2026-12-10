@@ -1,5 +1,5 @@
 {
-  "$comment": "The UX check's stand-in peers (src/test_peers.rs, PROOFKIN_TEST_PEERS): coding peers with their folders, checks and machine readings, an offline coding peer, and two Microsoft 365 digital workers. Made-up names and numbers.",
+  "$comment": "The UX check's stand-in peers (src/test_peers.rs, PROOFKIN_TEST_PEERS): coding peers with their folders, checks and machine readings (builder-one also answers chat questions, which it never finishes, and builder-two and review-bot-3 take private messages), an offline coding peer, and two Microsoft 365 digital workers. Made-up names and numbers.",
   "peers": [
     {
       "name": "builder-one",
@@ -10,9 +10,11 @@
         "role": "Builds and tests the web app",
         "lead_turns": true,
         "check_runs": true,
+        "chat_context": true,
         "shares": [
           { "name": "app", "access": "full", "repo": "acme/app", "checks": ["test", "lint", "e2e"],
-            "worktrees": true, "pull_requests": true }
+            "worktrees": true, "pull_requests": true },
+          { "name": "data", "access": "read-only" }
         ]
       },
       "messages": [
@@ -49,6 +51,7 @@
         "owner": "boss",
         "role": "Builds the API and writes release notes",
         "check_runs": true,
+        "private_chat": true,
         "shares": [
           { "name": "web", "access": "full", "repo": "acme/web", "checks": ["test", "build"],
             "worktrees": true, "pull_requests": true },
@@ -75,6 +78,7 @@
       "trust": { "github": "carol-reviews" },
       "hello": {
         "capabilities": ["copilot"],
+        "private_chat": true,
         "shares": [
           { "name": "app", "access": "read-only", "repo": "acme/app", "checks": ["test"], "worktrees": true }
         ]

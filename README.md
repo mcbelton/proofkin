@@ -8026,6 +8026,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   shows exactly who can see the message before you send it. To reply, pick the private
   conversation; a reply goes to the same members, not everyone online now.
 
+  **Conversations**, beside the feed, lists every **Ask an agent** conversation and private
+  chat, pinned ones first, then the latest active, kept in your profile as lead sessions are:
+  open one to read all of it and go on, after a reload or a restart too. **New conversation**
+  starts another. From the list you can rename, pin, search, archive and delete them (see
+  [Chat conversations](#chat-conversations)).
+
   Messages, yours and peers', public and private, show as Markdown (bold, *italics*, code,
   [links](https://...), lists, tables, code blocks; the line breaks you typed stay; HTML in
   a message stays text). In
@@ -8046,9 +8052,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   connected to you, on your allowlist, and able to use private chat. A missing or older
   recipient blocks the send rather than changing the audience. A queued send is not a
   delivery receipt. Private messages are text only (up to 8,000 UTF-8 bytes and 64 recipients);
-  only the local UI owner can read that agent's latest 200 private messages. They never enter
-  the activity feed, a model, or Proofkin's task history or logs. Restarting clears history;
-  removing a peer in the web UI or with `proofkin peers remove` stops sending and receiving
+  only the local UI owner can read them. Each private chat is kept as a
+  [conversation](#chat-conversations) in that agent's profile, so it comes back after a
+  restart. They never enter the activity feed, a model, or Proofkin's task history or logs.
+  Removing a peer in the web UI or with `proofkin peers remove` stops sending and receiving
   chat with that peer without restarting, but does not erase copies it already received.
   The removed peer also stops being offered to answer questions and stops being asked for
   context at once.
@@ -8062,7 +8069,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   to the chosen model provider, in an empty workspace without peer memory or built-in tools.
   A Copilot question's model gets its own short instructions instead of the CLI's: it is
   told it has no tools unless it can use Work IQ, and is told nothing about the responder's machine.
-  Its reply is kept under **Tasks**, not in a chat feed. For a failed question, the
+  Its reply shows in the conversation and is kept there and under **Tasks**, never in the
+  activity feed. For a failed question, the
   responder's audit log records a fixed reason, not the provider's error text.
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
   A model provider configured there, such as Azure OpenAI, does not apply to questions.
@@ -8082,9 +8090,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   was stopped and the conversation keeps its earlier turns. An answer may take up to three
   minutes and the question is never sent twice; past that the turn says Microsoft 365 took
   too long and offers **Try again**. The answer and its citations then replace the status
-  and are kept in **Tasks**. Follow-ups include recent questions and answers for that responder (up to six
-  turns, within a size limit). Choose **New conversation** to ask without earlier turns;
-  the earlier answers stay under **Tasks**. Changing responders also starts fresh.
+  and are kept in the conversation and in **Tasks**. A follow-up in the same conversation
+  gives Work IQ that responder's latest turns there as context: at most 6, within 16,000
+  characters, after a reload or a restart too, while you can read all of it.
+  **New conversation** asks without earlier turns, and the conversation you leave stays in
+  the list. Choosing another responder goes on in the same conversation: a Work IQ responder
+  gets only the turns it answered there, and a model responder only your question.
   Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
   model, a peer, the shared-notes lookup or the activity feed. If you ask from a digital
   worker that you allowed to use Work IQ, it uses your account, not the worker's.
@@ -8547,6 +8558,132 @@ GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
 
+### Chat conversations
+
+Every conversation in **Chat** is kept, as [lead sessions](#develop-lead-sessions) are
+([#1744](https://github.com/mcbelton/proofkin/issues/1744)): each **Ask an agent**
+conversation, whoever answers it (this agent, a peer's agent, Microsoft 365 Copilot or one of
+your organization's Work IQ agents), and each private chat with peers. The activity feed
+(**All Peers**) isn't one of them.
+
+- **Where they are kept**: in the profile's `chats` folder, one file per conversation,
+  readable only by the profile's user (0600, in a 0700 folder on Unix) and written
+  atomically under the folder's lock, as lead sessions are. Secrets are redacted before a
+  conversation is written. It keeps each question with its answer (with the model that gave
+  it, or Microsoft 365's citations) or why none came, and each private message with who
+  wrote it and when. The [images](#images-in-a-message) sent with a question are kept beside
+  it, owner-only, in `chats/images/<conversation>`.
+- **The list**: **Conversations**, beside the feed (above it when the window is narrow),
+  with **New conversation** at the top. Pinned conversations come first, then the latest
+  active. Each shows its title, who answers ("With this agent", "With Microsoft 365 Copilot
+  (Work IQ)", "Private with bob") and when it was last active, and whether it is
+  **Pinned**, **Archived** or **Answering** (an answer is coming in it), or holds
+  **Microsoft 365** content.
+- **Titles**: until its first answer, a conversation is titled by your first message, cut
+  short. Its first answer titles it on this agent, without asking any model or peer: the
+  first line of your question (of the answer, when the question has fewer than three words),
+  cut at a word to at most 60 characters. A private chat is titled by the first reply from
+  someone else. A title you gave it is kept.
+- **Opening one** shows all of it, after a reload or a restart of the agent too, and what you
+  send next goes on in it. An Ask an agent conversation asks the responder that answered it
+  last when that one can answer now; otherwise the line under the box says so, and you
+  choose another. A question the agent stopped before it was answered says how it ended
+  (cancelled or failed). The agent starting again isn't activity: that conversation keeps
+  its place in the list, and the retention still counts from its last activity. After a
+  reload, **Ask an agent** shows the conversation whose answer is still coming, with its
+  question running. **New conversation** starts another Ask an agent conversation with your
+  next question; the one you were in stays in the list. A private message goes on in the
+  latest conversation with the same members.
+
+What you can do with them:
+
+- **Rename** edits the title in place: **Save title** (or Enter) saves it, **Cancel** (or
+  Escape) leaves it. A title is one line of at most 80 characters; one the agent refuses says
+  why under it, keeping what you typed.
+- **Pin** keeps a conversation at the top: it is never archived to make room, nor deleted by
+  the retention. **Unpin** undoes it.
+- **Search conversations** finds the conversations, archived ones too, whose title or
+  messages have the words you type, whatever their case, once you pause typing (or press
+  Enter): each says whether its title has them and how many of its messages do, with the
+  latest one's words around them. Clear the box to see the list again.
+- **Archive** moves a conversation to the archive, not while an answer is coming in it.
+  **Show archived conversations** lists them. An archived conversation can be read, renamed,
+  found and deleted; to ask or write in it, **Restore** it. A new private message with the
+  same members, yours or theirs, brings an archived private chat back.
+- **Delete** removes a conversation at once, with an **Undo** above the list for ten
+  minutes. Deleting one whose answer is coming asks first, and stops that question. Its
+  tasks stay under **Tasks**. After ten minutes it is purged: removed from the disk with its
+  images, whether you open the page again or not (as soon as the agent starts, if its ten
+  minutes ended while the agent was stopped).
+
+**How many are kept**: the list says it. An agent keeps 50 conversations at hand. Starting
+one more archives the least recently active one instead of dropping it, unless it is pinned
+or an answer is coming in it; if every one is, a new conversation is refused until you unpin,
+archive or delete one. It keeps up to 1,000 archived ones; past that, a conversation that
+would archive another is refused. A conversation keeps at most 200 messages, each cut at
+40,000 characters: an Ask an agent conversation that is full asks you to start a new one, and
+a private chat goes on in a new conversation.
+
+**Retention**, off by default: conversations stay until you delete them. In
+**Settings › Data and retention**, **Chat conversation retention** can keep them
+**For a number of days**, from 1 to 3,650. A conversation is then deleted once it has been
+archived or untouched that long, unless it is pinned or an answer is coming in it; for one
+you restored, or brought back with **Undo**, the days count from then. Before you save, the
+form says how many conversations it would delete now, and asks first when it would delete
+any. The retention runs when you save it, when the agent starts, and hourly while it is set.
+Whatever it deletes can be brought back for ten minutes (what saving it deletes, with
+**Undo** in the list), then is purged with its images. The setting is kept in the profile's
+`chats/settings.json`.
+
+**Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
+Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
+**uses Microsoft 365 (Work IQ)** has answered in it, and the list marks it so.
+
+- No model or peer gets a conversation: each question goes alone to the responder you ask.
+  Asked in a conversation that holds Microsoft 365 content, a peer's agent gets only your
+  question, and the line under the box says so. Only Work IQ gets earlier turns: the latest
+  6, within 16,000 characters, of those that responder answered there for your Work IQ
+  account (see [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)). You can read
+  all of it.
+- Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
+  evidence or GitHub. Its title is made on this agent.
+- Secrets are redacted from its messages, its title and Microsoft 365's citations before it
+  is written.
+- Only your own web UI session reads them: without it the routes below answer 401, to an
+  agent connected over MCP or A2A too, and no peer can list, read or search them. The page's
+  live updates name a conversation by its id, never by what it says.
+- Archiving, deleting and purging a conversation each write a line in the profile's
+  `audit.jsonl` that names it by its id, and why when you didn't ask for it (archived to make
+  room, deleted by the retention), never by its title or text. `proofkin audit` and the web
+  UI's audit log say it in words:
+  `Chat conversation 0f3a9c2b7d18e465 deleted by the retention setting`. A Microsoft 365
+  question is audited as `chat-ask` in `workiq-audit.jsonl` by its hash and length (see
+  [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)).
+
+The web UI's API has the routes, for the owner only, as Develop's are:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
+| `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`. |
+| `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
+| `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
+| `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
+| `DELETE /api/chat/conversations/{id}` | Stops the answer coming in it, if one is, and deletes it; the answer says how long it can be undone (`undo_ms`, `undo_until_ms`). |
+| `POST /api/chat/conversations/{id}/undelete` | Brings it back where it was, within ten minutes (404 after); `archived` names a conversation archived to make room. |
+| `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
+| `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived: `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
+| `GET /api/chat/settings` | Shows the retention (`settings.retention_days`, `null` while it is off), the `limits`, and `due`: how many conversations it would delete now (`?retention_days=N` for another number of days). |
+| `POST /api/chat/settings` | Sets the retention, `{"retention_days": N}`, or turns it off, `{"retention_days": null}`. It runs at once; `deleted` names the conversations it deleted. |
+
+`POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
+starts a new one without it. Its answer names the `conversation`, and the
+`archived_conversation` archived to make room, if one was. A private message's item names its
+`conversation`. Live updates come on the page's event stream as
+`{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
+`{"type": "chats"}` when the retention changes.
+
 ### Images in a message
 
 Every message box a model answers takes images with your message: **Ask an agent** in
@@ -8604,19 +8741,23 @@ Every message box a model answers takes images with your message: **Ask an agent
   task's commit never has them.
 - **Where they are kept.** Privately in the profile, beside their message and owner-only
   like it: `task-images/<id>` for Run task, Chat, plans and their steps,
-  `develop/images/<session>` for Develop, and `ideas/images/<id>` for an idea's problem. Try
+  `develop/images/<session>` for Develop, and `ideas/images/<id>` for an idea's problem. A
+  Chat question's images are kept with its [conversation](#chat-conversations) too, in
+  `chats/images/<conversation>`. Try
   it keeps nothing, so it keeps no image. Images are never put in a plan's text, an issue,
   the activity feed or knowledge.
-- **Where they show.** As thumbnails under your message in Develop's conversation, on the
-  task's card, on a plan step's card and on the idea's page. Click one, or press Enter on
+- **Where they show.** As thumbnails under your message in Develop's conversation and in
+  Chat's Ask an agent conversation, on the task's card, on a plan step's card and on the
+  idea's page. Click one, or press Enter on
   it, to open it full size with its name, type and size. Escape or **Close** goes back.
   Each image's name is its alternative text. The page fetches them with its own sign-in.
   The agent serves each one only to this profile's web UI, as the type its content was
   checked to be.
 - **What the audit log records.** The [audit log](#audit-log) names each image of a turn
   or task by its name, type, size and SHA-256, never its content.
-- **Retention.** Images go with their message: a lead session's when it is purged after
-  its ten minutes of undo, a flow from an idea's when it is deleted, and a task's, plan's or
+- **Retention.** Images go with their message: a lead session's or a chat conversation's
+  when it is purged after its ten minutes of undo, a flow from an idea's when it is deleted,
+  and a task's, plan's or
   plan step's when it is pruned, cleared (**Clear finished**, **Clear selected**) or not
   kept across a restart.
 
@@ -8626,10 +8767,10 @@ Every message box a model answers takes images with your message: **Ask an agent
 | `POST /api/plans` | `images`, kept with the plan, and `step_images`: by step, each `{"request": n}` (the request's image `n`, from 0) or a new `{"name", "data"}`. |
 | `PUT /api/plans/{id}/steps/{step}/images` | Changes a step's images, `{"images": [...]}` as `step_images` gives them, until the step runs. |
 | `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Develop, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
-| `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a Develop message, or of an idea. |
+| `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/chat/conversations/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a Develop message, of a chat conversation's question, or of an idea. |
 
-A task and a Develop message come back with their `images`: each one's `name`,
-`media_type`, `size`, `sha256` and `url`.
+A task, a Develop message and a chat conversation's question come back with their `images`:
+each one's `name`, `media_type`, `size`, `sha256` and `url`.
 
 ### The UX check
 
@@ -8647,11 +8788,14 @@ allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
 and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
 the check adds content through its API: a running plan whose hyphenated steps each have an
-issue on the board, a one-row plan, and a Develop session.
+issue on the board, a one-row plan, a Develop session, and three
+[chat conversations](#chat-conversations): a question to a stand-in peer whose answer is still
+coming, a private chat, and an archived private chat.
 
 It opens these screens and dialogs:
 
-- the conversation, the Peers pane and Develop;
+- the conversation, the kept conversations (the one whose answer is coming open, and the
+  archived one), the Peers pane and Develop;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
@@ -8697,7 +8841,10 @@ Settings keeps each word of the commands in its text whole on one line (`pull-re
 member's small avatar keeps its presence dot inside its box. View graph lays its plan out for
 the dialog's own width from its first drawing; Develop's conversation and session list share
 its height, each scrolling in itself; and the message box's mode switch checks only its own
-radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)).
+radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)). In Chat, the
+message box leaves the list of conversations and the feed beside it about 180 px, Ask an
+agent's Work IQ sign-in hint keeps `--profile` whole, and an error's toast is white on the
+light theme's red and dark on the dark theme's.
 
 Each failure names the screen, width, theme, check, element and measurement. Each test
 keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by
@@ -9137,8 +9284,10 @@ named agent. No plan, digital worker or model provider is needed. If those respo
 missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
 The question shows at once with the time it has waited, Work IQ's progress (Proofkin asks
 for it with `_meta.progressToken` and reads the reply as it streams), and **Stop**. It runs
-as a task under **Tasks** and comes back after a reload. An ask waits up to three minutes,
-is not sent again after a timeout, and past the limit offers **Try again**.
+as a task under **Tasks**, and its conversation is kept in your profile: it comes back after
+a reload or a restart and goes on from there, Work IQ getting that responder's latest 6 turns
+in it, within 16,000 characters ([Chat conversations](#chat-conversations)). An ask waits up
+to three minutes, is not sent again after a timeout, and past the limit offers **Try again**.
 
 In the terminal agent:
 
@@ -9150,11 +9299,13 @@ In the terminal agent:
 ```
 
 Use the id from `proofkin workiq agents --profile me` for `agent=<id>`. A terminal
-follow-up uses the same responder until you start a new conversation or choose another.
+follow-up uses the same responder until you start a new conversation or choose another; the
+terminal's conversation is kept only while the agent runs.
 Both chat and terminal use Work IQ's `ask` tool with the same content policy and daily
 budget as a plan: results that aren't allowed are counted but not shown, and secrets are
 redacted. The audit keeps the question's hash and length, not its text, earlier turns or
-the answer. The private **Tasks** history is separate from the audit and evidence runs.
+the answer. The private **Tasks** history and the kept conversations are separate from the
+audit and evidence runs.
 
 ### 4. What keeps your work data yours
 
@@ -9173,6 +9324,10 @@ the answer. The private **Tasks** history is separate from the audit and evidenc
   ([MCP servers as you](#other-peoples-peers-use-a-server-as-you)).
 - What a step got from Microsoft 365 keeps its origin: later steps, knowledge topics and
   outputs built from it are held to the same grants.
+- Chat conversations that hold Microsoft 365 content stay on your agent: owner-only in the
+  profile with secrets redacted, read only through your own web UI. A peer asked in one gets
+  only your question, and the audit names a conversation by its id, never its text
+  ([Chat conversations](#chat-conversations)).
 - Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
   never the query text) and held to the budgets. Signed evidence records the Work IQ context
   a step had by its hash, never its content.

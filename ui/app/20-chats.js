@@ -2,7 +2,13 @@
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
   source: null, ask: null, lookup: null, lookupTexts: new Map(),
-  m365: { account: null, agents: [] }, thread: { id: null, turns: [] },
+  m365: { account: null, agents: [] },
+  // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
+  // (`conversation`, with its messages), or a new one (both null); and its turns as drawn.
+  thread: { id: null, conversation: null, turns: [] },
+  // The kept private conversation the private feed shows ({ id, conversation }): one opened
+  // from the list, else the latest at hand with the chosen members; null when there is none.
+  privateShown: null,
 };
 const PRIVATE_CHAT = "/api/private-chat";
 function chatKey(members) {
@@ -120,10 +126,9 @@ function isWorkiqResponder(key) {
 
 function syncChatWorkiq() {
   const account = workiq.signed_in ? JSON.stringify([workiq.holder, workiq.line, workiq.cli]) : null;
-  if (chat.m365.account !== account) {
-    chat.m365 = { account, agents: [] };
-    resetWorkiqConversation();
-  }
+  // The open conversation stays: it is kept, and the agent says when its Microsoft 365 turns
+  // came for another account.
+  if (chat.m365.account !== account) chat.m365 = { account, agents: [] };
   if (!authLost && state.mode === "chat" && chat.active === "ask") {
     renderChatAsk();
     loadChatWorkiqAgents();
@@ -142,24 +147,172 @@ async function loadChatWorkiqAgents() {
   if (!authLost && chat.m365 === list && state.mode === "chat" && chat.active === "ask") renderChatAsk();
 }
 
-function resetWorkiqConversation() {
-  chat.thread = { id: null, turns: [] };
-  renderWorkiqConversation();
-  syncWorkiqTurns();
+/** Starts a new Ask an agent conversation: the one that was open stays kept, in the list. */
+function resetAskConversation() {
+  chat.thread = { id: null, conversation: null, turns: [] };
+  renderAskConversation();
 }
 
-function newWorkiqConversation() {
-  resetWorkiqConversation();
+/** New conversation: Ask an agent in a conversation of its own, its question box ready. */
+function newAskConversation() {
+  resetAskConversation();
   $("#chat-error").textContent = "";
-  updateChatAudience();
+  if (chat.active === "ask") updateChatAudience();
+  else chooseChat("ask");
+  renderChatList();
   $("#chat-input").focus();
 }
 
-function workiqAnswerNode(task) {
-  const { sources, withheld } = task.workiq_ask;
+/** Who answers as responder `target` (as POST /api/chat/ask names it): this agent, a peer by
+ * the name the allowlist gives it (else `fallback`, its name when it was asked), or Microsoft
+ * 365 Copilot or a Work IQ agent. */
+function chatResponderName(target, fallback = null) {
+  if (target === "local") return "This agent";
+  if (!target) return fallback ?? "A responder";
+  if (isWorkiqResponder(target)) return chatAskTargets().get(target)?.name ?? workiqWho(target);
+  return fallback && !state.trusted?.some((t) => t.id === target) ? fallback : chatName(target);
+}
+
+/** Whether an ask's task is still answered, or waits its turn on its responder. */
+function askRunning(task) {
+  return task.status === "running" || task.status === "waiting";
+}
+
+/** Who answers a turn of kept conversation `conversation`: the responder of its `answer`, else
+ * the one its `live` task went to, else the conversation's latest. */
+function askTurnName(conversation, answer, live) {
+  const latest = conversation.with ?? {};
+  if (answer?.by) return chatResponderName(answer.by, answer.by === latest.target ? latest.name : null);
+  if (live?.workiq) return chatResponderName(live.target);
+  if (live?.target) return live.target === "this agent" ? "This agent" : live.target;
+  return chatResponderName(latest.target, latest.name);
+}
+
+/** The turns of kept Ask conversation `conversation` (as the agent answers with it): each of
+ * the owner's questions, with how it ended as kept (its answer, or why none came), else as its
+ * task shows it while the page has it; one the agent still answers runs. */
+function askTurnsOf(conversation) {
+  const messages = conversation?.messages ?? [];
+  const turns = [];
+  messages.forEach((question, at) => {
+    if (question.role !== "owner" || question.task == null) return;
+    let answer = null;
+    for (const m of messages.slice(at + 1)) {
+      if (m.task !== question.task) continue;
+      // The task's number asked again (as after the agent stopped): this question had no answer.
+      if (m.role === "owner") break;
+      if (m.role === "answer") {
+        answer = m;
+        break;
+      }
+    }
+    const live = (state.tasks ?? []).find((t) => t.id === question.task) ?? null;
+    const asked = { id: question.task, prompt: question.text, started_ms: question.at_ms, images: question.images ?? [] };
+    let task;
+    if (answer) {
+      const workiq = isWorkiqResponder(answer.by ?? "");
+      task = {
+        ...asked, status: answer.ended ?? "done", output: answer.text, finished_ms: answer.at_ms,
+        model: answer.model ?? null, workiq,
+        workiq_ask: workiq || answer.sources?.length || answer.withheld
+          ? { sources: answer.sources ?? [], withheld: answer.withheld ?? 0 } : null,
+      };
+    } else if (live) {
+      task = { ...live, prompt: question.text, images: asked.images.length ? asked.images : live.images ?? [] };
+    } else {
+      task = { ...asked, status: conversation.answering ? "running" : "unanswered", output: null };
+    }
+    const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
+    turns.push({ task, target, name: askTurnName(conversation, answer, live), kept: true });
+  });
+  return turns;
+}
+
+/** `thread` is kept conversation `conversation` now, as the agent answers with it: its turns as
+ * kept (each keeping a Stop being sent), then the questions asked here it doesn't have yet. */
+function askThreadFrom(thread, conversation) {
+  thread.id = conversation.id;
+  thread.conversation = conversation;
+  const drawn = new Map(thread.turns.filter((t) => t.task.id != null).map((t) => [t.task.id, t]));
+  const kept = askTurnsOf(conversation).map((turn) => {
+    const was = drawn.get(turn.task.id);
+    return was ? Object.assign(was, { task: turn.task, name: turn.name, target: turn.target, kept: true }) : turn;
+  });
+  const ids = new Set(kept.map((t) => t.task.id));
+  thread.turns = [...kept, ...thread.turns.filter((t) => !t.kept && !ids.has(t.task.id))];
+}
+
+/** Reads the open Ask conversation again, as the agent keeps it now: after a reload or a restart
+ * too, it shows all of it, and its next question goes on from there. */
+async function chatReloadThread() {
+  const thread = chat.thread;
+  if (!thread.id) return;
+  const load = (thread.load ?? 0) + 1;
+  thread.load = load;
+  try {
+    const conversation = await api(`/api/chat/conversations/${encodeURIComponent(thread.id)}`);
+    if (authLost || thread !== chat.thread || thread.load !== load) return;
+    askThreadFrom(thread, conversation);
+    renderAskConversation();
+    if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+    renderChatList();
+  } catch (err) {
+    if (authLost || thread !== chat.thread || thread.load !== load) return;
+    // Deleted meanwhile (in another tab, or by the retention): a new conversation shows.
+    if (err.status === 404) {
+      resetAskConversation();
+      if (state.mode === "chat" && chat.active === "ask") updateChatAudience();
+      renderChatList();
+    } else if (state.mode === "chat" && chat.active === "ask") {
+      $("#chat-error").textContent = err.message;
+    }
+  }
+}
+
+/** Opens kept Ask conversation `id` in Ask an agent, asking the responder that answered it last
+ * when it can answer now. */
+async function chatOpenAsk(id) {
+  if (chat.thread.id !== id) {
+    chat.thread = { id, conversation: null, turns: [] };
+    renderAskConversation();
+  }
+  if (chat.active === "ask") updateChatAudience();
+  else chooseChat("ask");
+  renderChatList();
+  await chatReloadThread();
+  if (chat.thread.id === id) chatPickResponder(chat.thread.conversation);
+}
+
+/** Ask an agent's responder for kept conversation `conversation`: the one its latest question
+ * went to, when it can answer now; else none, for the owner to choose (the line under the box
+ * says why). */
+function chatPickResponder(conversation) {
+  const target = conversation?.with?.kind === "ask" ? conversation.with.target : null;
+  if (!target || state.mode !== "chat" || chat.active !== "ask") return;
+  const select = $("#chat-responder");
+  const targets = chatAskTargets();
+  const key = targets.has(target) ? target
+    : targets.get(select.value)?.target === target ? select.value
+      : [...targets].find(([, t]) => t.target === target && !t.workiq)?.[0] ?? "";
+  if (select.value !== key) {
+    select.value = key;
+    showChatContext();
+  }
+  renderChatAsk();
+}
+
+/** Whether the Ask conversation holds Microsoft 365 content: as the agent keeps it, or an answer
+ * from Microsoft 365 that came since it was read. */
+function chatHoldsM365(thread) {
+  return Boolean(thread.conversation?.m365)
+    || thread.turns.some((t) => t.task.status === "done" && (t.task.workiq || isWorkiqResponder(t.target ?? "")));
+}
+
+function askAnswerNode(task) {
+  const { sources = [], withheld = 0 } = task.workiq_ask ?? {};
   return el("div", { class: "result", tabindex: "0" },
     task.output ? renderMarkdown(task.output)
-      : el("p", { text: "Work IQ returned no answer to show." }),
+      : el("p", { text: task.workiq ? "Work IQ returned no answer to show." : "No answer came to show." }),
     sources.length ? el("div", { class: "workiq-citations" }, el("p", { text: "Sources" }),
       el("ul", {}, sources.map(({ title, link }) => {
         // Work IQ controls these links, not the page. Only open web URLs, with no referrer.
@@ -170,67 +323,84 @@ function workiqAnswerNode(task) {
     withheld ? el("p", { class: "muted small", text: `Results withheld by Work IQ: ${withheld}.` }) : null);
 }
 
-function renderWorkiqConversation() {
+/** Draws the Ask conversation's turns where it was read: at its end, or where it was scrolled
+ * to, the control that had the focus focused again. */
+function renderAskConversation() {
   const log = $("#ask-feed");
-  log.replaceChildren(...chat.thread.turns.map((turn) => workiqTurnNode(turn)));
+  const active = document.activeElement;
+  const focused = active && log.contains(active) ? active.id : "";
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const top = log.scrollTop;
+  log.replaceChildren(...chat.thread.turns.map((turn) => askTurnNode(turn)));
   if (!chat.thread.turns.length) {
-    log.append(el("p", { class: "feed-empty", text: "Ask a question to start a conversation with Microsoft 365." }));
+    log.append(el("p", { class: "feed-empty", text: chat.thread.id ? "No questions in this conversation yet."
+      : "Ask a question to start a new conversation. It is kept with its answers, in the list of conversations." }));
   }
-  log.scrollTop = log.scrollHeight;
+  log.scrollTop = atEnd || !top ? log.scrollHeight : top;
+  if (focused) document.getElementById(focused)?.focus();
 }
 
-/** The conversation's question still waiting for Microsoft 365, if any. */
+/** The Ask conversation's question still waiting for Microsoft 365, if any. */
 function pendingWorkiqTurn() {
-  return chat.thread.turns.find((turn) => turn.task.status === "running") ?? null;
+  return chat.thread.turns.find((turn) => isWorkiqResponder(turn.target ?? "") && askRunning(turn.task)) ?? null;
 }
 
-/** One turn: the question, then while Microsoft 365 answers what it is doing and Stop,
- * then the answer, or why there is none with Try again. `announce` reads out an ending
- * that just happened. */
-function workiqTurnNode(turn, announce = false) {
+/** One turn: the question, then while its responder answers what it is doing and Stop, then
+ * the answer, or why there is none (with Try again for Microsoft 365). `announce` reads out an
+ * ending that just happened. */
+function askTurnNode(turn, announce = false) {
   const { task, name } = turn;
   const node = el("article", { class: "ask-turn" },
     el("p", { class: "meta", text: `You · ${stamp(task.started_ms)}` }),
     el("p", { class: "ask-question", text: task.prompt }),
-    el("p", { class: "meta", text: name }));
+    task.images?.length
+      ? imageShownList(task.images, "Images sent with this question", task.id == null ? null : `ask-image-${task.id}`) : null,
+    el("p", { class: "meta" }, ...wholeWords(name)));
   turn.view = { node };
-  if (task.status === "running") {
+  if (askRunning(task)) {
     const who = name.replace(/ \(Work IQ\)$/, "");
     const step = el("p", { class: "ask-step muted small", role: "status" });
     const partial = el("div", { class: "result ask-partial", tabindex: "0" });
     const stop = el("button", {
-      type: "button", class: "btn small",
-      onclick: () => stopWorkiqAsk(turn),
+      type: "button", class: "btn small", id: task.id == null ? null : `ask-stop-${task.id}`,
+      onclick: () => stopAsk(turn),
     }, icon(ICONS.stop), el("span", { text: "Stop" }));
     node.append(
       // The elapsed time stays out of the live region, so it isn't read out every second.
-      el("p", { class: "ask-status" }, el("span", { role: "status", text: `Asking ${who}…` }), " ",
+      el("p", { class: "ask-status" }, el("span", { role: "status" }, ...wholeWords(`Asking ${who}…`)), " ",
         el("span", {
           class: "ask-elapsed", "data-start": task.started_ms,
           text: duration(Date.now() - task.started_ms),
         })),
       step, partial, el("div", { class: "task-actions" }, stop));
     Object.assign(turn.view, { step, partial, stop, shown: null });
-    showWorkiqProgress(turn);
+    showAskProgress(turn);
   } else if (task.status === "done") {
-    node.append(workiqAnswerNode(task));
+    node.append(askAnswerNode(task));
+  } else if (task.status === "unanswered") {
+    node.append(el("p", { class: "muted", text: "No answer was kept for this question." }));
   } else {
+    const workiq = isWorkiqResponder(turn.target ?? "");
     const why = task.status === "cancelled"
-      ? task.output || "Stopped before Microsoft 365 answered."
-      : task.output || "Microsoft 365 couldn't answer this question.";
-    node.append(
-      el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }),
-      el("div", { class: "task-actions" }, el("button", {
+      ? task.output || (workiq ? "Stopped before Microsoft 365 answered." : "Stopped before it was answered.")
+      : task.output || (workiq ? "Microsoft 365 couldn't answer this question." : "This question couldn't be answered.");
+    // An archived conversation is read only: restored, it goes on.
+    const retry = workiq && !chat.thread.conversation?.archived_ms;
+    node.append(el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }));
+    if (retry) {
+      node.append(el("div", { class: "task-actions" }, el("button", {
         "data-icon": "refresh",
         type: "button", class: "btn small", title: "Ask this question again",
+        id: task.id == null ? null : `ask-retry-${task.id}`,
         onclick: () => retryWorkiqAsk(turn),
       }, "Try again")));
+    }
   }
   return node;
 }
 
-/** What Work IQ reported on a running turn: its step, and the answer so far. */
-function showWorkiqProgress(turn) {
+/** What a running turn's responder reported: its step, and the answer so far. */
+function showAskProgress(turn) {
   const { task, view } = turn;
   const step = task.progress?.text ?? "";
   if (view.step.textContent !== step) view.step.textContent = step;
@@ -241,7 +411,7 @@ function showWorkiqProgress(turn) {
     view.partial.replaceChildren(...(partial ? [renderMarkdown(partial)] : []));
   }
   view.partial.hidden = !partial;
-  view.stop.disabled = task.id === null || Boolean(turn.stopping) || authLost;
+  view.stop.disabled = task.id == null || Boolean(turn.stopping) || authLost;
   const label = turn.stopping ? "Stopping…" : "Stop";
   const span = view.stop.querySelector("span");
   if (span.textContent !== label) span.textContent = label;
@@ -249,105 +419,119 @@ function showWorkiqProgress(turn) {
   view.stop.setAttribute("aria-label", turn.stopping ? "Stopping this question" : "Stop this question");
 }
 
-/** Shows a question at once, clears the box and asks Microsoft 365. The ask runs as a task;
- * its updates come over the live stream (syncWorkiqTurn). */
+/** Shows a question at once, clears the box and asks Microsoft 365 in the open conversation (a
+ * new one when none is open). The ask runs as a task; its updates come over the live stream
+ * (syncAskTurn), and the agent keeps it with its answer. */
 async function askWorkiq(chosen, text, input = null) {
   const thread = chat.thread;
   const turn = {
-    task: { id: null, prompt: text, status: "running", started_ms: Date.now() },
+    task: { id: null, prompt: text, status: "running", started_ms: Date.now(), workiq: true },
     name: chosen.name, target: chosen.target,
   };
   thread.turns.push(turn);
-  if (thread.turns.length > 32) thread.turns.shift();
   if (input) input.value = "";
   $("#chat-error").textContent = "";
   showChatContext();
-  renderWorkiqConversation();
+  renderAskConversation();
   renderChatAsk();
   try {
-    const task = await api("/api/chat/ask", {
+    const reply = await api("/api/chat/ask", {
       method: "POST",
       body: JSON.stringify({ target: chosen.target, prompt: text, ...(thread.id === null ? {} : { conversation: thread.id }) }),
     });
     if (authLost) return;
+    const { conversation, archived_conversation: archived, ...task } = reply;
     // The live stream may already have brought a later state of the task.
     const latest = state.tasks.find((existing) => existing.id === task.id);
     if (!latest) upsertTask(task);
     turn.task = latest ?? task;
-    if (thread === chat.thread) settleWorkiqTurn(turn, true);
+    if (thread !== chat.thread) return;
+    chatKeptIn(thread, conversation, archived);
+    settleAskTurn(turn, true);
   } catch (err) {
     const i = thread.turns.indexOf(turn);
     if (i >= 0) thread.turns.splice(i, 1);
     if (authLost || thread !== chat.thread) return;
     if (input && !input.value) input.value = text;
     $("#chat-error").textContent = err.message;
-    renderWorkiqConversation();
+    renderAskConversation();
     renderChatAsk();
   }
 }
 
-/** Redraws a turn after its task changed; an answer becomes the conversation's latest turn. */
-function settleWorkiqTurn(turn, announce) {
-  const { task, view } = turn;
-  if (task.status === "done") {
-    chat.thread.id = task.id;
-    loadWorkiq().catch((err) => toast(err.message, "error"));
+/** A question went to model responder `chosen` as task `task`, in `thread`: its turn shows,
+ * running, and the thread is the conversation the agent kept it in (see chatKeptIn). */
+function askAsked(thread, task, chosen, conversation, archived) {
+  if (!thread.turns.some((t) => t.task.id === task.id)) {
+    const latest = state.tasks.find((existing) => existing.id === task.id) ?? task;
+    thread.turns.push({ task: latest, name: chosen.name, target: chosen.target });
   }
-  if (task.status === "running" && view?.stop) showWorkiqProgress(turn);
-  else if (view?.node?.isConnected) view.node.replaceWith(workiqTurnNode(turn, announce));
-  if (task.status !== "running" && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+  chatKeptIn(thread, conversation, archived);
+  renderAskConversation();
 }
 
-/** A task update from the live stream, for a turn of the conversation. */
-function syncWorkiqTurn(task) {
-  if (!task.workiq || authLost) return;
+/** The agent kept the question just asked in `thread` in conversation `id`: the one it went on
+ * in, or the one it started (archiving conversation `archived` to make room for it). */
+function chatKeptIn(thread, id, archived) {
+  if (!id) return;
+  const started = thread.id !== id;
+  thread.id = id;
+  if (archived) toast(`“${chatTitleOf(archived)}” was archived to make room for this conversation`);
+  if (started) chatReloadThread();
+  loadChats();
+}
+
+/** Redraws a turn after its task changed. */
+function settleAskTurn(turn, announce) {
+  const { task, view } = turn;
+  // Microsoft 365's answer counts in its daily budget.
+  if (task.status === "done" && task.workiq) loadWorkiq().catch((err) => toast(err.message, "error"));
+  if (askRunning(task) && view?.stop) showAskProgress(turn);
+  else if (view?.node?.isConnected) view.node.replaceWith(askTurnNode(turn, announce));
+  if (!askRunning(task) && state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+/** A task update from the live stream, for a turn of the Ask conversation. */
+function syncAskTurn(task) {
+  // A plan's step is never a question asked in a conversation.
+  if (task.plan != null || authLost) return;
   const turn = chat.thread.turns.find((t) => t.task.id === task.id);
   if (!turn) return;
-  const was = turn.task.status;
-  turn.task = task;
-  if (was === "running") settleWorkiqTurn(turn, task.status !== "running");
+  const was = turn.task;
+  turn.task = { ...task, prompt: was.prompt ?? task.prompt, images: was.images?.length ? was.images : task.images };
+  if (askRunning(was)) settleAskTurn(turn, !askRunning(task));
 }
 
-/** After a reload, a new conversation or a new state: the questions still running for this
- * responder come back as running turns, and known turns catch up with their tasks. */
-function syncWorkiqTurns() {
+/** After a new state: the Ask conversation's turns catch up with their tasks. */
+function syncAskTurns() {
   if (authLost) return;
   for (const turn of chat.thread.turns) {
-    const task = turn.task.id !== null && state.tasks.find((t) => t.id === turn.task.id);
-    if (task && task !== turn.task) syncWorkiqTurn(task);
+    const task = turn.task.id != null && state.tasks.find((t) => t.id === turn.task.id);
+    if (task && task !== turn.task) syncAskTurn(task);
   }
-  if (chat.thread.turns.length) return;
-  const target = $("#chat-responder").value;
-  if (!isWorkiqResponder(target)) return;
-  const name = chatAskTargets().get(target)?.name ?? workiqWho(target);
-  const running = state.tasks.filter((t) => t.workiq && t.target === target && t.status === "running");
-  if (!running.length) return;
-  chat.thread.turns = running.map((task) => ({ task, name, target }));
-  renderWorkiqConversation();
-  if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
 }
 
-async function stopWorkiqAsk(turn) {
-  if (turn.task.id === null || turn.stopping) return;
+async function stopAsk(turn) {
+  if (turn.task.id == null || turn.stopping) return;
   turn.stopping = true;
-  showWorkiqProgress(turn);
+  showAskProgress(turn);
   try {
     await api(`/api/tasks/${turn.task.id}`, { method: "DELETE" });
   } catch (err) {
     turn.stopping = false;
-    if (turn.task.status === "running" && turn.view?.stop) showWorkiqProgress(turn);
+    if (askRunning(turn.task) && turn.view?.stop) showAskProgress(turn);
     toast(err.message, "error");
   }
 }
 
+/** Try again: asks Microsoft 365 the question once more, in the same conversation, which keeps
+ * the turn that ended too. */
 function retryWorkiqAsk(turn) {
   if (authLost) return;
   if (pendingWorkiqTurn()) {
     $("#chat-error").textContent = "Microsoft 365 is still answering a question. Wait for it, or stop it.";
     return;
   }
-  const i = chat.thread.turns.indexOf(turn);
-  if (i >= 0) chat.thread.turns.splice(i, 1);
   askWorkiq({ target: turn.target, name: turn.name }, turn.task.prompt);
 }
 
@@ -388,42 +572,63 @@ function renderChatAsk() {
   }
   const busy = authLost || composerBusy;
   const pending = m365 && Boolean(pendingWorkiqTurn());
+  // An archived conversation is read only: restored from the list, it goes on.
+  const archived = Boolean(chat.thread.conversation?.archived_ms);
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
   model.parentElement.hidden = effort.parentElement.hidden = m365;
-  const newConversation = $("#chat-new-ask");
-  newConversation.hidden = !m365;
-  newConversation.disabled = busy || pending || chat.thread.id === null;
   $("#chat-lookup-options").hidden = m365 || authLost;
   $("#chat-lookup").disabled = busy;
-  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: m365 || pick.valid, pending } : null;
+  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: !archived && (m365 || pick.valid), pending } : null;
   if (m365) {
     cancelChatLookup();
     showChatLookup("");
   }
   updateChatQuestion();
+  // The conversation shows whoever answers it (#1744): Microsoft 365, this agent or a peer's.
   const log = $("#ask-feed");
-  const show = m365 && !authLost;
+  const show = !authLost;
   const opening = show && log.hidden;
   log.hidden = !show;
   $("#feed").hidden = show;
-  if (opening) renderWorkiqConversation();
+  if (opening) renderAskConversation();
   const hint = $("#chat-workiq-hint");
   const how = workiq?.not_used ?? (workiq
     ? `To ask Microsoft 365, sign in under Settings › Work IQ and notices or run ${workiq.hint} --cli.`
     : "Checking Work IQ sign-in…");
   const status = chat.m365.account ? chat.m365.error ?? "" : how;
-  if (hint.textContent !== status) hint.textContent = status;
+  // Its command's words whole on one line (--profile, never -- / profile; #1676).
+  if (hint.textContent !== status) hint.replaceChildren(...wholeWords(status));
   hint.hidden = !status;
   const note = $("#chat-audience");
-  const audience = m365
-    ? "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them."
-    : chosen
-    ? `Send only your question to ${chosen.name}. See Tasks for the reply.${pick.valid ? "" : " Choose an available model and reasoning level."}`
-    : key ? "This responder is unavailable. Reconnect it or choose another responder."
-      : "Choose one responder. The question is not sent to your chat conversations.";
+  const audience = chatAskAudience({ targets, chosen, key, m365, pick, archived });
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
+}
+
+/** What the line under Ask an agent's box says: who gets the question and what they don't, or
+ * why it can't be asked. A peer never gets a conversation that holds Microsoft 365 content: the
+ * agent sends it the question alone, and the line says why. */
+function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
+  const thread = chat.thread;
+  if (archived) return "This conversation is archived: restore it in the list of conversations to go on.";
+  if (m365) {
+    return "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them.";
+  }
+  if (chosen) {
+    const choose = pick.valid ? "" : " Choose an available model and reasoning level.";
+    if (chosen.target !== "local" && chatHoldsM365(thread)) {
+      return `This conversation holds Microsoft 365 content, which never goes to a peer: ${chosen.name} gets only your question, not the conversation. Its answer shows here.${choose}`;
+    }
+    return `Send only your question to ${chosen.name}. Its answer shows here and under Tasks.${choose}`;
+  }
+  // A Work IQ responder gone with the sign-in leaves the choice empty, as the select shows it.
+  if (key && !isWorkiqResponder(key)) return "This responder is unavailable. Reconnect it or choose another responder.";
+  const last = thread.conversation?.with?.kind === "ask" ? thread.conversation.with : null;
+  if (last && ![...targets.values()].some((t) => t.target === last.target)) {
+    return `${chatResponderName(last.target, last.name)} answered here last and can't answer now. Choose a responder to go on.`;
+  }
+  return "Choose one responder. The question is not sent to your chat conversations.";
 }
 
 function updateChatQuestion(typing = false) {
@@ -531,46 +736,115 @@ function updateChatAudience() {
   if (chat.active === "ask") return renderChatAsk();
   const { recipients: ids, unavailable, canSend } = privateChatAudience();
   const isPublic = chat.active === "all";
+  // An archived conversation is read only, as Ask an agent's is: restored, it goes on.
+  const archived = !isPublic && Boolean(chatPrivateKept()?.archived_ms);
   const publicNames = state.peers.filter((peer) => state.trusted.some((entry) => entry.id === peer.id))
     .map((peer) => chatName(peer.id)).join(", ");
-  const audience = isPublic
-    ? `Public: you and all connected, allowlisted peers${publicNames ? ` (${publicNames})` : " (none connected)"}.`
-    : ids.length
-      ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable.length ? ` Unavailable: ${unavailable.map(chatName).join(", ")}. All recipients must be available to send.` : ""}`
-      : "Private: choose who can see this message. No recipients selected.";
+  const audience = archived ? "This conversation is archived: restore it in the list of conversations to go on."
+    : isPublic
+      ? `Public: you and all connected, allowlisted peers${publicNames ? ` (${publicNames})` : " (none connected)"}.`
+      : ids.length
+        ? `Private: you and ${ids.map(chatName).join(", ")}.${unavailable.length ? ` Unavailable: ${unavailable.map(chatName).join(", ")}. All recipients must be available to send.` : ""}`
+        : "Private: choose who can see this message. No recipients selected.";
   const note = $("#chat-audience");
   // Each peer's name whole on one line (m365-meeting-notes, never m365- / meeting-notes; #1676).
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
-  $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && !canSend);
+  $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && (!canSend || archived));
 }
 
+/** The kept private conversation the private feed shows now, with its messages: the one shown
+ * for the members chosen, once it has loaded; null for any other. */
+function chatPrivateKept() {
+  const kept = chat.privateShown?.conversation;
+  return kept && chatKey(kept.with?.members ?? []) === chat.active ? kept : null;
+}
+
+/** The private conversation chosen: its kept messages, after a reload or a restart too, else
+ * the messages this page has seen since the agent started. */
 function renderPrivateFeed(jump = false) {
   const feed = $("#private-feed");
   if (feed.hidden) return;
   const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   feed.replaceChildren();
-  for (const item of chat.history.values()) {
-    if (chatKey(item.members) !== chat.active) continue;
-    feed.append(feedNode({ kind: "chat", private: true, from: chatName(item.from), from_id: item.from, self: item.from === state.me?.id, text: item.text, ts: item.ts }));
+  const kept = chatPrivateKept();
+  if (kept) {
+    for (const m of kept.messages ?? []) {
+      const from = m.role === "peer" ? m.by : state.me?.id;
+      feed.append(feedNode({ kind: "chat", private: true, from: chatName(from ?? ""), from_id: from, self: m.role !== "peer", text: m.text, ts: m.at_ms }));
+    }
+  } else {
+    for (const item of chat.history.values()) {
+      if (chatKey(item.members) !== chat.active) continue;
+      feed.append(feedNode({ kind: "chat", private: true, from: chatName(item.from), from_id: item.from, self: item.from === state.me?.id, text: item.text, ts: item.ts }));
+    }
   }
   if (!feed.children.length) feed.append(el("div", { class: "feed-empty", text: "No messages in this private conversation yet." }));
   if (jump || nearBottom) feed.scrollTop = feed.scrollHeight;
 }
 
-function chooseChat(key) {
-  if (key === chat.active) return;
+/** Chooses who a message goes to (`key`: all, new, ask or a private conversation's members),
+ * keeping what was typed for each; a private one shows kept conversation `conversation`, else
+ * the latest at hand with its members. */
+function chooseChat(key, conversation = null) {
+  if (key === chat.active && (!conversation || chat.privateShown?.id === conversation)) return;
   const input = $("#chat-input");
-  if (input.value) chat.drafts.set(chat.active, input.value);
-  else chat.drafts.delete(chat.active);
-  chat.active = key;
-  showChatContext();
-  input.value = chat.drafts.get(key) ?? "";
-  $("#chat-error").textContent = "";
+  if (key !== chat.active) {
+    if (input.value) chat.drafts.set(chat.active, input.value);
+    else chat.drafts.delete(chat.active);
+    chat.active = key;
+    showChatContext();
+    input.value = chat.drafts.get(key) ?? "";
+    $("#chat-error").textContent = "";
+  }
+  chatShowPrivate(key, conversation);
   updateComposer();
-  if (key === "ask") loadWorkiq().catch((err) => {
-    if (chat.active === "ask" && !authLost) $("#chat-error").textContent = err.message;
-  });
+  if (key === "ask") {
+    // The open conversation's responder, unless one is chosen (as after a reload).
+    if (!$("#chat-responder").value) chatPickResponder(chat.thread.conversation);
+    loadWorkiq().catch((err) => {
+      if (chat.active === "ask" && !authLost) $("#chat-error").textContent = err.message;
+    });
+  }
   renderPrivateFeed(true);
+  renderChatList();
+}
+
+/** The private feed of members `key` shows kept conversation `id`, else the latest at hand with
+ * them; the other audiences show none. */
+function chatShowPrivate(key, id = null) {
+  if (["all", "new", "ask"].includes(key)) {
+    chat.privateShown = null;
+    return;
+  }
+  const want = id ?? chatList.conversations.find((c) => c.with?.kind === "private" && chatKey(c.with.members) === key)?.id;
+  if (!want) {
+    chat.privateShown = null;
+    return;
+  }
+  if (chat.privateShown?.id === want) return;
+  chat.privateShown = { id: want, conversation: null };
+  chatReloadPrivate();
+}
+
+/** Reads the private conversation shown again, as the agent keeps it now. */
+async function chatReloadPrivate() {
+  const shown = chat.privateShown;
+  if (!shown) return;
+  const load = (shown.load ?? 0) + 1;
+  shown.load = load;
+  try {
+    const conversation = await api(`/api/chat/conversations/${encodeURIComponent(shown.id)}`);
+    if (authLost || chat.privateShown !== shown || shown.load !== load) return;
+    shown.conversation = conversation;
+  } catch (err) {
+    if (authLost || chat.privateShown !== shown || shown.load !== load) return;
+    // Deleted meanwhile: the messages this page has seen show.
+    if (err.status === 404) chat.privateShown = null;
+    else if (state.mode === "chat" && chat.active !== "all" && chat.active !== "ask") $("#chat-error").textContent = err.message;
+  }
+  renderPrivateFeed();
+  if (state.mode === "chat" && chat.active !== "ask") updateChatAudience();
+  renderChatList();
 }
 
 function rememberPrivate(items, live = false) {
@@ -579,6 +853,11 @@ function rememberPrivate(items, live = false) {
     const key = chatKey(item.members);
     if (live && !chat.history.has(item.id) && state.me && item.from !== state.me.id) chat.unread.add(key);
     chat.history.set(item.id, item);
+    // Kept in the conversation shown (the agent tells the page too), or the first one with
+    // these members: the feed shows it as kept.
+    if (!item.conversation || key !== chat.active) continue;
+    if (chat.privateShown?.id === item.conversation) chatReloadPrivate();
+    else if (!chat.privateShown) chatShowPrivate(key, item.conversation);
   }
   // The POST result or a catch-up snapshot can overlap with live events.
   chat.history = new Map(Array.from(chat.history).sort(([left], [right]) => left - right).slice(-200));
@@ -606,3 +885,897 @@ function connectPrivateChat() {
   source.onmessage = (update) => rememberPrivate([JSON.parse(update.data)], true);
 }
 
+
+// ---------- kept conversations (#1744) ----------
+// The owner's chat conversations as the agent keeps them in the profile, listed beside the chat as
+// Develop lists its lead sessions: each Ask an agent conversation and each private chat, the
+// pinned first, then the latest active, each with its title (renamed in place), who answers and
+// when it was last active, with Pin, Rename, Archive or Restore, and Delete with an Undo; a search
+// over titles and messages, archived ones too; the archived ones on request; and how they are
+// kept. Their retention is on Settings › Data and retention.
+const chatList = {
+  conversations: [], kept: null, settings: null, limits: null, loaded: false, loading: null, again: false,
+  // The archived conversations while shown (null when not), a search's answer (null when none),
+  // and the latest search or archive load (drops answers a later one overtook).
+  shelf: null, shelfLoading: false, shelfSeq: 0,
+  found: null, searching: false, searchSeq: 0, searchTimer: null,
+  // What runs for each conversation (pin, unpin, archive, restore, delete), each one's error, a
+  // rename being edited, and the latest deletion, which can be undone.
+  listError: "", renaming: null, busy: new Map(), errors: new Map(), undo: null, undoKey: "",
+  // Settings › Data and retention's form: the choice made (null: the one saved), the days typed,
+  // how many conversations those days delete now (`due`, for `dueFor` days), whether it saves,
+  // and its error.
+  retention: { choice: null, days: null, due: null, dueFor: null, seq: 0, timer: null, saving: false, error: "" },
+};
+const CHAT_BUSY = {
+  pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
+};
+// How long a deletion can be undone when the agent doesn't say (it does: `undo_ms`).
+const CHAT_UNDO_MS = 10 * 60 * 1000;
+
+function chatSetText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+/** The kept conversation open now: Ask an agent's, or the private one shown. */
+function chatOpenId() {
+  if (chat.active === "ask") return chat.thread.id;
+  return chat.active === "all" || chat.active === "new" ? null : chat.privateShown?.id ?? null;
+}
+
+/** When a conversation was last active: its last message, else when it started. */
+function chatLastActivity(c) {
+  return c.last_activity_ms ?? c.created_ms ?? 0;
+}
+
+/** The conversations as the list shows them: pinned first, then the latest active. */
+function chatOrdered(conversations) {
+  return [...conversations].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+    || chatLastActivity(b) - chatLastActivity(a) || String(a.id).localeCompare(String(b.id)));
+}
+
+/** Who answers a conversation, in a few words: its latest responder, or the private chat's
+ * members. */
+function chatWithWords(c) {
+  const w = c.with ?? {};
+  if (w.kind === "private") {
+    const others = (w.members ?? []).filter((id) => id !== state.me?.id);
+    return `Private with ${others.map(chatName).join(", ") || "you"}`;
+  }
+  const name = chatResponderName(w.target, w.name);
+  return `With ${name === "This agent" ? "this agent" : name}`;
+}
+
+/** How the agent keeps conversations (the list's `kept`) and the owner's retention, in plain
+ * words. */
+function chatKeptWords(kept, settings) {
+  if (!kept) return "";
+  const archived = kept.archived ? `${nOf(kept.archived, "conversation")} archived so far` : "none archived yet";
+  const days = settings?.retention_days;
+  const retention = days
+    ? ` Each is deleted once it has been archived or untouched for ${nOf(days, "day")}, unless it is pinned.`
+    : " They stay until you delete them.";
+  return `Keeps ${kept.most_at_hand} conversations here (${kept.at_hand} now). Past that, the least recently active one that isn't pinned is archived, not deleted: ${archived}.${retention}`;
+}
+
+/** What a search found, in a line: how many conversations have the words; "" with no search. */
+function chatFoundWords(found, searching) {
+  if (searching) return "Searching…";
+  if (!found) return "";
+  const n = found.found?.length ?? 0;
+  if (!n) return `No conversation has “${found.query}”.`;
+  return `${n} conversation${n === 1 ? " has" : "s have"} “${found.query}”${found.more ? `: the ${n} latest active` : ""}.`;
+}
+
+/** Where a conversation a search found has the words: its title, its messages (the latest's
+ * words around them). */
+function chatFoundLine(f) {
+  const parts = [];
+  if (f.in_title) parts.push("In its title");
+  if (f.messages) parts.push(`${nOf(f.messages, "message")}${f.latest?.snippet ? `: ${f.latest.snippet}` : ""}`);
+  return parts.join(" · ");
+}
+
+/** A conversation as the agent answers with it (with its messages), as a list shows it. */
+function chatSummary(view) {
+  return {
+    ...view,
+    messages: Array.isArray(view.messages) ? view.messages.length : view.messages,
+    answering: Boolean(view.answering),
+  };
+}
+
+/** Conversation `id` wherever this page has it: at hand, archived, found, or open. */
+function chatFindConversation(id) {
+  return chatList.conversations.find((c) => c.id === id)
+    ?? chatList.shelf?.find((c) => c.id === id)
+    ?? chatList.found?.found?.find((f) => f.conversation.id === id)?.conversation
+    ?? [chat.thread.conversation, chat.privateShown?.conversation].filter((c) => c?.id === id).map(chatSummary)[0]
+    ?? null;
+}
+
+/** Conversation `id`'s title, to name it. */
+function chatTitleOf(id) {
+  return chatFindConversation(id)?.title || "Untitled";
+}
+
+/** Puts conversation `view` (as the agent answered with it) in the lists that show it: at hand
+ * (where one new is added), archived while shown, or found by the search. */
+function chatRemember(view) {
+  const summary = chatSummary(view);
+  const archived = Boolean(summary.archived_ms);
+  const put = (list) => {
+    const i = list.findIndex((c) => c.id === summary.id);
+    if (i >= 0) list[i] = summary;
+    return i >= 0;
+  };
+  chatList.conversations = chatList.conversations.filter((c) => c.id !== summary.id || !archived);
+  if (!archived && !put(chatList.conversations)) chatList.conversations.unshift(summary);
+  if (chatList.shelf) {
+    chatList.shelf = chatList.shelf.filter((c) => c.id !== summary.id || archived);
+    if (archived && !put(chatList.shelf)) chatList.shelf.unshift(summary);
+  }
+  for (const f of chatList.found?.found ?? []) if (f.conversation.id === summary.id) f.conversation = summary;
+}
+
+/** Conversation `id` is gone (deleted): it leaves the lists and the private messages this page
+ * shows, and where it was open, a new conversation (or the chat's latest messages) shows. */
+function chatForget(id) {
+  chatList.conversations = chatList.conversations.filter((c) => c.id !== id);
+  if (chatList.shelf) chatList.shelf = chatList.shelf.filter((c) => c.id !== id);
+  if (chatList.found) chatList.found.found = chatList.found.found.filter((f) => f.conversation.id !== id);
+  if (chatList.renaming?.id === id) chatList.renaming = null;
+  for (const [key, item] of chat.history) if (item.conversation === id) chat.history.delete(key);
+  if (chat.thread.id === id) {
+    resetAskConversation();
+    if (state.mode === "chat" && chat.active === "ask") updateChatAudience();
+  }
+  if (chat.privateShown?.id === id) chat.privateShown = null;
+  renderPrivateFeed();
+  if (state.mode === "chat" && chat.active !== "ask") updateChatAudience();
+}
+
+/** Loads the conversations at hand, how they are kept and the retention; then the archived ones
+ * and the search again, while the list shows them. A load asked for while one runs runs once
+ * more after it. */
+async function loadChats() {
+  if (chatList.loading) {
+    chatList.again = true;
+    return chatList.loading;
+  }
+  chatList.loading = (async () => {
+    do {
+      chatList.again = false;
+      try {
+        const list = await api("/api/chat/conversations");
+        if (authLost) return;
+        chatList.conversations = list.conversations ?? [];
+        chatList.kept = list.kept ?? null;
+        if (list.settings) chatList.settings = list.settings;
+        if (list.limits) chatList.limits = list.limits;
+        chatList.listError = "";
+        if (!chatList.loaded) {
+          chatList.loaded = true;
+          chatOpenAnswering();
+        }
+        // A private chat chosen before the list came shows its members' kept conversation.
+        if (!["all", "new", "ask"].includes(chat.active) && !chat.privateShown) chatShowPrivate(chat.active);
+      } catch (err) {
+        if (authLost) return;
+        chatList.listError = err.message;
+      }
+      renderChatList();
+      renderChatRetention();
+    } while (chatList.again && !authLost);
+  })();
+  try {
+    await chatList.loading;
+  } finally {
+    chatList.loading = null;
+  }
+  if (authLost) return;
+  await Promise.all([
+    chatList.shelf ? chatLoadShelf(true) : null,
+    chatList.found ? chatSearch(chatList.found.query, true) : null,
+  ]);
+}
+
+/** At first (after a reload, or a restart), an Ask an agent conversation an answer is coming in
+ * opens in Ask an agent, with its question running, unless another is open. */
+function chatOpenAnswering() {
+  if (chat.thread.id !== null || chat.thread.turns.length) return;
+  const answering = chatList.conversations.find((c) => c.with?.kind === "ask" && c.answering);
+  if (!answering) return;
+  chat.thread = { id: answering.id, conversation: null, turns: [] };
+  chatReloadThread();
+}
+
+/** A live update: conversation `msg.conversation` changed (a question, an answer, a private
+ * message, a rename…) or was deleted (`deleted`), or, without one, the retention changed. The
+ * agent says which conversation, never what it says. */
+function onChatsEvent(msg) {
+  if (authLost) return;
+  const id = msg.conversation;
+  if (id && msg.deleted) {
+    const open = chatOpenId() === id;
+    const title = chatTitleOf(id);
+    chatForget(id);
+    if (open) toast(`“${title}” was deleted`);
+  } else if (id) {
+    if (chat.thread.id === id) chatReloadThread();
+    if (chat.privateShown?.id === id) chatReloadPrivate();
+  } else {
+    loadChatSettings();
+  }
+  loadChats();
+}
+
+/** The list: New conversation, how conversations are kept, the latest deletion's Undo, the
+ * conversations at hand (pinned first, then the latest active) or those a search found, and the
+ * archived ones while shown. Drawn again whole: the focus stays on the control it was on. */
+function renderChatList() {
+  const list = $("#chat-list");
+  const active = document.activeElement;
+  const focused = active && list.contains(active) ? active.getAttribute?.("data-focus") : null;
+  const open = chatOpenId();
+  const newButton = $("#chat-new");
+  if (chat.active === "ask" && !open) newButton.setAttribute("aria-current", "true");
+  else newButton.removeAttribute("aria-current");
+  chatSetText($("#chat-kept"), chatKeptWords(chatList.kept, chatList.settings));
+  chatSetText($("#chat-list-error"), chatList.listError);
+  renderChatUndo();
+  const found = chatList.found;
+  chatSetText($("#chat-found"), chatFoundWords(found, chatList.searching));
+  const rows = found
+    ? found.found.map((f) => chatItemNode(f.conversation, f, open))
+    : chatOrdered(chatList.conversations).map((c) => chatItemNode(c, null, open));
+  if (!found && !rows.length && (chatList.loaded || !chatList.listError)) {
+    rows.push(el("li", {
+      class: "muted small",
+      text: chatList.loaded ? "No conversations yet: New conversation asks an agent, and a private message starts one with its members."
+        : "Loading the conversations…",
+    }));
+  }
+  $("#chat-conversations").replaceChildren(...rows);
+  const shelf = chatList.shelf;
+  const archived = chatList.kept?.archived ?? shelf?.length ?? 0;
+  const toggle = $("#chat-archived");
+  toggle.hidden = Boolean(found) || (!archived && !shelf);
+  toggle.disabled = chatList.shelfLoading;
+  toggle.setAttribute("aria-expanded", String(Boolean(shelf)));
+  chatSetText(toggle, chatList.shelfLoading ? "Loading the archived conversations…"
+    : shelf ? "Hide archived conversations" : `Show archived conversations (${archived})`);
+  $("#chat-shelf").hidden = Boolean(found) || !shelf;
+  $("#chat-shelf-list").replaceChildren(...(!shelf || found ? []
+    : shelf.length ? chatOrdered(shelf).map((c) => chatItemNode(c, null, open))
+      : [el("li", { class: "muted small", text: "No archived conversations." })]));
+  if (focused) chatFocus(focused);
+}
+
+/** Focuses the list's control `key` (its data-focus), else `fallback`. */
+function chatFocus(key, fallback = null) {
+  const node = [...$("#chat-list").querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
+  const target = node ?? fallback;
+  if (target && document.activeElement !== target) target.focus();
+}
+
+/** The latest deletion and its Undo, said once (a polite status) each time it changes. */
+function renderChatUndo() {
+  const undo = chatList.undo;
+  const key = undo ? JSON.stringify([undo.ids, undo.title, undo.undoing, undo.error]) : "";
+  if (key === chatList.undoKey) return;
+  chatList.undoKey = key;
+  const box = $("#chat-undo");
+  if (!undo) {
+    box.replaceChildren();
+    return;
+  }
+  const minutes = Math.max(1, Math.round(undo.ms / 60_000));
+  const when = `for ${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const what = undo.title !== null
+    ? `“${undo.title}” deleted: you can bring it back ${when}.`
+    : `${nOf(undo.ids.length, "conversation")} deleted by the retention: you can bring ${undo.ids.length === 1 ? "it" : "them"} back ${when}.`;
+  box.replaceChildren(...[
+    el("span", { text: what }),
+    el("button", {
+      type: "button", class: "btn small", "data-focus": "undo", disabled: undo.undoing, onclick: chatUndoDelete,
+    }, undo.undoing ? "Undoing…" : "Undo"),
+    undo.error ? el("span", { class: "form-error", text: undo.error }) : null,
+  ].filter(Boolean));
+}
+
+/** A conversation in the list: its title (a button that opens it, or the title being edited in
+ * place), who answers, its last activity, whether it is pinned, archived, answering or holds
+ * Microsoft 365 content, where a search found it, and Pin, Rename, Archive (or Restore) and
+ * Delete. */
+function chatItemNode(c, found = null, open = chatOpenId()) {
+  const id = c.id;
+  const head = `chat-c-${id}`;
+  const isOpen = open === id;
+  const archived = Boolean(c.archived_ms);
+  const busy = chatList.busy.get(id);
+  const renaming = chatList.renaming?.id === id ? chatList.renaming : null;
+  const error = chatList.errors.get(id) ?? "";
+  const item = el("li", { class: "chat-item", "data-conversation": id, "data-open": isOpen });
+  if (renaming) {
+    item.append(chatRenameNode(renaming, head));
+    return item;
+  }
+  const badges = el("span", { class: "chat-item-badges" },
+    c.pinned ? el("span", { class: "badge neutral", text: "Pinned" }) : null,
+    archived ? el("span", { class: "badge neutral", text: "Archived" }) : null,
+    c.answering ? el("span", { class: "badge", text: "Answering" }) : null,
+    c.m365 ? el("span", {
+      class: "badge neutral", text: "Microsoft 365",
+      title: "It holds Microsoft 365 content, which stays on this agent: a peer asked in it gets only the question",
+    }) : null);
+  item.append(el("button", {
+    type: "button", class: "chat-item-open", "data-focus": `${id}:open`, "aria-current": isOpen ? "true" : null,
+    onclick: () => chatPick(id),
+  },
+    el("span", { class: "chat-item-title", id: `${head}-t` }, ...wholeWords(c.title || "Untitled")),
+    el("span", { class: "chat-item-meta" }, ...wholeWords(chatWithWords(c)), " · active ",
+      el("time", { text: stamp(chatLastActivity(c)) })),
+    badges));
+  if (found) item.append(el("p", { class: "chat-item-found", text: chatFoundLine(found) }));
+  const action = (name, text, onclick, more = {}) => el("button", {
+    type: "button", class: `btn link${more.danger ? " danger" : ""}`, "data-focus": `${id}:${name}`,
+    "aria-describedby": `${head}-t`, disabled: Boolean(busy) || Boolean(more.why), title: more.why || null,
+    onclick, ...(more.attrs ?? {}),
+  }, busy && busy === (more.busy ?? name) ? CHAT_BUSY[busy] : text);
+  item.append(el("div", { class: "chat-item-actions" },
+    archived ? null : action("pin", c.pinned ? "Unpin" : "Pin", () => chatPin(id, !c.pinned), {
+      busy: c.pinned ? "unpin" : "pin", attrs: { "aria-pressed": String(Boolean(c.pinned)) },
+    }),
+    action("rename", "Rename", () => chatStartRename(id)),
+    archived ? action("restore", "Restore", () => chatSetArchived(id, false))
+      : action("archive", "Archive", () => chatSetArchived(id, true), {
+        why: c.answering ? "A conversation can't be archived while an answer is coming in it." : "",
+      }),
+    action("delete", "Delete", () => chatDelete(id), { danger: true })));
+  item.append(el("p", { class: "form-error", id: `${head}-error`, role: "alert", text: error }));
+  return item;
+}
+
+/** A conversation's title edited in place: Title, Cancel and Save title; Enter saves, Escape
+ * cancels. A refusal shows under it in the agent's words, keeping what was typed. */
+function chatRenameNode(renaming, head) {
+  const input = el("input", {
+    type: "text", id: `${head}-title`, maxlength: "80", spellcheck: "false", autocomplete: "off",
+    "data-focus": `${renaming.id}:title`, "aria-describedby": `${head}-title-error`,
+  });
+  input.value = renaming.value;
+  input.addEventListener("input", () => { renaming.value = input.value; });
+  input.addEventListener("keydown", (press) => {
+    if (press.key === "Enter" && !press.isComposing) {
+      press.preventDefault();
+      return chatSaveTitle();
+    }
+    if (press.key === "Escape") {
+      press.preventDefault();
+      press.stopPropagation();
+      chatCancelRename();
+    }
+    return undefined;
+  });
+  return el("div", { class: "chat-rename" },
+    el("label", { for: `${head}-title` }, "Title"),
+    input,
+    el("p", { class: "form-error", id: `${head}-title-error`, role: "alert", text: renaming.error }),
+    el("div", { class: "chat-rename-actions" },
+      el("button", {
+        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, disabled: renaming.saving,
+        onclick: chatCancelRename,
+      }, "Cancel"),
+      el("button", {
+        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, disabled: renaming.saving,
+        onclick: chatSaveTitle,
+      }, renaming.saving ? "Saving…" : "Save title")));
+}
+
+/** Opens conversation `id` from the list: an Ask an agent one in Ask an agent, with the
+ * responder that answered it last; a private one in its members' private chat. */
+async function chatPick(id) {
+  const c = chatFindConversation(id);
+  if (!c) return;
+  if (c.with?.kind === "private") {
+    chooseChat(chatKey(c.with.members), id);
+    return;
+  }
+  if (chat.active === "ask" && chat.thread.id === id) return;
+  await chatOpenAsk(id);
+}
+
+/** Shows conversation `view` (as the agent answered with it) open again, as it was. */
+function chatReopen(view) {
+  if (view.with?.kind === "private") {
+    chat.privateShown = { id: view.id, conversation: view };
+    chooseChat(chatKey(view.with.members), view.id);
+    renderPrivateFeed(true);
+    updateChatAudience();
+    return;
+  }
+  chat.thread = { id: view.id, conversation: null, turns: [] };
+  askThreadFrom(chat.thread, view);
+  if (chat.active === "ask") updateChatAudience();
+  else chooseChat("ask");
+  renderAskConversation();
+}
+
+/** Sends a change to conversation `id` (`path` under it, `body`, a DELETE without one) while the
+ * list says what runs (`doing`); its answer, or null when refused, the error said under the
+ * conversation in the agent's words. */
+async function chatAct(id, doing, path, body) {
+  chatList.busy.set(id, doing);
+  chatList.errors.delete(id);
+  renderChatList();
+  try {
+    return await api(`/api/chat/conversations/${encodeURIComponent(id)}${path}`, body
+      ? { method: "POST", body: JSON.stringify(body) } : { method: "DELETE" });
+  } catch (err) {
+    chatList.errors.set(id, err.message);
+    return null;
+  } finally {
+    chatList.busy.delete(id);
+  }
+}
+
+/** A conversation the agent changed (renamed, pinned, archived or restored): where the lists
+ * show it, and where it is open. */
+function chatChanged(view) {
+  chatRemember(view);
+  if (chat.thread.id === view.id) {
+    askThreadFrom(chat.thread, view);
+    renderAskConversation();
+    if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+  }
+  if (chat.privateShown?.id === view.id) {
+    chat.privateShown.conversation = view;
+    renderPrivateFeed();
+    if (state.mode === "chat" && chat.active !== "ask") updateChatAudience();
+  }
+  renderChatList();
+}
+
+/** The title of a conversation archived to make room (`archived`, its id), to say so. */
+function chatRoomWords(archived) {
+  return archived ? `; “${chatTitleOf(archived)}” was archived to make room` : "";
+}
+
+function chatStartRename(id) {
+  chatList.renaming = { id, value: chatFindConversation(id)?.title ?? "", error: "", saving: false };
+  chatList.errors.delete(id);
+  renderChatList();
+  const input = $(`#chat-c-${id}-title`);
+  input?.focus();
+  input?.select?.();
+}
+
+function chatCancelRename() {
+  const id = chatList.renaming?.id;
+  chatList.renaming = null;
+  renderChatList();
+  chatFocus(`${id}:rename`);
+}
+
+/** Saves the title edited in place: the conversation isn't titled after its first answer any
+ * more. */
+async function chatSaveTitle() {
+  const renaming = chatList.renaming;
+  if (!renaming || renaming.saving) return;
+  const { id } = renaming;
+  const title = renaming.value.trim();
+  if (title && title === chatFindConversation(id)?.title) {
+    chatCancelRename();
+    return;
+  }
+  renaming.saving = true;
+  renaming.error = "";
+  renderChatList();
+  try {
+    const view = await api(`/api/chat/conversations/${encodeURIComponent(id)}/title`, {
+      method: "POST", body: JSON.stringify({ title }),
+    });
+    chatList.renaming = null;
+    chatChanged(view);
+    chatFocus(`${id}:rename`);
+  } catch (err) {
+    renaming.saving = false;
+    renaming.error = err.message;
+    renderChatList();
+    $(`#chat-c-${id}-title`)?.focus();
+  }
+}
+
+/** Pins a conversation (first in the list, never archived to make room nor deleted by the
+ * retention), or unpins it. */
+async function chatPin(id, pinned) {
+  if (chatList.busy.has(id)) return;
+  const view = await chatAct(id, pinned ? "pin" : "unpin", "/pin", { pinned });
+  if (view) chatChanged(view);
+  else renderChatList();
+  chatFocus(`${id}:pin`);
+}
+
+/** Archives a conversation (read only until restored) or restores it, which may archive another
+ * to make room. */
+async function chatSetArchived(id, archived) {
+  if (chatList.busy.has(id)) return;
+  const view = await chatAct(id, archived ? "archive" : "restore", "/archive", { archived });
+  if (!view) {
+    renderChatList();
+    chatFocus(`${id}:${archived ? "archive" : "restore"}`);
+    return;
+  }
+  const room = chatRoomWords(view.archived);
+  chatChanged(view);
+  toast(archived ? "Conversation archived: restore it to go on in it" : `Conversation restored${room}`);
+  await loadChats();
+  chatFocus(`${id}:${archived ? "restore" : "archive"}`, $("#chat-archived").hidden ? $("#chat-new") : $("#chat-archived"));
+}
+
+/** Deletes a conversation at once; Undo brings it back for as long as the agent keeps it. An
+ * answer coming in it stops, so that asks first. Its tasks stay. */
+async function chatDelete(id) {
+  if (chatList.busy.has(id)) return;
+  const c = chatFindConversation(id);
+  const title = c?.title || "Untitled";
+  if (c?.answering && !(await confirmDialog({
+    title: `Delete “${title}”?`,
+    body: "An answer is coming in this conversation: deleting it stops that question. Undo brings the conversation back for 10 minutes, without the answer that was coming. Its tasks stay under Tasks.",
+    confirm: "Delete conversation", danger: true, focusFallback: () => $("#chat-new"),
+  }))) return;
+  const wasOpen = chatOpenId() === id ? id : null;
+  const deleted = await chatAct(id, "delete", "", null);
+  if (!deleted) {
+    renderChatList();
+    chatFocus(`${id}:delete`);
+    return;
+  }
+  clearTimeout(chatList.undo?.timer);
+  const undo = { ids: [id], title, ms: deleted.undo_ms ?? CHAT_UNDO_MS, wasOpen, undoing: false, error: "" };
+  undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
+  chatList.undo = undo;
+  chatForget(id);
+  renderChatList();
+  await loadChats();
+  chatFocus("undo");
+}
+
+/** Deletion `undo` can't be undone any more: its Undo goes. */
+function chatUndoGone(undo) {
+  if (chatList.undo !== undo) return;
+  const had = $("#chat-undo").contains(document.activeElement);
+  chatList.undo = null;
+  renderChatList();
+  if (had) $("#chat-new").focus();
+}
+
+/** Brings the latest deleted conversations back where they were (open again where one was
+ * open); those the agent can't bring back keep their Undo, saying why. */
+async function chatUndoDelete() {
+  const undo = chatList.undo;
+  if (!undo || undo.undoing) return;
+  undo.undoing = true;
+  undo.error = "";
+  renderChatList();
+  const back = [];
+  const left = [];
+  let error = "";
+  for (const id of undo.ids) {
+    try {
+      back.push(await api(`/api/chat/conversations/${encodeURIComponent(id)}/undelete`, { method: "POST" }));
+    } catch (err) {
+      left.push(id);
+      error = err.message;
+    }
+  }
+  const room = back.map((view) => chatRoomWords(view.archived)).find(Boolean) ?? "";
+  for (const view of back) chatRemember(view);
+  if (chatList.undo === undo) {
+    if (left.length) {
+      Object.assign(undo, { ids: left, undoing: false, error });
+    } else {
+      clearTimeout(undo.timer);
+      chatList.undo = null;
+    }
+  }
+  const reopened = back.find((view) => view.id === undo.wasOpen);
+  if (reopened) chatReopen(reopened);
+  if (back.length) {
+    toast(`${undo.title !== null ? "Conversation" : nOf(back.length, "conversation")} brought back${room}`);
+  }
+  renderChatList();
+  await loadChats();
+  if (left.length) chatFocus("undo");
+  else chatFocus(`${back[0]?.id}:open`, $("#chat-new"));
+}
+
+/** The search box changed: searches once typing pauses; an empty box shows the list again. */
+function chatSearchInput() {
+  clearTimeout(chatList.searchTimer);
+  const query = $("#chat-search").value.trim();
+  if (!query) {
+    chatSearch("");
+    return;
+  }
+  chatList.searchTimer = setTimeout(() => chatSearch(query), 300);
+}
+
+/** Searches the conversations' titles and messages, at hand and archived, for `query` ("" ends
+ * the search). `quiet`: again for a change, without saying it searches, unless the owner
+ * searches for something else meanwhile. */
+async function chatSearch(query, quiet = false) {
+  if (quiet && (chatList.searching || query !== $("#chat-search").value.trim())) return;
+  if (!quiet) clearTimeout(chatList.searchTimer);
+  const seq = ++chatList.searchSeq;
+  chatList.listError = "";
+  if (!query) {
+    chatList.found = null;
+    chatList.searching = false;
+    renderChatList();
+    return;
+  }
+  if (!quiet) {
+    chatList.searching = true;
+    renderChatList();
+  }
+  try {
+    const found = await api(`/api/chat/search?q=${encodeURIComponent(query)}`);
+    if (seq !== chatList.searchSeq) return;
+    chatList.found = found;
+  } catch (err) {
+    if (seq !== chatList.searchSeq) return;
+    chatList.listError = err.message;
+  }
+  chatList.searching = false;
+  renderChatList();
+}
+
+/** Shows the archived conversations, or hides them. */
+async function chatToggleShelf() {
+  if (chatList.shelf) {
+    chatList.shelfSeq++;
+    chatList.shelf = null;
+    renderChatList();
+    return;
+  }
+  await chatLoadShelf();
+}
+
+/** Loads the archived conversations; `quiet`: again for a change, without saying it loads. */
+async function chatLoadShelf(quiet = false) {
+  const seq = ++chatList.shelfSeq;
+  chatList.listError = "";
+  if (!quiet) {
+    chatList.shelfLoading = true;
+    renderChatList();
+  }
+  try {
+    const answer = await api("/api/chat/archive");
+    if (seq !== chatList.shelfSeq) return;
+    chatList.shelf = answer.conversations ?? [];
+    if (answer.kept) chatList.kept = answer.kept;
+  } catch (err) {
+    if (seq !== chatList.shelfSeq) return;
+    chatList.listError = err.message;
+  }
+  chatList.shelfLoading = false;
+  renderChatList();
+}
+
+// ---------- Settings › Data and retention: chat conversations ----------
+/** Loads the owner's chat settings (their retention), as the agent keeps them, for Settings ›
+ * Data and retention. */
+async function loadChatSettings() {
+  try {
+    const answer = await api("/api/chat/settings");
+    if (authLost) return;
+    chatList.settings = answer.settings ?? null;
+    if (answer.limits) chatList.limits = answer.limits;
+  } catch (err) {
+    if (authLost) return;
+    chatList.retention.error = err.message;
+  }
+  renderChatRetention();
+}
+
+/** The most days the retention may be, as the agent says. */
+function chatRetentionMost() {
+  return chatList.limits?.retention_days ?? 3650;
+}
+
+/** The form's choice: off, or a number of days (the days typed, a whole number in range, else
+ * NaN). */
+function chatRetentionChoice() {
+  const r = chatList.retention;
+  const saved = chatList.settings?.retention_days ?? null;
+  const choice = r.choice ?? (saved ? "days" : "off");
+  if (choice === "off") return { choice, days: null };
+  const typed = r.days ?? (saved ? String(saved) : "");
+  const days = /^\d+$/.test(typed.trim()) ? Number(typed.trim()) : NaN;
+  return { choice, typed, days: days >= 1 && days <= chatRetentionMost() ? days : NaN };
+}
+
+/** What the form would do, said before it is saved: what a new retention deletes now, and from
+ * then on; nothing while it changes nothing. */
+function chatRetentionWords() {
+  const r = chatList.retention;
+  const { choice, typed, days } = chatRetentionChoice();
+  const saved = chatList.settings?.retention_days ?? null;
+  if (r.choice === null || (choice === "days" ? days : null) === saved) return "";
+  if (choice === "off") return "Saving turns the retention off: conversations then stay until you delete them.";
+  if (!typed || Number.isNaN(days)) return "";
+  if (r.dueFor !== days) return "Checking what it would delete…";
+  const each = `each conversation is deleted once it has been archived or untouched for ${nOf(days, "day")}, unless it is pinned or an answer is coming in it`;
+  return r.due
+    ? `Saving deletes ${nOf(r.due, "conversation")} now; then ${each}.`
+    : `Saving deletes none now; then ${each}.`;
+}
+
+/** Settings › Data and retention's chat retention: the choice (the one saved, until the owner
+ * changes it), the days field for it, what saving would do, and Save while it would change
+ * something. */
+function renderChatRetention() {
+  const r = chatList.retention;
+  const { choice, typed, days } = chatRetentionChoice();
+  const loaded = Boolean(chatList.settings);
+  $("#chat-retention-off").checked = choice === "off";
+  $("#chat-retention-on").checked = choice === "days";
+  for (const radio of [$("#chat-retention-off"), $("#chat-retention-on")]) radio.disabled = !loaded || r.saving;
+  const field = $("#chat-retention-days");
+  const shown = choice === "days" ? typed : r.days ?? field.value;
+  if (field.value !== shown) field.value = shown;
+  field.disabled = !loaded || r.saving || choice !== "days";
+  field.max = String(chatRetentionMost());
+  const changed = r.choice !== null && (choice === "days" ? days : null) !== (chatList.settings?.retention_days ?? null);
+  const save = $("#chat-retention-save");
+  save.disabled = !loaded || r.saving || !changed;
+  chatSetText(save, r.saving ? "Saving…" : "Save retention");
+  $("#chat-retention-cancel").disabled = r.saving || r.choice === null;
+  chatSetText($("#chat-retention-due"), chatRetentionWords());
+  chatSetText($("#chat-retention-error"), r.error);
+}
+
+/** The owner changed the form: what a new retention would delete is asked for once typing
+ * pauses. */
+function chatRetentionInput() {
+  const r = chatList.retention;
+  r.choice = $("#chat-retention-on").checked ? "days" : "off";
+  r.days = $("#chat-retention-days").value;
+  r.error = "";
+  $("#chat-retention-days").removeAttribute("aria-invalid");
+  clearTimeout(r.timer);
+  const { days } = chatRetentionChoice();
+  const saved = chatList.settings?.retention_days ?? null;
+  if (r.choice === "days" && !Number.isNaN(days) && days !== saved && r.dueFor !== days) {
+    r.timer = setTimeout(() => chatRetentionPreview(days), 300);
+  }
+  renderChatRetention();
+}
+
+/** How many conversations a retention of `days` would delete now, from the agent. */
+async function chatRetentionPreview(days) {
+  const r = chatList.retention;
+  const seq = ++r.seq;
+  try {
+    const answer = await api(`/api/chat/settings?retention_days=${days}`);
+    if (seq !== r.seq) return answer.due ?? 0;
+    Object.assign(r, { due: answer.due ?? 0, dueFor: days });
+    return r.due;
+  } catch (err) {
+    if (seq === r.seq) r.error = err.message;
+    return null;
+  } finally {
+    if (seq === r.seq) renderChatRetention();
+  }
+}
+
+/** Cancel: the form shows the retention saved. */
+function cancelChatRetention() {
+  const r = chatList.retention;
+  clearTimeout(r.timer);
+  r.seq++;
+  Object.assign(r, { choice: null, days: null, due: null, dueFor: null, error: "" });
+  $("#chat-retention-days").removeAttribute("aria-invalid");
+  renderChatRetention();
+}
+
+/** Saves the retention, asking first when it deletes conversations now; those it deletes can be
+ * brought back from the list for as long as a deletion can. */
+async function saveChatRetention(submit) {
+  submit?.preventDefault();
+  const r = chatList.retention;
+  if (r.saving || !chatList.settings || r.choice === null) return;
+  const { choice, days } = chatRetentionChoice();
+  if ((choice === "days" ? days : null) === (chatList.settings.retention_days ?? null)) {
+    cancelChatRetention();
+    return;
+  }
+  const input = $("#chat-retention-days");
+  if (choice === "days" && Number.isNaN(days)) {
+    r.error = `Enter a whole number of days from 1 to ${chatRetentionMost().toLocaleString()}.`;
+    renderChatRetention();
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  const due = days === null ? 0 : await chatRetentionPreview(days);
+  if (due === null) return;
+  if (due && !(await confirmDialog({
+    title: `Delete ${nOf(due, "chat conversation")} now?`,
+    body: `A ${nOf(days, "day")} retention deletes the chat conversations archived or untouched for ${nOf(days, "day")}, unless they are pinned or an answer is coming in them: ${nOf(due, "conversation")} now, then each other one once it is. Undo in the list of conversations brings them back for 10 minutes; after that they are gone, with their images. Their tasks stay under Tasks.`,
+    confirm: "Save retention", danger: true, focusFallback: () => $("#chat-retention-save"),
+  }))) return;
+  r.saving = true;
+  r.error = "";
+  renderChatRetention();
+  try {
+    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify({ retention_days: days }) });
+    chatList.settings = answer.settings ?? { retention_days: days };
+    if (answer.limits) chatList.limits = answer.limits;
+    Object.assign(r, { choice: null, days: null, due: null, dueFor: null, saving: false });
+    const deleted = answer.deleted ?? [];
+    if (deleted.length) chatRetentionDeleted(deleted);
+    toast(deleted.length ? `Retention saved: ${nOf(deleted.length, "conversation")} deleted, which Undo in the list of conversations brings back`
+      : "Retention saved");
+    renderChatRetention();
+    renderChatList();
+    loadChats();
+  } catch (err) {
+    r.saving = false;
+    r.error = err.message;
+    renderChatRetention();
+    (choice === "days" ? input : $("#chat-retention-on")).focus();
+  }
+}
+
+/** The retention just saved deleted conversations `ids`: they leave the lists, and one Undo
+ * brings them all back. */
+function chatRetentionDeleted(ids) {
+  const open = chatOpenId();
+  for (const id of ids) chatForget(id);
+  clearTimeout(chatList.undo?.timer);
+  const undo = {
+    ids, title: null, ms: chatList.kept?.undo_ms ?? CHAT_UNDO_MS, wasOpen: ids.includes(open) ? open : null,
+    undoing: false, error: "",
+  };
+  undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
+  chatList.undo = undo;
+}
+
+/** The session ended: the page forgets the owner's conversations (private chat is the owner's
+ * alone). */
+function forgetChatList() {
+  clearTimeout(chatList.undo?.timer);
+  clearTimeout(chatList.searchTimer);
+  clearTimeout(chatList.retention.timer);
+  Object.assign(chatList, {
+    conversations: [], kept: null, shelf: null, found: null, undo: null, renaming: null, listError: "",
+  });
+  chat.privateShown = null;
+  $("#chat-conversations").replaceChildren();
+  $("#chat-shelf-list").replaceChildren();
+  $("#chat-undo").replaceChildren();
+  $("#chat-list").hidden = true;
+}
+
+function initChatList() {
+  $("#chat-new").addEventListener("click", newAskConversation);
+  $("#chat-search").addEventListener("input", chatSearchInput);
+  $("#chat-search-form").addEventListener("submit", (submit) => {
+    submit.preventDefault();
+    return chatSearch($("#chat-search").value.trim());
+  });
+  $("#chat-archived").addEventListener("click", chatToggleShelf);
+  const retention = $("#chat-retention-form");
+  retention.addEventListener("input", chatRetentionInput);
+  retention.addEventListener("change", chatRetentionInput);
+  retention.addEventListener("submit", saveChatRetention);
+  $("#chat-retention-on").addEventListener("change", () => {
+    if ($("#chat-retention-on").checked) $("#chat-retention-days").focus();
+  });
+  $("#chat-retention-cancel").addEventListener("click", cancelChatRetention);
+  renderChatList();
+  renderChatRetention();
+}

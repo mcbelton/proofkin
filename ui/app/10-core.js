@@ -355,7 +355,8 @@ function endPrivateChat() {
   $("#private-feed").replaceChildren();
   $("#private-feed").hidden = true;
   chat.m365 = { account: null, agents: [] };
-  resetWorkiqConversation();
+  resetAskConversation();
+  forgetChatList();
   $("#ask-feed").hidden = true;
   $("#feed").hidden = false;
   $("#chat-input").value = "";
