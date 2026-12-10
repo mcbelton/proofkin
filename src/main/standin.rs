@@ -52,8 +52,9 @@ examples:
     #[command(subcommand)]
     Teams(StandinTeamsCommand),
     /// Set how the stand-in's replies are labeled. If the trimmed label doesn't end with
-    /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the
-    /// display name of your Work IQ account, or else the profile's name.
+    /// "(AI)", " (AI)" is added. The default is "<your name>'s stand-in (AI)", with the name
+    /// you gave yourself (proofkin profile set name), else the display name of your Work IQ
+    /// account, or else the profile's name.
     #[command(after_help = r#"examples:
   proofkin standin label "Alice's helper" --profile alice         (replies say: Alice's helper (AI))
   proofkin standin label "Alice's AI assistant" --profile alice   (replies say: Alice's AI assistant (AI))
@@ -61,6 +62,21 @@ examples:
   proofkin standin label "" --profile alice                       (back to the default)"#)]
     Label {
         /// The label; empty for the default.
+        text: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set your away message: what each conversation hears once while you are away, in
+    /// place of "<your name> is out[ until <date>]. I've saved your question for them.";
+    /// later take-a-message replies there say "I've saved your question for <your name>.".
+    /// One line of at most 300 characters, where {name} is your name and {until} the day your
+    /// absence ends ("further notice" when that isn't known). Empty goes back to the default.
+    /// The label stays on every reply.
+    #[command(after_help = r#"examples:
+  proofkin standin away-message "{name} is on parental leave until {until}. I've saved your question for them." --profile alice
+  proofkin standin away-message "" --profile alice      (back to the default)"#)]
+    AwayMessage {
+        /// The away message; empty for the default.
         text: String,
         #[command(flatten)]
         profile: ProfileArg,
@@ -600,6 +616,16 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
                 standin.label(&profile).describe()
             );
         }
+        StandinCommand::AwayMessage { text, profile } => {
+            let (profile, standin) =
+                change_standin(&profile, |standin| standin.set_away_message(&text))?;
+            let owner = proofkin::standin::owner_name(&profile);
+            println!(
+                "profile '{}': the stand-in's away line is {}",
+                profile.name,
+                standin.describe_away_message(&owner)
+            );
+        }
         StandinCommand::Audience {
             everyone,
             allow,
@@ -1035,7 +1061,8 @@ fn run_standin_digest(
     let profile = Profile::open(&profile.name)?;
     let now = chrono::Local::now().timestamp();
     let view = digest::View::of(&profile, now, since, &chrono::Local)?;
-    print!("{}", view.describe(&profile.name, &chrono::Local));
+    let owner = proofkin::standin::owner_name(&profile);
+    print!("{}", view.describe(&owner, &profile.name, &chrono::Local));
     Ok(())
 }
 

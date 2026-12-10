@@ -472,6 +472,28 @@ enum ProfileCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Change a profile's setting. `name`: your name, as people should read it, like "Belton
+    /// Albert". The stand-in's replies, its default label, its digest and Try it call you by
+    /// it. Empty clears it: then they use the display name of your Work IQ account, or else
+    /// the profile's name. It doesn't rename the profile.
+    #[command(after_help = r#"examples:
+  proofkin profile set name "Belton Albert" --profile boss
+  proofkin profile set name "" --profile boss      (back to your Work IQ display name, or the profile's name)"#)]
+    Set {
+        #[arg(value_enum)]
+        setting: ProfileSetting,
+        /// The new value; empty clears it.
+        value: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// A setting `proofkin profile set` changes.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ProfileSetting {
+    /// Your name, as people should read it.
+    Name,
 }
 
 /// On or off.
@@ -853,6 +875,34 @@ async fn main() -> Result<ExitCode> {
             }
             profile.delete()?;
             println!("profile '{name}' deleted");
+            Ok(())
+        }
+        Some(Command::Profile(ProfileCommand::Set {
+            setting: ProfileSetting::Name,
+            value,
+            profile,
+        })) => {
+            let profile = Profile::open(&profile.name)?;
+            let set = profile.set_display_name(&value)?;
+            let profile = profile.reload()?;
+            let name = &profile.name;
+            match set {
+                Some(set) => println!(
+                    "profile '{name}': your name is {set:?}; the stand-in calls you that in its \
+                     replies, its label, its digest and Try it"
+                ),
+                None => {
+                    let from = match profile.workiq_name() {
+                        Some(_) => "the display name of your Work IQ account",
+                        None => "the profile's name",
+                    };
+                    println!(
+                        "profile '{name}': your name is cleared; the stand-in calls you {:?}, \
+                         {from}",
+                        profile.display_name()
+                    );
+                }
+            }
             Ok(())
         }
         Some(Command::Setup { registry }) => {

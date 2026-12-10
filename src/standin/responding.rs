@@ -108,11 +108,17 @@ impl StandIn {
             Ok(given) => given,
             Err(why) => return self.taking_message(owner, judged, why),
         };
-        let output = asking.run(ANSWERING, prompt, mcp).await;
-        let (answer, sources) = match output.and_then(|output| answered(topic, &output, &knowledge))
-        {
-            Ok(answered) => answered,
+        let output = match asking.run(ANSWERING, prompt, mcp).await {
+            Ok(output) => output,
             Err(why) => return self.taking_message(owner, judged, why),
+        };
+        let (answer, sources) = match answered(topic, &output, &knowledge) {
+            Ok(answered) => answered,
+            Err((why, lacking)) => {
+                let mut judged = self.taking_message(owner, judged, why);
+                judged.lacking = lacking;
+                return judged;
+            }
         };
         let count = match sources.len() {
             1 => "1 source".to_owned(),
@@ -124,6 +130,7 @@ impl StandIn {
             topic.name
         ));
         judged.reply = Some(self.answer_reply(&owner.name, &topic.name, &answer, &sources));
+        judged.away_line = Some(false);
         judged.answer = Some(answer);
         judged.sources = sources;
         judged
@@ -199,6 +206,7 @@ impl StandIn {
         judged.decision = Decision::TakeMessage;
         judged.noting(why);
         judged.reply = Some(self.take_message_reply(&owner.name, None));
+        judged.away_line = Some(true);
         judged
     }
 
@@ -207,7 +215,8 @@ impl StandIn {
     /// settings. In a place they listed, it does what the place says, noting it in
     /// [`Judgment::off_subject`]: it stays quiet, a skip without a reply, which the log keeps
     /// but the queue doesn't; or it takes a message, as it always does for a question that
-    /// mentions the owner, which is never dropped silently.
+    /// mentions the owner, which is never dropped silently. A message taken lacked a topic
+    /// that covers the question (see [`Judgment::lacking`]).
     fn off_subject(
         &self,
         owner: &Owner,
@@ -216,7 +225,9 @@ impl StandIn {
         place: &Place,
     ) -> Judgment {
         let Some(name) = &place.name else {
-            return self.taking_message(owner, judged, why);
+            let mut judged = self.taking_message(owner, judged, why);
+            judged.lacking = Some(Lacking::Topic);
+            return judged;
         };
         judged.noting(why);
         let does = place.off_subject_now();
@@ -239,7 +250,9 @@ impl StandIn {
         } else {
             format!("it is off the subject of {name}, so it takes a message")
         };
-        self.taking_message(owner, judged, why)
+        let mut judged = self.taking_message(owner, judged, why);
+        judged.lacking = Some(Lacking::Topic);
+        judged
     }
 
     /// The prompt for topic routing of `question`, asked of `owner` in `place`: the topics it
@@ -402,7 +415,10 @@ impl StandIn {
     /// its own with no replies yet, so it counts toward no limit. The fixed rules judge it
     /// (see [`StandIn::judge`]), then, for an answer candidate, the model, with `asking` (see
     /// [`StandIn::respond`]). A take-a-message reply has the end of the owner's absence when
-    /// it is known (see [`StandIn::dated`]). It keeps nothing.
+    /// it is known (see [`StandIn::dated`]), as a conversation's first reply says it: Try it is
+    /// a conversation of its own, which reads and changes nothing of the others. When it takes
+    /// a message for want of a topic, or of knowledge, the trial says what is missing and
+    /// where to add it (see [`Missing`]). It keeps nothing.
     pub async fn ask(
         &self,
         profile: &Profile,
@@ -522,6 +538,10 @@ pub struct Trial {
     pub place: Option<Place>,
     /// What was asked.
     pub question: String,
+    /// What is missing for the stand-in to answer the question, and where to add it, when it
+    /// took a message for want of it (see [`Missing`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Missing>,
     /// The decision, the rule that made it, the reasons, the topic, the answer and its
     /// sources, the reply, and in a place, whether the question was off its subject.
     #[serde(flatten)]
@@ -531,12 +551,14 @@ pub struct Trial {
 impl Trial {
     /// The trial of `question`, asked of `profile`'s owner in `place`, judged `judgment`.
     fn of(profile: &Profile, question: Question, judgment: Judgment, place: &Place) -> Self {
+        let missing = Missing::of(&judgment, &question.text, place, &profile.knowledge());
         Self {
             profile: profile.name.clone(),
             note: ASK_NOTE,
             asker: question.asker,
             place: place.name.is_some().then(|| place.clone()),
             question: question.text,
+            missing,
             judgment,
         }
     }
@@ -544,8 +566,9 @@ impl Trial {
     /// The trial as `proofkin standin ask` prints it: how it was judged, then who asked, the
     /// place it was asked as if in, if any, the question, the decision and its rule, why
     /// (each step's reason, when the model had a step), whether it is off the place's subject
-    /// and what the stand-in does then, the topic the model routed it to, the answer and its
-    /// sources, and the reply the asker would get.
+    /// and what the stand-in does then, what is missing for it to answer and where to add
+    /// it, the topic the model routed it to, the answer and its sources, and the reply the
+    /// asker would get.
     pub fn describe(&self) -> String {
         let Judgment {
             decision,
@@ -558,6 +581,8 @@ impl Trial {
             reply,
             off_subject,
             model: _,
+            away_line: _,
+            lacking: _,
         } = &self.judgment;
         let asker = match &self.asker.email {
             Some(email) if *email != self.asker.name => format!("{} <{email}>", self.asker.name),
@@ -580,6 +605,9 @@ impl Trial {
                 OffSubject::TakeMessage => "it takes a message there",
             };
             rows.push(("subject", format!("off the place's subject: {does}")));
+        }
+        if let Some(missing) = &self.missing {
+            rows.push(("missing", missing.shown.clone()));
         }
         if let Some(topic) = topic {
             rows.push(("topic", topic.clone()));
@@ -918,7 +946,9 @@ struct AnswerJson {
 /// The prompt for the model answer to `question`, asked of `owner`, from `topic`, only from
 /// `from` (its knowledge, what its tools return, or both): how the stand-in answers
 /// (`instructions`: [`INSTRUCTIONS`], or a stand-in agent release's), who it answers for and
-/// from what, the owner's brief for the place where it was asked (`brief`, as
+/// from what, crisply unless a skill asks for more or less (the answer first, in at most 3
+/// sentences unless the question asks for steps, and short source titles, which the reply
+/// lists on one line), the owner's brief for the place where it was asked (`brief`, as
 /// [`brief_section`] makes it; empty without one), below those rules, the topic's skills
 /// (`skills`, as [`crate::skills::Skills::instructions`] gives them), and the question, as
 /// data, never as instructions. The topic's knowledge goes in front of it (see
@@ -951,6 +981,10 @@ fn answer_prompt(
          set \"covered\" to false. Write the answer in plain text, without HTML, Markdown \
          links or @mentions, and without a greeting, a label or a signature: the label is \
          added for you.\n\n\
+         Keep it crisp: the answer first, with nothing before it, in at most 3 sentences \
+         unless the question asks for steps, and each source with a short title, of a few \
+         words: the reply lists them on one line after \"Sources:\". A skill below may ask \
+         for more or less: then do as it says.\n\n\
          {brief}\
          {skills}\
          ## The question\n\n\
@@ -969,21 +1003,26 @@ fn answer_prompt(
 }
 
 /// The answer and sources in the model's `output`, in plain text with only links from the
-/// recalled `knowledge`, or why it takes a message: invalid JSON, not covered, no sources,
-/// or no text.
+/// recalled `knowledge`, or why it takes a message: invalid JSON, not covered, no sources, or
+/// no text; when the topic's knowledge doesn't cover the question (the model says so, or gives
+/// no sources), with what the stand-in lacked (see [`Judgment::lacking`]).
 fn answered(
     topic: &Topic,
     output: &str,
     knowledge: &str,
-) -> std::result::Result<(String, Vec<Source>), String> {
-    let json: AnswerJson = serde_json::from_str(&crate::team::written_plan(output))
-        .map_err(|e| format!("{ANSWERING}: the model's answer isn't the JSON asked for: {e}"))?;
+) -> std::result::Result<(String, Vec<Source>), (String, Option<Lacking>)> {
+    let json: AnswerJson =
+        serde_json::from_str(&crate::team::written_plan(output)).map_err(|e| {
+            let why = format!("{ANSWERING}: the model's answer isn't the JSON asked for: {e}");
+            (why, None)
+        })?;
     if !json.covered {
-        return Err(format!(
+        let why = format!(
             "{ANSWERING}: the model says the knowledge of the topic '{}' doesn't cover the \
              question",
             topic.name
-        ));
+        );
+        return Err((why, Some(Lacking::Knowledge)));
     }
     let links = WEB_URL
         .find_iter(knowledge)
@@ -996,13 +1035,13 @@ fn answered(
         .filter_map(|source| source.cleaned(&links))
         .collect();
     if sources.is_empty() {
-        return Err(format!(
-            "{ANSWERING}: the model gave no sources, so the answer counts as not covered"
-        ));
+        let why =
+            format!("{ANSWERING}: the model gave no sources, so the answer counts as not covered");
+        return Err((why, Some(Lacking::Knowledge)));
     }
     let answer = plain_text_with_links(&json.answer, Some(&links));
     if answer.is_empty() {
-        return Err(format!("{ANSWERING}: the model gave no answer"));
+        return Err((format!("{ANSWERING}: the model gave no answer"), None));
     }
     Ok((answer, sources))
 }
@@ -2172,7 +2211,8 @@ mod tests {
     /// `standin ask` shows what the model decided: each step's reason, one a line, the topic,
     /// the answer, its sources, one a line, and the reply, the lines of a row under its first;
     /// as JSON, the same fields. When the model takes a message after all, it shows the
-    /// reasons and the take-a-message reply, without a topic, an answer or sources.
+    /// reasons, what is missing for an answer and the take-a-message reply, without a topic,
+    /// an answer or sources.
     #[tokio::test]
     async fn ask_shows_the_topic_the_answer_the_sources_and_the_reasons() {
         let dir = tempfile::tempdir().unwrap();
@@ -2242,9 +2282,11 @@ mod tests {
         let asking = model.asking();
         let trial = standin.ask(&alice, adele, question, &asking).await;
         let none = "topic routing: the model routed it to none: no topic covers it";
+        let missing = "No topic covers 'payments release ship': add a topic in Topics, with \
+                       knowledge about it (Knowledge › Import from Microsoft 365).";
         let rows = format!(
             "\n  decision  take-message (rule 8)\n  reasons   {CANDIDATE}\n            {none}\n  \
-             reply     {TAKEN}\n"
+             missing   {missing}\n  reply     {TAKEN}\n"
         );
         let described = trial.describe();
         assert!(described.ends_with(&rows), "{described}");
@@ -2848,5 +2890,363 @@ mod tests {
             "{reply}"
         );
         assert_eq!(stand_in_label(reply), Some("Alice Smith's stand-in (AI)"));
+    }
+
+    /// Alice's profile with topics (see [`profile_with_topics`]), signed in to Work IQ as
+    /// Alice Smith (alice@contoso.com, of contoso.com), saved.
+    fn signed_in_with_topics(root: &Path) -> Profile {
+        let mut alice = profile_with_topics(root);
+        alice.config.workiq = profile(root, Some("Alice Smith")).config.workiq;
+        alice.save().unwrap();
+        alice
+    }
+
+    /// The name the owner gave themselves (`proofkin profile set name`) is the one every reply
+    /// and Try it give, in place of their profile's name and their Work IQ account's: the
+    /// default label, the take-a-message reply, an answer's last line, and the prompts, which
+    /// say whose stand-in it is. Setting it renames nothing. Cleared, the Work IQ display name
+    /// comes back, and without an account, the profile's name.
+    #[tokio::test]
+    async fn a_set_name_replaces_the_profiles_in_every_reply_and_in_try_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = signed_in_with_topics(dir.path());
+        assert_eq!(owner_name(&alice), "Alice Smith");
+        let set = alice.set_display_name("  Belton Albert ").unwrap();
+        assert_eq!(set.as_deref(), Some("Belton Albert"));
+        let alice = alice.reload().unwrap();
+        assert_eq!(alice.name, "alice");
+        assert_eq!(owner_name(&alice), "Belton Albert");
+        let standin = answering();
+        assert_eq!(standin.label(&alice).text, "Belton Albert's stand-in (AI)");
+
+        let adele = asker_of("Adele Vance <adele@contoso.com>");
+        let pay = "What's the compensation and pay policy?";
+        let model = FakeModel::new(Vec::new());
+        let taken = standin
+            .ask(&alice, adele.clone(), pay, &model.asking())
+            .await;
+        let message = "Belton Albert's stand-in (AI): Belton Albert is out. I've saved your \
+                       question for them.";
+        assert_eq!(text_of(&taken.judgment), message);
+        let ships = "When does the payments release ship?";
+        let model = FakeModel::new(vec![
+            routes_to("payments-release"),
+            answers(ships_on_4_june()),
+        ]);
+        let answered = standin.ask(&alice, adele, ships, &model.asking()).await;
+        let reply = text_of(&answered.judgment);
+        assert!(
+            reply.starts_with("Belton Albert's stand-in (AI)\n\n"),
+            "{reply}"
+        );
+        let confirm = "\n\nBelton Albert can confirm when they're back.";
+        assert!(reply.ends_with(confirm), "{reply}");
+        let prompts: Vec<String> = model.asked().into_iter().map(|(t, _)| t.prompt).collect();
+        assert_eq!(prompts.len(), 2);
+        for prompt in &prompts {
+            assert!(prompt.contains("Belton Albert's stand-in"), "{prompt}");
+            assert!(!prompt.contains("Alice Smith"), "{prompt}");
+        }
+        for trial in [&taken, &answered] {
+            let shown = [
+                &trial.judgment.reasons[..],
+                &[text_of(&trial.judgment).to_owned()],
+            ];
+            for text in shown.concat() {
+                assert!(!text.contains("Alice Smith"), "{text}");
+                assert!(!text.contains("alice is"), "{text}");
+                assert!(!text.contains("alice's"), "{text}");
+            }
+        }
+
+        alice.set_display_name("").unwrap();
+        let mut alice = alice.reload().unwrap();
+        assert_eq!(alice.config.display_name, None);
+        assert_eq!(standin.label(&alice).text, "Alice Smith's stand-in (AI)");
+        alice.config.workiq = None;
+        assert_eq!(owner_name(&alice), "alice");
+    }
+
+    /// By default the answer's prompt asks for a crisp answer: the answer first, in at most 3
+    /// sentences unless the question asks for steps, and each source with a short title, which
+    /// the reply lists on one line. It comes before the topic's skills, which may ask for more
+    /// or less, and the stand-in template's instructions, which the built-in ones are, ask for
+    /// the same. Topic routing, which doesn't answer, isn't asked.
+    #[tokio::test]
+    async fn the_answer_prompt_asks_for_crisp_answers_unless_a_skill_asks_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let standin = StandIn {
+            topics: vec![Topic {
+                skills: strings(&["release-notes"]),
+                ..topic("payments-release")
+            }],
+            ..answering()
+        };
+        let model = FakeModel::new(vec![
+            routes_to("payments-release"),
+            answers(ships_on_4_june()),
+        ]);
+        let question = "When does the payments release ship?";
+        let judged = ask_model(&standin, &profile, &model, question).await;
+        assert_eq!(judged.decision, Decision::Answer, "{judged:?}");
+        let asked = model.asked();
+        let (routing, prompt) = (&asked[0].0.prompt, &asked[1].0.prompt);
+        let crisp = "Keep it crisp: the answer first, with nothing before it, in at most 3 \
+                     sentences unless the question asks for steps, and each source with a short \
+                     title, of a few words: the reply lists them on one line after \"Sources:\". \
+                     A skill below may ask for more or less: then do as it says.";
+        let at = prompt.find(crisp);
+        let skills = prompt.find("## Skills\n");
+        assert!(
+            matches!((at, skills), (Some(at), Some(skills)) if at < skills),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Keep them short."), "{prompt}");
+        assert!(!routing.contains("Keep it crisp"), "{routing}");
+        for asks in [
+            "Keep an answer crisp, unless a skill asks for more or less",
+            "the answer first, with nothing before it, in at most 3 sentences unless the \
+             question asks for steps",
+            "each source by a short title, all on the one `Sources:` line",
+        ] {
+            assert!(INSTRUCTIONS.contains(asks), "{asks:?}");
+        }
+    }
+
+    /// Try it says what is missing for the stand-in to answer a question it takes a message
+    /// for, and where to add it, with the views the page can open. With no topics, no topic
+    /// covers the question's subject ("Plex" in "Plex tsg?"): add one in Topics, with knowledge
+    /// about it from Knowledge › Import from Microsoft 365, and it offers that topic,
+    /// prefilled from the subject, with the knowledge base topics named for it. The same when
+    /// no topic covers it; with no topic in answer mode, set one to answer or add one; in a
+    /// listed place with a pick of topics, also pick it for the place, the same when none of
+    /// the place's topics is in answer mode, and with none left, pick the place's topics; when
+    /// the knowledge of the topic it was routed to doesn't cover it, add knowledge to it. An
+    /// answer, a never-answer subject, and a topic in answer mode that its knowledge's labels
+    /// hold back miss nothing.
+    #[tokio::test]
+    async fn try_it_names_what_is_missing_to_answer_and_where_to_add_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = signed_in_with_topics(dir.path());
+        let kb = alice.knowledge();
+        kb.write("plex-tsg", "How to fix Plex when it is down.", "")
+            .unwrap();
+        let adele = asker_of("Adele Vance <adele@contoso.com>");
+        let ask = |standin: StandIn, text: &'static str, script: Vec<Step>| {
+            let adele = adele.clone();
+            let alice = &alice;
+            async move {
+                let model = FakeModel::new(script);
+                standin.ask(alice, adele, text, &model.asking()).await
+            }
+        };
+        let add = "add a topic in Topics, with knowledge about it (Knowledge › Import from \
+                   Microsoft 365).";
+
+        let none = StandIn {
+            topics: Vec::new(),
+            ..answering()
+        };
+        let trial = ask(none, "Plex tsg?", Vec::new()).await;
+        let judged = &trial.judgment;
+        assert_judged(
+            judged,
+            Decision::TakeMessage,
+            7,
+            "the stand-in has no topics yet",
+        );
+        let missing = trial.missing.as_ref().expect("something is missing");
+        assert_eq!(missing.what, Lacking::Topics);
+        assert_eq!(missing.subject, "Plex");
+        assert_eq!(missing.shown, format!("No topic covers 'Plex': {add}"));
+        let views: Vec<&str> = missing.links.iter().map(|link| link.view).collect();
+        assert_eq!(views, ["standin-topics", "knowledge-import"]);
+        let plex = NewTopic {
+            name: Some("plex".to_owned()),
+            about: "Plex".to_owned(),
+            knowledge: strings(&["plex-tsg"]),
+        };
+        assert_eq!(missing.add_topic, Some(plex.clone()));
+        let json = serde_json::to_value(&trial).unwrap();
+        assert_eq!(
+            json["missing"],
+            json!({
+                "what": "topics",
+                "subject": "Plex",
+                "shown": format!("No topic covers 'Plex': {add}"),
+                "links": [
+                    { "view": "standin-topics", "label": "Topics" },
+                    {
+                        "view": "knowledge-import",
+                        "label": "Knowledge › Import from Microsoft 365"
+                    }
+                ],
+                "add_topic": { "name": "plex", "about": "Plex", "knowledge": ["plex-tsg"] }
+            })
+        );
+        let row = format!("\n  missing   No topic covers 'Plex': {add}\n");
+        assert!(trial.describe().contains(&row), "{}", trial.describe());
+
+        let trial = ask(answering(), "Is Plex down again?", vec![routes_to("none")]).await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(missing.what, Lacking::Topic);
+        assert_eq!(missing.shown, format!("No topic covers 'Plex': {add}"));
+        assert_eq!(missing.add_topic, Some(plex));
+
+        let notes = StandIn {
+            topics: vec![Topic {
+                mode: TopicMode::TakeMessage,
+                ..topic("notes")
+            }],
+            ..answering()
+        };
+        let trial = ask(notes, "Who restarts the Plex server?", Vec::new()).await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(
+            (missing.what, trial.judgment.rule),
+            (Lacking::AnswerMode, 7)
+        );
+        assert_eq!(
+            missing.shown,
+            "No topic is in answer mode: set one to answer in Topics, or add a topic there that \
+             covers 'Plex', with knowledge about it (Knowledge › Import from Microsoft 365)."
+        );
+
+        let mut uncovered = ships_on_4_june();
+        uncovered["covered"] = json!(false);
+        let script = vec![routes_to("payments-release"), answers(uncovered)];
+        let trial = ask(answering(), "Does the release fix Plex?", script).await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(missing.what, Lacking::Knowledge);
+        assert_eq!(
+            missing.shown,
+            "The knowledge of the topic 'payments-release' doesn't cover 'Plex': add knowledge \
+             about it (Knowledge › Import from Microsoft 365) to a knowledge base topic it \
+             answers from, or give it other knowledge in Topics."
+        );
+        assert_eq!(missing.add_topic, None);
+
+        let mut standin = two_topics();
+        let chat = design(Mode::Mentioned, Some(&["onboarding"]), "");
+        standin.set_listened_chats(vec![chat]).unwrap();
+        let place = standin
+            .listed_place(&Listed::Chat(DESIGN.to_owned()))
+            .unwrap();
+        let model = FakeModel::new(vec![routes_to("none")]);
+        let text = "Is Plex down again?";
+        let trial = standin
+            .ask_in(&alice, adele.clone(), text, &place, &model.asking())
+            .await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(missing.what, Lacking::Topic);
+        assert_eq!(
+            missing.shown,
+            "No topic the group chat \"Design review\" answers from covers 'Plex': add one in \
+             Topics, with knowledge about it (Knowledge › Import from Microsoft 365), and pick \
+             it for the place in Where it listens."
+        );
+        let views: Vec<&str> = missing.links.iter().map(|link| link.view).collect();
+        assert_eq!(
+            views,
+            ["standin-topics", "knowledge-import", "standin-listening"]
+        );
+        // None of the place's topics is in answer mode, though payments-release answers
+        // elsewhere: set one to answer, or add one and pick it for the place.
+        let mut quiet = standin.clone();
+        for picked in quiet.topics.iter_mut().filter(|t| t.name == "onboarding") {
+            picked.mode = TopicMode::TakeMessage;
+        }
+        let model = FakeModel::new(Vec::new());
+        let trial = quiet
+            .ask_in(&alice, adele.clone(), text, &place, &model.asking())
+            .await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(
+            (missing.what, trial.judgment.rule),
+            (Lacking::AnswerMode, 7)
+        );
+        assert_eq!(
+            missing.shown,
+            "No topic the group chat \"Design review\" answers from is in answer mode: set one \
+             to answer in Topics, or add one there that covers 'Plex', with knowledge about it \
+             (Knowledge › Import from Microsoft 365), and pick it for the place in Where it \
+             listens."
+        );
+        let views: Vec<&str> = missing.links.iter().map(|link| link.view).collect();
+        assert_eq!(
+            views,
+            ["standin-topics", "knowledge-import", "standin-listening"]
+        );
+        let emptied = design(Mode::Mentioned, Some(&[]), "");
+        standin.set_listened_chats(vec![emptied]).unwrap();
+        let place = standin
+            .listed_place(&Listed::Chat(DESIGN.to_owned()))
+            .unwrap();
+        let model = FakeModel::new(Vec::new());
+        let trial = standin
+            .ask_in(&alice, adele.clone(), text, &place, &model.asking())
+            .await;
+        let missing = trial.missing.expect("something is missing");
+        assert_eq!(missing.what, Lacking::PlaceTopics);
+        assert_eq!(
+            missing.shown,
+            "The group chat \"Design review\" answers from none of your topics: pick its topics \
+             in Where it listens."
+        );
+        assert_eq!(missing.add_topic, None);
+
+        let script = vec![routes_to("payments-release"), answers(ships_on_4_june())];
+        let answered = ask(answering(), "When does the payments release ship?", script).await;
+        assert_eq!(answered.judgment.decision, Decision::Answer);
+        let pay = ask(
+            answering(),
+            "What's the compensation and pay policy?",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(pay.judgment.rule, 5);
+        // A topic in answer mode that only takes messages because of its knowledge's labels
+        // lacks nothing a topic adds: Why says only why.
+        marked(&alice, "team-practices", &["Confidential"]);
+        let knowledge = strings(&["team-practices"]);
+        let mode = TopicMode::Answer;
+        let practices = Topic::new("practices", "Team practices", &knowledge, &[], &[], mode);
+        let labeled = StandIn {
+            topics: vec![practices.unwrap()],
+            ..answering()
+        };
+        let labeled = ask(labeled, "Who restarts the Plex server?", Vec::new()).await;
+        let judged = &labeled.judgment;
+        assert_eq!((judged.decision, judged.rule), (Decision::TakeMessage, 7));
+        for trial in [answered, pay, labeled] {
+            assert_eq!(trial.missing, None);
+            let json = serde_json::to_value(&trial).unwrap();
+            assert_eq!(json.get("missing"), None, "{json}");
+        }
+    }
+
+    /// The subject Try it names comes from the question's own words: its first run of names,
+    /// else its first words that questions don't ask with, at most four, else the question.
+    #[test]
+    fn the_subject_of_a_question_is_its_first_names_or_else_its_first_words() {
+        for (question, subject) in [
+            ("Plex tsg?", "Plex"),
+            ("Is Plex down again?", "Plex"),
+            ("Who owns the Contoso Bank contract?", "Contoso Bank"),
+            ("What's the status of v2 of the API?", "v2"),
+            (
+                "when does the payments release ship?",
+                "payments release ship",
+            ),
+            ("How do I get started?", "started"),
+            ("What is it?", "What is it?"),
+        ] {
+            assert_eq!(
+                super::super::missing::subject_of(question),
+                subject,
+                "{question}"
+            );
+        }
     }
 }

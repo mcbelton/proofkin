@@ -2971,6 +2971,14 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
 .standin-entry .standin-place-brief { width: 100%; resize: vertical; }
 .standin-try-subject { overflow-wrap: anywhere; }
+/* Try it's Why: what is missing for an answer, in words, then buttons to where to add it. */
+.standin-missing { display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.standin-missing-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#standin-away-message-note { overflow-wrap: anywhere; }
+/* Settings › This agent › Your name: the field with its hint, its error, then Cancel and Save. */
+.owner-name { display: flex; flex-direction: column; gap: 8px; }
+#owner-name-error:empty { display: none; }
+#owner-name::placeholder { color: var(--muted); opacity: 1; }
 .standin-found-channels { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding: 0; list-style: none; }
 .standin-found-channels li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .standin-found-channels .standin-readers { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }

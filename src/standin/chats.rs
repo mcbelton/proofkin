@@ -79,6 +79,7 @@ use super::answers::SendTo;
 use super::audience::{self, Outside, Outsiders};
 use super::away::{self, Absence, Connect, Failure, Log, Replies, local, time_in};
 use super::channels::{self, Thread};
+use super::conversations;
 use super::listening::{Listen, Mode, Place, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};

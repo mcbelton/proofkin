@@ -408,10 +408,12 @@ impl Digest {
     }
 
     /// The digest in full, as `proofkin standin digest` prints it and the mail to the owner's
-    /// own address holds it, for the profile `profile`, with times in `tz`.
-    pub fn describe<Tz: TimeZone>(&self, profile: &str, tz: &Tz) -> String {
+    /// own address holds it, for the stand-in of the owner called `owner` (see
+    /// [`super::owner_name`]) of the profile `profile`, whose name only its commands give,
+    /// with times in `tz`.
+    pub fn describe<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
         let mut text = format!(
-            "profile '{profile}': the stand-in's digest from {} to {}\n  {}\n  {}\n",
+            "{owner}'s stand-in: the digest from {} to {}\n  {}\n  {}\n",
             time_in(self.from, tz),
             time_in(self.to, tz),
             self.counts.describe(),
@@ -480,8 +482,9 @@ impl Digest {
     }
 
     /// The digest for a Teams chat, which may have other members: only the counts, and where
-    /// the details are; no names and no questions.
-    pub fn teams_text<Tz: TimeZone>(&self, profile: &str, tz: &Tz) -> String {
+    /// the details are; no askers and no questions. It names the stand-in by its owner,
+    /// `owner`, and the profile `profile` only in its command.
+    pub fn teams_text<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
         let mut parts = vec![self.counts.describe(), self.summary_waiting()];
         if !self.failed.is_empty() {
             parts.push(plural(
@@ -504,8 +507,8 @@ impl Digest {
             ));
         }
         format!(
-            "Proofkin: your stand-in's digest from {} to {} (profile {profile}): {}. {DETAILS} \
-             --profile {profile}",
+            "Proofkin: the digest of {owner}'s stand-in from {} to {}: {}. {DETAILS} --profile \
+             {profile}",
             time_in(self.from, tz),
             time_in(self.to, tz),
             parts.join("; ")
@@ -612,8 +615,9 @@ impl View {
         })
     }
 
-    /// What `proofkin standin digest` prints for the profile `profile`, with times in `tz`.
-    pub fn describe<Tz: TimeZone>(&self, profile: &str, tz: &Tz) -> String {
+    /// What `proofkin standin digest` prints for the stand-in of the owner called `owner` (see
+    /// [`super::owner_name`]) of the profile `profile`, with times in `tz`.
+    pub fn describe<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
         let mut text = match (&self.digest, self.period) {
             (Some(digest), Some(period)) => {
                 let covers = match period {
@@ -621,10 +625,10 @@ impl View {
                     Period::Last => "it covers your last time away".to_owned(),
                     Period::Since(secs) => format!("it covers the last {}", timeout_text(secs)),
                 };
-                format!("{}{covers}\n", digest.describe(profile, tz))
+                format!("{}{covers}\n", digest.describe(owner, profile, tz))
             }
             _ => format!(
-                "profile '{profile}': no time away yet: the digest covers one once the stand-in \
+                "{owner}'s stand-in: no time away yet: the digest covers one once the stand-in \
                  is on and you are away; for the last 7 days: proofkin standin digest --since 7d \
                  --profile {profile}\n"
             ),
@@ -972,12 +976,12 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let Some(notifier) = Notifier::with_client(&profile, client.clone()) else {
             return Delivery::WebOnly;
         };
-        let name = &profile.name;
+        let (owner, name) = (super::owner_name(&profile), &profile.name);
         let sent = notifier
             .send_standin_digest(
                 &digest.subject(),
-                &digest.describe(name, &self.tz),
-                &digest.teams_text(name, &self.tz),
+                &digest.describe(&owner, name, &self.tz),
+                &digest.teams_text(&owner, name, &self.tz),
             )
             .await;
         match sent {
@@ -1286,6 +1290,8 @@ mod tests {
                     .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned())),
                 off_subject: None,
                 model: None,
+                away_line: None,
+                lacking: None,
             };
             log::record(&self.profile, &question, None, &judged).unwrap()
         }
@@ -1402,13 +1408,13 @@ mod tests {
         assert_eq!(digest.not_running, [polls.gaps[1]]);
         assert_eq!(digest.budget_spent, [utc("2026-12-15 15:02")]);
 
-        let text = digest.describe("alice", &plus_one());
+        let text = digest.describe("Alice Smith", "alice", &plus_one());
         let first_line = format!(
             "  {}  Mon 2026-12-14 11:00  Adele Vance (adele@contoso.com)\n",
             answered.id
         );
         for part in [
-            "profile 'alice': the stand-in's digest from Mon 2026-12-14 09:00 to Wed 2026-12-16 \
+            "Alice Smith's stand-in: the digest from Mon 2026-12-14 09:00 to Wed 2026-12-16 \
              18:00\n  5 questions: 2 answered, 2 messages taken, 1 skipped\n  1 message waits \
              for you in the queue\n",
             "\nanswered:\n",
@@ -1525,7 +1531,8 @@ mod tests {
     }
 
     /// In a Teams chat, which may have other members, the digest has only the counts and
-    /// where the details are: no names and no questions.
+    /// where the details are: no askers and no questions. It names the stand-in by its owner's
+    /// name, and the profile only in the command it gives.
     #[tokio::test]
     async fn in_a_teams_chat_the_digest_has_only_the_counts() {
         let chat = "19:crew_1@thread.v2".to_owned();
@@ -1546,8 +1553,8 @@ mod tests {
         let text = arguments["jsonBody"]["body"]["content"].as_str().unwrap();
         assert_eq!(
             text,
-            "Proofkin: your stand-in's digest from Mon 2026-12-14 09:00 to Wed 2026-12-16 10:00 \
-             (profile alice): 2 questions: 1 answered, 1 message taken, 0 skipped; 1 message \
+            "Proofkin: the digest of Alice Smith's stand-in from Mon 2026-12-14 09:00 to Wed \
+             2026-12-16 10:00: 2 questions: 1 answered, 1 message taken, 0 skipped; 1 message \
              waits for you. The details are only in Proofkin's web UI (the Stand-in card) and \
              with: proofkin standin digest --profile alice"
         );
@@ -1575,7 +1582,7 @@ mod tests {
         let now = utc("2026-12-15 08:00");
         let view = View::of(&alice.profile, now, None, &plus_one()).unwrap();
         assert_eq!(view.period, Some(Period::Away));
-        let shown = view.describe("alice", &plus_one());
+        let shown = view.describe("Alice Smith", "alice", &plus_one());
         let so_far = "you are away: it covers your time away so far";
         assert!(shown.contains(so_far), "{shown}");
 
@@ -1586,7 +1593,7 @@ mod tests {
         assert_eq!(alice.state().last.unwrap().delivery, Delivery::WebOnly);
         let now = utc("2026-12-16 10:00");
         let view = View::of(&alice.profile, now, None, &plus_one()).unwrap();
-        let shown = view.describe("alice", &plus_one());
+        let shown = view.describe("Alice Smith", "alice", &plus_one());
         assert!(shown.contains("it covers your last time away"), "{shown}");
         let last = "the last digest, when you were back, from Mon 2026-12-14 09:00 to Wed \
                     2026-12-16 10:00 is in the web UI only, as no sign-off notices are set to \

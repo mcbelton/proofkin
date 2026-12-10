@@ -478,7 +478,10 @@ mod tests {
             .iter()
             .map(|r| r.id.as_str())
             .collect();
-        assert_eq!(requirements, ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]);
+        assert_eq!(
+            requirements,
+            ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"]
+        );
         let cases = &blueprint.evals.cases;
         // Every case answers from the knowledge fixture, and an expectation decides whether
         // it passes: a judge's score never does.

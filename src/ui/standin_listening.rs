@@ -21,7 +21,7 @@ use crate::standin::listening::{
     ChatType, ListenedChat, ListenedTeam, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceTopics,
     UnlistedChats, When, checked_channel,
 };
-use crate::standin::{StandIn, owner_name, places};
+use crate::standin::{StandIn, places};
 use crate::workiq::client::Client;
 
 /// The fields of `standin.json` saving writes, as the request names them.
@@ -231,7 +231,8 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
         "unlisted_chats_shown": standin.unlisted_chats.describe(),
         "mention_names": standin.mention_names,
         "mention_names_shown": standin.describe_mention_names(),
-        "display_name": owner_name(profile),
+        // The name Teams knows the owner by, which mentions them: their Work IQ account's.
+        "display_name": profile.workiq_name().unwrap_or_else(|| profile.name.clone()),
         "chats": chats,
         "teams": teams,
         "channels": channels,

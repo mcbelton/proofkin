@@ -41,6 +41,11 @@
 //   default, it says it covers only a topic without labels that isn't marked personal, never a
 //   topic with labels, one marked personal or a skill, and turns on and off through its own API,
 //   saying "Saving…" and showing a refusal inline.
+// name:     This agent › Your name (#1889), after Name and identity: empty, it shows the name the
+//   stand-in falls back to (the Work IQ display name) and says where it comes from; it saves
+//   through /api/profile/name only once changed, saying "Saving…", shows a refusal inline keeping
+//   what was typed, Cancel puts the name back, clearing it goes back to the fallback, and the
+//   stand-in's General tab shows and changes the same name.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -49,7 +54,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -152,11 +157,26 @@ const me = {
     },
   ],
 };
+// Your name (#1889): none of the owner's own, so the stand-in calls them by their Work IQ name.
+const nameInfo = { name: "Ada Lovelace", set: null, default: "Ada Lovelace", default_from: "workiq", profile: "boss", max_chars: 100 };
+/// Sets your name as the agent does: trimmed, empty clears it; the stand-in's label follows.
+function setName(name) {
+  const set = String(name ?? "").trim() || null;
+  Object.assign(nameInfo, { set, name: set ?? nameInfo.default });
+  standinInfo.label = { ...standinInfo.label, text: `${nameInfo.name}'s stand-in (AI)`, default_text: `${nameInfo.name}'s stand-in (AI)` };
+  return nameInfo;
+}
 const standinInfo = {
   enabled: false, active: false, inactive: [{ reason: "it is off" }],
   away: { setting: "auto", setting_shown: "auto", now: false },
   polls: { last_ms: 0, gaps: [] },
-  label: { text: "boss's stand-in (AI)", set: null, default_text: "boss's stand-in (AI)" },
+  label: { text: "Ada Lovelace's stand-in (AI)", set: null, default_text: "Ada Lovelace's stand-in (AI)" },
+  name: nameInfo,
+  away_message: {
+    set: null, max_chars: 300, placeholders: ["{name}", "{until}"], owner: "Ada Lovelace", until: null,
+    until_unknown: "further notice", default_line: "Ada Lovelace is out. I've saved your question for them.",
+    line: "Ada Lovelace is out. I've saved your question for them.",
+  },
   topics: [], never: { subjects: [] },
   model: { set: null, uses: null, problem: null },
   agent: { set: null, shown: "the built-in one" },
@@ -210,8 +230,11 @@ answer("GET /api/standin", () => standinInfo);
 answer("PUT /api/standin", (body) => {
   if (body.retention) standinInfo.retention = { days: parseInt(body.retention, 10) };
   if ("enabled" in body) standinInfo.enabled = body.enabled;
+  if ("name" in body) setName(body.name);
   return standinInfo;
 });
+answer("GET /api/profile/name", () => nameInfo);
+answer("PUT /api/profile/name", (body) => setName(body.name));
 const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };
 answer("GET /api/workers", workers);
 answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });
@@ -312,7 +335,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel, loadChatSettings })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -338,7 +361,7 @@ function confirmWith(yes) {
 async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadMergeFreezeSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel(),
+    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadOwnerName(), S.loadWorkers(), S.loadConnect(), S.loadTunnel(),
     S.loadChatSettings()]);
   S.settingsRefresh();
 }
@@ -399,7 +422,8 @@ async function sectionsCases() {
     assert.notEqual(nowValue(setting.id), "Loading…", `${setting.id} shows its value once the page knows it`);
   }
   const expected = {
-    identity: "boss · profile boss · internet", "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
+    identity: "boss · profile boss · internet", "your-name": "Ada Lovelace (your Work IQ display name)",
+    "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
     "install-releases": "Off",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "delegate-knowledge": "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
@@ -1521,10 +1545,99 @@ async function knowledgeCases() {
   assert.equal(nowValue("delegate-knowledge"), "Off");
 }
 
+// ---------- your name ----------
+async function nameCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/agent");
+  const box = $('[data-setting="your-name"]');
+  assert.ok($("#settings-agent").contains(box));
+  assert.equal(box.previousElementSibling, $('[data-setting="identity"]'), "after Name and identity");
+  assert.equal(words($("#setting-your-name-h")), "Your name");
+  const input = $("#owner-name");
+  const save = $("#owner-name-save");
+  const cancel = $("#owner-name-cancel");
+  const error = $("#owner-name-error");
+  const hint = () => words($("#owner-name-hint"));
+  assert.equal(words(document.querySelector('label[for="owner-name"]')), "Your name");
+  assert.deepEqual(input.getAttribute("aria-describedby").split(/\s+/), ["owner-name-hint", "owner-name-error"]);
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.ok(words($("#setting-your-name-what")).includes("It doesn't rename the profile."));
+
+  // Empty, it shows the name the stand-in falls back to, and where that comes from.
+  assert.equal(input.value, "");
+  assert.ok(!input.disabled);
+  assert.equal(input.getAttribute("placeholder"), "Ada Lovelace");
+  assert.equal(hint(), "Empty: the stand-in calls you Ada Lovelace, your Work IQ display name. Clearing it goes back to that name. It doesn't rename the profile boss.");
+  assert.equal(nowValue("your-name"), "Ada Lovelace (your Work IQ display name)");
+  assert.ok(save.disabled && cancel.disabled, "nothing to save yet");
+  assert.deepEqual(plain(S.settingsFind("your name")), ["your-name"]);
+
+  // Typed, it saves through its own API, saying so while it saves; the stand-in's card then
+  // shows its label with the name.
+  input.value = " Belton Albert ";
+  await fire(input, "input");
+  assert.ok(!save.disabled && !cancel.disabled);
+  const saving = writes(() => fire($("#owner-name-form"), "submit"));
+  assert.ok(save.disabled && save.textContent === "Saving…" && input.disabled, "it says so while it saves");
+  assert.deepEqual(await saving, [{ method: "PUT", path: "/api/profile/name", body: { name: " Belton Albert " } }]);
+  assert.equal(save.textContent, "Save name");
+  assert.equal(input.value, "Belton Albert");
+  assert.ok(save.disabled && cancel.disabled && !input.disabled);
+  assert.equal(toasts.at(-1).text, "Your name is saved: Belton Albert");
+  assert.ok(words($("#standin")).includes("Label Belton Albert's stand-in (AI)"), words($("#standin")));
+  S.settingsRefresh();
+  assert.equal(nowValue("your-name"), "Belton Albert");
+
+  // A refusal shows inline in the agent's words, keeping what was typed; Cancel puts the name
+  // back.
+  answer("PUT /api/profile/name", () => {
+    throw new Error("your name has at most 100 characters, not 101");
+  });
+  input.value = "B".repeat(101);
+  await fire(input, "input");
+  await fire($("#owner-name-form"), "submit");
+  assert.equal(words(error), "your name has at most 100 characters, not 101");
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  assert.equal(input.value, "B".repeat(101));
+  assert.equal(document.activeElement, input);
+  assert.ok(!save.disabled, "it can be tried again");
+  await fire(cancel, "click");
+  assert.equal(input.value, "Belton Albert");
+  assert.equal(words(error), "");
+  assert.equal(input.getAttribute("aria-invalid"), null);
+  assert.ok(save.disabled && cancel.disabled);
+
+  // Cleared, it goes back to the name it falls back to.
+  answer("PUT /api/profile/name", (body) => setName(body.name));
+  input.value = "";
+  await fire(input, "input");
+  assert.deepEqual(await writes(() => fire($("#owner-name-form"), "submit")),
+    [{ method: "PUT", path: "/api/profile/name", body: { name: "" } }]);
+  assert.equal(input.value, "");
+  assert.equal(input.getAttribute("placeholder"), "Ada Lovelace");
+  assert.equal(toasts.at(-1).text, "Your name is cleared: the stand-in calls you Ada Lovelace");
+  S.settingsRefresh();
+  assert.equal(nowValue("your-name"), "Ada Lovelace (your Work IQ display name)");
+
+  // The stand-in's General tab shows the same name and changes it, and this field follows.
+  await fire($("#standin-open"), "click");
+  assert.ok($("#standin-dialog").open);
+  assert.equal($("#standin-owner-name").value, "");
+  assert.equal($("#standin-owner-name").getAttribute("placeholder"), "Ada Lovelace");
+  $("#standin-owner-name").value = "Belton A.";
+  assert.deepEqual(await writes(() => fire($("#standin-general-form"), "submit")),
+    [{ method: "PUT", path: "/api/standin", body: { name: "Belton A." } }]);
+  $("#standin-dialog").close();
+  assert.equal(input.value, "Belton A.");
+  S.settingsRefresh();
+  assert.equal(nowValue("your-name"), "Belton A.");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases,
+  held: heldCases, knowledge: knowledgeCases, name: nameCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

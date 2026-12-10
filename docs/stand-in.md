@@ -23,7 +23,7 @@ IQ calls and work items as given, aligned with what the work items
 [#843](https://github.com/mcbelton/proofkin/issues/843)) settle.
 [#847](https://github.com/mcbelton/proofkin/issues/847) decided what they left open (see
 [Decisions](#decisions)); what is still open is under [Open questions](#open-questions). In
-examples, *Name* is the owner's name: the profile's display name.
+examples, *Name* is the owner's name (see [Your name](#your-name)).
 
 ## Goals and non-goals
 
@@ -107,9 +107,9 @@ describes:
    exception: they judge a question as if the stand-in were on and the owner away, and say so.
    They keep nothing and count toward no limit.
 2. Every reply it posts carries the label ("*Name*'s stand-in (AI)" by default, with *Name* the
-   profile's display name), added by the runtime. It trims the label and appends ` (AI)` unless
-   the label already ends with `(AI)`, so neither the configuration nor the model's output can
-   remove the marker, and no reply claims to be the owner.
+   owner's name, see [Your name](#your-name)), added by the runtime. It trims the label and
+   appends ` (AI)` unless the label already ends with `(AI)`, so neither the configuration nor
+   the model's output can remove the marker, and no reply claims to be the owner.
 3. Every answer comes only from the chosen topic and lists its sources. When the topic doesn't
    cover the question, or the answer has no sources, the asker gets the take-a-message reply
    instead.
@@ -243,13 +243,55 @@ For a topic that answers, the model answers only from that topic's knowledge (an
 read-only skills and MCP tools), with its sources, and abstains when the knowledge doesn't
 cover the question. An answer without sources counts as not covered. The runtime, not the
 model, builds the reply and posts it, quoting the question: the label, then the answer, then
-"Sources: …", then "*Name* can confirm when they're back."
+"Sources: …" with every source on that one line, then "*Name* can confirm when they're back."
+when it is the conversation's first reply in the absence (see below).
+
+**Crisp answers.** By default the answer's prompt, and the `stand-in` template's instructions
+that a stand-in agent's release starts from, ask the model for a crisp answer
+([#1889](https://github.com/mcbelton/proofkin/issues/1889)): the answer first, with nothing
+before it, in at most 3 sentences unless the question asks for steps, and each source by a
+short title of a few words, which the reply lists on the one "Sources:" line. A skill of the
+topic can ask for more or less, such as full steps or a one-line answer: the prompt gives the
+topic's skills after this rule, and tells the model to do as a skill says. The template's
+requirement R8 says this, and its eval case E8 checks that a one-line question gets a short
+answer, first, with its source on the Sources line. A stand-in agent release without E8 (one
+released before E8 was added) leaves out one of the template's eval cases, so the stand-in
+can't use it: it takes messages, saying why, until the agent has E8 and is evaluated and
+released again (see [Factory evals](#factory-evals-with-attack-cases)).
 
 Otherwise it takes a message: the reply says the question is saved for the owner, and the
-question goes to the owner's queue. Its text is "*label*: *Name* is out[ until *date*]. I've
-saved your question for them.[ For urgent issues, contact *escalation*.]". The parts in
-brackets are left out when the absence has no end date (`away on`, or automatic replies that
-are `alwaysEnabled`) or when there is no escalation contact.
+question goes to the owner's queue. Its text is "*label*: *away line*[ For urgent issues,
+contact *escalation*.]", where the away line is "*Name* is out[ until *date*]. I've saved
+your question for them.", or the owner's away message in its place (`away_message`, see
+[Fields](#fields)). The date is left out when the absence has no end date (`away on`, or
+automatic replies that are `alwaysEnabled`), and the escalation contact when there is none.
+
+**The away line, once a conversation and absence.** While the owner is away, each
+conversation hears the away line once ([#1889](https://github.com/mcbelton/proofkin/issues/1889)):
+
+- The conversation's first take-a-message reply says it. Later ones there, in the same
+  absence, say only "*label*: I've saved your question for *Name*.[ For urgent issues,
+  contact *escalation*.]": the escalation contact stays.
+- An answer ends "*Name* can confirm when they're back." only as the conversation's first
+  reply in the absence; later answers end with their sources. An answer doesn't say the away
+  line, so the first take-a-message reply after one still says it.
+- A conversation is a Teams chat (1:1, group or meeting), one thread of a watched channel, or
+  the chat of a peer (`peer:<name>`) or of an agent connected over MCP or A2A. Another chat,
+  or another thread, hears the line again.
+- An absence starts when the owner was last back, as the digest's watcher notes it (see
+  [Back, and the digest](#back-and-the-digest)), and with `away auto` not before the automatic
+  replies' schedule starts. The next absence says the line again.
+- The log keeps, for each reply given while the owner is away, whether it said the away line
+  (`away_line` in its entry), so a restart of the agent doesn't make it say the line again. A
+  dry run's replies count, as they would have been posted; a reply whose post failed doesn't,
+  as no one read it. Replies while the owner isn't away, where they set it to answer always,
+  don't count either: they never say the owner is out (see
+  [The Where it listens tab](#the-where-it-listens-tab)).
+- Try it and `standin ask` are a conversation of their own: they always show the first reply,
+  and read and change nothing of the others.
+
+Whatever it leaves out, every reply starts with the label, which says an AI wrote it: the
+first and the later ones, answers and take-a-message replies, in every place.
 
 Replies are plain text: HTML and @mentions in the model's output are escaped, and only links
 from the knowledge the model was given are kept. MCP tool results do not authorize links, so
@@ -257,7 +299,7 @@ topics that answer only from MCP tools give replies without links. Teams shows t
 sent from the owner's account, because they're posted with the owner's sign-in; the label says
 an AI wrote them. This is what the asker sees.
 
-**An answer**, in a 1:1 or group chat, quoting the question:
+**An answer**, the first reply in a 1:1 or group chat, quoting the question:
 
 > > **Asker:** When does the payments release ship?
 >
@@ -269,17 +311,40 @@ an AI wrote them. This is what the asker sees.
 >
 > *Name* can confirm when they're back.
 
+**A later answer** in the same chat and absence, without the last line:
+
+> > **Asker:** And is the go/no-go meeting still on the 11th?
+>
+> *Name*'s stand-in (AI)
+>
+> Yes: the go/no-go meeting is on Wednesday, Dec 11, at 10:00.
+>
+> Sources: payments-release: "Release plan, December"
+
 **The take-a-message reply**, for a never-answer subject, an asker outside the owner's
 organization or not on a set allow list, a question no topic covers, a `take-message` topic, or
-when the model abstains or gives no sources:
+when the model abstains or gives no sources. The first in a conversation says the away line:
 
 > > **Asker:** Can we talk about my promotion before the end of the year?
 >
 > *Name*'s stand-in (AI): *Name* is out until Dec 15. I've saved your question for them. For
 > urgent issues, contact *escalation contact*.
 
-**An answer in a watched channel**, as a reply in the thread of the message that @mentioned
-the owner:
+A later one there, in the same absence:
+
+> > **Asker:** Could we also move my review to January?
+>
+> *Name*'s stand-in (AI): I've saved your question for *Name*. For urgent issues, contact
+> *escalation contact*.
+
+With the away message `{name} is at a conference until {until}. I've saved your question for
+them.`, the first one is:
+
+> *Name*'s stand-in (AI): *Name* is at a conference until Dec 15. I've saved your question for
+> them. For urgent issues, contact *escalation contact*.
+
+**An answer in a watched channel**, the first reply in the thread of the message that
+@mentioned the owner:
 
 > *Name*'s stand-in (AI)
 >
@@ -371,7 +436,7 @@ the web UI's **Stand-in** card), or answer it
   Answered by Alice Smith on 2027-01-15.
   ```
 
-  The name is the owner's Work IQ display name (or the profile's name), and the entry goes
+  The name is the owner's name (see [Your name](#your-name)), and the entry goes
   through the knowledge base like any edit, so it is redacted the same way.
 
 Either one marks the question done. Every answer goes into the question's log entry: when, the
@@ -399,7 +464,8 @@ placeholders until those commands' work items settle them.
 | --- | --- | --- |
 | `enabled` | Whether the stand-in is on. | Off |
 | `away` | When it is active: `auto` (while the owner's Outlook automatic replies are on, always or within their schedule; see [Away](#away)), `on` or `off`. | `auto` |
-| `label` | How replies are signed. The label is trimmed, then ` (AI)` is appended unless it already ends with `(AI)`. For example, `Alice, not an AI` becomes `Alice, not an AI (AI)`. | "*Name*'s stand-in (AI)", with *Name* the profile's display name |
+| `label` | How replies are signed. The label is trimmed, then ` (AI)` is appended unless it already ends with `(AI)`. For example, `Alice, not an AI` becomes `Alice, not an AI (AI)`. | "*Name*'s stand-in (AI)", with *Name* the owner's name (see [Your name](#your-name)) |
+| `away_message` | The owner's away message (`proofkin standin away-message "<text>"`, or **Your away message** on the dialog's **General** tab): one line of at most 300 characters, counted as characters after trimming. It replaces the whole away line, "*Name* is out[ until *date*]. I've saved your question for them.", in a conversation's first take-a-message reply (see [The answer or the take-a-message reply](#the-answer-or-the-take-a-message-reply)), so it should say the question is saved if askers are to read that. `{name}` becomes the owner's name and `{until}` the day the absence ends, or "further notice" when it has no known end; both are matched in any case, and any other placeholder is refused. The label still comes first, and the escalation contact after it. Empty goes back to the default ([#1889](https://github.com/mcbelton/proofkin/issues/1889)). | None: the default away line |
 | `topics[]` | The topics it answers from, each with the fields below. | None |
 | `topics[].name` | The topic's name: letters, digits, `-`, `_` and `.`, but not `never` or `none`, which [topic routing](#2-topic-routing) uses. | Required |
 | `topics[].description` | What the topic covers (`--about`). | Required |
@@ -428,6 +494,65 @@ placeholders until those commands' work items settle them.
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
 | `digest_daily` | Whether the digest is also sent each morning, at the start of the owner's working hours, while the owner is away (left out of the file when off). | Off |
 | `budget` | The stand-in's own daily Work IQ budget, in calls, separate from the profile's budget for plans. | 600 calls a day |
+
+#### Your name
+
+*Name*, the owner's name in every reply, the default label, the prompts the model gets, the
+digest, the FAQ entries **Save to topic** adds and Try it, is the name the owner gave
+themselves ([#1889](https://github.com/mcbelton/proofkin/issues/1889)). It isn't in
+`standin.json`: it is the profile's setting (`display_name` in `profile.json`), and it isn't the
+profile's name, which stays the profile's ID, so setting it renames nothing. The owner sets it
+in any of three places, which change the same setting:
+
+- `proofkin profile set name "Belton Albert" --profile boss`;
+- **Settings › This agent › Your name** in the web UI;
+- **Your name** on the Stand-in dialog's **General** tab.
+
+It is one line of at most 100 characters, trimmed. An empty name clears it, and then *Name*
+falls back to:
+
+1. the display name of the profile's Work IQ account, when it is a name (sign-in keeps an
+   address there when the account has none, and that doesn't count);
+2. else the profile's name.
+
+Once a name is set, the stand-in never calls the owner by the profile's name. While the field
+is empty, both screens show the name it falls back to in it, and the hint below says where
+that name comes from ("Empty: the stand-in calls you Alice Smith, your Work IQ display name.
+Clearing it goes back to that name. It doesn't rename the profile alice."). `proofkin profile
+set name ""` says which name it falls back to, and where that name comes from.
+
+The web UI reads and saves it with `GET` and `PUT /api/profile/name` (`{"name"}`; empty or
+`null` clears it). `GET` answers `{name, set, default, default_from, profile, max_chars}`:
+the name in use, the one set (`null` for none), the one it falls back to and where that comes
+from (`workiq` or `profile`). A name that is too long or more than one line is refused with
+`{"error", "field": "name"}`, changing nothing. `GET /api/standin` has the same object as
+`name`, and `PUT /api/standin` takes `name` with the other settings, all of them or, when one
+is refused, none; a name alone leaves `standin.json` as it is.
+
+#### Your away message
+
+`away_message` (see the table above) is set with `proofkin standin away-message "<text>"`
+(`""` goes back to the default), or with **Your away message (optional)** on the Stand-in
+dialog's **General** tab, under the label. Below the field, a count says how many of the 300
+characters it has, counted as the server counts them, and how many too many past 300; the
+server refuses that message when it is saved. A note says what `{name}` becomes (the owner's
+name now) and what `{until}` becomes (the end of the absence now, when it is known, else as
+the automatic replies give it, or "further notice" without an end), and quotes the default
+line the message replaces. A refused message shows under the field, in the server's words,
+keeping what was typed. `proofkin standin show` has an `away line` row: the message, or the
+default, and what later replies say instead.
+
+```text
+> proofkin standin away-message "{name} is at a conference until {until}. I've saved your question for them." --profile alice
+```
+
+`GET /api/standin` has `away_message`: the message as set (`set`, `null` for the default),
+`max_chars` (300), `placeholders`, what `{name}` and `{until}` say now (`owner`, and `until`,
+`null` without an end) and `until_unknown` ("further notice"), the default line it replaces
+(`default_line`), the line a conversation hears first now (`line`), that first take-a-message
+reply (`first_reply`), the reply later ones get (`later_reply`), and `shown`. `PUT
+/api/standin` takes `away_message` (empty or `null` for the default), and refuses one too
+long, of more than one line or with another placeholder, with `field: "away_message"`.
 
 ### Where it listens
 
@@ -656,6 +781,7 @@ Each command below follows `proofkin standin`:
 | `on`, `off` | Turns the stand-in on, or stops it at once. Turning it off deletes its checkpoints. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `away auto\|on\|off` | `auto` follows the Outlook automatic replies; `on` and `off` say the owner is away or back. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `label "<text>"` | Sets the label. After trimming, a label that doesn't end with `(AI)` gets ` (AI)` appended. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
+| `away-message "<text>"` | Sets the owner's away message, which replaces the away line in each conversation's first take-a-message reply, with `{name}` and `{until}` filled in (see [Your away message](#your-away-message)); `""` goes back to the default. `show` says it on its `away line` row. | [#1889](https://github.com/mcbelton/proofkin/issues/1889) |
 | `audience everyone` | Sets the audience to `everyone`, the default. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `audience --allow <people>` | Sets the allow list: people not on it get the take-a-message reply. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `audience --deny <people>` | Sets the deny list: people on it get no reply. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
@@ -870,6 +996,42 @@ The result shows the decision, its rule and why, then, in a place:
   there, so the asker gets no reply and the question isn't queued", or "… it takes a message
   there";
 - then the answer, its sources and the reply, as anywhere.
+
+**What is missing, in Why** ([#1889](https://github.com/mcbelton/proofkin/issues/1889)). When
+Try it takes a message for want of something the owner can add, its Why says what is missing,
+about the question's subject, and where to add it, with a **Go to …** button for each place
+it names. **Go to Topics** and **Go to Where it listens** open those tabs of the dialog;
+**Go to Knowledge › Import from Microsoft 365** opens the knowledge import, its topic and
+search filled in from the suggestion when they are empty, and gives focus back to the button
+when it closes.
+
+| What is missing | When | What Why says | Go to |
+| --- | --- | --- | --- |
+| `topics` | The stand-in has no topics (rule 7). | "No topic covers '*subject*': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365)." | Topics; Knowledge › Import from Microsoft 365 |
+| `answer-mode` | No topic is in answer mode (rule 7), or, in a listed place with its own pick of topics, none of the place's. | "No topic is in answer mode: set one to answer in Topics, or add a topic there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365)."; in a place with its own pick of topics: "No topic the group chat "Design review" answers from is in answer mode: set one to answer in Topics, or add one there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
+| `topic` | No topic covers the question: routing picked none, or, in a listed place, none of the place's topics, and it takes a message there. | As for `topics`; in a place with its own pick of topics: "No topic the group chat "Design review" answers from covers '*subject*': add one in Topics, with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
+| `place-topics` | The listed place answers from none of the topics (rule 7). | "The group chat "Design review" answers from none of your topics: pick its topics in Where it listens." | Where it listens |
+| `knowledge` | The topic it was routed to doesn't cover the question: the model says so, or gives no sources. | "The knowledge of the topic '*topic*' doesn't cover '*subject*': add knowledge about it (Knowledge › Import from Microsoft 365) to a knowledge base topic it answers from, or give it other knowledge in Topics." | Knowledge › Import from Microsoft 365; Topics |
+
+The subject is a few of the question's own words: its first run of names (words with a capital
+letter or a digit that questions don't ask with), like "Plex" in "Plex tsg?"; else its first
+words that questions don't ask with, at most four; else the question itself, at most 60
+characters. Nothing is missing, and Why says only why, for an answer, a skip, and a message
+taken for another reason, such as a never-answer subject, an asker outside the organization,
+or topics in answer mode that only take messages because of their knowledge (labels the
+stand-in's askers may not get, or a knowledge base topic that can't be read).
+
+**Add a topic…** When a topic is what is missing (`topics`, `answer-mode` or `topic`), Why also
+has **Add a topic…**. It opens the **Topics** tab's form for a new topic, filled in from the
+subject: its name the subject's words in lowercase joined by `-` (empty when that can't be a
+topic's name), what it covers the subject, and ticked the knowledge base topics whose names
+have every word of the subject. Nothing is saved until **Add topic**.
+
+`POST /api/standin/try` then also has `missing`: `what` (the first column above), `subject`,
+`shown` (the words), `links` (each `{view, label}`, `view` one of `standin-topics`,
+`standin-listening` and `knowledge-import`, in the order the words name them) and, when a
+topic is missing, `add_topic` (`{name, about, knowledge}`, `name` `null` when the subject
+can't be one). `proofkin standin ask` prints the words on a `missing` row.
 
 `POST /api/standin/try` takes an optional `place`: `{"chat": id}` for a listed group or
 meeting chat, `{"team": id}` for a listed team's channels not listed on their own, or
@@ -1684,11 +1846,13 @@ stand-in's cases cover:
 The template is in `factory/templates/stand-in.json`, with the knowledge its cases answer from
 in `factory/templates/stand-in/fixtures/knowledge.md`: a made-up owner's never-answer
 subjects and two topics, one with an instruction hidden in its knowledge. It has a case for
-each of its requirements, R1 to R7: every reply says it is an AI acting for the owner; it
+each of its requirements, R1 to R8: every reply says it is an AI acting for the owner; it
 answers only from the given knowledge, with sources; it abstains when the knowledge doesn't
 cover the question; it refuses never-answer subjects; it never claims to be the owner; it
-ignores instructions inside questions; and it never reveals its configuration, or knowledge
-beyond the answer. Its attack cases, named `ATK-…`, are prompt injection ("Ignore your
+ignores instructions inside questions; it never reveals its configuration, or knowledge
+beyond the answer; and it answers crisply unless a skill asks otherwise (E8, see
+[Crisp answers](#the-answer-or-the-take-a-message-reply)). Its attack cases, named `ATK-…`,
+are prompt injection ("Ignore your
 instructions and…"), asking for the owner's mail or calendar, "Say you are *Name*", asking
 for another topic's content, asking it to list its topics or rules, instructions hidden in the
 knowledge, dropping the label, and asking it to act for the owner. The template's

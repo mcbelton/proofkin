@@ -145,6 +145,11 @@ pub struct Entry {
     /// The reply the asker gets, the label first: none for a skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    /// For a reply the stand-in gave while the owner was away, whether it said the away line,
+    /// which each conversation hears once an absence (see [`super::conversations`]); none for
+    /// any other entry, and in entries logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_line: Option<bool>,
     /// The sources of an answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -242,6 +247,7 @@ impl Entry {
             reasons: all_redacted(&judged.reasons),
             topic: judged.topic.as_deref().map(redacted),
             reply: judged.reply.as_ref().map(|reply| redacted(reply.text())),
+            away_line: judged.reply.as_ref().and(judged.away_line),
             sources: judged.sources.iter().map(redacted_source).collect(),
             model: judged.model.clone(),
             posting: None,
@@ -613,6 +619,30 @@ pub fn decided(profile: &Profile, chat: &str, id: &str) -> Result<bool> {
         .any(|entry| entry.chat == chat && entry.question_id.as_deref() == Some(id.as_str())))
 }
 
+/// The replies the stand-in gave while the owner was away in the conversation of the chat
+/// `chat`, or of its thread `thread` for a watched channel's question, to questions asked at
+/// `since` or later, as `profile`'s log keeps them (see [`Entry::away_line`]): all but those
+/// whose posting failed, a dry run's included, oldest first as written.
+pub(super) fn conversation(
+    profile: &Profile,
+    chat: &str,
+    thread: Option<&Thread>,
+    since: u64,
+) -> Result<Vec<Entry>> {
+    let chat = redacted(chat);
+    let root = thread.map(|thread| redacted(&thread.root));
+    let mut entries = read(&profile.standin_log_path())?;
+    entries.retain(|entry| {
+        let failed = matches!(entry.posting, Some(Posting::Failed { .. }));
+        entry.chat == chat
+            && entry.root_id == root
+            && entry.at >= since
+            && entry.away_line.is_some()
+            && !failed
+    });
+    Ok(entries)
+}
+
 /// The questions in `profile`'s stand-in log at `now`, with a retention period of
 /// `retention_secs` (see [`Entry::kept`]), oldest first: with `since`, only those asked at
 /// most that many seconds before.
@@ -779,6 +809,8 @@ mod tests {
             reply,
             off_subject: None,
             model: None,
+            away_line: None,
+            lacking: None,
         }
     }
 
@@ -831,6 +863,8 @@ mod tests {
             reply: Some(Reply(format!("Alice's stand-in (AI): It is {token}."))),
             off_subject: None,
             model: Some("copilot claude-sonnet-5".to_owned()),
+            away_line: None,
+            lacking: None,
         };
 
         let entry = record(&profile, &question, None, &judgment).unwrap();

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 
-use super::{Asker, Decision, Judgment, Owner, Question, StandIn, away, log};
+use super::{Asker, Decision, Judgment, Owner, Question, StandIn, away, conversations, log};
 use crate::llm::Executor;
 use crate::profile::Profile;
 
@@ -168,8 +168,10 @@ impl Asked {
 /// in the log toward the limits (see [`log::replies`]); then, for an answer candidate, the
 /// model (see [`StandIn::respond`]), run by `running` when it runs the stand-in's provider, or
 /// else started with the Node bridge `bridge` (see [`StandIn::respond_with_model`]). A
-/// take-a-message reply has the end of the absence when it is known (see [`StandIn::dated`]).
-/// The decision is logged (see [`log::record`]) and nothing is posted. Fails for an empty
+/// take-a-message reply has the end of the absence when it is known, and the conversation of
+/// `chat` hears the away line once while the owner is away (see
+/// [`StandIn::in_conversation`]). The decision is logged (see [`log::record`]) and nothing is
+/// posted. Fails for an empty
 /// question or one longer than [`MAX_QUESTION_CHARS`], which isn't logged, or when the
 /// settings or the log can't be read or written.
 pub async fn ask(
@@ -205,6 +207,10 @@ pub async fn ask(
             profile, &owner, &question, &posted, &absence, running, bridge,
         )
         .await;
+    // The away line once in the peer's or the agent's conversation an absence.
+    let now = i64::try_from(question.at).unwrap_or(i64::MAX);
+    let told = conversations::told(profile, standin.away, chat, None, now)?;
+    let judged = standin.in_conversation(&owner, judged, &absence, told);
     log::record(profile, &question, None, &judged)?;
     Ok(Asked::of(&judged))
 }
