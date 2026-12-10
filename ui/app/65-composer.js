@@ -196,6 +196,9 @@ function updateComposer() {
   chatInput.placeholder = asking ? "Write a question…"
     : chat.active === "all" ? "Message all connected peers…" : "Write a private message…";
   $("#chat-options").hidden = !chatting || authLost;
+  // The kept conversations beside the chat (#1744), and the chat's feeds unless Develop's show.
+  $("#chat-list").hidden = !chatting || authLost;
+  $("#chat-view").hidden = developing;
   $("#chat-ask").hidden = !asking;
   $("#chat-lookup-options").hidden = !asking || authLost;
   if (!asking || authLost) {
@@ -353,6 +356,7 @@ async function submitComposer(e) {
       $("#chat-error").textContent = "";
       if (audience === "ask") {
         const { target, provider } = chosen;
+        const thread = chat.thread;
         showChatContext();
         const body = {
           target, provider, prompt: text,
@@ -361,13 +365,16 @@ async function submitComposer(e) {
           lookup_context: lookupContext,
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
           ...withImages,
+          // The open conversation goes on: the responder still gets the question alone.
+          ...(thread.id === null ? {} : { conversation: thread.id }),
         };
-        const { context, ...task } = await api("/api/chat/ask", {
+        const { context, conversation, archived_conversation: archived, ...task } = await api("/api/chat/ask", {
           method: "POST", body: JSON.stringify(body),
         });
         if (!authLost && !state.tasks.some((existing) => existing.id === task.id)) upsertTask(task);
         if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
-        toast(`Question sent to ${task.target}. See Tasks for the reply.`);
+        // The question shows in its conversation, and its answer as it comes.
+        if (!authLost && thread === chat.thread) askAsked(thread, task, chosen, conversation, archived);
       } else if (audience === "all") {
         const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";
@@ -379,7 +386,8 @@ async function submitComposer(e) {
         if (audience === "new" && !authLost) {
           input.value = "";
           chat.selected.clear();
-          chooseChat(chatKey(res.item.members));
+          // Its members' conversation, as the agent kept it: the one it went on in, or a new one.
+          chooseChat(chatKey(res.item.members), res.item.conversation ?? null);
           return;
         }
       }

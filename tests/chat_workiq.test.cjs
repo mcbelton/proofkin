@@ -6,10 +6,11 @@ const { app, loadApp, slice, statement } = require("./app-loader.cjs");
 
 const ui = path.join(path.dirname(__dirname), "ui");
 const eol = String.fromCharCode(10);
-assert(app.includes('$("#chat-new-ask").addEventListener("click", newWorkiqConversation)'));
+// New conversation is the list's (tests/chat_conversations.test.cjs), for every responder.
+assert(app.includes('$("#chat-new").addEventListener("click", newAskConversation);'));
 // The elapsed time of a running question goes on counting, and the live stream updates its turn.
 assert(app.includes('document.querySelectorAll(".ask-elapsed[data-start]")'));
-assert(/renderTasks\(\);\s+syncWorkiqTurn\(task\);/.test(app));
+assert(/renderTasks\(\);\s+syncAskTurn\(task\);/.test(app));
 
 class Node {
   constructor(tag, text = "") {
@@ -76,12 +77,38 @@ const state = {
   trusted: [{ id: peer, name: "Teammate" }],
   peers: [{ id: peer, capabilities: ["copilot"], chat_context: true, shares: [{ name: "data" }] }],
 };
-const chat = { active: "ask", lookup: null, m365: { account: null, agents: [] }, thread: { id: null, turns: [] } };
+const chat = { active: "ask", lookup: null, m365: { account: null, agents: [] }, thread: { id: null, conversation: null, turns: [] } };
 const posted = [];
 const deleted = [];
 // What POST /api/chat/ask answers, in order: a task, or a promise of one.
 const replies = [];
 let listings = 0;
+// The conversations the agent keeps each question in, with how it ended (#1744): each ask's
+// conversation, task, question and responder; GET /api/chat/conversations/{id} answers with them.
+const asks = [];
+let started = 0;
+const keptView = (id) => {
+  const mine = asks.filter((a) => a.conversation === id);
+  const messages = [];
+  let answering = false;
+  for (const { task, prompt, target } of mine) {
+    messages.push({ role: "owner", text: prompt, at_ms: 1, task });
+    const t = state.tasks.find((x) => x.id === task);
+    if (!t || t.status === "running") {
+      answering = true;
+      continue;
+    }
+    messages.push({
+      role: "answer", by: target, task, at_ms: 2, text: t.output ?? "",
+      ...(t.status === "done" ? { account: "owner", m365: true } : { ended: t.status }),
+      ...(t.workiq_ask ? { sources: t.workiq_ask.sources, withheld: t.workiq_ask.withheld } : {}),
+    });
+  }
+  const latest = mine.at(-1)?.target;
+  // Named as the agent names the responder asked.
+  const name = latest === "workiq" ? "Microsoft 365 Copilot" : `Work IQ agent ${latest?.slice("workiq:".length)}`;
+  return { id, title: mine[0]?.prompt, with: { kind: "ask", target: latest, name }, messages, m365: true, answering };
+};
 const page = loadApp({
   Node, state, chat, workiq: signedOut, authLost: false, composerBusy: false, openResults: new Map(),
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
@@ -93,15 +120,19 @@ Object.assign(page, {
   icon: () => null,
   showChatContext() {}, async loadWorkiq() {}, toast(text) { throw new Error(`unexpected toast: ${text}`); },
   updateComposer: () => page.renderChatAsk(), updateChatAudience: () => page.renderChatAsk(),
+  // The list of conversations beside the chat (tests/chat_conversations.test.cjs) isn't on this page.
+  renderChatList() {}, async loadChats() {},
   // As the page does with a task from the live stream.
   upsertTask: (task) => {
     const i = state.tasks.findIndex((t) => t.id === task.id);
     if (i < 0) state.tasks.push(task);
     else state.tasks[i] = task;
-    page.syncWorkiqTurn(task);
+    page.syncAskTurn(task);
   },
   api: async (route, request) => {
     if (route === "/api/workiq/agents") { listings++; return agents; }
+    const kept = /^\/api\/chat\/conversations\/(\w+)$/.exec(route);
+    if (kept && !request) return keptView(kept[1]);
     if (request.method === "DELETE") {
       deleted.push(route);
       return { cancelled: Number(route.split("/").pop()) };
@@ -112,8 +143,14 @@ Object.assign(page, {
     assert.equal($("#chat-input").value, "");
     assert.equal(sendLabel.textContent, "Asking…");
     assert($("#send-btn").disabled);
-    posted.push(JSON.parse(request.body));
-    return replies.shift();
+    const body = JSON.parse(request.body);
+    posted.push(body);
+    // Kept in the conversation it goes on in, or in a new one.
+    const conversation = body.conversation ?? `c${++started}`;
+    return Promise.resolve(replies.shift()).then((task) => {
+      asks.push({ conversation, task: task.id, prompt: body.prompt, target: body.target });
+      return { ...task, conversation, archived_conversation: null };
+    });
   },
 });
 const scripts = ["m365.js", "models.js"].map((file) => fs.readFileSync(path.join(ui, file), "utf8"));
@@ -174,11 +211,14 @@ async function check() {
   // Named with what it says first (WCAG 2.5.3).
   assert.equal(button("Stop").attrs["aria-label"], "Stop this question");
   assert($("#send-btn").disabled && sendLabel.textContent === "Asking…");
-  assert.equal($("#chat-new-ask").disabled, true);
+  // Not kept yet: the agent names the conversation it keeps the question in.
+  assert.equal(chat.thread.id, null);
   answer(running(first));
   await tick();
   assert.equal(button("Stop").disabled, false);
   assert.deepEqual(state.tasks.map((t) => [t.id, t.status]), [[first.id, "running"]]);
+  assert.equal(chat.thread.id, "c1");
+  assert.equal(chat.thread.conversation.answering, true);
 
   // Then each step Work IQ reports, the answer as it arrives, and the answer.
   page.upsertTask(running(first, { progress: { text: "Searching your mail" } }));
@@ -190,9 +230,8 @@ async function check() {
   assert.match(feed(), /The launch moved to May.*Launch plan.*Results withheld by Work IQ: 1/);
   assert(!feed().includes("Asking Sales"), feed());
   assert.equal(buttons($("#ask-feed")).length, 0);
-  assert.equal(chat.thread.id, first.id);
+  assert.equal(chat.thread.id, "c1");
   assert(!$("#send-btn").disabled && sendLabel.textContent === "Ask Microsoft 365");
-  assert.equal($("#chat-new-ask").disabled, false);
   const card = page.taskNode(state.tasks[0]);
   assert.match(card.textContent, /The launch moved to May.*Launch plan/);
   const links = (node) => node.tag === "a" ? [node.attrs.href] : node.children.flatMap(links);
@@ -205,7 +244,7 @@ async function check() {
   await send(next.prompt);
   await tick();
   assert.match(feed(), /The launch moved to May.*The source file confirms May/);
-  assert.equal(chat.thread.id, next.id);
+  assert.equal(chat.thread.id, "c1");
 
   // Stop: the turn says it was stopped, and the earlier turns stay.
   const slow = { id: 900, prompt: "Slowly: who moved it?", target: next.target, workiq: true, started_ms: 1 };
@@ -220,51 +259,59 @@ async function check() {
   page.upsertTask({ ...slow, status: "cancelled", output: "Stopped by you before Microsoft 365 answered." });
   assert.match(feed(), /The launch moved to May.*The source file confirms May.*Slowly: who moved it\?/);
   assert(feed().includes("Stopped by you before Microsoft 365 answered."), feed());
-  assert.equal(chat.thread.id, next.id);
+  assert.equal(chat.thread.id, "c1");
   assert(!$("#send-btn").disabled);
 
-  // Try again asks once more, named as it says, what it does in its tooltip; past the limit,
-  // the turn says it took too long.
+  // Try again asks once more, named as it says, what it does in its tooltip: the stopped turn
+  // stays, as the conversation keeps it. Past the limit, the new turn says it took too long.
   assert.deepEqual([button("Try again").attrs["aria-label"], button("Try again").attrs.title], [undefined, "Ask this question again"]);
   replies.push(running({ ...slow, id: 901 }));
   button("Try again").click();
   await tick();
-  assert(!feed().includes("Stopped by you"), feed());
-  assert(feed().includes("Asking Sales…"), feed());
+  assert.match(feed(), /Stopped by you before Microsoft 365 answered\.Try again.*Slowly: who moved it\?.*Asking Sales…/);
   const tooLong = "Microsoft 365 took too long to answer: no answer in 3 minutes.";
   page.upsertTask({ ...slow, id: 901, status: "failed", output: tooLong });
   assert(feed().includes(tooLong), feed());
-  button("Try again");
+  assert.equal(buttons($("#ask-feed")).filter((b) => b.textContent === "Try again").length, 2);
   const failed = $("#ask-feed").children.at(-1).children.find((n) => n.textContent === tooLong);
   assert.equal(failed.attrs.role, "alert");
   assert.match(feed(), /The launch moved to May.*The source file confirms May/);
 
-  // After a reload, a question still running comes back as a running turn.
-  chat.thread = { id: null, turns: [] };
+  // After a reload, the conversation comes back whole, as the agent keeps it, and a question
+  // still running in it comes back as a running turn.
+  asks.push({ conversation: "c1", task: 902, prompt: slow.prompt, target: slow.target });
   state.tasks.push(running({ ...slow, id: 902 }, { progress: { text: "Searching your mail" } }));
-  page.syncWorkiqTurns();
+  chat.thread = { id: "c1", conversation: null, turns: [] };
+  await page.chatReloadThread();
+  assert.match(feed(), /The launch moved to May.*The source file confirms May.*Stopped by you before Microsoft 365 answered\..*took too long/);
   assert(feed().includes("Slowly: who moved it?Sales (Work IQ)Asking Sales… 1sSearching your mail"), feed());
   assert.equal(button("Stop").disabled, false);
   assert($("#send-btn").disabled);
   page.upsertTask({ ...slow, id: 902, status: "cancelled", output: "Stopped by you before Microsoft 365 answered." });
 
-  page.newWorkiqConversation();
+  // New conversation: the next question starts another, and the agent keeps it apart.
+  page.newAskConversation();
   assert(!feed().includes(first.prompt));
   replies.push(restart);
   await send(restart.prompt);
   await tick();
   assert(feed().includes(restart.output), feed());
+  assert.equal(chat.thread.id, "c2");
   const asked = (task, conversation) => ({
     target: task.target, prompt: task.prompt, ...(conversation === undefined ? {} : { conversation }),
   });
   assert.deepEqual(posted, [
-    asked(first), asked(next, first.id), asked(slow, next.id), asked(slow, next.id), asked(restart),
+    asked(first), asked(next, "c1"), asked(slow, "c1"), asked(slow, "c1"), asked(restart),
   ]);
   page.workiq = signedOut;
   page.syncChatWorkiq();
   assert(!options().some(([value]) => value.startsWith("workiq")));
-  assert($("#ask-feed").hidden);
-  console.log("ok: Microsoft 365 Ask shows the question at once, its progress, Stop and Try again");
+  // The conversation stays, as it is kept; its responder can't answer now, and the line says so.
+  assert(!$("#ask-feed").hidden && feed().includes(restart.output), feed());
+  assert.equal(responder.value, "");
+  assert.equal($("#chat-audience").textContent,
+    "Microsoft 365 agent sales:1 (Work IQ) answered here last and can't answer now. Choose a responder to go on.");
+  console.log("ok: Microsoft 365 Ask shows the question at once, its progress, Stop and Try again, in the conversation the agent keeps");
 }
 
 check().catch((error) => { console.error(error); process.exitCode = 1; });

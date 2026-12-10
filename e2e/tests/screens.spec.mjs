@@ -23,7 +23,7 @@ for (const screen of SCREENS) {
 
         test("has no UX failures", async ({ signedIn: page, agent }, testInfo) => {
           const theme = testInfo.project.name;
-          await screen.open(page, { plans: agent.plans });
+          await screen.open(page, { plans: agent.plans, conversations: agent.conversations });
           const where = `${screen.name} at ${size.width} px, ${theme}`;
           const { failures, violations } = await uxFailures(page, screen);
           const shot = testInfo.outputPath(`${screen.name.replace(/[^\w]+/g, "-")}-${size.width}-${theme}.png`.toLowerCase());

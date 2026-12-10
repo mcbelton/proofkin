@@ -268,6 +268,12 @@ const SETTINGS = [
     words: "retention log keep days delete",
     value: ({ standin }) => standin?.retention && settingsCount(standin.retention.days, "day"),
   },
+  {
+    id: "chat-retention", section: "data", name: "Chat conversation retention",
+    what: "Deletes the chat conversations (Ask an agent and private chats) archived or untouched for the days you choose, pinned ones aside. Off by default: they stay until you delete them.",
+    words: "chat conversation ask private keep delete days archive retention history",
+    value: ({ chats }) => chats && (chats.retention_days ? settingsCount(chats.retention_days, "day") : "Off"),
+  },
 ];
 
 const SETTINGS_KEEP_AWAKE = { "plugged-in": "Only when plugged in", always: "Even on battery", off: "Off" };
@@ -339,6 +345,7 @@ function settingsSnapshot() {
     tracker: read(() => tracker),
     workiq: read(() => workiq),
     standin: read(() => standinState.info),
+    chats: read(() => chatList.settings),
     workers: read(() => workerState),
     factory: read(() => factoryState),
     tools: read(() => (tools.loaded ? {

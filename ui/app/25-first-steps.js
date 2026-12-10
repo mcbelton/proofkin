@@ -778,7 +778,7 @@ function taskNode(t, planGoing = false) {
 function resultContent(t, label) {
   return t.status === "failed" && !t.pull_request
     ? el("pre", { text: t.output, tabindex: "0", "aria-label": label })
-    : t.workiq_ask ? workiqAnswerNode(t)
+    : t.workiq_ask ? askAnswerNode(t)
       : t.pull_request
         ? linkPullRequests(el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(t.output)))
         : el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(teamResult(t)));

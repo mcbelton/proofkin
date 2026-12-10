@@ -47,7 +47,9 @@ function earlyPage() {
   let source;
   const noop = () => {};
   const context = {
-    state, authLost: false, token: "test-session", chat: {},
+    state, authLost: false, token: "test-session",
+    // The chat's Ask conversation (tests/chat_conversations.test.cjs), with no question asked.
+    chat: { thread: { id: null, conversation: null, turns: [] } },
     $: (sel) => nodes[sel],
     el: (tag, attrs, ...children) => ({
       tag, attrs, children: children.flat().filter((c) => c != null && c !== false),
@@ -70,8 +72,9 @@ function earlyPage() {
     peerReportsPause: () => false, hideResolvedRefusals: noop, renderTaskOptions: noop,
     syncEditorModels: noop, renderMe: noop, renderPlanDraftModels: noop, renderFeed: noop,
     renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
-    // The Work IQ conversation (tests/chat_workiq.test.cjs) isn't on this page.
-    syncWorkiqTurns: noop,
+    // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
+    // tests/chat_workiq.test.cjs) aren't on this page.
+    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,

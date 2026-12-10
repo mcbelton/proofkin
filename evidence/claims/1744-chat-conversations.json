@@ -1,0 +1,108 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-KEPT-1",
+      "area": "chat conversations",
+      "claim": "Each Ask an agent conversation (this agent, a peer's agent, Microsoft 365 Copilot or a Work IQ agent) and each private chat with peers is kept in the profile's chats folder as lead sessions are: one owner-only JSON file each (0600 in a 0700 folder on Unix), written atomically under the folder's lock, with secrets redacted before it is written. After a restart GET /api/chat/conversations lists it, the latest active first, with its title, who answers (with: kind ask and its target, or private and its members) and its last activity; GET /api/chat/conversations/{id} returns all of it, with how a question the agent stopped before answering ended; and POST /api/chat/ask with conversation: <its id> goes on in it. A private message goes in its members' conversation, the owner's and the peers' alike.",
+      "tests": [
+        "lib::chats::a_conversation_survives_a_restart_and_goes_on_from_its_earlier_turns",
+        "lib::chats::private_messages_are_kept_in_their_members_conversation",
+        "ui::a_conversation_survives_a_restart_and_goes_on"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-2",
+      "area": "chat conversations",
+      "claim": "A kept Work IQ conversation gives Work IQ, as each next question's context, only the turns that responder answered in it for the same Work IQ account: the latest 6 within 16,000 characters, as when they were asked while the agent ran, after a restart too. The owner still reads all of it.",
+      "tests": [
+        "lib::workiq::conversation::a_resumed_conversation_gives_work_iq_its_latest_turns_within_the_limits",
+        "lib::chats::a_conversation_survives_a_restart_and_goes_on_from_its_earlier_turns"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-3",
+      "area": "chat conversations",
+      "claim": "A conversation is titled after its first answer, on the owner's agent, from what was asked (or from the answer when the question has fewer than three words), unless the owner named it with POST /api/chat/conversations/{id}/title (one line of at most 80 characters); a failed answer doesn't title it, nor do later answers. A private chat is titled by its first reply from someone else.",
+      "tests": [
+        "lib::chats::a_conversation_is_titled_after_its_first_answer_unless_the_owner_named_it"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-4",
+      "area": "chat conversations",
+      "claim": "Past 50 conversations at hand, starting one archives the least recently active one that isn't pinned (POST /api/chat/conversations/{id}/pin) or answering, into chats/archive (at most 1,000): none is dropped, and starting one is refused in plain words when none can be archived. The owner archives one with POST /api/chat/conversations/{id}/archive {archived: true} (refused while an answer is coming in it) and restores it with {archived: false}; GET /api/chat/archive lists the archived ones, which are still read and found but take no question and can't be pinned until restored.",
+      "tests": [
+        "lib::chats::a_conversation_is_archived_and_restored",
+        "lib::chats::past_the_most_at_hand_the_least_recently_active_unpinned_conversation_is_archived"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-5",
+      "area": "chat conversations",
+      "claim": "DELETE /api/chat/conversations/{id} deletes a conversation at hand or archived; POST /api/chat/conversations/{id}/undelete brings it back where it was for ten minutes, after which it is removed from the disk with the images sent with its questions, while other conversations' images stay.",
+      "tests": [
+        "lib::chats::a_deleted_conversation_comes_back_until_its_undo_time_ends_then_goes_with_its_images"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-6",
+      "area": "chat conversations",
+      "claim": "GET /api/chat/search?q= finds the conversations, at hand and archived, whose title or messages have the words, whatever their case, the latest active first: each with whether its title has them, how many of its messages do, and the latest of those with its words around the match.",
+      "tests": [
+        "lib::chats::a_search_finds_conversations_at_hand_and_archived_by_title_and_message"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-7",
+      "area": "chat conversations",
+      "claim": "The retention is off by default; POST /api/chat/settings {retention_days: N} (1 to 3,650) sets it. It then deletes the conversations archived or untouched for N days, at hand or archived, except pinned ones, those with an answer coming and those the owner brought back since; those it deletes can be brought back for ten minutes like any deleted one.",
+      "tests": [
+        "lib::chats::the_retention_deletes_conversations_archived_or_untouched_for_its_days_once_set"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-8",
+      "area": "chat conversations",
+      "claim": "Archiving a conversation (by the owner, or to make room), deleting it (by the owner, or by the retention) and purging it each write an audit line that names it by its id, with why when the owner didn't ask for it, and never holds its title or anything asked, answered or said in it.",
+      "tests": [
+        "lib::chats::audit_lines_name_a_conversation_by_its_id_and_hold_none_of_its_text",
+        "lib::chats::a_conversation_is_archived_and_restored",
+        "lib::chats::a_deleted_conversation_comes_back_until_its_undo_time_ends_then_goes_with_its_images",
+        "lib::chats::past_the_most_at_hand_the_least_recently_active_unpinned_conversation_is_archived",
+        "lib::chats::the_retention_deletes_conversations_archived_or_untouched_for_its_days_once_set"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-9",
+      "area": "chat conversations",
+      "claim": "A conversation holding Microsoft 365 content stays on its owner's agent: when the owner asks a peer's agent in it, that peer gets the question alone, never the conversation's earlier Microsoft 365 questions, answers or citations; it is titled without asking any model or peer; and the peer keeps, lists, reads and finds none of it.",
+      "tests": [
+        "ui::a_work_iq_conversation_never_reaches_a_peer"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-10",
+      "area": "chat conversations",
+      "claim": "Only the owner's own web UI session lists, reads, searches or changes their conversations: every /api/chat/conversations, /api/chat/archive, /api/chat/search and /api/chat/settings route answers 401 without the session's token or with the token of an agent connected over MCP or A2A, and changes nothing; a peer's own web UI lists, reads and finds none of the owner's conversations.",
+      "tests": [
+        "ui::a_peer_cannot_list_read_or_search_the_owners_conversations"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-11",
+      "area": "chat conversations",
+      "claim": "Whether a page is opened again or not, the agent removes a deleted conversation from the disk, with the images sent with its questions, once its undo time ends, and when it starts removes at once those whose time ended while it was stopped. The owner's retention runs when they save it (POST /api/chat/settings answers with the ids it deleted) and when the agent starts; each conversation it deletes gets an audit line saying the retention deleted it, and can be brought back until its undo time ends.",
+      "tests": [
+        "ui::deleted_conversations_leave_the_disk_and_the_retention_runs_with_no_page_opened"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-12",
+      "area": "chat conversations",
+      "claim": "A question the agent stopped before answering says, once the agent starts again, how it ended, as of when its task ended, else as of its conversation's last activity: the agent starting isn't activity, so the conversation keeps its last activity, its place in the list (the latest active first) and its retention's days.",
+      "tests": [
+        "ui::a_question_cut_off_by_a_restart_ends_without_making_its_conversation_active"
+      ]
+    }
+  ]
+}

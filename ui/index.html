@@ -170,10 +170,35 @@
           <button type="button" role="radio" data-feed-show="activity" aria-checked="false" tabindex="-1">Activity</button>
         </div>
       </div>
-      <div class="feed" id="feed" role="log" aria-live="polite" aria-label="Activity" tabindex="0"></div>
-      <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
-
-      <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Microsoft 365 conversation" tabindex="0" hidden></div>
+      <div class="chat-view" id="chat-view">
+        <div class="chat-columns">
+          <section class="chat-list" id="chat-list" aria-labelledby="chat-list-h" hidden>
+            <h2 id="chat-list-h">Conversations</h2>
+            <button type="button" class="btn small primary chat-new" id="chat-new">New conversation</button>
+            <form class="chat-search" id="chat-search-form" role="search">
+              <label for="chat-search">Search conversations</label>
+              <input id="chat-search" type="search" maxlength="200" placeholder="e.g. launch plan…" autocomplete="off" aria-describedby="chat-search-hint">
+              <p class="muted small" id="chat-search-hint">Finds the conversations, archived ones too, whose title or messages have these words.</p>
+            </form>
+            <p class="muted small" id="chat-kept"></p>
+            <p class="small"><a href="#settings/data">Change how long conversations are kept</a></p>
+            <div class="chat-undo" id="chat-undo" role="status"></div>
+            <p class="form-error" id="chat-list-error" role="alert"></p>
+            <p class="small" id="chat-found" role="status"></p>
+            <ul class="chat-conversations" id="chat-conversations" aria-labelledby="chat-list-h"></ul>
+            <button type="button" class="btn link small" id="chat-archived" aria-expanded="false" aria-controls="chat-shelf" hidden>Show archived conversations</button>
+            <div class="chat-shelf" id="chat-shelf" hidden>
+              <h3 id="chat-shelf-h">Archived</h3>
+              <ul class="chat-conversations" id="chat-shelf-list" aria-labelledby="chat-shelf-h"></ul>
+            </div>
+          </section>
+          <div class="chat-feeds">
+            <div class="feed" id="feed" role="log" aria-live="polite" aria-label="Activity" tabindex="0"></div>
+            <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
+            <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Ask an agent conversation" tabindex="0" hidden></div>
+          </div>
+        </div>
+      </div>
       <div class="develop-view" id="develop-view" hidden>
         <div class="develop-columns">
           <section class="develop-list" id="develop-list" aria-labelledby="develop-list-h">
@@ -383,7 +408,6 @@
                 <label for="chat-effort">Reasoning</label>
                 <select id="chat-effort"></select>
               </div>
-              <button type="button" class="btn small" id="chat-new-ask" hidden>New conversation</button>
             </div>
             <p class="muted small" id="chat-workiq-hint" aria-live="polite" hidden></p>
           </fieldset>
@@ -1097,6 +1121,28 @@
             <div class="setting-about"></div>
             <p class="muted small" id="settings-retention-hint">Opens the stand-in's settings at the log's retention, on their General tab.</p>
             <button type="button" class="btn small" id="settings-retention-open" aria-describedby="settings-retention-hint">Change…</button>
+          </section>
+          <section class="card setting" aria-labelledby="setting-chat-retention-h" data-setting="chat-retention">
+            <div class="card-head"><h3 id="setting-chat-retention-h">Chat conversation retention</h3></div>
+            <div class="setting-about"></div>
+            <form class="chat-retention" id="chat-retention-form" novalidate>
+              <fieldset class="chat-retention-choice">
+                <legend>Keep chat conversations</legend>
+                <label class="check"><input type="radio" name="chat-retention" id="chat-retention-off" value="off" checked disabled> Until you delete them</label>
+                <label class="check"><input type="radio" name="chat-retention" id="chat-retention-on" value="days" disabled> For a number of days</label>
+              </fieldset>
+              <div class="field narrow">
+                <label for="chat-retention-days">Days</label>
+                <input id="chat-retention-days" type="number" min="1" max="3650" step="1" inputmode="numeric" placeholder="e.g. 90…" disabled aria-describedby="chat-retention-hint chat-retention-error">
+                <p class="muted small" id="chat-retention-hint">From 1 to 3,650. A conversation is deleted once it has been archived or untouched that long, unless it is pinned or an answer is coming in it.</p>
+              </div>
+              <p class="small" id="chat-retention-due" role="status"></p>
+              <p class="form-error" id="chat-retention-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="chat-retention-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="chat-retention-save" disabled>Save retention</button>
+              </div>
+            </form>
           </section>
         </section>
       </div>

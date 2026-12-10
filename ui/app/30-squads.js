@@ -658,7 +658,7 @@ function upsertTask(task) {
   if (isNew) state.tasks.push(task);
   else state.tasks[i] = task;
   renderTasks();
-  syncWorkiqTurn(task);
+  syncAskTurn(task);
   if (!isNew && !["running", "waiting"].includes(task.status)) {
     const verb = { done: "finished", failed: "failed", cancelled: "cancelled", skipped: "skipped" }[task.status];
     const label = task.step ? `Step ${task.step}` : `Task #${task.id}`;

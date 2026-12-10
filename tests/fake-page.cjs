@@ -101,6 +101,9 @@ class Element extends Node {
   get firstElementChild() {
     return this.children[0] ?? null;
   }
+  get parentElement() {
+    return this.parentNode instanceof Element ? this.parentNode : null;
+  }
   get lastChild() {
     return this.childNodes.at(-1) ?? null;
   }

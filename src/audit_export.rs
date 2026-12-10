@@ -206,6 +206,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::Pause(_) | AuditRecord::MergeHold(_) => Asker::Owner,
         // The owner's own plan shared it, with the peer the record names.
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
+        // The owner's own conversation: they archived or deleted it, or their settings did.
+        AuditRecord::Conversation(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

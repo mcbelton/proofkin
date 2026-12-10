@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-KEPT-UI-1",
+      "area": "ui",
+      "claim": "In Chat, the web UI lists every kept conversation beside the conversation, as Develop lists its lead sessions (above it when it is narrow): each Ask an agent conversation (this agent, a peer's agent, Microsoft 365 Copilot or a Work IQ agent) and each private chat with peers, the pinned first, then the latest active, each with its title, who answers and when it was last active. Opening one shows all of it as the agent keeps it, its questions with their images and how each was answered, after a reload or a restart too, and the next question or message goes on in it (POST /api/chat/ask names it by its id); after a reload, an Ask an agent conversation an answer is coming in comes back with its question running. New conversation starts another Ask an agent conversation and keeps the last one in the list; the agent's word that it archived one to make room is said.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-UI-2",
+      "area": "ui",
+      "claim": "Each conversation in the list has Pin (first in the list), Rename in place (Enter saves, Escape cancels, a refused title shows under it in the agent's words and keeps what was typed), Archive or Restore (Archive is disabled, saying why, while an answer is coming in it) and Delete with an Undo, focused, that brings it back where it was, open again if it was, for as long as the agent keeps it (deleting one an answer is coming in asks first). Show archived conversations lists the archived ones; an archived one opens read only, the line under the box saying to restore it to go on. A search over titles and messages, at hand and archived, runs once typing pauses and says how many it found and where.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-UI-3",
+      "area": "ui",
+      "claim": "In a conversation holding Microsoft 365 content, the line under Ask an agent's box says, when a peer's agent is chosen, that the conversation never goes to a peer and that the peer gets only the question; the list marks such a conversation Microsoft 365, and a refusal from the agent shows under the box in its words, keeping what was typed.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "CHAT-KEPT-UI-4",
+      "area": "ui",
+      "claim": "Settings › Data and retention has the chat conversations' retention, off by default (Now: Off): the owner chooses a number of days, the form says how many conversations saving would delete now before it is saved, refuses what isn't 1 to 3,650 days under the field, and asks first when saving deletes conversations; those it deletes leave the list, and one Undo there brings them back.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

@@ -1,4 +1,7 @@
-//! Private messages and Ask belong to the local UI owner, not the public activity feed.
+//! Private messages and Ask belong to the local UI owner, not the public activity feed. Each
+//! question with its answer, and each private message, is kept in its conversation in the
+//! owner's profile (see [`super::chats`]); the private messages are shown live here too, the
+//! latest of them until the agent restarts.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -17,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
+use super::chats::Ask;
 use super::{
     ApiError, AppState, Shared, TaskBody, TaskControl, bad_request, now_ms, page_keep_alive,
     page_stream, standalone_task, start_task_with,
@@ -37,6 +41,9 @@ pub(super) struct Item {
     from: String,
     members: Vec<String>,
     text: String,
+    /// The kept conversation it is in (see [`super::chats`]); none when it couldn't be kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
 }
 
 pub(super) struct History {
@@ -56,13 +63,15 @@ impl Default for History {
 }
 
 impl History {
-    pub(super) fn push(&mut self, message: PrivateChat) -> Item {
+    /// Shows `message`, kept in `conversation`, live.
+    pub(super) fn push(&mut self, message: PrivateChat, conversation: Option<String>) -> Item {
         let item = Item {
             id: self.next_id,
             ts: now_ms(),
             from: message.from.to_string(),
             members: message.members.iter().map(EndpointId::to_string).collect(),
             text: message.text,
+            conversation,
         };
         self.next_id += 1;
         self.items.push_back(item.clone());
@@ -72,9 +81,21 @@ impl History {
         let _ = self.tx.send(item.clone());
         item
     }
+
+    /// Conversation `id` was deleted: its messages aren't shown any more.
+    pub(super) fn forget(&mut self, id: &str) {
+        self.items
+            .retain(|item| item.conversation.as_deref() != Some(id));
+    }
 }
 
-fn no_store(body: impl IntoResponse) -> impl IntoResponse {
+/// A private chat message a peer sent: kept in its conversation, and shown live.
+pub(super) fn received(s: &Shared, message: PrivateChat) {
+    let conversation = super::chats::keep_private(s, &message);
+    s.private_chat.lock().unwrap().push(message, conversation);
+}
+
+pub(super) fn no_store(body: impl IntoResponse) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], body)
 }
 
@@ -164,8 +185,10 @@ pub(super) struct AskBody {
     target: String,
     provider: Option<Provider>,
     prompt: String,
-    /// The last turn of a local Work IQ conversation. Leave out to ask without history.
-    conversation: Option<u64>,
+    /// The kept conversation it goes on in (see [`super::chats`]), by its id; or, for a
+    /// Microsoft 365 responder, by the task of an answer in it, as the page named it before
+    /// conversations were kept. Leave out to start a new conversation.
+    conversation: Option<Going>,
     model: Option<String>,
     effort: Option<String>,
     lookup_context: Option<bool>,
@@ -176,9 +199,22 @@ pub(super) struct AskBody {
     images: Vec<crate::images::NewImage>,
 }
 
+/// The conversation an ask goes on in.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Going {
+    /// A kept conversation's id.
+    Kept(String),
+    /// The task of a Microsoft 365 answer in it.
+    Turn(u64),
+}
+
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
-/// Model responders get only the question; a worker may grant its owner Work IQ tools
-/// on the serving side, not from anything in the request.
+/// Model responders get only the question, never the conversation it is asked in; a worker
+/// may grant its owner Work IQ tools on the serving side, not from anything in the request.
+/// The question and its answer are kept in their conversation (see [`super::chats`]), which
+/// the reply names (`conversation`, and `archived_conversation` when another was archived to
+/// make room for a new one).
 pub(super) async fn ask(
     State(app): State<AppState>,
     body: Result<Json<AskBody>, JsonRejection>,
@@ -187,11 +223,15 @@ pub(super) async fn ask(
     if body.target == "workiq" || body.target.starts_with("workiq:") {
         return ask_workiq(&app, body).await.map(no_store);
     }
-    if body.conversation.is_some() {
-        return Err(bad_request(
-            "Only a Microsoft 365 responder can continue this conversation.",
-        ));
-    }
+    let going_on = match &body.conversation {
+        None => None,
+        Some(Going::Turn(_)) => {
+            return Err(bad_request(
+                "Only a Microsoft 365 responder can continue this conversation.",
+            ));
+        }
+        Some(Going::Kept(id)) => Some(super::chats::open(&app, id)?),
+    };
     let responder = chat_responder(&body.target)?;
     let provider = body
         .provider
@@ -214,6 +254,11 @@ pub(super) async fn ask(
     if !body.images.is_empty() && responder.is_none() {
         super::images::learn_models(&app, provider).await;
     }
+    if going_on.is_none() {
+        super::chats::check_room(&app)?;
+    }
+    let target = body.target.clone();
+    let images = body.images.clone();
     let body = TaskBody {
         target: body.target,
         provider,
@@ -227,6 +272,20 @@ pub(super) async fn ask(
         images: body.images,
     };
     let task = start_task_with(&app, body, None, true)?;
+    // A peer's agent that offers its owner Work IQ may answer with Microsoft 365 content.
+    let m365 = responder.is_some_and(|peer| app.agent.chat_workiq_peers().contains(&peer));
+    let (conversation, archived) = super::chats::keep_question(
+        &app,
+        going_on.as_ref(),
+        Ask {
+            target: &target,
+            name: task.target.clone(),
+            question: &task.prompt,
+            task: task.id,
+            images: &images,
+            m365,
+        },
+    );
     let hits = if lookup {
         app.agent
             .lookup_chat_context(&task.prompt, responder, previewed.as_deref())
@@ -252,20 +311,19 @@ pub(super) async fn ask(
     };
     let mut reply = json!(task);
     reply["context"] = json!({ "status": status, "excerpts": excerpts });
+    reply["conversation"] = json!(conversation);
+    reply["archived_conversation"] = json!(archived);
     Ok(no_store(Json(reply)))
 }
 
 /// Citations are kept under Tasks along with the approved answer, not in evidence runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WorkIqAnswer {
-    sources: Vec<Source>,
-    withheld: usize,
+    pub(super) sources: Vec<Source>,
+    pub(super) withheld: usize,
 }
 
-pub(super) type WorkIqConversations = VecDeque<(u64, Conversation)>;
-const MAX_CONVERSATIONS: usize = 32;
-/// How long a new ask waits for the one before it to let go of the conversations, as when
-/// it was just stopped.
+/// How long a new ask waits for the one before it to end, as when it was just stopped.
 const ASK_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// What a Microsoft 365 ask that was stopped says, in its turn and under Tasks.
@@ -276,7 +334,9 @@ pub(super) fn workiq_stopped(shared: &Shared, by: &str) -> String {
 
 /// Starts a Microsoft 365 ask as a running task and returns it at once. What Work IQ reports
 /// while it answers updates the task over the page's live stream; `DELETE /api/tasks/{id}`
-/// stops it. The conversation keeps a turn only once its answer is in.
+/// stops it. The question and how it ended are kept in its conversation, and only the turns
+/// that responder answered there for the same Work IQ account go back to Work IQ as context
+/// (see [`crate::chats::Conversation::workiq_turns`]), however long ago they were asked.
 async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiError> {
     if body.provider.is_some()
         || body.model.is_some()
@@ -294,63 +354,87 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
     }
     let agent = body.target.strip_prefix("workiq:").map(str::to_owned);
     let failed = |error: anyhow::Error| bad_request(crate::redact::redact(&format!("{error:#}")).0);
-    // One ask at a time, so simultaneous tabs can't race the chat history or the budget.
+    // One ask at a time, so simultaneous tabs can't race a conversation or the budget.
     let lock = app.workiq_chat.clone().lock_owned();
-    let Ok(mut conversations) = tokio::time::timeout(ASK_LOCK_WAIT, lock).await else {
+    let Ok(asking) = tokio::time::timeout(ASK_LOCK_WAIT, lock).await else {
         return Err(bad_request(
             "Microsoft 365 is still answering your last question. Wait for it, or stop it.",
         ));
     };
     let (holder, account) = app.profile_now().workiq_account().map_err(failed)?;
-    let previous = body
-        .conversation
-        .map(|id| {
-            conversations.iter().position(|(key, thread)| {
-            *key == id && thread.matches(&holder, &account, agent.as_deref())
-        }).ok_or_else(|| bad_request(
-            "This Microsoft 365 conversation is no longer available. Start a new conversation.",
-        ))
-        })
-        .transpose()?;
-    let thread = match previous {
-        Some(_) => None,
-        None => Some(Conversation::new(&holder, account, agent.as_deref()).map_err(failed)?),
+    let key = crate::chats::account_key(&holder.name, &account);
+    let going_on = match &body.conversation {
+        None => None,
+        Some(Going::Turn(task)) => Some(super::chats::with_turn(app, *task, &body.target, &key)?),
+        Some(Going::Kept(id)) => Some(super::chats::open(app, id)?),
     };
+    if going_on
+        .as_ref()
+        .is_some_and(|c| c.answered_for_another(&body.target, &key))
+    {
+        return Err(bad_request(
+            "This conversation's Microsoft 365 answers came for another account. Start a new \
+             conversation.",
+        ));
+    }
+    let earlier = going_on
+        .as_ref()
+        .map(|c| c.workiq_turns(&body.target, &key))
+        .unwrap_or_default();
+    let mut thread =
+        Conversation::resume(&holder, account, agent.as_deref(), earlier).map_err(failed)?;
+    if going_on.is_none() {
+        super::chats::check_room(app)?;
+    }
     let work = app.agent.try_work_in_progress().map_err(bad_request)?;
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
-    let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), body.target, None);
+    let target = body.target;
+    let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), target.clone(), None);
     task.workiq = true;
     app.add_task(&task);
+    let name = match &agent {
+        Some(agent) => format!("Work IQ agent {agent}"),
+        None => "Microsoft 365 Copilot".to_owned(),
+    };
+    let (conversation, archived) = super::chats::keep_question(
+        app,
+        going_on.as_ref(),
+        Ask {
+            target: &target,
+            name,
+            question: &prompt,
+            task: id,
+            images: &[],
+            m365: true,
+        },
+    );
 
     let shared = app.clone();
+    let kept_in = conversation.clone();
     let handle = tokio::spawn(async move {
         let _work = work;
         let _label = shared.agent.name_active_work("Microsoft 365 chat".into());
         let progress = progress_sink(shared.clone(), id);
-        let ask = async {
-            if let Some(index) = previous {
-                let thread = &mut conversations[index].1;
-                let answer = thread
-                    .ask_with_progress(&holder, &prompt, Some(progress))
-                    .await?;
-                Ok((conversations.remove(index).unwrap().1, answer))
-            } else {
-                let mut thread = thread.expect("a new conversation");
-                let answer = thread
-                    .ask_with_progress(&holder, &prompt, Some(progress))
-                    .await?;
-                Ok((thread, answer))
-            }
-        };
+        let ask = thread.ask_with_progress(&holder, &prompt, Some(progress));
         let outcome: anyhow::Result<_> = shared.agent.while_online(ask).await;
-        let outcome = outcome.map(|(thread, answer)| {
-            conversations.push_back((id, thread));
-            if conversations.len() > MAX_CONVERSATIONS {
-                conversations.pop_front();
-            }
-            answer
-        });
-        drop(conversations);
+        // Kept while the next ask still waits for this one, so it goes on from it.
+        if let Some(conversation) = &kept_in {
+            let at = u64::try_from(now_ms()).unwrap_or(u64::MAX);
+            let kept = match &outcome {
+                Ok(answer) => crate::chats::Message::answer(&target, &answer.text, id, at)
+                    .with_sources(&answer.sources, answer.withheld.total())
+                    .for_account(key),
+                Err(error) => crate::chats::Message::ended(
+                    &target,
+                    crate::chats::Ended::Failed,
+                    &format!("{error:#}"),
+                    id,
+                    at,
+                ),
+            };
+            super::chats::keep_answer(&shared, conversation, kept);
+        }
+        drop(asking);
         shared.running.lock().unwrap().remove(&id);
         shared.update_task(id, |t| {
             if t.status != "running" {
@@ -381,7 +465,10 @@ async fn ask_workiq(app: &AppState, body: AskBody) -> Result<Json<Value>, ApiErr
             running.insert(id, TaskControl::Standalone(handle.abort_handle()));
         }
     }
-    Ok(Json(json!(task)))
+    let mut reply = json!(task);
+    reply["conversation"] = json!(conversation);
+    reply["archived_conversation"] = json!(archived);
+    Ok(Json(reply))
 }
 
 /// Shows what Work IQ reports on running ask `id`: the step it is on, and the answer so far
@@ -435,7 +522,8 @@ pub(super) async fn private(
         .send_private_chat(recipients, body.text.trim().to_owned())
         .map_err(bad_request)?;
     let sent = message.members.len() - 1;
-    let item = app.private_chat.lock().unwrap().push(message);
+    let conversation = super::chats::keep_private(&app, &message);
+    let item = app.private_chat.lock().unwrap().push(message, conversation);
     Ok(no_store(Json(json!({ "sent": sent, "item": item }))))
 }
 
@@ -451,6 +539,7 @@ mod tests {
             from: "sender".into(),
             members: Vec::new(),
             text: text.into(),
+            conversation: None,
         }
     }
 
