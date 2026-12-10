@@ -819,6 +819,7 @@ mod tests {
             job: Some((run, NonZeroU64::new(713).unwrap())),
             build: None,
             millis: None,
+            kept: None,
         };
         let mut report = CiLog {
             text: "  TEST FAILED            agents::streams\n".to_owned(),
@@ -827,6 +828,7 @@ mod tests {
             source: "used the evidence report: the job's log wasn't available".to_owned(),
             whole: None,
             artifacts: Artifacts::default(),
+            kept: None,
         };
         report.read_artifacts(&job, &repo, &creds).await;
         assert!(report.artifacts.skipped().is_empty() && report.artifacts.downloaded.is_empty());

@@ -4556,7 +4556,10 @@ ship after ok pr @alice:shop
   up to 10 MiB in all, and the prompt names what it skipped, such as bigger artifacts and
   files that aren't text (screenshots, traces, zips). The model has no `gh` and no GitHub
   credentials, and its prompt says so: what it shows and saves is everything Proofkin read
-  from CI. If GitHub
+  from CI. A check of another CI app (Jenkins, CircleCI, Buildkite, Azure Pipelines building
+  the repository) has no job log Proofkin reads: the round reads what GitHub keeps of it
+  instead, a check run's output and annotations or a commit status's description, and never
+  opens its details URL ([other CI apps](docs/ci-fix-logs.md#other-ci-apps)). If GitHub
   requires no checks on the pull request (as in a repository without branch protection),
   every check must pass for it to be ready, so any failed check is fixed the same way. So
   is a failed check run from a workflow the step's labels start, such as `test-windows` on

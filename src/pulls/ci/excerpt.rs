@@ -100,6 +100,13 @@ pub(crate) fn excerpt(log: &str) -> Excerpt {
     }
 }
 
+/// Whether a line of `text` says something failed: has one of [`MARKERS`], as a line the
+/// excerpt shows as an error does.
+pub(super) fn names_error(text: &str) -> bool {
+    text.lines()
+        .any(|line| MARKERS.iter().any(|marker| line.contains(marker)))
+}
+
 /// What an excerpt of a log of `total` lines holds, as the round's prompt says before it:
 /// the first `shown` error lines with the lines around them (`unshown` more didn't fit), then
 /// the `last` lines.

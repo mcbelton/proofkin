@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CI-FIX-OTHER-APPS",
+      "area": "pull-requests",
+      "claim": "A CI-fix round of a failed check without a GitHub Actions job reads what GitHub keeps of it instead of failing: of a check run of another CI app, its app, its output (title, summary and text) and its annotations (path, lines, level, title and message), through GitHub's API; of a commit status, its context, state, description and target URL. It redacts what it read, so a planted secret reaches neither the saved file nor the prompt, and excerpts and saves it as `.proofkin-tmp/ci/<check>.log`, as a job's log is. It names the details URL (a status's target URL) and never fetches it. The prompt says what was read and that the rest is behind that URL, and when nothing read names a failing test or an error, it asks the model to reproduce the failure by running the folder's checks. A GitHub Actions job's log is read as before.",
+      "tests": [
+        "pull_reviews::a_ci_fix_reads_another_apps_check_run_output_and_annotations_redacted_and_saved",
+        "pull_reviews::a_ci_fix_reads_a_failed_statuss_description_and_asks_for_the_folders_checks",
+        "pull_reviews::a_ci_fix_reads_the_failed_jobs_log_once_its_run_completes",
+        "lib::pulls::ci::a_check_runs_data_without_a_failure_asks_the_model_to_run_the_folders_checks"
+      ]
+    }
+  ]
+}
