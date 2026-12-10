@@ -5235,8 +5235,12 @@ review @alice:app verify=test Check the change:
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
-  says whether it passed, with the end of its output: at most 10 runs a task, each up to 30
-  minutes, the runtime's limit. The tool shares the workers' check slots. The 30 minutes
+  says whether it passed, with the end of its output: at most 10 runs a task, its retries
+  included, each up to 30 minutes, the runtime's limit. At `full` access it also runs check
+  `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
+  need the loopback the sandbox blocks (see [the shell sandbox](#the-shell-sandbox-full)); a
+  CI fix gets the tool too, with its round's checks and named tests. The tool shares the
+  workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
   wait separately from the time the command ran. It sends progress to clients that ask for
   it so they can keep waiting. A provider's transport deadline is separate from the check
@@ -6567,7 +6571,12 @@ maximum of 100 sub-issues.*, and comments on #12 that it is *Continued in #M*. T
 new sub-issues go under that issue and the run is tracked there; the feed says *Tracking
 the run on GitHub: issue #M, which continues #12 (full), …*. A later run with
 `track: #12` finds the continuation before it makes any issue. Like #12, it stays open
-when a run passes. An issue GitHub refuses to make is left out, and the run's tracking
+when a run passes. GitHub may make the step issue that fills #12 and still answer that
+#12 is full, or make the ones after it without a parent (#1774). So before the run makes a
+refused step issue again under the continuation, it looks for it among the sub-issues of
+#12 and of each issue continuing it, as it does when GitHub doesn't answer (below). An
+issue GitHub made without a parent is linked under the continuation, not made again, so no
+step gets two issues. An issue GitHub refuses to make is left out, and the run's tracking
 problems say why (*step ui has no issue: GitHub refused it: …*).
 In the web UI the **Tracker** card links and shows the
 tracker, and **Board items** lists what is open by status, and says how many items are
@@ -8128,7 +8137,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
   but a plan's steps come back running: the plan goes on (see
-  [squads and plans](#squads-and-plans)).
+  [squads and plans](#squads-and-plans)). The feed says how many it cancelled and where
+  each goes on: a chat question with **Ask again**, a plan step with its plan's
+  **Resume…**.
+  A question asked in **Chat** that failed or was cancelled (by you, or by the agent
+  stopping) has **Ask again** on its card in **Tasks**: it asks the same responder the same
+  question, with the same provider, model and reasoning effort (`POST /api/chat/ask` with
+  `"repeats": <its task ID>`), without looking up context in peers' notes. The new task's
+  card links back to the question it asks again, and the old card says **Asked again (#N)**
+  and offers it no more. A question sent with images says to ask it again from **Chat**,
+  since its images aren't sent again from Tasks. Plan steps, running tasks and answered
+  questions have no **Ask again**: a plan's steps go on with **Resume…**.
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
   ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
   newest run failed (see below), so you can look at them first, or while the boss waits to
@@ -8467,10 +8486,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   steps, Home and End for the smallest and largest). Each card in a pane collapses to its
   heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
   move onto a line under its heading, aligned to the right, instead of running over it; a
-  button's label never breaks. Under the feed, **Message box** hides the message box
-  so the feed grows, and the border above it resizes the split between the feed and the
-  message box the same way. The layout is kept in this browser; **Reset layout** in the
-  header returns every pane, card and the message box to the default. On phones the panes
+  button's label never breaks. Under the feed, **Composer** hides the composer (where
+  you write for **Chat**, **Run task**, **Plan** and **Develop**) so the feed grows, and the
+  border above it resizes the split between the feed and the composer the same way. The
+  layout is kept in this browser; **Reset layout** in the header returns every pane, card
+  and the composer to the default. On phones the panes
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
@@ -8478,7 +8498,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-  message box and the tasks. Its sections are **This agent** (name and identity, the ticket,
+    composer and the tasks. Its sections are **This agent** (name and identity, the ticket,
   pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
@@ -11045,6 +11065,38 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the one that runs its checks while it works) run outside the sandbox, with your rights,
   as the checks after the model do; so a check that builds into a folder outside the
   workspace (a shared `CARGO_TARGET_DIR`, say) works while the model works too.
+- **Tests that need loopback run through the checks tool** (issue #1768): the sandbox blocks
+  loopback with the rest of the network, so a test that starts a local server or connects to
+  `127.0.0.1` fails in the model's shell. Loopback stays blocked because it would let a model
+  reach the agents' own loopback services: their MCP server, A2A and the web UI. Instead, at
+  `full` access, a Copilot or Claude model's `run_check` tool (MCP server `proofkin-checks`,
+  see **Checks while it works**) runs, outside the sandbox:
+  - the step's checks with a fixed command (in a CI fix, the round's);
+  - check `changed` on the workspace as it is now, comparing it with the commit the task
+    started from, as the runtime runs it after the model (not in a CI fix);
+  - up to 20 tests named in one call. A Rust test goes by its full name (letters, digits,
+    `_`, `::` and `-`), and the named ones run together in one run of the folder's test
+    command with an exact filter: its `test` check, or else the first check that runs
+    `cargo test` or `cargo nextest run` with options only (less `-q`, so the test harness
+    says how each test went). A folder without one runs no Rust tests by name, and the tool
+    says so. A test file goes by its path under `tests/`, with
+    `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, or a file in
+    `tests/NAME/` beside its `main.rs`) runs as that whole target, and a Node.js test file
+    (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
+    before anything runs, and the call isn't counted: a space, a shell character, a
+    backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,
+    no names at all, or more than 20.
+
+  These run as the checks after the model do: outside the sandbox, with your rights, in the
+  workers' check slots, each call one run of at most 30 minutes, at most 10 calls a task:
+  a retry, or another model the task falls back to, gets only the calls left.
+  They are never evidence: only the checks the runtime runs after the model count. Models are
+  told: a plan step's instructions say that its shell's sandbox blocks loopback and other
+  network access, and to run the tests that need it through `run_check` (check `changed` or
+  named tests); a CI fix's prompt names the tests CI's log says failed (from cargo test,
+  nextest or `node --test` output, at most 20, and only names the tool would run) and says
+  to run them through the tool ([a test the sandbox
+  blocked](docs/troubleshooting.md#a-test-the-sandbox-blocked)).
 - **The same Node.js as the agent**: a Copilot model's shell finds the Node.js the agent's
   own `node` runs, put first on its `PATH`, even when `node` is a version manager's shim
   (nvm for Windows, Volta) that can't find which version to run inside the sandbox.
@@ -11417,7 +11469,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing

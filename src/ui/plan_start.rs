@@ -389,6 +389,8 @@ pub(super) fn step_view(
         card: StepCard::of(step, target),
         plan_run: PlanRunView::default(),
         images: Vec::new(),
+        chat: None,
+        asked_again: None,
     }
 }
 

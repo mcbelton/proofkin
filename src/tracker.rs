@@ -383,11 +383,16 @@ struct NewIssue {
 
 /// What [`Tracker::place`] did: the issues it made, by position, why GitHub refused their
 /// labels and types, and the links the account's pacer held back (by position), which
-/// weren't sent.
+/// weren't sent: of the issues to link (`held`), and of the issues it made that GitHub left
+/// without their parent (`held_made`, see [`Unlinked`]). The issues GitHub refused as their
+/// parent is full are left to make again under the issue that continues it, which the chain
+/// ends with when `continued` (see [`refused_as_full`]).
 struct Placed {
     made: Vec<Result<Issue>>,
     refused: Option<String>,
     held: Vec<usize>,
+    held_made: Vec<usize>,
+    continued: bool,
 }
 
 fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
@@ -469,7 +474,28 @@ fn parent_is_full(why: &str) -> bool {
     why.contains("sub-issue") && why.contains(&MAX_SUB_ISSUES.to_string())
 }
 
-/// Whether GitHub refused the issue `e` failed to make because its parent is full.
+/// GitHub made an issue, but answered that its parent is full (#1774): it is without that
+/// parent, and goes under the issue that continues it (see [`Tracker::place`]) rather than
+/// being made again.
+#[derive(Debug)]
+struct Unlinked(Issue);
+
+impl std::fmt::Display for Unlinked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GitHub made #{} without its parent, which is full",
+            self.0.number
+        )
+    }
+}
+
+impl std::error::Error for Unlinked {}
+
+/// Whether GitHub refused the issue `e` failed to make because its parent is full. GitHub
+/// may have made it all the same, as it may the one that gives a parent its 100th sub-issue
+/// (#1774): it is looked for under that parent before it is made again under the issue that
+/// continues it.
 fn refused_as_full(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>()
         .is_some_and(|Refused(why)| parent_is_full(why))
@@ -810,7 +836,8 @@ struct Late {
     ops: Vec<(String, Vec<Op>, String)>,
     /// The step issues to make, by step, in the plan's order.
     issues: Vec<(String, NewIssue)>,
-    /// Issues steps name, to link as sub-issues of the run's issue, by step.
+    /// Issues steps name, and step issues GitHub made without their parent (see
+    /// [`Unlinked`]), to link as sub-issues of the run's issue, by step.
     links: Vec<(String, Issue)>,
     /// The last state of each step whose issue is still to make, and whether what it ended
     /// with may hold Microsoft 365 content: its issue follows it from there once made.

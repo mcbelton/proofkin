@@ -355,7 +355,16 @@ impl FakeExecutor {
         // Runs the step's check "test" through the tool its worker gave it, as a model
         // would: it starts the MCP server it was given and calls the tool.
         if own == "use the checks tool" {
-            return run_check_tool(ctx, "test").await;
+            let call = serde_json::json!({ "name": "test" });
+            return call_checks_tool(ctx, &[call]).await;
+        }
+        // Calls that tool once for each line after the first, each line the call's arguments.
+        if let Some(calls) = own.strip_prefix("call the checks tool with:\n") {
+            let calls = calls
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<Vec<serde_json::Value>, _>>()?;
+            return call_checks_tool(ctx, &calls).await;
         }
         // Fails its checks the first time; the retry (which gets the failures) fixes it.
         if task.prompt.ends_with("fix-on-retry") {
@@ -392,9 +401,16 @@ impl FakeExecutor {
     }
 }
 
-/// Runs the step's check `name` through the tool its worker gave the task, as a model would:
-/// it starts the MCP server it was given and calls the tool. What the tool said.
-async fn run_check_tool(ctx: &TaskContext, name: &str) -> anyhow::Result<String> {
+/// Calls the checks tool its worker gave the task once for each of `calls` (the arguments of
+/// each), as a model would: it starts the MCP server it was given and calls the tool. What the
+/// tool said, each answer in turn.
+async fn call_checks_tool(
+    ctx: &TaskContext,
+    calls: &[serde_json::Value],
+) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     let Some(server) = ctx.mcp.get(proofkin::checks_mcp::SERVER) else {
         return Ok("no checks tool".into());
     };
@@ -405,18 +421,22 @@ async fn run_check_tool(ctx: &TaskContext, name: &str) -> anyhow::Result<String>
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": proofkin::checks_mcp::TOOL, "arguments": { "name": name } } });
-    let reply_line = {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut said = Vec::new();
+    for (id, arguments) in (1..).zip(calls) {
+        let call = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": proofkin::checks_mcp::TOOL, "arguments": arguments } });
         stdin.write_all(format!("{call}\n").as_bytes()).await?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .await?;
-        line
-    };
+        let line = replies
+            .next_line()
+            .await?
+            .context("the task-checks process closed its output")?;
+        let reply: serde_json::Value = serde_json::from_str(&line)?;
+        let text = reply["result"]["content"][0]["text"].as_str();
+        said.push(text.unwrap_or("no answer").to_owned());
+    }
+    drop(stdin);
     let out = child.wait_with_output().await?;
     anyhow::ensure!(
         out.status.success(),
@@ -424,11 +444,7 @@ async fn run_check_tool(ctx: &TaskContext, name: &str) -> anyhow::Result<String>
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    let reply: serde_json::Value = serde_json::from_str(&reply_line)?;
-    Ok(reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("no answer")
-        .to_owned())
+    Ok(said.join("\n\n"))
 }
 
 struct Node {
@@ -5749,7 +5765,7 @@ impl Executor for AddPathDependencyAndCheck {
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
         AddPathDependency.execute(task, ctx).await?;
-        let said = run_check_tool(ctx, "locked").await?;
+        let said = call_checks_tool(ctx, &[serde_json::json!({ "name": "locked" })]).await?;
         if task.prompt.contains("did not pass the checks") {
             std::fs::write(ctx.workspace.join("fixed.txt"), "fixed\n")?;
         }
@@ -6060,6 +6076,25 @@ async fn run_empty_attempts(
     .unwrap();
     let asked = std::mem::take(&mut *model.asked.lock().unwrap());
     (states, asked)
+}
+
+/// Issue #1768: a step whose model's shell runs in the sandbox (full access in its folder) is
+/// told, with the checks the worker runs after it, that the sandbox blocks loopback and other
+/// network access, and that the tests that need them run through the checks tool: check
+/// changed or tests it names, within the tool's budget of runs.
+#[tokio::test]
+async fn a_sandboxed_steps_instructions_point_to_the_checks_tool_for_tests_needing_loopback() {
+    let (_, asked) = run_empty_attempts("impl @worker:app verify=stamp make feature", false).await;
+    let told = asked[0].split("Your task:\n").next().unwrap();
+    for said in [
+        "The worker runs these checks after you finish: stamp.",
+        "Your shell runs in a sandbox that blocks loopback and other network access, so tests \
+         that need them fail there. Run those through the `run_check` tool instead, outside \
+         the sandbox: check `changed`",
+        "or tests you name (at most 20 a call). Each call is one of its 10 runs in this task.",
+    ] {
+        assert!(told.contains(said), "{said}: {told}");
+    }
 }
 
 #[tokio::test]
@@ -10076,6 +10111,77 @@ async fn a_tasks_model_runs_its_checks_while_it_works() {
         .await
         .unwrap();
     assert!(plain.starts_with("no checks tool"), "{plain}");
+}
+
+/// A Node.js test file whose test fails.
+const BROKEN_NODE_TEST: &str = "const test = require('node:test');\n\
+                                const assert = require('node:assert');\n\
+                                test('broken', () => assert.strictEqual(1 + 1, 3, 'broken here'));\n";
+
+/// Issue #1768: what a model runs through its checks tool is never evidence. In a folder where
+/// its task has full access, the tool also runs check changed and a test file the model
+/// names, outside the model's sandbox, and refuses a name with shell characters without running
+/// it; a step whose model ran a failing test through the tool still fails on the runtime's own
+/// check, which is all its evidence holds.
+#[tokio::test]
+async fn a_step_whose_model_ran_a_failing_test_through_its_checks_tool_still_fails_on_its_check() {
+    let repo = git_repo();
+    std::fs::create_dir_all(repo.path().join("tests")).unwrap();
+    commit_file(repo.path(), "tests/broken.test.cjs", BROKEN_NODE_TEST);
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let check = "node --test tests/broken.test.cjs".to_owned();
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            [("test".to_owned(), check)].into(),
+            true,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let calls = [
+        serde_json::json!({ "name": "changed" }),
+        serde_json::json!({ "tests": ["tests/broken.test.cjs"] }),
+        serde_json::json!({ "tests": ["tests::a;touch${IFS}pwned"] }),
+    ];
+    let mut prompt = "call the checks tool with:".to_owned();
+    for call in &calls {
+        prompt += &format!("\n{call}");
+    }
+    let task = LlmTask::new(Provider::Copilot, prompt)
+        .in_share("app")
+        .with_checks(vec!["test".into()], None);
+    let failed = boss.delegate_verified(worker.id(), task).await.unwrap();
+    assert!(!failed.ok && failed.verified, "{}", failed.output);
+    let output = &failed.output;
+    for said in [
+        "check changed passed (exit code 0, ",
+        "Nothing to run: the change adds or edits no Rust test",
+        "tests failed (1 run, ",
+        "\n- `tests/broken.test.cjs`: failed\n",
+        "\n$ node --test tests/broken.test.cjs\n",
+        "broken here",
+        "refused, nothing ran: \"tests::a;touch${IFS}pwned\" has ';'",
+    ] {
+        assert!(output.contains(said), "{said}: {output}");
+    }
+    let evidence = failed.evidence.unwrap();
+    assert_eq!(evidence.checks.len(), 1, "{:?}", evidence.checks);
+    assert_eq!(evidence.checks[0].name, "test");
+    assert_eq!(
+        evidence.checks[0].command,
+        "node --test tests/broken.test.cjs"
+    );
+    assert!(!evidence.checks[0].passed, "{:?}", evidence.checks[0]);
 }
 
 #[tokio::test]

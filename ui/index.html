@@ -25,6 +25,7 @@
   <script src="/branches.js?v={{version}}" defer></script>
   <script src="/resume.js?v={{version}}" defer></script>
   <script src="/task-clear.js?v={{version}}" defer></script>
+  <script src="/task-ask-again.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
   <script src="/plans-graph.js?v={{version}}" defer></script>
   <script src="/plans-view.js?v={{version}}" defer></script>
@@ -85,7 +86,7 @@
       </div>
     </div>
   </section>
-  <a class="skip-link" href="#composer-input">Skip to message box</a>
+  <a class="skip-link" href="#composer-input">Skip to composer</a>
 
   <div class="update-banner" id="update-banner" hidden>
     <span id="update-message" role="status"></span>
@@ -110,7 +111,7 @@
     <a class="btn small settings-link" id="settings-open" href="#settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg>Settings
     </a>
-    <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the message box again at their default sizes">Reset layout</button>
+    <button type="button" class="btn small" id="layout-reset" title="Open every pane, card and the composer again at their default sizes">Reset layout</button>
     <div class="theme-switch" role="radiogroup" aria-label="Color theme">
       <button type="button" role="radio" data-theme-choice="system" aria-checked="true" title="Follow system theme">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg><span>System</span>
@@ -200,9 +201,9 @@
       </div>
 
       <div class="composer-bar">
-        <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the message box" tabindex="0"></div>
+        <div class="composer-split" id="composer-split" role="separator" aria-orientation="horizontal" aria-controls="composer" aria-label="Resize the composer" tabindex="0"></div>
         <button type="button" class="btn small composer-toggle" id="composer-toggle" aria-expanded="true" aria-controls="composer">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg><span>Message box</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg><span>Composer</span>
         </button>
       </div>
       <form class="composer" id="composer" autocomplete="off">

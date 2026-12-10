@@ -1657,6 +1657,9 @@ impl Executor for ChatResponder {
             ctx.mcp.is_empty(),
         ));
         self.calls.lock().unwrap().push(task.clone());
+        if task.prompt.starts_with("fail:") {
+            anyhow::bail!("the model's run stopped");
+        }
         Ok(Ran::new("answer", task.model.clone()).with_effort(task.effort.clone()))
     }
 }
@@ -1880,6 +1883,109 @@ async fn chat_asks_the_selected_responder_with_exact_choices_or_its_defaults() {
     }
     alice.agent.shutdown().await;
     bob.agent.shutdown().await;
+}
+
+/// Ask again on a chat question that failed (#1808): it asks the same responder the same
+/// question, with the same provider, model and effort, through `/api/chat/ask`; the new task
+/// names the one it repeats and that one says it was asked again. Only a question that ended
+/// without an answer is asked again, once, and only with the same choices.
+#[tokio::test]
+async fn ask_again_asks_a_failed_chat_question_with_the_same_choices_and_links_the_two() {
+    let home = tempfile::tempdir().unwrap();
+    let calls = Arc::new(ChatResponder::default());
+    let page = model_chat_page(
+        home.path(),
+        "alice",
+        SecretKey::generate(),
+        ("bob", SecretKey::generate().public()),
+        calls.clone(),
+    )
+    .await;
+    let ask = |body| page.call("POST", "/api/chat/ask", Some(body));
+    let prompt = "fail: When does Osprey launch?";
+    let asked = json!({
+        "target": "local", "provider": "copilot", "model": "echo-other", "effort": "high",
+    });
+    let mut body = asked.clone();
+    body["prompt"] = json!(prompt);
+    body["lookup_context"] = json!(false);
+    let first = ask(body.clone()).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first = task_when(page.port, &page.token, &first.json()["id"], ended).await;
+    assert_eq!(first["status"], "failed", "{first}");
+    assert_eq!(first["chat"], asked, "{first}");
+    let done = ask(json!({ "target": "local", "provider": "copilot", "prompt": "answered" })).await;
+    let done = task_when(page.port, &page.token, &done.json()["id"], ended).await;
+    assert_eq!(done["status"], "done");
+
+    let again = |repeats: &Value, change: Value| {
+        let mut body = body.clone();
+        body["repeats"] = repeats.clone();
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        ask(body)
+    };
+    for (repeats, change, why) in [
+        (
+            &done["id"],
+            json!({ "prompt": "answered" }),
+            "only a question that failed or was cancelled",
+        ),
+        (&json!(999), json!({}), "no longer in Tasks"),
+        (
+            &first["id"],
+            json!({ "model": "echo-big" }),
+            "the same provider, model and effort",
+        ),
+        (
+            &first["id"],
+            json!({ "prompt": "fail: another question" }),
+            "the same question",
+        ),
+    ] {
+        let refused = again(repeats, change).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(
+            refused.json()["error"].as_str().unwrap().contains(why),
+            "{}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        calls.calls.lock().unwrap().len(),
+        2,
+        "a refused Ask again asks nothing"
+    );
+
+    let second = again(&first["id"], json!({})).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    let second = task_when(page.port, &page.token, &second.json()["id"], ended).await;
+    let mut repeats = asked.clone();
+    repeats["repeats"] = first["id"].clone();
+    assert_eq!(second["chat"], repeats, "{second}");
+    assert_eq!(second["prompt"], prompt);
+    let sent = calls.calls.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (
+            sent.prompt.as_str(),
+            sent.model.as_deref(),
+            sent.effort.as_deref()
+        ),
+        (prompt, Some("echo-other"), Some("high"))
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    let old = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == first["id"])
+        .unwrap();
+    assert_eq!(old["asked_again"], second["id"], "{old}");
+    let twice = again(&first["id"], json!({})).await;
+    assert_eq!(twice.status, 400, "{}", twice.body);
+    assert!(twice.body.contains("already asked again"), "{}", twice.body);
+    page.agent.shutdown().await;
 }
 
 const CONTEXT_TEXT: &str =
@@ -14745,6 +14851,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/branches.js",
         "/resume.js",
         "/task-clear.js",
+        "/task-ask-again.js",
         "/plan-family.js",
         "/plans-graph.js",
         "/plans-view.js",
@@ -14879,6 +14986,27 @@ fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the task clearing tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Ask again on a chat question's card in Tasks (#1808): offered on a cancelled or failed
+/// question sent through Chat, not on a plan step, a running or a done task, nor on a task
+/// not sent through Chat or asked again already; it asks the same responder the same question
+/// with the same provider, model and effort, once, then the new card links back to it and the
+/// old one says it was asked again, with focus on the new card; a refusal shows on the card;
+/// a question with images says to ask it again from Chat (tests/task_ask_again.test.cjs, run
+/// in node).
+#[test]
+fn ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/task_ask_again.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Ask again tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -17937,7 +18065,7 @@ fn the_side_panes_collapse_maximize_and_resize_and_the_layout_is_kept_until_rese
 /// On ui/index.html's own layout: the kept layout comes back; each pane and card has a button
 /// with aria-expanded, aria-controls and a name, and the borders are separators with their
 /// size; clicks, arrow keys, drags and the narrow screen's tabs change, show and keep the
-/// layout; Skip to message box shows it; Reset layout clears what was kept.
+/// layout; Skip to composer shows it; Reset layout clears what was kept.
 #[test]
 fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");

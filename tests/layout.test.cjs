@@ -313,7 +313,7 @@ async function pageCases() {
   await key($("#main-tab"), "End");
   assert.equal(kept(store).tab, "left");
 
-  // Skip to message box shows it, in the conversation's tab, with no other pane filling the page.
+  // Skip to composer shows it, in the conversation's tab, with no other pane filling the page.
   await fire($("#peers-pane-max"), "click");
   await fire($(".skip-link"), "click");
   assert.deepEqual([layout().composer.collapsed, layout().tab, layout().maximized], [false, "main", null]);

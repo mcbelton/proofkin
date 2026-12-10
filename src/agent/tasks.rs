@@ -1392,34 +1392,66 @@ impl Inner {
             })
             .collect();
         let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+        // With full access, the model's checks tool also runs check changed (below), from the
+        // commit the task started from.
+        let full = ctx.access >= Access::Full;
         let direct_base = if worktree.is_none()
-            && checks
-                .iter()
-                .any(|(name, cmd)| cmd.is_some() || name.as_str() == crate::spec::CHANGED)
+            && (full && !checks.is_empty()
+                || checks
+                    .iter()
+                    .any(|(name, cmd)| cmd.is_some() || name.as_str() == crate::spec::CHANGED))
         {
             Worktree::check_base(&share.path).await.ok()
         } else {
             None
         };
         // The model may run those checks itself while it works; they run again after it,
-        // and only those runs count (see crate::checks_mcp).
+        // and only those runs count (see crate::checks_mcp). With full access, it may also run
+        // check changed on its work as it is, and tests it names: outside its sandbox, as the
+        // checks after it run, so the tests that need loopback run too (#1768).
         let commands: Vec<(String, String)> = checks
             .iter()
             .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
             .collect();
+        let offers = if full && !checks.is_empty() {
+            let start = worktree
+                .as_ref()
+                .map(|wt| (wt.base.as_str(), Path::new("")))
+                .or_else(|| {
+                    direct_base
+                        .as_ref()
+                        .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
+                });
+            crate::checks_mcp::Offers::full_access(
+                start,
+                &share.path,
+                &self.worktrees_dir.join(&share.name),
+                &share.checks,
+            )
+        } else {
+            crate::checks_mcp::Offers::default()
+        };
+        let mut tool_guidance = None;
+        // Kept until the task ends, which removes it: the tool's runs count across the task's
+        // model runs, so the budget it states is the task's (#1768).
+        let mut task_runs = None;
         if let Some(program) = &self.task_checks
-            && !commands.is_empty()
+            && (!commands.is_empty() || offers.named_tests)
             && task.provider != Provider::Codex
         {
-            ctx.mcp.insert(
-                crate::checks_mcp::SERVER.to_owned(),
-                crate::checks_mcp::server(
-                    program,
-                    &ctx.workspace,
-                    &commands,
-                    manifests.as_deref(),
-                )?,
-            );
+            let mut server = crate::checks_mcp::server(
+                program,
+                &ctx.workspace,
+                &commands,
+                manifests.as_deref(),
+                &offers,
+            )?;
+            task_runs
+                .insert(crate::checks_mcp::TaskRuns::new()?)
+                .count_in(&mut server)?;
+            ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+            // Its model's shell runs in the sandbox (full access), which blocks loopback.
+            tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
         }
         // A Work IQ server becomes this task's own address on this machine, with a bearer
         // that stops working when the task ends: the model never gets the account's token.
@@ -1511,9 +1543,14 @@ impl Inner {
             let own = task_prompt
                 .strip_prefix(crate::boundary::DIRECTIVE)
                 .unwrap_or(&task_prompt);
+            // Where its shell runs in the sandbox, the tests that need loopback run through the
+            // checks tool (#1768).
+            let tool = tool_guidance
+                .map(|note| format!("\n{note}"))
+                .unwrap_or_default();
             crate::boundary::guard(&format!(
                 "The worker runs these checks after you finish: {}.
-{WORKER_CHECK_GUIDANCE}
+{WORKER_CHECK_GUIDANCE}{tool}
 
 Your task:
 {own}",
@@ -1829,9 +1866,13 @@ Your task:
                     self.update_task_base(id, task_id, share, wt).await?
                 {
                     // The repository's newer commits may have changed Cargo.lock too: deps then
-                    // says only what it changes itself.
+                    // says only what it changes itself. The model's check changed compares with
+                    // the new commit from its next run, as the runtime's does.
                     if wt.base != base {
                         lock = None;
+                        if let Some(server) = ctx.mcp.get_mut(crate::checks_mcp::SERVER) {
+                            crate::checks_mcp::moved_to(server, &wt.base);
+                        }
                     }
                     updates.push(note);
                     if !conflicts.is_empty() {

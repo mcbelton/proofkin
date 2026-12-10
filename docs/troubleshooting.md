@@ -11,6 +11,7 @@ folder the worker shares. Use your own names.
 - [What the messages mean](#what-the-messages-mean)
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
+- [A test the sandbox blocked](#a-test-the-sandbox-blocked)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
@@ -286,6 +287,40 @@ Copilot CLI starts with the `PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDI
 Visual Studio developer prompt and the model's sandbox reads the folders they name in Visual
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
+
+## A test the sandbox blocked
+
+**Symptoms.** A step's or CI fix's model reports that a test failed in its shell because the
+sandbox blocked loopback or network access: it couldn't bind or connect to `127.0.0.1`,
+`localhost` or another address (`Permission denied`, `connection refused`, or the sandbox's
+own message), while the same test passes in the checks after the model or in CI.
+
+**Cause.** The model's shell runs in [the shell sandbox](../README.md#the-shell-sandbox-full),
+which blocks loopback with the rest of the network. It stays blocked: loopback would let a
+model reach the agents' own loopback services, their MCP server, A2A and the web UI. The
+model's tests that need it aren't broken; they can't run in its shell.
+
+**Fix.** Such a test runs through the model's checks tool, `run_check`, outside the sandbox,
+as the checks after the model do. At `full` access, with Copilot or Claude, the tool runs:
+
+- the step's checks with a fixed command;
+- check `changed` on the workspace as it is now (not in a CI fix);
+- up to 20 tests named in one call: Rust tests by their full names, test target files
+  `tests/NAME.rs`, and Node.js test files under `tests/` ending in `.test.cjs` or
+  `.test.mjs`. A name with a space, a shell character, a backslash or a `..` segment, an
+  absolute path or a path outside `tests/` is refused before anything runs.
+
+Each call is one run of at most 30 minutes in the workers' check slots, and a task has at
+most 10, its retries included. A plan step's instructions already point its model to the
+tool, and a CI fix's prompt names the tests that failed in CI. A model that still runs such
+tests in its shell can be told in the step's text to run them with `run_check`. Where the
+tool isn't offered (Codex), or where it runs no Rust tests by name (the folder has no
+`cargo test` or `cargo nextest run` check with options only), the checks after the model
+still run those tests.
+
+**Verify.** The tool's answer says how each named test went. What the model learns from it is
+never evidence: the step passes or fails on the checks the runtime runs after the model, and
+only those are in its evidence.
 
 ## A worker short of disk space
 
