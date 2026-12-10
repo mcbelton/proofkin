@@ -250,7 +250,13 @@ Object.assign(fields, {
     set textContent(text) { previewWrites.push(text); },
     get textContent() { return previewWrites.at(-1) ?? ""; },
   },
-  "chat-lookup-options": {}, "chat-new-ask": {}, "chat-workiq-hint": {}, "feed": {},
+  "chat-lookup-options": {}, "chat-new-ask": {}, "feed": {},
+  // Its words whole on one line too (#1676): its text is that of the parts it holds.
+  "chat-workiq-hint": {
+    parts: [],
+    replaceChildren(...parts) { this.parts = parts; },
+    get textContent() { return this.parts.map((part) => (typeof part === "string" ? part : part.text)).join(""); },
+  },
   "ask-feed": { hidden: true, replaceChildren() {}, append() {} },
   "chat-context": {
     replaceChildren() { this.children = []; },

@@ -8801,7 +8801,10 @@ Settings keeps each word of the commands in its text whole on one line (`pull-re
 member's small avatar keeps its presence dot inside its box. View graph lays its plan out for
 the dialog's own width from its first drawing; Develop's conversation and session list share
 its height, each scrolling in itself; and the message box's mode switch checks only its own
-radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)).
+radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)). In Chat, the
+message box leaves the list of conversations and the feed beside it about 180 px, Ask an
+agent's Work IQ sign-in hint keeps `--profile` whole, and an error's toast is white on the
+light theme's red and dark on the dark theme's.
 
 Each failure names the screen, width, theme, check, element and measurement. Each test
 keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by

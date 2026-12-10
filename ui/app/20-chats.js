@@ -597,7 +597,8 @@ function renderChatAsk() {
     ? `To ask Microsoft 365, sign in under Settings › Work IQ and notices or run ${workiq.hint} --cli.`
     : "Checking Work IQ sign-in…");
   const status = chat.m365.account ? chat.m365.error ?? "" : how;
-  if (hint.textContent !== status) hint.textContent = status;
+  // Its command's words whole on one line (--profile, never -- / profile; #1676).
+  if (hint.textContent !== status) hint.replaceChildren(...wholeWords(status));
   hint.hidden = !status;
   const note = $("#chat-audience");
   const audience = chatAskAudience({ targets, chosen, key, m365, pick, archived });

@@ -175,6 +175,9 @@ async function check() {
   assert.equal(listings, 0);
   assert(!options().some(([value]) => value.startsWith("workiq")));
   assert.match($("#chat-workiq-hint").textContent, /proofkin auth login workiq --profile owner/);
+  // Its command's words whole on one line (#1676): never -- / profile, as the UX check saw it.
+  assert.deepEqual($("#chat-workiq-hint").children.filter((part) => part.className === "whole-word")
+    .map((part) => part.textContent), ["--profile", "--cli."]);
 
   page.workiq = signedIn;
   page.syncChatWorkiq();
