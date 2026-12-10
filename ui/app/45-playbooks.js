@@ -1112,13 +1112,20 @@ function renderPalette() {
         ? line("Track on an issue", "track", "The run works on this issue of your tracker, its steps as sub-issues (type its number)") : null,
     ].filter(Boolean)),
     section("Who runs it", "Peers, the folders they share with you, and squads", [
-      ...workers.flatMap((p) => [
-        part(`@${p.name}`, `${p.name}, in its data folder`),
-        ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) => {
-          const target = `@${p.name}:${s.name}`;
-          return part(target, `${p.name}'s folder ${folderChoiceLabel(s)}`, s.repo ? `${target} (${s.repo})` : target);
-        }),
-      ]),
+      // A peer you show by another name is labeled with it, its real name, which goes in the
+      // plan, in its tooltip (#1890).
+      ...workers.flatMap((p) => {
+        const shown = peerShown(p.name);
+        const real = shown === p.name ? "" : ` (real name: ${p.name})`;
+        return [
+          part(`@${p.name}`, `${shown}, in its data folder${real}`, `@${shown}`),
+          ...(p.shares ?? []).filter((s) => s.name !== "data").map((s) => {
+            const target = `@${p.name}:${s.name}`;
+            const label = `@${shown}:${s.name}`;
+            return part(target, `${shown}'s folder ${folderChoiceLabel(s)}${real}`, s.repo ? `${label} (${s.repo})` : label);
+          }),
+        ];
+      }),
       ...squadTargets(state.squads ?? [], workers).map(([value, label]) => part(value, label)),
       part("@workiq", "Your agent asks Microsoft 365 (Work IQ) itself: the answer is context, never proof"),
     ]),

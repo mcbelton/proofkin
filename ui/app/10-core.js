@@ -438,7 +438,7 @@ async function confirmAsYou(send) {
 }
 
 // ---------- state ----------
-const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null };
+const state = { me: null, peers: [], trusted: [], ignored: [], feed: [], tasks: [], runs: [], mode: "chat", playbook: null, peerNames: {} };
 
 /** The SVG element `tag`, with `attrs` and `children` (SVG lives in its own namespace). */
 function svgNode(tag, attrs = {}, ...children) {
@@ -539,13 +539,50 @@ function machineMark(id, more, spoken = false) {
   return avatar({ key: `machine:${id}`, kind: "machine", title: words, text: spoken ? words : null });
 }
 /** Who else reports machine `machine` (#1816) than the agent with endpoint id `id`: this agent,
- * by its own record, then the connected peers, each by the name the allowlist gives it, as
+ * by its own record, then the connected peers, each by the name the page shows it by (#1890), as
  * "same machine as boss (this agent), worker1"; null when none does. */
 function sameMachineAs(machine, id) {
   if (!machine) return null;
-  const names = (state.peers ?? []).filter((p) => p.id !== id && p.machine?.id === machine).map((p) => p.name);
+  const names = (state.peers ?? []).filter((p) => p.id !== id && p.machine?.id === machine).map((p) => peerShown(p.name));
   if (state.me?.machine === machine && state.me.id !== id) names.unshift(`${state.me.name} (this agent)`);
   return names.length ? `same machine as ${names.join(", ")}` : null;
+}
+/** The name the page shows peer `name` (its real name, as the allowlist has it) by (#1890): the
+ * shown-as name you gave it with Rename…, else its real name. Only this page shows it: plan
+ * text, the allowlist and the peer itself keep the real name. */
+function peerShown(name) {
+  const names = typeof state === "object" && state ? state.peerNames : null;
+  const shown = names?.[name];
+  return typeof shown === "string" && shown ? shown : name;
+}
+/** What says peer `name`'s real name where the page shows it by its shown-as name (#1890): its
+ * tooltip and its accessible description; none while it is shown by its real name. */
+function peerRealName(name) {
+  if (peerShown(name) === name) return {};
+  const said = `Real name: ${name}`;
+  return { title: said, "aria-description": said };
+}
+/** Peer `name` (its real name) as the page names it (#1890): its shown-as name, with its real
+ * name in its tooltip and accessible description, or its real name. `attrs` are the span's own
+ * (a `title` it has while shown by its real name). */
+function peerNameNode(name, attrs = {}) {
+  return el("span", { ...attrs, ...peerRealName(name), text: peerShown(name) });
+}
+/** Where a task or step goes (`peer:folder`, `@peer`, `#squad`) as the page names it (#1890),
+ * between words `before` and `after`, as wholeWords parts: a peer shown by its shown-as name has
+ * its real name as peerNameNode says it. */
+function peerTargetParts(target, before = "", after = "") {
+  const text = String(target ?? "");
+  const [head, at, who, folder = ""] = /^(@?)([^:#@\s][^:\s]*)(:\S*)?/.exec(text) ?? [];
+  if (!who || peerShown(who) === who) return wholeWords(`${before}${text}${after}`);
+  return [...wholeWords(before), el("span", { class: "whole-word", ...peerRealName(who), text: `${at}${peerShown(who)}${folder}` }),
+    ...wholeWords(`${text.slice(head.length)}${after}`)];
+}
+/** Where a task or step goes, `target`, as text naming its peer as the page does (#1890). */
+function peerTargetText(target) {
+  const text = String(target ?? "");
+  const [head, at, who, folder = ""] = /^(@?)([^:#@\s][^:\s]*)(:\S*)?/.exec(text) ?? [];
+  return who ? `${at}${peerShown(who)}${folder}${text.slice(head.length)}` : text;
 }
 let shownFavicon = null;
 /** This agent's avatar beside its name with its machine's mark after it, and its avatar as the

@@ -1160,7 +1160,8 @@ pub struct Conflict {
 /// Who asks for a pull request, as its description names them (see [`description`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
-    /// The peer that asks (by its name on this agent's allowlist).
+    /// The peer that asks, as people read it: the name its owner gave themselves, when its
+    /// hello said one (#1890), else its name on this agent's allowlist.
     pub by: String,
     /// The evidence run it is part of.
     pub run: Option<String>,

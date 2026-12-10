@@ -71,7 +71,9 @@ pub(super) async fn add_schedule(
     } else {
         body.source
     };
-    let schedule = crate::schedule::Schedule::new(&body.name, &body.when, &body.plan, &source)
+    // Its steps' peers by their real names (#1890).
+    let plan = s.shown_names().real_targets(&body.plan);
+    let schedule = crate::schedule::Schedule::new(&body.name, &body.when, &plan, &source)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let next = schedule.next_run();
     change_schedules(&s, |store| {
@@ -111,11 +113,13 @@ pub(super) async fn edit_schedule(
     Path(name): Path<String>,
     Json(body): Json<ScheduleEdit>,
 ) -> Result<Json<Value>, ApiError> {
+    // Its steps' peers by their real names (#1890).
+    let plan = body.plan.map(|plan| s.shown_names().real_targets(&plan));
     change_schedules(&s, |store| {
         let schedule = store
             .get_mut(&name)
             .with_context(|| format!("no schedule named '{name}'"))?;
-        if let Some(plan) = &body.plan {
+        if let Some(plan) = &plan {
             schedule.set_plan(plan)?;
         }
         if let Some(when) = body.when.as_deref().filter(|w| w.trim() != schedule.when) {

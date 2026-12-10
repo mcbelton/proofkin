@@ -7294,6 +7294,93 @@ async fn a_pull_request_step_carries_the_step_issues_made_after_the_run_started(
     assert!(body.starts_with("Closes #12\nCloses #11\n\n"), "{body}");
 }
 
+/// Issue #1890: the boss's owner gave themselves a name, which its hello tells the worker: the
+/// pull request the worker opens for the boss's step names them by it ("Opened by Proofkin for
+/// **Belton Albert**"). The boss's allowlist name stays its identity: the worker's audit
+/// records its tasks under `boss`.
+#[tokio::test]
+async fn a_set_display_name_is_in_the_pull_request_description_while_the_audit_keeps_the_name() {
+    let repo = git_repo();
+    let audited = tempfile::tempdir().unwrap();
+    let audit = audited.path().join("audit.jsonl");
+    let pulls = Arc::new(FakePulls::default());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    worker.audit = Some(Arc::new(AuditLog::new(audit.clone())));
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss
+        .start_with(|config| config.display_name = Some("Belton Albert".into()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    wait_for_peers(&worker, 1).await;
+    assert_eq!(
+        worker
+            .peer_display_names()
+            .get(&boss.id())
+            .map(String::as_str),
+        Some("Belton Albert")
+    );
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let ctx = RunContext {
+        run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |id, state| {
+            if let (
+                "ship",
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                },
+            ) = (id, state)
+            {
+                pulls.finish_when_waiting(1, "MERGED", progress);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(states["ship"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["ship"]
+    );
+    let (_, ask, issues, asked) = pulls.calls.lock().unwrap()[0].clone();
+    assert_eq!(asked.by, "Belton Albert");
+    let body = proofkin::pulls::description(&issues, "acme/app", &asked, &ask.signoffs);
+    assert!(
+        body.contains("Opened by Proofkin for **Belton Albert**, as a pull request step"),
+        "{body}"
+    );
+    assert!(!body.contains("boss"), "{body}");
+    let entries = AuditLog::read(&audit, 100).unwrap();
+    assert!(!entries.is_empty());
+    for entry in &entries {
+        assert_eq!(
+            (entry.peer.as_str(), entry.peer_id.clone()),
+            ("boss", boss.id().to_string())
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged() {
     let repo = git_repo();
@@ -13462,7 +13549,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::Conversation(_)
             | AuditRecord::ChatAction(_)
             | AuditRecord::PlanPriority(_)
-            | AuditRecord::ChatToolAction(_) => None,
+            | AuditRecord::ChatToolAction(_)
+            | AuditRecord::PeerName(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);

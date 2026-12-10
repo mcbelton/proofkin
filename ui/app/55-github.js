@@ -406,7 +406,8 @@ function openRepoDialog() {
   $("#repo-error").textContent = "";
   const peers = state.trusted.filter((t) => t.can_delegate);
   $("#repo-grant").replaceChildren(...(peers.length
-    ? peers.map((t) => el("label", { class: "check" }, el("input", { type: "checkbox", value: t.name }), el("span", { text: `${t.name} (${ACCESS_SHORT[t.access] ?? t.access})` })))
+    ? peers.map((t) => el("label", { class: "check" }, el("input", { type: "checkbox", value: t.name }),
+      el("span", { ...peerRealName(t.name), text: `${peerShown(t.name)} (${ACCESS_SHORT[t.access] ?? t.access})` })))
     : [el("span", { class: "muted small", text: "No peer may delegate tasks to this agent yet; grant the folder later." })]));
   $("#repo-dialog").showModal();
   $("#repo-slug").focus();

@@ -154,6 +154,17 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its
   load badge); meta lines are muted, never link-colored, and a long description shows two
   lines with **More**.
+- **Names** (#1890): where people read who did something or which peer it was, show the
+  name they chose. The owner is their display name (**Your name**, `state.me.display_name`)
+  in the header and on their own feed lines, else the profile's name; a peer's owner is the
+  display name that peer sent (`display_name`), if any. A peer is its shown-as name
+  (**Rename…**): name it with `peerNameNode()`, or `peerTargetParts()` and
+  `peerTargetText()` for a target, never its bare `name`. A peer shown by another name keeps
+  its real name in its tooltip and accessible description (`peerRealName()`: `title` and
+  `aria-description`, *Real name: belton-devbox*), and shows its real name again once the
+  shown-as name is cleared. Plan text, `@peer` targets, what a control sends the API and the
+  CLI keep real names: the plan editor and **Move to…** accept either name and save the real
+  one.
 - **Avatars** (`avatar()` in `app.js`, `ui/avatars.js`): every agent, digital worker, squad
   and factory agent has one, drawn in the page from its key: a mirrored 5×5 pattern on a
   gradient of two near hues. An agent's key is its endpoint id, so its avatar is the same in

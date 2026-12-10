@@ -340,8 +340,17 @@ impl Inner {
                 }
             };
             let model = authorship::commit_model(&share.path, &ask.commit).await;
+            // Who asked, as people read them: the name its owner gave themselves, if it said
+            // one (#1890), else its name on this agent's allowlist.
+            let by = self
+                .peers
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|peer| peer.display_name.clone())
+                .unwrap_or_else(|| from.to_owned());
             let mut asked = crate::pulls::Asked {
-                by: from.to_owned(),
+                by,
                 run: origin.and_then(|o| o.run.clone()),
                 plan: origin.and_then(|o| o.plan),
                 step: origin.and_then(|o| o.step.clone()),

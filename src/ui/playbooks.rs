@@ -126,7 +126,8 @@ pub(super) async fn save_playbook(
     let playbook = crate::playbooks::Saved {
         name: name.clone(),
         description: body.description,
-        text: body.text,
+        // Its steps' peers by their real names (#1890).
+        text: s.shown_names().real_targets(&body.text),
     };
     let replace = body.replace;
     let saving = move || crate::playbooks::save(&path, playbook, replace);

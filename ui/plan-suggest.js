@@ -100,8 +100,15 @@ const planSuggest = (() => {
       const peer = connected.get(p.name);
       const online = Boolean(peer) && !peer.availability?.standby;
       const said = (peer && notice(peer.availability)) || (online ? "online" : "offline");
+      // A peer you show by another name says it, and typing that name finds it: its real name
+      // goes in the plan (#1890).
+      const shownAs = (peer ?? p).shown_as;
+      const shown = shownAs ? `shown here as ${shownAs} · ` : "";
       return [
-        { value: `@${p.name}`, type: "peer", online, status: said, detail: peer ? said : `${said}: its folders show when it connects` },
+        {
+          value: `@${p.name}`, type: "peer", online, status: said, ...(shownAs ? { search: shownAs } : {}),
+          detail: `${shown}${peer ? said : `${said}: its folders show when it connects`}`,
+        },
         ...(peer?.shares ?? []).filter((s) => s.name !== "data").map((s) => ({
           value: `@${p.name}:${s.name}`, type: "folder", online, detail: `${said} · folder ${folderLabel(s)}`,
         })),

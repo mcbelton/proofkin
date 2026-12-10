@@ -23,7 +23,13 @@ function renderMe() {
   const me = state.me;
   if (!me) return;
   document.title = `${me.name} · Proofkin`;
-  $("#me-name").textContent = me.name;
+  // Your name as you set it (#1890), else the profile's, as before; the profile stays its
+  // identity, in the tooltip and the accessible description.
+  const meName = $("#me-name");
+  meName.textContent = me.display_name || me.name;
+  const profile = me.display_name ? `Profile ${me.profile ?? me.name}` : "";
+  meName.setAttribute("title", profile);
+  meName.setAttribute("aria-description", profile);
   renderMeAvatar();
   const idChip = $("#me-id");
   idChip.textContent = me.short;
@@ -372,7 +378,7 @@ const peerUpgradeErrors = new Map();
 
 async function requestPeerUpgrade(peer, now = false) {
   if (now && !(await confirmDialog({
-    title: `Upgrade ${peer.name} now?`,
+    title: `Upgrade ${peerShown(peer.name)} now?`,
     body: `It stops the tasks it runs for peers now, installs Proofkin v${peer.upgrade_to} and restarts, as proofkin --upgrade does on its machine. The plans that sent those tasks see them stopped. Its own work still ends first.`,
     confirm: "Upgrade now",
     danger: true,
@@ -426,7 +432,7 @@ function peerPauseButton(peer, connected) {
     id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
     type: "button", class: "btn small", disabled: pending,
     // While it saves, it is named as it says (Saving…).
-    "aria-label": pending ? null : `${action} ${peer.name} for this agent`,
+    "aria-label": pending ? null : `${action} ${peerShown(peer.name)} for this agent`,
     title: peer.paused ? "Send this peer new work again if its owner allows it"
       : "Only stops this boss from sending it new work. The peer isn't told, and its own availability doesn't change.",
     onclick: (event) => changePeerPause(peer, event.currentTarget.id),
@@ -538,7 +544,7 @@ function peerDescription(p) {
     el("span", { class: long && !open ? "peer-desc-text clamped" : "peer-desc-text", text: p.role }),
     long ? el("button", {
       type: "button", id, class: "btn link small", "aria-expanded": String(open),
-      "aria-label": `Show ${open ? "less" : "more"} of ${p.name}'s description`,
+      "aria-label": `Show ${open ? "less" : "more"} of ${peerShown(p.name)}'s description`,
       onclick: () => {
         if (open) peerDescriptionsOpen.delete(p.id);
         else peerDescriptionsOpen.add(p.id);
@@ -599,6 +605,7 @@ function renderPeers() {
           disabled: peerUpgradePending.has(p.id),
           onclick: () => requestPeerUpgrade(p, true),
         }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
+      peerRenameButton(p),
     ].filter(Boolean);
     const upgradeWait = peerUpgradeWaitText(p);
     // Compact: its name and what it's doing, then its version and status. What it is, its
@@ -609,7 +616,7 @@ function renderPeers() {
       avatar({ id: p.id }, !p.availability?.standby),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
-          el("span", { class: "name", text: p.name, title: p.name }),
+          peerNameNode(p.name, { class: "name", title: p.name }),
           machineMark(p.machine?.id, sameMachineAs(p.machine?.id, p.id)),
           loadBadge(p),
           peerReviewsBadge(p),
@@ -618,6 +625,7 @@ function renderPeers() {
         el("span", { class: "peer-meta" },
           p.version ? `Proofkin v${p.version}` : "Version not reported",
           p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
+          peerOwnerNode(p),
           upgradeWait ? el("span", {
             class: p.upgrade_wait.draining ? "warn-text" : null,
             title: p.upgrade_wait.draining
@@ -672,7 +680,7 @@ function renderPeers() {
       avatar({ id: t.id }, t.connected),
       el("div", { class: "who" },
         el("span", { class: "peer-head" },
-          el("span", { class: "name", text: t.name, title: t.name }),
+          peerNameNode(t.name, { class: "name", title: t.name }),
           machineMark(machine, same),
           t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
           t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
@@ -733,13 +741,14 @@ function renderPeers() {
         trustUsage(t),
         el("div", { class: "peer-actions" },
           el("button", {
-            type: "button", class: "btn small", "aria-label": `Change what ${t.name} may do`,
+            type: "button", class: "btn small", "aria-label": `Change what ${peerShown(t.name)} may do`,
             onclick: (e) => openGrantDialog(t, e.currentTarget),
           }, "Change…"),
           t.can_delegate ? peerCapsButton(t) : null,
           t.connected ? null : peerPauseButton(t, false),
+          peerRenameButton(t),
           el("button", {
-            type: "button", class: "icon-btn", title: `Remove ${t.name}`, "aria-label": `Remove ${t.name} from the allowlist`,
+            type: "button", class: "icon-btn", title: `Remove ${peerShown(t.name)}`, "aria-label": `Remove ${peerShown(t.name)} from the allowlist`,
             onclick: () => removePeer(t),
           }, icon(ICONS.trash))))));
   }
@@ -764,18 +773,130 @@ function peerControlHint(peer, boss) {
   const hint = { class: "peer-about peer-control-hint" };
   if (!availability && !limits) {
     return el("span", hint,
-      `${peer.name} doesn't let this boss set its availability or its limits. To allow it, run `,
+      `${peerShown(peer.name)} doesn't let this boss set its availability or its limits. To allow it, run `,
       command, " on it (add ", el("code", { text: "--limits" }), " or ",
       el("code", { text: "--availability" }), " for only one).");
   }
   const [missing, allowed] = availability ? ["limits", "availability"] : ["availability", "limits"];
   return el("span", hint,
-    `${peer.name} doesn't let this boss set its ${missing}, only its ${allowed}. To allow both, run `,
+    `${peerShown(peer.name)} doesn't let this boss set its ${missing}, only its ${allowed}. To allow both, run `,
     command, " on it.");
 }
 
 /** The connected peers whose cards show their details. */
 const peerDetailsOpen = new Set();
+
+/** Who peer `p`'s owner is, in words (#1890): the name they gave themselves, as the peer says
+ * it, else "w1's owner". */
+function peerOwnerWords(p) {
+  return p.display_name || `${peerShown(p.name)}'s owner`;
+}
+
+/** On a connected peer's card, the name its owner gave themselves, as the peer says it (#1890);
+ * none when it says none. */
+function peerOwnerNode(p) {
+  if (!p.display_name) return null;
+  return el("span", {
+    class: "peer-owner", title: "The name its owner gave themselves, as the peer says it",
+    text: ` · owned by ${p.display_name}`,
+  });
+}
+
+/** Rename… on a peer's card (#1890): the name this page shows it by. */
+function peerRenameButton(peer) {
+  return el("button", {
+    type: "button", class: "btn small", "data-rename": peer.id,
+    "aria-label": `Rename ${peerShown(peer.name)}`,
+    title: "Choose the name this page shows it by. Nothing changes on the peer.",
+    onclick: (event) => openPeerNameDialog(peer, event.currentTarget),
+  }, "Rename…");
+}
+
+/** The Rename dialog's state (#1890): the peer it renames ({ id, name }), the button that opened
+ * it and the list it is in, and whether its name saves. */
+const peerNameEdit = { peer: null, opener: null, list: null, busy: false };
+
+/** Opens the Rename dialog for peer `peer` (#1890): the name it is shown by in the field, empty
+ * while it is shown by its real name. */
+function openPeerNameDialog(peer, opener) {
+  Object.assign(peerNameEdit, {
+    peer: { id: peer.id, name: peer.name }, opener, busy: false,
+    list: opener?.closest?.("#trust-list") ? "#trust-list" : "#peer-list",
+  });
+  const shown = peerShown(peer.name);
+  $("#peer-name-h").textContent = `Rename ${shown}`;
+  $("#peer-name-real").textContent = peer.name;
+  const input = $("#peer-name");
+  input.value = shown === peer.name ? "" : shown;
+  input.removeAttribute("aria-invalid");
+  $("#peer-name-error").textContent = "";
+  renderPeerNameSave();
+  $("#peer-name-dialog").showModal();
+  input.focus();
+}
+
+/** The Rename dialog's Save, which says so while it saves. */
+function renderPeerNameSave() {
+  const save = $("#peer-name-save");
+  save.disabled = peerNameEdit.busy;
+  save.textContent = peerNameEdit.busy ? "Saving…" : "Save name";
+}
+
+/** Saves the name the Rename dialog says (#1890): empty shows the peer by its real name again.
+ * A refusal shows under the field in the server's words, keeping what was typed. */
+async function submitPeerName(e) {
+  e.preventDefault();
+  const { peer } = peerNameEdit;
+  if (!peer || peerNameEdit.busy) return;
+  const input = $("#peer-name");
+  peerNameEdit.busy = true;
+  $("#peer-name-error").textContent = "";
+  input.removeAttribute("aria-invalid");
+  renderPeerNameSave();
+  try {
+    const saved = await api(`/api/peers/${encodeURIComponent(peer.id)}/shown-as`, {
+      method: "PUT", body: JSON.stringify({ name: input.value.trim() }),
+    });
+    peerNameEdit.busy = false;
+    setPeerShownAs(saved.name ?? peer.name, saved.shown_as ?? null);
+    $("#peer-name-dialog").close();
+  } catch (err) {
+    $("#peer-name-error").textContent = err.message;
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+  } finally {
+    peerNameEdit.busy = false;
+    if ($("#peer-name-dialog").open) renderPeerNameSave();
+  }
+}
+
+/** Back to the Rename… that opened the dialog, or the same one drawn again since. */
+function closedPeerNameDialog() {
+  const { opener, list, peer } = peerNameEdit;
+  const back = opener?.isConnected ? opener
+    : peer ? document.querySelector(`${list} [data-rename="${peer.id}"]`) : null;
+  back?.focus();
+}
+
+/** Peer `real` is shown as `shown` from now on, or by its real name (null), as the agent saved
+ * it (#1890): the page names it so everywhere at once, before the agent sends its peers again. */
+function setPeerShownAs(real, shown) {
+  const names = { ...(state.peerNames ?? {}) };
+  if (shown) names[real] = shown;
+  else delete names[real];
+  state.peerNames = names;
+  for (const p of [...(state.peers ?? []), ...(state.trusted ?? [])]) if (p.name === real) p.shown_as = shown;
+  peerNamesChanged();
+}
+
+/** Draws again what names peers, as the names the page shows them by changed (#1890). */
+function peerNamesChanged() {
+  renderPeers();
+  renderSquads();
+  renderTasks();
+  renderPlansDialog();
+  redrawChats();
+}
 
 /** Details on a compact peer card: shows or hides what it is, its machine, its footprint, its
  * hints and its actions; focus stays on it as the list redraws. */
@@ -783,7 +904,7 @@ function peerDetailsToggle(p, detailsId, open) {
   const id = `peer-details-toggle-${p.id}`;
   return el("button", {
     type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
-    "aria-controls": detailsId, "aria-label": `Details of ${p.name}`,
+    "aria-controls": detailsId, "aria-label": `Details of ${peerShown(p.name)}`,
     title: open ? "Hide its machine, footprint, checks, hints and actions"
       : "Show its machine, footprint, checks, hints and actions",
     onclick: () => {
@@ -867,13 +988,14 @@ function machineGroup(id, peers, samples = [], nowMs = 0) {
 function machineProposals(peers) {
   return peers.filter((p) => p.capacity_proposal).map((p) => {
     const proposal = p.capacity_proposal;
+    const owner = peerOwnerWords(p);
     const status = {
-      applied: `Applied within ${p.name}'s owner's ranges`,
-      offered: `Sent to ${p.name}'s owner to apply on its own page: ${proposal.why}`,
+      applied: `Applied within ${owner}'s ranges`,
+      offered: `Sent to ${owner} to apply on its own page: ${proposal.why}`,
       kept: `Not sent: ${proposal.why}`,
     }[proposal.status] ?? proposal.why ?? "";
     return {
-      peer: p.name, text: proposal.text, evidence: proposal.evidence ?? [], changed: proposal.changed ?? [],
+      peer: peerShown(p.name), text: proposal.text, evidence: proposal.evidence ?? [], changed: proposal.changed ?? [],
       at_ms: proposal.at_ms, status: proposal.status, said: status,
     };
   });
@@ -952,7 +1074,7 @@ function machineCosts(peers) {
       if (!folders.has(cost.folder)) folders.set(cost.folder, []);
       folders.get(cost.folder).push(parts.join(", "));
     }
-    for (const [folder, said] of folders) lines.push(`${p.name} in ${folder}: ${said.join("; ")}`);
+    for (const [folder, said] of folders) lines.push(`${peerShown(p.name)} in ${folder}: ${said.join("; ")}`);
   }
   return lines;
 }
@@ -963,8 +1085,8 @@ function machineCosts(peers) {
 function machineNotes(peers) {
   return peers.filter((p) => p.telemetry_note)
     .map((p) => p.load?.machine_withheld
-      ? `${p.name}: ${p.telemetry_note}`
-      : `${p.name} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
+      ? `${peerShown(p.name)}: ${p.telemetry_note}`
+      : `${peerShown(p.name)} (${p.version ? `v${p.version}` : "an older release"}): ${p.telemetry_note}`);
 }
 
 /** The floors or ceiling one agent's machine report crosses, by its own limits or the
@@ -1274,7 +1396,7 @@ function peerLimitsBody(fields, owner) {
 function openPeerLimits(peer, opener) {
   const owner = peer.machine?.owner ?? null;
   peerLimitsPeer = { id: peer.id, name: peer.name, opener, owner };
-  $("#peer-limits-h").textContent = `Machine limits for ${peer.name}`;
+  $("#peer-limits-h").textContent = `Machine limits for ${peerShown(peer.name)}`;
   $("#peer-limits-error").textContent = "";
   const fields = peerLimitsFields(peer.machine?.limits);
   const ranges = peerLimitsRanges(owner);
@@ -1289,7 +1411,7 @@ function openPeerLimits(peer, opener) {
   note.hidden = !owner;
   note.textContent = !owner ? ""
     : owner.set_by ? `Some of these limits were set by ${owner.set_by}. A field left at its owner's value goes back to it; its owner's change replaces yours.`
-      : `${peer.name}'s owner allows the ranges below. A field left at its owner's value keeps it; its owner's change replaces yours.`;
+      : `${peerOwnerWords(peer)} allows the ranges below. A field left at its owner's value keeps it; its owner's change replaces yours.`;
   $("#peer-limits-dialog").showModal();
   $(owner ? "#peer-limits-slots" : "#peer-limits-memory").focus();
 }
@@ -1318,7 +1440,7 @@ async function submitPeerLimits(e) {
   try {
     await api(`/api/peers/${encodeURIComponent(peer.id)}/limits`, { method: "POST", body: JSON.stringify(body) });
     if (dialog.open) dialog.close();
-    toast(`${peer.name} saved its machine limits`);
+    toast(`${peerShown(peer.name)} saved its machine limits`);
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
@@ -1332,7 +1454,7 @@ async function submitPeerLimits(e) {
 function peerLimitsButton(peer) {
   const id = `peer-limits-${peer.id}`;
   return el("button", {
-    id, type: "button", class: "btn small", "aria-label": `Machine limits for ${peer.name}`,
+    id, type: "button", class: "btn small", "aria-label": `Machine limits for ${peerShown(peer.name)}`,
     title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
     onclick: () => openPeerLimits(peer, id),
   }, "Machine limits…");
@@ -1368,7 +1490,7 @@ let peerCapsPeer = null;
 function peerCapsButton(t) {
   const id = `peer-caps-${t.id}`;
   return el("button", {
-    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${t.name}`,
+    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${peerShown(t.name)}`,
     title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
     onclick: () => openPeerCaps(t, id),
   }, "Usage caps…");
@@ -1377,7 +1499,7 @@ function peerCapsButton(t) {
 /** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
 function openPeerCaps(t, opener) {
   peerCapsPeer = { id: t.id, name: t.name, opener };
-  $("#peer-caps-h").textContent = `Usage caps for ${t.name}`;
+  $("#peer-caps-h").textContent = `Usage caps for ${peerShown(t.name)}`;
   $("#peer-caps-used").textContent = t.usage
     ? `Its tasks used of your accounts today: ${t.usage.today}. This month: ${t.usage.month}.`
     : "";
@@ -1419,7 +1541,7 @@ async function submitPeerCaps(e) {
   try {
     await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
     if (dialog.open) dialog.close();
-    toast(`Saved ${peer.name}'s usage caps`);
+    toast(`Saved ${peerShown(peer.name)}'s usage caps`);
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
@@ -1441,7 +1563,7 @@ let checksRunPeer = null;
 function checksRunButton(peer) {
   const id = `checks-run-${peer.id}`;
   return el("button", {
-    id, type: "button", class: "btn small", "aria-label": `Run checks on ${peer.name}`,
+    id, type: "button", class: "btn small", "aria-label": `Run checks on ${peerShown(peer.name)}`,
     title: "Run its folders' checks now, with no model, on the default branch or a pull request's branch",
     onclick: () => openChecksRun(peer, id),
   }, "Run checks…");
@@ -1450,7 +1572,7 @@ function checksRunButton(peer) {
 /** Opens Run checks for a peer: its folders with checks, the first one's checks to pick. */
 function openChecksRun(peer, opener) {
   checksRunPeer = { id: peer.id, name: peer.name, opener };
-  $("#checks-run-h").textContent = `Run checks on ${peer.name}`;
+  $("#checks-run-h").textContent = `Run checks on ${peerShown(peer.name)}`;
   $("#checks-run-error").textContent = "";
   $("#checks-run-branch").value = "";
   const select = $("#checks-run-share");
@@ -1494,7 +1616,7 @@ async function submitChecksRun(e) {
       body: JSON.stringify({ peer: peer.id, share: $("#checks-run-share").value, checks, branch: branch || null }),
     });
     if (dialog.open) dialog.close();
-    toast(`${peer.name} is running ${checks.join(", ")}: task #${task.id} shows their output`);
+    toast(`${peerShown(peer.name)} is running ${checks.join(", ")}: task #${task.id} shows their output`);
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
@@ -1587,13 +1709,23 @@ function feedNode(item) {
   if (item.kind === "chat") {
     // Its avatar is the sending peer's, from the key it connected with. A public message's name
     // is the one the sender gives: when it isn't the name you allowlisted that peer as, say so.
+    // A peer you renamed shows by the name you gave it, its real name in its tooltip (#1890).
     const id = item.from_id ?? state.trusted?.find((t) => t.name === item.from)?.id;
     const listed = item.private || !item.from_id ? null : state.trusted?.find((t) => t.id === item.from_id)?.name;
-    const from = listed && listed !== item.from ? `${item.from} (allowlisted as ${listed})` : item.from;
+    const from = listed && listed !== item.from
+      ? [item.from, " (allowlisted as ", peerNameNode(listed), ")"]
+      : item.private
+        ? [el("span", { ...peerRealName(state.trusted?.find((t) => t.id === item.from_id)?.name), text: item.from })]
+        : [peerNameNode(item.from)];
+    // Who sent it: the name its owner gave themselves (#1890), yours or the one its peer says.
+    const owner = item.self ? null : item.display_name
+      ? el("span", { class: "msg-owner", title: "The name its owner gave themselves, as the peer says it", text: ` (${item.display_name})` })
+      : null;
     return el("div", { class: `msg${item.self ? " self" : ""}` },
       item.self ? null : avatar({ id, key: id ?? item.from }),
       el("div", { class: "msg-body" },
-        el("div", { class: "meta" }, item.self ? "You" : from, " · ", el("time", { text: stamp(item.ts) })),
+        el("div", { class: "meta" }, ...(item.self ? [item.display_name ? `${item.display_name} (you)` : "You"] : [...from, owner]),
+          " · ", el("time", { text: stamp(item.ts) })),
         markdownShown.chat(item.text ?? "", chatRefs())));
   }
   const sleepWarning = item.action === "keep-awake-on-battery";

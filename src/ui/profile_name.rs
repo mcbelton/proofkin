@@ -62,5 +62,136 @@ pub(super) async fn put(
     s.profile_now()
         .set_display_name(&name)
         .map_err(|e| internal(format!("{e:#}")))?;
+    s.owner_name_changed();
     Ok(Json(view(&s.profile_now())))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::super::images::tests::{Boss, boss};
+    use super::super::peer_names::tests::{connected, until};
+
+    /// The page's state.
+    async fn page_state(boss: &Boss) -> Value {
+        let (status, state) = boss.get("/api/state").await;
+        assert_eq!(status, 200, "{state}");
+        state
+    }
+
+    /// A display name the owner sets shows in the header's data (`me.display_name`) and on
+    /// their own lines in the feed, while the agent's name and `me.profile`, what `--profile`
+    /// takes, keep the profile's name. Cleared, the header's data has none, as before.
+    #[tokio::test]
+    async fn a_display_name_that_is_set_shows_in_the_header_while_the_profile_keeps_its_name() {
+        let boss = boss().await;
+        let me = &page_state(&boss).await["me"];
+        assert_eq!(
+            (&me["name"], &me["profile"], &me["display_name"]),
+            (&json!("boss"), &json!("boss"), &Value::Null)
+        );
+        let set = json!({ "name": " Belton Albert " });
+        let (status, named) = boss
+            .call(reqwest::Method::PUT, "/api/profile/name", set)
+            .await;
+        assert_eq!((status, &named["name"]), (200, &json!("Belton Albert")));
+        let me = &page_state(&boss).await["me"];
+        assert_eq!(
+            (&me["name"], &me["profile"], &me["display_name"]),
+            (&json!("boss"), &json!("boss"), &json!("Belton Albert"))
+        );
+        let (status, _) = boss.post("/api/chat", json!({ "text": "Shipping" })).await;
+        assert_eq!(status, 200);
+        let state = page_state(&boss).await;
+        let line = state["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "chat" && item["text"] == "Shipping")
+            .unwrap_or_else(|| panic!("{state}"));
+        assert_eq!(
+            (&line["from"], &line["display_name"], &line["self"]),
+            (&json!("boss"), &json!("Belton Albert"), &json!(true))
+        );
+        assert_eq!(boss.server.shared.info.profile.name, "boss");
+
+        let clear = json!({ "name": "" });
+        let (status, _) = boss
+            .call(reqwest::Method::PUT, "/api/profile/name", clear)
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(state_me(&boss).await["display_name"], Value::Null);
+        boss.agent.shutdown().await;
+    }
+
+    async fn state_me(boss: &Boss) -> Value {
+        page_state(boss).await["me"].clone()
+    }
+
+    /// A peer's hello says its owner's display name, which the page shows with the peer
+    /// (`display_name`, its real name staying `name`) and on its lines in the feed. The
+    /// owner's own name, set while connected, reaches the peer, which keeps it to show; cleared,
+    /// the peer has none for it again.
+    #[tokio::test]
+    async fn a_peer_receives_the_owners_display_name_and_keeps_it_for_display() {
+        let boss = boss().await;
+        let (laptop, _events) = connected(&boss, "laptop", Some("Ada Lovelace")).await;
+        let (unnamed, _unnamed_events) = connected(&boss, "desk", None).await;
+        let state = page_state(&boss).await;
+        let peer = |name: &str| {
+            state["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|peer| peer["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{state}"))
+        };
+        assert_eq!(peer("laptop")["display_name"], "Ada Lovelace");
+        assert_eq!(peer("desk")["display_name"], Value::Null);
+        laptop.broadcast("Built it");
+        let line = loop {
+            let state = page_state(&boss).await;
+            let found = state["feed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["kind"] == "chat" && item["text"] == "Built it")
+                .cloned();
+            if let Some(line) = found {
+                break line;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            (&line["from"], &line["display_name"]),
+            (&json!("laptop"), &json!("Ada Lovelace"))
+        );
+
+        assert!(laptop.peer_display_names().is_empty());
+        let set = json!({ "name": "Belton Albert" });
+        let (status, _) = boss
+            .call(reqwest::Method::PUT, "/api/profile/name", set)
+            .await;
+        assert_eq!(status, 200);
+        let boss_id = boss.agent.id();
+        for peer in [&laptop, &unnamed] {
+            until(|| {
+                peer.peer_display_names().get(&boss_id).map(String::as_str) == Some("Belton Albert")
+            })
+            .await;
+            // Its allowlist name stays the boss's identity.
+            assert_eq!(peer.peers()[0].name, "boss");
+        }
+        let clear = json!({ "name": null });
+        let (status, _) = boss
+            .call(reqwest::Method::PUT, "/api/profile/name", clear)
+            .await;
+        assert_eq!(status, 200);
+        until(|| laptop.peer_display_names().is_empty()).await;
+        boss.agent.shutdown().await;
+        laptop.shutdown().await;
+        unnamed.shutdown().await;
+    }
 }

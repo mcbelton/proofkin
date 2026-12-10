@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "DISPLAY-NAME-OWNER",
+      "area": "profiles",
+      "claim": "When the owner set Your name, people read it wherever the agent says who did something: the web API's header data (me.display_name) and the owner's own chat lines in the feed. The agent's name, me.profile (what --profile takes) and audit records keep the profile's name, and without a name set the header data has none, as before.",
+      "tests": [
+        "lib::ui::profile_name::a_display_name_that_is_set_shows_in_the_header_while_the_profile_keeps_its_name"
+      ]
+    },
+    {
+      "id": "DISPLAY-NAME-PEERS",
+      "area": "profiles",
+      "claim": "An agent tells its peers its owner's display name in its hello, an optional field older peers ignore, and again in a display_name message when the owner changes or clears it. A peer keeps it for display: its web API sends it with that peer (display_name) and on its chat lines in the feed, while the allowlist name stays the peer's identity. The pull request a worker opens for a boss's step names the boss's owner by it (\"Opened by Proofkin for **Belton Albert**\"), and the worker's audit records the boss's tasks under its allowlist name.",
+      "tests": [
+        "lib::ui::profile_name::a_peer_receives_the_owners_display_name_and_keeps_it_for_display",
+        "agents::a_set_display_name_is_in_the_pull_request_description_while_the_audit_keeps_the_name"
+      ]
+    },
+    {
+      "id": "PEER-SHOWN-AS-NAME",
+      "area": "peers",
+      "claim": "Only the owner, with the web UI's access token, sets the name the web UI shows a peer by (PUT /api/peers/{id}/shown-as). It is kept in the profile under the peer's real name, audited there by the profile's name, said in the feed, and sent nothing to the peer. The web API sends both names wherever it names the peer: shown_as on its card, its allowlist entry and squad memberships, on its chat lines in the feed, and the peer_names map. A name that is already another peer's real or shown-as name, or this agent's, is refused naming the field, and so is one a step's @name could read as another name (one that starts with a peer's real name as a word, or with another peer's shown-as name, or that another's starts with; a saved one that a newer allowlist name makes so counts as none), so each name points to exactly one peer. Clearing it, with an empty name, null or its real name, shows the real name again everywhere, audited.",
+      "tests": [
+        "lib::ui::peer_names::only_the_owner_sets_a_peers_shown_as_name_and_each_change_is_audited",
+        "lib::ui::peer_names::clearing_a_shown_as_name_brings_back_the_real_one",
+        "lib::peer_names::a_shown_as_name_points_to_one_peer",
+        "lib::peer_names::a_shown_as_name_a_step_would_read_as_another_peer_is_refused"
+      ]
+    },
+    {
+      "id": "PEER-SHOWN-AS-REAL-TARGETS",
+      "area": "plans",
+      "claim": "A plan the web UI saves or runs (the plan editor, its check, schedules and playbooks) may target a step at a peer's shown-as name, spaces and all (@Office 2:app); it is saved with the real name, as Move to… takes either name and moves to the real one. Task text, indented lines and targets that are real names stay as written.",
+      "tests": [
+        "lib::peer_names::a_step_targeted_at_a_shown_as_name_is_saved_with_the_real_name",
+        "lib::ui::peer_names::only_the_owner_sets_a_peers_shown_as_name_and_each_change_is_audited"
+      ]
+    }
+  ]
+}

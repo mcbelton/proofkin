@@ -42,7 +42,7 @@ function renderSquads() {
         const id = state.trusted?.find((t) => t.name === m.name)?.id;
         return el("li", {},
           avatar({ id, key: id ?? m.name }, m.online, "small"),
-          el("span", { text: m.name }),
+          peerNameNode(m.name),
           el("span", { class: "muted small", title: activity?.title,
             text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
           }),
@@ -484,7 +484,7 @@ function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
     el("span", {},
       el("span", { class: "squad-check-name" },
         avatar(who, online, "small"),
-        el("span", { id: `squad-member-${i}`, text: label })),
+        el("span", { id: `squad-member-${i}`, ...peerRealName(value), text: label })),
       el("span", { id: `squad-member-about-${i}`, class: `small ${warn ? "warn-text" : "muted"}`, text: about })));
   // Members that left the allowlist stay listed, so they can be dropped.
   const gone = [...members].filter((m) => !state.trusted.some((t) => t.name === m));
@@ -493,7 +493,7 @@ function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
     ? [...state.trusted.map((t, i) => {
       const peer = state.peers.find((p) => p.id === t.id);
       const about = peer ? squadMember(peer, providerLabel) : null;
-      return check(t.name, t.name, about?.text ?? "offline: what it runs shows when it connects", about && !about.takes, i,
+      return check(t.name, peerShown(t.name), about?.text ?? "offline: what it runs shows when it connects", about && !about.takes, i,
         { id: t.id }, !!peer);
     }),
     ...gone.map((m, i) => check(m, m, "not on the allowlist: it takes no steps", true, state.trusted.length + i, { key: m }))]

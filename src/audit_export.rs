@@ -214,6 +214,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::PlanPriority(_) => Asker::Owner,
         // An action the owner signed off and made from Chat through their other tools.
         AuditRecord::ChatToolAction(_) => Asker::Owner,
+        // The owner changed the name their web UI shows a peer by (#1890).
+        AuditRecord::PeerName(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

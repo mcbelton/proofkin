@@ -2096,6 +2096,23 @@
     </form>
   </dialog>
 
+  <dialog id="peer-name-dialog" aria-labelledby="peer-name-h" aria-describedby="peer-name-intro">
+    <form method="dialog" id="peer-name-form" novalidate>
+      <h2 id="peer-name-h">Rename peer</h2>
+      <p class="muted small" id="peer-name-intro">Its real name is <span class="mono" id="peer-name-real"></span>. Only this page shows the name you give it: nothing changes on the peer, and plans, the allowlist and the audit keep its real name.</p>
+      <label class="field">
+        <span>Show it as</span>
+        <input type="text" id="peer-name" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="peer-name-hint peer-name-error">
+        <span class="muted small" id="peer-name-hint">Leave it empty to show its real name again. Plans and Move to… take either name and save its real one.</span>
+      </label>
+      <p class="form-error" id="peer-name-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="peer-name-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="peer-name-save" data-icon="save">Save name</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="checks-detect-dialog" aria-labelledby="checks-detect-h">
     <form method="dialog" id="checks-detect-form" novalidate>
       <h2 id="checks-detect-h">Checks</h2>
