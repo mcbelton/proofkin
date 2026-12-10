@@ -9,6 +9,7 @@ import { sessionRow } from "./develop.mjs";
 import { branchRow, tableHeaders } from "./documents.mjs";
 import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
+import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -139,6 +140,47 @@ export const SCREENS = [
       await expect(page.locator("#private-feed .msg")).toHaveCount(1);
       await expect(page.locator("#chat-audience")).toContainText("This conversation is archived");
       await expect(page.locator("#send-btn")).toBeDisabled();
+    },
+  },
+  {
+    name: "Next steps in Microsoft 365",
+    root: "#main",
+    open: async (page) => {
+      // Under an Ask an agent conversation's answers, the next steps in Microsoft 365 they point
+      // to (#1745, e2e/ux/chat-actions.mjs): a card in each state, one with a recipient that
+      // neither the question nor the answer names.
+      await openNextSteps(page);
+      const card = (key) => page.locator(`#ask-feed [data-chat-action="${NEXT_STEPS[key]}"]`);
+      await expect(page.locator("#ask-feed .chat-action")).toHaveCount(9);
+      const shown = {
+        draft: "draft", making: "making", done: "done", refused: "refused", failed: "failed",
+        unavailable: "unavailable", flagged: "draft", uncertain: "uncertain",
+      };
+      for (const [key, state] of Object.entries(shown)) await expect(card(key)).toHaveAttribute("data-state", state);
+      await expect(card("flagged").locator(".chat-action-flag")).toBeVisible();
+      await expect(card("done").locator(".chat-action-said a")).toBeVisible();
+      // The meeting and the mail a step acts on, as the agent read them.
+      await expect(card("making").locator(".chat-action-change")).toContainText("Launch review");
+      await expect(card("resign").locator(".chat-action-change")).toContainText("RE: Budget for Friday");
+      await expect(card("unavailable").locator(`#chat-action-${NEXT_STEPS.unavailable}-make`)).toBeDisabled();
+      // Edited after its sign-off: Send on a draft changed since its card showed it sends nothing,
+      // and its card asks for a new sign-off of the draft as it is now.
+      await page.locator(`#chat-action-${NEXT_STEPS.resign}-make`).click();
+      await expect(card("resign")).toHaveAttribute("data-state", "changed");
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-error`)).toContainText("changed since its card showed it");
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-make`)).toBeEnabled();
+    },
+  },
+  {
+    name: "Next steps in Microsoft 365: editing a draft",
+    root: "#main",
+    open: async (page) => {
+      // A mail's draft edited in its card: its recipients, subject and words, Cancel and Save draft.
+      await openNextSteps(page);
+      await page.locator(`#chat-action-${NEXT_STEPS.flagged}-edit`).click();
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-form`)).toBeVisible();
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-to`)).toBeFocused();
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-save`)).toHaveText("Save draft");
     },
   },
   {

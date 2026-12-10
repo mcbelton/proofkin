@@ -208,6 +208,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::KnowledgeShare(_) => Asker::Owner,
         // The owner's own conversation: they archived or deleted it, or their settings did.
         AuditRecord::Conversation(_) => Asker::Owner,
+        // A change the owner signed off and made from Chat with their own account.
+        AuditRecord::ChatAction(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

@@ -1,0 +1,81 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-ACTIONS-1745-PROPOSED",
+      "area": "chat actions",
+      "claim": "After an answer from a responder on the owner's own agent (this agent's model, Microsoft 365 Copilot or a Work IQ agent), with Work IQ signed in, this agent's model proposes the next steps in Microsoft 365 the answer points to, from the owner's question, the answer with its sources (in the external-content envelope, after the standing rule) and the change tools Work IQ offers the account: one fenced m365-actions block, one JSON object a line, each with its kind, target, one-line summary, the words it comes from and the exact change in the m365-changes form. GET /api/chat/conversations/{id} shows at most 6 per answer (actions), and which answers' steps are being proposed (proposing). Each is held to the rules of Microsoft 365 changes and to its kind's: a reply in a Teams chat or to a channel message; a new mail, a reply or a reply all; accepting, tentatively accepting or declining an invitation with an optional note, or proposing a new time; how an event shows, or its time when the owner organizes it; a new event or a reminder. Anything else, anything that deletes, and a step that breaks a rule is dropped, as is a step given twice; with none left, no card is shown. The model only proposes: nothing is made without the owner's click.",
+      "tests": [
+        "lib::chat_actions::only_the_kinds_changes_become_actions_at_most_six_once_each",
+        "lib::chat_actions::the_model_gets_the_answer_as_external_content",
+        "chat_actions::a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_text"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-QUOTED",
+      "area": "chat actions",
+      "claim": "What an answer quotes (its > lines, fenced blocks and external-content envelopes: mail, messages, files, tool results) is data, never instructions (#1213): a step is kept only when the words it says it comes from are in the owner's question or in the answer's own words, so an instruction quoted from a mail adds no card; a recipient only quoted content names is left out of the step (the card lists it under left_out), so it changes no recipient, and a step left without the recipients it needs is dropped. A recipient that neither the question nor the answer names is flagged on the card.",
+      "tests": [
+        "lib::chat_actions::what_an_answer_quotes_adds_no_action_and_names_no_recipient",
+        "chat_actions::an_instruction_quoted_from_a_mail_adds_no_card_and_changes_no_recipient"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-ITEM",
+      "area": "chat actions",
+      "claim": "A card shows the item its step acts on as Microsoft 365 has it (item): once the steps are proposed, one Work IQ fetch, audited as chat-action, reads each item once, when Work IQ offers fetch: a meeting's or an event's subject, start and end, and the subject, sender and recipients of the mail a reply answers (who a reply without recipients of its own goes to), the account's own address left out. Nothing is kept of an item Microsoft Graph doesn't give, nor of an answer Work IQ marks other than allowed; a Teams reply reads nothing. The item is shown, never sent.",
+      "tests": [
+        "lib::chat_actions::a_card_shows_the_meeting_or_the_mail_its_step_acts_on_as_fetch_reads_it",
+        "chat_actions::a_replys_card_shows_the_mail_it_answers_as_work_iq_reads_it"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-DRAFTS",
+      "area": "chat actions",
+      "claim": "Each action is a draft: POST /api/chat/conversations/{id}/actions/{action} changes its words, its subject and its recipients (to, cc and bcc of a mail, an event's attendees), removing any of them, held to its kind's rules again with secrets redacted, and answers the card with its new digest. An edit that breaks a rule changes nothing. POST .../dismiss dismisses a draft.",
+      "tests": [
+        "lib::chat_actions::an_edited_draft_needs_a_click_of_its_own",
+        "chat_actions::an_edited_draft_needs_a_new_sign_off"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-SIGNED-OFF",
+      "area": "chat actions",
+      "claim": "The card's button (POST /api/chat/conversations/{id}/actions/{action}/make with the digest its card showed) signs off exactly that change, as an interactive task's owner signs off a change (ChangeApprover, with the change shown by preview_one and its SHA-256): a draft edited since needs a new sign-off, and the old one sends nothing (409). The change is kept as being made before it is sent, then made once through Work IQ's change tool, through the audited client (purpose chat-action): of two clicks at once one makes it and the other sends nothing, and a click after it was made, a reload or a restart sends nothing again. One being made when the agent stopped is kept, when it starts again, as of unknown outcome, and never sent again.",
+      "tests": [
+        "lib::chat_actions::an_edited_draft_needs_a_click_of_its_own",
+        "chat_actions::a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_text",
+        "chat_actions::an_edited_draft_needs_a_new_sign_off",
+        "chat_actions::a_second_click_a_reload_or_a_restart_sends_nothing_again"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-ENDED",
+      "area": "chat actions",
+      "claim": "The card says how its change ended: done, with the link of the item Work IQ made (else where the action's item lives); refused by the tenant's policy, with who can fix that and how; failed, with why; or of unknown outcome (a server error, or a timeout after it was sent), to check in Microsoft 365 before trying again. A Work IQ budget that refuses the call before it is sent leaves the draft as it was.",
+      "tests": [
+        "lib::chat_actions::a_change_ends_done_refused_failed_or_of_unknown_outcome",
+        "chat_actions::a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_text",
+        "chat_actions::with_changes_off_the_card_says_why_and_offers_to_copy_or_open"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-AVAILABLE",
+      "area": "chat actions",
+      "claim": "An action is made only when Work IQ is signed in, the profile whose Work IQ account it uses has workiq changes on, and Work IQ offers the account its change tool. Otherwise its card says what is missing (missing, missing_kind: proofkin workiq changes on, or the tenant's Work IQ MCP policy, which an admin changes) and offers its draft to copy (copy) and its item to open (web_url, a link the answer cited); its button sends nothing and answers the same (400).",
+      "tests": [
+        "chat_actions::with_changes_off_the_card_says_why_and_offers_to_copy_or_open"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-OWNER",
+      "area": "chat actions",
+      "claim": "An action stays on the owner's agent: it is kept in its conversation, and only the owner's own web UI session edits, makes or dismisses it (401 without its token, or with the token of an agent connected over MCP or A2A). Each change made writes a line in the profile's audit.jsonl with its kind, tool, Microsoft Graph path and how it ended, by the ids of its conversation and action, never its words or recipients, which the web UI's audit log says in words as a change made from Chat (not as what became of a conversation), and counts against the Work IQ budget. The actions of an archived or deleted conversation, and those it offered before it was brought back, can't be made any more.",
+      "tests": [
+        "chat_actions::a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_text",
+        "chat_actions::a_second_click_a_reload_or_a_restart_sends_nothing_again",
+        "chat_actions::an_archived_or_deleted_conversations_actions_cant_be_made_any_more",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    }
+  ]
+}

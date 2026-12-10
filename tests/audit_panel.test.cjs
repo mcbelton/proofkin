@@ -1,7 +1,8 @@
 // The audit log (loadAudit in ui/app.js): a delegated sign-off's note, which can run to
 // pages, is folded and stays open across reloads; an automatic merge is one, not a peer's
 // task, including entries from before it was flagged; and what became of a chat conversation
-// (#1744) is said in the agent's words, not read as a peer's task.
+// (#1744), and a change made from an answer's card in Chat (#1745), are said in the agent's
+// words, not read as a peer's task.
 const assert = require("node:assert/strict");
 const { loadApp, slice } = require("./app-loader.cjs");
 
@@ -62,6 +63,13 @@ const conversation = {
   ts_ms: 8, conversation: "archived", id: "0123456789abcdef", why: "room",
   conversation_text: "Chat conversation 0123456789abcdef archived to make room for another",
 };
+// A change made from an answer's card in Chat (#1745), as GET /api/audit has it: its kind, tool,
+// path and outcome by the ids of its conversation and action, and the agent's words.
+const action = {
+  ts_ms: 9, chat_action: "done", kind: "teams_reply", tool: "create_entity", path: "/chats/19:launch@thread.v2/messages",
+  conversation: "fedcba9876543210", action: "0123456789abcdef",
+  chat_action_text: "Chat action 0123456789abcdef (teams_reply) in conversation fedcba9876543210: create_entity /chats/19:launch@thread.v2/messages, done",
+};
 
 async function check() {
   entries = [signoff, merge, { ...merge, automatic_merge: undefined, ts_ms: 7 }, task];
@@ -97,13 +105,17 @@ async function check() {
 
   // A chat conversation's line, among the tasks: the log loads whole (read as a task, it threw,
   // and the page said so in an error toast each time it loaded its state; #1744).
-  entries = [conversation, task];
+  entries = [conversation, action, task];
   await page.loadAudit();
-  assert.equal(elements["#audit-count"].textContent, "2");
-  const [chat, after] = items();
+  assert.equal(elements["#audit-count"].textContent, "3");
+  const [chat, made, after] = items();
   assert.deepEqual(chat.children.map((n) => n.textContent), [conversation.conversation_text, "at 8"]);
   assert.ok(!/chars|Part of|undefined/.test(chat.textContent), chat.textContent);
+  // A chat action's line has a conversation's id too: it says what was made, not that a
+  // conversation changed.
+  assert.deepEqual(made.children.map((n) => n.textContent), [action.chat_action_text, "at 9"]);
+  assert.ok(!/chars|Part of|undefined/.test(made.textContent), made.textContent);
   assert.ok(after.textContent.includes(`Part of ${task.origin} on worker2`), after.textContent);
-  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, and chat conversations in words");
+  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, and chat conversations and chat actions in words");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

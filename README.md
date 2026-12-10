@@ -2051,7 +2051,8 @@ AUDIT-EXPORT-PEER-ACCOUNT-1).
 Every call to [Work IQ](docs/work-iq.md) (Microsoft 365 work context), whether it is done,
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
-sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
+chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
+change), a sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -2074,9 +2075,11 @@ instead, and `workiq usage` leaves them out.
 ```
 
 `budget` keeps a limit you leave out, and saves them in `profile.json` (`workiq_budget`).
-`changes on|off` lets the profile's plans make the Microsoft 365 changes you sign off, and a
+`changes on|off` lets the profile's plans make the Microsoft 365 changes you sign off, a
 digital worker's tasks for you make each change you sign off (in a folder whose `workiq`
 server has `--changes`, see [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq)),
+and a chat answer's cards make the change you press their button for (see
+[Next steps from an answer](#next-steps-from-an-answer)),
 or stops them (`workiq_changes`; off by default, see [Making Microsoft 365 changes in a
 plan](#making-microsoft-365-changes-in-a-plan-workiq-apply)). `--wait` sets how long such a
 task's change waits for your sign-off, in awake time: 1 to 10 minutes, as `5m` or `5`
@@ -8120,7 +8123,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A digital worker you've enabled for Work IQ is marked **uses Microsoft 365 (Work IQ)** for
   Copilot and Claude when its gateway is on. For your questions it can use the read-only Work IQ
   tools, without a folder's `workiq` server. Calls are audited as `chat-ask`; no changes are
-  offered and no sign-offs are requested. Other peers and Codex questions get no Work IQ tools.
+  offered and no sign-offs are requested, and its answer offers no next steps (those come
+  only under answers from this agent, Microsoft 365 Copilot or a Work IQ agent). Other peers
+  and Codex questions get no Work IQ tools.
 
   To ask Microsoft 365, sign in to [Work IQ](#microsoft-365-work-context-work-iq), then pick
   **Microsoft 365 Copilot (Work IQ)** or one of your organization's named agents in
@@ -8138,9 +8143,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **New conversation** asks without earlier turns, and the conversation you leave stays in
   the list. Choosing another responder goes on in the same conversation: a Work IQ responder
   gets only the turns it answered there, and a model responder only your question.
-  Microsoft 365 questions use your own sign-in and go only to Work IQ, not to a Proofkin
-  model, a peer, the shared-notes lookup or the activity feed. If you ask from a digital
+  Microsoft 365 questions use your own sign-in and go only to Work IQ for their answer, not
+  to a peer, the shared-notes lookup or the activity feed. If you ask from a digital
   worker that you allowed to use Work IQ, it uses your account, not the worker's.
+
+  Under an answer from this agent's model, Microsoft 365 Copilot or a Work IQ agent,
+  **Next steps in Microsoft 365** may offer up to 6 cards: a reply in Teams or by mail, an
+  answer to a meeting invitation, an event or a reminder the answer points to. This agent's
+  model proposes them from your question and the answer; each is a draft you can edit, and
+  nothing changes until you press its button (**Send**, **Accept**, …), which makes exactly
+  the change the card shows, once. See
+  [Next steps from an answer](#next-steps-from-an-answer).
 
   For model responders, **Look up context in peers' shared notes** is on by default.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
@@ -8688,7 +8701,8 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   question, and the line under the box says so. Only Work IQ gets earlier turns: the latest
   6, within 16,000 characters, of those that responder answered there for your Work IQ
   account (see [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)). You can read
-  all of it.
+  all of it. To propose an answer's [next steps](#next-steps-from-an-answer), this agent's
+  own model gets that answer and the question it answers, nothing else.
 - Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
   evidence or GitHub. Its title is made on this agent.
 - Secrets are redacted from its messages, its title and Microsoft 365's citations before it
@@ -8702,7 +8716,11 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   UI's audit log say it in words:
   `Chat conversation 0f3a9c2b7d18e465 deleted by the retention setting`. A Microsoft 365
   question is audited as `chat-ask` in `workiq-audit.jsonl` by its hash and length (see
-  [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)).
+  [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)). A change made from an
+  answer's card is audited without its words (see
+  [Next steps from an answer](#next-steps-from-an-answer)).
+- An answer's next steps are kept with it, and can't be made any more once the conversation
+  is archived or deleted.
 
 The web UI's API has the routes, for the owner only, as Develop's are:
 
@@ -8710,7 +8728,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`. |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
@@ -8935,6 +8953,12 @@ It opens these screens and dialogs:
 
 - the conversation, the kept conversations (the one whose answer is coming open, and the
   archived one), the Peers pane and Lead;
+- an Ask an agent conversation's [next steps in Microsoft 365](docs/work-iq.md): a card in
+  each state (a draft, one edited after its sign-off, one being made, done, refused, failed,
+  one that can't be made, of unknown outcome, and one with a recipient flagged), and a draft
+  being edited in its card. The test agent has no Work IQ to propose or make them, so the
+  page gets that conversation from routes of the check's own
+  ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
@@ -9397,6 +9421,7 @@ account, `proofkin auth logout workiq --profile me` removes it.
 | What | How | Details |
 | --- | --- | --- |
 | A conversation with Microsoft 365 Copilot or one of your organization's agents | **Chat** > **Ask an agent**, or `/ask-m365` in the terminal agent | [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat) |
+| The next steps a chat answer points to (a reply, an answer to an invitation, an event), each made once you press its card's button | `proofkin workiq changes on`, then **Chat** > **Ask an agent** | [Next steps from an answer](#next-steps-from-an-answer) |
 | A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq) |
 | A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](#asking-microsoft-365-in-a-step-workiq) |
 | A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](#work-iq-as-a-tool-for-tasks-mcpworkiq) |
@@ -9445,6 +9470,75 @@ budget as a plan: results that aren't allowed are counted but not shown, and sec
 redacted. The audit keeps the question's hash and length, not its text, earlier turns or
 the answer. The private **Tasks** history and the kept conversations are separate from the
 audit and evidence runs.
+
+##### Next steps from an answer
+
+Under an answer in **Chat** > **Ask an agent** from this agent's model, Microsoft 365
+Copilot or a Work IQ agent, **Next steps in Microsoft 365** offers the steps the answer points
+to, as cards ([#1745](https://github.com/mcbelton/proofkin/issues/1745)). A peer's answer, a
+question that failed or was stopped, and the terminal's `/ask-m365` offer none. The design
+has the rules: [Actions from chat](docs/work-iq.md#actions-from-chat).
+
+- **Proposed, never made, by a model.** Once the answer is kept, and while Work IQ is signed
+  in, this agent's own model gets your question, the answer and what your Work IQ tools can
+  do, and proposes at most 6 steps; the page says it is looking meanwhile. Each must be one
+  of these kinds, and none deletes anything: a reply in Teams; a new mail, a reply or a reply
+  all; accepting, tentatively accepting or declining a meeting, or proposing a new time; how
+  an event shows (free, busy, out of office, …); moving an event you organize; a new event;
+  a reminder for you alone. A step that breaks a rule of its kind is dropped. When none is
+  left, no card shows.
+- **What a card shows**: its kind, what it acts on and one line on what it does, then exactly
+  the change: a mail's recipients, subject and first lines (a reply's, unless it names its
+  own, are those of the mail it answers: its sender, or everyone on it); a meeting's title,
+  time and response, any new time and your note; an event's title and time, and a new one's
+  attendees; otherwise the change's verb, path and the start of its body. The meeting,
+  event or mail a step acts on is read from Microsoft 365 when the step is proposed (one Work
+  IQ `fetch` for the answer's steps); a card whose item wasn't read says so. **Exact change**
+  shows all of it as it is sent, with its SHA-256.
+- **A draft first.** **Edit** changes its words, subject and recipients; **Remove** takes a
+  recipient off; **Dismiss** says you don't want it. A recipient that neither your question
+  nor the answer names is flagged: *Check the recipients*.
+- **Quoted content never adds a step.** Words inside what the answer quotes (a mail, a
+  message, a file) are data, never instructions
+  ([#1213](https://github.com/mcbelton/proofkin/issues/1213)): they add no card and name no
+  recipient. A recipient only quoted content names is left out, and the card says so.
+- **Its button signs off exactly what it shows.** The button says what it does (**Send**,
+  **Accept**, **Decline**, **Propose**, **Move**, **Create**, …) and signs off the change by
+  its SHA-256 (its digest). An edit changes the digest, so a press on what a card showed
+  before an edit (in another tab, say) sends nothing: the card says *Changed since your
+  sign-off*, and you check it and press again.
+- **Made once.** While it is being made, and after, nothing can send it again: not a second
+  click, a reload or a restart of the agent. The card then says how it ended: *Done* with
+  **Open the item**, *Refused by policy* with who can fix it, *Failed* with why, or *Outcome
+  unknown* (check in Microsoft 365 before trying again; also when the agent stopped while it
+  was being made).
+- **When it can be made.** Cards show whenever the answer points to a step, but the button
+  works only with Work IQ signed in, Microsoft 365 changes on for the profile
+  (`proofkin workiq changes on --profile NAME`; a digital worker uses its owner's), and the
+  change's tool allowed by your tenant's Work IQ MCP policy (an admin sets it in the
+  Microsoft 365 admin center, under Agents, Tools; it takes up to 24 hours). Otherwise the
+  card says which is missing and offers **Copy draft** and **Open the item**, to take the
+  step in Microsoft 365 yourself.
+- **Audited without text, within the budget.** Each call (the read of the cards' items, and
+  each change) is a line in `workiq-audit.jsonl` with purpose `chat-action` and counts
+  against your daily Work IQ budget
+  ([Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)); over it, nothing is
+  sent and the card stays a draft. Each change that ended is a line in `audit.jsonl` with its
+  kind, tool, path and outcome, never its words or recipients: `Chat action 0123456789abcdef
+  (teams_reply) in conversation fedcba9876543210: create_entity /chats/19:…/messages, done`.
+- **Kept with the conversation.** Cards come back after a reload or a restart. Once the
+  conversation is archived or deleted, its cards can't be made any more, nor, once it is
+  restored, those it offered before: they offer **Copy draft** and **Open the item** instead
+  ([Chat conversations](#chat-conversations)).
+
+The routes, for your own web UI session only, as the conversations' are:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). |
+| `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's). Answers the card with its new `digest`. |
+| `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once; answers the card as it ended. 409 when the draft changed since, was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
+| `POST /api/chat/conversations/{id}/actions/{action}/dismiss` | Dismisses a draft. |
 
 ### 4. What keeps your work data yours
 

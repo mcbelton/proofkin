@@ -555,6 +555,9 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::Conversation(conversation) => {
                     Some(("conversation_text", conversation.describe()))
                 }
+                crate::audit::AuditRecord::ChatAction(action) => {
+                    Some(("chat_action_text", action.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

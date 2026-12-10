@@ -43,7 +43,7 @@ const BODY_CHARS: usize = 500;
 
 /// One proposed change: a Work IQ change tool, the Microsoft Graph path it acts on, its JSON
 /// body (optional for an action, absent for a delete) and, for an update or a delete, the entity's ETag.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     pub tool: String,

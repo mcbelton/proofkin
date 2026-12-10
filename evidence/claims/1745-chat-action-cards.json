@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-ACTIONS-1745-UI-CARDS",
+      "area": "ui",
+      "claim": "In Chat › Ask an agent, the next steps in Microsoft 365 an answer points to show under it as cards, at most 6, without the dismissed ones, and none when no step can be taken; while this agent's model proposes them, a line under the answer says so. Each card shows its kind, its state in words, its target and its one-line summary, and exactly the change it makes: a mail's recipients, subject and first lines (a reply without recipients of its own goes to the sender of the mail it answers, or everyone on it, shown with that mail's subject as the agent read it, else in words); a meeting's title and time as the agent read them from Microsoft 365 (else saying they weren't read), its response, any new time it proposes and whether its organizer is told; an event's title and time (a UTC time in the browser's time, any other as written with its time zone); any other change's verb, path and the start of its body. The exact change (tool, path, ETag, body) and its SHA-256 are folded under Exact change.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-UI-DRAFTS",
+      "area": "ui",
+      "claim": "The owner edits a draft in its card: its recipients, subject and words, labels above the fields and hints under them, Cancel and Save draft (Saving… while it saves), Escape cancels; only what changed is sent, what is typed stays while the conversation is drawn again, and a refusal shows under the fields in the agent's words, keeping what was typed. A recipient that neither the question nor the answer names is marked on its chip and named in a warning with Remove, which sends the draft without it; the recipients left out because only quoted content named them are listed.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-UI-SIGN-OFF",
+      "area": "ui",
+      "claim": "A card's button names the action as the agent names it (Send, Accept, Decline, …) and signs off exactly the change the card shows, by its digest: while it is made it says so (Sending…), disabled, and nothing can send it again, as after it was made and after a reload. A draft that changed since its card showed it sends nothing: the card says, in the agent's words, that it changed since the sign-off, shows the draft as it is now, and its button signs that off anew. The card then says how it ended: done with a link to the item, refused by policy with who can fix it and how, failed with why, or of unknown outcome. When it can't be made (Work IQ not signed in, Microsoft 365 changes off, the tool the tenant's Work IQ MCP policy blocks, or its conversation archived or deleted since), the card says what is missing, its command whole, once (a Send the agent refuses so adds no alert repeating it), offers its draft to copy and its item to open, and its button is disabled, described by the reason.",
+      "tests": [
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "CHAT-ACTIONS-1745-UX-CHECK",
+      "area": "ui",
+      "claim": "The UX check opens an Ask an agent conversation whose answers offer next steps in Microsoft 365 (e2e/ux/chat-actions.mjs), a card in each state: a draft, one edited after its sign-off (its Send refused because the draft changed since its card showed it), one being made, done, refused by policy, failed, one that can't be made (the tenant's Work IQ MCP policy blocks its tool), one of unknown outcome, and a draft with a flagged recipient; and, apart, a mail's draft being edited in its card. It holds both to its checks at 1024, 1440 and 1920 px wide, in the light and the dark theme. The test agent has no Work IQ to propose or make the steps, so the page gets that conversation from routes of the check's own, in the shape GET /api/chat/conversations/{id} gives.",
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Next steps in Microsoft 365*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}
