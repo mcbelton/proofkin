@@ -7169,6 +7169,56 @@ fn a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order() 
     plan_card_case("project");
 }
 
+/// Runs one section of tests/tracker_boards.test.cjs (#1891) in node.
+fn tracker_boards_case(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_boards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Azure Boards tracker tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #1891: the tracker link in Settings takes an Azure DevOps project
+/// (`ado:<organization>/<project>`) as well as a GitHub repository, without a GitHub sign-in:
+/// the dialog asks the type of its runs' work items instead of a board and says the repository
+/// account reaches its Azure Boards with Work Items (Read & write); the card shows the project,
+/// that type and that account, and why it can't reach them; the agent's refusal shows inline.
+#[test]
+fn the_tracker_link_in_settings_takes_an_azure_devops_project_with_its_work_item_type() {
+    tracker_boards_case("settings");
+}
+
+/// Issue #1891: a run tracked in Azure Boards links its work item and its steps' Tasks where a
+/// run tracked on GitHub links its issue and their sub-issues: the evidence run's dialog and
+/// its graph, a step's card and its plan's card.
+#[test]
+fn a_run_tracked_in_azure_boards_links_its_work_item_and_its_steps_tasks() {
+    tracker_boards_case("links");
+}
+
+/// Issue #1891: the Plans view's card names a plan's work item in Azure Boards, and a wait on
+/// a GitHub issue never takes a work item of the same number for it.
+#[test]
+fn the_plans_view_names_a_work_item_and_never_takes_it_for_a_waited_github_issue() {
+    tracker_boards_case("plans");
+}
+
+/// Issue #1891: a plan's tracking choice says what running it makes in Azure Boards, looks
+/// nothing up on GitHub, and says such a run works on no GitHub issue; the Kind note, about
+/// GitHub's labels and issue types, isn't shown for it.
+#[test]
+fn the_plans_tracking_choice_says_what_a_run_tracked_in_azure_boards_gets() {
+    tracker_boards_case("composer");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.

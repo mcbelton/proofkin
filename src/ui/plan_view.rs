@@ -732,8 +732,9 @@ pub(super) fn plan_seen(running: &crate::plan::waits::Running, tasks: &[TaskView
 }
 
 /// The issues plan `written` works on: the one its run is tracked on (`track: #N`), those its
-/// steps name (`issue=`), and `tracked`, those its run and steps are tracked on. A bare
-/// number is in `repo`, its tracker repository, where known.
+/// steps name (`issue=`), and `tracked`, those its run and steps are tracked on, but for a run
+/// tracked in Azure Boards (#1891), whose work item and Tasks there are no GitHub issues. A
+/// bare number is in `repo`, its tracker repository, where known.
 pub(super) fn plan_issues<'a>(
     written: &Plan,
     repo: Option<&str>,
@@ -751,13 +752,15 @@ pub(super) fn plan_issues<'a>(
         .into_iter()
         .chain(written.steps.iter().filter_map(|s| s.issue.as_ref()))
         .map(in_repo);
-    let tracked = tracked.map(|issue| match issue_repo(&issue.url) {
-        Some(repo) => NamedIssue::Qualified {
-            repo,
-            number: issue.number,
-        },
-        None => NamedIssue::Local(issue.number),
-    });
+    let tracked = tracked
+        .filter(|issue| !crate::tracker::is_work_item_url(&issue.url))
+        .map(|issue| match issue_repo(&issue.url) {
+            Some(repo) => NamedIssue::Qualified {
+                repo,
+                number: issue.number,
+            },
+            None => NamedIssue::Local(issue.number),
+        });
     let mut issues: Vec<NamedIssue> = Vec::new();
     for issue in named.chain(tracked) {
         if !issues.contains(&issue) {
@@ -1281,6 +1284,31 @@ mod tests {
                 { "wait": "plan 700", "state": "met", "text": "plan 700 is done" },
             ])
         );
+    }
+
+    /// Issue #1891: a plan whose run is tracked in Azure Boards works on no GitHub issue there:
+    /// its work item and its steps' Tasks aren't issues it works on, so a plan that waits for
+    /// GitHub issue #1450 isn't told it works on it, though its work item is 1450.
+    #[test]
+    fn a_runs_work_items_in_azure_boards_are_no_issues_another_plans_wait_is_worked_on_by() {
+        let plan = Plan::parse("tracker: ado:acme/app\nfix @w:app Fix it").unwrap();
+        let item = |number: u64| crate::tracker::IssueRef {
+            number,
+            url: format!("https://dev.azure.com/acme/app/_workitems/edit/{number}"),
+        };
+        let (run, task) = (item(1450), item(1451));
+        let issues = plan_issues(&plan, None, [&run, &task].into_iter());
+        assert!(issues.is_empty(), "{issues:?}");
+        let running = [crate::plan::waits::Running {
+            plan: 801,
+            issues,
+            ..Default::default()
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Wait::Issue(NamedIssue::Local(1450));
+        let working =
+            crate::plan::waits::working_plan(dir.path(), &running, &wait, Some("acme/app"));
+        assert!(working.is_none(), "{working:?}");
     }
 
     /// Each step of a plan carries what the plan is about, for the Plans view (#1499): its

@@ -819,7 +819,8 @@ pub struct Plan {
     #[serde(default)]
     pub claims: Vec<ClaimDef>,
     pub steps: Vec<Step>,
-    /// Repository explicitly chosen by a `tracker:` line.
+    /// Repository explicitly chosen by a `tracker:` line, or the Azure DevOps project
+    /// (`ado:<organization>/<project>`) whose Azure Boards track the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker: Option<String>,
     /// How its run is tracked (`track:`); by default, as a new issue when there is a

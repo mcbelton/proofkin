@@ -1072,7 +1072,12 @@ impl MergeHost for AzureRepos {
 }
 
 /// Runs `cli` (az) with `args`, as `account` with its `token`; its JSON answer.
-async fn az_json(cli: &Cli, account: &RepoAccount, token: &str, args: &[&str]) -> Result<Value> {
+pub(crate) async fn az_json(
+    cli: &Cli,
+    account: &RepoAccount,
+    token: &str,
+    args: &[&str],
+) -> Result<Value> {
     let what: Vec<&str> = args
         .iter()
         .take_while(|arg| !arg.starts_with('-'))
@@ -1245,19 +1250,19 @@ fn plain(text: &str) -> String {
 }
 
 /// Files az reads what Proofkin writes from, in a folder of their own that goes when dropped.
-struct AzFiles {
+pub(crate) struct AzFiles {
     dir: PathBuf,
 }
 
 impl AzFiles {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("proofkin-az-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating {} for the Azure CLI", dir.display()))?;
         Ok(Self { dir })
     }
 
-    fn write(&self, name: &str, text: &str) -> Result<PathBuf> {
+    pub(crate) fn write(&self, name: &str, text: &str) -> Result<PathBuf> {
         let path = self.dir.join(name);
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
         Ok(path)

@@ -233,6 +233,17 @@ async fn tracker_details(
     profile: &Profile,
     slot: Slot,
 ) -> Result<Option<TrackerDetails>, ApiError> {
+    if let Some((info, error)) = tracker::boards_status(profile, slot)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(Some(TrackerDetails {
+            info: json!(info),
+            waiting: Vec::new(),
+            waiting_error: None,
+            error,
+        }));
+    }
     let Some(config) = TrackerConfig::load(&slot.path(profile)).map_err(internal)? else {
         return Ok(None);
     };
@@ -279,17 +290,66 @@ pub(super) async fn tracker_state(State(s): State<AppState>) -> Result<Json<Valu
 
 #[derive(Deserialize)]
 struct TrackerLink {
+    /// `owner/repo`, or `ado:<organization>/<project>` for an Azure DevOps project's Azure
+    /// Boards.
     repo: Option<String>,
     project: Option<String>,
+    /// An Azure DevOps project's runs' work item type; by default its process's backlog type.
+    work_item_type: Option<String>,
+}
+
+/// A tracker link checked before it is kept: a GitHub repository, or an Azure DevOps project.
+enum Prepared {
+    Github(Box<Tracker>),
+    Boards(Box<tracker::LinkedBoards>),
+}
+
+impl Prepared {
+    fn save(&mut self, profile: &Profile, slot: Slot) -> Result<()> {
+        match self {
+            Self::Github(tracker) => tracker.save_link(profile, slot, None),
+            Self::Boards(linked) => linked.save(profile, slot, None),
+        }
+    }
+
+    fn info(&self) -> Value {
+        match self {
+            Self::Github(tracker) => json!(tracker.info()),
+            Self::Boards(linked) => json!(linked.info),
+        }
+    }
+
+    /// Where it tracks runs, as the feed says it.
+    fn place(&self) -> String {
+        match self {
+            Self::Github(tracker) => format!(
+                "as issues of {}{}",
+                tracker.config.repo,
+                match (&tracker.board, &tracker.board_problem) {
+                    (Some(board), _) => format!(" on the board {}", board.title),
+                    (None, Some(_)) => " (the board isn't updated yet: see Settings)".to_owned(),
+                    (None, None) => String::new(),
+                }
+            ),
+            Self::Boards(linked) => format!(
+                "in Azure Boards, as work items of Azure DevOps project {}{} with a Task per step",
+                linked.info.project,
+                linked
+                    .info
+                    .work_item_type
+                    .as_deref()
+                    .map(|kind| format!(" ({kind})"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
 }
 
 impl TrackerLink {
-    async fn prepare(self, profile: &Profile, slot: Slot) -> Result<Option<Tracker>, ApiError> {
+    async fn prepare(self, profile: &Profile, slot: Slot) -> Result<Option<Prepared>, ApiError> {
+        let given = |field: &Option<String>| field.as_deref().is_some_and(|v| !v.trim().is_empty());
         let Some(repo) = self.repo.filter(|repo| !repo.trim().is_empty()) else {
-            if self
-                .project
-                .is_some_and(|project| !project.trim().is_empty())
-            {
+            if given(&self.project) {
                 return Err(bad_request(format!(
                     "give a repository for the {}'s board",
                     slot.label()
@@ -297,9 +357,29 @@ impl TrackerLink {
             }
             return Ok(None);
         };
+        if tracker::names_boards(&repo) {
+            if given(&self.project) {
+                return Err(bad_request(format!(
+                    "{}: a board is a GitHub Project's, and an Azure DevOps project's Azure \
+                     Boards need none",
+                    slot.label()
+                )));
+            }
+            return tracker::prepare_boards_link(profile, &repo, self.work_item_type.as_deref())
+                .await
+                .map(|linked| Some(Prepared::Boards(Box::new(linked))))
+                .map_err(|err| bad_request(format!("{}: {err:#}", slot.label())));
+        }
+        if given(&self.work_item_type) {
+            return Err(bad_request(format!(
+                "{}: a work item type is for an Azure DevOps project \
+                 (ado:<organization>/<project>)",
+                slot.label()
+            )));
+        }
         tracker::prepare_link(profile, &repo, self.project.as_deref())
             .await
-            .map(Some)
+            .map(|tracker| Some(Prepared::Github(Box::new(tracker))))
             .map_err(|err| bad_request(format!("{}: {err:#}", slot.label())))
     }
 }
@@ -380,34 +460,22 @@ pub(super) async fn link_tracker(
             "give a repository for the tracker or for tasks",
         ));
     }
-    for (slot, tracker) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
-        if let Some(tracker) = tracker {
-            tracker.save_link(&profile, slot, None).map_err(internal)?;
+    for (slot, prepared) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
+        if let Some(prepared) = prepared {
+            prepared.save(&profile, slot).map_err(internal)?;
             let work = if slot == Slot::Tasks {
                 "Task plans"
             } else {
                 "Plan runs"
             };
-            s.system(
-                "info",
-                format!(
-                    "{work} are tracked as issues of {}{}",
-                    tracker.config.repo,
-                    match (&tracker.board, &tracker.board_problem) {
-                        (Some(board), _) => format!(" on the board {}", board.title),
-                        (None, Some(_)) =>
-                            " (the board isn't updated yet: see Settings)".to_owned(),
-                        (None, None) => String::new(),
-                    }
-                ),
-            );
+            s.system("info", format!("{work} are tracked {}", prepared.place()));
         }
     }
     Ok(Json(json!({
-        "linked": Slot::Main.path(&profile).is_file(),
-        "signed_in": true,
-        "tracker": main.map(|tracker| tracker.info()),
-        "tasks": tasks.map(|tracker| tracker.info()),
+        "linked": Slot::Main.path(&profile).is_file() || Slot::Main.boards_path(&profile).is_file(),
+        "signed_in": profile.github().is_ok(),
+        "tracker": main.map(|prepared| prepared.info()),
+        "tasks": tasks.map(|prepared| prepared.info()),
     })))
 }
 
@@ -415,13 +483,21 @@ pub(super) async fn unlink_tracker(
     State(s): State<AppState>,
     Query(query): Query<TrackerQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let boards = tracker::boards_link(&s.info.profile, query.slot)
+        .map_err(internal)?
+        .is_some();
     if tracker::unlink(&s.info.profile, query.slot).map_err(internal)? {
-        let message = if query.slot == Slot::Tasks {
-            "The tasks tracker was unlinked (its issues stay on GitHub)"
+        let which = if query.slot == Slot::Tasks {
+            "tasks"
         } else {
-            "The main tracker was unlinked (its issues stay on GitHub)"
+            "main"
         };
-        s.system("info", message);
+        let left = if boards {
+            "its work items stay in Azure Boards"
+        } else {
+            "its issues stay on GitHub"
+        };
+        s.system("info", format!("The {which} tracker was unlinked ({left})"));
     }
     Ok(Json(json!({ "linked": false })))
 }

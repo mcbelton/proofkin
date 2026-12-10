@@ -938,8 +938,7 @@ async fn run_plan_here(
                 {
                     Ok(tracking) => tracking,
                     Err(err) => {
-                        let problem =
-                            format!("The run's issues on GitHub aren't followed any more: {err:#}");
+                        let problem = format!("The run's issues aren't followed any more: {err:#}");
                         shared.system("warn", problem.clone());
                         tracking_problem = Some(problem);
                         None
@@ -964,8 +963,7 @@ async fn run_plan_here(
                 {
                     Ok(tracking) => tracking,
                     Err(err) => {
-                        let problem =
-                            format!("The run's issues on GitHub aren't taken up: {err:#}");
+                        let problem = format!("The run's issues aren't taken up: {err:#}");
                         shared.system("warn", problem.clone());
                         tracking_problem = Some(problem);
                         None
@@ -978,7 +976,7 @@ async fn run_plan_here(
         match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name(), &info).await {
             Ok(tracking) => tracking,
             Err(e) => {
-                shared.system("warn", format!("The run isn't tracked on GitHub: {e:#}"));
+                shared.system("warn", format!("The run isn't tracked: {e:#}"));
                 None
             }
         }

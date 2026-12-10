@@ -130,7 +130,8 @@ const plansGraph = (() => {
     const record = steps.find((t) => t.plan_issue)?.plan_issue ?? null;
     const works = [];
     for (const issue of steps.flatMap((t) => [t.issue, t.plan_issue])) {
-      if (!Number.isFinite(issue?.number)) continue;
+      // A wait names a GitHub issue: a run's work item in Azure Boards (#1891) is none.
+      if (!Number.isFinite(issue?.number) || planText.isWorkItem(issue)) continue;
       const repo = repoOf(issue.url);
       if (!works.some((w) => w.number === issue.number && w.repo === repo)) works.push({ number: issue.number, repo });
     }

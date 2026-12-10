@@ -312,13 +312,7 @@ async function openRun(id) {
     $("#run-verdict").dataset.pass = String(Boolean(run.summary.passed || run.summary.pull_request_checks_passed));
     const tracked = run.tracked;
     $("#run-tracked").hidden = !tracked?.issue;
-    $("#run-tracked").replaceChildren(...(tracked?.issue ? [
-      "Tracked on GitHub as ",
-      externalLink(tracked.issue.url, `issue #${tracked.issue.number}`),
-      ...Object.entries(tracked.steps).flatMap(([step, issue], i) => [i ? ", " : ", its steps as ",
-        externalLink(issue.url, `#${issue.number}`, `Step ${step}'s issue, #${issue.number}`), ` (${step})`]),
-      tracked.problems?.length ? ` · ${nOf(tracked.problems.length, "tracking problem")}: ${tracked.problems.join("; ")}` : "",
-    ] : []));
+    $("#run-tracked").replaceChildren(...(tracked?.issue ? trackedRunParts(tracked) : []));
     $("#run-signatures").replaceChildren(...run.signatures.map((s) => el("li", { class: s.ok ? "ok" : "bad" },
       el("strong", { text: `${s.ok ? "✓" : "✗"} ${s.step}: ` }), s.text)));
     renderRunResume(id, run);
@@ -342,6 +336,24 @@ async function openRun(id) {
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+/// Where an evidence run was tracked (`tracked`, its issues as the agent kept them), for its
+/// dialog: its issue on GitHub and its steps' sub-issues, or, for a run tracked in Azure Boards
+/// (#1891), its work item and its steps' Tasks there, each a link; then its tracking problems.
+function trackedRunParts(tracked) {
+  const boards = planText.namesBoards(tracked.repo) || planText.isWorkItem(tracked.issue);
+  const { number, url } = tracked.issue;
+  return [
+    boards ? "Tracked in Azure Boards as " : "Tracked on GitHub as ",
+    externalLink(url, boards ? `work item ${number}` : `issue #${number}`),
+    ...Object.entries(tracked.steps).flatMap(([step, issue], i) => [i ? ", " : ", its steps as ",
+      boards
+        ? externalLink(issue.url, `Task ${issue.number}`, `Task ${issue.number}: step ${step}'s Task, in Azure Boards`)
+        : externalLink(issue.url, `#${issue.number}`, `Step ${step}'s issue, #${issue.number}`),
+      ` (${step})`]),
+    tracked.problems?.length ? ` · ${nOf(tracked.problems.length, "tracking problem")}: ${tracked.problems.join("; ")}` : "",
+  ];
 }
 
 /// Run `id`'s steps as a graph, over its report: each with how it ended, and its issue. Named by

@@ -29,6 +29,7 @@ use proofkin::pulls::{
     ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
 };
 use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
+use proofkin::tracker;
 use proofkin::worktree::Worktree;
 use proofkin::{
     Access, Agent, AgentConfig, Executor, LlmTask, Network, Profile, Provider, Ran, SecretKey,
@@ -381,6 +382,23 @@ impl Executor for CiFixingModel {
         fs::write(ctx.workspace.join("README.md"), "valid work CI passes\n")?;
         Ok(Ran::new(
             "Reason: the README check failed on the app's description; it is valid now.".to_owned(),
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+/// A model that does what a step asks, changing nothing, and says so.
+struct DoingModel;
+
+#[async_trait]
+impl Executor for DoingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+        Ok(Ran::new(
+            "Said hello.".to_owned(),
             Some("fake-model".into()),
         ))
     }
@@ -1277,6 +1295,64 @@ async fn on_azure_repos_a_failed_azure_pipelines_build_starts_a_ci_fix_round_wit
         merges[0]["lastMergeSourceCommit"]["commitId"],
         head.as_str()
     );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1891: a run tracked in the Azure Boards of the Azure DevOps project its repository is
+/// in, whose account may read work items there but not write them, goes on untracked. Linking
+/// the project as the profile's tracker, as Settings does, reads the process's backlog type
+/// with the account of the repository connected in the project. Starting a run's tracking then
+/// says plainly which permission the account lacks in which project, nothing is made in Azure
+/// Boards, and the run goes on to its end, untracked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_work_items_permission_a_run_tracked_in_azure_boards_goes_on_untracked() {
+    let _az = FAKE_AZ.lock().await;
+    let world = World::new(json!({ "prs": [], "boards": { "access": "read" } })).await;
+    // The boss's owner connected the repository: its account is the project's.
+    world.connect(&world.boss_profile).await;
+    let profile = &world.boss_profile;
+    let mut linked = tracker::prepare_boards_link(profile, "ado:acme/app", None)
+        .await
+        .unwrap();
+    assert_eq!(linked.info.work_item_type.as_deref(), Some("User Story"));
+    linked.save(profile, tracker::Slot::Main, None).unwrap();
+
+    let text = "say @worker:app Say hello";
+    let plan = Plan::parse(text).unwrap();
+    let refused = tracker::start(profile, &plan, "r0", "boss", &tracker::PlanInfo::default())
+        .await
+        .err()
+        .expect("tracked without Work Items (Read & write)");
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains(
+            "az login account worker@example.com can't create or change work items in Azure \
+             DevOps project acme/app: it lacks the Work Items (Read & write) permission there"
+        ),
+        "{refused}"
+    );
+
+    let worker = world.worker(|worker| worker.executor = Some(Arc::new(DoingModel)));
+    let (boss, worker) = world.start(worker).await;
+    let ready = proofkin::plan::start(&boss, profile, text).unwrap();
+    let run = timeout(wait(), ready.run(&boss, |_, _| {}))
+        .await
+        .expect("the run didn't finish");
+    let said = matches!(
+        &run.steps[0].state,
+        StepState::Done { output, .. } if output.contains("Said hello.")
+    );
+    assert!(said, "{:?}", run.steps[0].state);
+    assert!(run.tracked.is_none(), "{:?}", run.tracked);
+    // az was asked for the run's work item each time, and refused it: nothing was made.
+    let commands = world.commands();
+    let asked = commands
+        .iter()
+        .filter(|command| *command == "boards work-item create")
+        .count();
+    assert_eq!(asked, 2, "{commands:?}");
+    assert!(lines(&world.az.join("workitems.jsonl")).is_empty());
     boss.shutdown().await;
     worker.shutdown().await;
 }

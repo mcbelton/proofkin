@@ -524,15 +524,18 @@ const planGraph = (() => {
     ];
   }
 
-  /// The links of node `n`: its issue and its pull request (with how that stands), each a line
-  /// of its card, and in short (`short`, its number) in the table. A link's name starts with
-  /// what it shows, then says whose it is (`whose`), and in the table how it stands (`words`).
+  /// The links of node `n`: its issue (its Task, for a run tracked in Azure Boards, #1891) and
+  /// its pull request (with how that stands), each a line of its card, and in short (`short`,
+  /// its number) in the table. A link's name starts with what it shows, then says whose it is
+  /// (`whose`), and in the table how it stands (`words`).
   const linksOf = (n) => {
     const words = n.pull?.url ? pullWords(n) : null;
+    const task = planText.isWorkItem(n.issue);
+    const issue = n.issue?.url ? (task ? `Task ${n.issue.number}` : `Issue #${n.issue.number}`) : null;
     return [
-      n.issue?.url ? {
-        role: "issue", href: n.issue.url, text: `Issue #${n.issue.number}`, short: `Issue #${n.issue.number}`,
-        whose: `step ${n.id}'s issue`, words: null,
+      issue ? {
+        role: "issue", href: n.issue.url, text: issue, short: issue,
+        whose: `step ${n.id}'s ${task ? "Task" : "issue"}`, words: null,
       } : null,
       n.pull?.url ? {
         role: "pull", href: n.pull.url, text: `PR #${n.pull.number}${words ? ` · ${words}` : ""}`, short: `PR #${n.pull.number}`,

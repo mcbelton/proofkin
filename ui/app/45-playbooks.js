@@ -535,8 +535,11 @@ function trackLookup(cache, refresh) {
 
 function trackChoice(box, input, changed, shown) {
   const noteId = `${box.id}-note`;
+  // A run tracked in Azure Boards (#1891) gets a work item rather than an issue: sync says which.
+  const where = el("span", { text: "Track on GitHub" });
+  const fresh = el("option", { value: "new", text: "New issue" });
   const kind = el("select", { id: `${box.id}-kind`, "aria-describedby": noteId },
-    el("option", { value: "new", text: "New issue" }),
+    fresh,
     el("option", { value: "issue", text: "Existing issue…" }),
     el("option", { value: "off", text: "Don't track" }));
   const repo = el("input", {
@@ -549,7 +552,7 @@ function trackChoice(box, input, changed, shown) {
   });
   const numberField = el("label", { class: "track-field small" }, "Issue", number);
   const note = el("p", { id: noteId, class: "plan-track-note", "aria-live": "polite" });
-  box.replaceChildren(el("label", { class: "track-field small" }, "Track on GitHub", kind),
+  box.replaceChildren(el("label", { class: "track-field small" }, where, kind),
     el("label", { class: "track-field small" }, "Repository", repo), numberField, note);
   let picking = false;
   let asked = false;
@@ -586,7 +589,9 @@ function trackChoice(box, input, changed, shown) {
   const lookupRepo = trackLookup(trackRepoLookups, () => sync());
   const lookupIssue = trackLookup(trackLookups, () => sync());
   const sync = () => {
-    box.hidden = !tracker?.signed_in || !shown();
+    // A tracker link to an Azure DevOps project needs no GitHub sign-in (#1891).
+    const reachable = tracker?.signed_in || trackerInBoards(tracker?.tracker) || trackerInBoards(tracker?.tasks);
+    box.hidden = !reachable || !shown();
     const text = input.value;
     const now = planText.trackOf(text);
     const track = picking && now.kind === "new" ? { kind: "issue" } : now;
@@ -595,23 +600,27 @@ function trackChoice(box, input, changed, shown) {
     if (track.number && document.activeElement !== number) number.value = planText.issueRef(track);
     const destination = planText.trackerForPlan(text, tracker);
     const name = destination?.repo ?? "";
+    // An Azure DevOps project's Azure Boards: nothing to look up on GitHub.
+    const boards = planText.namesBoards(name);
+    where.textContent = boards ? "Track in Azure Boards" : "Track on GitHub";
+    fresh.textContent = boards ? "New work item" : "New issue";
     if (document.activeElement !== repo) repo.value = name;
     const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
     const active = !box.hidden && track.kind !== "off";
-    const valid = planText.validTrackerRepo(name);
+    const valid = boards ? planText.boardsProject(name) !== null : planText.validTrackerRepo(name);
     const linked = destination && (destination === tracker?.tracker || destination === tracker?.tasks);
-    const details = active && valid && !linked;
+    const details = active && valid && !boards && !linked;
     const checked = lookupRepo(details ? `${name}${slot}` : null,
       `/api/tracker/repo?name=${encodeURIComponent(name)}${slot}`);
     const conflict = track.repo && !planText.sameTrackerRepo(track.repo, name);
-    const lookup = active && valid && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
+    const lookup = active && valid && !boards && !conflict && track.number ? `${name}#${track.number}${slot}` : null;
     const found = lookupIssue(lookup,
       `/api/tracker/issues/${track.number}?repo=${encodeURIComponent(name)}${slot}`);
     if (box.hidden) return;
     const needed = asked && track.kind === "issue" && (!track.number || !name);
     const { parts, warn } = !active ? planText.trackNote(track, destination)
       : conflict ? { parts: [`The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`], warn: true }
-        : name && !valid ? { parts: ["Enter a GitHub repository as owner/repo."], warn: true }
+        : name && !valid ? { parts: [boards ? "Enter an Azure DevOps project as ado:organization/project." : "Enter a GitHub repository as owner/repo."], warn: true }
           : checked?.error ? { parts: [`Couldn't look up ${name}: ${checked.error}`], warn: true }
             : details && !checked ? { parts: [`Looking up ${name}…`] }
               : planText.trackNote(track, checked?.data ?? destination, found?.error ? found : found?.data);
@@ -744,7 +753,9 @@ function planKindChoice(prefix, input, changed, shown) {
       if (!other.parentNode) select.append(other);
     } else other.remove();
     select.value = value;
-    const tracked = planText.trackerForPlan(input.value, tracker) && planText.trackOf(input.value).kind !== "off";
+    // A kind labels and types the run's GitHub issues; work items in Azure Boards (#1891) get neither.
+    const destination = planText.trackerForPlan(input.value, tracker);
+    const tracked = destination && !planText.namesBoards(destination.repo) && planText.trackOf(input.value).kind !== "off";
     const parts = !tracked ? [] : value ? planText.kindNote(input.value)
       : ["Pick a kind to label the run's issues, and set their type where the repository has issue types."];
     note.hidden = !parts.length;
@@ -962,9 +973,12 @@ async function submitPlanDraft(e) {
     const result = errors
       ? `The plan still has ${nOf(errors, "error")} after ${tries}: fix them before you run it`
       : `Drafted in ${tries}: review the plan, then run it`;
-    const tracking = drafted.untracked
-      ? " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub."
-      : "";
+    // Said as the tracking choice names it: in Azure Boards for a run tracked there (#1891).
+    const inBoards = planText.namesBoards(planText.trackerForPlan(drafted.plan, tracker)?.repo);
+    const tracking = !drafted.untracked ? ""
+      : inBoards
+        ? " The draft doesn't track the run in Azure Boards (track: off): no work items, and no results there. To track it, pick New work item under Track in Azure Boards."
+        : " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub.";
     toast(result + tracking, errors ? "error" : "");
     images?.sent();
     showPlanDraftOffers(drafted.offers ?? [], attached);
@@ -1093,7 +1107,9 @@ function renderPalette() {
       line("Claim", "claim", "Something the run must prove (goes with the other claims)"),
       line("Step", "step", "A new step after the cursor's line: who does what, and how it is checked"),
       line("Sign-off", "signoff", "You sign off on the step at the cursor (or the last step); your answer is signed evidence"),
-      tracker?.linked ? line("Track on an issue", "track", "The run works on this issue of your tracker, its steps as sub-issues (type its number)") : null,
+      // A run tracked in Azure Boards (#1891) works on no GitHub issue.
+      tracker?.linked && !planText.namesBoards(planText.trackerForPlan(text, tracker)?.repo)
+        ? line("Track on an issue", "track", "The run works on this issue of your tracker, its steps as sub-issues (type its number)") : null,
     ].filter(Boolean)),
     section("Who runs it", "Peers, the folders they share with you, and squads", [
       ...workers.flatMap((p) => [

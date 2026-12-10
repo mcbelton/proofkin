@@ -236,8 +236,14 @@ pub fn valid_azure_slug(slug: &str) -> bool {
     AzureRepo::of_linked(AZURE_HOST, slug).is_ok()
 }
 
+/// Checks that `organization` and `project` can name an Azure DevOps organization and one of
+/// its projects, as a repository's are checked.
+pub(crate) fn check_azure_project(organization: &str, project: &str) -> Result<()> {
+    AzureRepo::new(organization, project, project).map(|_| ())
+}
+
 /// `text` with each byte but letters, digits and `-._~` as `%XX`.
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {

@@ -169,9 +169,10 @@ const SETTINGS = [
   },
   {
     id: "tracker", section: "github", name: "Tracker",
-    what: "The repository whose issues track your plans' runs, with a sub-issue per step.",
-    words: "issues project board github",
-    value: ({ tracker }) => tracker && (tracker.linked ? `Issues in ${tracker.tracker?.repo}` : "Not linked"),
+    what: "The GitHub repository whose issues track your plans' runs, with a sub-issue per step, or the Azure DevOps project whose Azure Boards track them, with a work item per run and a Task per step.",
+    words: "issues project board github azure devops boards ado work items tasks",
+    value: ({ tracker }) => tracker && (!tracker.linked ? "Not linked"
+      : tracker.tracker?.kind === "azure-boards" ? `Work items in ${tracker.tracker.repo}` : `Issues in ${tracker.tracker?.repo}`),
   },
   {
     id: "projects", section: "github", name: "Projects",

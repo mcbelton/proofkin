@@ -5222,7 +5222,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
-| `tracker: owner/repo` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link. |
+| `tracker: owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. |
 | `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the project's order. |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
@@ -6595,6 +6595,20 @@ your profile's GitHub host. Set `tracker: owner/repo` in the plan, or use
 `track: owner/repo#N` to work on an issue in that repository. You don't need a dedicated
 tracker repository or a tracker link. Link a tracker if you want its repository to be
 used by default. With no link and no repository named for the run, it stays untracked.
+
+**Tracked work in Azure Boards.** A run can be tracked in an Azure DevOps project's Azure
+Boards instead (#1891): set `tracker: ado:organization/project` in the plan, or link the
+project as a tracker (`proofkin tracker link ado:acme/shop`, with `--for tasks` for task
+plans, or **Link** on the **Tracker** card). The run gets a work item of the project's
+backlog type (User Story, Product Backlog Item, Issue or Requirement), or of the type the
+link names (`--work-item-type`), and each step a Task under it. A Task's state follows its
+step: in progress while it runs, closed once it is done with nothing to merge or once the
+run's pull request with its work merges, and back to New (To Do, Proposed) if it fails. When
+the run ends, its work item gets the run's summary, and is resolved if the run passed with
+every Task closed. Proofkin makes them with the account of a repository you connected in
+that project, which needs Work Items (Read & write) there; without it, the run goes on
+untracked. Such a run works on no GitHub issue (`track: #N`, `issue=`), and has no plan
+record, labels or GitHub Project board. See [Azure Boards](docs/azure-devops.md#azure-boards).
 
 If all work folders that report a repository name the same one on your GitHub host and
 it's different from the tracking repository, the plan check warns and offers to add
@@ -8227,7 +8241,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Add existing issues**
   (the repository's issues and pull requests onto the board). A tracked plan's card
   links its issue, and each step its sub-issue (see
-  [tracked work](#tracked-work)).
+  [tracked work](#tracked-work)). It takes an Azure DevOps project too, as
+  `ado:organization/project` (#1891): its runs get work items in the project's Azure Boards, of
+  the type you give (empty: the process's backlog type), with a Task per step, made with the
+  account of a repository you connected in that project, which needs Work Items (Read & write)
+  there ([Azure Boards](docs/azure-devops.md#azure-boards)). The card shows the type and that
+  account, or why it can't reach them; a run tracked there links its work item, and each step
+  its Task, wherever a run on GitHub links its issues.
 - **Task cards** show up to four lines of the task; **Show all** / **Show less** expands a
   longer one. A result scrolls in its card; **Open** shows all of it in a large view, to
   copy or download as Markdown. A running step's line under its progress counts its model's
@@ -12279,7 +12299,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host
 - [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds, branch policies and build validations (their CI), and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI
-- [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`)
+- [src/tracker.rs](src/tracker.rs): tracked work: plan runs as GitHub issues and sub-issues on a GitHub Project's board (GraphQL through `gh`), or as a work item with a Task per step in an Azure DevOps project's Azure Boards, through the Azure CLI ([src/tracker/boards.rs](src/tracker/boards.rs); see [docs/azure-devops.md](docs/azure-devops.md#azure-boards))
 - [src/workiq/](src/workiq): the Work IQ MCP client (streamable HTTP, JSON or SSE replies, session renewal, cached `tools/list`, typed `retrieve`, `ask`, `fetch`, `fetch_blob` and `list_agents` calls, classified `WorkIqError`s with a fix and the request ids, and safe retries: one token refresh on 401, throttling waited for, transient failures of read tools backed off, changes never sent again) behind a `Transport` trait, and the content policy (`content.rs`: only `allowed` results, label allowlist per audience, redaction, size cap, envelope), the gateway (`gateway.rs`: a task's own MCP address on 127.0.0.1 for `mcp=workiq`, with a bearer that ends with the task), and spec documents (`document.rs`: a Word, Markdown or text document on SharePoint or OneDrive by its link, for `spec import --from`); see [docs/work-iq.md](docs/work-iq.md)
 - [src/llm/changes.rs](src/llm/changes.rs): workspace snapshots and the "files changed" report on task results
 - [evidence/claims.json](evidence/claims.json), [evidence/claims/](evidence/claims/) (a claims file per change), [scripts/evidence.py](scripts/evidence.py): claims and the evidence harness (see [Evidence-driven development](#evidence-driven-development))

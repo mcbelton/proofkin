@@ -579,7 +579,7 @@ function taskNode(t, planGoing = false) {
   const node = el("li", { class: `task ${t.status}`, id: `task-${t.id}`, "data-task": t.id, tabindex: "-1" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title" }, ...wholeWords(title)),
-      t.issue ? externalLink(t.issue.url, `#${t.issue.number}`, `Its issue, #${t.issue.number}, on GitHub`, { class: "issue-link" }) : null,
+      t.issue ? stepIssueLink(t.issue) : null,
       t.evidence ? el("span", {
         class: `badge evidence ${t.redo ? "earlier" : t.evidence}`,
         title: t.redo ? "This evidence is for the earlier result, not this redo"
@@ -971,14 +971,26 @@ function planNode(planId, steps, plans = null) {
     typeof planPullGroups === "function" ? planPullGroups(steps) : null, details, children);
 }
 
+/** A step's task's link to its sub-issue on GitHub (#N), or, for a run tracked in Azure Boards
+ * (#1891), to its Task there. */
+function stepIssueLink(issue) {
+  return planText.isWorkItem(issue)
+    ? externalLink(issue.url, `Task ${issue.number}`, `Task ${issue.number}: its Task, in Azure Boards`, { class: "issue-link" })
+    : externalLink(issue.url, `#${issue.number}`, `Its issue, #${issue.number}, on GitHub`, { class: "issue-link" });
+}
+
 /** A plan card's links to GitHub (#1171): the issue the plan is for (the one a step names
  * with `issue=`) as Issue #N, and the issue the boss keeps the plan's record in (from
- * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue.
+ * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue. A run
+ * tracked in Azure Boards (#1891) names no issue: its link is to its work item there.
  * Each is named with what it says, then what it is. */
 function planIssueLinks(steps) {
   const record = steps.find((s) => s.plan_issue)?.plan_issue;
   const own = steps.find((s) => s.shape?.named_issue && s.issue)?.issue;
   const link = (issue, text, what) => externalLink(issue.url, text, `${text}: ${what}`, { class: "btn small" });
+  if (!own && record && planText.isWorkItem(record)) {
+    return [link(record, `Work item ${record.number}`, "the plan's work item, in Azure Boards")];
+  }
   if (!own) return record ? [link(record, `Issue #${record.number}`, "the plan's issue, on GitHub")] : [];
   return [
     link(own, `Issue #${own.number}`, "the issue this plan is for, on GitHub"),

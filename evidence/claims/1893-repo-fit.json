@@ -3,11 +3,11 @@
     {
       "id": "REPO-FIT-REPORT",
       "area": "repositories",
-      "claim": "The fit report of a connected repository has five rows in order, Host, Tracker, CI, Merge rules and Workers, each with a status (Works fully, Works partly, Needs a person or Missing), why in one sentence and its fix with a link to the repository's setting or the doc. On GitHub and Azure Repos it covers GitHub Actions and Azure Pipelines build validations, another CI app's commit status or an Azure status check (gates the merge, logs unread), no CI with and without --merge-without-ci, Azure Boards not supported yet, a Check for linked work items policy, the Azure Repos items not supported yet, required reviewers, code owners and comment resolution, a toolchain a worker lacks, and results Connect or Doctor hasn't kept (their fix is to run them). It is built from what Connect's CI stage and proofkin doctor kept in repo-fit.json, reads no host and changes nothing.",
+      "claim": "The fit report of a connected repository has five rows in order, Host, Tracker, CI, Merge rules and Workers, each with a status (Works fully, Works partly, Needs a person or Missing), why in one sentence and its fix with a link to the repository's setting or the doc. On GitHub and Azure Repos it covers GitHub Actions and Azure Pipelines build validations, another CI app's commit status or an Azure status check (gates the merge, logs unread), no CI with and without --merge-without-ci, runs tracked as GitHub issues or in an Azure DevOps project's Azure Boards, a Check for linked work items policy, the Azure Repos items not supported yet, required reviewers, code owners and comment resolution, a toolchain a worker lacks, and results Connect or Doctor hasn't kept (their fix is to run them). It is built from what Connect's CI stage and proofkin doctor kept in repo-fit.json, reads no host and changes nothing.",
       "tests": [
         "lib::repo_fit::the_report_has_its_five_rows_in_order_and_works_fully_when_everything_does",
         "lib::repo_fit::the_host_row_works_fully_on_github_and_partly_on_azure_repos_and_is_missing_without_an_azure_account",
-        "lib::repo_fit::the_tracker_row_says_azure_boards_isnt_supported_and_when_no_tracker_is_linked",
+        "lib::repo_fit::the_tracker_row_names_github_issues_or_azure_boards_and_when_no_tracker_is_linked",
         "lib::repo_fit::the_ci_row_on_github_covers_actions_another_ci_apps_status_and_no_ci",
         "lib::repo_fit::the_ci_row_on_azure_repos_covers_build_validations_status_checks_and_no_ci",
         "lib::repo_fit::the_merge_rules_row_says_which_rules_need_a_person_on_github",

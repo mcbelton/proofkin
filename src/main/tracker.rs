@@ -27,7 +27,9 @@ impl TrackerArgs {
 #[derive(Subcommand)]
 pub(super) enum TrackerCommand {
     /// Track the profile's plan runs as issues of a repository and, with --project, on
-    /// a GitHub Project's board (with the profile's GitHub account).
+    /// a GitHub Project's board (with the profile's GitHub account); or, with
+    /// ado:<organization>/<project>, as work items of an Azure DevOps project's Azure Boards
+    /// (with the account of a repository connected in that project).
     #[command(after_help = "\
 examples:
   proofkin github login --gh-user alice --profile boss
@@ -35,13 +37,22 @@ examples:
 Then every plan run gets an issue and each step a sub-issue; in plan text, track: #12
 works on issue 12, track: off doesn't track the run and issue=#15 makes a step work
 on issue 15. The board needs the account's project scope:
-  gh auth refresh --hostname github.com --scopes project")]
+  gh auth refresh --hostname github.com --scopes project
+  proofkin tracker link ado:acme/shop --profile boss
+Then every plan run gets a work item of the project's backlog type (or --work-item-type)
+and each step a Task under it, with the account of a repository of acme/shop that
+proofkin repo connect connected; it needs Work Items (Read & write) there.")]
     Link {
-        /// owner/repo (or its URL) the issues go to.
+        /// owner/repo (or its URL) the issues go to, or ado:<organization>/<project> for an
+        /// Azure DevOps project's Azure Boards.
         repo: String,
         /// The GitHub Project's URL (or owner/number).
         #[arg(long)]
         project: Option<String>,
+        /// For an Azure DevOps project: the type of a run's work item (by default its
+        /// process's backlog type: User Story, Product Backlog Item, Issue or Requirement).
+        #[arg(long)]
+        work_item_type: Option<String>,
         /// Whether a run's plan record on GitHub shows each step's instructions and the
         /// plan's text (on, the default); off leaves its table and statuses. Kept when
         /// not given.
@@ -139,6 +150,53 @@ fn print_waiting(waiting: &[proofkin::tracker::WaitingRun]) {
     print_waiting_in(waiting, "");
 }
 
+/// An Azure Boards link, and why its account can't reach it (`problem`), if it can't.
+fn print_boards(info: &proofkin::tracker::BoardsInfo, problem: Option<&str>) {
+    println!(
+        "work items: Azure DevOps project {} ({}){}",
+        info.repo,
+        info.repo_url,
+        info.login
+            .as_deref()
+            .map(|login| format!(", as {login}"))
+            .unwrap_or_default()
+    );
+    println!(
+        "a run's work item: {}, with a Task per step",
+        match (&info.work_item_type, info.process_type) {
+            (Some(kind), true) => format!("{kind} (the process's backlog type)"),
+            (Some(kind), false) => kind.clone(),
+            (None, _) => "the process's backlog type".to_owned(),
+        }
+    );
+    println!(
+        "plan details: {}",
+        if info.hide_plan_details {
+            "steps' instructions kept off Azure Boards"
+        } else {
+            "steps' instructions on their Tasks"
+        }
+    );
+    if let Some(problem) = problem {
+        println!("problem: {problem}");
+    }
+}
+
+/// Fails when `slot` of `profile` links an Azure DevOps project: what a GitHub board does
+/// isn't for its Azure Boards.
+fn github_only(profile: &Profile, slot: proofkin::tracker::Slot) -> Result<()> {
+    if let Some(link) = proofkin::tracker::boards_link(profile, slot)? {
+        bail!(
+            "profile '{}''s {} is Azure DevOps project {}: see its work items in Azure Boards ({})",
+            profile.name,
+            slot.label(),
+            link.project,
+            link.project.url()
+        );
+    }
+    Ok(())
+}
+
 fn print_waiting_in(waiting: &[proofkin::tracker::WaitingRun], repo: &str) {
     if waiting.is_empty() {
         return;
@@ -174,48 +232,69 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
         TrackerCommand::Link {
             repo,
             project,
+            work_item_type,
             plan_details,
             tracker,
         } => {
             let (profile, slot) = tracker.open()?;
-            let tracker = tracker::link(
-                &profile,
-                slot,
-                &repo,
-                project.as_deref(),
-                plan_details.map(|switch| switch == Switch::On),
-            )
-            .await?;
-            println!(
-                "profile '{}' tracks its {} on GitHub",
-                profile.name,
-                if slot == Slot::Tasks {
-                    "task plans"
-                } else {
-                    "plan runs"
+            let plan_details = plan_details.map(|switch| switch == Switch::On);
+            let what = if slot == Slot::Tasks {
+                "task plans"
+            } else {
+                "plan runs"
+            };
+            if tracker::names_boards(&repo) {
+                if project.is_some() {
+                    bail!(
+                        "--project names a GitHub Project's board: an Azure DevOps project's \
+                         Azure Boards need none"
+                    );
                 }
-            );
+                let mut linked =
+                    tracker::prepare_boards_link(&profile, &repo, work_item_type.as_deref())
+                        .await?;
+                linked.save(&profile, slot, plan_details)?;
+                println!(
+                    "profile '{}' tracks its {what} in Azure Boards",
+                    profile.name
+                );
+                print_boards(&linked.info, None);
+                return Ok(());
+            }
+            if work_item_type.is_some() {
+                bail!(
+                    "--work-item-type is for an Azure DevOps project: link \
+                     ado:<organization>/<project>"
+                );
+            }
+            let tracker =
+                tracker::link(&profile, slot, &repo, project.as_deref(), plan_details).await?;
+            println!("profile '{}' tracks its {what} on GitHub", profile.name);
             let waiting = tracker.waiting().await?;
             print_tracker(&tracker.info(), &waiting);
         }
         TrackerCommand::Status { tracker } => {
             let (profile, slot) = tracker.open()?;
-            match tracker::open(&profile, slot).await? {
-                Some(tracker) => {
-                    let waiting = tracker.waiting().await?;
-                    print_tracker(&tracker.info(), &waiting);
+            if let Some((info, problem)) = tracker::boards_status(&profile, slot).await? {
+                print_boards(&info, problem.as_deref());
+            } else {
+                match tracker::open(&profile, slot).await? {
+                    Some(tracker) => {
+                        let waiting = tracker.waiting().await?;
+                        print_tracker(&tracker.info(), &waiting);
+                    }
+                    None => println!(
+                        "profile '{}' has no {}; link one with: proofkin tracker link <owner/repo> --project <url>{} --profile {}",
+                        profile.name,
+                        slot.label(),
+                        if slot == Slot::Tasks {
+                            " --for tasks"
+                        } else {
+                            ""
+                        },
+                        profile.name
+                    ),
                 }
-                None => println!(
-                    "profile '{}' has no {}; link one with: proofkin tracker link <owner/repo> --project <url>{} --profile {}",
-                    profile.name,
-                    slot.label(),
-                    if slot == Slot::Tasks {
-                        " --for tasks"
-                    } else {
-                        ""
-                    },
-                    profile.name
-                ),
             }
             if slot == Slot::Main {
                 for repo in tracker::waiting_other(&profile).await? {
@@ -228,6 +307,7 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
         }
         TrackerCommand::Items { tracker } => {
             let (profile, slot) = tracker.open()?;
+            github_only(&profile, slot)?;
             let tracker = tracker::open(&profile, slot)
                 .await?
                 .with_context(|| format!("profile '{}' has no {}", profile.name, slot.label()))?;
@@ -302,6 +382,7 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
             if numbers.is_empty() && !open && !closed {
                 bail!("say which to put on the board: numbers, --open or --closed");
             }
+            github_only(&profile, slot)?;
             let tracker = tracker::open(&profile, slot)
                 .await?
                 .with_context(|| format!("profile '{}' has no {}", profile.name, slot.label()))?;
@@ -358,9 +439,14 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
         }
         TrackerCommand::Unlink { tracker } => {
             let (profile, slot) = tracker.open()?;
+            let left = if tracker::boards_link(&profile, slot)?.is_some() {
+                "its work items stay in Azure Boards"
+            } else {
+                "its issues stay on GitHub"
+            };
             if tracker::unlink(&profile, slot)? {
                 println!(
-                    "profile '{}' unlinked its {} (its issues stay on GitHub)",
+                    "profile '{}' unlinked its {} ({left})",
                     profile.name,
                     slot.label()
                 );
