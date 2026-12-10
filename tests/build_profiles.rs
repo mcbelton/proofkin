@@ -522,7 +522,8 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
 /// What a report-failure job runs right before it opens its issue (#1877): the `P0` label,
 /// made if the repository lacks it.
 const P0_LABEL: &str = "gh label create P0 --repo \"$GITHUB_REPOSITORY\" --color B60205 \
-                        --description 'Main is failing: fix it first' 2>/dev/null || true";
+                        --description 'Priority 0: fix it first: main failing, a release or the \
+                        boss blocked' 2>/dev/null || true";
 
 /// Issue #1877: a failure of ci's tests or image on main (never on a pull request) opens the
 /// issue "CI is failing on main", labeled P0. The issue links the failed run and its commit,

@@ -485,8 +485,9 @@ open or update the issue **Windows CI is failing on main**, and the next pass on
 closes it with a comment linking that run and its commit. In the same way, a failure of
 `ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
 tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
-check](#the-ux-check)), opens labeled `P0` (*Main is failing: fix it first*): take it before
-other work. CI caches the compiled dependencies and runs the tests with cargo-nextest; see
+check](#the-ux-check)), opens labeled `P0`, the first of the repository's priority labels
+(`P0` to `P4`; severity is `Sev1` to `Sev4`): take it before other work. CI caches the
+compiled dependencies and runs the tests with cargo-nextest; see
 [How long CI takes](docs/troubleshooting.md#how-long-ci-takes).
 
 ## Accounts and profiles
