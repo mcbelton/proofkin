@@ -55,7 +55,7 @@ function taskAskAgainNodes(t) {
   else if (offer) {
     const busy = taskAskAgainBusy.has(t.id);
     nodes.push(el("div", { class: "task-actions" }, el("button", {
-      type: "button", class: "btn small", "data-ask-again": t.id, disabled: busy,
+      type: "button", class: "btn small", "data-ask-again": t.id, "data-icon": "refresh", disabled: busy,
       title: "Ask the same responder this question again, with the same provider, model and effort",
       "aria-label": busy ? null : `Ask again: task #${t.id}'s question`,
       onclick: () => askTaskAgain(t),

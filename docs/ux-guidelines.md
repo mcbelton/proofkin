@@ -118,6 +118,31 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   on the right; Cancel to its left. Labels are verbs with an object ("Import
   plugin", "Save changes"). `.danger` for destructive actions. While a request
   runs, the button is disabled and says so ("Importing…").
+- **Icons on buttons** (#1874): a `.btn` that does a common action shows its icon before its
+  label: `data-icon="name"` in `ui/index.html`, `"data-icon": "name"` in `el()`. The stylesheet
+  draws it (`.btn[data-icon]::before` in `ui/app.css`) as a mask in the text's color, so it
+  follows the theme and the button's states, stays when code rewrites the label ("Saving…"),
+  and adds no element; in forced colors it takes the system color of its button's text
+  (`ButtonText`, `LinkText` on a link, `GrayText` when disabled). The label stays the button's
+  name: the icon is decoration.
+  - One meaning per icon, the same everywhere: `close` (Close), `fullscreen` (Full screen; its
+    corners turn in while it is pressed), `external` (opens a new tab), `documents`, `start`
+    (Get started), `reset` (back to the defaults), `refresh` (again: Reload, Try again, Check
+    now), `back`, `next`, `copy`, `download` (and imports), `add` (Add, New, Create), `save`,
+    `trash` (Remove, Delete, Discard, Clear), `run` (Run, Resume), `pause` (Pause, Hold),
+    `stop`, `search`, `send`, `schedule`, `plans` (plans and their graphs), `edit`, `settings`,
+    `sign-in`, `link` (Link, Connect), `sparkle` (a model drafts, reviews or improves),
+    `invite`, `select`, `more`, `power` (Turn on or off), `book` (playbooks), `issue`, `idea`,
+    `pull-request`, `chat` (Try a question), `approve`, `reject`, `upgrade`.
+  - A button whose words flip (Pause and Resume) sets its icon with them.
+  - Words only: Cancel, OK, Done and Skip, which answer a dialog rather than act, so the
+    action beside them stands out; settings switches whose words state the setting;
+    link-styled buttons (`.btn.link`); and the buttons the Plans view and the plan graph draw,
+    which are sized from their words.
+  - A new icon goes in `ui/app.css` with the others: a 24 × 24 SVG of `path`s only, stroked as
+    the rest are. `tests/button_icons.test.cjs` fails on a name the stylesheet doesn't draw
+    (which would show a filled square), on an icon nothing uses, and on an icon on a words-only
+    button.
 - **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
   Skipped, Cancelled. Text always, color second. Running means work happens for it now
   (a model or a check). A step that hasn't started says Waiting in gray. When a step

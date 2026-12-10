@@ -212,6 +212,7 @@ function resumeCardLine(r) {
 /** The Resume… button of a stopped run (`runId`); `details`, its run's details if known. */
 function resumeButton(runId, details = null) {
   return el("button", {
+    "data-icon": "run",
     type: "button", class: "btn small", "aria-label": `Resume evidence run ${runId}`,
     title: "A new run of the same plan: what finished is reused, the rest runs",
     onclick: (e) => openResumeDialog(runId, e.currentTarget, details),

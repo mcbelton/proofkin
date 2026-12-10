@@ -125,8 +125,9 @@ function renderSchedules(schedules) {
           onclick: (e) => act(e.currentTarget, path, { method: "PATCH", body: JSON.stringify({ enabled: !s.enabled }) },
             s.enabled ? `Paused '${s.name}'` : `Resumed '${s.name}'`),
         }, s.enabled ? "Pause" : "Resume"),
-        el("button", { type: "button", class: "btn small", onclick: () => openScheduleDialog(s) }, "Edit"),
+        el("button", { "data-icon": "edit", type: "button", class: "btn small", onclick: () => openScheduleDialog(s) }, "Edit"),
         el("button", {
+          "data-icon": "trash",
           type: "button", class: "btn small danger",
           onclick: async (e) => {
             const button = e.currentTarget;
@@ -564,7 +565,7 @@ function perfAnalysisNode(runId, report) {
     return item;
   }));
   const error = el("p", { class: "form-error", role: "alert" });
-  const button = el("button", { type: "submit", class: "btn primary", disabled: !boxes.length }, "File issues");
+  const button = el("button", { "data-icon": "issue", type: "submit", class: "btn primary", disabled: !boxes.length }, "File issues");
   const form = el("form", {
     class: "perf-analysis-form",
     "aria-label": `File fixes of ${report.check} as issues`,

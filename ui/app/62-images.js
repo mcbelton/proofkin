@@ -131,6 +131,7 @@ function imageAttacher(id) {
         el("img", { src: `data:${image.type};base64,${image.data}`, alt: name, title: name }),
         el("span", { class: "muted small", text: imageSize(image.size) }),
         el("button", {
+          "data-icon": "trash",
           type: "button", class: "btn small", "aria-label": `Remove ${name}`, disabled: busy,
           onclick: () => remove(at),
         }, "Remove"));
