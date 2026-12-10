@@ -1661,6 +1661,8 @@ pub(in crate::ui) mod tests {
         let parsed = Plan::parse(text).unwrap();
         let pauses = crate::plan::RunPauses::new(Default::default());
         let moves = crate::plan::RunMoves::new(Default::default());
+        let order =
+            crate::plan::RunOrder::new(Some(plan), parsed.priority(), 0, Default::default());
         s.plans.lock().unwrap().insert(
             plan,
             crate::ui::PlanControl {
@@ -1679,6 +1681,7 @@ pub(in crate::ui) mod tests {
                 written: Arc::new(parsed),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order,
             },
         );
         let mut tasks = s.tasks.lock().unwrap();
