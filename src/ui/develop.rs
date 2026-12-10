@@ -1705,6 +1705,7 @@ pub(in crate::ui) mod tests {
             origin: Origin::of(&session),
             mode,
             here: true,
+            peer: None,
             limit: 50,
             made: AtomicUsize::new(0),
             calls: Mutex::default(),
