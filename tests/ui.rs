@@ -15046,7 +15046,8 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
-/// for entries from before merges were flagged (tests/audit_panel.test.cjs, run in node).
+/// for entries from before merges were flagged; a chat conversation's line says what became
+/// of it in the agent's words, not as a peer's task (tests/audit_panel.test.cjs, run in node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
@@ -18341,6 +18342,14 @@ fn the_page_draws_no_text_under_12_px() {
 #[test]
 fn a_plan_cards_step_and_peer_names_stay_whole_and_are_never_cut_off() {
     ux_screens_cases("names");
+}
+
+/// A toast, and an error's, meets WCAG AA contrast in the light and dark themes, chosen or by
+/// the system: an error's is the theme's color on its red, never white on the dark theme's
+/// light red (2.76:1), as the UX check found it on the conversation (#1744).
+#[test]
+fn toasts_meet_wcag_aa_contrast_in_light_and_dark() {
+    ux_screens_cases("toasts");
 }
 
 /// Runs one section of tests/start_steps.test.cjs in node: Get started's steps 3 and 4 as the

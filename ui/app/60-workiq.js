@@ -1128,6 +1128,14 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: one of the owner's chat conversations was archived, deleted or removed for
+    // good (#1744), named by its id only.
+    if (e.conversation) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.conversation_text ?? `Chat conversation ${e.id} ${e.conversation}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
