@@ -210,6 +210,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::Conversation(_) => Asker::Owner,
         // A change the owner signed off and made from Chat with their own account.
         AuditRecord::ChatAction(_) => Asker::Owner,
+        // The owner changed their own plan's priority (#1839).
+        AuditRecord::PlanPriority(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

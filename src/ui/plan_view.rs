@@ -61,6 +61,10 @@ pub(super) struct StepCard {
     /// For a failed step: why, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failure: Option<String>,
+    /// While it waits in the boss's line for room (#1839): its place there, what it waits for,
+    /// the priority it waits at and whether waiting long moved it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) line: Option<crate::plan::Place>,
     /// How far its attempt, or a pull request step's round, got while it runs (#1600): what
     /// Move to… says moving it now drops. Not part of the plan view.
     #[serde(skip)]
@@ -587,6 +591,10 @@ pub(super) struct PlanRunView {
     /// Its `wait:` lines, then the waits its owner added (Run after it), each as it stands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) waits: Vec<WaitLine>,
+    /// Its priority (#1839): as its owner last set it, else as its `priority:` line says; none
+    /// here is normal.
+    #[serde(default, skip_serializing_if = "crate::plan::Priority::is_normal")]
+    pub(super) priority: crate::plan::Priority,
 }
 
 impl PlanRunView {
@@ -602,14 +610,16 @@ impl PlanRunView {
             started_ms: Some(at),
             ended_ms: None,
             waits: wait_lines(waits, &paused, |_| None, |_| None),
+            priority: crate::plan::Priority::default(),
         }
     }
 
-    /// Plan `plan`'s, which starts at `at`: what it is about, and its `wait:` lines, none of
-    /// them looked at yet.
+    /// Plan `plan`'s, which starts at `at`: what it is about, its priority, and its `wait:`
+    /// lines, none of them looked at yet.
     pub(super) fn of(plan: &Plan, at: u128) -> Self {
         Self {
             title: crate::plan::waits::plan_title(plan),
+            priority: plan.priority(),
             ..Self::starting(at, &plan.waits)
         }
     }

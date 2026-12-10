@@ -63,8 +63,8 @@ const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const SCRIPTS = [
-  "plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js", "plan-family.js", "plans-graph.js",
-  "plans-view.js",
+  "plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js", "plan-family.js", "plan-priority.js",
+  "plans-graph.js", "plans-view.js", "menu.js",
 ];
 // The view says when a plan started or ended with app.js's stamp().
 const sandbox = loadApp({ document, Node, console }, statement("const dayWords"));
@@ -185,6 +185,62 @@ function evening() {
   };
 }
 
+/// The boss's state at 22:13 as its plans' work waits for room (#1839). belton-devbox starts its
+/// queue by rank: next plan 801's urgent step, plan 809's step moved up to high for waiting long,
+/// then at normal plan 802's, a task that isn't a plan's, plan 803's and plan 808's. old-peer, an
+/// older release, starts its queue first in, first out: plan 806's step. The boss's line for
+/// #devs holds plan 804's step moved up to high, plans 807's and 814's at normal, and low plan
+/// 805's. Plans 811 and 812 wait to start at normal, and plan 813 alone at high.
+function queued() {
+  const atPeer = (peer) => ({
+    target: `${peer}:proofkin`, progress: { phase: "queued", text: `waiting for a free slot on ${peer}` },
+  });
+  const inLine = (place, priority, raised = false) => ({
+    target: "#devs:proofkin", squad: "devs",
+    progress: { phase: "queued", waiting: "other", text: `waiting for its turn: in line for #devs` },
+    card: { line: { place, of: "#devs", priority, ...(raised ? { raised: true } : {}) } },
+  });
+  /// Plan `id`'s tasks at `priority`, as the agent says it (it leaves out normal).
+  const at = (priority, tasks) => tasks.map((t) => ({ ...t, plan_run: { ...t.plan_run, priority } }));
+  const one = (id, title, step, status, more, waits = []) => plan(id, { title, issue: 2000 + id, steps: [[step, status, more]], waits });
+  const entry = (task, place, planId, step, priority = null) => ({
+    task_id: task, place, origin: { run: `20261207-r${planId}`, plan: planId, step },
+    rank: priority ? { priority, place: 1000 + place } : { place: 1000 + place },
+  });
+  return {
+    tasks: [
+      ...at("urgent", one(801, "Fix sign-in", "fix", "running", atPeer("belton-devbox"))),
+      ...one(809, "Speed up tests", "perf", "running", atPeer("belton-devbox")),
+      ...one(802, "Docs", "docs", "running", atPeer("belton-devbox")),
+      ...one(803, "Lint", "lint", "running", atPeer("belton-devbox")),
+      ...one(808, "Style", "style", "running", atPeer("belton-devbox")),
+      ...one(806, "Old work", "old", "running", atPeer("old-peer")),
+      ...one(804, "Check", "check", "waiting", inLine(1, "high", true)),
+      ...one(807, "Build", "build", "waiting", inLine(2, "normal")),
+      ...one(814, "Wire", "wire", "waiting", inLine(3, "normal")),
+      ...at("low", one(805, "Tidy", "tidy", "waiting", inLine(4, "low"))),
+      ...one(811, "Next A", "a", "waiting", {}, [onIssue("#2911", "Elsewhere")]),
+      ...one(812, "Next B", "b", "waiting", {}, [onIssue("#2912", "Elsewhere")]),
+      ...at("high", one(813, "Hotfix", "h", "waiting", {}, [onIssue("#2913", "Elsewhere")])),
+    ],
+    runLinks: [],
+    runs: [],
+    peers: [
+      {
+        id: "p1", name: "belton-devbox", capabilities: ["copilot"], machine: { id: "m1" }, load: { running: 4, queued: 6, slots: 4 },
+        queue: { peer: "belton-devbox", ranked: true, queued: 6, tasks: [
+          entry(11, 1, 801, "fix", "urgent"), entry(19, 2, 809, "perf", "high"), entry(12, 3, 802, "docs"),
+          { task_id: 40, place: 4, origin: { task: 42 }, rank: {} }, entry(13, 5, 803, "lint"), entry(18, 6, 808, "style"),
+        ] },
+      },
+      {
+        id: "p5", name: "old-peer", capabilities: ["copilot"], machine: { id: "m4" }, load: null,
+        queue: { peer: "old-peer", ranked: false, queued: 0, tasks: [entry(16, 1, 806, "old")] },
+      },
+    ],
+  };
+}
+
 const graphOf = (state) => plain(P.of(state, { now: NOW }));
 const planNodes = (graph) => graph.nodes.filter((n) => n.type === "plan");
 const nodeOf = (graph, id) => graph.nodes.find((n) => n.key === `plan:${id}`);
@@ -193,7 +249,7 @@ function plansCases() {
   // The page loads it after the scripts it reads plans with.
   const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
   const loaded = (file) => index.indexOf(`<script src="/${file}?v={{version}}" defer></script>`);
-  for (const file of ["plan-graph.js", "plan-family.js"]) {
+  for (const file of ["plan-graph.js", "plan-family.js", "plan-priority.js"]) {
     assert.ok(loaded(file) > 0 && loaded(file) < loaded("plans-graph.js"), `plans-graph.js loads after ${file}`);
   }
 
@@ -479,7 +535,7 @@ function peersCases() {
   assert.deepEqual(graph.peers[1], {
     id: "p2", name: "belton-devbox2", machine: "m1",
     steps: [{ plan: 634, step: "layout", task: 6340 }, { plan: 724, step: "checks", task: 7240 }],
-    slots: 4, running: 2, queued: 1, free: 2, paused: false,
+    slots: 4, running: 2, queued: 1, free: 2, paused: false, queue: null,
   });
   assert.deepEqual([graph.peers[4].slots, graph.peers[4].running, graph.peers[4].queued], [null, null, null]);
   // The same steps name their peer on their plans' nodes.
@@ -607,9 +663,10 @@ function cardsCases() {
   assert.deepEqual(["plan:752", "plan:634", "plan:718", "plan:724", "plan:700", "plan:644"].map((key) => said(key, "running")), [
     "impl: running on belton-devbox", "layout: running on belton-devbox2", "get: running on belton-devbox", "checks: running on belton-devbox2", "", "",
   ]);
-  // Its card's name says it all to a screen reader, as a step's card does in the plan view.
+  // Its card's name says it all to a screen reader, as a step's card does in the plan view: its
+  // priority while it hasn't ended too (#1839).
   assert.equal(squash(card("plan:752").getAttribute("aria-label")),
-    `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox`);
+    `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox`);
   assert.equal(squash(card("plan:640").getAttribute("aria-label")), `Plan 640: Merge holds. For issue #1053. Merged, ended ${when(ago(180))}. 2 steps: 2 done`);
   box.remove();
 }
@@ -834,7 +891,7 @@ function placesCases() {
 /// that says it opens a new tab. `acting`: drawn as the page draws it, a plan's card is a button
 /// that opens its plan view, named so, and its buttons are each a target 24 px square at least,
 /// inside its card under its lines, overlapping nothing, their words inside them, each a
-/// focusable button named for what it does to its plan.
+/// focusable button named for what it does to its plan, or to its step that waits for room.
 function readable(box, laid, width, at, acting = false) {
   const svgEl = box.querySelector(".pv-svg");
   assert.equal(laid.scale, 1, `${at}: at 100%`);
@@ -895,8 +952,11 @@ function readable(box, laid, width, at, acting = false) {
       assert.ok(font.size >= 12 && x > 0 && x + G.measure(t.textContent, font) < a.w && y - font.size >= 0 && y + font.size / 4 <= a.h,
         `${name}'s words are inside it`);
       assert.deepEqual(["role", "tabindex"].map((k) => b.getAttribute(k)), ["button", "0"], `${name} is a focusable button`);
+      // Named for what it does to its plan, or to its step that waits for room (#1839).
       const id = c.node.id;
-      assert.ok([`Pause plan ${id}`, `Resume plan ${id}`, `Start plan ${id} now`].includes(b.getAttribute("aria-label")), `${name}: ${b.getAttribute("aria-label")}`);
+      const moved = ["Move up", "Move down", "Move to top"].map((m) => `${m}: ${a.step == null ? `plan ${id}` : `step ${a.step} of plan ${id}`}`);
+      const names = a.step == null ? [`Pause plan ${id}`, `Resume plan ${id}`, `Start plan ${id} now`, `Priority for plan ${id}`, ...moved] : moved;
+      assert.ok(names.includes(b.getAttribute("aria-label")), `${name}: ${b.getAttribute("aria-label")}`);
     });
   }
 
@@ -1086,6 +1146,8 @@ function page() {
       return answer(url, options);
     },
     toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+    // A menu (ui/menu.js) is placed in the window, measured again in the next frame.
+    innerWidth: 1600, innerHeight: 1000, requestAnimationFrame: () => 0,
     state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], squads: [], projects: [] },
     autoResumeEnabled: true, authLost: false,
     openPlans: new Map(), openResults: new Map(),
@@ -1190,7 +1252,7 @@ async function openCases() {
   assert.equal(document.activeElement, cardIn(box, "peer:belton-devbox"), "the focus on its first card");
   // Each plan's card is a button that opens its plan view.
   assert.deepEqual(["role", "aria-label"].map((k) => cardIn(box, "plan:752").getAttribute(k)),
-    ["button", `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox. Open its plan view`]);
+    ["button", `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox. Open its plan view`]);
 
   // In a dialog that uses the window, as View graph's: up to about 1400 px wide and as tall as a
   // dialog may be, the view's canvas filling the height left and scrolling in itself.
@@ -1274,20 +1336,26 @@ async function pauseCases() {
   stateIs(s);
   const box = await openPlans();
   // Each plan's card offers the buttons its card in Tasks offers, in its words: Pause plan, or
-  // Resume plan once paused, while it runs, waits or is paused, and Start now (Start without
-  // waiting in Tasks) while waits hold it; an ended plan none, nor a team run it leads, nor a
-  // wait no plan will meet.
+  // Resume plan once paused, while it runs, waits or is paused, Start now (Start without
+  // waiting in Tasks) while waits hold it, and Priority (#1839); an ended plan none, nor a team
+  // run it leads, nor a wait no plan will meet. Moving a plan waiting to start is the Plans
+  // view's own.
   const inTasks = (id) => {
     const card = tasksCard(id);
     return [
       ...card.querySelectorAll(`[data-pause="${id}:"]`).map((b) => b.textContent),
       ...card.querySelectorAll(`[data-wait-for="${id}:"]`).map(() => "Start now"),
+      ...card.querySelectorAll(`#plan-priority-${id}`).map((b) => b.textContent),
     ];
   };
   const graph = graphOf(s);
-  for (const n of planNodes(graph)) assert.deepEqual(actsOf(box, n.key), inTasks(n.id), `plan ${n.id}`);
+  const moves = ["Move up", "Move down", "Move to top"];
+  for (const n of planNodes(graph)) {
+    assert.deepEqual(actsOf(box, n.key).filter((words) => !moves.includes(words)), inTasks(n.id), `plan ${n.id}`);
+  }
   assert.deepEqual(Object.fromEntries(["752", "644", "730", "640", "790"].map((id) => [id, actsOf(box, `plan:${id}`)])), {
-    752: ["Pause plan"], 644: ["Pause plan", "Start now"], 730: ["Resume plan", "Start now"], 640: [], 790: [],
+    752: ["Pause plan", "Priority"], 644: ["Pause plan", "Start now", "Priority", ...moves],
+    730: ["Resume plan", "Start now", "Priority", ...moves], 640: [], 790: [],
   });
   assert.deepEqual(actsOf(box, "wait:#1053"), []);
 
@@ -1402,7 +1470,7 @@ async function startCases() {
     delete t.paused;
   }
   sends(s, 668);
-  assert.deepEqual(actsOf(box, "plan:668"), ["Pause plan"]);
+  assert.deepEqual(actsOf(box, "plan:668"), ["Pause plan", "Priority"]);
   assert.equal(document.activeElement, cardIn(box, "plan:668"));
 
   // A plan with one wait asks naming it.
@@ -1436,12 +1504,12 @@ async function liveCases() {
   const said = (key, role) => squash(cardIn(box, key).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" "));
   assert.equal(cardIn(box, "plan:743").getAttribute("data-status"), "running");
   assert.deepEqual([said("plan:743", "status"), said("plan:743", "running")], [`Running · started ${when(ago(60))}`, "data: running on belton-devbox-office"]);
-  assert.deepEqual(actsOf(box, "plan:743"), ["Pause plan"], "its wait met, nothing to start now");
+  assert.deepEqual(actsOf(box, "plan:743"), ["Pause plan", "Priority"], "its wait met, nothing to start now");
   assert.equal(tasksCard(743).querySelector(".plan-bar").getAttribute("aria-valuetext"), "0 of 1 step done · 1 running");
   assert.equal(document.activeElement, cardIn(box, "plan:668"));
   // Its owner pauses plan 718 elsewhere (the command line): its card says so, and offers Resume plan.
   sends(pausedPlan(evening(), 718), 718);
-  assert.deepEqual([cardIn(box, "plan:718").getAttribute("data-status"), actsOf(box, "plan:718")], ["paused", ["Resume plan"]]);
+  assert.deepEqual([cardIn(box, "plan:718").getAttribute("data-status"), actsOf(box, "plan:718")], ["paused", ["Resume plan", "Priority"]]);
   // A peer changes (its load, its pause): the peers' row says so.
   const peers = evening().peers.map((p) => (p.name === "belton-devbox-office" ? { ...p, paused: true, load: { running: 1, queued: 0, slots: 4 } } : p));
   assert.deepEqual([said("peer:belton-devbox-office", "status"), said("peer:belton-devbox-office", "slots")], ["Runs 1 plan step", "4 of 4 slots free"]);
@@ -1480,17 +1548,18 @@ async function reachCases() {
   // buttons, as the plan view's Tab goes through its steps and their links.
   const stops = () => box.querySelectorAll('.pv-svg [tabindex="0"], .pv-svg a').map((el) => el.getAttribute("data-key")
     ?? (el.getAttribute("data-link-of") ? `issue of ${el.getAttribute("data-link-of")}` : `${el.getAttribute("data-slot")} of ${el.getAttribute("data-act-of")}`));
-  assert.deepEqual(stops().slice(5, 16), [
-    "plan:634", "issue of plan:634", "pause of plan:634",
-    "plan:743", "issue of plan:743", "pause of plan:743", "start of plan:743",
-    "plan:752", "issue of plan:752", "pause of plan:752", "plan:644",
+  assert.deepEqual(stops().slice(5, 22), [
+    "plan:634", "issue of plan:634", "pause of plan:634", "priority of plan:634",
+    "plan:743", "issue of plan:743", "pause of plan:743", "start of plan:743", "priority of plan:743",
+    "up of plan:743", "down of plan:743", "top of plan:743",
+    "plan:752", "issue of plan:752", "pause of plan:752", "priority of plan:752", "plan:644",
   ]);
   // Every card and every button is reached by keyboard and has a name: each plan's card a
   // button that opens its plan view, the others images; and the help says so.
   const reached = box.querySelectorAll('.pv-svg [tabindex="0"]');
   assert.ok(reached.length > 22 && reached.every((el) => el.getAttribute("aria-label")), "named");
   assert.deepEqual(box.querySelectorAll(".pv-act").map((b) => b.getAttribute("aria-label")).slice(0, 4),
-    ["Pause plan 634", "Pause plan 743", "Start plan 743 now", "Pause plan 752"]);
+    ["Pause plan 634", "Priority for plan 634", "Pause plan 743", "Start plan 743 now"]);
   assert.match(box.querySelector(".pg-help").textContent, /each with its issue and its buttons; Enter on a plan opens its plan view;/);
   assert.ok(box.querySelectorAll(".pg-legend li").some((li) => li.textContent.startsWith("A plan's card opens its plan view")));
 
@@ -1562,7 +1631,7 @@ async function reachCases() {
     readable(at, laid, width, `${width} px`, true);
     assert.ok(laid.cards.filter((c) => c.acts.length).every((c) => c.lines.at(-1).role === "actions"), "under the card's lines");
     const two = laid.cards.find((c) => c.key === "plan:644").acts;
-    assert.deepEqual([two.map((a) => a.action), gap(...two)], [["pause", "start"], [0, 6]], `${width} px: wrapped`);
+    assert.deepEqual([two.map((a) => a.action), gap(...two)], [["pause", "start", "priority", "up", "down", "top"], [0, 6]], `${width} px: wrapped`);
     at.remove();
   }
   // In a card wide enough (a lone chain's), they sit side by side, and the card is shorter.
@@ -1574,15 +1643,368 @@ async function reachCases() {
   readable(wide, laid, 1440, "a lone plan", true);
   const side = laid.cards.find((c) => c.key === "plan:801");
   assert.deepEqual([side.acts.map((a) => a.action), side.acts[1].y === side.acts[0].y, side.acts[1].x - side.acts[0].x - side.acts[0].w],
-    [["pause", "start"], true, 8], "side by side");
+    [["pause", "start", "priority"], true, 8], "side by side");
   assert.equal(side.lines.at(-1).lineHeight, 6 + 24, "one row of buttons");
   wide.remove();
+}
+
+// ---------- a plan's priority and the order set by hand (#1839) ----------
+
+/// What the Priority menu says each priority does.
+const HINTS = [
+  "Its work that waits for room starts before every other plan's",
+  "Its work that waits for room starts before normal and low plans'",
+  "As a plan without a priority line: in turn with the other normal plans",
+  "Its work that waits for room starts after the other plans'",
+];
+
+function priorityCases() {
+  // The graph: each plan's priority as its steps' tasks say it, normal when they don't, and when
+  // they say one this page doesn't know (a newer agent's).
+  const graph = graphOf(queued());
+  assert.deepEqual([801, 813, 802, 805].map((id) => nodeOf(graph, id).priority), ["urgent", "high", "normal", "low"]);
+  assert.ok(planNodes(graphOf(evening())).every((n) => n.priority === "normal"));
+  const newer = queued();
+  for (const t of newer.tasks.filter((t) => t.plan === 801)) t.plan_run.priority = "critical";
+  assert.equal(nodeOf(graphOf(newer), 801).priority, "normal");
+
+  // The view: a plan's card says its priority under its status while it hasn't ended, urgent and
+  // high on a pill of their color behind their words, normal and low in the lines' muted words.
+  const { box, card, said, laid } = viewOf(queued());
+  assert.deepEqual([801, 813, 802, 805].map((id) => said(`plan:${id}`, "priority")),
+    ["Urgent priority", "High priority", "Normal priority", "Low priority"]);
+  const badge = (id) => card(`plan:${id}`).querySelector(".pv-badge");
+  assert.deepEqual([801, 813].map((id) => badge(id).getAttribute("data-priority")), ["urgent", "high"]);
+  assert.deepEqual([802, 805].map(badge), [null, null], "no badge for normal and low");
+  for (const [id, priority] of [[801, "urgent"], [813, "high"]]) {
+    const c = laid.cards.find((x) => x.key === `plan:${id}`);
+    const line = c.lines.find((l) => l.role === "priority");
+    assert.equal(c.lines.indexOf(line), c.lines.map((l) => l.role).lastIndexOf("status") + 1, "under its status");
+    const r = Object.fromEntries(["x", "y", "width", "height"].map((k) => [k, Number(badge(id).getAttribute(k))]));
+    const words = G.measure(line.text, line);
+    assert.ok(r.x < line.x && r.x + r.width > line.x + words && r.x > 10 && r.x + r.width <= c.w - 8, `plan ${id}: its pill holds its words, in its card`);
+    assert.deepEqual([r.y, r.height], [line.top, line.lineHeight]);
+    const g = card(`plan:${id}`);
+    const text = g.querySelector('text[data-role="priority"]');
+    assert.ok(g.children.indexOf(badge(id)) < g.children.indexOf(text), "drawn under its words");
+    assert.deepEqual([text.getAttribute("data-priority"), text.getAttribute("class")], [priority, "pg-line pv-priority"]);
+  }
+  // Its name says it, after its status.
+  assert.match(card("plan:801").getAttribute("aria-label"), /^Plan 801: Fix sign-in\. For issue #2801\. Running, started [^.]+\. Urgent priority\. 1 step: 1 waiting\. /);
+  // The legend says what the pill is.
+  assert.ok(box.querySelectorAll(".pg-legend li").some((li) => li.textContent === "Badge: an urgent or high priority plan, whose work that waits for room starts first"));
+  box.remove();
+  // An ended plan's card doesn't say it, and with no plan urgent or high, the legend has no pill.
+  const evening_ = viewOf(evening());
+  assert.equal(evening_.said("plan:640", "priority"), "");
+  assert.doesNotMatch(evening_.card("plan:640").getAttribute("aria-label"), /priority/);
+  assert.ok(!evening_.box.querySelectorAll(".pg-legend li").some((li) => li.textContent.startsWith("Badge:")));
+  evening_.box.remove();
+
+  // The stylesheet: the pill and its words in the badges' colors (the words in the color, on its
+  // soft tint), as the page's .badge.danger and .badge.warn are, and the system's in forced colors.
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  for (const [priority, color] of [["urgent", "danger"], ["high", "warn"]]) {
+    assert.match(css, new RegExp(`\\.pv-badge\\[data-priority="${priority}"\\] \\{ fill: var\\(--${color}-soft\\); \\}`));
+    assert.match(css, new RegExp(`\\.pv-svg \\.pv-priority\\[data-priority="${priority}"\\] \\{ fill: var\\(--${color}\\); \\}`));
+    assert.match(css, new RegExp(`\\.badge\\.${color} \\{ background: var\\(--${color}-soft\\); color: var\\(--${color}\\); \\}`));
+  }
+  assert.match(css, /@media \(forced-colors: active\) \{[^@]*\.pv-badge \{ fill: Canvas; stroke: CanvasText; \}[^@]*\.pv-svg \.pv-priority\[data-priority\] \{ fill: CanvasText; \}/);
+}
+
+function queueCases() {
+  const graph = graphOf(queued());
+  // Each plan's steps that wait for room: where, their place in words, whether they moved up a
+  // priority for waiting long, and the ways each moves within its priority, next first.
+  const steps = (id) => nodeOf(graph, id).queued.map((q) => [q.step, q.where, q.of, q.place, q.priority, q.raised, q.text, q.raisedText, q.moves]);
+  assert.deepEqual(steps(801), [["fix", "peer", "belton-devbox", 1, "urgent", false, "1st in line on belton-devbox", null, []]]);
+  assert.deepEqual(steps(809), [["perf", "peer", "belton-devbox", 2, "high", true, "2nd in line on belton-devbox", "moved up to high for waiting long", []]]);
+  // At normal on belton-devbox, plans 802's, 803's and 808's steps, with a task that isn't a
+  // plan's between them: the first moves down, the last up or to the top, the one between any way.
+  assert.deepEqual(steps(802)[0].slice(0, 7), ["docs", "peer", "belton-devbox", 3, "normal", false, "3rd in line on belton-devbox"]);
+  assert.deepEqual([802, 803, 808].map((id) => nodeOf(graph, id).queued[0].moves), [["down"], ["up", "down", "top"], ["up", "top"]]);
+  // On an older peer, which starts its queue first in, first out: its place among this agent's
+  // steps there, and no move.
+  assert.deepEqual(steps(806), [["old", "peer", "old-peer", 1, "normal", false, "1st of your steps in line on old-peer", null, []]]);
+  // In the boss's line for #devs: plan 804's moved up to high, alone at it; plans 807's and 814's
+  // at normal; low plan 805's, low as its plan is.
+  assert.deepEqual(steps(804), [["check", "line", "#devs", 1, "high", true, "1st in line for #devs", "moved up to high for waiting long", []]]);
+  assert.deepEqual([807, 814, 805].map((id) => nodeOf(graph, id).queued[0].moves), [["down"], ["up", "top"], []]);
+  assert.deepEqual(steps(805)[0].slice(4, 8), ["low", false, "4th in line for #devs", null]);
+  // A step that doesn't wait for room has no place: running, or waiting for the steps before it.
+  assert.deepEqual(planNodes(graphOf(evening())).flatMap((n) => n.queued), []);
+  // Plans waiting to start: 811 and 812 at normal move any way (which goes first is the agent's
+  // to say), 813 alone at high doesn't, and a plan that started doesn't wait to start.
+  const start = (id) => [nodeOf(graph, id).waitingToStart, nodeOf(graph, id).moves];
+  assert.deepEqual([811, 812, 813, 801].map(start), [[true, ["up", "down", "top"]], [true, ["up", "down", "top"]], [true, []], [false, []]]);
+
+  // The peers: this agent's tasks in each one's queue, next first, each with its place and the
+  // priority it waits at.
+  const queueOf = (name) => graph.peers.find((p) => p.name === name).queue;
+  assert.deepEqual(queueOf("belton-devbox"), { ranked: true, tasks: [
+    { place: 1, plan: 801, step: "fix", task: null, priority: "urgent", text: "plan 801: fix · 1st in line · urgent" },
+    { place: 2, plan: 809, step: "perf", task: null, priority: "high", text: "plan 809: perf · 2nd in line · high" },
+    { place: 3, plan: 802, step: "docs", task: null, priority: "normal", text: "plan 802: docs · 3rd in line" },
+    { place: 4, plan: null, step: null, task: 42, priority: "normal", text: "task #42 · 4th in line" },
+    { place: 5, plan: 803, step: "lint", task: null, priority: "normal", text: "plan 803: lint · 5th in line" },
+    { place: 6, plan: 808, step: "style", task: null, priority: "normal", text: "plan 808: style · 6th in line" },
+  ] });
+  assert.deepEqual(queueOf("old-peer"), { ranked: false, tasks: [
+    { place: 1, plan: 806, step: "old", task: null, priority: "normal", text: "plan 806: old · 1st of yours" },
+  ] });
+  // A peer whose owner doesn't count this agent's priority against other bosses' tasks ranks it as
+  // normal among them, and both cards say so.
+  const lent = queued();
+  lent.peers[0].queue.tasks[0].as_normal = true;
+  const lentGraph = graphOf(lent);
+  assert.equal(lentGraph.peers.find((p) => p.name === "belton-devbox").queue.tasks[0].text,
+    "plan 801: fix · 1st in line · urgent, ranked as normal among other bosses' tasks");
+  assert.deepEqual([nodeOf(lentGraph, 801).queued[0].asNormal, nodeOf(lentGraph, 801).queued[0].text],
+    [true, "1st in line on belton-devbox, which ranks it as normal among other bosses' tasks"]);
+
+  // The view: each plan's card lists its steps that wait for room, and the peers' cards their
+  // queues in order, an older one's saying it starts its queue first in, first out.
+  const { box, card, said } = viewOf(queued());
+  assert.deepEqual([809, 804, 806].map((id) => said(`plan:${id}`, "queued-0")), [
+    "perf: 2nd in line on belton-devbox, moved up to high for waiting long",
+    "check: 1st in line for #devs, moved up to high for waiting long",
+    "old: 1st of your steps in line on old-peer",
+  ]);
+  assert.match(card("plan:809").getAttribute("aria-label"), /\. perf: 2nd in line on belton-devbox, moved up to high for waiting long$/);
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((i) => said("peer:belton-devbox", `queue-${i}`)), queueOf("belton-devbox").tasks.map((q) => q.text));
+  assert.deepEqual([said("peer:old-peer", "queue-note"), said("peer:old-peer", "queue-0")],
+    ["Its queue: first in, first out (an older release)", "plan 806: old · 1st of yours"]);
+  assert.equal(said("peer:belton-devbox", "queue-note"), "");
+  assert.equal(card("peer:old-peer").getAttribute("aria-label"),
+    "Peer old-peer. Runs no plan step. Its free slots aren't known. Its queue: first in, first out (an older release). In its queue: plan 806: old, 1st of yours");
+  assert.ok(box.querySelectorAll(".pg-legend li").some((li) => li.textContent === "Each peer: the plan steps it runs now, its free slots and your steps in its queue, next first"));
+  box.remove();
+
+  // Drawn as the page draws it, the ways each step moves are buttons under its line, before the
+  // plan's own, reading at 760, 1440 and 1920 px as the others do.
+  const opts = { label: "Plans", onOpen() {}, onAction() {}, busy: () => null };
+  for (const width of [760, 1440, 1920]) {
+    const at = new Element("div");
+    at.clientWidth = width;
+    document.body.append(at);
+    const laid = plain(V.show(at, graphOf(queued()), opts));
+    readable(at, laid, width, `the queues at ${width} px`, true);
+    const moves = (id) => laid.cards.find((c) => c.key === `plan:${id}`).acts.filter((a) => a.step != null).map((a) => `${a.step} ${a.action}`);
+    assert.deepEqual([802, 803, 808, 801, 806, 807, 814].map(moves),
+      [["docs down"], ["lint up", "lint down", "lint top"], ["style up", "style top"], [], [], ["build down"], ["wire up", "wire top"]]);
+    const c = laid.cards.find((x) => x.key === "plan:803");
+    const [line, room, own] = ["queued-0", "queued-0-acts", "actions"].map((role) => c.lines.find((l) => l.role === role));
+    assert.ok(room.top >= line.top + line.lineHeight && own.top >= room.top + room.lineHeight, `${width} px: under its line, before the plan's own`);
+    assert.ok(c.acts.filter((a) => a.step).every((a) => a.y >= room.top && a.y + a.h <= room.top + room.lineHeight), `${width} px: in its room`);
+    const lint = at.querySelectorAll(".pv-act").filter((b) => b.getAttribute("data-step") === "lint");
+    assert.deepEqual(lint.map((b) => [b.getAttribute("data-slot"), b.getAttribute("aria-keyshortcuts")]),
+      [["up:lint", "Alt+ArrowUp"], ["down:lint", "Alt+ArrowDown"], ["top:lint", "Alt+Shift+ArrowUp"]]);
+    at.remove();
+  }
+}
+
+async function orderCases() {
+  page();
+  stateIs(queued());
+  const box = await openPlans();
+  const [said, error] = [$("#plans-said"), $("#plans-error")];
+  assert.deepEqual([said.textContent, error.textContent], ["", ""]);
+  // A plan waiting to start with another at its priority moves up, down or to the top, by its
+  // buttons or Alt+Up, Alt+Down and Alt+Shift+Up on its card; one alone at its priority doesn't.
+  assert.deepEqual(actsOf(box, "plan:811"), ["Pause plan", "Start now", "Priority", "Move up", "Move down", "Move to top"]);
+  assert.deepEqual(actsOf(box, "plan:813"), ["Pause plan", "Start now", "Priority"]);
+  const up = actIn(box, "plan:811", "up");
+  assert.deepEqual([...buttonOf(up), up.getAttribute("aria-keyshortcuts"), up.querySelector("title").textContent],
+    ["Move up", "Move up: plan 811", null, "Alt+ArrowUp", "Before the one ahead of it at its priority (Alt+Up)"]);
+  assert.equal(cardIn(box, "plan:811").getAttribute("aria-keyshortcuts"), "Alt+ArrowUp Alt+ArrowDown Alt+Shift+ArrowUp");
+  assert.equal(cardIn(box, "plan:813").getAttribute("aria-keyshortcuts"), null);
+  assert.match(box.querySelector(".pg-help").textContent,
+    /; on a plan waiting to start, Alt\+Up and Alt\+Down move it among the plans waiting at its priority and Alt\+Shift\+Up to the top, and on the buttons of a step that waits for room they move that step; /);
+
+  // Move up sends POST /api/plans/811/order {"to":"up"}. While it runs it says so, the plan's
+  // other moves do nothing, and the focus stays on it; the agent's answer shows over the view.
+  answer = (url) => ({ message: `Plan ${url.split("/")[3]} is 1st of the normal plans waiting to start.` });
+  gate = closedGate();
+  up.focus();
+  await fire(up, "click");
+  await settle();
+  assert.deepEqual(requests, [{ url: "/api/plans/811/order", method: "POST", body: '{"to":"up"}' }]);
+  assert.deepEqual(buttonOf(actIn(box, "plan:811", "up")), ["Moving…", "Moving plan 811…", "true"]);
+  assert.deepEqual(buttonOf(actIn(box, "plan:811", "top")), ["Move to top", "Move to top: plan 811", "true"]);
+  assert.equal(document.activeElement, actIn(box, "plan:811", "up"));
+  await fire(actIn(box, "plan:811", "top"), "click");
+  await fire(cardIn(box, "plan:811"), "keydown", { key: "ArrowDown", altKey: true });
+  await settle();
+  assert.equal(requests.length, 1, "nothing more while it moves");
+  gate.open();
+  gate = null;
+  await settle();
+  assert.deepEqual([said.textContent, said.getAttribute("role"), error.textContent], ["Plan 811 is 1st of the normal plans waiting to start.", "status", ""]);
+  assert.deepEqual(buttonOf(actIn(box, "plan:811", "up")), ["Move up", "Move up: plan 811", null]);
+  assert.equal(document.activeElement, actIn(box, "plan:811", "up"));
+
+  // On its card, Alt+Down moves it down and Alt+Shift+Up to the top, the focus staying there;
+  // Alt+Up on a plan that doesn't move sends nothing, and moves no focus as Up would.
+  const alt = async (key, shiftKey = false) => {
+    const event = await fire(document.activeElement, "keydown", { key, altKey: true, shiftKey });
+    await settle();
+    return event.defaultPrevented;
+  };
+  cardIn(box, "plan:812").focus();
+  assert.ok(await alt("ArrowDown"));
+  assert.ok(await alt("ArrowUp", true));
+  assert.deepEqual(requests.slice(1).map((r) => [r.url, r.body]), [["/api/plans/812/order", '{"to":"down"}'], ["/api/plans/812/order", '{"to":"top"}']]);
+  assert.equal(document.activeElement, cardIn(box, "plan:812"));
+  cardIn(box, "plan:813").focus();
+  assert.ok(await alt("ArrowUp"));
+  assert.equal(requests.length, 3);
+  assert.equal(document.activeElement, cardIn(box, "plan:813"));
+
+  // The agent's refusal shows over the view, in its words, in place of its last answer.
+  answer = () => {
+    throw new Error("plan 811 doesn't move: it is first in line already");
+  };
+  await fire(actIn(box, "plan:811", "top"), "click");
+  await settle();
+  assert.deepEqual([error.textContent, error.getAttribute("role"), said.textContent], ["plan 811 doesn't move: it is first in line already", "alert", ""]);
+
+  // A step that waits for room moves by the buttons under its line, the ways it can.
+  const stepActs = (id, step) => box.querySelectorAll(".pv-act")
+    .filter((b) => b.getAttribute("data-act-of") === `plan:${id}` && b.getAttribute("data-step") === step).map((b) => b.querySelector("text").textContent);
+  assert.deepEqual([[802, "docs"], [803, "lint"], [808, "style"], [801, "fix"], [806, "old"], [807, "build"], [814, "wire"]].map(([id, s]) => stepActs(id, s)),
+    [["Move down"], ["Move up", "Move down", "Move to top"], ["Move up", "Move to top"], [], [], ["Move down"], ["Move up", "Move to top"]]);
+  const lintUp = actIn(box, "plan:803", "up:lint");
+  assert.deepEqual([...buttonOf(lintUp), lintUp.getAttribute("data-step")], ["Move up", "Move up: step lint of plan 803", null, "lint"]);
+  // Enter sends POST /api/plans/803/steps/lint/order {"to":"up"}, saying so while it runs.
+  answer = (url) => ({
+    message: `Step ${url.split("/")[5]} of plan ${url.split("/")[3]} is 1st of your normal steps in belton-devbox's queue, which starts them in that order.`,
+    line: { place: 1, of: "belton-devbox", priority: "normal" },
+  });
+  gate = closedGate();
+  lintUp.focus();
+  await fire(lintUp, "keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(requests.at(-1), { url: "/api/plans/803/steps/lint/order", method: "POST", body: '{"to":"up"}' });
+  assert.deepEqual(buttonOf(actIn(box, "plan:803", "up:lint")), ["Moving…", "Moving step lint of plan 803…", "true"]);
+  assert.deepEqual(buttonOf(actIn(box, "plan:803", "down:lint")), ["Move down", "Move down: step lint of plan 803", "true"]);
+  assert.deepEqual(buttonOf(actIn(box, "plan:811", "up")), ["Move up", "Move up: plan 811", null], "another plan's moves go on");
+  gate.open();
+  gate = null;
+  await settle();
+  assert.deepEqual([said.textContent, error.textContent], ["Step lint of plan 803 is 1st of your normal steps in belton-devbox's queue, which starts them in that order.", ""]);
+  assert.equal(document.activeElement, actIn(box, "plan:803", "up:lint"));
+  // On its buttons, Alt+Down moves it down; on a step in the boss's line, Alt+Shift+Up to the top.
+  assert.ok(await alt("ArrowDown"));
+  assert.deepEqual(requests.at(-1), { url: "/api/plans/803/steps/lint/order", method: "POST", body: '{"to":"down"}' });
+  actIn(box, "plan:814", "up:wire").focus();
+  assert.ok(await alt("ArrowUp", true));
+  assert.deepEqual(requests.at(-1), { url: "/api/plans/814/steps/wire/order", method: "POST", body: '{"to":"top"}' });
+  // Alt+Up on a step that is first sends nothing.
+  const sent = requests.length;
+  actIn(box, "plan:802", "down:docs").focus();
+  assert.ok(await alt("ArrowUp"));
+  assert.equal(requests.length, sent);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  requests.length = 0;
+}
+
+/// queued(), but plan 802's priority is `priority`, as the agent says once it changed.
+function queuedAt(priority) {
+  const s = queued();
+  for (const t of s.tasks.filter((t) => t.plan === 802)) t.plan_run = { ...t.plan_run, priority };
+  return s;
+}
+
+async function priorityMenuCases() {
+  page();
+  stateIs(queued());
+  const box = await openPlans();
+  const dialog = $("#plans-dialog");
+  const said = $("#plans-said");
+  // Priority on a running plan's card: a menu button named for its plan, which says what it does.
+  const button = () => actIn(box, "plan:802", "priority");
+  assert.deepEqual([...buttonOf(button()), ...["aria-haspopup", "aria-expanded"].map((k) => button().getAttribute(k))],
+    ["Priority", "Priority for plan 802", null, "menu", "false"]);
+  assert.equal(button().querySelector("title").textContent,
+    "Change the plan's priority: its work that waits for room starts in that order, and its steps that run go on");
+  // Pressed, its menu opens in the dialog (outside it, the page is inert), the button saying so:
+  // each priority with what it does, the plan's checked and focused.
+  button().focus();
+  await fire(button(), "click");
+  const menu = () => $("#plans-priority-menu");
+  assert.ok(menu()?.popoverOpen && dialog.contains(menu()), "open in the dialog");
+  assert.deepEqual([menu().getAttribute("role"), menu().getAttribute("aria-label"), button().getAttribute("aria-expanded"), button().getAttribute("aria-controls")],
+    ["menu", "Priority for plan 802", "true", "plans-priority-menu"]);
+  const items = () => menu().querySelectorAll("[role=menuitemradio]");
+  const choice = (item) => `${item.getAttribute("aria-checked") === "true" ? "*" : ""}${item.querySelector(".menu-text").children[0].textContent}`;
+  assert.deepEqual(items().map(choice), ["Urgent", "High", "*Normal", "Low"]);
+  assert.deepEqual(items().map((item) => item.querySelector(".menu-hint").textContent), HINTS);
+  assert.equal(document.activeElement, items()[2]);
+  await fire(document.activeElement, "keydown", { key: "ArrowUp" });
+  assert.equal(document.activeElement, items()[1], "the arrow keys move in it");
+  // While it is open, the view isn't drawn again under it; it is once it closes. Escape closes
+  // it, not the dialog, and the focus goes back to Priority.
+  const drawn = box.querySelector(".pv-nodes");
+  sends(queuedAt("low"), 805);
+  assert.equal(box.querySelector(".pv-nodes"), drawn, "not drawn under the open menu");
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(menu() === null && dialog.open, "closed, the dialog open");
+  assert.notEqual(box.querySelector(".pv-nodes"), drawn, "drawn again once it closed");
+  assert.deepEqual([document.activeElement, button().getAttribute("aria-expanded")], [button(), "false"]);
+  // Choosing the plan's own priority sends nothing.
+  await fire(button(), "click");
+  await fire(items()[2], "click");
+  await settle();
+  assert.deepEqual([requests, menu()], [[], null]);
+  assert.equal(document.activeElement, button());
+
+  // Choosing another sends POST /api/plans/802/priority, says Saving… on Priority there and on its
+  // card in Tasks while it runs, and the agent's answer over the view, the focus on Priority.
+  const message = "Plan 802's priority is now urgent (was normal): its work that waits for room starts in that order; its steps that run go on.";
+  answer = () => ({ message, priority: "urgent" });
+  gate = closedGate();
+  await fire(button(), "click");
+  // The click waits for the agent's answer, so it is awaited once the gate opens.
+  const chosen = fire(items()[0], "click");
+  await settle();
+  assert.deepEqual(requests, [{ url: "/api/plans/802/priority", method: "POST", body: '{"priority":"urgent"}' }]);
+  assert.deepEqual(buttonOf(button()), ["Saving…", "Saving priority for plan 802…", "true"]);
+  const inTasks = () => tasksCard(802).querySelector("#plan-priority-802");
+  assert.deepEqual([inTasks().textContent, inTasks().disabled, inTasks().getAttribute("aria-label")], ["Saving…", true, "Saving priority for plan 802"]);
+  assert.equal(document.activeElement, button());
+  await fire(button(), "click");
+  assert.equal(menu(), null, "it opens no menu while it saves");
+  gate.open();
+  gate = null;
+  await chosen;
+  await settle();
+  assert.deepEqual([said.textContent, $("#plans-error").textContent], [message, ""]);
+  assert.deepEqual(buttonOf(button()), ["Priority", "Priority for plan 802", null]);
+  assert.equal(inTasks().textContent, "Priority");
+  assert.equal(document.activeElement, button());
+  // The agent sends the plan at urgent: its card says so on a pill, and its menu checks it.
+  sends(queuedAt("urgent"), 802);
+  assert.equal(cardIn(box, "plan:802").querySelector(".pv-badge").getAttribute("data-priority"), "urgent");
+  await fire(button(), "click");
+  assert.deepEqual(items().map(choice), ["*Urgent", "High", "Normal", "Low"]);
+  // A refusal shows over the view, in the agent's words.
+  answer = () => {
+    throw new Error("plan 802 isn't running here");
+  };
+  await fire(items()[1], "click");
+  await settle();
+  assert.deepEqual([$("#plans-error").textContent, said.textContent], ["plan 802 isn't running here", ""]);
+  assert.equal(document.activeElement, button());
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  requests.length = 0;
 }
 
 const sections = {
   plans: plansCases, arrows: arrowsCases, holds: holdsCases, peers: peersCases,
   cards: cardsCases, labels: labelsCases, flagged: flaggedCases, row: rowCases, places: placesCases, sizes: sizesCases, keys: keysCases,
   open: openCases, pause: pauseCases, start: startCases, live: liveCases, reach: reachCases,
+  priority: priorityCases, queue: queueCases, order: orderCases, menu: priorityMenuCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `say which section to run: ${Object.keys(sections).join(", ")}`);

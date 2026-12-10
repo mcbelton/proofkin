@@ -1145,6 +1145,13 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: its owner changed a plan's priority (#1839).
+    if (e.plan_priority) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.plan_priority_text ?? `Plan ${e.plan}'s priority set to ${e.plan_priority}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

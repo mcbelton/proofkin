@@ -268,6 +268,7 @@ impl Agent {
                 request: request.clone(),
                 progress: None,
                 rejoining: false,
+                queued: false,
             },
         );
         let local = if target == me {
@@ -751,6 +752,7 @@ impl Inner {
                 request: None,
                 progress: None,
                 rejoining: false,
+                queued: false,
             },
         );
         self.add_approval(me, self.name.clone(), task_id, ask, None);

@@ -499,6 +499,37 @@ impl KeepAwake {
     }
 }
 
+/// Whose priority above normal starts their tasks ahead of other bosses' tasks waiting for this
+/// agent's slots (#1839, `proofkin agent limits --honor-priority`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum HonorPriority {
+    /// Only your own bosses': another person's boss's tasks wait as normal among the others',
+    /// its priority ordering only its own tasks.
+    #[default]
+    Own,
+    /// Every boss's.
+    All,
+}
+
+impl HonorPriority {
+    fn is_own(&self) -> bool {
+        *self == Self::Own
+    }
+
+    /// In words, as `proofkin agent limits` says it.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Own => {
+                "your own bosses' priority starts their tasks ahead of others'; another person's boss's tasks wait as normal among them (--honor-priority own)"
+            }
+            Self::All => {
+                "every boss's priority starts its tasks ahead of others' (--honor-priority all)"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AvailabilityChoice {
@@ -601,6 +632,10 @@ pub struct ProfileConfig {
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// How many minutes a plan step waits for room before it moves up one priority (#1839):
+    /// none is two hours ([`crate::plan::priority::DEFAULT_RAISE_AFTER`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_raise_after_minutes: Option<u32>,
     /// Keep work off this machine (`proofkin machine work off`): no squad, `#any` or
     /// fallback step of this boss's plans goes to an agent on the boss's own machine, even
     /// when no member elsewhere can run it; such a step waits and says why.
@@ -715,9 +750,23 @@ pub struct ProfileConfig {
     /// owner's alone. No limits request from a peer reaches them, a controlling boss's included.
     #[serde(default, skip_serializing_if = "crate::housekeeping::Limits::is_empty")]
     pub housekeeping: crate::housekeeping::Limits,
+    /// Whose priority above normal starts their tasks ahead of other bosses' tasks waiting for
+    /// this agent's slots (#1839, `proofkin agent limits --honor-priority`): its owner's own
+    /// bosses' only, unless every boss's. Its owner's alone: no limits request from a peer
+    /// reaches it.
+    #[serde(default, skip_serializing_if = "HonorPriority::is_own")]
+    pub honor_priority: HonorPriority,
 }
 
 impl ProfileConfig {
+    /// How long a plan step waits for room before it moves up one priority (#1839).
+    pub fn plan_raise_after(&self) -> std::time::Duration {
+        self.plan_raise_after_minutes
+            .map_or(crate::plan::priority::DEFAULT_RAISE_AFTER, |minutes| {
+                std::time::Duration::from_secs(u64::from(minutes) * 60)
+            })
+    }
+
     /// How many ready pull requests of a repository the strict merge queue tests together.
     pub fn merge_batch(&self) -> u32 {
         self.plan_merge_queue_batch
@@ -1263,6 +1312,26 @@ impl Profile {
         Ok(profile.config.housekeeping)
     }
 
+    /// Sets whose priority above normal starts their tasks ahead of other bosses' tasks waiting
+    /// for this agent's slots (#1839) to `change`, after going back to the default with
+    /// `reset`, and returns it as it is now. Its owner sets it: no peer's request does.
+    pub fn update_honor_priority(
+        &self,
+        change: Option<HonorPriority>,
+        reset: bool,
+    ) -> Result<HonorPriority> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let base = if reset {
+            HonorPriority::default()
+        } else {
+            profile.config.honor_priority
+        };
+        profile.config.honor_priority = change.unwrap_or(base);
+        profile.write_config()?;
+        Ok(profile.config.honor_priority)
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         use crate::protocol::ControlState;
 
@@ -1471,6 +1540,20 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_checks = mode;
+        profile.write_config()
+    }
+
+    /// How many minutes a plan step waits for room before it moves up one priority (see
+    /// [`ProfileConfig::plan_raise_after_minutes`]): at least one.
+    pub fn set_plan_raise_after(&self, minutes: u32) -> Result<()> {
+        if minutes == 0 {
+            bail!("a step waits at least 1 minute before it moves up one priority");
+        }
+        let default = crate::plan::priority::DEFAULT_RAISE_AFTER.as_secs() / 60;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.plan_raise_after_minutes =
+            (u64::from(minutes) != default).then_some(minutes);
         profile.write_config()
     }
 

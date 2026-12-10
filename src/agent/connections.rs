@@ -497,6 +497,18 @@ impl Inner {
         }
     }
 
+    /// What `peer` says of task `task_id`, which this agent gave it: for the task's
+    /// [`super::Delegation`], and whether it waits in `peer`'s queue (#1839).
+    pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, progress: Progress) {
+        if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
+            && task.peer == peer
+            && let Some(tx) = &task.progress
+        {
+            task.queued = progress.phase == Phase::Queued;
+            let _ = tx.send(progress);
+        }
+    }
+
     /// Reserves a task for one reader, or answers the re-sent request with its latest
     /// progress or result. No reader can replace a running task's cancellation sender.
     fn begin_serving(
@@ -894,6 +906,7 @@ async fn run_connection(
         check_runs: true,
         repo_links: inner.repo_link_profile.is_some(),
         images: inner.executor.is_some(),
+        ranks: true,
         reviews: inner.reviews_for(&peer_id),
         recovery: inner.recovery,
         os: Some(std::env::consts::OS.to_owned()),
@@ -932,6 +945,7 @@ async fn run_connection(
         check_runs,
         repo_links,
         images,
+        ranks,
         reviews,
         recovery,
         os,
@@ -994,6 +1008,8 @@ async fn run_connection(
         check_runs,
         repo_links,
         images,
+        ranks,
+        queue: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
@@ -1182,6 +1198,7 @@ async fn run_connection(
                     task_id,
                     task,
                     origin,
+                    rank,
                 } => {
                     let task = *task;
                     let key = (peer_id, task_id);
@@ -1203,8 +1220,12 @@ async fn run_connection(
                     };
                     let Some(cancel_rx) = inner.begin_serving(conn_id, key, &task, origin.as_ref())
                     else {
+                        // Sent again on a new connection, it waits at the rank its requester
+                        // gives it now (#1839).
+                        inner.rerank(key, rank);
                         continue;
                     };
+                    inner.rank_served(key, rank);
                     let (inner, from) = (inner.clone(), name.clone());
                     let original = task.clone();
                     tokio::spawn(async move {
@@ -1252,6 +1273,7 @@ async fn run_connection(
                             inner.finish_serving(key, original, msg.clone());
                             sent
                         };
+                        inner.forget_rank(&key);
                         if !sent {
                             inner.deliver(peer_id, msg).await;
                         }
@@ -1318,6 +1340,8 @@ async fn run_connection(
                         task.stop(TaskStop::Requested);
                     }
                 }
+                // Its requester changed where its task waits in the queue (#1839).
+                Message::TaskRank { task_id, rank } => inner.rerank((peer_id, task_id), rank),
                 Message::PullRetry { task_id } => {
                     if let Some((_, signal, _)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
@@ -1426,12 +1450,7 @@ async fn run_connection(
                     );
                 }
                 Message::TaskProgress { task_id, progress } => {
-                    if let Some(task) = inner.pending.lock().unwrap().get(&task_id)
-                        && task.peer == peer_id
-                        && let Some(tx) = &task.progress
-                    {
-                        let _ = tx.send(progress);
-                    }
+                    inner.progress_from(peer_id, task_id, progress);
                 }
                 Message::LeadCall {
                     task_id,
@@ -1458,6 +1477,7 @@ async fn run_connection(
                     machine_withheld,
                     folders,
                     housekeeping,
+                    queue,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -1467,7 +1487,10 @@ async fn run_connection(
                             handle.folders = folders;
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
-                        let reported = handle.housekeeping != housekeeping;
+                        // Where this agent's tasks wait in its queue (#1839).
+                        let reordered = handle.queue != queue;
+                        handle.queue = queue;
+                        let reported = reordered || handle.housekeeping != housekeeping;
                         handle.housekeeping = housekeeping;
                         let load = Some(PeerLoad {
                             running,
@@ -1697,13 +1720,25 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use iroh::SecretKey;
 
     use crate::agent::tests::local_peer;
     use crate::agent::{Agent, HOUR, RECENT_RESULTS, STEP_RETENTION};
     use crate::llm::Provider;
+
+    /// Peer `peer` connected to `agent` as `conn_id`, a peer from before ranks (#1839) that
+    /// serves Copilot tasks: what `agent` sends it.
+    pub(in crate::agent) fn connected_peer(
+        agent: &Agent,
+        peer: EndpointId,
+        conn_id: u64,
+    ) -> mpsc::UnboundedReceiver<Message> {
+        let (registered, sent) = register_task_peer(agent, peer, conn_id);
+        assert!(matches!(registered, Registration::New));
+        sent
+    }
 
     fn register_task_peer(
         agent: &Agent,
@@ -1747,6 +1782,8 @@ mod tests {
                 check_runs: false,
                 repo_links: false,
                 images: false,
+                ranks: false,
+                queue: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,
                 tx,

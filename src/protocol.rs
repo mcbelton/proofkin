@@ -86,6 +86,12 @@ pub enum Message {
         /// its `task_request` ([`LlmTask::images`]); older peers don't, and aren't sent any.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         images: bool,
+        /// The sender starts the tasks waiting for its slots by their [`Rank`] (#1839), takes
+        /// `task_rank`, and its load tells the receiver where the receiver's tasks are in its
+        /// queue. Older peers start their queue first in, first out, and aren't sent
+        /// `task_rank`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ranks: bool,
         /// The repositories whose pull requests the sender reviews for the receiver, as
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +128,10 @@ pub enum Message {
         /// worker can tell whose work it is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
+        /// Where it comes in the worker's queue for a slot (#1839). Older peers ignore it, and
+        /// a request without it is normal.
+        #[serde(default, skip_serializing_if = "Rank::is_unset")]
+        rank: Rank,
     },
     TaskResult {
         task_id: u64,
@@ -198,6 +208,10 @@ pub enum Message {
         /// when its machine's readings are withheld. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         housekeeping: Option<crate::housekeeping::Report>,
+        /// The receiver's tasks waiting for one of its slots, in the order they start, each
+        /// with its place in its whole queue (#1839). Older agents omit it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queue: Vec<QueuedTask>,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -229,6 +243,15 @@ pub enum Message {
     /// The requester no longer wants the result of `task_id`; the worker stops it.
     TaskCancel {
         task_id: u64,
+    },
+    /// The requester's new rank for its task `task_id` (#1839): its plan's priority changed,
+    /// its owner moved it in line by hand, or it moved up for waiting past the limit. The
+    /// worker puts the tasks waiting for its slots in the new order. Sent only to peers whose
+    /// hello says `ranks`; older peers keep their queue first in, first out.
+    TaskRank {
+        task_id: u64,
+        #[serde(default)]
+        rank: Rank,
     },
     /// Ask this pull request step to try its conflict update again.
     PullRetry {
@@ -1413,6 +1436,61 @@ impl Origin {
     }
 }
 
+/// Where a task comes in its worker's queue for a slot (#1839). The worker starts the higher
+/// priority first, then by arrival; among one requester's tasks of a priority that have a place,
+/// in the order of their places, in the turns they hold among the others' tasks: one
+/// requester's order never puts its task ahead of another's. A priority above normal counts
+/// against other requesters' tasks only for the worker owner's own requesters (#1325), unless
+/// its owner lets every requester's count: another's task waits as normal among them, its
+/// priority ordering only its requester's tasks. A task without a rank (from an older
+/// requester, or not a plan's step) is normal, with no place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rank {
+    /// Its plan's priority, one up for a step that waited past its requester's limit. One this
+    /// release doesn't know reads as normal.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::plan::Priority::is_normal",
+        deserialize_with = "known_priority"
+    )]
+    pub priority: crate::plan::Priority,
+    /// Its place in its requester's order: as its owner set it by hand, else when the step
+    /// began to wait (Unix milliseconds of the requester's clock). Only the same requester's
+    /// places compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<i64>,
+}
+
+impl Rank {
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A priority as a peer sends it: one this release doesn't know, from a newer peer, is normal.
+fn known_priority<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::plan::Priority, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value
+        .as_str()
+        .and_then(crate::plan::Priority::parse)
+        .unwrap_or_default())
+}
+
+/// One of the receiver's tasks waiting for a slot of the sender (see [`Message::Load`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTask {
+    pub task_id: u64,
+    /// Its place in the sender's whole queue, the others' tasks counted: 1 starts next.
+    pub place: u32,
+    /// The sender ranks it as normal among other requesters' tasks, though its priority is
+    /// higher: the receiver isn't its owner's own (#1325), so that priority orders only the
+    /// receiver's tasks there (#1839). Older agents omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_normal: bool,
+}
+
 /// What a delegated task is doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1904,6 +1982,7 @@ mod tests {
             task_id: 7,
             task: Box::new(LlmTask::new(Provider::Codex, "fix it")),
             origin: None,
+            rank: Rank::default(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(
@@ -1932,6 +2011,7 @@ mod tests {
             task_id: 9,
             task: Box::new(task.clone()),
             origin: None,
+            rank: Rank::default(),
         };
         let (mut writer, reader) = tokio::io::duplex(1 << 16);
         let sent = tokio::spawn(async move { write_message(&mut writer, &msg).await });
@@ -2484,6 +2564,7 @@ mod tests {
                 machine_withheld: false,
                 folders: None,
                 housekeeping: None,
+                queue: Vec::new(),
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2506,6 +2587,7 @@ mod tests {
             machine_withheld: false,
             folders: None,
             housekeeping: None,
+            queue: Vec::new(),
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(
@@ -2695,6 +2777,7 @@ mod tests {
             check_runs: true,
             repo_links: true,
             images: true,
+            ranks: true,
             reviews: Vec::new(),
             recovery: None,
             os: Some("linux".into()),
@@ -2718,6 +2801,7 @@ mod tests {
             .replace(r#","check_runs":true"#, "")
             .replace(r#","repo_links":true"#, "")
             .replace(r#","images":true"#, "")
+            .replace(r#","ranks":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
@@ -2737,6 +2821,7 @@ mod tests {
             check_runs,
             repo_links,
             images,
+            ranks,
             version,
             os,
             ..
@@ -2757,6 +2842,7 @@ mod tests {
                 && !check_runs
                 && !repo_links
                 && !images
+                && !ranks
                 && version.is_none()
                 && os.is_none()
         );

@@ -299,6 +299,7 @@ struct PlanLaunch {
     cancellation: RunCancellation,
     pauses: crate::plan::RunPauses,
     moves: crate::plan::RunMoves,
+    order: crate::plan::RunOrder,
     saved: watch::Sender<Option<Result<PlanEnd, String>>>,
     start: PlanStart,
 }
@@ -327,6 +328,13 @@ pub(super) fn spawn_plan(
     let pauses = crate::plan::RunPauses::new(progress.paused.clone());
     // And its steps stay where they were moved (#1050).
     let moves = crate::plan::RunMoves::new(progress.moves.clone());
+    // And its priority and order as its owner set them, and its steps' places in line (#1839).
+    let order = crate::plan::RunOrder::new(
+        Some(progress.plan),
+        plan.priority(),
+        progress.started.saturating_mul(1000),
+        progress.order.clone(),
+    );
     let repo = {
         let squads = shared.squads.lock().unwrap().clone();
         crate::plan::work_repo(&plan, &shared.agent.peers(), &squads)
@@ -363,6 +371,7 @@ pub(super) fn spawn_plan(
             written: Arc::new(plan.clone()),
             waits_for: plan_waits_for(&plan.waits),
             wait_repo,
+            order: order.clone(),
         },
     );
     {
@@ -390,6 +399,7 @@ pub(super) fn spawn_plan(
             cancellation,
             pauses,
             moves,
+            order,
             saved,
             start,
         },
@@ -702,10 +712,13 @@ pub(super) async fn plan_overlaps(
 /// steps' folders say `wait: overlapping`, it waits for the plans running here that started
 /// before it and the open pull requests that change the same files (see
 /// [`crate::plan::conventions::Linked::overlap_waits`]), as for its `wait:` lines: its card
-/// says what it waits for, and **Start without waiting** starts it anyway. With nothing to
-/// wait for, it has started, and holds the plans that reach their start after it. The checks
-/// run one at a time, holding [`Shared::starting`]: two checked at once would each see the
-/// other as not started, and both would start. `repo` is the plans' tracker repository.
+/// says what it waits for, and **Start without waiting** starts it anyway. Plans that reach their
+/// start at once start by priority, then the order their owner set by hand, then the one started
+/// first (#1839): it waits as well for those of them ahead of it (see [`plans_ahead`]), which
+/// start first. With nothing to wait for, it has started, and holds the plans that reach their
+/// start after it. The checks run one at a time, holding [`Shared::starting`]: two checked at
+/// once would each see the other as not started, and both would start. `repo` is the plans'
+/// tracker repository.
 pub(super) async fn check_start(
     shared: &Shared,
     plan_id: u64,
@@ -734,7 +747,14 @@ pub(super) async fn check_start(
     let (mut found, mut added) = (Vec::new(), Vec::new());
     if checked {
         linked.running = running_plans(shared);
-        linked.unstarted = starting.clone();
+        // The plans that reach their start now too and start before it go first (#1839): it
+        // waits for those that change the same files, as for those that started before it.
+        let ahead = plans_ahead(shared, plan_id, &starting, &linked.running);
+        linked.unstarted = starting
+            .iter()
+            .filter(|n| !ahead.contains(n))
+            .copied()
+            .collect();
         let waiting: BTreeMap<u64, Vec<u64>> = shared
             .plans
             .lock()
@@ -775,6 +795,46 @@ pub(super) async fn check_start(
             names.join(" and ")
         ),
     );
+}
+
+/// The plans of `starting`, those that haven't started, that start before plan `plan_id` and
+/// reach their start now too (#1839): ahead of it by priority, then the order their owner set by
+/// hand, then the one started first; not paused, and waiting for nothing but plans that are
+/// done, as `running` (the plans running here) and the saved runs say.
+fn plans_ahead(
+    shared: &Shared,
+    plan_id: u64,
+    starting: &BTreeSet<u64>,
+    running: &[crate::plan::waits::Running],
+) -> BTreeSet<u64> {
+    let waiting: Vec<(u64, PlanControl)> = {
+        let plans = shared.plans.lock().unwrap();
+        starting
+            .iter()
+            .filter_map(|n| Some((*n, plans.get(n)?.clone())))
+            .collect()
+    };
+    let Some((_, me)) = waiting.iter().find(|(n, _)| *n == plan_id) else {
+        return BTreeSet::new();
+    };
+    let runs_dir = shared.info.profile.runs_dir();
+    let done = |n: u64| {
+        let status = crate::plan::waits::plan_status(&runs_dir, running, &shared.ending, n, None);
+        matches!(status, crate::plan::waits::Status::Met)
+    };
+    waiting
+        .iter()
+        .filter(|(n, control)| {
+            *n != plan_id
+                && control.order.starts_before(&me.order)
+                && !control.pauses.plan_paused()
+                && control.pauses.waits().iter().all(|on| match on.wait {
+                    crate::plan::Wait::Plan(waited) => done(waited),
+                    crate::plan::Wait::Issue(_) => false,
+                })
+        })
+        .map(|(n, _)| *n)
+        .collect()
 }
 
 /// The open pull requests of `slug` on `host`, if the profile is signed in there; none when
@@ -821,6 +881,7 @@ async fn run_plan_here(
         cancellation,
         pauses,
         moves,
+        order,
         saved,
         start,
     } = launch;
@@ -1007,6 +1068,19 @@ async fn run_plan_here(
             }
         });
     }
+    // Its priority, its place among the plans waiting to start and its steps' waits in line are
+    // kept with the run (#1839), and its cards show its priority.
+    {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        order.set_keep(move |now: &crate::plan::Order| {
+            let mut kept = kept.lock().unwrap();
+            if kept.order != *now {
+                kept.order = now.clone();
+                kept.save(&dir);
+            }
+        });
+        plan_priority::show_priority(&shared, &step_ids, order.priority());
+    }
     // What it waits for holds it until met (#1094); the plans and open pull requests that
     // touch its files show on its card as it starts.
     let wait_repo = crate::tracker::plans_repository(&profile, &plan)
@@ -1113,6 +1187,9 @@ async fn run_plan_here(
                 .map(|(step, id)| (step.clone(), id.to_string()))
                 .collect(),
         ),
+        // Its steps wait for room in the boss's line, with the other plans' (#1839).
+        line: shared.line.clone(),
+        order: order.clone(),
     };
     let agent = shared.agent.clone();
     // Steps sent since the run (re)started: one its owner stops waits again, and isn't
@@ -1225,6 +1302,7 @@ async fn run_plan_here(
     }
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
+    order.set_keep(|_| {});
     // Nor issues to keep for a restart: its record has them once it is saved, and its
     // tracking may end after the file kept for a restart is gone.
     if let Some(t) = &tracking {
@@ -1625,6 +1703,7 @@ mod tests {
                 written: Arc::new(written.clone()),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let ending = leave_running(&s, ended).expect("the plan was running");

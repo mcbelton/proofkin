@@ -92,14 +92,16 @@ skills with them, and the step's folder must offer its MCP servers.")]
     /// and the tasks that may wait for a slot; and how far a boss it grants control may
     /// set each. And how long it keeps what its tasks leave (the model's session logs, ended
     /// tasks' branches, idle worktrees' build caches) and how large it lets a worktree's build
-    /// caches grow, which only you set. A running agent applies them within a second, and
-    /// those of what it keeps at its next cleanup (hourly, and when one of its tasks ends).
+    /// caches grow, and whose plans' priority starts their tasks ahead of other bosses', which
+    /// only you set. A running agent applies them within a second, and those of what it keeps
+    /// at its next cleanup (hourly, and when one of its tasks ends).
     #[command(after_help = "\
 examples:
   proofkin agent limits --profile boss
   proofkin agent limits --memory-floor 4GiB --disk-floor 20GiB --cpu-ceiling 85 --machine-tasks 3 --profile boss
   proofkin agent limits --tasks 3 --queue 10 --tasks-max 4 --queue-max 30 --profile worker
   proofkin agent limits --keep-session-logs 3 --keep-task-branches 30 --cache-cap 60GiB --profile worker
+  proofkin agent limits --honor-priority all --profile worker
   proofkin agent limits --reset-boss --profile worker
   proofkin agent limits --reset --profile boss")]
     Limits {
@@ -300,6 +302,9 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
             if !keep.is_empty() || limits.reset {
                 profile.update_housekeeping(&keep, limits.reset)?;
             }
+            if limits.honor_priority.is_some() || limits.reset {
+                profile.update_honor_priority(limits.honor_priority, limits.reset)?;
+            }
             if ranges.reset_boss && profile.reset_boss_limits()? {
                 println!("Undid the controlling boss's changes: your own limits are in effect.");
             }
@@ -328,6 +333,7 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
                 );
             }
             println!("  housekeeping: {}", config.housekeeping.summary());
+            println!("  priority: {}", config.honor_priority.summary());
         }
     }
     Ok(())

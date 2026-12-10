@@ -32,6 +32,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             task_id,
             task: _,
             origin: _,
+            rank: _,
         }
         | Message::ApprovalRequest {
             task_id,
@@ -112,6 +113,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             machine_withheld: _,
             folders: _,
             housekeeping: _,
+            queue: _,
         }
         | Message::Goodbye => true,
         _ => false,
@@ -1189,6 +1191,7 @@ impl Inner {
                     origin,
                     task_id: _,
                     task: _,
+                    rank: _,
                 }) => origin.as_ref().and_then(|o| o.describe()),
                 Some(Message::ApprovalRequest {
                     title,

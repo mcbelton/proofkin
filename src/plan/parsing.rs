@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::priority::parse_line as parse_priority;
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
     ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_LABEL_CHARS,
@@ -104,6 +105,7 @@ impl Plan {
         let mut about = None;
         let mut checks = None;
         let mut waits = Vec::new();
+        let mut priority = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut n = 0;
@@ -216,6 +218,12 @@ impl Plan {
                 }
             } else if let Some(rest) = line.strip_prefix("wait:") {
                 waits::parse_line(rest, &mut waits)
+            } else if let Some(rest) = line.strip_prefix("priority:") {
+                if priority.is_some() {
+                    Err(anyhow!("priority: is given twice; a plan has one"))
+                } else {
+                    parse_priority(rest).map(|p| priority = Some(p))
+                }
             } else if let Some(rest) = line.strip_prefix("about:") {
                 let (continuation, next) = continuation_after(&lines, at);
                 n = next;
@@ -253,6 +261,7 @@ impl Plan {
             about,
             checks,
             waits,
+            priority,
         };
         (plan.validate().map(|()| plan), untracked)
     }
@@ -638,6 +647,12 @@ before the claims and steps: `bug` (something that works wrong), `feature` (some
 `enhancement` (something that works, made better), `docs` (documentation only) or `task` \
 (work that isn't a change to a repository, such as a document, research, a \
 decision or an event). The issues a tracked run makes get its type and label.
+- `priority: urgent|high|normal|low`: how much the plan's work matters, at most one, before \
+the claims and steps; without it, `normal`. Where its work waits for room (a squad member, a \
+peer's free slot, or plans that change the same files that become ready at once), the boss \
+starts the higher priority first, then the order its owner set by hand, then the earliest. \
+Write it only when the goal or the issue says how much the work matters: `urgent` for urgent \
+work or a hotfix, `high` for work that goes before other work, `low` for work that can wait.
 - `about: summary`: the plan's description in Markdown, at most one, before the claims and \
 steps. Lines indented under it continue it, kept as written; at most 6,000 characters in \
 all. Its first line is its summary: the title of the run's new issue unless `track:` names \
@@ -2905,10 +2920,15 @@ p after a pr @bob:app {option}"
         // And the values and limits the parser takes.
         let sources: Vec<&str> = WORKIQ_SOURCES.iter().map(|(name, _)| *name).collect();
         let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
+        let priorities: Vec<&str> = crate::plan::Priority::ALL
+            .iter()
+            .map(|p| p.name())
+            .collect();
         let mut parts = vec![
             "`// comment`".to_owned(),
             "`track: off`".to_owned(),
             format!("`kind: {}`", kinds.join("|")),
+            format!("`priority: {}`", priorities.join("|")),
             "Lines indented under it continue it".to_owned(),
             "at most 6,000 characters".to_owned(),
             "`@me`".to_owned(),

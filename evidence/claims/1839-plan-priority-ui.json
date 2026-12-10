@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "UI-PLAN-PRIORITY-CARD-1839",
+      "area": "ui",
+      "claim": "A plan's card in Tasks shows its priority beside its title while the plan runs or waits (issue #1839): urgent and high on a badge (danger, warn), normal and low in muted words, each saying what it does in its tooltip; none once it ended, nor on a team run this agent leads. Among its buttons, after Pause plan, Priority is a menu of the four priorities with the plan's checked, each with what it does. Choosing its own sends nothing; another sends POST /api/plans/{id}/priority {priority}, the menu saying Saving… (disabled) while it does, the agent's answer in a toast and a refusal under the card's head in the agent's words until it is tried again, the focus back on Priority. The list isn't drawn again under the open menu, only once it closes. The page reads the priority from the steps' plan_run, a priority it doesn't know as normal.",
+      "tests": [
+        "ui::the_page_reads_a_plans_priority_and_where_its_steps_wait_for_room",
+        "ui::a_plans_card_in_tasks_shows_its_priority_and_its_priority_menu_changes_it"
+      ]
+    },
+    {
+      "id": "UI-PLAN-PRIORITY-PLACE-1839",
+      "area": "ui",
+      "claim": "A plan step that waits for room says where and its place on its card in Tasks (issue #1839): in the boss's line for its squad or peer, from its card's line (\"1st in line for #devs\"), else queued at a peer for a slot, from that peer's queue (\"3rd in line on belton-devbox\"; on an older peer, which starts its queue first in, first out, \"1st of your steps in line on old-peer\"); and that it moved up a priority for waiting past the limit (\"· moved up to high for waiting long\"). Nothing once it runs. A peer's name never wraps at its hyphen.",
+      "tests": [
+        "ui::the_page_reads_a_plans_priority_and_where_its_steps_wait_for_room",
+        "ui::a_queued_steps_card_in_tasks_shows_its_place_and_that_it_moved_up_for_waiting_long"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-PRIORITY-1839",
+      "area": "ui",
+      "claim": "Each plan's card in the Plans view says its priority under its status while the plan hasn't ended (issue #1839), and its name says it too: urgent and high on a pill of their color behind their words, in the badges' colors (the system's in forced colors), normal and low in the lines' muted words; the legend says what the pill is. Priority on its card opens a menu in the Plans view's dialog under it, the plan's priority checked and focused, each saying what it does; the arrow keys move in it, the view isn't drawn again under it, and Escape closes it, not the dialog, the focus back on Priority. Another priority sends POST /api/plans/{id}/priority, saying Saving… there and on the plan's card in Tasks while it runs, the agent's answer or its refusal over the view in its words.",
+      "tests": [
+        "ui::the_plans_view_shows_each_plans_priority_with_a_badge_for_urgent_and_high",
+        "ui::priority_on_a_plans_card_in_the_plans_view_is_a_menu_that_changes_it"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-QUEUE-1839",
+      "area": "ui",
+      "claim": "In the Plans view (issue #1839) each plan's card lists its steps that wait for room with their place and whether they moved up for waiting long (\"perf: 2nd in line on belton-devbox, moved up to high for waiting long\"), and each peer's card lists this agent's tasks in its queue in order, each with its place and its priority when not normal (\"plan 801: fix · 1st in line · urgent\", a task that isn't a plan's as \"task #42\"), an older peer's under a line saying it starts its queue first in, first out. The cards' names say them too.",
+      "tests": [
+        "ui::the_plans_views_peer_cards_list_their_queue_and_queued_steps_show_their_place_in_line"
+      ]
+    },
+    {
+      "id": "UI-PLANS-VIEW-ORDER-1839",
+      "area": "ui",
+      "claim": "In the Plans view (issue #1839) a plan waiting to start with another at its priority moves up, down or to the top by Move up, Move down and Move to top on its card, or Alt+Up, Alt+Down and Alt+Shift+Up on it (POST /api/plans/{id}/order {to}); a step that waits for room moves the ways it can within its priority by the buttons under its line, or those keys on them (POST /api/plans/{id}/steps/{step}/order {to}): the first of those waiting where it does at its priority doesn't move up or to the top, the last doesn't move down, and one alone there or on an older peer doesn't move. While a move runs, its button says Moving… and the other moves of that plan or step do nothing; the focus stays where it was, and the agent's answer, or its refusal in its words, shows over the view. Alt+Up on something that doesn't move sends nothing and moves no focus. Drawn as the page draws it, the buttons read at 760, 1440 and 1920 px as the others do.",
+      "tests": [
+        "ui::waiting_plans_and_queued_steps_move_within_their_priority_by_buttons_and_keys",
+        "ui::the_plans_views_peer_cards_list_their_queue_and_queued_steps_show_their_place_in_line"
+      ]
+    }
+  ]
+}

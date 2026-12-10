@@ -1419,6 +1419,7 @@ mod tests {
                 written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let mut build = task(76, "running", Some(5));
@@ -1585,6 +1586,7 @@ mod tests {
                 written: Arc::new(plan.clone()),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let views = ids.map(|(step, id)| {
@@ -1828,6 +1830,7 @@ mod tests {
                 written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let tasks = ids.map(|(step, id)| {
@@ -1943,6 +1946,7 @@ mod tests {
                 written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let url = "https://github.com/acme/app/pull/1115";
@@ -2057,6 +2061,7 @@ mod tests {
                 written: Arc::new(plan),
                 waits_for: Vec::new(),
                 wait_repo: None,
+                order: Default::default(),
             },
         );
         let url = "https://github.com/acme/app/pull/1126";

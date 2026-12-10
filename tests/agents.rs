@@ -13460,7 +13460,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::PeerAccount(_)
             | AuditRecord::KnowledgeShare(_)
             | AuditRecord::Conversation(_)
-            | AuditRecord::ChatAction(_) => None,
+            | AuditRecord::ChatAction(_)
+            | AuditRecord::PlanPriority(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);
@@ -15718,6 +15719,86 @@ async fn a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slo
     );
     // The two tasks that held the slots, and the one its timeout cancelled.
     wait_stopped(&stopped, 3).await;
+}
+
+/// Issue #1839: plans 1 and 2, both normal, each send a step to the worker while both its slots
+/// are busy, plan 1's first: it waits first in the worker's queue. Raising plan 2's priority
+/// tells the worker, which puts plan 2's step first: the boss sees it first in the worker's
+/// queue, and once a slot frees up it starts, while plan 1's waits on, first in line now. The
+/// worker's owner doesn't count the boss as its own: it says it ranks plan 2's step as normal
+/// among other bosses' tasks, while among the boss's own the step still goes first.
+#[tokio::test]
+async fn raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer() {
+    use proofkin::plan::{Line, Order, Priority, RunOrder};
+
+    let worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let (boss, workers) = boss_with(vec![worker]).await;
+    let worker = workers[0].id();
+    let hang = || LlmTask::new(Provider::Copilot, "hang");
+    let mut busy: Vec<_> = (0..2)
+        .map(|_| boss.send_task(worker, hang(), None).unwrap())
+        .collect();
+    wait_until(|| boss.peers()[0].load.is_some_and(|l| l.running == 2)).await;
+
+    let line = Line::default();
+    let start = |id: u64, text: &str| {
+        let order = RunOrder::new(Some(id), Priority::Normal, 0, Order::default());
+        let ctx = RunContext {
+            line: line.clone(),
+            order: order.clone(),
+            ..RunContext::default()
+        };
+        let (boss, plan) = (boss.clone(), Plan::parse(text).unwrap());
+        let run = tokio::spawn(async move {
+            run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}).await
+        });
+        (order, run)
+    };
+    let waiting = || {
+        let queue = boss.queue_at(&worker).unwrap();
+        assert!(queue.ranked, "the worker starts its queue by rank");
+        queue
+            .tasks
+            .iter()
+            .map(|task| {
+                let step = task.origin.as_ref().and_then(|o| o.step.clone());
+                (
+                    step.unwrap(),
+                    task.place,
+                    task.rank.priority,
+                    task.as_normal,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // Their models never end: each holds a slot once it starts.
+    let (_one, first) = start(1, "fix @worker hang");
+    wait_until(|| waiting().len() == 1).await;
+    let (two, second) = start(2, "edit @worker hang");
+    let normal = [
+        ("fix".to_owned(), 1, Priority::Normal, false),
+        ("edit".to_owned(), 2, Priority::Normal, false),
+    ];
+    wait_until(|| waiting() == normal).await;
+
+    assert_eq!(two.set_priority(Priority::High), Some(Priority::Normal));
+    let raised = [
+        ("edit".to_owned(), 1, Priority::High, true),
+        ("fix".to_owned(), 2, Priority::Normal, false),
+    ];
+    wait_until(|| waiting() == raised).await;
+
+    // A slot frees up: plan 2's step starts, and plan 1's waits on, first in line now.
+    drop(busy.pop());
+    let left = [("fix".to_owned(), 1, Priority::Normal, false)];
+    wait_until(|| waiting() == left).await;
+    assert!(
+        boss.peers()[0]
+            .load
+            .is_some_and(|l| l.running == 2 && l.queued == 1)
+    );
+    first.abort();
+    second.abort();
 }
 
 /// A team step hands work down a level: the lead's agent runs its team plan on its

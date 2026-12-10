@@ -11,7 +11,7 @@ const planText = (() => {
   // What the plan parser (src/plan.rs) takes: its header lines (`key: value`), the kinds a
   // step can be, and the step names it refuses. Its test the_plan_editor_knows_every_header_
   // option_and_step_kind_the_parser_takes checks these and OPTION_KEYS against the parser.
-  const HEADERS = ["claim", "tracker", "track", "project", "retro", "resume", "delegate", "checks", "model", "effort", "context", "kind", "about", "wait"];
+  const HEADERS = ["claim", "tracker", "track", "project", "retro", "resume", "delegate", "checks", "model", "effort", "context", "kind", "about", "wait", "priority"];
   const STEP_KINDS = ["approve", "team", "pr", ...AVAILABILITY];
   const RESERVED = [...AVAILABILITY, "now"];
   // What kind of work a plan is (kind:, src/plan.rs Kind): the label and the issue type
@@ -64,6 +64,7 @@ const planText = (() => {
       kind: "what kind of work the plan is: bug, feature, enhancement, docs or task",
       about: "the plan's description in Markdown: its first line is its summary",
       wait: "holds the plan until an issue (#N) closes as completed or a plan (plan N) is done",
+      priority: "how much the plan's work matters: urgent, high, normal (without it) or low",
     },
     options: {
       verify: "checks run after the step as signed proof of its work",
@@ -567,7 +568,7 @@ const planText = (() => {
   /// and steps, with their comments. Lenient, like the palette: a half-written line is
   /// a step with parts missing.
   function parsePlan(text) {
-    const plan = { notes: [], track: null, projectLines: [], trackerLines: [], retroLines: [], resumeLines: [], delegateLines: [], checksLines: [], waitLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
+    const plan = { notes: [], track: null, projectLines: [], trackerLines: [], retroLines: [], resumeLines: [], delegateLines: [], checksLines: [], waitLines: [], priorityLines: [], modelLines: [], kindLines: [], aboutLines: [], claims: [], steps: [] };
     let comments = [];
     const all = linesOf(text);
     for (const [index, { line, kind: lineKind }] of all.entries()) {
@@ -579,7 +580,7 @@ const planText = (() => {
         comments.push(t.replace(/^\/\/ ?/, ""));
         continue;
       }
-      if (["project", "tracker", "track", "retro", "resume", "delegate", "checks", "wait", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
+      if (["project", "tracker", "track", "retro", "resume", "delegate", "checks", "wait", "priority", "kind", "about"].includes(kind) || MODEL_HEADERS.includes(kind)) {
         if (kind === "track") plan.track = t.slice("track:".length).trim();
         // Keep invalid lines, too, so unrelated Builder changes don't silently fix them.
         else if (kind === "project") plan.projectLines.push(t);
@@ -589,6 +590,7 @@ const planText = (() => {
         else if (kind === "delegate") plan.delegateLines.push(t);
         else if (kind === "checks") plan.checksLines.push(t);
         else if (kind === "wait") plan.waitLines.push(t);
+        else if (kind === "priority") plan.priorityLines.push(t);
         else if (kind === "kind") plan.kindLines.push(t);
         else if (kind === "about") plan.aboutLines.push(t, ...indented(continuedOf(all, index)));
         else plan.modelLines.push(t);
@@ -635,6 +637,7 @@ const planText = (() => {
     for (const line of plan.delegateLines ?? []) add(line);
     for (const line of plan.checksLines ?? []) add(line);
     for (const line of plan.waitLines ?? []) add(line);
+    for (const line of plan.priorityLines ?? []) add(line);
     for (const key of MODEL_HEADERS) {
       for (const line of plan.modelLines ?? []) if (line.startsWith(`${key}:`)) add(line);
     }

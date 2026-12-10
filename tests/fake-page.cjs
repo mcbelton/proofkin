@@ -251,6 +251,28 @@ class Element extends Node {
     this.removeAttribute("open");
     this.dispatchEvent(newEvent("close"));
   }
+  // The Popover API (ui/menu.js's menus): shown and hidden with their beforetoggle and toggle
+  // events, matching :popover-open while shown. A test opens a menu with showPopover(), as its
+  // button's popovertarget does in the browser; hidden, the focus goes back to what had it as it
+  // showed, when it was in the menu, as the browser's does.
+  showPopover() {
+    if (this.popoverOpen) return;
+    this.dispatchEvent(Object.assign(newEvent("beforetoggle"), { oldState: "closed", newState: "open" }));
+    this.popoverOpen = true;
+    this.focusedBefore = document.activeElement;
+    this.dispatchEvent(Object.assign(newEvent("toggle"), { oldState: "closed", newState: "open" }));
+  }
+  hidePopover() {
+    if (!this.popoverOpen) return;
+    this.dispatchEvent(Object.assign(newEvent("beforetoggle"), { oldState: "open", newState: "closed" }));
+    this.popoverOpen = false;
+    if (this.contains(document.activeElement)) this.focusedBefore?.focus();
+    this.dispatchEvent(Object.assign(newEvent("toggle"), { oldState: "open", newState: "closed" }));
+  }
+  // Nothing is laid out: every box is empty, at the page's corner.
+  getBoundingClientRect() {
+    return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
 }
 for (const k of ["hidden", "disabled", "open"]) {
   Object.defineProperty(Element.prototype, k, {
@@ -265,7 +287,7 @@ for (const k of ["hidden", "disabled", "open"]) {
 }
 
 // Selectors: lists of compounds (tag, #id, .class, [attr], [attr=v], [attr="v"], [attr^=v],
-// :checked, :not(...)) joined by descendant combinators.
+// :checked, :popover-open, :not(...)) joined by descendant combinators.
 function splitTop(s, comma) {
   const parts = [];
   let depth = 0;
@@ -292,7 +314,7 @@ function splitTop(s, comma) {
 }
 
 function parseCompound(s) {
-  const c = { tag: null, id: null, classes: [], attrs: [], checked: false, not: [] };
+  const c = { tag: null, id: null, classes: [], attrs: [], checked: false, popoverOpen: false, not: [] };
   let i = s.startsWith("*") ? 1 : 0;
   const name = () => {
     const m = /^[\w-]+/.exec(s.slice(i));
@@ -319,6 +341,9 @@ function parseCompound(s) {
     } else if (s.startsWith(":checked", i)) {
       c.checked = true;
       i += ":checked".length;
+    } else if (s.startsWith(":popover-open", i)) {
+      c.popoverOpen = true;
+      i += ":popover-open".length;
     } else if (s.startsWith(":not(", i)) {
       const end = s.indexOf(")", i);
       c.not.push(parseCompound(s.slice(i + ":not(".length, end)));
@@ -346,6 +371,7 @@ function matchesCompound(n, c) {
   if (c.attrs.some(([k, v, prefix]) => !n.hasAttribute(k)
     || (v !== null && (prefix ? !n.getAttribute(k).startsWith(v) : n.getAttribute(k) !== v)))) return false;
   if (c.checked && !n.checked) return false;
+  if (c.popoverOpen && !n.popoverOpen) return false;
   return !c.not.some((x) => matchesCompound(n, x));
 }
 

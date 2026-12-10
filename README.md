@@ -770,6 +770,13 @@ puts them back to their defaults with the rest. They are the owner's alone: no b
 them, and **This agent > Limits** doesn't show them. The agent's housekeeping applies them
 from its next pass ([Housekeeping](docs/housekeeping.md#the-four-limits)).
 
+**Whose priority jumps its queue.** `--honor-priority own` (the default) lets only your own
+bosses' plan priority above normal start their tasks ahead of other bosses' tasks waiting
+for the agent's slots; another person's boss's tasks wait there as normal among the others'
+([plan priority](#plan-priority)). `--honor-priority all` lets every boss's count. It is
+yours alone too: no boss changes it, and `--reset` puts it back to `own`. A running agent
+gives the tasks waiting their new turns within a second.
+
 <a id="limit-ranges"></a>**What a controlling boss may change.** The machine's owner owns its capacity. From
 another agent, `proofkin peers limits worker --disk-floor 20GiB --profile boss` asks a
 connected peer that grants it control of its limits (`proofkin peers control boss on`, on
@@ -1628,8 +1635,9 @@ work, remove the boss from the worker's allowlist.
 
 One rule says whether a peer is **your own** or another person's (#1325). Linked
 repositories' folders, MCP servers, Microsoft 365 content, automatic approvals, the plans
-your model writes and the [sharing scopes](docs/knowledge-sharing.md) of your knowledge all
-follow it. A peer is your own when:
+your model writes, whose plans' priority jumps your agent's queue ([plan
+priority](#plan-priority)) and the [sharing scopes](docs/knowledge-sharing.md) of your
+knowledge all follow it. A peer is your own when:
 
 - it is one of your digital workers, or, on a digital worker, the agent it works for;
 - you marked it as yours: `proofkin peers own <peer> on --profile P`, `peers allow ... --own`,
@@ -2283,7 +2291,7 @@ report after api,tests @helper Write a one-paragraph status report
   another's is free, and the card says why (*on w2: w1 skipped: plan 402's build is using
   its proofkin folder*). If no member's folder is free, the step waits at the boss, its
   card saying *waiting for a free proofkin folder on #devboxes (6 busy)*, and goes to the
-  first member that frees up.
+  first member that frees up, in its turn ([plan priority](#plan-priority)).
 - **A step sent to a member doesn't run until its model starts.** Until then its card and
   `progress` say what it waits for, not **Running**: *sent to worker3: waiting for it to
   start*, or, queued there for its folder, *waiting for worker3's proofkin folder: plan
@@ -2628,6 +2636,125 @@ or `pull` it shares them with, its `message`, the `wait` that **Run after it** a
 `pulls` the plan could wait for instead when the files come only from the running plan's
 open pull requests, and `sure`: for each file both sides or one side change for sure,
 2 or 1).
+
+<a id="plan-priority"></a>
+
+**A plan has a priority: where work waits for room, the higher goes first.** A plan's
+priority is `urgent`, `high`, `normal` or `low`. Its `priority:` line, before the claims and
+steps, says which (in any case, at most one; the plan check refuses another value), and a
+plan without one is `normal`. You can change it while the plan runs or waits.
+
+```text
+priority: urgent
+about: Nobody can sign in
+fix @alice:app verify=test Fix the sign-in redirect loop
+```
+
+Wherever work waits for room, the boss starts it by priority, then by the order you set by
+hand, then first come, first served:
+
+- **Steps waiting at the boss.** A step that waits for its squad (`#any` included) or its
+  peer to take it (for a free folder, a member that resumes, a queue with room, or a member
+  other than the one whose work it checks) waits in one line that all the boss's plans
+  share. It goes to a member only when no step ahead of it in line would take that member:
+  when a member frees up, an urgent plan's step takes it before a normal plan's that has
+  waited longer, and a step behind still takes a member no step ahead of it would. While a
+  step ahead takes the member it could have had, its progress says *waiting for its turn:
+  2nd in line for #devboxes*.
+- **Steps queued at a peer.** A step sent to a peer that can't start it yet waits in that
+  peer's queue at its priority, and so do a pull request step's rounds. A peer on this
+  release starts its queue by priority, then in the order the tasks came. Your own order
+  (as you moved your steps by hand, else when each began to wait) only orders your steps of
+  one priority among the turns they hold there, never ahead of another boss's task. Tasks
+  that aren't a plan's step (**Run task**, `/delegate`), and tasks from a boss on an older
+  release, are normal. When a queued step's priority or place changes, its peer is told at
+  once and gives it its new turn. A peer on an older release keeps its queue first in,
+  first out. A squad step queued at a member still moves to another member that can start
+  it now ([above](#squads-and-plans)), in its turn in the boss's line.
+- **Only the peer's owner's own bosses jump its queue.** A priority above normal starts a
+  boss's tasks ahead of other bosses' only when that boss is [the peer's owner's
+  own](#your-own-peers). Another person's boss's tasks wait as normal among the others', in
+  the order they came, however urgent their plans: its priority only orders its own tasks
+  there, an urgent one in the first of the turns they hold. So another person's urgent plan
+  can't hold back the peer's owner's work, nor another boss's that waited longer. Its card
+  says so (*3rd in line on carols-box, which ranks it as normal among other bosses' tasks*).
+  The peer's owner can let every boss's priority count, with `proofkin agent limits
+  --honor-priority all --profile worker` (`--honor-priority own`, the default, or `--reset`,
+  goes back); no boss can change it.
+- **Plans waiting on overlapping work.** Where the [plan
+  conventions](#drafting-a-plan-with-a-model) say `wait: overlapping`, plans that reach
+  their start at once and change the same files start by priority, then the order you set
+  by hand, then the one you ran first: the plan ahead starts, and the other waits for it
+  (*Plan 12 doesn't start yet: it changes the same files as plan 11 (wait: overlapping)*).
+
+Priority never stops a step that runs, nor moves it: it only decides which waiting work takes
+room as it frees up, so a step whose model has started goes on, whatever its plan's priority
+becomes.
+
+- **The drafter** writes `priority:` only when your goal or the issue says how much the work
+  matters, and otherwise leaves the plan normal (see [what the model
+  gets](#drafting-a-plan-with-a-model)).
+- **Priority on a plan's card.** In **Tasks** and in the [Plans view](#the-plans-view), a
+  plan's card says its priority while the plan runs or waits: *Urgent priority* and *High
+  priority* on a badge, *Normal priority* and *Low priority* in plain words. **Priority**
+  among its buttons is a menu of the four, the plan's checked, each saying what it does.
+  Choosing another changes the plan's priority at once (the menu says **Saving…**
+  meanwhile): its steps that wait for room take their places at the new priority, at the
+  boss and in their peers' queues, and its steps that run go on. The feed and the [audit
+  log](#audit-log) record each change (*Plan 12's priority set to urgent (was normal) by
+  you*). A team run this agent leads for a peer has no **Priority**.
+- **A waiting step's place** shows on its card in **Tasks**: *2nd in line for #devboxes*
+  while it waits at the boss, *2nd in line on belton-devbox* in that peer's queue (other
+  bosses' tasks counted; *2nd in line on carols-box, which ranks it as normal among other
+  bosses' tasks* on another person's peer, [above](#plan-priority)), or *2nd of your steps in
+  line on w1* on a peer on an older release. The Plans view lists it on its plan's card
+  (*fix: 2nd in line on belton-devbox*), and each peer's card lists your tasks in its queue,
+  next first.
+- **A step that waits long moves up.** A step that has waited for room past the limit (two
+  hours unless you set another, below), at the boss or queued at its peer, moves up one
+  priority, once: low to normal, normal to high, high to urgent. It waits at that priority
+  from then on, ahead of the steps of that priority that began to wait after it. Its card
+  says so (*2nd in line on belton-devbox · moved up to high for waiting long*), and its peer
+  is told. If its plan's priority is then raised above that, it waits at its plan's; if
+  lowered, it keeps the one it moved up to.
+- **Moving work by hand.** In the Plans view, **Move up**, **Move down** and **Move to top**
+  move a plan waiting to start among the plans waiting at its priority, while another waits
+  there, and a step that waits for room among the steps waiting where it does at its
+  priority: in the boss's line, those waiting for the same squad or peer; in a peer's queue,
+  your steps queued there. A step's buttons are under its line on its plan's card, as its
+  place allows: the first doesn't move up or to the top, the last doesn't move down, and one
+  alone there doesn't move. **Alt+Up**, **Alt+Down** and **Alt+Shift+Up** do the same on a
+  plan's card or its buttons for the plan, and on a step's buttons for the step. Nothing
+  moves past work of another priority, a plan that has started doesn't move (move its steps
+  instead), and a step queued at a peer on an older release doesn't move. The feed says
+  where each move put it (*Step fix of plan 12 is 1st in line for #devboxes.*).
+- **The order holds across a restart.** A plan's priority as you changed it, the order you
+  set by hand, and when each of its steps began to wait (and whether it moved up) are kept
+  with the run (`order` in `runs-in-progress\<plan>.json`). When the boss restarts, the plan
+  keeps its priority, and its steps that still wait take their places again, their wait
+  counted from when it began. A run you [resume](#run-resume) is a new run, at its plan's
+  `priority:` line.
+- A plan run from the terminal (`/plan`) sends its steps at its priority too, but you can't
+  change its priority or order.
+- The web UI does it with `POST /api/plans/{id}/priority` and `{"priority": "high"}` (`id`
+  is the plan's task number): it answers `{"message": …, "priority": …}`, 404 for a plan not
+  running here, 409 for the priority it has already, and 400 for another value.
+  `POST /api/plans/{id}/order` with `{"to": "up"}` (or `"down"`, `"top"`) moves a plan
+  waiting to start, answering `{"message": …}`, and
+  `POST /api/plans/{id}/steps/{step}/order` with the same moves a step, answering
+  `{"message": …, "line": …}` with its new place. They answer 404 for a plan not running
+  here or an unknown step, and 409 for a plan that has started, a step that doesn't wait for
+  room (one that runs), one queued at a peer on an older release, or a move past the first
+  or the last. `GET /api/plans/raise-after` says the limit in minutes (`{"minutes": 120}`),
+  and `PUT /api/plans/raise-after` with `{"minutes": 60}` sets it (at least 1).
+- Each step's task (`GET /api/state`, `tasks`) shows its plan's priority
+  (`plan_run.priority`, left out for normal) and, while it waits in the boss's line, its
+  place there (`card.line`: `place`, `of`, the `priority` it waits at, and `raised` when
+  waiting long moved it up). Each peer (`peers`) has `queue`, your tasks waiting there for a
+  slot: whether it starts its queue by priority (`ranked`), how many tasks wait there in all
+  (`queued`), and yours, next first (`tasks`, each with its `task_id`, `place`, `origin` and
+  `rank`, and `as_normal` when the peer ranks it as normal among other bosses' tasks, though
+  its priority is higher).
 
 <a id="plan-move"></a>
 
@@ -3219,10 +3346,12 @@ shared docs makes no plan wait: README.md and CHANGELOG.md, or those the convent
 `shared:` line names as `CODEOWNERS` patterns, such as `shared: README.md, docs/**`. If the
 pull requests then conflict there, the later one's
 [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) updates its
-branch and resolves the conflict. Nor does a plan that hasn't started make another wait:
-when it is about to start, the same check makes it wait for the overlapping plans that
-started before it, so whichever starts first goes first. The plan check shows both kinds of
-overlap as notes, with no fix to wait for them.
+branch and resolves the conflict. Nor does a plan that hasn't started make another wait,
+unless both reach their start at once: when it is about to start, the same check makes it
+wait for the overlapping plans that started before it, and for those that reach their start
+with it and come ahead of it ([plan priority](#plan-priority)), so whichever starts first
+goes first. The plan check shows both kinds of overlap as notes, with no fix to wait for
+them.
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
@@ -3295,6 +3424,11 @@ overlap as notes, with no fix to wait for them.
 
   It writes there only what you said or the issue's text, and marks what isn't known
   *to confirm*.
+- A `priority:` line, only when the goal or the issue says how much the work matters:
+  `urgent` when it says the work is urgent or a hotfix ("urgent", "hotfix", "asap",
+  "production is down"), `high` when the work goes before other work, and `low` when it can
+  wait. Without one, the plan is normal, and you can change its priority while it runs
+  ([plan priority](#plan-priority)).
 - What this agent may use, as the plan check sees it:
   - connected peers and digital workers, with their roles and providers;
   - the folders each shares with you, with its access and checks, and whether it takes
@@ -3502,13 +3636,14 @@ saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `ch
 
 **Plans**, in the head of **Tasks**, opens the Plans view: every plan running, waiting or
 paused here, and each that ended in the last day, as one graph, with the connected peers
-over it. It shows which plans wait for which, what holds them and where their steps run. It
-opens in a dialog that uses the window, as **View graph**'s does, and is drawn as the
-[plan view](#the-plan-graph) draws a plan's steps: at 100% and never shrunk, with no text
-under 12 px, laid out for the width it has. A chain of plans that wait for each other reads
-left to right and wraps onto rows like text, the plans of a chain that can run at once are
-stacked, and plans that don't wait for each other sit side by side. It is drawn again as
-plans and peers change, keeping the focus where it was, and polls nothing.
+over it. It shows which plans wait for which, what holds them, where their steps run and
+where they wait for room. It opens in a dialog that uses the window, as **View graph**'s
+does, and is drawn as the [plan view](#the-plan-graph) draws a plan's steps: at 100% and
+never shrunk, with no text under 12 px, laid out for the width it has. A chain of plans that
+wait for each other reads left to right and wraps onto rows like text, the plans of a chain
+that can run at once are stacked, and plans that don't wait for each other sit side by side.
+It is drawn again as plans and peers change, keeping the focus where it was, and polls
+nothing.
 
 - **Plan cards**: each plan is a card with its number, what it is about (its `about:`
   summary, else its first claim, else its first step's task) and the issue it is for, linked.
@@ -3517,7 +3652,11 @@ plans and peers change, keeping the focus where it was, and polls nothing.
   resumed in a later plan) and when. A plan that ended is dimmed. Its progress is a strip with
   a segment per step, in plan order and in its status's color, as its cards in the plan view
   show them, with its steps counted by status ("3 steps: 1 done, 1 running, 1 waiting"). Its
-  running steps follow, each with the peer it runs on ("impl: running on w1").
+  running steps follow, each with the peer it runs on ("impl: running on w1"). Until it
+  ends, its [priority](#plan-priority) shows under its status ("Urgent priority"), urgent
+  and high on a pill of their color, and its steps that wait for room follow its running
+  steps, each with its place ("fix: 2nd in line on belton-devbox, moved up to high for
+  waiting long").
 - **Arrows**: each of a plan's waits (its `wait:` lines, and those **Run after it** added) is
   a line on its card, in their order, saying what it waits for as its card in **Tasks** does
   ("Waits for #1399 to merge"). An arrow ends at that line. It comes from the plan that works
@@ -3533,8 +3672,14 @@ plans and peers change, keeping the focus where it was, and polls nothing.
   and which plans it holds ("Holds its chain: plans 761 and 762"). Those plans, and the plans
   that wait for them, say "Held by wait: #1053".
 - **Peers**: a row over the plans has a card for each peer, with the plan steps it runs now
-  ("plan 752: impl"), its free slots ("2 of 4 slots free · 1 queued"), and whether it is
-  paused.
+  ("plan 752: impl"), its free slots ("2 of 4 slots free · 1 queued"), whether it is
+  paused, and your tasks in its queue, next first, each with its place and its priority
+  unless normal ("plan 801: fix · 1st in line · urgent", or "task #42" for a task that
+  isn't a plan's step), and when the peer ranks it as normal among other bosses' tasks, that
+  too ("plan 801: fix · 3rd in line · urgent, ranked as normal among other bosses' tasks",
+  [plan priority](#plan-priority)). The card of a peer on an older release says it starts its
+  queue first in, first out ("Its queue: first in, first out (an older release)"), its places
+  counting only your tasks ("1st of yours").
 - Hovering or focusing a card lights up its arrows, the cards at their other ends and the
   peers its steps run on (for a peer, the plans it runs steps of), and dims the rest. A legend
   says what the arrows, icons and colors mean.
@@ -3552,20 +3697,33 @@ A plan's card does what its card in **Tasks** does, with the same requests:
   what the plan waits for: "Plan 668 (Plan graph) waits for #1402 to merge and #1397 to
   merge. Start now drops those waits: its steps that haven't started run as soon as they can.
   Its steps already done or running stay as they are." **Cancel** or Escape sends nothing.
-- While its request runs, a button says so ("Pausing…", "Starting…") and does nothing more,
-  here and in **Tasks**. A plan that ended, and a team run this agent leads for a peer, have
-  no buttons.
+- **Priority**, while the plan runs or waits, opens a menu under it, as on its card in
+  **Tasks**: the plan's priority is checked, and another changes it ([plan
+  priority](#plan-priority)). The arrow keys move in the menu, and Escape closes it, not the
+  view, with the focus back on **Priority**.
+- **Move up**, **Move down** and **Move to top**, which only the Plans view has, move a plan
+  waiting to start within its priority while another plan waits to start there, and, under
+  the line of a step that waits for room, that step, as its place allows ([moving work by
+  hand](#plan-priority)).
+- While its request runs, a button says so ("Pausing…", "Starting…", "Saving…", "Moving…")
+  and does nothing more, here and in **Tasks**, nor do the other moves of that plan or step.
+  What the agent answers to **Priority** and the moves, or its refusal in its words, shows
+  over the view. A plan that ended, and a team run this agent leads for a peer, have no
+  buttons.
 
 With the keyboard, as in the plan view: the Plans view opens with the focus on its first card,
 and Escape or **Close** closes it with the focus back on **Plans**. Tab goes through the
 peers, then the plans chain by chain, each with its issue and its buttons. **Right** goes to a
 plan that waits for this one, **Left** to the one it waits for, **Up** and **Down** move in a
 stack, **Home** and **End** go to the first and last cards, and **+**, **−** and **0** zoom
-as in the plan view. Each card's name for screen readers says what it shows, each arrow in the
-name of the card it goes to, with where it comes from ("Waits for #1399 to merge, from plan
-752"); a plan's card says it opens its plan view, and each button what it does to its plan
-("Start plan 668 now"). Colors never say anything alone, and the view follows the light and
-dark themes and Windows high contrast.
+as in the plan view. **Alt+Up**, **Alt+Down** and **Alt+Shift+Up** move a plan waiting to
+start up, down or to the top, on its card or its buttons, and a step that waits for room, on
+its buttons; on anything that doesn't move they do nothing. Each card's name for screen
+readers says what it shows, each arrow in the name of the card it goes to, with where it
+comes from ("Waits for #1399 to merge, from plan 752"); a plan's card says it opens its plan
+view, and each button what it does to its plan ("Start plan 668 now", "Move up: step fix of
+plan 752"). Colors never say anything alone, and the view follows the light and dark themes
+and Windows high contrast.
 
 The page works the graph out from its state in ui/plans-graph.js and draws it in
 ui/plans-view.js, as SVG in plain JavaScript with no library, with the plan view's layout
@@ -3660,7 +3818,10 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 
 - **Queued**: "waiting for a free slot on worker (2 tasks ahead)". A serving agent runs 2
   tasks at a time and queues up to 10 more, unless its owner set others (`proofkin agent
-  limits --tasks N --queue N`).
+  limits --tasks N --queue N`). It starts the tasks it queued by their plans'
+  [priority](#plan-priority), then in the order they came, another person's boss's tasks
+  as normal among the others' unless its owner says otherwise; an agent on an older release
+  starts them first in, first out.
   A plan step pinned to a peer whose queue is full doesn't fail: it waits at the boss
   ("waiting: worker's queue is full, 10 of 10") and goes when the queue has room. A squad
   step never goes to a member whose queue is full ("on w2: w1 skipped: its queue is full,
@@ -5071,6 +5232,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `effort: level` | Sets reasoning for steps that don't have `effort=`: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. It can span providers. |
 | `context: max` or `context: default` | Sets the context window for model steps that don't have `context=max` or `context=default`: `max`, the largest the step's model offers on its provider, or `default`, the provider's normal one (see [Models](#models)). It can span providers. |
 | `kind: bug`, `feature`, `enhancement`, `docs` or `task` | Says what kind of work the plan is: `bug` (something that works wrong), `feature` (something new), `enhancement` (something that works, made better), `docs` (documentation only) or `task` (work that isn't a change to a repository, such as a document, research, a decision or an event). Any case, kept in lower case; another value is refused. A tracked run's issues get its [type and label](#tracked-work). |
+| `priority: urgent`, `high`, `normal` or `low` | Says how much the plan's work matters: where its work waits for room, the higher priority starts first, and no step that runs stops. Without it, `normal`. Any case; another value is refused. You can change it while the plan runs or waits; see [plan priority](#plan-priority). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 | `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
 

@@ -143,13 +143,16 @@ because its `wait:` lines still hold it, makes no plan wait: a plan that waited 
 also wait for everything it waits for. Instead, when a plan that hasn't started is about to
 start (its `wait:` lines are met, or it has none), the same check runs again before its first
 step is sent, against the plans that have started by then, and the plan waits for each one it
-overlaps. Those waits hold it as its `wait:` lines do: its card says what it waits for, and
-**Start without waiting** starts it anyway. So whichever of two overlapping plans starts first
-goes first, and the other waits for it: they never run at once. The plan check's note says so,
-for example: *This plan changes ui/app.js, like plan 668 (Attach images): plan 668 hasn't
-started, so it makes no plan wait: whichever of the two starts first goes first, and the
-other waits for it when it starts, as the plan conventions of proofkin (mcbelton/proofkin)
-say (wait: overlapping)*.
+overlaps. Plans that reach their start at once go in order: the higher
+[priority](../README.md#plan-priority) first, then the order their owner set by hand in the
+Plans view, then the one run first; the check makes the plan wait as well for each
+overlapping plan ahead of it. Those waits hold it as its `wait:` lines do: its card says what
+it waits for, and **Start without waiting** starts it anyway. So whichever of two overlapping
+plans starts first goes first, and the other waits for it: they never run at once. The plan
+check's note says so, for example: *This plan changes ui/app.js, like plan 668 (Attach
+images): plan 668 hasn't started, so it makes no plan wait: whichever of the two starts first
+goes first, and the other waits for it when it starts, as the plan conventions of proofkin
+(mcbelton/proofkin) say (wait: overlapping)*.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
 

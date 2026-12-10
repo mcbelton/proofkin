@@ -1078,6 +1078,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     retro: proofkin::retro::Trace::new(&plan),
                                     owner_profile: Some(profile.clone()),
                                     cancellation,
+                                    // Its tasks wait in their members' queues at its
+                                    // priority (#1839).
+                                    order: proofkin::plan::RunOrder::new(
+                                        None,
+                                        plan.priority(),
+                                        started.saturating_mul(1000),
+                                        proofkin::plan::Order::default(),
+                                    ),
                                     ..Default::default()
                                 };
                                 let states =

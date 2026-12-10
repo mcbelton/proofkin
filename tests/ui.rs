@@ -467,6 +467,7 @@ impl ReleasePeer {
                     task_id,
                     task,
                     origin: _,
+                    rank: _,
                 } = message
                 {
                     return (task_id, task);
@@ -14917,6 +14918,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/task-clear.js",
         "/task-ask-again.js",
         "/plan-family.js",
+        "/plan-priority.js",
         "/plans-graph.js",
         "/plans-view.js",
         "/m365.js",
@@ -16044,6 +16046,92 @@ fn the_plans_view_is_drawn_again_as_the_state_changes_with_no_requests_of_its_ow
 #[test]
 fn the_plans_views_cards_and_buttons_are_reached_by_keyboard_and_named_as_the_plan_views() {
     plans_graph_cases("reach");
+}
+
+/// Issue #1839: each plan's card in the Plans view says its priority under its status while the
+/// plan hasn't ended, urgent and high on a pill of their color behind their words (the badges'
+/// colors, the system's in forced colors), normal and low in the lines' muted words, and its name
+/// says it too; a priority this page doesn't know (a newer agent's) reads as normal.
+#[test]
+fn the_plans_view_shows_each_plans_priority_with_a_badge_for_urgent_and_high() {
+    plans_graph_cases("priority");
+}
+
+/// Issue #1839: in the Plans view each plan's card lists its steps that wait for room with their
+/// place ("perf: 2nd in line on belton-devbox, moved up to high for waiting long", "check: 1st in
+/// line for #devs", "old: 1st of your steps in line on old-peer"), and each peer's card lists this
+/// agent's tasks in its queue in order, an older peer's saying it starts its queue first in, first
+/// out. Drawn as the page draws it, the ways each step moves within its priority are buttons under
+/// its line, reading at 760, 1440 and 1920 px.
+#[test]
+fn the_plans_views_peer_cards_list_their_queue_and_queued_steps_show_their_place_in_line() {
+    plans_graph_cases("queue");
+}
+
+/// Issue #1839: in the Plans view a plan waiting to start with another at its priority, and a step
+/// that waits for room, move up, down or to the top within their priority by their buttons, or
+/// Alt+Up, Alt+Down and Alt+Shift+Up: POST /api/plans/{id}/order, or
+/// /api/plans/{id}/steps/{step}/order, with `to`, saying "Moving…" while it runs, the agent's
+/// answer or refusal over the view in its words, and the focus kept; a plan alone at its priority,
+/// and a step first or last, doesn't move past its end.
+#[test]
+fn waiting_plans_and_queued_steps_move_within_their_priority_by_buttons_and_keys() {
+    plans_graph_cases("order");
+}
+
+/// Issue #1839: Priority on a plan's card in the Plans view opens a menu in its dialog, the plan's
+/// priority checked and focused, each saying what it does; the view isn't drawn again under it,
+/// and Escape closes it, not the dialog, the focus back on Priority. Another priority sends POST
+/// /api/plans/{id}/priority, "Saving…" there and on its card in Tasks, the agent's answer or
+/// refusal over the view.
+#[test]
+fn priority_on_a_plans_card_in_the_plans_view_is_a_menu_that_changes_it() {
+    plans_graph_cases("menu");
+}
+
+/// Runs one section of tests/plan_priority.test.cjs (#1839) in node: a plan's priority and its
+/// steps' places in line in Tasks (ui/plan-priority.js), on app.js's own Tasks pane.
+fn plan_priority_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_priority.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan priority tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1839: the page reads a plan's priority from its steps' tasks (normal when they say
+/// none, or one it doesn't know) and where a step waits for room: in the boss's line, as its
+/// card's `line` says, or queued at a peer, as that peer's queue says, above its plan's priority
+/// once it waited past the limit; and says each place as the agent does.
+#[test]
+fn the_page_reads_a_plans_priority_and_where_its_steps_wait_for_room() {
+    plan_priority_cases("helpers");
+}
+
+/// Issue #1839: a plan's card in Tasks shows its priority beside its title while it runs or
+/// waits, urgent and high on a badge, and offers Priority, a menu of the four with the plan's
+/// checked, which sends POST /api/plans/{id}/priority: "Saving…" while it does, the answer in a
+/// toast, a refusal under the card's head, the focus back on the menu; the list isn't drawn again
+/// under the open menu.
+#[test]
+fn a_plans_card_in_tasks_shows_its_priority_and_its_priority_menu_changes_it() {
+    plan_priority_cases("card");
+}
+
+/// Issue #1839: a step's card in Tasks says where it waits for room and its place ("3rd in line on
+/// belton-devbox", "1st in line for #devs", "1st of your steps in line on old-peer"), and that it
+/// moved up a priority for waiting long; nothing once it runs.
+#[test]
+fn a_queued_steps_card_in_tasks_shows_its_place_and_that_it_moved_up_for_waiting_long() {
+    plan_priority_cases("line");
 }
 
 /// Runs one section of the workflow designer's cases (tests/plan_designer.test.cjs) in node,

@@ -1517,6 +1517,13 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-pick { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; margin: -2px 0 -2px -4px; cursor: pointer; }
 .task-pick input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
 .plan-head > .task-pick + .task-title { flex: 1 1 12rem; min-width: 0; }
+/* A plan's priority while it runs or waits (#1839): beside its title, urgent and high on a badge,
+   normal and low in muted words; its Priority menu among its buttons, the menu's button shrink-
+   wrapped as theirs are; why a change failed under its head. A step that waits for room says its
+   place in line under its status, as the time it waits does. */
+.plan-head > .plan-priority { flex: none; }
+.plan-head > .head-actions > .menu-wrap { display: inline-flex; flex: none; }
+.plan-head > .head-actions > .menu-wrap > .btn { flex: none; white-space: nowrap; }
 .task-clear-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
 .task-clear-bar .btn.small { align-self: center; }
 .task-clear-bar #clear-selected-btn { margin-left: auto; }
@@ -2623,6 +2630,20 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   display: inline-block; width: 16px; height: 10px; box-sizing: border-box;
   border: 1.5px dashed var(--muted); border-radius: 2px; background: var(--surface-2);
 }
+/* A plan's priority on its card (#1839): urgent and high on a pill of their color, as the page's
+   badges are (the words in the color, on its soft tint: AA in both themes), normal and low in the
+   lines' muted words; the legend's swatch of the pill. */
+.pv-badge[data-priority="urgent"] { fill: var(--danger-soft); }
+.pv-badge[data-priority="high"] { fill: var(--warn-soft); }
+.pv-svg .pv-priority[data-priority="urgent"] { fill: var(--danger); }
+.pv-svg .pv-priority[data-priority="high"] { fill: var(--warn); }
+.pv-badge-swatch {
+  display: inline-block; width: 16px; height: 10px; box-sizing: border-box;
+  border: 1.5px solid var(--danger); border-radius: 5px; background: var(--danger-soft);
+}
+/* What the agent said to the Plans view's moves and priorities, over the view; nothing while
+   empty. */
+#plans-said:empty, #plans-error:empty { display: none; }
 /* A plan card's buttons in the page (Pause plan or Resume plan, Start now): drawn as the page's
    small buttons are, each a target 24 px tall at least, its words in the text's color, muted
    (and aria-disabled) while its request runs; dimmed with their card while another is traced. */
@@ -2680,6 +2701,9 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .pv-node[data-flagged="true"] .pg-bar, .pv-arrowhead-held { fill: CanvasText; }
   .pv-node:focus .pg-box { stroke: Highlight; }
   .pv-swatch { border-color: CanvasText; }
+  .pv-badge { fill: Canvas; stroke: CanvasText; }
+  .pv-svg .pv-priority[data-priority] { fill: CanvasText; }
+  .pv-badge-swatch { border-color: CanvasText; }
   .pv-act-box { fill: ButtonFace; stroke: ButtonText; }
   .pv-svg .pv-act-text { fill: ButtonText; }
   .pv-act:focus .pv-act-box { stroke: Highlight; }

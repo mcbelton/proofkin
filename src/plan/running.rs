@@ -24,6 +24,7 @@ use super::m365::{
 use super::placement::{
     FolderWait, IndependentWait, folder_queue_card, pause_wait, queued_folder, waits_for_member,
 };
+use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
@@ -54,7 +55,7 @@ use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::LlmTask;
 use crate::protocol::{
-    ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Waiting,
+    ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Rank, Waiting,
 };
 use crate::workiq::changes;
 use crate::workiq::context::WorkContext;
@@ -160,6 +161,13 @@ impl ReadyRun {
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.plan),
             owner_profile: Some(self.profile.clone()),
+            // Its tasks wait in their members' queues at its priority (#1839).
+            order: super::RunOrder::new(
+                None,
+                self.plan.priority(),
+                started.saturating_mul(1000),
+                super::Order::default(),
+            ),
             ..RunContext::default()
         };
         let states = run_plan_with(agent, &self.squads, &self.ready, &ctx, |step, state| {
@@ -683,6 +691,26 @@ pub(super) fn independent_wait_progress(text: String) -> Progress {
     }
 }
 
+/// A step that could go to a member waits here for its turn in the boss's line (#1839): a step
+/// ahead of it in line takes that member first. Queued, its card saying its place in line.
+fn wait_for_turn(
+    id: &str,
+    states: &mut BTreeMap<String, StepState>,
+    text: String,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let waiting = StepState::WaitingForPeer {
+        progress: Progress {
+            waiting: Some(Waiting::Other),
+            ..Progress::new(Phase::Queued, text)
+        },
+    };
+    if states[id] != waiting {
+        on_update(id, &waiting, None);
+        states.insert(id.to_owned(), waiting);
+    }
+}
+
 async fn change_availability(
     agent: &Agent,
     step: &Step,
@@ -1002,6 +1030,9 @@ pub(crate) async fn run_plan_reporting(
     // Steps waiting at the boss because their peer is gone on purpose, with why (#1309).
     let mut peer_gone: Box<HashMap<String, String>> = Box::default();
     let mut pin_waits = Box::<PinWaits>::default();
+    // Its steps that wait for room, in the boss's line: they take room in its order (#1839).
+    // The members its steps' tasks wait at are told their new ranks.
+    let mut line = Box::new(RunLine::new(ctx, agent));
     // The answers it got to share the owner's knowledge beyond its scope (#1551); dropped
     // with the run, it withdraws the approvals still asked.
     let mut shares = Box::new(Shares::new(agent, ctx));
@@ -1328,6 +1359,10 @@ pub(crate) async fn run_plan_reporting(
                     };
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
+                    // Its task's request goes again without a rank: its member hears the one it
+                    // waits at now (#1839).
+                    let rejoined =
+                        matches!(sent.work, SentWork::Task { .. }).then_some(sent.task_id);
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -1339,6 +1374,9 @@ pub(crate) async fn run_plan_reporting(
                         handing_over.map(|stop| (&ctx.pauses, stop)),
                         &clock,
                     );
+                    if let Some(task_id) = rejoined {
+                        line.sent(&step.id, task_id, Rank::default());
+                    }
                     if let Some(ask) = pull_ask {
                         let handover = moved_takeover(
                             agent,
@@ -1715,12 +1753,21 @@ pub(crate) async fn run_plan_reporting(
                     });
                     let peer = match picked {
                         Ok(choice) => {
+                            // It takes the member in its turn: after the steps ahead of it in the
+                            // boss's line that would take that member (#1839).
+                            if let Some(text) =
+                                line.look(step, squads, &agent.peers(), Some(&choice.peer))
+                            {
+                                wait_for_turn(&step.id, &mut states, text, &mut on_update);
+                                continue;
+                            }
                             peer_gone.remove(&step.id);
                             note = choice.note;
                             reason = choice.why;
                             Box::new(choice.peer)
                         }
                         Err(error) if pause_wait(&error).is_some() => {
+                            line.look(step, squads, &agent.peers(), None);
                             let text = pause_wait(&error).expect("paused peer");
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
@@ -1728,6 +1775,7 @@ pub(crate) async fn run_plan_reporting(
                         // Every member's folder is busy: it waits here for the first that
                         // frees up (#1286).
                         Err(error) if error.is::<FolderWait>() => {
+                            line.look(step, squads, &agent.peers(), None);
                             let text = error.to_string();
                             wait_for_folder(&step.id, &mut states, text, &mut on_update);
                             continue;
@@ -1735,6 +1783,7 @@ pub(crate) async fn run_plan_reporting(
                         // A check whose only members besides the one that did its work are kept
                         // off this machine waits here for one elsewhere (#1671).
                         Err(error) if error.is::<IndependentWait>() => {
+                            line.look(step, squads, &agent.peers(), None);
                             let text = error.to_string();
                             wait_for_independent(&step.id, &mut states, text, &mut on_update);
                             continue;
@@ -2219,7 +2268,11 @@ pub(crate) async fn run_plan_reporting(
                         ctx.journal.is_some() || (ctx.owner_profile.is_some() && step.pr);
                     let sent_work = keep_work.then(|| (task.clone(), origin.clone()));
                     let pull_ask = task.pull_request.as_deref().cloned();
-                    let delegation = match agent.send_task(peer.id, task, Some(origin)) {
+                    // It waits in its member's queue at its plan's priority and its place in
+                    // line, which its member hears again when they change (#1839).
+                    let rank = line.rank(&step.id);
+                    let sending = agent.send_ranked_task(peer.id, task, Some(origin), rank);
+                    let delegation = match sending {
                         Ok(delegation) => delegation,
                         Err(error) if error.is::<PeerPaused>() => {
                             let text = pause_wait(&error).expect("paused peer");
@@ -2234,6 +2287,7 @@ pub(crate) async fn run_plan_reporting(
                             continue;
                         }
                     };
+                    line.sent(&step.id, delegation.task_id(), rank);
                     shares.audit(ctx, &step.id, &peer.name, &peer.id, &carried);
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
@@ -2363,6 +2417,21 @@ pub(crate) async fn run_plan_reporting(
                 });
             }
         }
+        // Its steps that wait for room keep their place in the boss's line; a step sent to a
+        // member keeps when it began to wait until its model starts there, so its task waits
+        // there at its place, and a squad step looks again while queued there. The others leave
+        // the line (#1839).
+        {
+            let now = std::time::Instant::now();
+            line.settle(|id| {
+                machine_waits
+                    .get(id)
+                    .is_some_and(|wait| wait.may_shift() && wait.queued(now))
+            });
+            // Queued at their member, they move up one priority once they waited past the
+            // limit, as those that wait here do.
+            line.raise_queued();
+        }
         let waiting = states
             .values()
             .any(|state| matches!(state, StepState::WaitingForPeer { .. }));
@@ -2483,6 +2552,15 @@ pub(crate) async fn run_plan_reporting(
             let next = pick_for_step(&step, &states, Some(&route), &history);
             let own = agent.machine_id();
             let why = shift_reason(squad, member, queued, &next, own.as_deref(), &left_out);
+            // Queued there, it looks in the boss's line too (#1839): it moves to a member that
+            // can start it now in its turn, after the steps ahead of it that would take it.
+            if member && queued.is_some() {
+                let to = next.as_ref().ok().filter(|_| why.is_some());
+                let waits = line.look(&step, squads, &peers, to.map(|choice| &choice.peer));
+                if to.is_some() && waits.is_some() {
+                    continue;
+                }
+            }
             if let Some(why) = why
                 && wait.take_back(why)
                 && member
@@ -2626,6 +2704,7 @@ pub(crate) async fn run_plan_reporting(
         }
         let machine_waiting = machine_waits.values().any(MachineWait::waiting)
             || machine_waits.values().any(MachineWait::may_shift)
+            || line.queued_at_member()
             || round_waits.waiting();
         for id in merges.start_ready(agent, ctx, plan, &states, &history) {
             if let Some(StepState::Running {
@@ -2691,6 +2770,7 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 machine_waits.remove(&id);
+                line.ended(&id);
                 // What its peer said of it before its task ended, still on its way, comes after
                 // this: none of it is what the step's next task says (#1670).
                 round_waits.ended(&id, progress_rx.len());
@@ -3056,6 +3136,8 @@ pub(crate) async fn run_plan_reporting(
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }
+                // Whether it waits in its member's queue, or its model started there (#1839).
+                line.saw(&id, &progress);
                 // A pull request step of a squad whose round waits on its peer may move (#1670):
                 // the waits count every report the run takes in.
                 round_waits.saw(&id, &progress);

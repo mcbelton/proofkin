@@ -626,6 +626,10 @@ function taskNode(t, planGoing = false) {
       node.append(...taskActivityNode(t.progress.activity));
     }
   }
+  // Where a plan step waits for room, its place in line, and that it moved up a priority for
+  // waiting long (#1839).
+  const inLine = t.plan != null && typeof stepInLineNode === "function" ? stepInLineNode(t) : null;
+  if (inLine) node.append(inLine);
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
@@ -915,6 +919,8 @@ function planNode(planId, steps, plans = null) {
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
+  // Its priority beside its title, and Priority among its buttons, while it runs or waits (#1839).
+  const priority = typeof planPriorityParts === "function" ? planPriorityParts(planId, steps, Boolean(active && !lead)) : {};
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
   // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
   const resume = resumeOffer(steps, state.tasks, state.runs);
@@ -924,6 +930,7 @@ function planNode(planId, steps, plans = null) {
       class: "task-title",
       text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
     }),
+    priority.badge ?? null,
     el("span", { class: "head-actions" },
       ...planIssueLinks(steps),
       runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
@@ -936,6 +943,7 @@ function planNode(planId, steps, plans = null) {
       active && !lead ? pauseButton(planId, null, planPause
         ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
         : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
+      priority.menu ?? null,
       // All its steps that haven't ended move at once (#1309).
       active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
         ? movePlanButton(planId, steps) : null,
@@ -955,7 +963,8 @@ function planNode(planId, steps, plans = null) {
     class: `plan-group${ended ? " ended" : ""}${child ? " plan-child" : ""}`, "data-plan": planId, id: `plan-${planId}`,
     tabindex: "-1",
   },
-    head, el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    head, priority.error ?? null,
+    el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
@@ -1551,6 +1560,8 @@ function initMoveDialog() {
 }
 
 function renderTasks() {
+  // An open Priority menu on a plan's card stays put: the list is drawn again once it closes.
+  if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#task-list")], renderTasks)) return;
   // The Merging card in Settings says which pull requests wait and which are held (#1198).
   if (typeof renderMergeCard === "function") renderMergeCard();
   const list = $("#task-list");
@@ -1688,6 +1699,7 @@ let plansOpener = null;
 /// focus goes back to `opener` as it closes.
 function openPlansDialog(opener) {
   plansOpener = opener;
+  plansSaid("");
   drawPlansDialog();
   const dialog = $("#plans-dialog");
   if (!dialog.open) dialog.showModal();
@@ -1705,34 +1717,86 @@ function drawPlansDialog() {
     label: "Plans",
     onOpen: (n, card) => openPlanGraph(n.id, card, () => plansView.elementOf(box, n.key)),
     onAction: plansAction,
-    busy: (n, action) => (action === "start" ? waitRequests : pauseRequests).get(`${n.id}:`) ?? null,
+    busy: plansBusy,
   });
+}
+
+/// What a plan card's button in the Plans view says while its request runs, as its card in Tasks
+/// does (`step`: the plan's step a move button moves, #1839): "Pausing…", "Starting…",
+/// "Saving…" (its priority) or "Moving…"; true for the other move buttons of the plan or step a
+/// move runs for, which keep their words; null while none runs.
+function plansBusy(n, action, step = null) {
+  if (action === "start") return waitRequests.get(`${n.id}:`) ?? null;
+  if (action === "pause" || action === "resume") return pauseRequests.get(`${n.id}:`) ?? null;
+  if (action === "priority") return planPriorityRequests.get(n.id) ?? null;
+  const moving = planOrderRequests.get(step == null ? `plan:${n.id}` : `step:${n.id}:${step}`);
+  return moving == null ? null : moving === action ? "Moving…" : true;
 }
 
 /// The Plans view, while its dialog is open, drawn again as what it shows changes: the plans
 /// (renderTasks, on each task the agent sends) and the peers (their live event). It polls
-/// nothing and asks the agent for nothing of its own.
+/// nothing and asks the agent for nothing of its own. An open Priority menu stays put: it is
+/// drawn again once that closes.
 function renderPlansDialog() {
-  if ($("#plans-dialog")?.open) drawPlansDialog();
+  if (!$("#plans-dialog")?.open) return;
+  if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#plans-dialog")], renderPlansDialog)) return;
+  drawPlansDialog();
+}
+
+/// What the agent said to a request from the Plans view (#1839): its answer in the dialog's
+/// status line, or its refusal in its alert, in its words, as toasts don't show over the dialog;
+/// "" says nothing.
+function plansSaid(text, failed = false) {
+  $("#plans-said").textContent = failed ? "" : text;
+  $("#plans-error").textContent = failed ? text : "";
 }
 
 /// A plan card's button in the Plans view, as its card in Tasks does it: Pause plan and Resume
 /// plan (setPause), and Start now (setWait, as Start without waiting), which first asks, naming
-/// what the plan waits for. The view keeps the focus as it is drawn again: on the button, or on
-/// its card once the button is gone.
-async function plansAction(n, action) {
+/// what the plan waits for; Priority opens its menu under the button (`element`); Move up, Move
+/// down and Move to top move the plan, or its step `step`, within its priority (#1839). The view
+/// keeps the focus as it is drawn again: on the button, or on its card once the button is gone.
+async function plansAction(n, action, { step = null, element = null } = {}) {
   const box = $("#plans-dialog-view");
   if (action === "pause" || action === "resume") {
     const pause = action === "pause";
     await setPause(n.id, null, { pause, busy: pause ? "Pausing…" : "Resuming…", keepFocus: true });
     return;
   }
+  if (action === "priority") {
+    openPlansPriorityMenu(n, element);
+    return;
+  }
+  if (["up", "down", "top"].includes(action)) {
+    plansSaid("");
+    await movePlanOrder(n.id, step, action, plansSaid);
+    return;
+  }
+  if (action !== "start") return;
   const ok = await confirmDialog({
     ...plansView.startAsk(n),
     // The button is in the drawing (not an HTML element), and may have been drawn again.
     focusFallback: () => plansView.elementOf(box, n.key, "start"),
   });
   if (ok) await setWait(n.id, null, "Starting…", { keepFocus: true });
+}
+
+/// The Priority menu of plan node `n`'s card in the Plans view (#1839), under its button
+/// `element` in the drawing: the plan's priority checked, each saying what it does. A choice
+/// changes it, the agent's answer in the dialog; the focus goes back to the button as the menu
+/// closes, even once the view was drawn again.
+function openPlansPriorityMenu(n, element) {
+  if (!element) return;
+  plansSaid("");
+  const box = $("#plans-dialog-view");
+  openMenuAt({
+    id: "plans-priority-menu",
+    anchor: element,
+    ariaLabel: `Priority for plan ${n.id}`,
+    items: planPriorityItems(n.id, n.priority, { said: plansSaid }),
+    container: $("#plans-dialog"),
+    back: () => plansView.elementOf(box, n.key, "priority"),
+  });
 }
 
 /// Closes the Plans view's dialog, if it is open, without taking the focus back to what opened

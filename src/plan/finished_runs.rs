@@ -83,6 +83,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         about: None,
         checks: None,
         waits: Vec::new(),
+        priority: None,
     }
 }
 

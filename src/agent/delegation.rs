@@ -12,7 +12,7 @@ use super::{
     peer_control, peer_upgrade,
 };
 use crate::llm::LlmTask;
-use crate::protocol::{Message, Origin, Progress};
+use crate::protocol::{Message, Origin, Progress, Rank};
 use crate::shares::ShareInfo;
 
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
@@ -41,6 +41,7 @@ impl CancelOnDrop {
             task_id: _,
             task,
             origin: Some(origin),
+            rank: _,
         } = request
             && let Some(ask) = &task.pull_request
         {
@@ -355,7 +356,20 @@ impl Agent {
         task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, task, origin, None)
+        self.send_task_with(peer, task, origin, None, Rank::default())
+    }
+
+    /// [`Agent::send_task`] for a task that waits at `rank` in its peer's queue for a slot
+    /// (#1839): a plan's step, at its plan's priority and its place in line.
+    /// [`Agent::rank_task`] changes it while it waits.
+    pub fn send_ranked_task(
+        &self,
+        peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+        rank: Rank,
+    ) -> Result<Delegation> {
+        self.send_task_with(peer, task, origin, None, rank)
     }
 
     /// Sends `peer` a turn of a lead session (`task.lead`), as [`Agent::send_task`] does, and
@@ -370,7 +384,7 @@ impl Agent {
     ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
         ensure!(task.lead.is_some(), "a lead turn names its session");
         let (calls, received) = mpsc::unbounded_channel();
-        let delegation = self.send_task_with(peer, task, origin, Some(calls))?;
+        let delegation = self.send_task_with(peer, task, origin, Some(calls), Rank::default())?;
         Ok((delegation, received))
     }
 
@@ -380,6 +394,7 @@ impl Agent {
         mut task: LlmTask,
         origin: Option<Origin>,
         lead: Option<mpsc::UnboundedSender<LeadCall>>,
+        rank: Rank,
     ) -> Result<Delegation> {
         let work = self
             .inner
@@ -461,6 +476,7 @@ impl Agent {
             task_id,
             task: Box::new(task),
             origin,
+            rank,
         };
         if let Some(calls) = lead {
             self.inner.lead.expect(task_id, peer, calls);
@@ -474,6 +490,7 @@ impl Agent {
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
                 rejoining: false,
+                queued: false,
             },
         );
         if handle.tx.send(request).is_err() {
@@ -562,6 +579,7 @@ impl Agent {
             task_id,
             task: Box::new(task),
             origin,
+            rank: Rank::default(),
         };
         let peers = self.inner.peers.lock().unwrap();
         if self.standby() {
@@ -579,6 +597,7 @@ impl Agent {
                 request: Some(request.clone()),
                 progress: Some(progress_tx),
                 rejoining,
+                queued: false,
             },
         );
         if let Some(handle) = handle {

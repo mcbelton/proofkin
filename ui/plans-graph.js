@@ -14,9 +14,14 @@
 //   (one whose plan failed, was cancelled, or ended while the issue stayed open too), one
 //   closed as not planned, or a plan that failed or was cancelled.
 // - Plans joined by arrows make a chain, each plan after those it waits for.
-// - The squad's peers, each with the plan steps it runs now and its free slots.
-// It reads a plan's family with ui/plan-family.js and its steps' statuses as the plan view's
-// cards show them (ui/plan-graph.js), so the page loads it after both.
+// - The squad's peers, each with the plan steps it runs now, its free slots and this agent's
+//   tasks in its queue, next first.
+// - Each plan's priority, and what moves by hand within its priority (#1839): a plan waiting to
+//   start, among the plans waiting at its priority, and a step that waits for room, among those
+//   waiting where it does (the boss's line for its squad or peer, or its peer's queue).
+// It reads a plan's family with ui/plan-family.js, its steps' statuses as the plan view's cards
+// show them (ui/plan-graph.js), and its priority and its steps' places in line with
+// ui/plan-priority.js, so the page loads it after those.
 "use strict";
 
 const plansGraph = (() => {
@@ -105,8 +110,9 @@ const plansGraph = (() => {
 
   /// Plan `p` (planFamilies's: its steps' tasks, in plan order, and the runs that resume it)
   /// as its node shows it, and the issues it works on; `runs` are the saved runs, which name
-  /// an ended plan whose steps don't say what it is about.
-  function planOf(p, runs) {
+  /// an ended plan whose steps don't say what it is about, and `peers` the connected peers,
+  /// whose queues say where its steps wait for a slot.
+  function planOf(p, runs, peers) {
     const steps = p.steps;
     const run = (key) => steps.map((t) => t.plan_run?.[key]).find((v) => v != null && v !== "");
     const live = steps.some(going);
@@ -158,8 +164,19 @@ const plansGraph = (() => {
       after: [],
       heldBy: [],
       chain: null,
+      priority: planPriorityOf(steps),
+      waitingToStart: false,
+      queued: [],
+      moves: [],
     };
     node.holding = live ? node.waits.filter((w) => HOLDING.has(w.state)).map((w) => w.wait) : [];
+    // None of its steps started and its waits hold it: it waits to start (#1839).
+    node.waitingToStart = live && !started && !lead && node.holding.length > 0;
+    // Its steps that wait for room, each with where and its place (#1839).
+    node.queued = live && !lead ? steps.flatMap((t) => {
+      const spot = stepInLine(t, peers);
+      return spot ? [{ step: t.step, task: t.id, ...spot, text: stepInLineText(spot), raisedText: stepRaisedText(spot), moves: [] }] : [];
+    }) : [];
     // Its bare #N waits are in the plans' tracker repository, where its own record is.
     return { node, works, repo: repoOf(record?.url) };
   }
@@ -267,7 +284,18 @@ const plansGraph = (() => {
   ///   - `holding`: the waits that still hold it, which Start now drops;
   ///   - `after`: the keys of the nodes its arrows come from, in wait order; `heldBy`: the
   ///     keys of the waits no plan will meet that hold it, directly or through the plans it
-  ///     waits for; `chain`: its chain's index.
+  ///     waits for; `chain`: its chain's index;
+  ///   - `priority` ("urgent", "high", "normal" or "low", #1839); `waitingToStart` (none of its
+  ///     steps started and its waits hold it) and `moves`, the ways it moves by hand among the
+  ///     plans waiting at its priority ("up", "down", "top"; none when it waits alone there: the
+  ///     agent says which of them goes first);
+  ///   - `queued`: each of its steps that waits for room, { step, task, where ("line": the boss's
+  ///     line, "peer": a peer's queue for a slot), place, of (the squad or peer it waits for, or
+  ///     the peer it is queued at), peer, ranked, priority, raised, asNormal, text, raisedText,
+  ///     moves }: its place in words ("2nd in line on belton-devbox", and ", which ranks it as
+  ///     normal among other bosses' tasks" when the peer does, `asNormal`) and whether it moved up
+  ///     for waiting long, and the ways it moves among those waiting where it does at its
+  ///     priority, next first (none on an older peer, which starts its queue first in, first out).
   ///   A wait no plan will meet is a node (`type` "hold") of its own: `key` ("wait:#1398"),
   ///   `wait`, `why` ("no-plan", "blocked", "failed" or "cancelled"), `text` (what it says:
   ///   "#1398: open, and no plan works on it"), `open`, `plans` (the plans here that work or
@@ -279,13 +307,17 @@ const plansGraph = (() => {
   /// - `chains`: each chain's node keys, in order: the chains with a plan that hasn't ended
   ///   first, then by their oldest plan.
   /// - `peers`: each of the squad's peers (`peers`), { id, name, machine, steps, slots, running,
-  ///   queued, free, paused }: the plan steps it runs now ({ plan, step, task }), its task
-  ///   slots, how many tasks it runs and has queued, its free slots (when it says its load) and
-  ///   whether it is paused.
+  ///   queued, free, paused, queue }: the plan steps it runs now ({ plan, step, task }), its task
+  ///   slots, how many tasks it runs and has queued, its free slots (when it says its load),
+  ///   whether it is paused, and this agent's tasks in its queue for a slot (#1839), { ranked,
+  ///   tasks: { place, plan, step, task, priority, text } next first }, or null when the agent
+  ///   doesn't say: an older peer (not `ranked`) starts its queue first in, first out, and its
+  ///   places count only this agent's tasks.
   function of(state, { now = Date.now() } = {}) {
     const families = planFamilies(state?.tasks ?? [], state?.runLinks ?? []);
     const runs = state?.runs ?? [];
-    const plans = new Map([...families.values()].sort((a, b) => a.id - b.id).map((p) => [p.id, planOf(p, runs)]));
+    const peerList = state?.peers ?? [];
+    const plans = new Map([...families.values()].sort((a, b) => a.id - b.id).map((p) => [p.id, planOf(p, runs, peerList)]));
     const shown = [...plans.values()].filter(({ node: n }) => n.live || (n.endedMs != null && now - n.endedMs <= DAY));
     const isShown = new Set(shown.map((p) => p.node.id));
     const holds = new Map();
@@ -387,8 +419,9 @@ const plansGraph = (() => {
 
     const running = nodes.filter((n) => n.type === "plan" && n.live)
       .flatMap((n) => n.running.map((r) => ({ plan: n.id, step: r.step, task: r.task, peer: r.peer })));
+    movesOf(nodes.filter((n) => n.type === "plan" && n.live), peerList);
     const count = (n) => (Number.isFinite(n) ? n : null);
-    const peers = (state?.peers ?? []).map((p) => {
+    const peers = peerList.map((p) => {
       const load = p.load ?? null;
       const [slots, busy] = [count(load?.slots), count(load?.running)];
       const report = p.availability?.pause;
@@ -402,9 +435,72 @@ const plansGraph = (() => {
         queued: count(load?.queued),
         free: slots == null ? null : Math.max(0, slots - (busy ?? 0)),
         paused: Boolean(p.paused || p.availability?.standby || (report != null ? report !== "online" : load?.paused)),
+        queue: queueOf(p),
       };
     });
     return { now, nodes, arrows, chains: chains.map((chain) => chain.map((n) => n.key)), peers };
+  }
+
+  /// Peer `p`'s queue as the agent says it (its `queue`), or null when it doesn't: whether it
+  /// starts it by rank, and this agent's tasks in it, next first, each with its place, the plan
+  /// step it is (or the task, `task`, of one that isn't a plan's) and the priority it waits at,
+  /// and what the peer's card says of it ("plan 668: graph · 2nd in line · urgent", with ",
+  /// ranked as normal among other bosses' tasks" when the peer ranks it so).
+  function queueOf(p) {
+    if (!p.queue) return null;
+    const ranked = Boolean(p.queue.ranked);
+    const tasks = (p.queue.tasks ?? []).filter((q) => Number.isFinite(q.place)).map((q) => {
+      const [plan, step] = [q.origin?.plan ?? null, q.origin?.step ?? null];
+      const priority = planPriorityLevel(q.rank?.priority).value;
+      const what = plan != null && step != null ? `plan ${plan}: ${step}` : q.origin?.task != null ? `task #${q.origin.task}` : "a task";
+      const place = ranked ? `${lineOrdinal(q.place)} in line` : `${lineOrdinal(q.place)} of yours`;
+      const ranks = priority === "normal" ? "" : ` · ${priority}${q.as_normal ? `, ranked as ${PEER_AS_NORMAL}` : ""}`;
+      return { place: q.place, plan, step, task: q.origin?.task ?? null, priority, text: `${what} · ${place}${ranks}` };
+    }).sort((a, b) => a.place - b.place);
+    return { ranked, tasks };
+  }
+
+  /// What moves by hand within its priority (#1839), the agent being the judge: a plan waiting to
+  /// start among the plans waiting at its priority (all ways, while another waits there: which
+  /// goes first is the agent's), and a step that waits for room among the steps waiting where it
+  /// does at its priority, next first: in the boss's line, those waiting for the same squad or
+  /// peer; in a peer's queue (one that starts it by rank), this agent's plan steps queued there.
+  /// The first one doesn't move up or to the top, nor the last down; a step alone, or queued at
+  /// an older peer, doesn't move. `live` are the plans' nodes that haven't ended, `peers` the
+  /// connected peers with their queues.
+  function movesOf(live, peers) {
+    for (const n of live) {
+      const others = live.some((m) => m !== n && m.waitingToStart && m.priority === n.priority);
+      n.moves = n.waitingToStart && others ? ["up", "down", "top"] : [];
+    }
+    const groups = new Map();
+    const join = (key, member) => (groups.get(key) ?? groups.set(key, []).get(key)).push(member);
+    const queued = new Map();
+    for (const n of live) {
+      for (const q of n.queued) {
+        queued.set(`${n.id}\u0000${q.step}`, q);
+        if (q.where === "line") join(`line\u0000${q.of}\u0000${q.priority}`, { q, place: q.place, order: q.task });
+      }
+    }
+    const ids = new Set(live.map((n) => n.id));
+    for (const p of peers) {
+      if (!p.queue?.ranked) continue;
+      for (const e of p.queue.tasks ?? []) {
+        const [plan, step] = [e.origin?.plan, e.origin?.step];
+        if (plan == null || step == null || !ids.has(plan) || !Number.isFinite(e.place)) continue;
+        const q = queued.get(`${plan}\u0000${step}`);
+        const own = q?.where === "peer" && q.of === p.name ? q : null;
+        join(`peer\u0000${p.name}\u0000${planPriorityLevel(e.rank?.priority).value}`, { q: own, place: e.place, order: e.task_id ?? 0 });
+      }
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => a.place - b.place || a.order - b.order);
+      group.forEach(({ q }, i) => {
+        if (!q || group.length < 2) return;
+        const last = i === group.length - 1;
+        q.moves = i === 0 ? ["down"] : last ? ["up", "top"] : ["up", "down", "top"];
+      });
+    }
   }
 
   return { DAY, STATUSES, of };

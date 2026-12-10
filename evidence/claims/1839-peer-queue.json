@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "PEER-QUEUE-ORDER-1839",
+      "area": "agents",
+      "claim": "A worker starts the tasks waiting for its slots by priority, then by arrival, instead of first in, first out (issue #1839). Each task carries its rank in its request: its plan's priority, one up for a step that waited past its boss's limit, and its place in its boss's order (set by hand, else when the step began to wait); a task from an older boss, whose request has none, is normal, and so is a priority from a newer boss that the worker doesn't know. Places only order one boss's tasks of a priority among the turns they hold, never ahead of another boss's task. A task_rank message from a task's own boss gives it a new rank at once, and nothing for another boss's task. Each boss's load says where its tasks are in the whole queue.",
+      "tests": [
+        "lib::agent::slots::a_peers_queue_starts_by_priority_then_arrival"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-OLDER-1839",
+      "area": "agents",
+      "claim": "An older peer, whose hello doesn't say ranks, keeps its queue first in, first out (issue #1839): it reads a ranked task_request as it always did, and a task_rank as a message type it ignores. Its boss never sends it task_rank: moving a task up changes only what the request carries if it is sent again, and the boss takes the older peer's queue in the order it sent the tasks it says are queued. A peer that says ranks is told the new rank, once.",
+      "tests": [
+        "lib::agent::queues::an_older_peer_keeps_first_in_first_out"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-RERANK-1839",
+      "area": "agents",
+      "claim": "Raising a waiting plan's priority reorders its tasks queued on a peer (issue #1839): plans 1 and 2 each send a step to a worker whose slots are busy, plan 1's first. Raised to high, plan 2's run tells the worker, which puts its step first in its queue; the boss knows the worker's queue in order from its load (edit 1st, fix 2nd), and once a slot frees up plan 2's step starts, while plan 1's waits on, first in line now. A queued step's member is told each new rank once: as another plan's step moves ahead of it by hand, as it moves up for waiting past the limit, and as its plan's priority changes; nothing once its task ended.",
+      "tests": [
+        "agents::raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer",
+        "lib::plan::priority::a_queued_steps_member_is_told_each_new_rank"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-MOVE-1839",
+      "area": "agents",
+      "claim": "A plan step whose task is queued at its member moves by hand among the boss's steps queued there at its priority (issue #1839): each of them gets its new place, which its run keeps and its member is told, so the member starts them in that order; a step at another priority keeps its place, and a step that isn't queued there, or is first or last already, doesn't move.",
+      "tests": [
+        "lib::plan::priority::moving_a_step_queued_at_its_member_tells_the_member_its_new_place"
+      ]
+    }
+  ]
+}

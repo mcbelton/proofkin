@@ -653,6 +653,11 @@ struct LimitsArgs {
     /// 10).
     #[arg(long, value_name = "N")]
     queue: Option<u32>,
+    /// Whose plans' priority above normal starts their tasks ahead of other bosses' tasks
+    /// waiting for a slot: only your own bosses' (own, the default; another person's boss's
+    /// tasks wait as normal among the others'), or every boss's (all).
+    #[arg(long, value_name = "WHOSE")]
+    honor_priority: Option<proofkin::profile::HonorPriority>,
     /// Go back to the defaults first, then apply the options given.
     #[arg(long)]
     reset: bool,
