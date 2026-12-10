@@ -1145,18 +1145,23 @@ fn check_sdks(check: &mut ToolCheck, listed: &str) {
 pub fn share_tools(share: &Share, path: &OsStr) -> Vec<ShareTool> {
     check_tools(&share.name, &share.path, &share.checks, path)
         .into_iter()
-        .map(|check| ShareTool {
-            tool: check.tool.name().to_owned(),
-            failing: if check.ok() {
-                Vec::new()
-            } else {
-                check.checks.clone()
-            },
-            needs: check.unmet.as_ref().map(Wanted::describe),
-            version: check.version,
-            fix: check.fix,
-        })
+        .map(told)
         .collect()
+}
+
+/// What peers learn of one tool `doctor` checked (see [`share_tools`]).
+pub(crate) fn told(check: ToolCheck) -> ShareTool {
+    ShareTool {
+        tool: check.tool.name().to_owned(),
+        failing: if check.ok() {
+            Vec::new()
+        } else {
+            check.checks.clone()
+        },
+        needs: check.unmet.as_ref().map(Wanted::describe),
+        version: check.version,
+        fix: check.fix,
+    }
 }
 
 #[cfg(test)]

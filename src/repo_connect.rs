@@ -14,8 +14,10 @@
 //! 4. [`Stage::Ci`]: its CI: the GitHub Actions workflows it has, or Add CI's pull request
 //!    (see [`crate::add_ci`]) when it has none. On Azure Repos, its Azure Pipelines: the
 //!    pipeline YAML files in it and the pipelines az lists for it (see
-//!    [`crate::azure_repos::pipelines`]); there is nothing to add there: a pull request's build
-//!    validations are its CI.
+//!    [`crate::azure_repos::pipelines`]), and its base branch's policies (see
+//!    [`crate::azure_repos::branch_policies`]); there is nothing to add there: a pull request's
+//!    build validations are its CI. What it found is kept for the fit report (see
+//!    [`crate::repo_fit`]).
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
@@ -278,7 +280,7 @@ pub struct OnWorker {
 }
 
 /// A GitHub Actions workflow of the repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workflow {
     pub file: String,
     /// It runs on pull requests.
@@ -999,21 +1001,30 @@ impl<'a> Connector<'a> {
     }
 
     /// The Azure Pipelines of `repo`, on Azure Repos: the pipeline YAML files in its `clone`,
-    /// and the pipelines az lists for it, with the YAML each runs. GitHub Actions don't run
-    /// there, and Add CI writes their workflows, so there is nothing to add.
+    /// and the pipelines az lists for it, with the YAML each runs, and its base branch's
+    /// policies. GitHub Actions don't run there, and Add CI writes their workflows, so there is
+    /// nothing to add.
     async fn find_pipelines(&self, repo: RepoRef, clone: &Repo) -> Result<Found> {
         let mut yaml = pipeline_yaml(&clone.path);
-        let listed =
-            match crate::repo_account::kept_account(&self.owner.dir, &repo, self.store, self.cli)
-                .await
-            {
-                Ok((account, token)) => {
-                    let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
-                    crate::azure_repos::pipelines(self.cli, &azure, &account, &token).await
-                }
-                Err(e) => Err(e),
-            };
+        let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
+        let kept =
+            crate::repo_account::kept_account(&self.owner.dir, &repo, self.store, self.cli).await;
+        let listed = match &kept {
+            Ok((account, token)) => {
+                crate::azure_repos::pipelines(self.cli, &azure, account, token).await
+            }
+            Err(e) => Err(anyhow!("{e:#}")),
+        };
+        let policies = match &kept {
+            Ok((account, token)) => {
+                crate::azure_repos::branch_policies(self.cli, &azure, account, token, &clone.branch)
+                    .await
+                    .and_then(|configs| crate::repo_fit::azure_rules(&configs, &clone.branch))
+            }
+            Err(e) => Err(anyhow!("{e:#}")),
+        };
         let mut lines = Vec::new();
+        let mut pipelines_error = None;
         let pipelines = match listed {
             Ok((pipelines, count)) => {
                 for p in &pipelines {
@@ -1068,16 +1079,51 @@ impl<'a> Connector<'a> {
                 lines.push(format!(
                     "Azure Pipelines: az couldn't list the pipelines that build it: {e:#}"
                 ));
+                pipelines_error = Some(format!("{e:#}"));
                 Vec::new()
             }
         };
         yaml.sort();
+        let (rules, rules_error) = match policies {
+            Ok(rules) => {
+                let builds: Vec<&str> = rules
+                    .checks
+                    .iter()
+                    .filter(|c| c.source == crate::repo_fit::CheckSource::BuildValidation)
+                    .map(|c| c.name.as_str())
+                    .collect();
+                if !builds.is_empty() {
+                    lines.push(format!(
+                        "Azure Repos: the {} branch's build validations: {}",
+                        clone.branch,
+                        builds.join(", ")
+                    ));
+                }
+                (Some(rules), None)
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "Azure Repos: az couldn't list the {} branch's policies: {e:#}",
+                    clone.branch
+                ));
+                (None, Some(format!("{e:#}")))
+            }
+        };
         lines.push(
             "Azure Repos: a pull request's blocking build validations are its CI. The boss merges \
              a plan's pull request once they pass on its head; one no build validation applies \
              to, on the checks the folder's agent ran, once its branch policies pass"
                 .into(),
         );
+        let seen = crate::repo_fit::CiSeen {
+            at_ms: crate::check_history::now_ms(),
+            workflows: Vec::new(),
+            pipelines: pipelines.clone(),
+            yaml: yaml.clone(),
+            pipelines_error,
+            rules_error,
+        };
+        self.keep_ci(&repo, seen, rules, &mut lines);
         Ok(Found {
             stage: Stage::Ci,
             repo,
@@ -1139,6 +1185,14 @@ impl<'a> Connector<'a> {
                 offer.path
             )
         });
+        let yaml = pipeline_yaml(&clone.path);
+        let seen = crate::repo_fit::CiSeen {
+            at_ms: crate::check_history::now_ms(),
+            workflows: workflows.clone(),
+            yaml: yaml.clone(),
+            ..crate::repo_fit::CiSeen::default()
+        };
+        self.keep_ci(&repo, seen, None, &mut lines);
         Ok(Found {
             stage: Stage::Ci,
             repo,
@@ -1147,11 +1201,28 @@ impl<'a> Connector<'a> {
             detail: Detail::Ci {
                 workflows,
                 pipelines: Vec::new(),
-                yaml: pipeline_yaml(&clone.path),
+                yaml,
                 other,
                 add_ci,
             },
         })
+    }
+
+    /// Keeps what the CI stage found of `repo` (and on Azure Repos, its base branch's `rules`)
+    /// in the owner's profile, for the fit report (see [`crate::repo_fit`]); says so in `lines`
+    /// when it can't.
+    fn keep_ci(
+        &self,
+        repo: &RepoRef,
+        seen: crate::repo_fit::CiSeen,
+        rules: Option<crate::repo_fit::RulesSeen>,
+        lines: &mut Vec<String>,
+    ) {
+        if let Err(e) = crate::repo_fit::keep_ci(&self.owner.dir, repo, seen, rules) {
+            lines.push(format!(
+                "Couldn't keep what it found for the fit report: {e:#}"
+            ));
+        }
     }
 
     async fn apply_ci(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
@@ -1314,7 +1385,7 @@ fn names(on: &[OnWorker]) -> String {
 }
 
 /// How the owner knows `account`, for `repo`.
-fn describe(account: &RepoAccount, repo: &RepoRef) -> String {
+pub(crate) fn describe(account: &RepoAccount, repo: &RepoRef) -> String {
     match account {
         RepoAccount::GhAuth { user } => format!("gh auth account {user}"),
         RepoAccount::GithubToken => format!("the token kept for {repo}"),
@@ -1960,6 +2031,18 @@ mod tests {
             ["GitHub Actions: .github/workflows/ci.yml runs on pull requests"]
         );
         assert!(found.ask.is_none());
+        // What it found is kept for the fit report, whose CI row uses it.
+        let kept = crate::repo_fit::Saved::load(&owner.dir).unwrap();
+        let ci = &kept.ci[&crate::repo_fit::repo_key(&recognize(&request.url).unwrap())];
+        assert_eq!(
+            ci.workflows,
+            [Workflow {
+                file: ".github/workflows/ci.yml".into(),
+                pull_requests: true,
+            }]
+        );
+        let fit = crate::repo_fit::fit(&owner, "app").unwrap();
+        assert_eq!(fit.rows[2].status, crate::repo_fit::Status::WorksFully);
 
         // A first plan on the worker's folder, saved as a playbook only after the OK.
         let found = connector
@@ -2201,6 +2284,18 @@ mod tests {
             { "id": 13, "name": "nightly", "yamlFilename": "/ci/nightly.yml" },
             { "id": 14, "name": "release\u{1b}[31m" },
         ]);
+        let policy = |kind: &str, settings: Value| {
+            serde_json::json!({
+                "isBlocking": true,
+                "isEnabled": true,
+                "type": { "displayName": kind },
+                "settings": settings,
+            })
+        };
+        state["branchPolicies"] = serde_json::json!([
+            policy("Build", serde_json::json!({ "displayName": "app CI" })),
+            policy("Work item linking", serde_json::json!({})),
+        ]);
         std::fs::write(az_dir.join("state.json"), state.to_string()).unwrap();
         let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
         let request = Request {
@@ -2252,6 +2347,7 @@ mod tests {
                 "Azure Pipelines: .azure-pipelines/docs.yml is in the repository, but no pipeline \
                  runs it. To make it the pull requests' CI, create a pipeline from it and add \
                  that pipeline to the main branch's policies as a build validation",
+                "Azure Repos: the main branch's build validations: Build (app CI)",
                 "Azure Repos: a pull request's blocking build validations are its CI. The boss \
                  merges a plan's pull request once they pass on its head; one no build \
                  validation applies to, on the checks the folder's agent ran, once its branch \
@@ -2323,6 +2419,32 @@ mod tests {
                 show(14),
             ]
         );
+        // And the main branch's policies, by the repository's ID.
+        assert!(
+            calls.iter().any(|call| call["args"]
+                == serde_json::json!([
+                    "repos",
+                    "policy",
+                    "list",
+                    "--organization=https://dev.azure.com/acme",
+                    "--project=app",
+                    "--repository-id=app-id",
+                    "--branch=refs/heads/main",
+                    "--output",
+                    "json",
+                ])),
+            "{calls:?}"
+        );
+        // What it found is kept for the fit report: its CI and its merge rules.
+        let fit = crate::repo_fit::fit(&owner, "app").unwrap();
+        let statuses: Vec<crate::repo_fit::Status> = fit.rows.iter().map(|r| r.status).collect();
+        use crate::repo_fit::Status::*;
+        assert_eq!(
+            statuses,
+            [WorksPartly, Missing, WorksFully, NeedsAPerson, Missing],
+            "{fit:#?}"
+        );
+        assert!(fit.rows[3].why.starts_with("Check for linked work items"));
         // Nothing changed: the clone and its link are as they were.
         assert_eq!(linked_on(&worker, &repo).unwrap(), Some(linked));
         assert!(worker.shares().unwrap().get("app").is_none());

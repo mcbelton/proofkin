@@ -12,7 +12,7 @@ use crate::agent::{Agent, AgentConfig};
 use crate::llm::Provider;
 use crate::llm::copilot::find_copilot_cli;
 use crate::profile::{Profile, SecretStore, data_root};
-use crate::protocol::{ShareToolchain, ToolchainOrigin};
+use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
 use crate::shares::Share;
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`.
@@ -206,13 +206,105 @@ async fn github_policy_ready(profile: &Profile) -> Result<bool> {
     };
     let user = creds.user.clone();
     let api = crate::tracker::GhApi::new(creds.clone());
+    let api = ReadOnce::new(&api);
     let probe = crate::github_policy::GhProbe(creds);
     let (ready, lines) = github_policy_lines(&repos, &user, &probe).await;
     let (signed, signing) = signing_lines(&repos, &api).await;
-    for line in lines.into_iter().chain(signing) {
+    let rules = merge_rules_lines(&profile.dir, &repos, &api).await;
+    for line in lines.into_iter().chain(signing).chain(rules) {
         println!("{line}");
     }
     Ok(ready && signed)
+}
+
+/// A [`Hub`](crate::pulls::approvals::Hub) that asks `hub` for each REST endpoint once and
+/// answers it again as it did: Doctor's signed-commit check and the merge rules it keeps for
+/// the fit report read the same rulesets and branch protection.
+struct ReadOnce<'a> {
+    hub: &'a dyn crate::pulls::approvals::Hub,
+    answers: std::sync::Mutex<BTreeMap<String, std::result::Result<serde_json::Value, String>>>,
+}
+
+impl<'a> ReadOnce<'a> {
+    fn new(hub: &'a dyn crate::pulls::approvals::Hub) -> Self {
+        Self {
+            hub,
+            answers: std::sync::Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::pulls::approvals::Hub for ReadOnce<'_> {
+    async fn get(&self, endpoint: &str) -> Result<serde_json::Value> {
+        let kept = self.answers.lock().unwrap().get(endpoint).cloned();
+        let answer = match kept {
+            Some(answer) => answer,
+            None => {
+                let answer = self.hub.get(endpoint).await.map_err(|e| format!("{e:#}"));
+                self.answers
+                    .lock()
+                    .unwrap()
+                    .insert(endpoint.to_owned(), answer.clone());
+                answer
+            }
+        };
+        answer.map_err(anyhow::Error::msg)
+    }
+
+    async fn graphql(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<crate::tracker::Reply> {
+        self.hub.graphql(query, variables).await
+    }
+
+    async fn post(&self, endpoint: &str, body: serde_json::Value) -> Result<()> {
+        self.hub.post(endpoint, body).await
+    }
+}
+
+/// Doctor's lines for the merge rules of each of `repos` on GitHub, read from the rulesets and
+/// classic branch protection of its base branch as `hub` answers them (the reads of
+/// [`signing_lines`]), which it keeps in the profile at `profile_dir` for the fit report (see
+/// [`crate::repo_fit`]). They don't make the machine unready: rules that need a person only
+/// hold pull requests for them.
+async fn merge_rules_lines(
+    profile_dir: &Path,
+    repos: &[crate::github::Repo],
+    hub: &dyn crate::pulls::approvals::Hub,
+) -> Vec<String> {
+    use crate::repo_account::{RepoHost, RepoRef};
+    let mut lines = Vec::new();
+    for repo in repos {
+        if RepoHost::of_host(&repo.host) != RepoHost::Github {
+            continue;
+        }
+        let rules = crate::repo_fit::github_rules(hub, &repo.slug, &repo.branch).await;
+        let what = format!("github {} (merge rules)", repo.name);
+        let said = match rules.unreadable.as_slice() {
+            [] => format!(
+                "read {}'s rules on {}: proofkin repo show {} says what a merge waits for",
+                repo.slug, repo.branch, repo.name
+            ),
+            unread => format!("couldn't read {}", unread.join("; ")),
+        };
+        let ok = rules.unreadable.is_empty();
+        let repo_ref = RepoRef {
+            host: repo.host.clone(),
+            slug: repo.slug.clone(),
+        };
+        match crate::repo_fit::keep_rules(profile_dir, &repo_ref, rules) {
+            Ok(()) => lines.push(report_line(ok, &what, &said)),
+            Err(e) => lines.push(report_line(
+                false,
+                &what,
+                &format!("couldn't keep them for proofkin repo show: {e:#}"),
+            )),
+        }
+    }
+    lines
 }
 
 /// Reports whether the built-in Azure Data Explorer MCP server can start here: Node.js 18+
@@ -782,6 +874,12 @@ pub fn share_toolchain(
         &share.checks,
         share.worktrees.then_some(worktrees_dir),
     );
+    toolchain_of(share, &found)
+}
+
+/// What peers learn about the Rust toolchain of `share`'s Cargo checks from what `doctor`
+/// `found` of it (see [`share_toolchain`]).
+fn toolchain_of(share: &Share, found: &[ToolchainCheck]) -> Option<ShareToolchain> {
     let place = found
         .iter()
         .rev()
@@ -876,22 +974,30 @@ impl Toolchains {
 }
 
 /// Prints the Rust toolchain checks of `profile`'s shared folders whose checks run Cargo;
-/// returns whether all passed.
-fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<bool> {
+/// returns whether all passed, with what peers learn of each folder's toolchain.
+fn rust_toolchains_ready(
+    profile: &Profile,
+    tools: &dyn RustTools,
+) -> Result<(bool, BTreeMap<String, ShareToolchain>)> {
     let shares = profile.shares()?;
     let root = profile.worktrees_dir();
     let (mut ready, mut checked) = (true, false);
+    let mut toolchains = BTreeMap::new();
     for share in &shares.shares {
         let worktree_root = share.worktrees.then_some(root.as_path());
-        for check in check_rust_toolchains(
+        let found = check_rust_toolchains(
             tools,
             &share.name,
             &share.path,
             &share.checks,
             worktree_root,
-        ) {
+        );
+        for check in &found {
             checked = true;
             ready &= report(check.ok(), &check.what, check.detail());
+        }
+        if let Some(toolchain) = toolchain_of(share, &found) {
+            toolchains.insert(share.name.clone(), toolchain);
         }
     }
     if !checked {
@@ -900,21 +1006,30 @@ fn rust_toolchains_ready(profile: &Profile, tools: &dyn RustTools) -> Result<boo
             profile.name
         );
     }
-    Ok(ready)
+    Ok((ready, toolchains))
 }
 
 /// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
 /// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
-/// PATH) finds them, each problem with its fix (#1154); returns whether all passed.
-fn check_tools_ready(profile: &Profile, path: &std::ffi::OsStr) -> Result<bool> {
+/// PATH) finds them, each problem with its fix (#1154); returns whether all passed, with what
+/// peers learn of each folder's tools.
+fn check_tools_ready(
+    profile: &Profile,
+    path: &std::ffi::OsStr,
+) -> Result<(bool, BTreeMap<String, Vec<ShareTool>>)> {
     let shares = profile.shares()?;
     let (mut ready, mut checked) = (true, false);
+    let mut told = BTreeMap::new();
     for share in &shares.shares {
         let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
-        for check in found {
+        for check in &found {
             checked = true;
             ready &= report(check.ok(), &check.what, check.detail());
         }
+        told.insert(
+            share.name.clone(),
+            found.into_iter().map(crate::check_tools::told).collect(),
+        );
     }
     if !checked {
         println!(
@@ -922,7 +1037,39 @@ fn check_tools_ready(profile: &Profile, path: &std::ffi::OsStr) -> Result<bool> 
             profile.name
         );
     }
-    Ok(ready)
+    Ok((ready, told))
+}
+
+/// Keeps what Doctor found of the tools each of `profile`'s shared folders' checks need, for
+/// the fit report (see [`crate::repo_fit`]).
+fn keep_tools(
+    profile: &Profile,
+    toolchains: BTreeMap<String, ShareToolchain>,
+    tools: BTreeMap<String, Vec<ShareTool>>,
+) {
+    let at_ms = crate::check_history::now_ms();
+    let mut seen: BTreeMap<String, crate::repo_fit::ToolsSeen> = tools
+        .into_iter()
+        .map(|(share, tools)| {
+            let seen = crate::repo_fit::ToolsSeen {
+                at_ms,
+                toolchain: None,
+                tools,
+            };
+            (share, seen)
+        })
+        .collect();
+    for (share, toolchain) in toolchains {
+        seen.entry(share)
+            .or_insert_with(|| crate::repo_fit::ToolsSeen {
+                at_ms,
+                ..Default::default()
+            })
+            .toolchain = Some(toolchain);
+    }
+    if let Err(e) = crate::repo_fit::keep_tools(&profile.dir, seen) {
+        println!("  could not keep the folders' tools for proofkin repo show: {e:#}");
+    }
 }
 
 /// Where Playwright keeps its browsers, with `var` reading the environment:
@@ -1177,13 +1324,16 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
             profile.name
         );
-        ready &= rust_toolchains_ready(profile, &SystemRust)?;
+        let (rust_ready, toolchains) = rust_toolchains_ready(profile, &SystemRust)?;
+        ready &= rust_ready;
         println!(
             "  Tools of profile {}'s folders' checks, as this shell's PATH finds them:",
             profile.name
         );
         let path = std::env::var_os("PATH").unwrap_or_default();
-        ready &= check_tools_ready(profile, &path)?;
+        let (tools_ready, tools) = check_tools_ready(profile, &path)?;
+        ready &= tools_ready;
+        keep_tools(profile, toolchains, tools);
         println!(
             "  GitHub's answers about profile {}'s linked repositories:",
             profile.name
@@ -1357,6 +1507,98 @@ mod tests {
         );
         let (ready, _) = signing_lines(&repos[1..], &hub).await;
         assert!(ready);
+    }
+
+    /// #1893: `proofkin doctor --profile` reads each linked GitHub repository's merge rules from
+    /// the rulesets and branch protection it reads for signed commits, says so, and keeps them
+    /// for `proofkin repo show`; an Azure Repos repository isn't asked of GitHub.
+    #[tokio::test]
+    async fn doctor_keeps_each_github_repositorys_merge_rules_for_the_fit_report() {
+        use crate::github_policy::tests::repo;
+        let dir = tempfile::tempdir().unwrap();
+        let mut azure = repo("acme/app/app");
+        azure.host = "dev.azure.com".into();
+        let repos = [repo("acme/shop"), azure];
+        let hub = Rules(BTreeMap::from([(
+            "repos/acme/shop/rules/branches/main".to_owned(),
+            serde_json::json!([{"type": "pull_request", "parameters": {
+                "required_approving_review_count": 2,
+            }}]),
+        )]));
+
+        let lines = merge_rules_lines(dir.path(), &repos, &hub).await;
+        assert_eq!(
+            lines,
+            [
+                "  OK   github shop (merge rules) read acme/shop's rules on main: proofkin repo \
+                 show shop says what a merge waits for"
+            ]
+        );
+        let kept = crate::repo_fit::Saved::load(dir.path()).unwrap();
+        let rules = &kept.rules["github.com/acme/shop"];
+        assert_eq!((rules.reviewers, rules.branch.as_str()), (2, "main"));
+        assert_eq!(kept.rules.len(), 1, "{kept:?}");
+    }
+
+    /// #1893: Doctor asks GitHub for each repository's rulesets and branch protection once: its
+    /// signed-commit check and the merge rules it keeps for the fit report read the same
+    /// answers, an error ("Branch not protected") as GitHub gave it.
+    #[tokio::test]
+    async fn doctor_reads_each_branchs_rules_once_for_signed_commits_and_the_fit_report() {
+        use crate::github_policy::tests::repo;
+        struct Counted(Rules, std::sync::Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl crate::pulls::approvals::Hub for Counted {
+            async fn get(&self, endpoint: &str) -> Result<serde_json::Value> {
+                self.1.lock().unwrap().push(endpoint.to_owned());
+                self.0.get(endpoint).await
+            }
+
+            async fn graphql(
+                &self,
+                query: &str,
+                variables: serde_json::Value,
+            ) -> Result<crate::tracker::Reply> {
+                self.0.graphql(query, variables).await
+            }
+
+            async fn post(&self, endpoint: &str, body: serde_json::Value) -> Result<()> {
+                self.0.post(endpoint, body).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos = [repo("acme/shop")];
+        let hub = Counted(
+            Rules(BTreeMap::from([(
+                "repos/acme/shop/rules/branches/main".to_owned(),
+                serde_json::json!([{"type": "pull_request", "parameters": {
+                    "required_approving_review_count": 2,
+                }}]),
+            )])),
+            std::sync::Mutex::default(),
+        );
+        let once = ReadOnce::new(&hub);
+
+        let (ready, _) = signing_lines(&repos, &once).await;
+        assert!(ready);
+        let lines = merge_rules_lines(dir.path(), &repos, &once).await;
+        assert!(
+            lines[0].starts_with("  OK   github shop (merge rules)"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            *hub.1.lock().unwrap(),
+            [
+                "repos/acme/shop/rules/branches/main",
+                "repos/acme/shop/branches/main/protection",
+            ]
+        );
+        let kept = crate::repo_fit::Saved::load(dir.path()).unwrap();
+        let rules = &kept.rules["github.com/acme/shop"];
+        assert_eq!(rules.reviewers, 2);
+        assert!(rules.unreadable.is_empty(), "{rules:?}");
     }
 
     /// Issue #1319: on a Windows worker, doctor says whether a model step can link Rust code

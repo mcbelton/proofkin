@@ -29611,6 +29611,27 @@ fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_sta
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #1893: Connect a repository's last stage shows the fit report of
+/// `GET /api/repos/{folder}/fit` for the folder the clone stage found: a row each for Host,
+/// Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works
+/// partly, Needs a person or Missing) beside its colour, why, and its fix with a link to the doc
+/// or the setting. It sends nothing that changes anything, Close works while it loads, and a
+/// report that can't be loaded is said inline in the server's words while Connect still finishes
+/// (tests/repo_fit_stage.test.cjs, run in node).
+#[test]
+fn connect_a_repositorys_last_stage_shows_each_fit_row_with_its_status_in_words_and_its_fix() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_fit_stage.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the fit report stage's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// From an idea's A new repository on a connected worker that isn't a digital worker: the
 /// hint names such workers, a peer that doesn't link a new repository for you says so under
 /// the name, the server's refusal shows inline keeping what was typed, declining makes
@@ -30176,6 +30197,135 @@ async fn a_linked_repository_without_ci_is_offered_add_ci_and_merging_on_this_ag
         unknown.body
     );
     page.agent.shutdown().await;
+}
+
+/// #1893: GET /api/repos/{name}/fit answers the fit report of a linked repository, its five
+/// rows from what Connect and doctor kept, and `proofkin repo show` prints the same rows.
+/// Neither changes anything; a folder that isn't a linked repository is refused in the
+/// server's words.
+#[tokio::test]
+async fn the_fit_report_of_a_linked_repository_is_served_and_printed_without_changing_anything() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::repo_account::RepoRef;
+    use proofkin::repo_fit::{CiSeen, RulesSeen};
+
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let (agent, port, token) = ui_of(&profiles, "owner").await;
+    let profile = Profile::open_in(&profiles, "owner").unwrap();
+    profile.save().unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: home.path().join("app"),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let repo = RepoRef {
+        host: "github.com".into(),
+        slug: "acme/app".into(),
+    };
+    // Connect's CI stage found no workflow; doctor read 2 required reviewers.
+    proofkin::repo_fit::keep_ci(&profile.dir, &repo, CiSeen::default(), None).unwrap();
+    let rules = RulesSeen {
+        branch: "main".into(),
+        reviewers: 2,
+        ..RulesSeen::default()
+    };
+    proofkin::repo_fit::keep_rules(&profile.dir, &repo, rules).unwrap();
+    let kept = std::fs::read(proofkin::repo_fit::Saved::path(&profile.dir)).unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    let fit = page.call("GET", "/api/repos/app/fit", None).await;
+    assert_eq!(fit.status, 200, "{}", fit.body);
+    let fit = fit.json();
+    assert_eq!(fit["folder"], "app");
+    assert_eq!(fit["repo"], "github.com/acme/app");
+    assert_eq!(fit["url"], "https://github.com/acme/app");
+    let rows: Vec<(&str, &str)> = fit["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["area"].as_str().unwrap(), r["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("host", "works_fully"),
+            ("tracker", "missing"),
+            ("ci", "missing"),
+            ("merge_rules", "needs_a_person"),
+            ("workers", "missing"),
+        ]
+    );
+    let merge = &fit["rows"][3];
+    assert_eq!(merge["title"], "Merge rules");
+    assert_eq!(merge["status_label"], "Needs a person");
+    assert_eq!(
+        merge["why"],
+        "2 required reviewers: pull requests wait for people"
+    );
+    assert_eq!(
+        merge["fix"]["link"],
+        "https://github.com/acme/app/settings/rules"
+    );
+    assert_eq!(fit["rows"][0]["fix"], Value::Null);
+
+    let unknown = page.call("GET", "/api/repos/nope/fit", None).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("there is no linked repository 'nope'"),
+        "{}",
+        unknown.body
+    );
+    page.agent.shutdown().await;
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["repo", "show", "app", "--profile", "owner"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines[0], "app (github.com/acme/app):");
+    assert!(
+        lines[1].starts_with("  Host         Works fully     GitHub (github.com)"),
+        "{said}"
+    );
+    assert!(
+        lines.contains(
+            &"  Merge rules  Needs a person  2 required reviewers: pull requests wait for people"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("fix: Add CI: proofkin repo add-ci app, or let the boss merge"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read(proofkin::repo_fit::Saved::path(&profile.dir)).unwrap(),
+        kept,
+        "showing the report changed what was kept"
+    );
 }
 
 /// Get started's Set up more reads whether a linked folder's repository keeps plan

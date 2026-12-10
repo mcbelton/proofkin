@@ -234,3 +234,7 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
   the rounds act on with `proofkin share pull-requests <folder> --review-from ada@example.com`.
 - A pull request step's labels (`labels=`, and its repository's `pr_labels:`) go only on
   GitHub's pull requests: on Azure Repos, its result says it didn't add them.
+- Plan runs are tracked as GitHub issues only (a tracker, `proofkin tracker link`): Proofkin
+  makes and links no Azure Boards work items. A branch policy that checks for linked work items
+  holds each of its pull requests for a person, as
+  [the fit report](connect-repository.md#how-well-proofkin-fits-it) says.
