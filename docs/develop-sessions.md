@@ -1,11 +1,11 @@
 # Keeping lead sessions
 
-How an agent keeps the [lead sessions](../README.md#the-develop-tab) of its **Develop** tab,
+How an agent keeps the [lead sessions](../README.md#the-lead-tab) of its **Lead** tab,
 the list that shows them, and the API the list reads them through.
 
 ## The list
 
-The Develop tab lists its sessions beside the conversation, in at most a quarter of its room
+The Lead tab lists its sessions beside the conversation, in at most a quarter of its room
 (180 to 280 px), so the conversation takes most of the pane; when the conversation has little
 room (a narrow window, or wide side panes), the list moves above it. The list and the
 conversation share the tab's height, each scrolling in itself, so under a tall message box
@@ -119,7 +119,7 @@ approval, and `idle` otherwise.
 
 Deleting a session, at hand or archived, keeps it for ten minutes in case you undo it:
 `POST /api/develop/sessions/{id}/undelete` brings it back where it was. After that it is
-gone from the disk, whether you open Develop again or not: the agent removes it when its ten
+gone from the disk, whether you open Lead again or not: the agent removes it when its ten
 minutes end, or as soon as it starts if they ended while it was stopped. The
 [images](../README.md#images-in-a-message) sent with its messages, kept owner-only in the
 profile's `develop/images/<session>`, go with it.
@@ -130,7 +130,7 @@ A lead reads its own session's conversation, never another session's. What carri
 session to the next is what you decide: the lead can propose to keep a decision of yours with
 `remember` (or change one with `update`, or drop one with `forget`), and once you approve it on
 its card, it is a line of [your decisions](owner-decisions.md), which the lead of every session
-that runs on this agent reads first. That line says it was said in a Develop session, never which
+that runs on this agent reads first. That line says it was said in a lead session, never which
 one or what else was said there. Archiving or deleting a session leaves the decisions you
 approved in it.
 

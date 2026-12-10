@@ -20,10 +20,15 @@ const list = {
   replaceChildren() { this.rows = []; },
   append(...rows) { this.rows.push(...rows); },
 };
+const projectList = {
+  rows: [],
+  replaceChildren(...rows) { this.rows = rows; },
+  append(...rows) { this.rows.push(...rows); },
+};
 const state = { peers: [], tasks: [], squads: [] };
 const page = Object.assign(loadApp({}, slice("function availabilityNotice(", "function loadBadge(")), {
   state,
-  $: (selector) => (selector === "#squad-list" ? list : null),
+  $: (selector) => ({ "#squad-list": list, "#project-list": projectList })[selector] ?? null,
   el: (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter((c) => c != null && c !== false) }),
   icon: () => ({ tag: "svg", attrs: {}, children: [] }),
   avatar: () => ({ tag: "span", attrs: { class: "avatar" }, children: [] }),
@@ -115,4 +120,16 @@ assert.deepStrictEqual(plain(squadTargets([any, devs], [w1, w3])), [
 assert.deepStrictEqual(plain(squadTargets([any], [])), [["#any", "#any: any peer on your allowlist, in its data folder"]]);
 assert.deepStrictEqual(plain(squadTargets([old], [w1])), [["#any", "#any: any online member"]]);
 
-console.log("ok: squads and the built-in #any");
+// Settings › Projects (#1815): each project's button to the composer's lead tab says Lead, named
+// "Lead on project <name>"; no button of a project says Develop.
+state.projects = [
+  { name: "shop", tracker: "acme/shop", repos: [{ repo: "acme/api", folders: ["api"] }] },
+  { name: "site", tracker: "acme/site", repos: [{ repo: "acme/web", folders: [] }] },
+];
+page.renderProjects();
+const projectButtons = projectList.rows.map((row) => find(actions(row), (n) => n.tag === "button"));
+assert.deepStrictEqual(projectButtons.map((bs) => [text(bs[0]), bs[0].attrs["aria-label"]]),
+  [["Lead", "Lead on project shop"], ["Lead", "Lead on project site"]]);
+for (const b of projectButtons.flat()) assert.doesNotMatch(`${text(b)} ${b.attrs["aria-label"]}`, /Develop/);
+
+console.log("ok: squads and the built-in #any, and the projects' Lead buttons");

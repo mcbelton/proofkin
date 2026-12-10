@@ -95,7 +95,7 @@ async function deleting(row, yes) {
   await tick();
   assert.ok(confirm.open, "it asks first");
   assert.equal($("#confirm-h").textContent, `Delete the decision “${words}”?`);
-  assert.equal($("#confirm-body").textContent, "The Develop leads and the plan drafter no longer read it. Your other decisions stay as they are.");
+  assert.equal($("#confirm-body").textContent, "The leads and the plan drafter no longer read it. Your other decisions stay as they are.");
   assert.equal($("#confirm-ok").textContent, "Delete decision");
   assert.equal(document.activeElement, $("#confirm-cancel"), "a destructive confirmation starts on Cancel");
   if (!yes) {
@@ -255,7 +255,7 @@ async function run() {
   assert.equal(rows().length, 0);
   assert.equal(error.textContent, "");
   const empty = report.querySelectorAll("p").filter(visible).map((p) => p.textContent);
-  assert.ok(empty.includes("No decisions kept. When you decide something in a Develop session, its lead proposes keeping it in your words, and it is kept here once you approve."), `${empty}`);
+  assert.ok(empty.includes("No decisions kept. When you decide something in a lead session, its lead proposes keeping it in your words, and it is kept here once you approve."), `${empty}`);
   assert.equal(document.activeElement, $("#run-close"));
 
   await fire($("#run-close"), "click");

@@ -624,7 +624,7 @@ pub fn check_writable(topic: &str) -> Result<()> {
     if topic == decisions::TOPIC {
         bail!(
             "{topic} holds the owner's decisions, which change one line at a time, only as the \
-             owner says: on the Knowledge page, or by approving a Develop lead's proposal"
+             owner says: on the Knowledge page, or by approving a lead's proposal"
         );
     }
     Ok(())
@@ -639,7 +639,7 @@ pub fn check_topics(kb: &KnowledgeBase, topics: &[String]) -> Result<()> {
         if topic == decisions::TOPIC {
             bail!(
                 "the knowledge base has no topic '{topic}': the owner's decisions are added by \
-                 approving a Develop lead's proposal to remember one"
+                 approving a lead's proposal to remember one"
             );
         }
         bail!(

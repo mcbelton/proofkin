@@ -14,7 +14,7 @@ use super::*;
 pub(super) const TOOLS: [&str; 3] = ["remember", "update", "forget"];
 
 /// Where a decision the owner approved in a lead session was said.
-const SAID: &str = "in a Develop session";
+const SAID: &str = "in a lead session";
 
 /// Words of the owner's, as they wrote them in one of their messages in the session (their
 /// secrets redacted), and when.
@@ -438,7 +438,7 @@ fn find<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
 }
 
 /// Makes `proposal`, which the owner approved, in their decisions: a decision remembered is
-/// dated when they said it, in a Develop session, and one updated changes in its place.
+/// dated when they said it, in a lead session, and one updated changes in its place.
 pub(super) fn carry_out(s: &Shared, proposal: &Proposal) -> Result<Done> {
     let kb = s.profile_now().knowledge();
     let decided = |words: &Words| decisions::Decision::new(&words.text, SAID, words.said_ms / 1000);
@@ -580,7 +580,7 @@ mod tests {
         decisions::decisions(&text.unwrap_or_default())
     }
 
-    /// Decision `text`, said in a Develop session in the owner's message at `at_ms`, as it is
+    /// Decision `text`, said in a lead session in the owner's message at `at_ms`, as it is
     /// saved.
     fn said_in_a_session(text: &str, at_ms: &Value) -> Decided {
         Decided::new(text, SAID, at_ms.as_u64().unwrap() / 1000)

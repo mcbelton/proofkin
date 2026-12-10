@@ -239,6 +239,16 @@ async function newSessionCases() {
   // The Develop tab is in the composer's radio group, after Plan.
   assert.deepEqual(document.querySelectorAll("[data-mode]").map((b) => [b.getAttribute("role"), b.dataset.mode]),
     [["radio", "chat"], ["radio", "task"], ["radio", "plan"], ["radio", "develop"]]);
+  // It is Lead (#1815), with "(needs you)" beside it while a session waits, its tooltip and its
+  // pane's heading: none of them says Develop.
+  const tab = document.querySelector('[data-mode="develop"]');
+  assert.equal(tab.childNodes[0].textContent, "Lead");
+  assert.equal($("#develop-waiting").textContent, " (needs you)");
+  assert.match(tab.getAttribute("title"), /^A lead reads a repository/);
+  assert.equal($("#develop-h").textContent, "Lead");
+  for (const said of [tab.textContent, tab.getAttribute("title"), $("#develop-h").textContent]) {
+    assert.doesNotMatch(said, /Develop/);
+  }
 
   // Hidden until the tab is chosen; then its pane, conversation and text box show.
   assert.equal(D.developComposer(false), "");

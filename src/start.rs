@@ -68,7 +68,7 @@ pub struct Facts {
     pub workers: Vec<String>,
     /// Invites still waiting for their machine.
     pub invites: usize,
-    /// Develop sessions started.
+    /// Lead sessions started.
     pub sessions: usize,
 }
 
@@ -236,16 +236,16 @@ impl Facts {
         let linked = self.folders.iter().find(|f| f.repo.is_some());
         let detail = match (done, linked) {
             (true, _) => format!(
-                "{} Develop session{} started",
+                "{} lead session{} started",
                 self.sessions,
                 if self.sessions == 1 { "" } else { "s" }
             ),
             (false, Some(folder)) => format!(
-                "Say what you want to build: Develop opens on {} with your text",
+                "Say what you want to build: Lead opens on {} with your text",
                 folder.name
             ),
             (false, None) => {
-                "Develop works on a linked repository: link one first (step 3)".to_owned()
+                "A lead works on a linked repository: link one first (step 3)".to_owned()
             }
         };
         Step {
@@ -618,10 +618,10 @@ mod tests {
             "acme/app as folder app, checked with test"
         );
         assert!(done("machines").starts_with("This machine (tasks at once: 2)"));
-        assert_eq!(done("build"), "1 Develop session started");
+        assert_eq!(done("build"), "1 lead session started");
 
         // A worker on the allowlist is a place to run too; a linked repository without a
-        // session yet says where Develop opens.
+        // session yet says where Lead opens.
         let worker = Facts {
             here: false,
             workers: vec!["laptop".into()],
@@ -636,11 +636,7 @@ mod tests {
                 .starts_with("workers: laptop")
         );
         assert!(!step(&steps, "build").done);
-        assert!(
-            step(&steps, "build")
-                .detail
-                .contains("Develop opens on app")
-        );
+        assert!(step(&steps, "build").detail.contains("Lead opens on app"));
     }
 
     #[test]

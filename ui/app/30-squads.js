@@ -571,9 +571,9 @@ function renderProjects() {
           : el("span", { class: "warn-text small", text: " · no folder linked to it: share one that is, so steps can work in it" }))))),
     el("div", { class: "row-actions" },
       el("button", {
-        type: "button", class: "btn small", "aria-label": `Develop on project ${p.name}`,
+        type: "button", class: "btn small", "aria-label": `Lead on project ${p.name}`,
         onclick: () => developOnProject(p.name),
-      }, "Develop"),
+      }, "Lead"),
       el("button", {
         type: "button", class: "btn small", "aria-label": `Documents of project ${p.name}`,
         onclick: (e) => docsView.open({ project: p.name }, e.currentTarget),

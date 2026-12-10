@@ -468,7 +468,7 @@ Pushing a version tag yourself starts the same build, without the checks or the 
 git tag v0.1.1; git push origin v0.1.1
 ```
 
-A Develop lead can run these steps for a batch, each with your approval, and then upgrade
+A lead can run these steps for a batch, each with your approval, and then upgrade
 the peers and run the batch's live checks on them (see
 [Releasing a batch](#releasing-a-batch)).
 
@@ -908,7 +908,7 @@ only what scheduling needs: its free task slots and whether there's room for a t
 gets the readings once you opt it in.
 
 <a id="capacity"></a>**Capacity for the boss's AI, and limit proposals.** The boss's AI
-sees each peer's capacity. Its MCP `list_peers` tool (and Develop's leads' `list_peers`)
+sees each peer's capacity. Its MCP `list_peers` tool (and the leads' `list_peers`)
 gives each peer a `capacity` with these fields:
 - `load`: running, queued and slots.
 - `machine`: the agents sharing it, the tasks and checks running, processors, memory and
@@ -922,7 +922,7 @@ The `capacity` tool returns the same for one `peer`, or for a `squad` (for examp
 with each member's. Capacity is numbers only, plus peer, squad, folder and check names:
 never paths or host names. Drafting a plan ([Drafting a plan with a
 model](#drafting-a-plan-with-a-model)) is told each connected peer's capacity. Drafting and
-Develop's leads are told to:
+the leads are told to:
 - prefer a squad to a pinned `@peer` unless the plan needs one machine;
 - stagger heavy steps (long or memory-hungry checks) rather than start them together on one
   machine;
@@ -3286,7 +3286,7 @@ overlap as notes, with no fix to wait for them.
   applies to the plan the model writes ([docs/plan-conventions.md](docs/plan-conventions.md)).
 - **Your decisions** ([`owner-decisions`](docs/owner-decisions.md)): the last of them that fit
   in 6,000 characters, as external content, ahead of the lessons; the model is told they
-  outrank any lesson, and not to copy them into the plan. A plan a Develop lead drafts in a
+  outrank any lesson, and not to copy them into the plan. A plan a lead drafts in a
   turn that runs on a peer has none: it goes back to the peer's model.
 - **Lessons from earlier runs:** up to 20 planning lessons, pinned ones first, then the most
   confirmed, then the newest, leaving out those marked not useful and those contradicted more
@@ -4881,8 +4881,8 @@ proofkin project remove shop --profile boss
   repositories in the order they land, with the folders of connected peers linked to each
   (`@bob:api`), or a warning that none is, so no step can work there yet. **New project**
   (also a step of **Get started**) and **Change…** open a form: its name, its repositories
-  one per line in the order they land, and its tracker. Each project also has **Develop**,
-  which opens a new [lead session](#the-develop-tab) on it, and **Documents**, which shows
+  one per line in the order they land, and its tracker. Each project also has **Lead**,
+  which opens a new [lead session](#the-lead-tab) on it, and **Documents**, which shows
   [its repositories' documents](#the-documents-view).
 - **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?}` creates
   or replaces one, and `DELETE /api/projects/{name}` removes it. `GET /api/state` lists them
@@ -4922,7 +4922,7 @@ ship-web after web pr @bob:web
 - Its card in Tasks groups its pull requests by repository, in the order they merge: each
   with its step, how it stands, its pull request and, while it waits, its turn.
 
-**Planning a project.** Start a [lead session](#the-develop-tab) with its **Project**, or
+**Planning a project.** Start a [lead session](#the-lead-tab) with its **Project**, or
 [draft a plan](#drafting-a-plan-with-a-model) with `--project shop`. The model learns the
 project's repositories in the order they land, with the folders linked to each, and
 drafts a plan that starts with `project: shop`. Each step goes to a folder linked to the
@@ -6132,7 +6132,7 @@ on every push and pull request.
 be made: the repository (`owner/name`), its visibility and owner, the starter, the files and
 the checks. A name already taken on GitHub, a name or owner GitHub doesn't accept, and a
 license GitHub doesn't know are refused before anything is made. Once made, the dialog
-links to the repository on GitHub and offers **Develop** (a plan in the new folder) and
+links to the repository on GitHub and offers **Open Lead** (a plan in the new folder) and
 **New from an idea** (a [flow from an idea](#from-an-idea) in it). **Link it on** can link
 it on one of your digital workers instead, with full access for you and pull request steps,
 ready for a flow from an idea.
@@ -7822,7 +7822,7 @@ missing, with its action in place:
    machine invite of Settings). Its workers are the connected coding peers (those with a
    folder to work in); offline ones are named apart, and Microsoft 365 digital workers aren't
    listed.
-5. **What do you want to build?**: **Open in Develop** opens Develop on the repository with
+5. **What do you want to build?**: **Open in Lead** opens Lead on the repository with
    your text in the message box. Send it, and the lead drafts the first plan.
 
 For a GitHub or Azure DevOps repository, [Connect a repository](#connect-a-repository) on
@@ -8313,7 +8313,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     **Delete decision**, which asks first (`PUT /api/kb/owner-decisions/{id}` with
     `{"text": ...}` and `DELETE /api/kb/owner-decisions/{id}`, with the page's access token,
     each audited). It has no **Delete topic**: your decisions change one at a time, and a
-    Develop lead adds or changes one only as you approve it
+    lead adds or changes one only as you approve it
     ([Your decisions](docs/owner-decisions.md)).
   Each topic's line, and each skill of your own under **Skills** (and in **Plugins &
   tools**), shows its sharing scope, who plan steps may give it to (#1551): **Private**,
@@ -8447,7 +8447,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   sign-off's note, **Add a skill** and the plan editor's **Describe** tab, both its goal
   and its **What should change?** note) have **Write | Preview** at their top left, as
   GitHub's comment boxes do: two options, the current one selected (one radio group, so
-  screen readers announce which is checked; the arrow keys switch too). In Chat and Develop,
+  screen readers announce which is checked; the arrow keys switch too). In Chat and Lead,
   **Send** goes under the box and its hint, on the right, as GitHub's **Comment** does.
   **Preview** shows
   the text in the box's place as it will look
@@ -8487,7 +8487,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   heading with the chevron beside it. In a narrow pane a card's buttons, notes and count
   move onto a line under its heading, aligned to the right, instead of running over it; a
   button's label never breaks. Under the feed, **Composer** hides the composer (where
-  you write for **Chat**, **Run task**, **Plan** and **Develop**) so the feed grows, and the
+  you write for **Chat**, **Run task**, **Plan** and **Lead**) so the feed grows, and the
   border above it resizes the split between the feed and the composer the same way. The
   layout is kept in this browser; **Reset layout** in the header returns every pane, card
   and the composer to the default. On phones the panes
@@ -8515,7 +8515,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   current value and a line on what it does. **Search settings** filters them by name or by
   word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
   the search, and so does choosing a section. Where the main page needs a setting, it links
-  to that setting: **Set up GitHub** in Develop when no folder has a repository yet, **Add a
+  to that setting: **Set up GitHub** in Lead when no folder has a repository yet, **Add a
   peer** and **Peers and allowlist settings** under Connected peers, **Plugins & tools**
   under Skills, and **plan settings** under Schedules. The page follows
   [the UX guidelines](docs/ux-guidelines.md). The sections are a list of links with the
@@ -8550,7 +8550,7 @@ Press Ctrl+C in the terminal to stop the agent.
 ### Images in a message
 
 Every message box a model answers takes images with your message: **Ask an agent** in
-**Chat**, **Run task**, **Plan**, **Develop**, **From an idea** and the stand-in's
+**Chat**, **Run task**, **Plan**, **Lead**, **From an idea** and the stand-in's
 **Try it** ([#1401](https://github.com/mcbelton/proofkin/issues/1401)).
 
 - **Adding images.** Choose **Attach image**, paste an image into the text box (Ctrl+V, a
@@ -8565,14 +8565,14 @@ Every message box a model answers takes images with your message: **Ask an agent
 - **When the model can't take them.** Claude's and Codex's models take images. A Copilot
   model takes them only when Copilot lists it with vision. Copilot's default model isn't
   known, so it counts as one that doesn't. Microsoft 365 responders take none. A peer must
-  also be on a release that takes images. Chat, Run task, Develop, the Plan box's draft and
+  also be on a release that takes images. Chat, Run task, Lead, the Plan box's draft and
   Try it check before you send (`GET /api/images/takes`), and the box says why the images
   can't go. **Send without images** then sends the message alone. Running a plan and From an
   idea find out only when the agent refuses the message, and then offer the same. A refusal
   gives the reason and says that the message can go without its images.
 - **Where they go.** Only to the runner of the turn or task the message asks for, never to
   another peer:
-  - **Develop**: the lead's runner, on this agent or the peer its turns run on, with that
+  - **Lead**: the lead's runner, on this agent or the peer its turns run on, with that
     turn only. Later turns are told the images' names, not given them again.
   - **Run task** and **Chat**: the agent that runs the task. A task for a squad or `#any`
     goes to a member whose model takes images, and only that member gets them.
@@ -8604,10 +8604,10 @@ Every message box a model answers takes images with your message: **Ask an agent
   task's commit never has them.
 - **Where they are kept.** Privately in the profile, beside their message and owner-only
   like it: `task-images/<id>` for Run task, Chat, plans and their steps,
-  `develop/images/<session>` for Develop, and `ideas/images/<id>` for an idea's problem. Try
+  `develop/images/<session>` for Lead, and `ideas/images/<id>` for an idea's problem. Try
   it keeps nothing, so it keeps no image. Images are never put in a plan's text, an issue,
   the activity feed or knowledge.
-- **Where they show.** As thumbnails under your message in Develop's conversation, on the
+- **Where they show.** As thumbnails under your message in Lead's conversation, on the
   task's card, on a plan step's card and on the idea's page. Click one, or press Enter on
   it, to open it full size with its name, type and size. Escape or **Close** goes back.
   Each image's name is its alternative text. The page fetches them with its own sign-in.
@@ -8625,10 +8625,10 @@ Every message box a model answers takes images with your message: **Ask an agent
 | `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | `images`: each `{"name", "data"}`, the content in base64. |
 | `POST /api/plans` | `images`, kept with the plan, and `step_images`: by step, each `{"request": n}` (the request's image `n`, from 0) or a new `{"name", "data"}`. |
 | `PUT /api/plans/{id}/steps/{step}/images` | Changes a step's images, `{"images": [...]}` as `step_images` gives them, until the step runs. |
-| `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Develop, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
-| `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a Develop message, or of an idea. |
+| `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Lead, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
+| `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a lead session's message, or of an idea. |
 
-A task and a Develop message come back with their `images`: each one's `name`,
+A task and a lead session's message come back with their `images`: each one's `name`,
 `media_type`, `size`, `sha256` and `url`.
 
 ### The UX check
@@ -8647,11 +8647,11 @@ allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
 and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
 the check adds content through its API: a running plan whose hyphenated steps each have an
-issue on the board, a one-row plan, and a Develop session.
+issue on the board, a one-row plan, and a lead session.
 
 It opens these screens and dialogs:
 
-- the conversation, the Peers pane and Develop;
+- the conversation, the Peers pane and Lead;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
 - Board items, every Settings section and the Stand-in dialog;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
@@ -8672,7 +8672,7 @@ when:
 A screen can add assertions of its own (`measure` in `e2e/ux/screens.mjs`). The Peers pane
 checks that each machine's numbers and each chart's range in words read whole: in a column
 at least 160 px wide (or on one line), never a word or two a line beside the chart
-(`e2e/ux/readings.mjs`). Develop checks that New session shares its top or baseline with
+(`e2e/ux/readings.mjs`). Lead checks that New session shares its top or baseline with
 any field on its line, or whose label is: it lines up with a field, never with its label
 (`e2e/ux/develop.mjs`). Documents checks that **Branch or pull request** sits in the
 Repository field's row, its input sharing a top or a baseline with each control there, and,
@@ -8695,7 +8695,7 @@ line in a 1024 px window, its buttons in the middle of their line with the theme
 Settings keeps each word of the commands in its text whole on one line (`pull-requests`,
 `--profile`, the profile's name), and `never-approve` in Pull request reviews' hint; a squad
 member's small avatar keeps its presence dot inside its box. View graph lays its plan out for
-the dialog's own width from its first drawing; Develop's conversation and session list share
+the dialog's own width from its first drawing; Lead's conversation and session list share
 its height, each scrolling in itself; and the message box's mode switch checks only its own
 radios, never the box itself ([docs/ux-guidelines.md](docs/ux-guidelines.md)).
 
@@ -9242,7 +9242,9 @@ When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacte
 | `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |
 
-## Develop: lead sessions
+<a id="develop-lead-sessions"></a>
+
+## Lead sessions
 
 A lead session is a conversation with a lead: a model on this agent that reads what you
 and your project are doing, answers your questions about it, and does the work you ask
@@ -9251,9 +9253,11 @@ resuming runs that stopped and reviewing pull requests, with your approval. Ask 
 like "add X", "why is PR #N failing?", "review PR #N" or "plan the open sub-issues of
 #811".
 
-### The Develop tab
+<a id="the-develop-tab"></a>
 
-Choose **Develop** in the composer, after **Plan** (the arrow keys move between the tabs).
+### The Lead tab
+
+Choose **Lead** in the composer, after **Plan** (the arrow keys move between the tabs).
 The conversation takes most of the pane. Its sessions are listed beside it (above it when
 the window is narrow), with **New session** at the top of the list. Pinned sessions come
 first, then the latest active. Each shows:
@@ -9309,7 +9313,7 @@ The pane above the text box has:
   learns its repositories in the order their changes land, with the folders linked to each,
   and drafts and runs plans for it (`project:`), each step in the repository it changes and
   their pull requests in that order. Choosing one picks a **Folder** linked to one of its
-  repositories; a project's **Develop** button in Settings opens a new session on it.
+  repositories; a project's **Lead** button in Settings opens a new session on it.
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
   running, resuming and keeping plans, cancelling tasks and automatic resumes, and
   reviewing pull requests. For an open session it is saved at once and applies from the
@@ -10451,7 +10455,7 @@ nothing of the log goes to peers.
   other models' prompts, only through a pull request a person merges: no peer approves
   `.proofkin/**` ([Development lessons](docs/skills.md#development-lessons)).
 - A plan your model writes never runs on another person's peer without your sign-off. A
-  [lead session](#develop-lead-sessions) set to act on its own still asks first before a
+  [lead session](#lead-sessions) set to act on its own still asks first before a
   `run_plan`, `run_plan_after` or `resume_run` whose plan runs on one, and a
   [team plan](#team-steps-handing-work-down-a-level) the lead's model writes for one waits
   for the lead's owner even in a folder without `--approve`. A peer is another person's
@@ -11453,7 +11457,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Develop: lead sessions](#develop-lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Develop tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)

@@ -63,7 +63,7 @@ function agentSteps({ checks = {}, here = false, trusted = [] } = {}) {
         names.length ? `acme/app as folder app, checked with ${names.join(", ")}` : "acme/app as folder app, with no checks yet"),
       step("machines", "Choose where work runs", here || trusted.length > 0,
         trusted.length ? `workers: ${facts.workers.join(", ")}` : "Not chosen yet: run the work on this machine, or invite a worker"),
-      step("build", "What do you want to build?", true, "1 Develop session started"),
+      step("build", "What do you want to build?", true, "1 lead session started"),
     ],
   };
 }
@@ -108,7 +108,7 @@ if (section === "checks") {
   // Its peers' names are whole words: a line never breaks at their hyphens.
   assert.deepEqual(wholeWordsOf(stepOf("repository").querySelector(".start-status")), ["acme/app", "builder-one", "builder-two"]);
   assert.equal(stepOf("repository").querySelector(".start-action"), null);
-  assert.equal($("#start-summary").textContent, "All steps done: the lead drafts your plans in Develop.");
+  assert.equal($("#start-summary").textContent, "All steps done: the lead drafts your plans on the Lead tab.");
 
   // Its own checks, which run on this machine, with a worker's.
   show(agentSteps({ checks: { test: "cargo test" }, trusted }), [peers[0]], trusted);

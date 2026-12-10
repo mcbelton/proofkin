@@ -152,7 +152,7 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
 - **Switches of radios** (`role="radiogroup"`: the message box's Chat, Run task, Plan and
-  Develop, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
+  Lead, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
   `aria-checked` and the one tab stop on the group's own radios only, never on whatever else
   carries the same data attribute: the message box keeps its mode in `data-mode` for its
   layout, and a form's role allows no `aria-checked` (#1676).

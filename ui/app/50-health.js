@@ -560,17 +560,17 @@ function showPlanLessons(report, lessons) {
 /** The owner's decisions (owner-decisions) in the run dialog's `report`, in the topic's order,
  * as GET /api/kb/owner-decisions answered them (`decisions`): each one's words, then when and
  * where it was said, with Edit decision, which puts its words in a field in their place (Save
- * decision or Cancel), and Delete decision, confirmed first. There is no Add: a Develop lead
+ * decision or Cancel), and Delete decision, confirmed first. There is no Add: a lead
  * proposes one from the owner's words, kept once they approve it. Every word is set as text.
  * Changes redraw the decisions in place, keeping an edit under way in another one. */
 function showOwnerDecisions(report, decisions) {
   const intro = el("p", {
     class: "muted small",
-    text: "What you decided, one a line: the Develop leads and the plan drafter read them first. A lead adds or changes one only once you approve it in its session.",
+    text: "What you decided, one a line: the leads and the plan drafter read them first. A lead adds or changes one only once you approve it in its session.",
   });
   const empty = el("p", {
     class: "muted small",
-    text: "No decisions kept. When you decide something in a Develop session, its lead proposes keeping it in your words, and it is kept here once you approve.",
+    text: "No decisions kept. When you decide something in a lead session, its lead proposes keeping it in your words, and it is kept here once you approve.",
   });
   const error = el("p", { class: "form-error lesson-error decision-error", role: "alert" });
   const list = el("ul", { class: "lesson-list decision-list", role: "list", "aria-label": "Your decisions" });
@@ -689,7 +689,7 @@ function showOwnerDecisions(report, decisions) {
       if (remove.disabled) return;
       if (!(await confirmDialog({
         title: `Delete the decision “${about}”?`,
-        body: "The Develop leads and the plan drafter no longer read it. Your other decisions stay as they are.",
+        body: "The leads and the plan drafter no longer read it. Your other decisions stay as they are.",
         confirm: "Delete decision", danger: true,
       }))) return;
       error.textContent = "";
