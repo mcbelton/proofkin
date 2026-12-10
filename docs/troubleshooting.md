@@ -466,7 +466,9 @@ pushes to `main` and nightly at 03:00 UTC. The
 **Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
 and lists their failing tests when an evidence report is available. The next run that passes
 on `main` (a push, the nightly run or one by hand) comments with links to that run and its
-commit and closes the issue; runs for pull requests and on other branches leave it open.
+commit and closes the issue; runs for pull requests and on other branches leave it open. The
+`ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
+Both issues, and the UX check's, open labeled `P0`.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
