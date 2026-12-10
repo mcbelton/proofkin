@@ -488,7 +488,8 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
         assert!(body.contains(link), "the issue links {link:?}: {body}");
     }
 
-    // It finds the open issue as windows.yml does, comments on it, or opens one if none is.
+    // It finds the open issue as windows.yml does, comments on it, or opens one if none is,
+    // labeled P0 (#1877).
     let lookup = issue_lookup(report);
     assert_eq!(lookup, issue_lookup(windows_report));
     let after = &report[report.find(lookup).unwrap() + lookup.len()..];
@@ -503,7 +504,8 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
             "if [[ -n \"$issue\" ]]; then",
             "gh issue comment \"$issue\" --repo \"$GITHUB_REPOSITORY\" --body \"$body\"",
             "else",
-            "gh issue create --repo \"$GITHUB_REPOSITORY\" --title \"$title\" --body \"$body\"",
+            P0_LABEL,
+            "gh issue create --repo \"$GITHUB_REPOSITORY\" --title \"$title\" --label P0 --body \"$body\"",
             "fi",
         ],
         "{report}"
@@ -515,6 +517,145 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
         "ux-failure-issue",
         "UX check is failing on main",
     );
+}
+
+/// What a report-failure job runs right before it opens its issue (#1877): the `P0` label,
+/// made if the repository lacks it.
+const P0_LABEL: &str = "gh label create P0 --repo \"$GITHUB_REPOSITORY\" --color B60205 \
+                        --description 'Priority 0: fix it first: main failing, a release or the \
+                        boss blocked' 2>/dev/null || true";
+
+/// Issue #1877: a failure of ci's tests or image on main (never on a pull request) opens the
+/// issue "CI is failing on main", labeled P0. The issue links the failed run and its commit,
+/// says how each job ended, and lists the failing tests from the evidence report; while it is
+/// open, a failure comments on it. The next pass on main closes it, as with windows.yml and
+/// ux.yml.
+#[test]
+fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_closes_it() {
+    let ci = workflow("ci.yml");
+    let windows = workflow("windows.yml");
+    let report = job(&ci, "report-failure");
+    let windows_report = job(&windows, "report-failure");
+
+    // After the tests or the image failed on main, with windows.yml's condition: a pull
+    // request's run has its merge ref (refs/pull/<n>/merge), so it never opens the issue.
+    assert!(report.contains("\n    needs: [test, image]\n"), "{report}");
+    let condition = "\n    if: failure() && (github.ref == 'refs/heads/main' \
+                     || github.event_name == 'schedule')\n";
+    assert!(report.contains(condition), "{report}");
+    assert!(windows_report.contains(condition), "{windows_report}");
+    assert_eq!(
+        job_block(report, "permissions"),
+        ["issues: write"],
+        "{report}"
+    );
+    assert!(!report.contains("actions/checkout"), "{report}");
+
+    // The failing tests come from the test job's evidence report when there is one; the step
+    // that writes the issue runs without it too.
+    assert!(
+        job(&ci, "test").contains("          name: evidence-report\n"),
+        "the test job uploads its report"
+    );
+    assert!(
+        report.contains(
+            "          pattern: evidence-report\n          merge-multiple: true\n          \
+             path: ci-evidence\n"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("        if: ${{ !cancelled() }}\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains(".failed_tests[]? | \"- `\\(.id)`\"' ci-evidence/report.json"),
+        "{report}"
+    );
+
+    // The body links the failed run and its commit, and says how each job ended.
+    for line in [
+        "run_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\"",
+        "commit_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA\"",
+        "TEST_RESULT: ${{ needs.test.result }}",
+        "IMAGE_RESULT: ${{ needs.image.result }}",
+    ] {
+        assert!(report.contains(line), "{line:?} in {report}");
+    }
+    let body: String = report
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("body"))
+        .collect();
+    for part in [
+        "]($run_url)",
+        "]($commit_url)",
+        "$TEST_RESULT",
+        "$IMAGE_RESULT",
+        "Failing tests:",
+    ] {
+        assert!(body.contains(part), "the issue has {part:?}: {body}");
+    }
+
+    // It finds the open issue as windows.yml does, comments on it, or opens it labeled P0.
+    let lookup = issue_lookup(report);
+    assert_eq!(lookup, issue_lookup(windows_report));
+    let after = &report[report.find(lookup).unwrap() + lookup.len()..];
+    let changes: Vec<&str> = after
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "if [[ -n \"$issue\" ]]; then",
+            "gh issue comment \"$issue\" --repo \"$GITHUB_REPOSITORY\" --body \"$body\"",
+            "else",
+            P0_LABEL,
+            "gh issue create --repo \"$GITHUB_REPOSITORY\" --title \"$title\" --label P0 --body \"$body\"",
+            "fi",
+        ],
+        "{report}"
+    );
+
+    assert_a_pass_on_main_closes_the_failure_issue(
+        &ci,
+        "[test, image]",
+        "ci-failure-issue",
+        "CI is failing on main",
+    );
+}
+
+/// Issue #1877: each workflow opens its issue about main failing labeled P0 (made if the
+/// repository lacks it), so a person or Proofkin takes it before other work. A failure while
+/// it is open only comments, and changes no label.
+#[test]
+fn every_issue_about_main_failing_is_opened_labeled_p0() {
+    for (file, title) in [
+        ("ci.yml", "CI is failing on main"),
+        ("windows.yml", "Windows CI is failing on main"),
+        ("ux.yml", "UX check is failing on main"),
+    ] {
+        let text = workflow(file);
+        let report = job(&text, "report-failure");
+        assert!(
+            report.contains(&format!("\n          title='{title}'\n")),
+            "{file}: {report}"
+        );
+        let lines: Vec<&str> = report.lines().map(str::trim).collect();
+        let create = lines
+            .iter()
+            .position(|line| line.starts_with("gh issue create "))
+            .unwrap_or_else(|| panic!("{file} opens the issue: {report}"));
+        assert!(
+            lines[create].contains(" --title \"$title\" --label P0 "),
+            "{file}: {}",
+            lines[create]
+        );
+        assert_eq!(lines[create - 1], P0_LABEL, "{file}");
+        assert_eq!(report.matches("--label").count(), 1, "{file}: {report}");
+        assert!(!report.contains("--add-label"), "{file}: {report}");
+    }
 }
 
 #[test]

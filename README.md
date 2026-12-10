@@ -482,8 +482,12 @@ them as it opens, so the two runs don't cancel each other and leave a cancelled 
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
 a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
 open or update the issue **Windows CI is failing on main**, and the next pass on `main`
-closes it with a comment linking that run and its commit. CI caches the compiled
-dependencies and runs the tests with cargo-nextest; see
+closes it with a comment linking that run and its commit. In the same way, a failure of
+`ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
+tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
+check](#the-ux-check)), opens labeled `P0`, the first of the repository's priority labels
+(`P0` to `P4`; severity is `Sev1` to `Sev4`): take it before other work. CI caches the
+compiled dependencies and runs the tests with cargo-nextest; see
 [How long CI takes](docs/troubleshooting.md#how-long-ci-takes).
 
 ## Accounts and profiles
@@ -8857,10 +8861,10 @@ that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on
 screen (or a failing self-test). It also runs on every push to `main`, whatever it changes
 (a release waits for it on its commit, see [Releasing](#releasing)), nightly at 04:00 UTC
 and on manual dispatch. Failures on `main` or in the nightly run open or update the issue
-**UX check is failing on main**, and the next pass on `main` closes it with a comment
-linking that run and its commit. It lists every failure in the job's summary, and uploads the
-screenshots and the report as the `ux-report` artifact whether it passes or fails. The node
-tests and the evidence job don't run it.
+**UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
+comment linking that run and its commit. It lists every failure in the job's summary, and
+uploads the screenshots and the report as the `ux-report` artifact whether it passes or
+fails. The node tests and the evidence job don't run it.
 
 To run it locally (Node 20 or later):
 

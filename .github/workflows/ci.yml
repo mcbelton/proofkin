@@ -136,3 +136,82 @@ jobs:
     permissions:
       contents: read
       issues: write
+
+  # A failure of the tests or the image on main, never on a pull request (refs/pull/<n>/merge):
+  # opens the issue, labeled P0, with the failing tests, or comments on it if it is open, as
+  # windows.yml and ux.yml do (#1877).
+  report-failure:
+    needs: [test, image]
+    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    concurrency: ci-failure-issue
+    steps:
+      - name: Download the evidence report if available
+        uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-report
+          merge-multiple: true
+          path: ci-evidence
+      - name: Open or update the CI issue
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_RESULT: ${{ needs.test.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+        run: |
+          title='CI is failing on main'
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body="CI failed: [ci run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          body+=" Its jobs: \`test\` $TEST_RESULT, \`image\` $IMAGE_RESULT."
+          failing=$(jq -r '.failed_tests[]? | "- `\(.id)`"' ci-evidence/report.json 2>/dev/null || true)
+          if [[ -n "$failing" ]]; then
+            body+=$'\n\nFailing tests:\n\n'"$failing"
+          fi
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh label create P0 --repo "$GITHUB_REPOSITORY" --color B60205 --description 'Priority 0: fix it first: main failing, a release or the boss blocked' 2>/dev/null || true
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label P0 --body "$body"
+          fi
+
+  # Closes report-failure's issue once the tests and the image pass on main again. Never for a
+  # pull request or another branch.
+  close-failure-issue:
+    needs: [test, image]
+    if: >-
+      success() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    # report-failure's group: the two never change the issue at once.
+    concurrency: ci-failure-issue
+    steps:
+      - name: Close the CI issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='CI is failing on main'
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -z "$issue" ]]; then
+            echo "No open issue titled '$title': nothing to close."
+            exit 0
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body="CI passes on main again: [ci run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed

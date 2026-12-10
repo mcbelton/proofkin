@@ -7,7 +7,8 @@ name: ux
 # It runs on every push to main (no paths: a change outside ui/ can change what the screens
 # show, and a release waits for this check on its commit), nightly, by hand, and for pull
 # requests that change the UI or the check. A failure on main opens or updates the issue
-# "UX check is failing on main"; the next pass on main closes it, as windows.yml does.
+# "UX check is failing on main", labeled P0; the next pass on main closes it, as windows.yml
+# does.
 on:
   push:
     branches: [main]
@@ -94,7 +95,8 @@ jobs:
           if [[ -n "$issue" ]]; then
             gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            gh label create P0 --repo "$GITHUB_REPOSITORY" --color B60205 --description 'Priority 0: fix it first: main failing, a release or the boss blocked' 2>/dev/null || true
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label P0 --body "$body"
           fi
 
   # Closes report-failure's issue once the UX check passes on main again: a push, the nightly

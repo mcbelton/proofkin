@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CI-ON-MAIN-P0-1877",
+      "area": "evidence",
+      "claim": "When ci.yml's test or image job fails on main, never on a pull request (its ref is refs/pull/<n>/merge), its report-failure job (needs: [test, image], windows.yml's condition, only issues: write, no checkout) finds the open issue titled exactly \"CI is failing on main\" as windows.yml does and comments on it, or opens it labeled P0 when none is open. The body links the failed run and its commit, says how the test and image jobs ended, and lists the failing tests from the test job's evidence-report artifact when there is one; without the report it still writes the issue. When both pass on main, close-failure-issue comments with links to the passing run and its commit and closes the issue as completed, or stops without a change when none is open; it shares report-failure's ci-failure-issue concurrency group. ci.yml, windows.yml and ux.yml each open their issue about main failing labeled P0 (\"Priority 0: fix it first: main failing, a release or the boss blocked\"), making the label first if the repository lacks it; a failure while the issue is open only comments and changes no label (issue #1877).",
+      "tests": [
+        "build_profiles::a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_closes_it",
+        "build_profiles::every_issue_about_main_failing_is_opened_labeled_p0",
+        "build_profiles::a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it"
+      ]
+    }
+  ]
+}
