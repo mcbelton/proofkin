@@ -929,7 +929,16 @@ async function listeningCases() {
   assert.deepEqual(document.querySelectorAll("#standin-find-list li.standin-found-channel .standin-grow").map((n) => n.textContent),
     ["General", "Releases"]);
   assert.equal(textOf("#standin-find-status"), "Payments has 2 channels you can see.");
+  // A channel people outside your organization can read says that questions there get only
+  // take-a-message replies, in the server's words, and so does its entry once listed.
+  const only = (await raw("GET", `/api/standin/teams/${PAYMENTS}/channels`)).body.channels[1].take_messages_only;
+  assert.ok(only.startsWith("Questions there get only take-a-message replies: "), only);
+  assert.deepEqual(document.querySelectorAll("#standin-find-list li.standin-found-channel").map((li) =>
+    li.querySelector(".standin-readers")?.textContent ?? null), [null, only]);
   await fire($('button[aria-label="Add Payments / Releases"]'), "click");
+  const releasesEntry = modeOf("Payments / Releases").closest("li.standin-entry");
+  assert.equal(releasesEntry.querySelector("p.standin-readers").textContent, only);
+  assert.equal(document.querySelectorAll("#standin-listened-list .standin-readers").length, 1);
   await choose(modeOf("Payments / Releases"), "any-question");
   await choose(whenOf("Payments / Releases"), "always");
   await fire($('button[aria-label="Add the team Payments"]'), "click");

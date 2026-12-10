@@ -25739,10 +25739,28 @@ async fn standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_
     let releases = json!({
         "team": "Payments", "team_id": PAYMENTS, "channel": "Releases", "channel_id": RELEASES
     });
-    assert_eq!(all["channels"], json!([general, releases]), "{all}");
+    // As listed, each also says whether questions there get only take-a-message replies.
+    let listed = |channel: &Value, shared: bool| {
+        let mut channel = channel.clone();
+        channel["take_messages_only"] = if shared {
+            json!(
+                "Questions there get only take-a-message replies: people outside your \
+                 organization can read this channel (it is shared with a team that has people \
+                 outside your organization)."
+            )
+        } else {
+            Value::Null
+        };
+        channel
+    };
+    assert_eq!(
+        all["channels"],
+        json!([listed(&general, false), listed(&releases, true)]),
+        "{all}"
+    );
     let searched = format!("{channels_path}?search=rel");
     let found = standin_call(port, &token, "GET", &searched, Value::Null, 200).await;
-    assert_eq!(found["channels"], json!([releases]));
+    assert_eq!(found["channels"], json!([listed(&releases, true)]));
     let stranger = "/api/standin/teams/0a0b0c0d-0000-4000-8000-000000000000/channels";
     let refused = standin_call(port, &token, "GET", stranger, Value::Null, 400).await;
     let why = refused["error"].as_str().unwrap();
@@ -25872,6 +25890,113 @@ async fn standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_
     let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(config["channels"][1].get("mode"), None, "{config}");
     assert_eq!(config["channels"][0]["mode"], "any-question", "{config}");
+    agent.shutdown().await;
+}
+
+/// `proofkin standin channel add` and the Where it listens tab's channels (from the fake Work
+/// IQ CLI's teams) say why questions in a channel get only take-a-message replies, from the
+/// same check the stand-in makes before answering there: shared with a team of another
+/// organization, guests among its members, or members Proofkin can't read. A channel only
+/// people in alice's organization can read says nothing, and `channel add` still adds each.
+#[tokio::test]
+async fn standin_channel_add_and_the_tabs_channels_say_when_only_take_a_message_replies_go_there() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const PLATFORM: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let (profile, agent, port, token) =
+        standin_ui(&profiles, Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_in_mode(&profile, "teams");
+    let only = "Questions there get only take-a-message replies: people outside your organization";
+    let shared = format!(
+        "{only} can read this channel (it is shared with a team that has people outside your \
+         organization)."
+    );
+    let guests = format!("{only} can read this channel (guests are among its members).");
+    let unknown = format!("{only} may read this channel (Proofkin couldn't read its members).");
+
+    let says = |answer: &Value| -> Vec<(String, Value)> {
+        let channels = answer["channels"].as_array().unwrap();
+        let each = channels.iter().map(|channel| {
+            let name = channel["channel"].as_str().unwrap().to_owned();
+            (name, channel["take_messages_only"].clone())
+        });
+        each.collect()
+    };
+    let path = format!("/api/standin/teams/{PAYMENTS}/channels");
+    let payments = standin_call(port, &token, "GET", &path, Value::Null, 200).await;
+    assert_eq!(
+        says(&payments),
+        [
+            ("General".to_owned(), Value::Null),
+            ("Releases".to_owned(), json!(shared)),
+        ],
+        "{payments}"
+    );
+    let path = format!("/api/standin/teams/{PLATFORM}/channels");
+    let platform = standin_call(port, &token, "GET", &path, Value::Null, 200).await;
+    assert_eq!(
+        says(&platform),
+        [
+            ("General".to_owned(), json!(guests)),
+            ("Ops".to_owned(), json!(unknown)),
+        ],
+        "{platform}"
+    );
+
+    let channel_add = |team: &str, channel: &str| -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .args([
+                "standin",
+                "channel",
+                "add",
+                team,
+                channel,
+                "--profile",
+                "alice",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "channel add {team} {channel}: {stderr}"
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let inside = channel_add("Payments", "General");
+    assert!(inside.contains("now watches"), "{inside}");
+    assert!(!inside.contains("take-a-message"), "{inside}");
+    for (team, channel, why) in [
+        ("Payments", "Releases", &shared),
+        ("Platform", "General", &guests),
+        ("Platform", "Ops", &unknown),
+    ] {
+        let added = channel_add(team, channel);
+        assert!(added.contains("now watches"), "{added}");
+        assert!(added.ends_with(&format!("\n  {why}\n")), "{added}");
+    }
+    let listening = "/api/standin/listening";
+    let saved = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    let watched: Vec<&str> = saved["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|channel| channel["channel_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        watched,
+        [
+            "19:paygeneral@thread.tacv2",
+            "19:releases0a1b2c@thread.tacv2",
+            "19:platgeneral@thread.tacv2",
+            "19:platops@thread.tacv2",
+        ]
+    );
     agent.shutdown().await;
 }
 

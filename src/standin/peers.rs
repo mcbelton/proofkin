@@ -197,6 +197,7 @@ pub async fn ask(
         asker,
         chat: chat.to_owned(),
         at: crate::runs::unix_now(),
+        outsiders: None,
     };
     let absence = away::Absence::now(standin.away, profile);
     let judged = standin

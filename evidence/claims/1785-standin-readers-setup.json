@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "STAND-READERS-SETUP",
+      "area": "stand-in",
+      "claim": "Setting up a channel says when questions there get only take-a-message replies (issue #1785, part 3), from the same check the stand-in makes before answering there, run against the fake Work IQ CLI. `proofkin standin channel add` and the channels the Where it listens tab lists for a team (GET /api/standin/teams/{team}/channels, field take_messages_only) say so for a channel shared with a team of another organization, one with guests among its members, and one whose members Proofkin can't read, each giving the reason without naming anyone ('Questions there get only take-a-message replies: people outside your organization can read this channel (guests are among its members).'); a channel only people in the organization can read says nothing. `channel add` still adds each channel. The tab shows the reason under the channel it lists and on its entry once added to the list, and saving sends no more than before. The tab checks a team's channels together, run against a fake Work IQ: their kinds in one batched fetch, then their members, the team's read once for all its standard channels, with the teams a shared one is shared with, then the members those teams allow in, so listing a team takes a few fetches on the stand-in's budget, not a few for each channel.",
+      "tests": [
+        "ui::standin_channel_add_and_the_tabs_channels_say_when_only_take_a_message_replies_go_there",
+        "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists",
+        "lib::standin::chats::readers::a_teams_channels_are_checked_together_reading_its_members_once"
+      ]
+    }
+  ]
+}

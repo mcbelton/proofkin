@@ -9722,7 +9722,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
-| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. It needs Work IQ signed in (`proofkin auth login workiq`) |
+| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. It needs Work IQ signed in (`proofkin auth login workiq`) |
 | `proofkin standin channel remove <team> <channel> --profile P` | Stops watching a channel, named by its names (in any case) or IDs |
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
@@ -9760,6 +9760,8 @@ opens a dialog that changes everything the commands above change, in five tabs:
   `standin channel add` watches too), each with its mode (Off, When I'm mentioned, or Any
   question to the group, labeled AI) and when it answers (while you're away, or always,
   labeled AI). A search finds your chats, teams and a team's channels through Work IQ to add;
+  a channel that people outside your organization can read, or may, says under it, as
+  `standin channel add` does, that questions there get only take-a-message replies.
   **Save changes** saves them all. Last poll says which chats and channels it read and when
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
@@ -9869,8 +9871,10 @@ nothing of the log goes to peers.
   below): it logs how many it found ("stand-in: found 3 new questions to you in your
   Teams chats ... (a dry run: nothing is posted)", or "(Teams replies are on: it posts its
   replies)"), never what they say. It fetches
-  `/me/chats?$expand=lastMessagePreview` every 2 minutes in your working hours (from your
-  Outlook settings, in the machine's time zone) and every 15 minutes outside them; the chats
+  `/me/chats?$expand=lastMessagePreview,members` (each chat with its members, or without them
+  once Work IQ refuses that, until the agent restarts) every 2 minutes in your working hours
+  (from your Outlook settings, in the machine's time zone) and every 15 minutes outside them;
+  the chats
   whose last message is newer than the agent's checkpoint for them (the start of your
   absence at first) and that you haven't read have their messages fetched in one batched
   fetch. A question is a new message from someone else: any in a 1:1 chat, and in a group or
@@ -9891,7 +9895,21 @@ nothing of the log goes to peers.
   question you had already read is logged as a skip (rule 0) without the model being asked.
   The asker is the sender's Teams user ID, in their tenant; your organization is your Work IQ
   account's tenant, so the stand-in takes a message from a guest from another tenant, and the
-  message waits in `proofkin standin queue`. Allow and deny lists match Teams senders by
+  message waits in `proofkin standin queue`. In a group chat, a meeting chat or a watched
+  channel, everyone who can read the reply must be in your organization too: a chat's
+  members (with the chat list when Work IQ gives them, else read on their own), a channel's
+  members (for a standard channel, its team's) and, for a shared channel, the teams it is
+  shared with (another organization's team counts as outside; of your own teams, the members
+  allowed in are checked). Anyone from another tenant, with the guest role, or with an
+  identity type other than `aadUser` is outside, and members Work IQ doesn't give, or whose
+  read fails, count as outside too. Then the question gets what an asker outside your
+  organization gets: the take-a-message reply, never an answer, and the log and queue say why
+  without naming anyone ("people outside your organization can read this chat (guests are
+  among its members)"). 1:1 chats aren't checked. These reads count toward the stand-in's
+  daily Work IQ budget; the agent keeps only each chat's or channel's result and its time, in
+  memory, for at most 15 minutes, never the members (see
+  [Who can read the reply](docs/stand-in.md#who-can-read-the-reply)). Allow and deny lists
+  match Teams senders by
   their Teams user ID, not their address. The agent's log shows only the decision ("stand-in:
   decided on a question to you in a Teams chat: answer (rule 8); dry run: would reply,
   nothing was posted (log entry 1a2b3c4d)"), never the question or who asked. Each question
@@ -9911,19 +9929,21 @@ nothing of the log goes to peers.
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.
   Before turning them on it prints the rules that can't be turned off (each reply says it is
   an AI acting for you and carries the label; it answers only from your topics and only
-  people in your organization; only the replier posts, in plain text, in the question's own
-  chat; one reply per question, the chat cooldown and the per-asker limit; failed posts wait
-  in your queue and are never retried; `standin off` stops it at once and it stops when you
-  are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms for scripts, and is
-  needed when there is no terminal to ask on. While they are on, each answer or
-  take-a-message reply is posted once, as a reply quoting the question in its own chat
-  (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label; in a
-  watched channel, in the question's thread (see **Watched channels** below); skips
+  people in your organization, and in a group chat, meeting chat or watched channel only
+  where everyone who can read the reply is in it; only the replier posts, in plain text, in
+  the question's own chat; one reply per question, the chat cooldown and the per-asker limit;
+  failed posts wait in your queue and are never retried; `standin off` stops it at once and
+  it stops when you are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms
+  for scripts, and is needed when there is no terminal to ask on. While they are on, each
+  answer or take-a-message reply is posted once, as a reply quoting the question in its own
+  chat (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label;
+  in a watched channel, in the question's thread (see **Watched channels** below); skips
   get none. The reply is logged before it is posted, so one reply per question, the chat
   cooldown and the per-asker limit hold across agent restarts. Just before posting, the
   agent reads the settings again: if the stand-in was turned off, you are back, or the agent
   release can no longer be used, nothing is posted. It also posts nothing if your Teams
-  organization isn't known. Outside it, the take-a-message reply is posted only if Outlook
+  organization isn't known. Outside it, and in a group chat, meeting chat or watched channel
+  that people outside it can read, or may, the take-a-message reply is posted only if Outlook
   automatic replies are set to **Everyone** (`externalAudience: all`). A setting of **None**,
   **Contacts only**, or an unconfirmed setting holds the reply. The result goes into the
   stand-in's log:
@@ -10100,7 +10120,9 @@ nothing of the log goes to peers.
   5. the question mentions a never-answer subject: `take-message`;
   6. an allow list is set and the asker isn't on it, or the asker is outside your
      organization: `take-message`. For now your organization is the domain of your Work IQ
-     account's address; without one it isn't known, and every asker counts as outside it;
+     account's address; without one it isn't known, and every asker counts as outside it. In
+     Teams, a question in a group chat, meeting chat or watched channel that people outside
+     your organization can read, or may, gets `take-message` too (see **Teams chats** above);
   7. no topic is in answer mode (a topic whose knowledge the labels don't allow, or that
      can't be read, only takes messages): `take-message`;
   8. otherwise the model decides (below): it answers from a topic, or the stand-in takes a

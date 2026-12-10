@@ -491,8 +491,10 @@ pub(super) enum StandinChannelCommand {
   proofkin standin channel add "Payments team" "Release planning" --profile alice
   proofkin standin channel add 8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f Releases --profile alice
 Give the names as Teams shows them (their case doesn't matter), or the IDs. When two of your
-teams or channels have the same name, it lists their IDs: give the one you mean. It needs Work
-IQ signed in (proofkin auth login workiq)."#)]
+teams or channels have the same name, it lists their IDs: give the one you mean. It also says
+when people outside your organization can read the channel (it is shared, guests or people from
+another organization are among its members, or Proofkin can't read them): questions there get
+only take-a-message replies. It needs Work IQ signed in (proofkin auth login workiq)."#)]
     Add {
         /// The team's name, or its ID.
         team: String,
@@ -786,7 +788,7 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
 
 /// Watches a Teams channel, looked up through Work IQ, stops watching one, or lists them.
 async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
-    use proofkin::standin::{StandIn, channels};
+    use proofkin::standin::{StandIn, channels, places};
     match command {
         StandinChannelCommand::Add {
             team,
@@ -796,6 +798,11 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let client = channels::connect(&profile)?;
             let found = channels::resolve(&client, &team, &channel).await?;
+            let (team_id, channel_id) = (
+                found.team_id.clone().unwrap_or_default(),
+                found.channel_id.clone().unwrap_or_default(),
+            );
+            let outside = places::outsiders(&client, &profile, &team_id, &channel_id).await;
             let (replaced, shown) = StandIn::update_channels(&profile.standin_path(), |standin| {
                 let replaced = standin.add_channel(found.clone());
                 let saved = standin.channels.iter().find(|saved| saved.same(&found));
@@ -813,6 +820,9 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
                 profile.name
             );
             println!("  {shown}");
+            if let Some(why) = outside {
+                println!("  {}", places::take_messages_only(why));
+            }
         }
         StandinChannelCommand::Remove {
             team,

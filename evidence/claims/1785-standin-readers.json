@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "STAND-READERS",
+      "area": "stand-in",
+      "claim": "Before the stand-in answers in a group chat, a meeting chat or a watched channel, it checks who can read the reply there (issue #1785, part 1), run against a fake Work IQ. A chat's readers are its members, which come with the chat list (/me/chats?$expand=lastMessagePreview,members), or, once Work IQ refuses that list, read on their own (/chats/{chatId}/members) from the list without them. A channel's are its members: for a standard channel its team's (/teams/{teamId}/members), for a private or shared one the channel's; a shared channel shared with a team of another organization counts as shared, and the members of the organization's teams it is shared with who can read it (allowedMembers) are checked too, never another organization's. Anyone from another tenant, with the guest role (in any case) or with an identity type other than aadUser is outside the organization, and members Work IQ doesn't give, or whose read it refuses, count as outside it too. An asker in the organization then gets exactly what an asker outside it gets, by rule 6 and without the model: the take-a-message reply, posted only when Outlook automatic replies allow everyone outside the organization (externalAudience: all), else held and waiting in the queue. The log and the queue say why without naming anyone ('people outside your organization can read this chat (guests are among its members)', '... can read this channel (it is shared with a team that has people outside your organization)', '... may read this chat (Proofkin couldn't read its members)'); the asker's own rule 6 checks and rule 5 come first, and rule 6 wins over the topics. A 1:1 chat is never checked, even when the chat list doesn't give its members, and a group chat or channel whose members are all in the organization answers and posts as before. Throttling on a members read skips the whole poll, deciding nothing until the members are read. Each chat's or channel's result is kept only in memory with its time, for 15 minutes, never its members, so members are read at most once per chat or channel in that window; each read is a call on the stand-in's own daily Work IQ budget, and no file, log or audit entry keeps a member.",
+      "tests": [
+        "lib::standin::chats::readers::chats_people_outside_the_organization_can_read_get_only_take_a_message_replies",
+        "lib::standin::chats::readers::a_shared_channel_and_one_whose_team_has_a_guest_get_only_take_a_message_replies",
+        "lib::standin::chats::readers::chats_and_channels_only_the_organization_can_read_answer_as_before",
+        "lib::standin::chats::readers::members_that_cannot_be_read_count_as_people_outside_the_organization",
+        "lib::standin::chats::readers::members_are_read_at_most_once_per_chat_or_channel_in_15_minutes",
+        "lib::standin::audience::members_from_another_tenant_guests_and_other_identity_types_are_outside",
+        "lib::standin::judging::rule_6_takes_a_message_where_people_outside_the_organization_can_read_the_reply"
+      ]
+    }
+  ]
+}

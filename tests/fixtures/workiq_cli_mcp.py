@@ -39,9 +39,11 @@ Modes:
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
   teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
-                and Platform), their channels (/teams/{id}/channels) and chats with their
-                members (/me/chats?$expand=members: a group chat, a meeting chat, a 1:1 chat
-                and a group chat without a topic), as the stand-in lists them
+                and Platform), their channels (/teams/{id}/channels), who can read them (each
+                channel's kind, and its or its team's members, and the teams a shared one is
+                shared with: see TEAMS_PAGES) and chats with their members
+                (/me/chats?$expand=members: a group chat, a meeting chat, a 1:1 chat and a
+                group chat without a topic), as the stand-in lists them
 
 Before every response it sends a notification and a line that is not JSON, which a client
 has to skip. Every start and every message's method is appended to <state dir>/log.txt.
@@ -330,11 +332,29 @@ def owner_result(name, arguments):
 
 PAYMENTS = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f"
 PLATFORM = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"
+# The tenant tests/ui.rs signs alice in to, and another organization's.
+TENANT = "tenant"
+FABRIKAM = "f00d0000-0000-4000-8000-00000000f00d"
 
 
 def member(name, email):
     return {"displayName": name, "email": email, "userId": email.split("@")[0]}
 
+
+def person(name, roles=()):
+    """A conversation member in alice's tenant, as Microsoft Graph lists one."""
+    return {"@odata.type": "#microsoft.graph.aadUserConversationMember", "displayName": name,
+            "roles": list(roles), "tenantId": TENANT}
+
+
+def channel(cid, name, kind):
+    return {"id": cid, "displayName": name, "membershipType": kind}
+
+
+PAY_GENERAL = "19:paygeneral@thread.tacv2"
+PAY_RELEASES = "19:releases0a1b2c@thread.tacv2"
+PLAT_GENERAL = "19:platgeneral@thread.tacv2"
+PLAT_OPS = "19:platops@thread.tacv2"
 
 TEAMS_PAGES = {
     "/me/joinedTeams": [
@@ -342,11 +362,25 @@ TEAMS_PAGES = {
         {"id": PLATFORM, "displayName": "Platform"},
     ],
     "/teams/%s/channels" % PAYMENTS: [
-        {"id": "19:paygeneral@thread.tacv2", "displayName": "General"},
-        {"id": "19:releases0a1b2c@thread.tacv2", "displayName": "Releases"},
+        {"id": PAY_GENERAL, "displayName": "General"},
+        {"id": PAY_RELEASES, "displayName": "Releases"},
     ],
     "/teams/%s/channels" % PLATFORM: [
-        {"id": "19:platgeneral@thread.tacv2", "displayName": "General"},
+        {"id": PLAT_GENERAL, "displayName": "General"},
+        {"id": PLAT_OPS, "displayName": "Ops"},
+    ],
+    # Who can read each channel: Payments' General is standard, its team all in alice's
+    # organization; Releases is shared with a team of another organization; Platform's General
+    # is private, with a guest among its members. Platform's Ops isn't here, so its members
+    # can't be read.
+    "/teams/%s/members" % PAYMENTS: [person("Alice Smith", ["owner"]), person("Megan Bowen")],
+    "/teams/%s/channels/%s/members" % (PAYMENTS, PAY_RELEASES): [person("Alice Smith")],
+    "/teams/%s/channels/%s/sharedWithTeams" % (PAYMENTS, PAY_RELEASES): [
+        {"id": "a0b0c0d0-0000-4000-8000-0000000000fa", "displayName": "Partners",
+         "tenantId": FABRIKAM},
+    ],
+    "/teams/%s/channels/%s/members" % (PLATFORM, PLAT_GENERAL): [
+        person("Alice Smith"), person("Sam Lee", ["guest"]),
     ],
     "/me/chats?$expand=members": [
         {"id": "19:design@thread.v2", "chatType": "group", "topic": "Design review",
@@ -362,12 +396,21 @@ TEAMS_PAGES = {
 }
 
 
+TEAMS_ENTITIES = {
+    "/teams/%s/channels/%s" % (PAYMENTS, PAY_GENERAL): channel(PAY_GENERAL, "General", "standard"),
+    "/teams/%s/channels/%s" % (PAYMENTS, PAY_RELEASES): channel(PAY_RELEASES, "Releases", "shared"),
+    "/teams/%s/channels/%s" % (PLATFORM, PLAT_GENERAL): channel(PLAT_GENERAL, "General", "private"),
+}
+
+
 def teams_result(arguments):
-    """What the `teams` mode answers to `fetch`: each path's items, or Graph's 404."""
+    """What the `teams` mode answers to `fetch`: each path's items or entity, or Graph's 404."""
     results = []
     for path in arguments.get("entityUrls", []):
         if path in TEAMS_PAGES:
             results.append(entity(200, {"value": TEAMS_PAGES[path]}))
+        elif path in TEAMS_ENTITIES:
+            results.append(entity(200, TEAMS_ENTITIES[path]))
         else:
             results.append(entity(404, {"error": {"code": "NotFound", "message": "Not found."}}))
     answer = {"results": results}
