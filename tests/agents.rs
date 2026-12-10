@@ -2098,6 +2098,30 @@ async fn a_revocation_signed_with_the_recovery_key_drops_the_key_on_the_peers_th
     wait_for_peers(&worker, 0).await;
 }
 
+/// Each peer's hello tells the operating system it runs on, and the boss keeps the last one
+/// each allowlisted peer told in its allowlist (#1781): the plan check warns by it of steps
+/// asking for runs on a system no member of their squad runs, also while a member is offline.
+#[tokio::test]
+async fn the_boss_keeps_the_operating_system_each_peers_hello_tells() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    timeout(wait(), async {
+        while boss.trusted().os_of("worker") != Some(std::env::consts::OS) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss keeps the system the worker's hello told");
+    worker.shutdown().await;
+    wait_for_peers(&boss, 0).await;
+    assert_eq!(boss.trusted().os_of("worker"), Some(std::env::consts::OS));
+}
+
 /// `proofkin peers revoke` drops a peer at once and tells it (#1211): the boss ignores the
 /// worker's key and closes its connection, and the worker's owner sees that the boss dropped
 /// it.
@@ -12299,6 +12323,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
                 changes: true,
                 round: 0,
                 superseded: false,
+                sent_back: Vec::new(),
             },
         },
     );

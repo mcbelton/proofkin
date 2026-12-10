@@ -896,6 +896,7 @@ async fn run_connection(
         images: inner.executor.is_some(),
         reviews: inner.reviews_for(&peer_id),
         recovery: inner.recovery,
+        os: Some(std::env::consts::OS.to_owned()),
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -933,6 +934,7 @@ async fn run_connection(
         images,
         reviews,
         recovery,
+        os,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -948,6 +950,9 @@ async fn run_connection(
         .unwrap_or(announced);
     if let Some(recovery) = recovery {
         inner.remember_recovery(peer_id, recovery);
+    }
+    if let Some(os) = os {
+        inner.remember_os(peer_id, &os);
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel();

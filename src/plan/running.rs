@@ -557,6 +557,9 @@ pub struct ReviewRound {
     pub note: String,
     pub round: u32,
     pub allowed: u32,
+    /// What the boss's delegated judgment sent the sign-off back for so far, kept with the run
+    /// (see [`SentWork::Approval`]).
+    pub sent_back: Vec<String>,
 }
 
 /// [`run_plan`] as part of `ctx`: each step's request says which run and step it is,
@@ -964,6 +967,9 @@ pub(crate) async fn run_plan_reporting(
     // one, and the steps to do again for them (see [`Step::changes`]).
     let mut rounds: Box<HashMap<String, u32>> = Box::default();
     let mut asked: Box<HashMap<String, String>> = Box::default();
+    // What the boss's delegated judgment sent each sign-off back for, kept with the run (see
+    // [`crate::signoff::Review::sent_back`]).
+    let mut sent_back: Box<HashMap<String, Vec<String>>> = Box::default();
     let mut reworks: Box<HashMap<String, Rework>> = Box::new(
         ctx.resume
             .redo
@@ -1279,16 +1285,18 @@ pub(crate) async fn run_plan_reporting(
                         changes,
                         round,
                         superseded,
+                        sent_back: sent_back_for,
                         ..
                     } = &mut sent.work
                     {
                         asked_texts.insert(step.id.clone(), text.clone());
                         rounds.insert(step.id.clone(), *round);
+                        sent_back.insert(step.id.clone(), sent_back_for.clone());
                         *changes &= *round < step.changes.unwrap_or(DEFAULT_CHANGE_ROUNDS);
                         if sent.peer_id.is_none() {
                             let earlier = ancestors(plan, &step.id);
                             approval_steps = Some(signoff_steps(plan, &earlier, &states));
-                            review = delegated_review(plan, step, &earlier, ctx);
+                            review = delegated_review(plan, step, &earlier, ctx, sent_back_for);
                             if let Some(review) = &mut review {
                                 review.interrupted = *superseded;
                             }
@@ -1505,6 +1513,8 @@ pub(crate) async fn run_plan_reporting(
                             let changes = round < step.changes.unwrap_or(DEFAULT_CHANGE_ROUNDS)
                                 && !redoable(plan, step, &states).is_empty();
                             let task_id = agent.new_task_id();
+                            let sent_back_for =
+                                sent_back.get(&step.id).cloned().unwrap_or_default();
                             if let Some(journal) = &ctx.journal {
                                 agent.keep_on_exit(task_id);
                                 (journal.0)(
@@ -1522,6 +1532,7 @@ pub(crate) async fn run_plan_reporting(
                                             changes,
                                             round,
                                             superseded: false,
+                                            sent_back: sent_back_for.clone(),
                                         },
                                     },
                                 );
@@ -1551,7 +1562,8 @@ pub(crate) async fn run_plan_reporting(
                             let approval_steps = approver
                                 .is_none()
                                 .then(|| signoff_steps(plan, &earlier, &states));
-                            let review = delegated_review(plan, step, &earlier, ctx);
+                            let review =
+                                delegated_review(plan, step, &earlier, ctx, &sent_back_for);
                             (
                                 name,
                                 on_heap(move || async move {
@@ -2864,12 +2876,23 @@ pub(crate) async fn run_plan_reporting(
                             let (fixers, again) = rework_targets(plan, step, redo, &states);
                             rounds.insert(id.clone(), used + 1);
                             asked.insert(id.clone(), note.clone());
+                            // What the boss's delegated judgment sent it back for: the next
+                            // sign-off leaves the same thing missing to its owner.
+                            let kept = sent_back.entry(id.clone()).or_default();
+                            if by == crate::signoff::DELEGATE {
+                                for item in crate::signoff::sent_back_items(&note) {
+                                    if !kept.contains(&item) {
+                                        kept.push(item);
+                                    }
+                                }
+                            }
                             let review = ReviewRound {
                                 signoff: id.clone(),
                                 steps: again.iter().map(|step| step.id.clone()).collect(),
                                 note: note.lines().next().unwrap_or_default().to_owned(),
                                 round: used + 1,
                                 allowed,
+                                sent_back: kept.clone(),
                             };
                             let waiting = if legacy_review_progress {
                                 StepState::Running {
