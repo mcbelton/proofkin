@@ -2549,7 +2549,10 @@ fix @alice:app verify=test Build the settings form on the new page
   /api/plans/{id}/waits`), as **Start now** does in the [Plans view](#the-plans-view) once
   you confirm; otherwise cancel it.
 - The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
-  running and didn't run here, and an issue outside the plans' tracker repository.
+  running and didn't run here, and an issue outside the plans' tracker repository. A plan
+  that has just ended still counts until its record is saved (the boss first waits, up to
+  three minutes, for the run's issues on GitHub to catch up): a plan started then waits
+  for it as for a running plan, until that record says how plan N finished.
 - Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
   plan still waits after the agent restarts. A run that resumes a stopped one doesn't
   wait again.

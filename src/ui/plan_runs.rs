@@ -444,6 +444,25 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
     running
 }
 
+/// Takes plan `plan_id`, whose run has ended, out of the running plans, marked as ending
+/// (#1763): its record is saved only once its tracking has finished on GitHub
+/// ([`crate::tracker::Tracking::finish`], up to three minutes), and the mark returned is
+/// dropped then. Marked before it leaves, so a `wait: plan N` check always knows it: running,
+/// ending, then saved.
+fn leave_running(shared: &Shared, plan_id: u64) -> Option<crate::plan::waits::EndingMark> {
+    let mut plans = shared.plans.lock().unwrap();
+    let control = plans.get(&plan_id)?;
+    let mark = shared.ending.mark(crate::plan::waits::Running {
+        plan: plan_id,
+        run: control.run.clone(),
+        resumes: control.resumes.clone(),
+        title: control.title.clone(),
+        ..Default::default()
+    });
+    plans.remove(&plan_id);
+    Some(mark)
+}
+
 /// How often a waiting plan asks GitHub again about the issues it waits for.
 const WAIT_POLL: Duration = Duration::from_secs(60);
 
@@ -495,6 +514,7 @@ async fn watch_waits(
                 crate::plan::Wait::Plan(n) => waits::plan_status(
                     &runs_dir,
                     &running,
+                    &shared.ending,
                     *n,
                     seen_running.get(n).map(String::as_str),
                 ),
@@ -1188,7 +1208,8 @@ async fn run_plan_here(
     if let Some(t) = &tracking {
         t.set_keep(|_| {});
     }
-    shared.plans.lock().unwrap().remove(&plan_id);
+    // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
+    let ending = leave_running(&shared, plan_id);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
@@ -1253,6 +1274,9 @@ async fn run_plan_here(
             Err(problem)
         }
     };
+    // Saved, or not: it isn't ending any more. Dropped before its steps' cards change below,
+    // which wakes the plans that wait for it.
+    drop(ending);
     if let Ok(run_id) = &saved_run {
         for id in step_ids.values() {
             shared.update_task(*id, |t| t.run = Some(run_id.clone()));
@@ -1499,4 +1523,157 @@ pub(super) fn start_scheduler(shared: &AppState) {
         .unwrap_or(30);
     scheduler.spawn(Duration::from_secs(tick));
     let _ = shared.scheduler.set(scheduler);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentConfig;
+
+    /// Waits until `done` holds, or fails the test after a minute.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..1200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// Issue #1763: a plan whose run has ended leaves the running plans marked as ending, until
+    /// its record is saved (once its tracking has finished on GitHub). Meanwhile `POST
+    /// /api/plans` starts a plan with `wait: plan N` on it, whose wait is neither met nor
+    /// failed: its sign-off isn't asked. Once the record is saved and says the plan is done,
+    /// the wait is met and the sign-off is asked. A plan number that never ran here is still
+    /// refused.
+    #[tokio::test]
+    async fn a_plan_waiting_for_one_that_ended_starts_once_its_record_is_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let post_plan = |text: String| {
+            let s = s.clone();
+            async move {
+                let body = serde_json::from_value(json!({ "text": text })).unwrap();
+                create_plan_route(State(s), Json(body)).await
+            }
+        };
+
+        // Plan `ended` has run its step and leaves the running plans.
+        let text = "make @worker Change ui/app.js";
+        let written = Plan::parse(text).unwrap();
+        let ended = s.next_task_id.fetch_add(1, Ordering::Relaxed);
+        s.plans.lock().unwrap().insert(
+            ended,
+            PlanControl {
+                pauses: crate::plan::RunPauses::new(Default::default()),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(written.clone()),
+                steps: HashMap::new(),
+                run: "run-ended".to_owned(),
+                resumes: None,
+                title: crate::plan::waits::plan_title(&written),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(written.clone()),
+                waits_for: Vec::new(),
+                wait_repo: None,
+            },
+        );
+        let ending = leave_running(&s, ended).expect("the plan was running");
+        assert!(running_plans(&s).iter().all(|r| r.plan != ended));
+
+        let Json(started) = post_plan(format!("wait: plan {ended}\nok approve @me Go on?"))
+            .await
+            .expect("the plan starts");
+        let waiting = started["plan"].as_u64().unwrap();
+        let ok = started["steps"]["ok"].as_u64().unwrap();
+        let paused = || {
+            s.plans
+                .lock()
+                .unwrap()
+                .get(&waiting)
+                .map(|control| control.pauses.now())
+                .unwrap_or_default()
+        };
+        let asked = || {
+            s.tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.id == ok && t.approval_wait.is_some())
+        };
+        let looked = format!(
+            "Waiting for plan {ended} (Change ui/app.js) to finish and merge its pull requests"
+        );
+        until("the waiting plan looked at the plan it waits for", || {
+            paused()
+                .waits
+                .iter()
+                .any(|w| w.text == looked && !w.blocked)
+        })
+        .await;
+        assert!(!asked(), "its sign-off waits");
+
+        // Its record is saved, saying it is done, and then it isn't ending any more.
+        let done = StepState::Done {
+            peer: "worker".into(),
+            output: "changed".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let mut run = RunRecord::new(
+            "boss",
+            "id",
+            text,
+            &written,
+            &BTreeMap::from([("make".to_owned(), done)]),
+            1,
+        );
+        run.id = "run-ended".to_owned();
+        run.plan = Some(ended);
+        run.save(&profile.runs_dir()).unwrap();
+        drop(ending);
+        // As the cards of its steps change then.
+        s.changed.notify_waiters();
+        until("the waiting plan's sign-off is asked", asked).await;
+        assert_eq!(paused().met, [crate::plan::Wait::Plan(ended)]);
+
+        let never_ran = "wait: plan 999999\nok approve @me Go on?".to_owned();
+        let (status, Json(refused)) = post_plan(never_ran)
+            .await
+            .expect_err("a plan that never ran here");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let never = "wait: there is no plan 999999: name a plan that is running or ran here";
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(never), "{error}");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
 }

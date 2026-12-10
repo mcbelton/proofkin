@@ -1276,7 +1276,7 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     let errors = waits::check(
         std::slice::from_ref(&wait),
         control.wait_repo.as_deref(),
-        |n| waits::known_plan(&runs_dir, &running, n),
+        |n| waits::known_plan(&runs_dir, &running, &shared.ending, n),
     );
     if let Some(error) = errors.into_iter().next() {
         return Err(bad_request(error));

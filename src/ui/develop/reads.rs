@@ -548,7 +548,7 @@ pub(super) fn lessons(profile: &Profile, here: bool) -> Value {
 mod tests {
     use super::super::tests::fixture;
     use super::*;
-    use crate::plan::waits::{IssueSeen, Running, Status, issue_status, plan_status};
+    use crate::plan::waits::{Ending, IssueSeen, Running, Status, issue_status, plan_status};
     use crate::plan::{NamedIssue, Paused, RunPauses, StepState};
     use crate::protocol::{Phase, Progress};
     use crate::ui::tests::task;
@@ -605,7 +605,13 @@ mod tests {
             title: title.to_owned(),
             ..Running::default()
         };
-        let status = plan_status(std::path::Path::new("runs"), &[running], plan, None);
+        let status = plan_status(
+            std::path::Path::new("runs"),
+            &[running],
+            &Ending::default(),
+            plan,
+            None,
+        );
         (Wait::Plan(plan), status)
     }
 

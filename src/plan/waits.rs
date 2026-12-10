@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,49 @@ pub struct Running {
     pub issues: Vec<NamedIssue>,
 }
 
+/// The plans whose run has ended here and whose record isn't saved yet (#1763): a record is
+/// saved once the run's tracking has finished on GitHub, which can take minutes. The boss
+/// marks a plan here before it leaves the running plans, and drops the mark once its record
+/// is saved: from its start on, a plan is running, ending or saved. Only `wait: plan N`
+/// checks look here: [`known_plan`] knows these plans, and [`plan_status`] waits on them.
+#[derive(Debug, Clone, Default)]
+pub struct Ending(Arc<Mutex<BTreeMap<u64, Running>>>);
+
+impl Ending {
+    /// Marks `plan` (as it ran) as ending, until the mark returned is dropped.
+    pub fn mark(&self, plan: Running) -> EndingMark {
+        let n = plan.plan;
+        self.lock().insert(n, plan);
+        EndingMark {
+            ending: self.clone(),
+            plan: n,
+        }
+    }
+
+    /// The plans ending now.
+    pub fn now(&self) -> Vec<Running> {
+        self.lock().values().cloned().collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, Running>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A plan's mark as ending (see [`Ending::mark`]): dropping it drops the mark.
+#[derive(Debug)]
+#[must_use = "the plan is ending only while its mark is kept"]
+pub struct EndingMark {
+    ending: Ending,
+    plan: u64,
+}
+
+impl Drop for EndingMark {
+    fn drop(&mut self) {
+        self.ending.lock().remove(&self.plan);
+    }
+}
+
 /// A saved run as a wait reads it: only its id, plan and the run it resumes.
 #[derive(Debug, Clone, Deserialize)]
 struct Saved {
@@ -310,9 +354,13 @@ fn saved_runs(runs_dir: &Path) -> Vec<Saved> {
         .collect()
 }
 
-/// Whether plan `n` is running here or ran here (its run is saved in `runs_dir`).
-pub fn known_plan(runs_dir: &Path, running: &[Running], n: u64) -> bool {
-    running.iter().any(|r| r.plan == n) || saved_runs(runs_dir).iter().any(|s| s.plan == Some(n))
+/// Whether plan `n` is running here (`running`, taken before), ending here (`ending`: its run
+/// has ended and its record isn't saved yet) or ran here (its run is saved in `runs_dir`).
+/// Looked at in the order a plan goes through them, so one that moves on meanwhile is seen.
+pub fn known_plan(runs_dir: &Path, running: &[Running], ending: &Ending, n: u64) -> bool {
+    running.iter().any(|r| r.plan == n)
+        || ending.now().iter().any(|r| r.plan == n)
+        || saved_runs(runs_dir).iter().any(|s| s.plan == Some(n))
 }
 
 /// Why a finished run doesn't count as done with its pull requests merged, if it doesn't.
@@ -389,16 +437,23 @@ pub fn working_plan<'a>(
 }
 
 /// Where a wait for plan `n` is: running here (or resumed by a plan running here), done with
-/// its pull requests merged, or ended otherwise. `was_running` is its title when the wait saw
-/// it running before: a plan that just ended is saved a moment later.
+/// its pull requests merged, or ended otherwise. A plan whose run has ended here but whose
+/// record isn't saved yet (`ending`, #1763) is waited on as one running, until its record
+/// says how it ended. `was_running` is its title when the wait saw it running before: a plan
+/// that just ended is saved a moment later.
 pub fn plan_status(
     runs_dir: &Path,
     running: &[Running],
+    ending: &Ending,
     n: u64,
     was_running: Option<&str>,
 ) -> Status {
     let finish = "to finish and merge its pull requests";
-    if let Some(r) = running.iter().find(|r| r.plan == n) {
+    // Those ending are looked at after those running (`running` was taken before) and before
+    // the saved runs, the order a plan goes through them: one that moves on meanwhile is seen.
+    let ending = ending.now();
+    let going = || running.iter().chain(&ending);
+    if let Some(r) = going().find(|r| r.plan == n) {
         return Status::Waiting(format!("Waiting for plan {n} ({}) {finish}", r.title));
     }
     let saved = saved_runs(runs_dir);
@@ -411,10 +466,7 @@ pub fn plan_status(
     // A run that was resumed goes on in the run that resumes it.
     let mut seen = HashSet::new();
     loop {
-        if let Some(r) = running
-            .iter()
-            .find(|r| r.resumes.as_deref() == Some(run.id.as_str()))
-        {
+        if let Some(r) = going().find(|r| r.resumes.as_deref() == Some(run.id.as_str())) {
             return Status::Waiting(format!(
                 "Waiting for plan {n}, resumed as plan {} ({}), {finish}",
                 r.plan, r.title
@@ -1226,6 +1278,7 @@ mod tests {
     #[test]
     fn a_plan_wait_is_met_once_the_plan_is_done_with_its_pull_requests_merged() {
         let dir = tempfile::tempdir().unwrap();
+        let none = Ending::default();
         let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
         let running = vec![Running {
             plan: 7,
@@ -1234,7 +1287,7 @@ mod tests {
             ..Running::default()
         }];
         assert_eq!(
-            plan_status(dir.path(), &running, 7, None),
+            plan_status(dir.path(), &running, &none, 7, None),
             Status::Waiting(
                 "Waiting for plan 7 (Change ui/app.js) to finish and merge its pull requests"
                     .into()
@@ -1242,11 +1295,11 @@ mod tests {
         );
         // Just ended, not saved yet: it still waits.
         assert!(matches!(
-            plan_status(dir.path(), &[], 7, Some("Change ui/app.js")),
+            plan_status(dir.path(), &[], &none, 7, Some("Change ui/app.js")),
             Status::Waiting(_)
         ));
-        assert!(!known_plan(dir.path(), &[], 7));
-        assert!(known_plan(dir.path(), &running, 7));
+        assert!(!known_plan(dir.path(), &[], &none, 7));
+        assert!(known_plan(dir.path(), &running, &none, 7));
 
         saved(
             dir.path(),
@@ -1258,10 +1311,10 @@ mod tests {
                 ("ship", done("Pull request #12 was merged: https://x")),
             ],
         );
-        assert!(known_plan(dir.path(), &[], 7));
-        assert_eq!(plan_status(dir.path(), &[], 7, None), Status::Met);
+        assert!(known_plan(dir.path(), &[], &none, 7));
+        assert_eq!(plan_status(dir.path(), &[], &none, 7, None), Status::Met);
         assert_eq!(
-            plan_status(dir.path(), &[], 8, None),
+            plan_status(dir.path(), &[], &none, 8, None),
             Status::Blocked("Waiting for you: there is no plan 8".into())
         );
     }
@@ -1269,6 +1322,7 @@ mod tests {
     #[test]
     fn a_failed_or_unmerged_plan_leaves_the_wait_for_the_owner_until_a_resume_finishes_it() {
         let dir = tempfile::tempdir().unwrap();
+        let none = Ending::default();
         let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
         let failed = saved(
             dir.path(),
@@ -1281,7 +1335,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            plan_status(dir.path(), &[], 7, None),
+            plan_status(dir.path(), &[], &none, 7, None),
             Status::Blocked(
                 "Waiting for you: plan 7 (Change ui/app.js) failed: step make failed".into()
             )
@@ -1295,7 +1349,7 @@ mod tests {
             ..Running::default()
         }];
         assert_eq!(
-            plan_status(dir.path(), &resuming, 7, None),
+            plan_status(dir.path(), &resuming, &none, 7, None),
             Status::Waiting(
                 "Waiting for plan 7, resumed as plan 9 (Change ui/app.js), to finish and merge \
                  its pull requests"
@@ -1317,7 +1371,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            plan_status(dir.path(), &[], 7, None),
+            plan_status(dir.path(), &[], &none, 7, None),
             Status::Blocked(
                 "Waiting for you: plan 7 (Change ui/app.js), resumed as plan 9 failed: its pull \
                  request #12 closed without being merged"
@@ -1338,10 +1392,77 @@ mod tests {
                 },
             )],
         );
-        let Status::Blocked(text) = plan_status(dir.path(), &[], 7, None) else {
+        let Status::Blocked(text) = plan_status(dir.path(), &[], &none, 7, None) else {
             panic!("a cancelled plan waits for the owner")
         };
         assert!(text.ends_with("was cancelled"), "{text}");
+    }
+
+    /// Issue #1763: a plan whose run has ended here but whose record isn't saved yet (its
+    /// tracking finishes on GitHub first) is known to a `wait: plan N` check, and a wait for
+    /// it, or for the plan its run resumes, is neither met nor failed until that record is
+    /// saved: then the record says. A plan that never ran here is still refused.
+    #[test]
+    fn a_plan_that_ended_is_known_and_waited_for_until_its_record_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "make @w:f Change ui/app.js\nship after make pr @w:f Open it";
+        let merged = [
+            ("make", done("changed")),
+            ("ship", done("Pull request #12 was merged: https://x")),
+        ];
+        let ending = Ending::default();
+        let ended = |plan: u64, resumes: Option<&str>| Running {
+            plan,
+            run: format!("run-{plan}"),
+            resumes: resumes.map(str::to_owned),
+            title: "Change ui/app.js".into(),
+            ..Running::default()
+        };
+        let mark = ending.mark(ended(7, None));
+        let waits = Plan::parse("wait: plan 7\nwait: plan 8\nnext @w:f Go")
+            .unwrap()
+            .waits;
+        assert_eq!(
+            check(&waits, None, |n| known_plan(dir.path(), &[], &ending, n)),
+            ["wait: there is no plan 8: name a plan that is running or ran here"]
+        );
+        assert_eq!(
+            plan_status(dir.path(), &[], &ending, 7, None),
+            Status::Waiting(
+                "Waiting for plan 7 (Change ui/app.js) to finish and merge its pull requests"
+                    .into()
+            )
+        );
+        saved(dir.path(), text, 7, None, &merged);
+        drop(mark);
+        assert!(known_plan(dir.path(), &[], &ending, 7));
+        assert_eq!(plan_status(dir.path(), &[], &ending, 7, None), Status::Met);
+        assert!(!known_plan(dir.path(), &[], &ending, 8));
+
+        // Plan 3 failed, and the run that resumes it as plan 9 has ended: plan 3 hasn't failed
+        // until that run's record says so.
+        let failed = saved(
+            dir.path(),
+            text,
+            3,
+            None,
+            &[
+                ("make", StepState::failed(Some("w".into()), "boom".into())),
+                ("ship", StepState::Skipped { reason: "x".into() }),
+            ],
+        );
+        let mark = ending.mark(ended(9, Some(&failed)));
+        assert_eq!(
+            plan_status(dir.path(), &[], &ending, 3, None),
+            Status::Waiting(
+                "Waiting for plan 3, resumed as plan 9 (Change ui/app.js), to finish and merge \
+                 its pull requests"
+                    .into()
+            )
+        );
+        saved(dir.path(), text, 9, Some(&failed), &merged);
+        drop(mark);
+        assert_eq!(plan_status(dir.path(), &[], &ending, 3, None), Status::Met);
     }
 
     /// The plan view names the plan running here that works on what a wait waits for (#1399):
