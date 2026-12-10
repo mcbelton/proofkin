@@ -56,6 +56,7 @@ pub mod model_refusals;
 pub mod models;
 pub mod network;
 pub mod ops;
+pub mod peer_names;
 pub mod peer_usage;
 pub mod perf;
 pub mod plan;

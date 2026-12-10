@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DISPLAY-NAME-PAGE",
+      "area": "web ui",
+      "claim": "The web UI names people and peers as the owner chose. The header shows the owner's display name once it is set, with the profile in its tooltip, and the profile's name when none is, as before; the owner's own lines in the conversation say their display name. A peer shown by another name (its shown-as name) shows by it on its card, its allowlist entry, its lines in the conversation, a message's mention chip, a task's title and Move to…, with its real name in its tooltip and accessible description, and Move to… sends the real name. Rename… on a peer says nothing changes on the peer, saves the name or clears it with an empty one, says it saves, and shows a refusal under the field in the server's words keeping what was typed; once cleared, the real name shows again everywhere. The display name a peer sends for its owner shows on its card and its lines in the conversation.",
+      "tests": [
+        "ui::the_page_shows_display_names_and_a_peers_shown_as_name_with_its_real_name"
+      ]
+    }
+  ]
+}

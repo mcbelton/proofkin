@@ -979,6 +979,23 @@ it. It isn't the profile's name, so it renames nothing. `proofkin profile set na
 it: then they use the display name of your Work IQ account, or else the profile's name. The
 web UI sets it in **Settings › This agent › Your name**.
 
+Your name is also your display name wherever people read who did something (#1890):
+- **Pull requests**: one a worker opens for your plan's step names your agent by the name
+  the worker's allowlist has for it, with your name beside it only as code: *Opened by
+  Proofkin for **boss** (`Belton Albert`)*. As code, the name your agent sends mentions no
+  one and links nothing, and the allowlist name still says who asked. The boss's merge
+  comment says *merged this pull request for Belton Albert*.
+- **The web UI**: its header shows it, with the profile's name in its tooltip, and your
+  lines in the feed say *Belton Albert (you)*.
+- **Your peers**: your agent tells them, and their web UIs show it as your agent's owner
+  (*owned by Belton Albert*) and with its lines in their feed. A change in the web UI reaches
+  connected peers at once; one made with `profile set name` while the agent runs reaches them
+  when it starts again. Peers on an older release ignore it.
+
+The profile's name stays the identity: `--profile`, audit records, allowlists and plan text
+keep it. Without your name set, the profile's name shows in all of these, as before (the
+display name of your Work IQ account is only for the stand-in).
+
 ### Digital workers
 
 A **digital worker** is an autonomous agent with no identity of its own: it works on the
@@ -4216,9 +4233,10 @@ ship after ok pr @alice:shop
   request with its owner's GitHub account. The pull request closes the issues the work is
   for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
   [proof](#pull-request-proof), and says who asked for it and who did the work (#1208):
-  - **who asked**: the asking agent, by the name the folder's allowlist has for it, and the
-    GitHub account it [proved](#linked-repositories-follow-githubs-permissions) it signs in
-    with (#1204), as a link that notifies no one;
+  - **who asked**: the asking agent, by the name the folder's allowlist has for it, with the
+    name its owner gave themselves beside it only as code, if its agent said one (#1890), and
+    the GitHub account it [proved](#linked-repositories-follow-githubs-permissions) it signs
+    in with (#1204), as a link that notifies no one;
   - **the plan run**: the plan and the evidence run the step is part of;
   - **who did it**: the agent that signed the work, the agent release it worked as (if
     any), and the AI agent and model that made the change, as the work's commit names
@@ -8208,6 +8226,24 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the first box removes it; adding a peer again without ticking it keeps the one it had. The
   list shows a granted peer's grant ("M365: General, Public · Work IQ tools"); see the
   [Security model](#security-model).
+- **Rename…** on a connected peer's card or its allowlist entry sets the name this agent
+  shows for that peer, its *shown-as name* (#1890): *Office 2* for `belton-devbox`, say.
+  Only the owner can set it (like the rest of the web UI's API, `PUT
+  /api/peers/{id}/shown-as` with `{"name"}` answers only your own session). It is kept in
+  the profile under the peer's real name, each change is audited under that real name and
+  said in the feed, and nothing changes on the peer: it isn't told. The Peers list, the
+  allowlist, squads, the Plans view, the feed, task titles and **Move to…** show the
+  shown-as name, with the real name in its tooltip and accessible description. A peer's card
+  also shows the display name its owner set, if any (*owned by Ada Lovelace*).
+  Plan text, `@peer` targets, squads' members, audit records and the CLI keep the real name.
+  The plan editor and **Move to…** accept either name and save the real one. The name is one
+  line of at most 64 characters. Rename… refuses, saying why under the field, a name that is
+  already another peer's real or shown-as name or this agent's (whatever its case), `me`,
+  `workiq`, or one that reads as a target (starting with `@` or `#`, or with a `:`). It also
+  refuses one a step's `@name` could read as another name: one that starts with a peer's
+  real name as a word (*office 2* next to a peer named `office`), or with another peer's
+  shown-as name, or that another's starts with. So each name points to one peer. Clearing it
+  (an empty name) shows the real name again everywhere.
 - **Digital workers**: create [digital workers](#digital-workers) that run on your
   sign-ins (sign in to Copilot right there with a GitHub CLI account), in the folders you
   pick; choose **Online**, **Pause** or **Offline** (when idle or now) with the same menu

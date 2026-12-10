@@ -66,6 +66,7 @@ mod knowledge_shares;
 mod live;
 mod models;
 mod ops;
+mod peer_names;
 mod peers;
 mod plan_controls;
 mod plan_images;
@@ -620,6 +621,9 @@ struct Shared {
     port: AtomicU16,
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
+    /// The names the owner shows peers by, real name → shown-as name, as the profile keeps
+    /// them (#1890, see [`peer_names`]).
+    peer_names: Mutex<std::collections::BTreeMap<String, String>>,
     private_chat: Mutex<chat::History>,
     /// Held by a running Microsoft 365 ask until it ends, so asks don't race a conversation.
     workiq_chat: Arc<tokio::sync::Mutex<()>>,
@@ -888,6 +892,13 @@ impl Shared {
         self.push_feed(json!({ "kind": "system", "level": level, "text": text.into() }));
     }
 
+    /// The peers on the live allowlist by their real names, with the names the owner shows
+    /// them by (#1890, see [`crate::peer_names`]).
+    fn shown_names(&self) -> crate::peer_names::Names {
+        let real = self.agent.trusted().peers.into_iter().map(|p| p.name);
+        crate::peer_names::Names::new(real, &self.peer_names.lock().unwrap())
+    }
+
     fn peer_listing(&self) -> PeerListing {
         // The CLI changes these saved settings without reloading the live allowlist.
         let saved = self.info.profile.trust().unwrap_or_else(|error| {
@@ -940,6 +951,9 @@ impl Shared {
         let reviewing = self.agent.review_peers();
         // What each peer's work keeps on disk and its last cleanup (#1614).
         let housekeeping = self.agent.peer_housekeeping();
+        // The names the owner shows peers by, and those their owners are read by (#1890).
+        let names = self.shown_names();
+        let display_names = self.agent.peer_display_names();
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -1024,6 +1038,10 @@ impl Shared {
                     "id": p.id.to_string(),
                     "short": p.id.fmt_short().to_string(),
                     "name": p.name,
+                    // The name the owner shows it by (null: its real name, `name`), and the
+                    // name its owner said they are read by (null: they said none) (#1890).
+                    "shown_as": names.shown_as(&p.name),
+                    "display_name": display_names.get(&p.id),
                     "version": p.version,
                     "older_than_boss": p.older_than(self.agent.version()),
                     "can_upgrade": self.agent.peer_can_upgrade(p.id),
@@ -1094,6 +1112,7 @@ impl Shared {
                     "id": t.id.to_string(),
                     "short": t.id.fmt_short().to_string(),
                     "name": t.name,
+                    "shown_as": names.shown_as(&t.name),
                     "can_delegate": t.can_delegate,
                     "tasks_per_hour": t.tasks_per_hour,
                     "usage": peer_usage_json(usage.requester(&t.id), today),
@@ -1147,12 +1166,15 @@ impl Shared {
             entry["telemetry_note"] = json!(note);
             entry["capacity_proposal"] = self.capacity.shown(&peer.name);
         }
-        let listed = |names: &[&str]| -> Vec<Value> {
-            names
+        let listed = |members: &[&str]| -> Vec<Value> {
+            members
                 .iter()
                 .map(|&m| {
                     let mut member =
                         json!({ "name": m, "online": peers.iter().any(|p| p.name == m) });
+                    if let Some(shown) = names.shown_as(m) {
+                        member["shown_as"] = json!(shown);
+                    }
                     if allowlist.get_by_name(m).is_some_and(|p| p.paused) {
                         member["paused"] = json!(true);
                     }
@@ -1183,6 +1205,10 @@ impl Shared {
             "trusted": trusted,
             "ignored": listing.ignored,
             "squads": squads,
+            // Every peer the owner shows by another name, real name → shown-as name (#1890):
+            // wherever the page names a peer by its real name (tasks, plans, the feed, Move
+            // to…), it shows this name, with the real one in its tooltip.
+            "peer_names": names.all(),
             "projects": self.projects_json(&peers),
             // The last hour of each peer's machine, by machine ID, oldest first.
             "machine_history": self.agent.machine_history(),
@@ -1256,6 +1282,14 @@ impl Shared {
         self.send(json!({ "type": "me", "me": self.me_json() }));
     }
 
+    /// The owner's name changed (#1890): its peers read the new one from now on, and pages
+    /// show it.
+    fn owner_name_changed(&self) {
+        self.agent
+            .set_display_name(self.profile_now().chosen_name());
+        self.broadcast_me();
+    }
+
     fn me_json(&self) -> Value {
         let addr = self.agent.addr();
         let ticket = Ticket {
@@ -1272,6 +1306,9 @@ impl Shared {
         let (offers, model_lists) = self.agent.offers_with_list_status(models::LISTS_MODELS);
         json!({
             "name": self.agent.name(),
+            // The name its owner gave themselves, which the header and the feed show for them
+            // (null: they gave none, and read as `name`); `profile` stays its identity (#1890).
+            "display_name": self.profile_now().chosen_name(),
             "id": self.agent.id().to_string(),
             "boss": self.agent.owner_id().map(|id| id.to_string()),
             // The machine it runs on, as it reports it to its peers: the page marks the agents
@@ -1547,6 +1584,10 @@ async fn start_inner(
     );
     let auth = sessions::Auth::new(&info.profile);
     let ideas = crate::idea::Ideas::new(info.profile.dir.join("ideas"));
+    let peer_names = Mutex::new(info.profile.reload().map_or_else(
+        |_| info.profile.config.peer_names.clone(),
+        |p| p.config.peer_names,
+    ));
     let shared = Arc::new(Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1558,6 +1599,7 @@ async fn start_inner(
         port: AtomicU16::new(0),
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
+        peer_names,
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
@@ -1703,14 +1745,21 @@ async fn start_inner(
                     }));
                 }
                 // The page draws the sender's avatar from the peer it came from, so a name it
-                // gives can't look like another peer's.
-                Event::Chat { from, text, peer } => pump.push_feed(json!({
-                    "kind": "chat", "from": from, "from_id": peer.to_string(), "text": text, "self": false,
-                })),
-                Event::PrivateChat(message) => chat::received(&pump, message),
-                Event::PeerBusy { .. } | Event::PeerModels { .. } | Event::PeerShares { .. } => {
-                    pump.broadcast_peers()
+                // gives can't look like another peer's. With the name the owner shows it by,
+                // and the one its owner is read by, if any (#1890).
+                Event::Chat { from, text, peer } => {
+                    let shown_as = pump.shown_names().shown_as(&from).map(str::to_owned);
+                    let display_name = pump.agent.peer_display_names().remove(&peer);
+                    pump.push_feed(json!({
+                        "kind": "chat", "from": from, "from_id": peer.to_string(), "text": text,
+                        "self": false, "shown_as": shown_as, "display_name": display_name,
+                    }))
                 }
+                Event::PrivateChat(message) => chat::received(&pump, message),
+                Event::PeerBusy { .. }
+                | Event::PeerModels { .. }
+                | Event::PeerName { .. }
+                | Event::PeerShares { .. } => pump.broadcast_peers(),
                 Event::PauseChanged { paused } => {
                     pump.broadcast_me();
                     pump.system("info", if paused {
@@ -2009,6 +2058,7 @@ async fn start_inner(
         .route("/api/peers/{id}/control", post(request_peer_control))
         .route("/api/peers/{id}/limits", post(request_peer_limits))
         .route("/api/peers/{id}/steps/move", post(move_peer_steps_route))
+        .route("/api/peers/{id}/shown-as", put(peer_names::put))
         .route("/api/limits", get(get_own_limits).post(change_own_limits))
         .route("/api/limits/reset-boss", post(reset_boss_limits))
         .route("/api/limits/proposals/apply", post(apply_limit_proposal))

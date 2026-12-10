@@ -21,11 +21,12 @@ function renderTaskOptions() {
   if (serving.length > 1) targets.push(["auto", "Any peer"]);
   // A deployed factory agent says which release it runs: "fin-analyst (1.2.0)".
   const release = (p) => (!p.agent ? "" : p.agent.startsWith(`${p.name}@`) ? ` (${p.agent.slice(p.name.length + 1)})` : ` (${p.agent})`);
-  for (const p of serving) targets.push([p.id, `${p.name}${release(p)}`]);
+  for (const p of serving) targets.push([p.id, `${peerShown(p.name)}${release(p)}`, p.name]);
   // Squads with an online member that serves the provider: the task goes to the least busy.
   const squads = (state.squads ?? []).filter((s) => squadServing(s, provider).length)
     .map((s) => [`#${s.name}`, `#${s.name} · ${squadOnline(s)}`]);
-  const option = ([v, label]) => el("option", { value: v, text: label });
+  // A peer you show by another name has its real name in its tooltip (#1890).
+  const option = ([v, label, real]) => el("option", { value: v, ...(real ? peerRealName(real) : {}), text: label });
   targetSel.replaceChildren(...targets.map(option),
     ...(squads.length ? [el("optgroup", { label: "Squads" }, ...squads.map(option))] : []));
   if ([...targets, ...squads].some(([v]) => v === prevTarget)) targetSel.value = prevTarget;
@@ -530,11 +531,11 @@ let grantOpener = null;
 /** The dialog adds a peer (`peer` null) or changes what `peer` may do. */
 function setAddMode(peer) {
   grantPeer = peer;
-  $("#add-h").textContent = peer ? `Change what ${peer.name} may do` : "Add a peer to the allowlist";
+  $("#add-h").textContent = peer ? `Change what ${peerShown(peer.name)} may do` : "Add a peer to the allowlist";
   $("#add-intro").hidden = !!peer;
   $("#grant-intro").hidden = !peer;
   $("#grant-intro").textContent = peer
-    ? `${peer.name} stays ${peer.connected ? "connected" : "on the allowlist"}, and the change applies at once.`
+    ? `${peerShown(peer.name)} stays ${peer.connected ? "connected" : "on the allowlist"}, and the change applies at once.`
     : "";
   $("#ticket-field").hidden = !!peer;
   $("#name-field").hidden = !!peer;
@@ -580,11 +581,11 @@ function openGrantDialog(peer, opener) {
   $("#add-m365-labels").removeAttribute("aria-invalid");
   $("#add-m365-tools").checked = !!peer.m365?.tools;
   $("#add-upgrade").checked = !!peer.can_upgrade;
-  $("#add-upgrade-label").textContent = `Let ${peer.name} upgrade this agent`;
+  $("#add-upgrade-label").textContent = `Let ${peerShown(peer.name)} upgrade this agent`;
   $("#add-control").checked = !!peer.can_control && peer.control_scope?.availability !== false;
-  $("#add-control-label").textContent = `Let ${peer.name} set this agent's availability`;
+  $("#add-control-label").textContent = `Let ${peerShown(peer.name)} set this agent's availability`;
   $("#add-control-limits").checked = !!peer.can_control && peer.control_scope?.limits !== false;
-  $("#add-control-limits-label").textContent = `Let ${peer.name} change this agent's limits, within your ranges`;
+  $("#add-control-limits-label").textContent = `Let ${peerShown(peer.name)} change this agent's limits, within your ranges`;
   syncDelegateFields();
   syncM365Fields();
   $("#add-error").textContent = "";
@@ -664,7 +665,7 @@ async function submitAdd(e) {
       }));
       if (!saved) return;
       if (dialog.open) dialog.close();
-      toast(`Saved what ${peer.name} may do`);
+      toast(`Saved what ${peerShown(peer.name)} may do`);
     } else {
       const res = await confirmAsYou((confirm) => api("/api/trust", {
         method: "POST",
@@ -687,7 +688,7 @@ async function submitAdd(e) {
 
 async function removePeer(t) {
   const ok = await confirmDialog({
-    title: `Remove ${t.name} from the allowlist?`,
+    title: `Remove ${peerShown(t.name)} from the allowlist?`,
     body: "It is disconnected and can no longer connect or run tasks here. You can add it again with its ticket.",
     confirm: "Remove peer",
     danger: true,
@@ -695,7 +696,7 @@ async function removePeer(t) {
   if (!ok) return;
   try {
     await api(`/api/trust/${encodeURIComponent(t.id)}`, { method: "DELETE" });
-    toast(`${t.name} removed`);
+    toast(`${peerShown(t.name)} removed`);
   } catch (err) {
     toast(err.message, "error");
   }

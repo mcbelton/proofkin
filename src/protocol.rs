@@ -107,6 +107,13 @@ pub enum Message {
         /// older peers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         os: Option<String>,
+        /// The sender's owner's name as people read it, like "Belton Albert", when they gave
+        /// themselves one (#1890, see [`crate::profile::Profile::chosen_name`]): the receiver
+        /// shows it where it names who did something, such as the pull requests it opens for
+        /// the sender. Its allowlist name stays the peer's identity. Changes come in a
+        /// `display_name` message. Absent when unset, and on older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -307,6 +314,12 @@ pub enum Message {
     Catalog {
         #[serde(default)]
         entries: Vec<CatalogItem>,
+    },
+    /// The sender's owner's name as people read it, as its hello says it (sent when it
+    /// changes; none: they cleared it). Older peers ignore it.
+    DisplayName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
     },
     /// Asks for the bundle of a release the receiver publishes to the sender; answered with
     /// `bundle`.
@@ -2795,6 +2808,7 @@ mod tests {
             reviews: Vec::new(),
             recovery: None,
             os: Some("linux".into()),
+            display_name: Some("Belton Albert".into()),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -2817,6 +2831,7 @@ mod tests {
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
             .replace(r#","os":"linux""#, "")
+            .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -2838,6 +2853,7 @@ mod tests {
             ranks,
             version,
             os,
+            display_name,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
@@ -2859,6 +2875,7 @@ mod tests {
                 && !ranks
                 && version.is_none()
                 && os.is_none()
+                && display_name.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");

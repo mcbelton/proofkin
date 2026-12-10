@@ -72,7 +72,7 @@ const command = "proofkin peers control release-boss on --profile <its profile>"
 // No control: the boss's own Pause, which says it only stops this boss's new work, and why
 // Availability and Machine limits… are missing, with the command that allows them.
 const none = card("belton-devbox2");
-assert.deepEqual(labels(none), ["Pause belton-devbox2 for this agent"]);
+assert.deepEqual(labels(none), ["Pause belton-devbox2 for this agent", "Rename belton-devbox2"]);
 const pause = actions(none).querySelector("button");
 assert.equal(pause.textContent, "Pause");
 assert.equal(pause.getAttribute("title"),
@@ -84,7 +84,7 @@ assert.ok(hint(none).className.split(" ").includes("peer-about"), "the card's hi
 
 // Control: Availability and Machine limits…, and no hint.
 const controlled = card("belton-devbox");
-assert.deepEqual(labels(controlled), ["Availability for belton-devbox", "Machine limits for belton-devbox"]);
+assert.deepEqual(labels(controlled), ["Availability for belton-devbox", "Machine limits for belton-devbox", "Rename belton-devbox"]);
 assert.equal(actions(controlled).querySelector(".menu-btn").textContent, "Availability");
 assert.equal(actions(controlled).querySelector("[aria-label='Machine limits for belton-devbox']").textContent,
   "Machine limits…");
@@ -92,14 +92,14 @@ assert.equal(hints(controlled).length, 0);
 
 // Its limits only: Machine limits… and Pause; the hint names its availability.
 const limitsOnly = card("office2");
-assert.deepEqual(labels(limitsOnly), ["Pause office2 for this agent", "Machine limits for office2"]);
+assert.deepEqual(labels(limitsOnly), ["Pause office2 for this agent", "Machine limits for office2", "Rename office2"]);
 assert.equal(hint(limitsOnly).textContent,
   `office2 doesn't let this boss set its availability, only its limits. To allow both, run ${command} on it.`);
 assert.deepEqual(codes(hint(limitsOnly)), [command]);
 
 // Its availability only: the menu, no Machine limits…; the hint names its limits.
 const availabilityOnly = card("laptop");
-assert.deepEqual(labels(availabilityOnly), ["Availability for laptop"]);
+assert.deepEqual(labels(availabilityOnly), ["Availability for laptop", "Rename laptop"]);
 assert.equal(hint(availabilityOnly).textContent,
   `laptop doesn't let this boss set its limits, only its availability. To allow both, run ${command} on it.`);
 

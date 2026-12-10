@@ -2343,7 +2343,14 @@ impl MergeFor<'_> {
             ready.head,
             creds.account_words()
         );
-        let mut said = "The Proofkin boss merged this pull request for its owner.".to_owned();
+        // Its owner as people read them, if they gave themselves a name (#1890).
+        let owner = self
+            .profile
+            .reload()
+            .ok()
+            .and_then(|profile| profile.chosen_name())
+            .unwrap_or_else(|| "its owner".to_owned());
+        let mut said = format!("The Proofkin boss merged this pull request for {owner}.");
         if let Some(decided) = &decided {
             text += &format!(" {decided}");
             said += &format!("\n\n{decided}");

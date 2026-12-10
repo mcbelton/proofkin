@@ -185,6 +185,9 @@ pub struct AgentConfig {
     pub owner: Option<String>,
     /// What this agent is for, shown to peers.
     pub role: Option<String>,
+    /// Its owner's name as people read it, told to peers in its hello (see
+    /// [`crate::profile::Profile::chosen_name`]); none: they read its name.
+    pub display_name: Option<String>,
     /// Its providers' models: the defaults and the ones tasks may ask for, told to peers
     /// (and, see [`crate::models`], the reason a task asking for another is refused).
     pub models: crate::models::Models,
@@ -310,6 +313,7 @@ impl AgentConfig {
             machine_home: None,
             owner: None,
             role: None,
+            display_name: None,
             models: crate::models::Models::new(),
             worktrees_dir: std::env::temp_dir().join("proofkin-worktrees"),
             team: None,
@@ -401,6 +405,10 @@ pub enum Event {
     /// A peer's models, or the ones its account offers, changed (see
     /// [`PeerInfo::models`] and [`PeerInfo::offers`]).
     PeerModels {
+        id: EndpointId,
+    },
+    /// The name a peer's owner is read by changed (see [`Agent::peer_display_names`]).
+    PeerName {
         id: EndpointId,
     },
     /// A peer's shared folders changed, or what it measured of them, such as a folder's
@@ -780,6 +788,9 @@ struct PeerHandle {
     shares: Vec<ShareInfo>,
     owner: Option<String>,
     role: Option<String>,
+    /// The name its owner's peers read for them in its pull requests, as its hello says it
+    /// (#1890).
+    display_name: Option<String>,
     agent: Option<String>,
     load: Option<PeerLoad>,
     machine: Option<MachineInfo>,
@@ -1036,6 +1047,8 @@ struct Inner {
     shares_changed: Notify,
     owner: Option<String>,
     role: Option<String>,
+    /// Its owner's name as people read it, told to peers (see [`Agent::set_display_name`]).
+    display_name: Mutex<Option<String>>,
     /// Its providers' models, as now set (see [`Agent::set_models`]).
     models: Mutex<crate::models::Models>,
     /// The models its accounts offer, as last listed (see [`Agent::set_offers`]).
@@ -1303,6 +1316,7 @@ impl Agent {
             shares_changed: Notify::new(),
             owner: config.owner,
             role: config.role,
+            display_name: Mutex::new(config.display_name),
             models: Mutex::new(config.models),
             offers: Mutex::new(crate::models::Offers::new()),
             offer_listings: Mutex::new(OfferListings::default()),
@@ -1943,6 +1957,37 @@ impl Agent {
         };
         self.inner.drop_peers(&ids, name.as_deref());
         name.is_some()
+    }
+
+    /// The name its owner is read by, told to its peers (see [`AgentConfig::display_name`]).
+    pub fn display_name(&self) -> Option<String> {
+        self.inner.display_name.lock().unwrap().clone()
+    }
+
+    /// Its owner's name as people read it is now `name` (none: they cleared it): tells its
+    /// connected peers, which read it from then on (#1890).
+    pub fn set_display_name(&self, name: Option<String>) {
+        let mut current = self.inner.display_name.lock().unwrap();
+        if *current == name {
+            return;
+        }
+        current.clone_from(&name);
+        let message = Message::DisplayName { display_name: name };
+        for handle in self.inner.peers.lock().unwrap().values() {
+            let _ = handle.tx.send(message.clone());
+        }
+    }
+
+    /// The names connected peers' owners are read by, as each peer said (#1890): by peer,
+    /// those that said one.
+    pub fn peer_display_names(&self) -> HashMap<EndpointId, String> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, p)| Some((*id, p.display_name.clone()?)))
+            .collect()
     }
 
     /// Connected peers that can take a task without fitting an explicit effort.

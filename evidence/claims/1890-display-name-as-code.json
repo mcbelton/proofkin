@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-DISPLAY-NAME-AS-CODE",
+      "area": "github",
+      "claim": "A pull request's description shows the name a requester's owner gave themselves (#1890) only as one code span beside the requester's allowlist name, which stays who asked: a backtick in the name can't end the span, so GitHub reads no mention, link, HTML or issue reference in it, and a name that is the allowlist name isn't said twice.",
+      "tests": [
+        "lib::pulls::a_requesters_display_name_stays_in_its_code_span_beside_its_allowlist_name"
+      ]
+    }
+  ]
+}

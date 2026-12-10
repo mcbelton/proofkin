@@ -581,11 +581,15 @@ function taskNode(t, planGoing = false) {
     }
     return t.approval ? "Approval" : t.team_step ? "Team" : t.pull_request ? "Pull request" : runs(providerLabel(t.provider));
   };
+  // Its peer by the name you show it by (#1890): as words for its names, and as parts with its
+  // real name in its tooltip.
+  const [head, tail] = t.step
+    ? [`Step ${t.step} · ${stepLabel()} → `, ""]
+    : [`#${t.id} · ${runs(providerLabel(t.provider))} → `, t.squad ? ` · #${t.squad}` : ""];
   const title = t.workiq
     ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
-    : t.step
-      ? `Step ${t.step} · ${stepLabel()} → ${t.target}`
-      : `#${t.id} · ${runs(providerLabel(t.provider))} → ${t.target}${t.squad ? ` · #${t.squad}` : ""}`;
+    : `${head}${peerTargetText(t.target)}${tail}`;
+  const titleParts = t.workiq ? wholeWords(title) : peerTargetParts(t.target, head, tail);
   // Started by another agent (over MCP or A2A) or a lead session, not in this UI; or a
   // step of a team run this agent leads for a peer.
   const via = t.via === "Develop" ? " · asked by a lead session"
@@ -609,7 +613,7 @@ function taskNode(t, planGoing = false) {
       via ? wholeWords(via) : null);
   const node = el("li", { class: `task ${t.status}`, id: `task-${t.id}`, "data-task": t.id, tabindex: "-1" },
     el("div", { class: "task-top" },
-      el("span", { class: "task-title" }, ...wholeWords(title)),
+      el("span", { class: "task-title" }, ...titleParts),
       t.issue ? stepIssueLink(t.issue) : null,
       t.evidence ? el("span", {
         class: `badge evidence ${t.redo ? "earlier" : t.evidence}`,
@@ -1292,9 +1296,15 @@ function moveChoices(t) {
   const offers = (p) => !folder || folder === "data" || (p.shares ?? []).some((s) => s.name === folder);
   const now = stepGoesTo(t);
   const peers = state.peers.filter((p) => p.capabilities.length && offers(p))
-    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+    .map((p) => [`@${p.name}`, `@${peerShown(p.name)}${p.availability?.standby ? " (standby)" : ""}`]);
   const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run it`]);
   return [...peers, ...squads].filter(([value]) => value !== now);
+}
+
+/** Move to…'s choice `[value, label]`: a peer by the name you show it by, its real name, which
+ * the move sends, in its tooltip (#1890). */
+function moveOption([value, label]) {
+  return el("option", { value, ...peerRealName(value.startsWith("@") ? value.slice(1) : null) }, label);
 }
 
 /** The Move dialog's state: the step it moves (`task`) or a plan's or a peer's steps
@@ -1328,8 +1338,8 @@ function movePeerStepsButton(p) {
   if (!steps.some(stepMovable)) return null;
   return el("button", {
     type: "button", class: "btn small", "data-move": `peer:${p.id}`,
-    title: `Send the ${steps.length} plan step${steps.length === 1 ? "" : "s"} on ${p.name} to another peer or squad; running ones stop there first`,
-    "aria-label": `Move its steps to another peer or squad: ${p.name}'s plan steps`,
+    title: `Send the ${steps.length} plan step${steps.length === 1 ? "" : "s"} on ${peerShown(p.name)} to another peer or squad; running ones stop there first`,
+    "aria-label": `Move its steps to another peer or squad: ${peerShown(p.name)}'s plan steps`,
     onclick: (event) => openGroupMoveDialog({ peer: p, steps }, event.currentTarget),
   }, "Move its steps to…");
 }
@@ -1340,7 +1350,7 @@ function groupMoveIntro(group) {
   const steps = `${n} step${n === 1 ? "" : "s"}`;
   const running = group.steps.filter(stepStarted).length;
   const whose = group.peer
-    ? `the ${steps} of plans running here on ${group.peer.name}`
+    ? `the ${steps} of plans running here on ${peerShown(group.peer.name)}`
     : `the ${steps} of plan ${group.plan} that haven't ended`;
   const stop = running
     ? ` ${running} running stop${running === 1 ? "s" : ""} first, dropping what ${running === 1 ? "it hasn't" : "they haven't"} committed; a pull request step takes its open pull request over there, keeping a review or CI-fix round's uncommitted changes.`
@@ -1352,15 +1362,15 @@ function groupMoveIntro(group) {
  * (`{ peer, steps }`), #1309. */
 function openGroupMoveDialog(group, opener) {
   Object.assign(moveDialog, { task: null, group, opener, busy: false, soFar: null, loading: false, asked: moveDialog.asked + 1 });
-  $("#move-h").textContent = group.peer ? `Move ${group.peer.name}'s steps` : `Move plan ${group.plan}'s steps`;
+  $("#move-h").textContent = group.peer ? `Move ${peerShown(group.peer.name)}'s steps` : `Move plan ${group.plan}'s steps`;
   $("#move-intro").textContent = groupMoveIntro(group);
   const peers = state.peers.filter((p) => p.capabilities.length && p.name !== group.peer?.name)
-    .map((p) => [`@${p.name}`, `@${p.name}${p.availability?.standby ? " (standby)" : ""}`]);
+    .map((p) => [`@${p.name}`, `@${peerShown(p.name)}${p.availability?.standby ? " (standby)" : ""}`]);
   const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: a member that can run each`]);
   const choices = [...peers, ...squads];
   const select = $("#move-to");
   select.replaceChildren(...(choices.length
-    ? choices.map(([value, label]) => el("option", { value }, label))
+    ? choices.map(moveOption)
     : [el("option", { value: "" }, "No other peer or squad is connected")]));
   $("#move-why").value = "";
   $("#move-error").textContent = "";
@@ -1378,7 +1388,7 @@ function moveStepButton(t, chip = false) {
     type: "button", class: `btn small${chip ? " chip-move" : ""}`,
     "data-move": `${chip ? "chip:" : ""}${t.plan}:${t.step}`,
     title: started
-      ? `Stop this step on ${stepPeer(t)} and run it on another peer or squad`
+      ? `Stop this step on ${peerShown(stepPeer(t))} and run it on another peer or squad`
       : "Send this step, which hasn't started, to another peer or squad",
     "aria-label": `Move to another peer or squad: step ${t.step}`,
     onclick: (event) => openMoveDialog(t, event.currentTarget),
@@ -1443,7 +1453,7 @@ function moveIntro(t, running = stepStarted(t)) {
   if (!running) {
     return "Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.";
   }
-  const peer = stepPeer(t);
+  const peer = peerShown(stepPeer(t));
   if (t.pull_request) {
     return `Send this step, which follows pull request #${t.pull.number} on ${peer}, to another peer or squad, which takes the pull request over. `
       + "A review or CI-fix round in progress goes on there from what it changed and hasn't committed; a conflict round's changes are dropped.";
@@ -1455,7 +1465,7 @@ function moveIntro(t, running = stepStarted(t)) {
  * a step's attempt and what it hasn't committed; a pull request step's round, whose changes go
  * with it unless it is a conflict round. */
 function moveNowWords(t, so) {
-  const peer = so.peer || stepPeer(t);
+  const peer = peerShown(so.peer || stepPeer(t));
   const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const check = so.check ? ` and its check ${so.check}` : "";
   if (!t.pull_request) {
@@ -1484,7 +1494,7 @@ function moveNowWords(t, so) {
 /** What moving running plan step `t` once its attempt or round ends does (#1600), as far as the
  * boss says it got (`so`). */
 function moveWaitWords(t, so) {
-  const peer = so.peer || stepPeer(t);
+  const peer = peerShown(so.peer || stepPeer(t));
   if (t.pull_request) {
     return `${peer} finishes ${so.round ?? "its round in progress"} first, and the step moves before its next round, with nothing dropped.`;
   }
@@ -1497,7 +1507,7 @@ function moveWaitWords(t, so) {
  * GET /api/plans/ID/steps/STEP/move, #1600): its attempt or round so far, a move asked for once
  * that ends, and what each button does; [term, words, the id its button names] each. */
 function moveFacts(t, so) {
-  const peer = so.peer || stepPeer(t);
+  const peer = peerShown(so.peer || stepPeer(t));
   const wait = so.when?.includes("attempt_end");
   const facts = [["How far it got", so.progress ?? (t.pull_request ? `No round runs on ${peer} now.` : `It runs on ${peer}.`), null]];
   if (so.moving_to) {
@@ -1551,7 +1561,7 @@ function openMoveDialog(t, opener) {
   const choices = moveChoices(t);
   const select = $("#move-to");
   select.replaceChildren(...(choices.length
-    ? choices.map(([value, label]) => el("option", { value }, label))
+    ? choices.map(moveOption)
     : [el("option", { value: "" }, "No other peer or squad is connected")]));
   $("#move-why").value = "";
   $("#move-error").textContent = "";
@@ -1762,12 +1772,25 @@ function openPlansDialog(opener) {
 /// same requests, and show the requests under way there too.
 function drawPlansDialog() {
   const box = $("#plans-dialog-view");
-  plansView.show(box, plansGraph.of(state), {
+  plansView.show(box, plansGraphShown(plansGraph.of(state)), {
     label: "Plans",
     onOpen: (n, card) => openPlanGraph(n.id, card, () => plansView.elementOf(box, n.key)),
     onAction: plansAction,
     busy: plansBusy,
   });
+}
+
+/// The Plans view's `graph` with the names you show peers by (#1890): each peer's `shownAs`,
+/// and each running step's `peerShown`; as it was when you show none by another name.
+function plansGraphShown(graph) {
+  const names = state.peerNames ?? {};
+  if (!Object.keys(names).length) return graph;
+  return {
+    ...graph,
+    peers: (graph.peers ?? []).map((p) => ({ ...p, shownAs: names[p.name] ?? null })),
+    nodes: (graph.nodes ?? []).map((n) => (n.running?.length
+      ? { ...n, running: n.running.map((r) => ({ ...r, peerShown: names[r.peer] ?? null })) } : n)),
+  };
 }
 
 /// What a plan card's button in the Plans view says while its request runs, as its card in Tasks

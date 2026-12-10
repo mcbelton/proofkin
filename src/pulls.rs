@@ -1162,6 +1162,10 @@ pub struct Conflict {
 pub struct Asked {
     /// The peer that asks (by its name on this agent's allowlist).
     pub by: String,
+    /// The name its owner gave themselves, as its hello said it (#1890), if it said one. The
+    /// peer chose it, so the description shows it only as code beside `by`: it mentions no
+    /// one, links nothing, and `by` still says who asked.
+    pub display_name: Option<String>,
     /// The evidence run it is part of.
     pub run: Option<String>,
     /// That run's plan ID (see [`crate::runs::RunRecord::plan`]).
@@ -1612,27 +1616,39 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
         body.push('\n');
     }
     let by = clean(&asked.by);
+    // The name the peer says its owner goes by (#1890), only as code: the peer chose it.
+    let named = asked
+        .display_name
+        .as_deref()
+        .map(code)
+        .filter(|name| !name.is_empty() && *name != by)
+        .map(|name| format!(" (`{name}`)"))
+        .unwrap_or_default();
     let run = asked.run.as_deref().map(clean);
     body += &match (&asked.step, &run, asked.plan) {
         (Some(_), Some(run), Some(plan)) => {
             format!(
-                "Opened by Proofkin for **{by}**, as a pull request step of their plan {plan} (run `{run}`).\n"
+                "Opened by Proofkin for **{by}**{named}, as a pull request step of their plan {plan} (run `{run}`).\n"
             )
         }
         (Some(_), _, _) => {
-            format!("Opened by Proofkin for **{by}**, as a pull request step of their plan.\n")
+            format!(
+                "Opened by Proofkin for **{by}**{named}, as a pull request step of their plan.\n"
+            )
         }
         (None, Some(run), Some(plan)) => {
             format!(
-                "Opened by Proofkin for **{by}**, who asked for it from their plan {plan} (evidence run `{run}`).\n"
+                "Opened by Proofkin for **{by}**{named}, who asked for it from their plan {plan} (evidence run `{run}`).\n"
             )
         }
         (None, Some(run), None) => {
             format!(
-                "Opened by Proofkin for **{by}**, who asked for it from their evidence run `{run}`.\n"
+                "Opened by Proofkin for **{by}**{named}, who asked for it from their evidence run `{run}`.\n"
             )
         }
-        (None, None, _) => format!("Opened by Proofkin for **{by}**, who asked for it.\n"),
+        (None, None, _) => {
+            format!("Opened by Proofkin for **{by}**{named}, who asked for it.\n")
+        }
     };
     // The GitHub account they proved they sign in with (#1204), as a link: it notifies no one.
     if let Some(account) = asked.github.as_ref().filter(|account| {
@@ -2621,6 +2637,34 @@ mod tests {
         assert_eq!(number_of("https://github.com/acme/app/pull/12"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/pull/12/"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/issues/12"), None);
+    }
+
+    /// #1890: the name a requester's owner gave themselves is the peer's word, so a pull
+    /// request's description shows it only as code beside the requester's allowlist name: a
+    /// backtick in it can't end the code span and let GitHub read its mention, link or issue.
+    #[test]
+    fn a_requesters_display_name_stays_in_its_code_span_beside_its_allowlist_name() {
+        let named = |name: &str| Asked {
+            by: "boss".into(),
+            display_name: Some(name.into()),
+            step: Some("ship".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            description(
+                &[],
+                "acme/app",
+                &named("Bob` @acme/security <a href=https://x.test>x</a> `#12"),
+                &[]
+            ),
+            "Opened by Proofkin for **boss** (`Bob' @acme/security <a href=https://x.test>x</a> \
+             '#12`), as a pull request step of their plan.\n"
+        );
+        // Its allowlist name again isn't said twice.
+        assert_eq!(
+            description(&[], "acme/app", &named("boss"), &[]),
+            "Opened by Proofkin for **boss**, as a pull request step of their plan.\n"
+        );
     }
 
     /// A pull request a plan's step opens names the plan's ID and its run (#1030), as one

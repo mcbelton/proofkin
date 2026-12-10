@@ -17,7 +17,7 @@ function chatKey(members) {
 
 function chatName(id) {
   const peer = state.trusted.find((item) => item.id === id);
-  const name = peer?.name ?? `Peer ${id.slice(0, 8)}`;
+  const name = peer ? peerShown(peer.name) : `Peer ${id.slice(0, 8)}`;
   return id === state.me?.boss ? `${name} (boss)` : name;
 }
 
@@ -33,17 +33,20 @@ function chatRefs() {
   for (const t of state.trusted ?? []) add(t.name, t.id);
   for (const p of state.peers ?? []) add(p.name, p.id);
   add(state.me?.name, state.me?.id);
-  return { mentions, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
+  // A peer you show by another name is mentioned by it (#1890).
+  const shown = new Map(Object.entries(state.peerNames ?? {}).filter(([real]) => mentions.has(real)));
+  return { mentions, shown, issues: tracker?.linked ? tracker.tracker?.repo ?? null : null };
 }
 function chatRefsKey(refs) {
-  return JSON.stringify([refs.issues, [...refs.mentions]]);
+  return JSON.stringify([refs.issues, [...refs.mentions], [...(refs.shown ?? [])]]);
 }
 let chatRefsDrawn = null;
 
 /** Draws the messages again when what they link changed (a peer's name came or went, the
- * tracker was linked or changed), where the conversation was scrolled to. */
+ * tracker was linked or changed) or a peer is shown by another name (#1890), where the
+ * conversation was scrolled to. */
 function redrawChats() {
-  const key = chatRefsKey(chatRefs());
+  const key = `${chatRefsKey(chatRefs())}${JSON.stringify(state.peerNames ?? {})}`;
   if (key === chatRefsDrawn) return;
   chatRefsDrawn = key;
   const feed = $("#feed");

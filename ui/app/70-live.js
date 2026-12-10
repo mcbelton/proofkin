@@ -57,7 +57,7 @@ async function loadState() {
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
-    ignored: s.ignored, projects: s.projects ?? [],
+    ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
   });
@@ -297,10 +297,14 @@ function applyEvent(msg) {
     redrawChats();
   }
   else if (msg.type === "peers") {
+    // The names you show peers by (#1890): tasks name them too, so they are drawn again when
+    // these change.
+    const names = JSON.stringify(state.peerNames ?? {});
     state.peers = msg.peers;
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
     state.squads = msg.squads;
+    state.peerNames = msg.peer_names ?? {};
     state.projects = msg.projects ?? [];
     // The last hour of each machine, dated by the boss's clock at `now_ms`.
     state.machineHistory = msg.machine_history ?? {};
@@ -317,6 +321,7 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
+    if (JSON.stringify(state.peerNames) !== names) renderTasks();
   }
 }
 
@@ -558,6 +563,10 @@ function init() {
   $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
   $("#share-tasks-form").addEventListener("submit", submitShareTasks);
+  $("#peer-name-cancel").addEventListener("click", () => $("#peer-name-dialog").close());
+  $("#peer-name-dialog").addEventListener("close", closedPeerNameDialog);
+  $("#peer-name-form").addEventListener("submit", submitPeerName);
+  $("#peer-name").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   $("#checks-detect-cancel").addEventListener("click", () => $("#checks-detect-dialog").close());
   $("#checks-detect-try").addEventListener("click", tryChecksDetect);
   $("#checks-detect-form").addEventListener("submit", saveChecksDetect);
@@ -656,7 +665,7 @@ function init() {
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
-    "#share-tasks-dialog", "#checks-detect-dialog",
+    "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",

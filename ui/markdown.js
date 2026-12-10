@@ -5,7 +5,9 @@
 // What a text links is up to who shows it (`refs`, all optional): `mentions` (a Map of the
 // names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
 // `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, and `breaks`
-// keeps a paragraph's line breaks (a chat message's bubble shows them). Without them, @name
+// keeps a paragraph's line breaks (a chat message's bubble shows them); `shown` (a Map of
+// peers' real names to the names their owner shows them by, #1890) shows a mentioned peer by
+// that name, its real one in its tooltip. Without them, @name
 // and #N are text. The Documents view (ui/docs-reader.js) passes three more: `fence(lang,
 // code)` draws a fenced block with a language (a Mermaid diagram) as the node it returns, or
 // as code when it returns null; `outline`, an array, gets each heading as { level, text,
@@ -49,7 +51,11 @@ function mdRefs(text, refs) {
       let name = written;
       while (!mentions.has(name) && /.[._-]$/.test(name)) name = name.slice(0, -1);
       if (mentions.has(name)) {
-        node = mdEl("span", { class: "mention", "data-hue": String(mentions.get(name)), text: `@${name}` });
+        // A peer its owner shows by another name (refs.shown, #1890) shows by it, its real name
+        // in its tooltip and accessible description.
+        const shown = refs.shown instanceof Map ? refs.shown.get(name) : null;
+        const real = shown ? { title: `Real name: ${name}`, "aria-description": `Real name: ${name}` } : {};
+        node = mdEl("span", { class: "mention", "data-hue": String(mentions.get(name)), ...real, text: `@${shown || name}` });
         length = name.length + 1;
       }
     } else if (issue && repo) {
