@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-TOOL-OFFERS-1768",
+      "area": "evidence",
+      "claim": "In a task with full access in its folder and checks to run, the model's run_check tool (EDD-11) also offers check changed, where the worker knows the commit the task started from (its worktree's, or a folder's Git HEAD), and runs of tests the model names, at most 20 a call; its listing says what each runs, that it runs outside the model's sandbox, which blocks loopback and other network access, so the tests that need them run there, and that each call is one run of at most 10 in the task. The worker starts it with what it offers, which proofkin task-checks reads back from its arguments, and tells it when the task's worktree moves onto the repository's newer commit, which check changed then compares with. Where the folder has no cargo test or cargo nextest run check with options only, which it could filter exactly, the tool says it runs no Rust tests by name and refuses one, running Node.js test files alone. A step's tool without them lists its checks alone, as before (issue #1768).",
+      "tests": [
+        "lib::checks_mcp::the_tool_lists_check_changed_and_named_test_runs_where_the_folder_can_run_them",
+        "lib::checks_mcp::a_worker_starts_it_with_what_it_offers_and_tells_it_of_a_newer_commit"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-NAMED-TESTS-1768",
+      "area": "evidence",
+      "claim": "Tests a model names through run_check run outside its sandbox and its answer says how each went (passed, failed, ignored, or not found: no test has this name), then what each failed run printed: the failures the test harness lists, else the end of its output, secrets redacted. Rust tests by their full names run in one run of the folder's test command (its check test, else the first by name that runs cargo test or cargo nextest run with options only), less -q (--quiet), with which the test harness would print a dot instead of how each test went, with --no-fail-fast and -- --exact NAME…; a file tests/NAME.rs, or one beside tests/NAME/main.rs, runs as its whole test target; a Node.js test file under tests/ runs alone with node --test. Each run is a program and its arguments, never a shell command, takes a check slot, and all of a call's runs take at most its 30 minutes. A call passes only when every test it names passed (issue #1768).",
+      "tests": [
+        "lib::checks_mcp::named_rust_tests_and_node_test_files_run_and_say_how_each_went",
+        "lib::checks_mcp::named_rust_tests_run_with_the_folders_test_command_and_an_exact_filter"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-CHANGED-1768",
+      "area": "evidence",
+      "claim": "Check changed through run_check runs on the model's workspace as it is now, as the runtime runs it after the model, from the commit the task started from: a test the model's work so far adds that fails fails it, naming the test (issue #1768).",
+      "tests": [
+        "lib::checks_mcp::check_changed_runs_through_the_tool_on_the_workspace_as_it_is_now"
+      ]
+    },
+    {
+      "id": "CHECK-LIVE-WHOLE-LINES-1768",
+      "area": "evidence",
+      "claim": "A check's live output, which the tool reads to say how each named test went, comes in whole lines from each of its stdout and stderr, and what follows a stream's last line at its end, so the other stream's output never lands inside a line where the test harness says how a test went, though the harness flushes `test NAME ... ` before its outcome (issue #1768).",
+      "tests": [
+        "lib::evidence::live_output_comes_in_whole_lines_so_the_other_stream_never_splits_one"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-NAMES-REFUSED-1768",
+      "area": "evidence",
+      "claim": "What a run_check call names is checked before anything runs: each test is a Rust test's full name (letters, digits, _, :: and -, no part starting with -) or the path, with /, of a file under the workspace's tests/ ending in .test.cjs, .test.mjs or .rs that is there. A name with spaces or shell characters, an option, a path that is absolute, has a .. segment or a backslash, lies outside tests/ or names no such file, an empty list or more than 20 tests, and both a check and tests are refused, saying why: nothing runs, no run is counted and no shell reads them (issue #1768).",
+      "tests": [
+        "lib::checks_mcp::named_tests_with_shell_characters_spaces_or_paths_outside_tests_are_refused"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-BUDGET-1768",
+      "area": "evidence",
+      "claim": "Every run_check call that runs something counts against the model's budget of 10 runs, check changed and named tests as the step's checks do, and once it is used up the tool refuses each of them, telling the model to finish its work for the runtime to run the checks after it. The budget is the task's (a CI fix round's), not each model run's: the worker has the server count its runs in a file of the task's in Proofkin's home, out of the sandbox's reach, so the server a retry or a fallback model starts again has only the runs left; a refused call isn't one, another task counts its own, and the file goes when the task ends (issue #1768).",
+      "tests": [
+        "lib::checks_mcp::the_budget_of_calls_stops_named_tests_and_check_changed_too",
+        "lib::checks_mcp::the_budget_of_runs_is_the_tasks_across_its_model_runs"
+      ]
+    },
+    {
+      "id": "MODEL-TOOL-NOT-EVIDENCE-1768",
+      "area": "evidence",
+      "claim": "What a model runs through run_check is never evidence: a step whose model ran a failing test through the tool still fails on the runtime's own check after it, which is all its signed evidence holds, the model's runs, check changed and refused calls included, appearing only in its answer (issue #1768).",
+      "tests": [
+        "agents::a_step_whose_model_ran_a_failing_test_through_its_checks_tool_still_fails_on_its_check"
+      ]
+    }
+  ]
+}

@@ -1348,6 +1348,7 @@ pub(crate) async fn run(
         live,
         exclusive: true,
         pid: Some(pid.clone()),
+        program: None,
     };
     let sampler = Sampler::start(pid, scratch.join(PID_FILE));
     let (mut result, _) =
