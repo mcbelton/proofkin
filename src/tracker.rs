@@ -75,6 +75,11 @@
 //! missing ones; when GitHub still doesn't answer, or the pacer holds them back, they are left
 //! for later too, and looked for again first. None is made twice, or again without its
 //! assignee, labels or type.
+//!
+//! A run can be tracked in an Azure DevOps project's Azure Boards instead (#1891, see
+//! [`boards`]): `tracker: ado:<organization>/<project>` in its plan, or a tracker link to such a
+//! project, gives it a work item there and each step a Task under it, through the Azure CLI
+//! with the account of a repository connected in that project.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -100,6 +105,7 @@ use crate::store::{FileLock, write_atomic};
 
 mod api;
 mod board;
+mod boards;
 mod cache;
 mod comments;
 mod continuations;
@@ -119,6 +125,10 @@ mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
 pub use board::{AddItems, AddResult, Added};
+pub use boards::{
+    BOARDS_PREFIX, BoardsInfo, BoardsLink, BoardsProject, LinkedBoards, boards_link, boards_status,
+    is_work_item_url, names_boards, prepare_boards_link,
+};
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
@@ -146,7 +156,7 @@ pub use settling::{
     waiting_other,
 };
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
-use tracking::{Kept, holds_m365};
+use tracking::{Kept, Msg, holds_m365};
 
 // Development lessons go on GitHub too, in a lessons pull request.
 pub(crate) use comments::scrub;
@@ -637,7 +647,9 @@ fn visibility(repo: &Value) -> Option<String> {
 /// The issues a tracked run is on, kept with the run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedRun {
-    /// The repository it was tracked in (`owner/repo`). Older runs have only the issue URL.
+    /// The repository it was tracked in (`owner/repo`), or for a run tracked in Azure Boards,
+    /// the Azure DevOps project (`ado:<organization>/<project>`, see [`TrackedRun::in_boards`]).
+    /// Older runs have only the issue URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     /// The run's issue.
@@ -733,10 +745,31 @@ fn run_name_first(plan: Option<u64>, run_id: &str) -> String {
 }
 
 impl TrackedRun {
+    /// Whether the run is tracked in Azure Boards (see [`boards`]): on a work item with a Task
+    /// per step, rather than on a GitHub issue.
+    pub fn in_boards(&self) -> bool {
+        self.repo.as_deref().is_some_and(names_boards)
+    }
+
+    /// Where the run is tracked, as a sentence says it: on GitHub, or in Azure Boards.
+    pub fn place(&self) -> &'static str {
+        if self.in_boards() {
+            "in Azure Boards"
+        } else {
+            "on GitHub"
+        }
+    }
+
     /// Where the run is tracked: its issue (and the full one it continues), with a
-    /// sub-issue per step.
+    /// sub-issue per step; in Azure Boards, its work item, with a Task per step.
     pub fn issue_line(&self) -> Option<String> {
         let issue = self.issue.as_ref()?;
+        if self.in_boards() {
+            return Some(format!(
+                "work item {} ({}), a Task per step",
+                issue.number, issue.url
+            ));
+        }
         Some(match self.continues {
             Some(n) => format!(
                 "issue #{}, which continues #{n} (full), a sub-issue per step ({})",
@@ -754,7 +787,8 @@ impl TrackedRun {
         let mut lines = Vec::new();
         if let Some(line) = self.issue_line() {
             lines.push(format!(
-                "tracked on GitHub: {line}{}",
+                "tracked {}: {line}{}",
+                self.place(),
                 self.board
                     .as_ref()
                     .map(|b| format!(", on the board {b}"))

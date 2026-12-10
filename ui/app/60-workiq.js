@@ -291,15 +291,16 @@ async function loadTracker() {
   const box = $("#tracker");
   box.replaceChildren();
   const btn = $("#tracker-btn");
-  btn.hidden = !tracker.signed_in;
-  // Plan › From an issue… lists the tracker's open issues to plan.
-  $("#plan-from-issue").hidden = !tracker.linked;
+  // Linking a GitHub repository needs a GitHub sign-in; an Azure DevOps project doesn't (#1891).
+  btn.hidden = false;
+  // Plan › From an issue… lists the open issues of the tracker's GitHub repository to plan.
+  $("#plan-from-issue").hidden = !tracker.linked || trackerInBoards(tracker.tracker);
   const linked = tracker.linked || Boolean(tracker.tasks);
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
   if (!tracker.linked) {
-    box.append(el("p", { class: "muted small", text: "Choose a repository in a plan, or link a tracker to use its repository by default. A tracked run gets an issue with a sub-issue per step." }));
-    if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "Sign in to GitHub first (above)." }));
+    box.append(el("p", { class: "muted small", text: "Choose a repository in a plan, or link a tracker to use it by default: a GitHub repository, where a tracked run gets an issue with a sub-issue per step, or an Azure DevOps project, where it gets a work item in Azure Boards with a Task per step." }));
+    if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "To track runs on GitHub, sign in to GitHub first (above)." }));
   } else {
     renderTracker(box, tracker.tracker, tracker);
   }
@@ -314,6 +315,10 @@ async function loadTracker() {
 }
 
 function renderTracker(box, t, status, tasks = false) {
+  if (trackerInBoards(t)) {
+    renderBoardsTracker(box, t, status, tasks);
+    return;
+  }
   const link = (href, text) => externalLink(href, text);
   box.append(el("p", { class: "small" }, tasks ? "Tasks: issues in " : "Issues in ", link(t.repo_url || `https://${t.host}/${t.repo}`, t.repo),
     tasks && t.visibility ? ` (${t.visibility})` : "",
@@ -335,6 +340,35 @@ function renderTracker(box, t, status, tasks = false) {
   box.append(el("div", { class: "repo-actions" },
     tasks ? null : el("button", { type: "button", class: "btn small", onclick: openTrackerItems }, t.board ? "Board items" : "Open issues"),
     !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: (e) => addAllToBoard(t, e.currentTarget) }, "Add existing issues") : null,
+    el("button", { type: "button", class: "btn small danger", onclick: () => unlinkTracker(tasks) }, tasks ? "Stop tracking tasks" : "Stop tracking")));
+}
+
+/** Whether tracker link `t` (GET /api/tracker's) names an Azure DevOps project, whose Azure
+ * Boards track the runs (#1891), rather than a GitHub repository. */
+function trackerInBoards(t) {
+  return t?.kind === "azure-boards";
+}
+
+/** The Tracker card's lines for a link to an Azure DevOps project (#1891): the project's Azure
+ * Boards, the type of each run's work item (the link's, else the process's backlog type), the
+ * repository account the work items are made with, which needs Work Items (Read & write) there,
+ * and why it can't reach them now. */
+function renderBoardsTracker(box, t, status, tasks) {
+  const name = `${t.organization}/${t.project}`;
+  const type = t.work_item_type;
+  const each = type
+    ? `${planText.withArticle(type)}${t.process_type ? " (the process's backlog type)" : ""}`
+    : "a work item of the process's backlog type";
+  box.append(el("p", { class: "small" }, tasks ? "Tasks: work items in " : "Work items in ",
+    externalLink(t.repo_url, name, `${name}'s Azure Boards`), "'s Azure Boards"));
+  box.append(el("p", { class: "small", text: `Each run gets ${each}, and each step a Task under it.` }));
+  box.append(el("p", { class: "muted small", text: t.login
+    ? `They are made with ${t.login}, the account of a repository connected in the project. It needs Work Items (Read & write) there.`
+    : "They are made with the account of a repository connected in the project, which needs Work Items (Read & write) there." }));
+  if (status.error) {
+    box.append(el("p", { class: "warn-text small", text: `Azure Boards can't be reached with it now: ${status.error}` }));
+  }
+  box.append(el("div", { class: "repo-actions" },
     el("button", { type: "button", class: "btn small danger", onclick: () => unlinkTracker(tasks) }, tasks ? "Stop tracking tasks" : "Stop tracking")));
 }
 
@@ -415,14 +449,51 @@ function openTrackerDialog() {
   $("#tracker-error").textContent = "";
   const main = tracker?.tracker;
   const tasks = tracker?.tasks;
-  const address = (t) => t?.board?.url ?? (t?.project ? `https://${t.host}/users/${t.project.owner}/projects/${t.project.number}` : "");
+  // A GitHub repository's board; an Azure DevOps project (#1891) has none, but may have a type of
+  // its own for its runs' work items (none: the process's backlog type).
+  const address = (t) => (trackerInBoards(t) ? ""
+    : t?.board?.url ?? (t?.project ? `https://${t.host}/users/${t.project.owner}/projects/${t.project.number}` : ""));
+  const type = (t) => (trackerInBoards(t) && !t.process_type ? t.work_item_type ?? "" : "");
   $("#tracker-repo").value = main?.repo ?? (tasks ? "" : github?.repos?.[0]?.slug ?? "");
   $("#tracker-project").value = address(main);
+  $("#tracker-type").value = type(main);
   $("#tracker-tasks-repo").value = tasks?.repo ?? "";
   $("#tracker-tasks-project").value = address(tasks);
+  $("#tracker-tasks-type").value = type(tasks);
+  syncTrackerFields();
   $("#tracker-submit").textContent = main || tasks ? "Save" : "Link";
   $("#tracker-dialog").showModal();
   $("#tracker-repo").focus();
+}
+
+/** Shows the tracker dialog's fields for what each link names (#1891): a project board for a
+ * GitHub repository, the work item type for an Azure DevOps project, and, while one names a
+ * project, which account reaches its Azure Boards. */
+function syncTrackerFields() {
+  const main = planText.namesBoards($("#tracker-repo").value);
+  const tasks = planText.namesBoards($("#tracker-tasks-repo").value);
+  $("#tracker-project-field").hidden = main;
+  $("#tracker-type-field").hidden = !main;
+  $("#tracker-type-hint").hidden = !main;
+  $("#tracker-tasks-project-field").hidden = tasks;
+  $("#tracker-tasks-type-field").hidden = !tasks;
+  $("#tracker-tasks-type-hint").hidden = !tasks;
+  $("#tracker-board-note").hidden = main && tasks;
+  $("#tracker-boards-note").hidden = !main && !tasks;
+}
+
+/** What the tracker dialog sends for a link (PUT /api/tracker) from its fields (`repo`, `board`
+ * and `type`, their selectors): a GitHub repository with its board, or an Azure DevOps project
+ * (#1891) with its runs' work item type. A field hidden for the other kind keeps what was typed
+ * in it, but isn't sent. */
+function trackerLinkBody(repo, board, type) {
+  const name = $(repo).value.trim();
+  const boards = planText.namesBoards(name);
+  return {
+    repo: name,
+    project: boards ? null : $(board).value.trim() || null,
+    work_item_type: boards ? $(type).value.trim() || null : null,
+  };
 }
 
 async function submitTracker(e) {
@@ -436,12 +507,8 @@ async function submitTracker(e) {
     await api("/api/tracker", {
       method: "PUT",
       body: JSON.stringify({
-        repo: $("#tracker-repo").value.trim(),
-        project: $("#tracker-project").value.trim() || null,
-        tasks: {
-          repo: $("#tracker-tasks-repo").value.trim(),
-          project: $("#tracker-tasks-project").value.trim() || null,
-        },
+        ...trackerLinkBody("#tracker-repo", "#tracker-project", "#tracker-type"),
+        tasks: trackerLinkBody("#tracker-tasks-repo", "#tracker-tasks-project", "#tracker-tasks-type"),
       }),
     });
     $("#tracker-dialog").close();
@@ -456,13 +523,18 @@ async function submitTracker(e) {
 }
 
 async function unlinkTracker(tasks) {
+  const t = tasks ? tracker.tasks : tracker.tracker;
   const next = tasks && tracker.tracker
     ? `Task plans will use ${tracker.tracker.repo} unless tracking is off.`
-    : !tasks && tracker.tasks ? "Task plans will still use the tasks tracker." : "New plan runs without a tracker won't get issues.";
+    : !tasks && tracker.tasks ? "Task plans will still use the tasks tracker."
+      : `New plan runs without a tracker won't get ${trackerInBoards(t) ? "work items" : "issues"}.`;
+  const made = trackerInBoards(t)
+    ? "The work items made so far stay in Azure Boards."
+    : "The issues made so far stay on GitHub.";
   const confirm = tasks ? "Stop tracking tasks" : "Stop tracking";
   const ok = await confirmDialog({
     title: tasks ? "Unlink the tasks tracker?" : "Unlink the main tracker?",
-    body: `${next} The issues made so far stay on GitHub.`,
+    body: `${next} ${made}`,
     confirm,
     danger: true,
   });

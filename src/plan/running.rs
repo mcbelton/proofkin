@@ -140,7 +140,7 @@ impl ReadyRun {
             {
                 Ok(tracking) => tracking,
                 Err(e) => {
-                    eprintln!("the run isn't tracked on GitHub: {e:#}");
+                    eprintln!("the run isn't tracked: {e:#}");
                     None
                 }
             };

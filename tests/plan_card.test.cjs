@@ -3,6 +3,8 @@
 // card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
 // project plan's card groups its pull requests by repository in the order they merge.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 const { loadApp } = require("./app-loader.cjs");
 
@@ -31,6 +33,9 @@ const context = Object.assign(loadApp({}), {
   showStep: (id) => context.shown.push(id),
   shown: [],
 });
+// The page loads ui/plan-text.js before app.js: a card's links tell a GitHub issue from a work
+// item in Azure Boards with it.
+vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "plan-text.js"), "utf8"), context, { filename: "plan-text.js" });
 const card = vm.runInContext(
   ["const waitRequests = new Map();", "const openOverlaps = new Set();",
     "({ parts: planWaitParts, issues: planIssueLinks, pulls: planPullGroups, openOverlaps })"].join(eol), context);

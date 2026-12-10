@@ -318,7 +318,10 @@ pub(super) fn show_tracked(
     if known == 0
         && let Some(line) = tracked.issue_line()
     {
-        shared.system("info", format!("Tracking the run on GitHub: {line}"));
+        shared.system(
+            "info",
+            format!("Tracking the run {}: {line}", tracked.place()),
+        );
     }
     for (step, id) in step_ids {
         shared.update_task(*id, |t| {

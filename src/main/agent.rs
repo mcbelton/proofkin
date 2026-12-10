@@ -977,6 +977,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         &recipients,
                     );
                     let track_plan = plan.tracking_repo().is_some()
+                        || plan.boards_tracker().is_some()
                         || plan.steps.iter().any(|step| {
                             step.issue.as_ref().and_then(|issue| issue.repo()).is_some()
                         });
@@ -1063,7 +1064,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     {
                                         Ok(tracking) => tracking,
                                         Err(err) => {
-                                            eprintln!("The run isn't tracked on GitHub: {err:#}");
+                                            eprintln!("The run isn't tracked: {err:#}");
                                             None
                                         }
                                     }
