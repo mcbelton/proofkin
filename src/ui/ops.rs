@@ -146,13 +146,15 @@ pub(super) async fn delete_monitor(
 }
 
 /// Parses a plan and checks it against the connected peers, their folders and
-/// checks, squads, knowledge and skills, without running it.
+/// checks, squads, knowledge and skills, without running it. A step may name its peer by the
+/// name the owner shows it by, read as its real name (#1890).
 pub(super) async fn check_plan(
     State(s): State<AppState>,
     Json(body): Json<PlanBody>,
 ) -> Json<Value> {
     s.agent.settle_peers().await;
-    Json(plan_check(&s, &body.text).await)
+    let text = s.shown_names().real_targets(&body.text);
+    Json(plan_check(&s, &text).await)
 }
 
 /// What's wrong with plan `text` before it runs: its syntax, and the peers, folders,

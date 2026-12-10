@@ -30,14 +30,18 @@ const planBuilder = (() => {
 
   // ---------- what peers offer ----------
   const workers = () => state.peers.filter((p) => p.capabilities.length);
+  /// The name the page shows peer `p` (connected or on the allowlist) by (#1890).
+  const shownName = (p) => p.shown_as || p.name;
 
   /// Who can do a step: each worker in its data folder and in the folders it shares
-  /// with you, and each squad (the built-in #any also in each of those folders).
+  /// with you, and each squad (the built-in #any also in each of those folders). A peer you
+  /// show by another name is labeled with it; its value, which the plan keeps, is its real
+  /// name (#1890).
   function runners() {
     const peers = workers().flatMap((p) => [
-      [`@${p.name}`, `${p.name}, in its data folder`],
+      [`@${p.name}`, `${shownName(p)}, in its data folder`],
       ...(p.shares ?? []).filter((f) => f.name !== "data")
-        .map((f) => [`@${p.name}:${f.name}`, `${p.name}, in ${f.name} (${ACCESS_SHORT[f.access] ?? f.access})`]),
+        .map((f) => [`@${p.name}:${f.name}`, `${shownName(p)}, in ${f.name} (${ACCESS_SHORT[f.access] ?? f.access})`]),
     ]);
     return { Peers: peers, Squads: squadTargets(state.squads ?? [], workers()) };
   }
@@ -46,7 +50,7 @@ const planBuilder = (() => {
   /// plan on its own team), or a squad.
   function leads() {
     const folders = state.peers.flatMap((p) => (p.shares ?? []).filter((f) => f.team)
-      .map((f) => [`@${p.name}:${f.name}`, `${p.name}'s team, for ${f.name}`]));
+      .map((f) => [`@${p.name}:${f.name}`, `${shownName(p)}'s team, for ${f.name}`]));
     const squads = (state.squads ?? []).map((q) => [`#${q.name}`, `#${q.name}: any online member's team`]);
     return { Teams: folders, Squads: squads };
   }
@@ -56,7 +60,7 @@ const planBuilder = (() => {
   function openers() {
     const shares = (p) => (p.shares ?? []).filter((f) => f.pull_requests && ["workspace-write", "full"].includes(f.access));
     const folders = state.peers.flatMap((p) => shares(p)
-      .map((f) => [`@${p.name}:${f.name}`, `${p.name}, from ${f.name}`]));
+      .map((f) => [`@${p.name}:${f.name}`, `${shownName(p)}, from ${f.name}`]));
     const squads = (state.squads ?? []).flatMap((q) => {
       const members = state.peers.filter((p) => q.members.some((m) => m.name === p.name));
       const names = new Set(members.flatMap((p) => shares(p).map((f) => f.name)));
@@ -69,7 +73,7 @@ const planBuilder = (() => {
   function signers() {
     return {
       People: [["@me", "me (you, in this UI)"],
-        ...state.trusted.map((t) => [`@${t.name}`, `${t.name}${t.connected ? "" : " (not connected)"}`])],
+        ...state.trusted.map((t) => [`@${t.name}`, `${shownName(t)}${t.connected ? "" : " (not connected)"}`])],
     };
   }
 

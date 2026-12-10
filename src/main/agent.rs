@@ -175,6 +175,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.owner_id = Some(profile.account_profile()?.identity()?.public());
         }
         config.role = profile.config.role.clone();
+        config.display_name = profile.chosen_name();
         config.models = profile.models();
         config.worktrees_dir = profile.worktrees_dir();
         // It cleans what its tasks leave by itself, by its owner's limits (#1614).
@@ -637,6 +638,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::MachineNotice { .. } => {}
                 Event::PeerBusy { .. }
                 | Event::PeerModels { .. }
+                | Event::PeerName { .. }
                 | Event::PeerShares { .. }
                 | Event::ModelsChanged => {}
                 Event::PauseChanged { paused } => println!(

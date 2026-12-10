@@ -664,6 +664,11 @@ pub struct ProfileConfig {
     /// Work IQ account, or else the profile's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The names the owner shows peers by in this agent's web UI (#1890, see
+    /// [`crate::peer_names`]): real name → shown-as name, like "Office 2". Nothing of it goes
+    /// to the peers; plan text, targets, squads, the CLI and audit records keep real names.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_names: std::collections::BTreeMap<String, String>,
     /// For a digital worker: the providers it runs when its owner's agent starts it
     /// (see [`crate::workers`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1055,6 +1060,44 @@ impl Profile {
         profile.config.display_name.clone_from(&name);
         profile.write_config()?;
         Ok(name)
+    }
+
+    /// The name the owner gave themselves (see [`ProfileConfig::display_name`]), if they gave
+    /// one that can be set: what people read wherever this agent says who did something, such
+    /// as its pull requests' descriptions, its web UI's header and feed, and its hello to its
+    /// peers (#1890). None: they read the profile's name, as before. The profile's name stays
+    /// its identity (`--profile`, audit records, allowlists, plan text).
+    pub fn chosen_name(&self) -> Option<String> {
+        let set = self.config.display_name.as_deref()?;
+        check_display_name(set).ok().flatten()
+    }
+
+    /// Shows peer `real` as `name` in this agent's web UI (see [`crate::peer_names`]), trimmed;
+    /// an empty one, or its real name, clears it. `allowlisted` are the real names of the peers
+    /// on the allowlist. Refused with a [`crate::peer_names::Refused`] as
+    /// [`crate::peer_names::Names::check`] says, changing nothing. Returns the shown-as name
+    /// it had and the one it has now.
+    pub fn set_peer_name(
+        &self,
+        real: &str,
+        name: &str,
+        allowlisted: &[String],
+    ) -> Result<(Option<String>, Option<String>)> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let names =
+            crate::peer_names::Names::new(allowlisted.iter().cloned(), &profile.config.peer_names);
+        let was = names.shown_as(real).map(str::to_owned);
+        let name = names.check(real, name, &self.name)?;
+        match &name {
+            Some(name) => profile
+                .config
+                .peer_names
+                .insert(real.to_owned(), name.clone()),
+            None => profile.config.peer_names.remove(real),
+        };
+        profile.write_config()?;
+        Ok((was, name))
     }
 
     /// The display name of the profile's Work IQ account, when it is a name: sign-in keeps an

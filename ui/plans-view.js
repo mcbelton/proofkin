@@ -195,8 +195,9 @@ const plansView = (() => {
   /// Plan node `n`'s steps counted by status: "3 steps: 1 done, 1 running, 1 waiting".
   const countsText = (n) => `${plural(n.total, "step")}: ${n.counts.map((c) => `${c.count} ${c.status}`).join(", ")}`;
 
-  /// A plan's running step and the peer it runs on: "impl: running on belton-devbox".
-  const runningText = (r) => `${r.step}: running${r.peer ? ` on ${r.peer}` : ""}`;
+  /// A plan's running step and the peer it runs on: "impl: running on belton-devbox", the peer
+  /// by the name you show it by (#1890).
+  const runningText = (r) => `${r.step}: running${r.peer ? ` on ${r.peerShown || r.peer}` : ""}`;
 
   /// A plan's step that waits for room, its place and whether it moved up (#1839): "fix: 2nd in
   /// line on belton-devbox, moved up to high for waiting long".
@@ -329,13 +330,14 @@ const plansView = (() => {
     };
   }
 
-  /// Peer `p` as the layout reads a card: its name, its state, its free slots, the plan steps it
-  /// runs now and this agent's tasks in its queue, next first (#1839), under a line that says so
-  /// when it starts its queue first in, first out (an older peer).
+  /// Peer `p` as the layout reads a card: its name (the one you show it by, #1890), its state,
+  /// its free slots, the plan steps it runs now and this agent's tasks in its queue, next first
+  /// (#1839), under a line that says so when it starts its queue first in, first out (an older
+  /// peer).
   function peerStep(p) {
     const queue = p.queue?.tasks ?? [];
     return {
-      id: p.name,
+      id: p.shownAs || p.name,
       kind: "peer",
       status: p.paused ? "paused" : p.steps.length ? "running" : "idle",
       statusText: peerState(p),
@@ -380,7 +382,7 @@ const plansView = (() => {
     const steps = p.steps.map((s) => `step ${s.step} of plan ${s.plan}`);
     const queue = p.queue?.tasks ?? [];
     return [
-      `Peer ${p.name}`, `${peerState(p).replaceAll(" · ", ", ")}${steps.length ? `: ${andList(steps)}` : ""}`, slotsText(p),
+      `Peer ${p.shownAs || p.name}`, `${peerState(p).replaceAll(" · ", ", ")}${steps.length ? `: ${andList(steps)}` : ""}`, slotsText(p),
       queue.length && !p.queue.ranked ? FIFO : null,
       queue.length ? `In its queue: ${queue.map((q) => q.text.replaceAll(" · ", ", ")).join("; ")}` : null,
     ].filter(Boolean).map(sentence).join(". ");
@@ -824,13 +826,19 @@ const plansView = (() => {
     const priority = c.type === "plan" ? c.node.priority : null;
     const badge = BADGED.has(priority) ? c.lines.find((l) => l.role === "priority") : null;
     const moves = c.acts.filter((a) => a.step == null && MOVES.includes(a.action)).map((a) => ACTIONS[a.action].keys);
+    // A peer you show by another name has its real name as its tooltip and description (#1890).
+    const real = c.type === "peer" && c.peer?.shownAs ? `Real name: ${c.peer.name}` : null;
+    const tip = real ? svg("title") : null;
+    if (tip) tip.textContent = real;
     const g = svg("g", {
       class: "pg-node pv-node", tabindex: "0", role: opens ? "button" : "img", "aria-label": opens ? `${c.label}. ${OPEN}` : c.label,
+      "aria-description": real,
       "aria-keyshortcuts": moves.length ? moves.join(" ") : null,
       "data-key": c.key, "data-kind": c.kind, "data-status": c.status,
       "data-ended": c.ended ? "true" : null, "data-flagged": c.flagged ? "true" : null,
       transform: `translate(${c.x} ${c.y})`,
     },
+    tip,
     svg("rect", { class: "pg-box", width: c.w, height: c.h, rx: 8 }),
     svg("rect", { class: "pg-bar", x: 4, y: 8, width: 6, height: Math.max(0, c.h - 16), rx: 3 }),
     status ? statusIcon(c.status, status.x - planLayout.SIZE.statusIcon, status.top + (status.lineHeight - 12) / 2) : null,

@@ -737,6 +737,13 @@ fn step_so_far(shared: &Shared, plan: u64, step: &str) -> Result<Value, ApiError
     }))
 }
 
+/// Where Move to… sends steps, `to`: `@peer` or `#squad`, a peer named by its real name or by
+/// the name the owner shows it by, with or without its `@` (#1890); a 400 for anything else.
+fn move_target(shared: &Shared, to: &str) -> Result<crate::plan::Target, ApiError> {
+    let to = shared.shown_names().real_move_target(to);
+    crate::plan::parse_move_target(&to).map_err(|e| bad_request(format!("{e:#}")))
+}
+
 /// Moves step `step` of running plan `plan` to `to` (`@peer` or `#squad`, #1050), for `why`
 /// if its owner said, `when` they say (#1600): what to tell its owner, or a 404 for a plan
 /// that isn't running here or an unknown step, a 409 for a step that ended, can't move or
@@ -756,7 +763,7 @@ fn move_plan_step(
     when: MoveWhen,
 ) -> Result<String, ApiError> {
     let control = running_plan(shared, plan)?;
-    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let to = move_target(shared, to)?;
     let ask = crate::plan::MoveAsk {
         by: "you".to_owned(),
         why: move_why(why)?,
@@ -1092,7 +1099,7 @@ fn move_all_plan_steps(
     why: Option<&str>,
 ) -> Result<Value, ApiError> {
     let control = running_plan(shared, plan)?;
-    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let to = move_target(shared, to)?;
     let why = move_why(why)?;
     let steps: Vec<(u64, PlanControl, String)> = {
         let tasks = shared.tasks.lock().unwrap();
@@ -1129,7 +1136,7 @@ fn move_peer_steps(
     to: &str,
     why: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let to = crate::plan::parse_move_target(to).map_err(|e| bad_request(format!("{e:#}")))?;
+    let to = move_target(shared, to)?;
     if to == crate::plan::Target::Peer(peer.to_owned()) {
         return Err(bad_request(format!(
             "pick a peer or squad other than {peer} for its steps"

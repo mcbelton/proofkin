@@ -748,6 +748,12 @@ impl Inner {
     }
 }
 
+/// The name a peer's owner is read by, as its hello or `display_name` message says it, kept
+/// only as one the owner could set (see [`crate::profile::check_display_name`]).
+fn shown_name(name: Option<String>) -> Option<String> {
+    crate::profile::check_display_name(&name?).ok().flatten()
+}
+
 /// A peer's models as its hello says, kept only as far as they make sense: well-formed
 /// names, at most 50 per provider, a default only if it is one of the allowed, and
 /// reasoning efforts only if they are ones (the default only if allowed).
@@ -910,6 +916,7 @@ async fn run_connection(
         reviews: inner.reviews_for(&peer_id),
         recovery: inner.recovery,
         os: Some(std::env::consts::OS.to_owned()),
+        display_name: inner.display_name.lock().unwrap().clone(),
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -949,6 +956,7 @@ async fn run_connection(
         reviews,
         recovery,
         os,
+        display_name,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -996,6 +1004,7 @@ async fn run_connection(
         shares,
         owner,
         role,
+        display_name: shown_name(display_name),
         agent: agent.filter(|a| a.len() <= 140 && !a.chars().any(char::is_control)),
         load: None,
         machine: None,
@@ -1569,6 +1578,16 @@ async fn run_connection(
                 Message::Catalog { entries } => {
                     inner.received_catalog(peer_id, &name, entries);
                 }
+                Message::DisplayName { display_name } => {
+                    let display_name = shown_name(display_name);
+                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
+                        && handle.conn_id == conn_id
+                        && handle.display_name != display_name
+                    {
+                        handle.display_name = display_name;
+                        let _ = inner.events.send(Event::PeerName { id: peer_id });
+                    }
+                }
                 Message::BundleRequest {
                     request_id,
                     agent,
@@ -1769,6 +1788,7 @@ pub(super) mod tests {
                 shares: Vec::new(),
                 owner: None,
                 role: None,
+                display_name: None,
                 agent: None,
                 load: None,
                 machine: None,

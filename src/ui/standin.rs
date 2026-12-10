@@ -661,6 +661,7 @@ pub(super) async fn change(
     profile
         .set_display_name(&name)
         .map_err(|e| internal(format!("{e:#}")))?;
+    s.owner_name_changed();
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     Ok(Json(state_of(&profile, &standin)))

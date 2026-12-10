@@ -139,7 +139,11 @@ pub(super) async fn public(
         return Err(bad_request("message is empty"));
     }
     let sent = app.agent.broadcast(text);
-    app.push_feed(json!({ "kind": "chat", "from": app.agent.name(), "text": text, "self": true }));
+    // The owner as the feed shows them: the name they gave themselves, if any (#1890).
+    app.push_feed(json!({
+        "kind": "chat", "from": app.agent.name(), "text": text, "self": true,
+        "display_name": app.profile_now().chosen_name(),
+    }));
     Ok(Json(json!({ "sent": sent })))
 }
 

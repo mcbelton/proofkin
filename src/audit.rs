@@ -564,6 +564,53 @@ pub enum AuditRecord {
     ChatAction(Box<ChatActionRecord>),
     PlanPriority(PlanPriorityRecord),
     ChatToolAction(Box<ChatToolActionRecord>),
+    PeerName(Box<PeerNameRecord>),
+}
+
+/// That this agent's owner changed the name its web UI shows a peer by (#1890, see
+/// [`crate::peer_names`]): recorded under the peer's real name, with who changed it by the
+/// profile's name. Nothing of it goes to the peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNameRecord {
+    pub ts_ms: u64,
+    pub peer_name: PeerNameChange,
+    /// The peer's real name, on the allowlist, and its key.
+    pub peer: String,
+    pub peer_id: iroh::EndpointId,
+    /// The name it is shown as now; none once cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_as: Option<String>,
+    /// The name it was shown as before, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    /// Who changed it: the profile's name.
+    pub by: String,
+}
+
+/// How the name the web UI shows a peer by changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerNameChange {
+    /// It is shown by a name its owner gave it.
+    Set,
+    /// It is shown by its real name again.
+    Cleared,
+}
+
+impl PeerNameRecord {
+    /// In words: "belton-devbox-office2 shown as \"Office 2\" by alice", "belton-devbox-office2
+    /// shown by its real name again (was \"Office 2\") by alice".
+    pub fn describe(&self) -> String {
+        let shown = match (&self.peer_name, &self.shown_as) {
+            (PeerNameChange::Set, Some(name)) => format!("shown as {name:?}"),
+            _ => "shown by its real name again".to_owned(),
+        };
+        let was = self
+            .was
+            .as_ref()
+            .map_or_else(String::new, |was| format!(" (was {was:?})"));
+        format!("{} {shown}{was} by {}", self.peer, self.by)
+    }
 }
 
 /// What became of one of the owner's chat conversations (#1744, see [`crate::chats`]): it was
@@ -1110,6 +1157,14 @@ impl AuditLog {
     /// Notes how an action the owner made from Chat through their other tools ended, without
     /// its text, arguments or result (see [`ChatToolActionRecord`]).
     pub fn record_chat_tool_action(&self, mut record: ChatToolActionRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a change to the name the web UI shows a peer by (see [`PeerNameRecord`]).
+    pub fn record_peer_name(&self, mut record: PeerNameRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

@@ -85,6 +85,8 @@ function stepInLine(t, peers) {
   const priority = planPriorityLevel(queued.entry.rank?.priority).value;
   return {
     where: "peer", place: queued.entry.place, of: String(queued.peer.name ?? ""), peer: queued.peer.id ?? null,
+    // The name the page shows that peer by, when it has one (#1890).
+    ...(queued.peer.shown_as ? { shownOf: String(queued.peer.shown_as) } : {}),
     ranked: Boolean(queued.peer.queue.ranked), priority,
     raised: planPriorityRank(priority) > planPriorityRank(t.plan_run?.priority),
     asNormal: Boolean(queued.entry.as_normal),
@@ -102,8 +104,9 @@ const PEER_AS_NORMAL = "normal among other bosses' tasks";
 function stepInLineText(spot) {
   const place = lineOrdinal(spot.place);
   if (spot.where === "line") return `${place} in line for ${spot.of}`;
-  if (!spot.ranked) return `${place} of your steps in line on ${spot.of}`;
-  return `${place} in line on ${spot.of}${spot.asNormal ? `, which ranks it as ${PEER_AS_NORMAL}` : ""}`;
+  const peer = spot.shownOf || spot.of;
+  if (!spot.ranked) return `${place} of your steps in line on ${peer}`;
+  return `${place} in line on ${peer}${spot.asNormal ? `, which ranks it as ${PEER_AS_NORMAL}` : ""}`;
 }
 
 /** What a step's card says once it moved up a priority for waiting past the limit (stepInLine's

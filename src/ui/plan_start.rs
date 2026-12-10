@@ -21,8 +21,11 @@ pub(super) struct CreatePlanBody {
 
 pub(super) async fn create_plan_route(
     State(s): State<AppState>,
-    Json(body): Json<CreatePlanBody>,
+    Json(mut body): Json<CreatePlanBody>,
 ) -> Result<Json<Value>, ApiError> {
+    // A step may name its peer by the name the owner shows it by: it is saved by its real
+    // name (#1890).
+    body.text = s.shown_names().real_targets(&body.text);
     if let Some(request) = body.develop_approval {
         if !body.images.images.is_empty() || !body.images.step_images.is_empty() {
             return Err(bad_request(

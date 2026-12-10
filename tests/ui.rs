@@ -18368,6 +18368,30 @@ fn a_compact_peer_card_shows_its_details_when_expanded() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The page names people and peers as the owner chose (#1890, tests/peer_names.test.cjs, run
+/// in node on ui/index.html's header, peers card, allowlist, conversation and Rename dialog):
+/// the header shows the owner's display name, else the profile's name; a peer shown by another
+/// name shows it on its card, its allowlist entry, its lines in the conversation, a message's
+/// mention chip, a task's title and Move to…, with its real name in its tooltip and accessible
+/// description, Move to… sending
+/// the real name; Rename… says nothing changes on the peer, shows a refusal in the server's
+/// words keeping what was typed, and once the name is cleared the real one shows again; and the
+/// display name a peer sends for its owner shows on its card and its lines.
+#[test]
+fn the_page_shows_display_names_and_a_peers_shown_as_name_with_its_real_name() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer_names.test.cjs"))
+        .output()
+        .expect("node must be installed to run the peer names tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one section of the page layout's cases (tests/layout.test.cjs) in node, on ui/layout.js.
 fn layout_cases(section: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
