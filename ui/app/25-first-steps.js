@@ -674,7 +674,9 @@ function taskNode(t, planGoing = false) {
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
-    node.append(el("p", { class: "task-progress merge-queue", text: t.progress.merge_queue }));
+    // Held while its repository's main is failing (#1879): its owner may merge it anyway.
+    node.append(el("p", { class: "task-progress merge-queue" }, t.progress.merge_queue,
+      mergeAnywayNode(t, planGoing)));
     // While its base is merged in: since when the queue waits for it (#1164).
     if (t.progress.merge_queue_since_ms) {
       node.append(el("p", { class: "task-activity merge-queue-since",
@@ -1024,11 +1026,25 @@ function stepIssueLink(issue) {
  * with `issue=`) as Issue #N, and the issue the boss keeps the plan's record in (from
  * `track:`) apart as Plan record #N; without an issue of its own, that one is its Issue. A run
  * tracked in Azure Boards (#1891) names no issue: its link is to its work item there.
+ * A plan the boss drafted from a `P0` issue (#1879, Fix main first) links that issue first, as
+ * P0 issue #N, in place of the same issue's other link.
  * Each is named with what it says, then what it is. */
 function planIssueLinks(steps) {
+  const p0 = steps.find((s) => s.plan_run?.p0_issue)?.plan_run.p0_issue;
+  const links = planOwnIssueLinks(steps, p0?.url).filter(Boolean);
+  if (!p0) return links;
+  const what = p0.verdict === "flaky" ? "its tests failed without a change" : "main is failing";
+  return [externalLink(p0.url, `P0 issue #${p0.issue}`,
+    `P0 issue #${p0.issue}: ${what} in ${p0.repo}, the issue this plan fixes, on GitHub`, { class: "btn small" }),
+  ...links];
+}
+
+/** planIssueLinks's links but to the issue at `skip` (the plan's `P0` issue, linked apart). */
+function planOwnIssueLinks(steps, skip) {
   const record = steps.find((s) => s.plan_issue)?.plan_issue;
   const own = steps.find((s) => s.shape?.named_issue && s.issue)?.issue;
-  const link = (issue, text, what) => externalLink(issue.url, text, `${text}: ${what}`, { class: "btn small" });
+  const link = (issue, text, what) => (skip && issue.url?.toLowerCase() === skip.toLowerCase() ? null
+    : externalLink(issue.url, text, `${text}: ${what}`, { class: "btn small" }));
   if (!own && record && planText.isWorkItem(record)) {
     return [link(record, `Work item ${record.number}`, "the plan's work item, in Azure Boards")];
   }

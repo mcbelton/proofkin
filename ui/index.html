@@ -1047,6 +1047,13 @@
             <p class="muted small setting-what" id="plan-cancel-ci-hint">When a plan's pull request starts conflicting with main, its step cancels the pull request's queued and running CI on that head, which can't merge: CI runs again on the conflict's resolution. Turn it off for a repository whose required checks come from elsewhere.</p>
             <p class="form-error" id="plan-cancel-ci-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-fix-main-first-h" data-setting="fix-main-first">
+            <div class="card-head"><h3 id="setting-fix-main-first-h">Fix main first</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="plan-fix-main-first" aria-describedby="plan-fix-main-first-hint" disabled>Loading...</button>
+            <p class="muted small setting-what" id="plan-fix-main-first-hint">On by default. The boss takes the open issues labeled P0 of the repositories it links as urgent work: it tells a flaky test from a real break and starts the plan that fixes it. While main is really failing, it merges no other pull request there but the fix; you can still choose Merge anyway on a held pull request's card. If no fix merged within 2 hours, it asks you before reverting the pull request that broke main. To change that limit, run <code>proofkin plans fix-main-first on --revert-after MINUTES --profile {{profile}}</code> on this computer.</p>
+            <p class="form-error" id="plan-fix-main-first-error" role="alert"></p>
+          </section>
         </section>
         <section class="settings-section" id="settings-workiq" aria-labelledby="settings-workiq-h">
           <h2 id="settings-workiq-h" tabindex="-1">Work IQ and notices</h2>

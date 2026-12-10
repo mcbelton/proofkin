@@ -112,6 +112,20 @@ pub(super) enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Fix main first (on by default): the boss takes the open P0 issues of its linked
+    /// repositories as urgent work, re-runs a failed run once to tell a flaky test from a real
+    /// break, and drafts and starts the plan that fixes it; while main is really failing, it
+    /// merges only the pull requests that fix it. Off, it does none of it.
+    FixMainFirst {
+        #[arg(value_enum)]
+        setting: Switch,
+        /// How many minutes after main really broke, with no fix merged, the boss proposes
+        /// reverting the pull request that broke it (default 120). It asks you first.
+        #[arg(long, value_name = "MINUTES")]
+        revert_after: Option<u32>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Keep the machine awake during plan runs and tasks for peers (default: plugged-in).
     KeepAwake {
         #[arg(value_enum)]
@@ -512,6 +526,33 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
             profile.set_auto_resume(enabled)?;
             let state = if enabled { "on" } else { "off" };
             println!("Automatic plan resumes are {state} for '{}'.", profile.name);
+        }
+        PlanCommand::FixMainFirst {
+            setting,
+            revert_after,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let on = setting == Switch::On;
+            if let Some(mins) = revert_after {
+                profile.set_fix_main_revert_after(mins)?;
+            }
+            profile.set_fix_main_first(on)?;
+            if on {
+                let after = profile.reload()?.config.fix_main_revert_after().as_secs() / 60;
+                println!(
+                    "Fix main first is on for '{}': the boss takes the open P0 issues of its \
+                     linked repositories, triages them and starts the plans that fix them. While \
+                     main is really failing it merges only the fixes, and if none merged within \
+                     {after} minutes it asks you to approve reverting what broke main.",
+                    profile.name
+                );
+            } else {
+                println!(
+                    "Fix main first is off for '{}': the boss takes no P0 issue.",
+                    profile.name
+                );
+            }
         }
         PlanCommand::KeepAwake { setting, profile } => {
             use proofkin::profile::KeepAwake;

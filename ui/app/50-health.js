@@ -8,6 +8,8 @@ async function loadOps() {
   $("#incident-count").classList.toggle("alert", ops.open_incidents > 0);
   const health = $("#health");
   health.replaceChildren();
+  const fixMain = fixMainHealthNode(ops.fix_main);
+  if (fixMain) health.append(fixMain);
   if (!ops.monitors.length) {
     health.append(el("p", { class: "muted small" }, "No monitors yet. ", el("strong", { text: "Add monitor" }),
       " runs a check of one of this agent's folders again and again, measures its availability and heals incidents with troubleshooting guides."));
@@ -89,6 +91,20 @@ async function loadOps() {
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
   // What other people's agents shared with their tasks here, waiting for you (#1551).
   await loadReceivedKnowledge();
+}
+
+/** What the Health card says of the mains Fix main first watches (#1879, `fix_main` of
+ * /api/ops): each repository whose main is failing, "main is failing (#7): plan 41, 2 pull
+ * requests held", and each flaky issue whose plan hasn't ended, "flaky: #8", each with its
+ * issue on GitHub; none without one. */
+function fixMainHealthNode(lines) {
+  if (!lines?.length) return null;
+  return el("ul", { class: "fix-main-list", "aria-label": "Fix main first" },
+    ...lines.map((line) => el("li", { class: `fix-main ${line.verdict === "real" ? "real" : "flaky"}` },
+      el("span", { class: "name", text: line.repo }),
+      el("span", { class: "fix-main-text", text: line.text }),
+      externalLink(line.url, `Issue #${line.issue}`, `Issue #${line.issue} of ${line.repo}, on GitHub`,
+        { class: "issue-link" }))));
 }
 
 /** How often a monitor runs its check ("every minute", "every 5 min"). */

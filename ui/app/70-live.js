@@ -602,6 +602,7 @@ function init() {
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
   $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
   $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
+  $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
   $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());

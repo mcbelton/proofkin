@@ -58,6 +58,10 @@ pub struct Entry {
     /// itself, as with a batch size of 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    /// Held while its repository's main is failing (#1879): it keeps its place, and the pull
+    /// requests after it take their turns, until it is released.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl Entry {
@@ -74,6 +78,7 @@ impl Entry {
             head: None,
             branch: None,
             alone: false,
+            held: false,
         }
     }
 
@@ -81,6 +86,12 @@ impl Entry {
     pub fn with_head(mut self, head: &str, branch: &str) -> Self {
         self.head = Some(head.to_owned());
         self.branch = Some(branch.to_owned());
+        self
+    }
+
+    /// The entry, held while its repository's main is failing, or not (see [`Entry::held`]).
+    pub fn with_held(mut self, held: bool) -> Self {
+        self.held = held;
         self
     }
 
@@ -423,10 +434,13 @@ pub fn is_first(entries: &[Entry], run: &str, step: &str) -> bool {
 }
 
 /// The step's place in its repository's queue, in words: "2nd in the merge queue for
-/// acme/app, after #5".
+/// acme/app, after #5". Held pull requests ahead of it don't count: it goes before them.
 pub fn place(entries: &[Entry], run: &str, step: &str) -> Option<String> {
     let me = entries.iter().find(|entry| entry.is(run, step))?;
-    let queue: Vec<&Entry> = entries.iter().filter(|e| e.repo == me.repo).collect();
+    let queue: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| e.repo == me.repo && (!e.held || e.is(run, step)))
+        .collect();
     let index = queue.iter().position(|entry| entry.is(run, step))?;
     let mut text = format!("{} in the merge queue for {}", ordinal(index + 1), me.slug);
     if let Some(previous) = index.checked_sub(1).map(|i| queue[i]) {
@@ -690,6 +704,7 @@ impl Queues {
     fn turn(&mut self, run: &str, step: &str, size: usize, now: u64) -> Turn {
         let Some((repo, slug)) = self
             .entry(run, step)
+            .filter(|me| !me.held)
             .map(|me| (me.repo.clone(), me.slug.clone()))
         else {
             return Turn::Wait;
@@ -706,10 +721,11 @@ impl Queues {
             .iter()
             .find(|split| split.repo == repo)
             .map_or(size, |split| split.size.min(size));
+        // Held pull requests keep their places, and the others go before them (#1879).
         let members: Vec<Member> = self
             .entries
             .iter()
-            .filter(|entry| entry.repo == repo)
+            .filter(|entry| entry.repo == repo && !entry.held)
             .take_while(|entry| entry.batchable())
             .take(limit)
             .map(Entry::member)
@@ -745,7 +761,11 @@ impl Queues {
                 Trigger::Missing(_) => {}
             }
         }
-        match self.entries.iter_mut().find(|entry| entry.repo == repo) {
+        match self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.repo == repo && !entry.held)
+        {
             Some(first) if first.is(run, step) => {
                 first.alone = true;
                 Turn::Alone
@@ -766,6 +786,9 @@ impl Queues {
         };
         for member in kept.unmerged() {
             match entries.iter().find(|e| e.is(&member.run, &member.step)) {
+                Some(entry) if entry.held => {
+                    return Err(format!("#{} is held: main is failing", member.number));
+                }
                 Some(entry) if entry.head.as_deref() == Some(member.head.as_str()) => {}
                 Some(_) => return Err(format!("#{} has a new head", member.number)),
                 None => return Err(format!("#{} left the merge queue", member.number)),

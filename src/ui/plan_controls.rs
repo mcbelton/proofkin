@@ -434,6 +434,84 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
     ))
 }
 
+/// Releases pull request `pr` (its number or URL) from the hold of its repository's failing
+/// main (#1879, Merge anyway): the boss merges it once it is ready, though main is failing.
+pub(super) async fn merge_anyway_pull_request(
+    State(s): State<AppState>,
+    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let (plan, step) = pull_request_step(&s, &ask.pr)?;
+    let message = merge_anyway(&s, plan, &step)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// Releases the pull request of step `step` of running plan `plan` from the hold of the issue
+/// that says its repository's main is failing, as its card shows it: audited and said in the
+/// activity. What to tell the owner, or a 404 for a plan that isn't running here or an unknown
+/// step, and a 409 when no failing main holds it, or it was released already.
+fn merge_anyway(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let held = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
+        .and_then(|t| {
+            Some((
+                t.pull.clone()?,
+                **t.progress.as_ref()?.main_failing.as_ref()?,
+            ))
+        });
+    let Some((pull, issue)) = held else {
+        return Err(conflict(format!(
+            "step {step}'s pull request isn't held while main is failing"
+        )));
+    };
+    if !control.pauses.merge_anyway(step, issue) {
+        return Err(conflict(format!(
+            "pull request #{} was already released to merge anyway",
+            pull.number
+        )));
+    }
+    let repo = pull.repository().map(|(_, slug)| slug).unwrap_or_default();
+    AuditLog::new(shared.info.profile.audit_path()).record_fix_main(crate::audit::FixMainRecord {
+        ts_ms: 0,
+        fix_main: crate::audit::FixMainEvent::MergeAnyway,
+        repo: repo.clone(),
+        issue,
+        plan: Some(plan),
+        priority: None,
+        pull: Some(pull.number),
+    });
+    shared.system(
+        "info",
+        format!(
+            "Merge anyway: you released pull request #{} of {repo} from the hold of #{issue}: \
+             the boss merges it once it is ready, though main is failing",
+            pull.number
+        ),
+    );
+    Ok(format!(
+        "Released pull request #{}: the boss merges it once it is ready, though main is failing \
+         (#{issue}).",
+        pull.number
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MergeFreezeSetting {

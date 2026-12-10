@@ -65,6 +65,7 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         .into_values()
         .filter(|m| m.starts_with("factory:") || monitors.iter().any(|x| &x.name == m))
         .collect();
+    let fix_main = fix_main_health(&s);
     Ok(Json(json!({
         "open_incidents": open.len(),
         "monitors": listed,
@@ -82,7 +83,44 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         "knowledge": profile.knowledge().list(),
         // Requesters that delegated well above their usual in the last day, newest first.
         "unusual_delegation": s.agent.unusual_delegations(),
+        // Fix main first (#1879): each repository whose main is failing, and the flaky issues.
+        "fix_main": fix_main,
     })))
+}
+
+/// What the Health card says of the mains Fix main first watches (#1879, see
+/// [`crate::fix_main::hold::health`]): a real break's held pull requests are the running pull
+/// request steps whose cards say that issue holds them.
+fn fix_main_health(s: &Shared) -> Vec<crate::fix_main::hold::Health> {
+    let profile = s.profile_now();
+    // An unreadable fix-main.json shows nothing here: the boss's looks, which read it, say why.
+    let Ok(state) = crate::fix_main::State::load(&profile) else {
+        return Vec::new();
+    };
+    let live: Vec<String> = s
+        .plans
+        .lock()
+        .unwrap()
+        .values()
+        .map(|control| control.run.clone())
+        .collect();
+    let held: Vec<(String, u64)> = s
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.pull_request && t.finished_ms.is_none())
+        .filter_map(|t| {
+            let issue = **t.progress.as_ref()?.main_failing.as_ref()?;
+            let (_, slug) = t.pull.as_ref()?.repository()?;
+            Some((slug.to_ascii_lowercase(), issue))
+        })
+        .collect();
+    crate::fix_main::hold::health(&state, &live, |repo, issue| {
+        held.iter()
+            .filter(|(slug, held)| slug == repo && *held == issue)
+            .count()
+    })
 }
 
 /// Adds a monitor of one of this agent's folders' checks; the agent starts checking it

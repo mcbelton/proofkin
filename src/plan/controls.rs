@@ -110,6 +110,11 @@ pub struct Paused {
     /// (#1132), until the boss takes the request up.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub merge_retries: BTreeSet<String>,
+    /// Pull request steps whose owner released them from the merge hold of a failing main with
+    /// Merge anyway (#1879), and the issue that held them: the boss merges them while that issue
+    /// is open; a new break holds them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merged_anyway: BTreeMap<String, u64>,
 }
 
 /// That pull request `pull` (its URL) was told its merge is held, or released.
@@ -145,6 +150,7 @@ impl Paused {
             && self.planned_holds.is_empty()
             && self.merge_told.is_empty()
             && self.merge_retries.is_empty()
+            && self.merged_anyway.is_empty()
             && self.met.is_empty()
     }
 
@@ -279,6 +285,17 @@ impl RunPauses {
             return false;
         }
         self.change(|p| p.merge_retries.remove(id))
+    }
+
+    /// Releases step `id`'s pull request from the merge hold of failing main's issue `issue`
+    /// (#1879, Merge anyway); false if it was released from it already.
+    pub fn merge_anyway(&self, id: &str, issue: u64) -> bool {
+        self.change(|p| p.merged_anyway.insert(id.to_owned(), issue) != Some(issue))
+    }
+
+    /// The issue of a failing main whose merge hold step `id`'s owner released it from.
+    pub fn merged_anyway(&self, id: &str) -> Option<u64> {
+        self.tx.borrow().merged_anyway.get(id).copied()
     }
 
     /// Holds step `id`'s merge for its plan's `merge=hold`, once per run: false if it was

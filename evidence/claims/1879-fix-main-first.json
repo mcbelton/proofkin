@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-INTAKE",
+      "area": "fix main first",
+      "claim": "Issue #1879: the boss takes each open P0 issue of a repository it links once, across a restart too (fix-main.json): one comment on the issue says it took it and what it will do, and the feed and the audit log say so once. For an issue a workflow opened about a failed run on main, it re-runs the run's failed jobs once and waits for the result. With the profile setting Fix main first off, it reads, takes, comments on and drafts nothing.",
+      "tests": [
+        "fix_main::a_p0_issue_a_workflow_opened_is_taken_once_with_a_comment_the_feed_and_the_audit",
+        "fix_main::with_fix_main_first_off_nothing_happens"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-TRIAGE",
+      "area": "fix main first",
+      "claim": "Issue #1879: a re-run of the failed jobs that passes, or a newer run of the workflow on main that passed, makes the issue flaky: the boss says so on it with the run, labels it flaky, removes P0, and drafts and starts a plan for the issue at priority high that makes each failing test deterministic, never by raising a timeout or adding a retry; a flaky issue isn't main failing. A re-run that fails again makes it a real break: an urgent plan for the issue names the failing tests, the failing commit, the last commit main passed on and the pull requests merged between, its first step finds the merge that broke main and it fixes it forward; main is failing while the issue is open. A P0 issue a person opened skips the triage and gets an urgent plan. A new real failure while a plan already fixes main's break starts no other plan: the boss notes it on both issues.",
+      "tests": [
+        "fix_main::a_rerun_that_passes_makes_the_issue_flaky_with_a_high_plan",
+        "fix_main::a_newer_run_on_main_that_passed_answers_the_triage_without_a_rerun",
+        "fix_main::a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_merges",
+        "fix_main::a_p0_issue_a_person_opened_gets_an_urgent_plan_without_a_rerun",
+        "fix_main::a_new_failure_while_main_is_failing_starts_no_other_plan"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-PRIORITY-LABELS",
+      "area": "fix main first",
+      "claim": "Issue #1879: a repository's priority labels give a plan for its issue its priority: P0 urgent, P1 high, P2 normal, P3 and P4 low. A plan drafted for an issue labeled P1 is high whatever the model wrote, and the drafter reads the issue's labels and its severity label (Sev1 to Sev4) as context; with no priority label the plan keeps the priority the draft gives it. Relabeling the issue of a waiting or running plan P3 lowers the plan's priority to low, by that label, and the feed says so once.",
+      "tests": [
+        "lib::plan::priority::priority_labels_set_a_plans_priority_line",
+        "lib::plan_draft::a_plan_drafted_for_an_issue_takes_the_priority_of_its_label_and_reads_its_severity",
+        "lib::plan_draft::a_plan_drafted_for_an_issue_without_a_priority_label_keeps_its_drafted_priority",
+        "fix_main::relabeling_an_issue_p3_lowers_its_plans_priority_and_the_feed_says_so"
+      ]
+    }
+  ]
+}

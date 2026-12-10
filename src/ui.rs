@@ -53,6 +53,7 @@ mod decisions;
 mod develop;
 mod documents;
 mod factory;
+mod fix_main;
 mod github;
 mod github_sign_in;
 pub mod hosts;
@@ -120,10 +121,11 @@ use ops::{
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
     add_wait_route, change_merge_freeze_setting, hold_pull_request, hold_step_route,
-    merge_freeze_setting, merge_pull_request, move_peer_steps_route, move_plan_steps_route,
-    move_step_route, moved_target, pause_plan, pause_plan_route, pause_step_route,
-    pull_request_approvals, release_pull_request, release_step_route, resume_plan_route,
-    resume_step_route, show_moves, show_pauses, step_so_far_route, stop_waiting_route,
+    merge_anyway_pull_request, merge_freeze_setting, merge_pull_request, move_peer_steps_route,
+    move_plan_steps_route, move_step_route, moved_target, pause_plan, pause_plan_route,
+    pause_step_route, pull_request_approvals, release_pull_request, release_step_route,
+    resume_plan_route, resume_step_route, show_moves, show_pauses, step_so_far_route,
+    stop_waiting_route,
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
@@ -163,12 +165,13 @@ use settings::{
     ControlBody, apply_limit_proposal, auto_limits_setting, auto_resume_setting, automatic_resumes,
     cancel_ci_setting, change_auto_limits_setting, change_auto_resume_setting,
     change_cancel_ci_setting, change_checks_setting, change_delegate_setting,
-    change_install_releases_setting, change_keep_awake_setting, change_merge_queue_setting,
-    change_merge_setting, change_own_limits, change_pause, change_peer_caps, change_peer_pause,
-    change_upgrade_peers_setting, change_work_off_setting, checks_setting, delegate_setting,
-    dismiss_limit_proposal, get_own_limits, install_releases_setting, keep_awake_setting,
-    merge_queue_setting, merge_setting, request_peer_control, request_peer_limits,
-    request_peer_upgrade, reset_boss_limits, upgrade_peers_setting, work_off_setting,
+    change_fix_main_first_setting, change_install_releases_setting, change_keep_awake_setting,
+    change_merge_queue_setting, change_merge_setting, change_own_limits, change_pause,
+    change_peer_caps, change_peer_pause, change_upgrade_peers_setting, change_work_off_setting,
+    checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_setting,
+    get_own_limits, install_releases_setting, keep_awake_setting, merge_queue_setting,
+    merge_setting, request_peer_control, request_peer_limits, request_peer_upgrade,
+    reset_boss_limits, upgrade_peers_setting, work_off_setting,
 };
 use tasks::{
     Settled, TaskBody, cancel_running, cancel_task, cancelled_by, clear_tasks, create_task,
@@ -1701,6 +1704,9 @@ async fn start_inner(
     develop::watch::start(&shared, stopped_note.as_deref());
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
+    // The open P0 issues of the linked repositories, and the priority labels of the issues of
+    // the plans that wait or run (#1879).
+    fix_main::start(&shared);
     chats::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
@@ -2137,6 +2143,10 @@ async fn start_inner(
             get(auto_resume_setting).put(change_auto_resume_setting),
         )
         .route(
+            "/api/plans/fix-main-first",
+            get(fix_main_first_setting).put(change_fix_main_first_setting),
+        )
+        .route(
             "/api/plans/work-off",
             get(work_off_setting).put(change_work_off_setting),
         )
@@ -2237,6 +2247,7 @@ async fn start_inner(
         .route("/api/pr/hold", post(hold_pull_request))
         .route("/api/pr/release", post(release_pull_request))
         .route("/api/pr/merge", post(merge_pull_request))
+        .route("/api/pr/merge-anyway", post(merge_anyway_pull_request))
         .route("/api/pr/approvals", post(pull_request_approvals))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))

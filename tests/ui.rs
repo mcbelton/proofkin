@@ -7354,6 +7354,47 @@ fn a_project_plans_card_groups_its_pull_requests_by_repository_in_merge_order() 
     plan_card_case("project");
 }
 
+/// Runs one part of tests/fix_main_cards.test.cjs (#1879) in node.
+fn fix_main_cards_case(part: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fix_main_cards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Fix main first card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #1879: the Health card says "main is failing (#7): plan 41, 2 pull requests held" for
+/// a repository whose main is failing and "flaky: #8" for a flaky issue, first, each with a
+/// link to its issue; nothing when no main is failing.
+#[test]
+fn the_health_card_says_which_main_is_failing_and_which_issue_is_flaky() {
+    fix_main_cards_case("health");
+}
+
+/// Issue #1879: a held pull request's card says "held: main is failing (#7)" and offers its
+/// owner Merge anyway…, which asks first, says "Releasing…" while it releases only that pull
+/// request, then that it was released; a refusal shows in the agent's words. A pull request
+/// that isn't held, a peer's, or one whose plan doesn't run has none.
+#[test]
+fn a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway() {
+    fix_main_cards_case("held");
+}
+
+/// Issue #1879: a plan the boss drafted from a P0 issue links that issue on its card first, as
+/// P0 issue #N, and not again as its step's issue.
+#[test]
+fn a_plan_drafted_from_a_p0_issue_links_it_on_its_card() {
+    fix_main_cards_case("plan");
+}
+
 /// Runs one section of tests/tracker_boards.test.cjs (#1891) in node.
 fn tracker_boards_case(section: &str) {
     let cases =
@@ -18707,6 +18748,14 @@ fn the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_ap
 #[test]
 fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_topics() {
     settings_cases("knowledge");
+}
+
+/// GitHub and the tracker › Fix main first (#1879), after Cancel CI on conflicts: on by
+/// default, it says a revert asks first and how to change its limit, and turns off and on
+/// through its own API, saying "Saving…" and showing a refusal inline.
+#[test]
+fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
+    settings_cases("fix-main");
 }
 
 /// This agent › Your name (#1889), after Name and identity: empty, it shows the name the

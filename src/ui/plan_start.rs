@@ -541,7 +541,10 @@ fn start_plan_now_with(
     let mut kept = plan_images::keep(s, plan_id, &ids, &images)?;
     let repos = project_repos(s, &plan);
     let peers = s.agent.peers();
-    let plan_run = PlanRunView::of(&plan, now_ms());
+    let plan_run = PlanRunView {
+        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),
+        ..PlanRunView::of(&plan, now_ms())
+    };
     for step in &plan.steps {
         let id = ids[&step.id];
         let mut view = step_view(id, plan_id, step, via);
