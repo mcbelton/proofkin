@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-KEPT-UI-5",
+      "area": "ui",
+      "claim": "The web UI's audit log says what became of a chat conversation (archived, deleted or removed for good, and why when the owner didn't ask for it) in the agent's words with its time, naming it by its id, never as a peer's task: the page loads its state with such a line in the log, without an error.",
+      "tests": [
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    },
+    {
+      "id": "UX-TOASTS-1",
+      "area": "ui",
+      "claim": "A toast's text, an error's included, meets WCAG AA contrast (4.5:1) on its background in the light and dark themes, chosen or by the system: an error's is never white on the dark theme's light red (2.76:1).",
+      "tests": [
+        "ui::toasts_meet_wcag_aa_contrast_in_light_and_dark"
+      ]
+    }
+  ]
+}

@@ -213,7 +213,8 @@ result rows must explicitly be `allowed`. The text copy never replaces withheld 
 
 In **Chat > Ask an agent** and the terminal's `/ask-m365`, only the owner can ask
 Microsoft 365. The owner sees the filtered answer and citations without a prompt envelope.
-Browser answers are kept under **Tasks**, not in the activity feed or a run's evidence.
+Browser answers are kept under **Tasks** and in their conversation in the owner's profile
+(section 10), not in the activity feed or a run's evidence.
 The current question and a bounded transcript of previous turns go directly to `ask`;
 only the current question is hashed in the audit (`chat-ask`). No content goes through
 a local model, a peer or its shared-notes lookup.
@@ -557,6 +558,64 @@ where sign-off notices go (section 7). The web UI
 gets a Work IQ card in Accounts (sign in with a device code shown in the page, status, doctor,
 use against budgets), Microsoft 365 grants on peers, `workiq=` and `@workiq` in the plan
 editor, an import in Knowledge, and the sources a step used in its run.
+
+#### Work IQ conversations
+
+**Chat** keeps each conversation in the owner's profile, as lead sessions are kept
+([#1744](https://github.com/mcbelton/proofkin/issues/1744); the README's
+[Chat conversations](../README.md#chat-conversations) has the list, its controls and the
+API): each **Ask an agent** conversation, with Microsoft 365 Copilot or a Work IQ agent as
+with this agent or a peer's agent, and each private chat with peers. Each is one owner-only
+JSON file in `<profile>/chats` (0600, in a 0700 folder on Unix), written atomically under
+the folder's lock (`src/chats.rs`, on `src/shelves.rs`, the store lead sessions use). The
+terminal's `/ask-m365` conversation is still kept only while the agent runs.
+
+- **Going on, after a restart too.** Opening a conversation shows all of it, and the next
+  question goes on in it (`POST /api/chat/ask` with `conversation`, its id). For a Work IQ
+  question, the agent builds the context from what the conversation keeps
+  (`Conversation::resume` in `src/workiq/conversation.rs`): the turns that responder
+  answered there for the same Work IQ account, each question with the answer the owner was
+  shown (after the content policy, never the raw reply). Work IQ gets the latest 6 of them
+  within 16,000 characters, in the external-content envelope, as it did while the agent ran.
+  Questions that failed or were stopped, other responders' turns (Copilot's for an agent, an
+  agent's for Copilot, a model's or a peer's) and turns for another account never go. An
+  answer names its account by a key, the first 16 hexadecimal digits of the SHA-256 of the
+  profile's name, the user and the tenant, which names no one. A Work IQ question to a responder that
+  answered in the conversation for another account is refused, saying to start a new
+  conversation. The owner reads all of it; Work IQ gets only that window. A task number as
+  `conversation` still names the conversation at hand that holds that responder's answer to
+  that task for this account, as pages did before conversations were kept, and is refused as
+  no longer available when there is none.
+- **Titles** are made on the owner's agent, from the first line of what was asked (of the
+  answer, when the question has fewer than three words): never by a model, Work IQ or a peer.
+- **Never to a peer or GitHub.** A conversation is marked `m365` once Microsoft 365 Copilot,
+  a Work IQ agent, or a peer's agent that offers Work IQ for the owner's questions (a digital
+  worker marked **uses Microsoft 365 (Work IQ)**) has answered in it. No conversation is sent
+  anywhere: each question goes alone to the responder asked, and a private message only to
+  its members. Asked in an `m365` conversation, a peer's agent gets the question alone, and
+  the web UI says why. Nothing of a conversation goes to the activity feed, the shared-notes
+  lookup, a run's evidence or GitHub.
+- **Redacted.** Secrets are redacted (`redact`) from each message, the title, and the
+  citations' titles and links before the file is written; a message is cut at 40,000
+  characters.
+- **Only for the owner.** Only the owner's web UI session lists, reads, searches or changes
+  conversations (`/api/chat/conversations`, `/api/chat/archive`, `/api/chat/search`,
+  `/api/chat/settings`): without it they answer 401, to an agent connected over MCP or A2A
+  too, and the peer protocol has no message that carries one. Live updates on the page's
+  stream name a conversation by its id, never by what it says.
+- **Audited without text.** A Work IQ question is audited as `chat-ask` (section 9): the
+  question's SHA-256 and length, never its text, the earlier turns or the answer.
+  Archiving, deleting and purging a conversation each write a line in the profile's
+  `audit.jsonl` with what became of it (`archived`, `deleted` or `purged`), its `id`, and
+  `why` when the owner didn't ask for it (`room`: archived to make room, or `retention`),
+  never its title or messages.
+- **Kept, then gone.** At most 50 conversations at hand, of at most 200 messages each; past
+  that, the least recently active one that isn't pinned or answering is archived (at most
+  1,000), not dropped. A deleted one can be brought back for ten minutes, then is purged
+  with the images sent with its questions. The owner's retention (`retention_days` in
+  `chats/settings.json`, 1 to 3,650 days) is off by default. Set, it deletes the
+  conversations archived or untouched that long, pinned ones and those with an answer coming
+  aside, each with its audit line; it runs when set, when the agent starts and hourly.
 
 ## Threat model
 

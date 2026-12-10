@@ -36,6 +36,8 @@ use serde_json::Value;
 use crate::boundary;
 use crate::llm::{Provider, Usage};
 use crate::profile::Profile;
+pub use crate::shelves::{Kept, is_id, new_id};
+use crate::shelves::{Kind, Shelved, Shelves};
 use crate::store::{FileLock, write_atomic_private};
 
 /// The most sessions a profile keeps at hand; starting one past it archives the one least
@@ -802,7 +804,7 @@ pub fn check_message(text: &str) -> Result<String> {
 }
 
 /// A session title: `text`'s first line, cut short.
-fn title_of(text: &str) -> String {
+pub(crate) fn title_of(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty());
     let line = line.unwrap_or_default();
     if line.chars().count() <= MAX_TITLE_CHARS {
@@ -862,21 +864,12 @@ pub fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// A new session's id: 16 lowercase hexadecimal digits.
-pub fn new_id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..16].to_owned()
-}
-
+#[cfg(test)]
 fn check_id(id: &str) -> Result<()> {
     if !is_id(id) {
         bail!("there is no session {id:?}");
     }
     Ok(())
-}
-
-/// Whether `id` could be a session's id (see [`new_id`]).
-pub fn is_id(id: &str) -> bool {
-    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The conversation so far as a turn's model reads it: the newest `messages` that fit in
@@ -1075,32 +1068,67 @@ pub fn prompt(
     )
 }
 
-/// A profile's lead sessions.
+/// A profile's lead sessions, on the shelves of its `develop` folder (see [`crate::shelves`]).
 pub struct Sessions {
     dir: PathBuf,
+    shelves: Shelves<Session>,
 }
 
-/// Where a session's file is kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shelf {
-    /// At hand: listed, and its lead may take turns.
-    Hand,
-    /// Archived to make room, or by the owner: read, found and renamed, until restored.
-    Archive,
-    /// Deleted, for [`UNDO_MS`].
-    Deleted,
-}
+/// How lead sessions are kept: at most [`MAX_SESSIONS`] at hand and [`MAX_ARCHIVED`]
+/// archived, a deleted one for [`UNDO_MS`].
+static KEPT: Kind = Kind {
+    lock: "sessions",
+    one: "session",
+    many: "lead sessions",
+    kept_at_hand: "pinned, answering or waiting for your approval",
+    busy: "the lead is answering in this session: wait for its answer or cancel it",
+    most_at_hand: MAX_SESSIONS,
+    most_archived: MAX_ARCHIVED,
+    undo_ms: UNDO_MS,
+};
 
-/// How a profile keeps its sessions: those past [`MAX_SESSIONS`] are archived (`how`), and
-/// how many are at hand and archived now; a deleted one can be brought back for `undo_ms`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Kept {
-    pub how: &'static str,
-    pub at_hand: usize,
-    pub most_at_hand: usize,
-    pub archived: usize,
-    pub most_archived: usize,
-    pub undo_ms: u64,
+impl Shelved for Session {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    fn archived_ms(&self) -> Option<u64> {
+        self.archived_ms
+    }
+
+    fn set_archived_ms(&mut self, at: Option<u64>) {
+        self.archived_ms = at;
+    }
+
+    fn deleted_ms(&self) -> Option<u64> {
+        self.deleted_ms
+    }
+
+    fn set_deleted_ms(&mut self, at: Option<u64>) {
+        self.deleted_ms = at;
+    }
+
+    fn updated_ms(&self) -> u64 {
+        self.updated_ms
+    }
+
+    fn last_activity_ms(&self) -> u64 {
+        Session::last_activity_ms(self)
+    }
+
+    /// A session whose lead waits for the owner's approval stays at hand.
+    fn held(&self) -> Option<&'static str> {
+        self.waiting()
+            .map(|_| "the lead waits for your approval in this session: answer it first")
+    }
 }
 
 /// A session a search found.
@@ -1157,7 +1185,7 @@ impl Found {
 
 /// `text`'s words around the first place it has `needle` (lowercase), whatever its case, on
 /// one line; none when it hasn't.
-fn snippet(text: &str, needle: &str) -> Option<String> {
+pub(crate) fn snippet(text: &str, needle: &str) -> Option<String> {
     if needle.is_empty() {
         return None;
     }
@@ -1205,138 +1233,42 @@ impl Sessions {
     }
 
     pub fn in_dir(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            shelves: Shelves::new(dir.clone(), &KEPT),
+            dir,
+        }
     }
 
     /// Takes the lock on the sessions, making their folder first, owner-only (0700 on Unix).
     fn lock(&self) -> Result<FileLock> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("making {} owner-only", self.dir.display()))?;
-        }
-        FileLock::acquire(&self.dir.join("sessions"))
-    }
-
-    fn path(&self, id: &str) -> Result<PathBuf> {
-        self.path_in(Shelf::Hand, id)
+        self.shelves.lock()
     }
 
     /// The images sent with session `id`'s messages, beside it, owner-only like it: they go
     /// when it is purged (see [`Sessions::purge_deleted`] and [`crate::images`]).
     pub fn images(&self, id: &str) -> Result<crate::images::ImageStore> {
-        check_id(id)?;
-        Ok(crate::images::ImageStore::new(
-            self.dir.join("images").join(id),
-        ))
-    }
-
-    fn shelf_dir(&self, shelf: Shelf) -> PathBuf {
-        match shelf {
-            Shelf::Hand => self.dir.clone(),
-            Shelf::Archive => self.dir.join("archive"),
-            Shelf::Deleted => self.dir.join("deleted"),
-        }
-    }
-
-    fn path_in(&self, shelf: Shelf, id: &str) -> Result<PathBuf> {
-        check_id(id)?;
-        Ok(self.shelf_dir(shelf).join(format!("{id}.json")))
-    }
-
-    fn read(path: &Path) -> Result<Option<Session>> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
-    }
-
-    fn write(&self, session: &Session) -> Result<()> {
-        self.write_in(Shelf::Hand, session)
-    }
-
-    fn write_in(&self, shelf: Shelf, session: &Session) -> Result<()> {
-        let path = self.path_in(shelf, &session.id)?;
-        if shelf != Shelf::Hand {
-            let dir = self.shelf_dir(shelf);
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        write_atomic_private(&path, &serde_json::to_vec_pretty(session)?)
-    }
-
-    fn remove(path: &Path) -> Result<bool> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
-        }
-    }
-
-    /// Moves `session` from shelf `from` to shelf `to`: written there first, so a failure
-    /// loses nothing.
-    fn shelve(&self, from: Shelf, to: Shelf, session: &Session) -> Result<()> {
-        self.write_in(to, session)?;
-        Self::remove(&self.path_in(from, &session.id)?)?;
-        Ok(())
+        self.shelves.images(id)
     }
 
     /// The sessions' ids at hand, from their files' names.
+    #[cfg(test)]
     fn ids(&self) -> Result<Vec<String>> {
-        self.ids_in(Shelf::Hand)
-    }
-
-    /// The ids of the sessions on `shelf`, from their files' names.
-    fn ids_in(&self, shelf: Shelf) -> Result<Vec<String>> {
-        let dir = self.shelf_dir(shelf);
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-        };
-        let mut ids = Vec::new();
-        for entry in entries {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json"))
-                && check_id(id).is_ok()
-            {
-                ids.push(id.to_owned());
-            }
-        }
-        Ok(ids)
+        self.shelves.ids()
     }
 
     /// The sessions at hand, the latest changed first. A file that can't be read is left out.
     pub fn list(&self) -> Result<Vec<Session>> {
-        self.read_all(Shelf::Hand)
+        self.shelves.list()
     }
 
     /// The archived sessions, the latest changed first.
     pub fn archived(&self) -> Result<Vec<Session>> {
-        self.read_all(Shelf::Archive)
-    }
-
-    fn read_all(&self, shelf: Shelf) -> Result<Vec<Session>> {
-        let mut sessions: Vec<Session> = self
-            .ids_in(shelf)?
-            .iter()
-            .filter_map(|id| Self::read(&self.path_in(shelf, id).ok()?).ok().flatten())
-            .collect();
-        sessions.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.id.cmp(&a.id)));
-        Ok(sessions)
+        self.shelves.archived()
     }
 
     /// Session `id`, at hand or archived.
     pub fn get(&self, id: &str) -> Result<Option<Session>> {
-        match Self::read(&self.path(id)?)? {
-            Some(session) => Ok(Some(session)),
-            None => Self::read(&self.path_in(Shelf::Archive, id)?),
-        }
+        self.shelves.get(id)
     }
 
     /// Starts a session (see [`Sessions::start`]).
@@ -1355,21 +1287,12 @@ impl Sessions {
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
     ) -> Result<(Session, Option<String>)> {
-        let _lock = self.lock()?;
-        self.purge(now_ms)?;
-        let archived = self.make_room(&busy, now_ms)?;
-        let id = loop {
-            let id = new_id();
-            if !self.exists(&id)? {
-                break id;
-            }
-        };
         let named_by = if new.title.trim().is_empty() {
             NamedBy::Message
         } else {
             NamedBy::Owner
         };
-        let session = Session {
+        let make = |id| Session {
             id,
             title: title_of(&new.title),
             folder: new.folder,
@@ -1388,71 +1311,7 @@ impl Sessions {
             archived_ms: None,
             deleted_ms: None,
         };
-        self.write(&session)?;
-        Ok((session, archived))
-    }
-
-    /// Whether a session `id` is kept on any shelf.
-    fn exists(&self, id: &str) -> Result<bool> {
-        for shelf in [Shelf::Hand, Shelf::Archive, Shelf::Deleted] {
-            if self.path_in(shelf, id)?.exists() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Under the lock: when [`MAX_SESSIONS`] are at hand, archives the one least recently
-    /// active that isn't pinned, `busy` or waiting for the owner's approval, and returns
-    /// its id.
-    fn make_room(&self, busy: &dyn Fn(&str) -> bool, now_ms: u64) -> Result<Option<String>> {
-        let ids = self.ids()?;
-        if ids.len() < MAX_SESSIONS {
-            return Ok(None);
-        }
-        if self.ids_in(Shelf::Archive)?.len() >= MAX_ARCHIVED {
-            bail!(
-                "this agent keeps {MAX_SESSIONS} lead sessions at hand and {MAX_ARCHIVED} \
-                 archived ones, the most it keeps: delete one to start another"
-            );
-        }
-        let oldest = ids
-            .iter()
-            .filter_map(|id| Self::read(&self.path(id).ok()?).ok().flatten())
-            .filter(|s| !s.pinned && s.waiting().is_none() && !busy(&s.id))
-            .min_by(|a, b| (a.last_activity_ms(), &a.id).cmp(&(b.last_activity_ms(), &b.id)));
-        let Some(mut oldest) = oldest else {
-            bail!(
-                "this agent keeps {MAX_SESSIONS} lead sessions at hand, and none of them can be \
-                 archived to make room: each is pinned, answering or waiting for your approval. \
-                 Unpin, archive or delete one to start another"
-            );
-        };
-        oldest.archived_ms = Some(now_ms);
-        self.shelve(Shelf::Hand, Shelf::Archive, &oldest)?;
-        Ok(Some(oldest.id))
-    }
-
-    /// Under the lock: forgets the deleted sessions that can't be brought back any more, with
-    /// their images, and returns when the first of those left can't be (none when none is
-    /// left).
-    fn purge(&self, now_ms: u64) -> Result<Option<u64>> {
-        let mut next: Option<u64> = None;
-        for id in self.ids_in(Shelf::Deleted)? {
-            let path = self.path_in(Shelf::Deleted, &id)?;
-            let deleted = Self::read(&path).ok().flatten().and_then(|s| s.deleted_ms);
-            match deleted.map(|at| at.saturating_add(UNDO_MS)) {
-                Some(until) if until > now_ms => {
-                    next = Some(next.map_or(until, |next| next.min(until)));
-                }
-                _ => {
-                    // Its images first: should that fail, the session is still there to purge.
-                    self.images(&id)?.remove_all()?;
-                    Self::remove(&path)?;
-                }
-            }
-        }
-        Ok(next)
+        self.shelves.start(make, now_ms, busy)
     }
 
     /// Forgets the deleted sessions that can't be brought back any more as of `now_ms`, as
@@ -1460,27 +1319,13 @@ impl Sessions {
     /// be (none when none is left). With no session ever deleted, it makes nothing on the
     /// disk.
     pub fn purge_deleted(&self, now_ms: u64) -> Result<Option<u64>> {
-        if !self.shelf_dir(Shelf::Deleted).is_dir() {
-            return Ok(None);
-        }
-        let _lock = self.lock()?;
-        self.purge(now_ms)
+        self.shelves.purge_deleted(now_ms)
     }
 
     /// Deletes session `id` (at hand or archived) at `now_ms`: it can be brought back for
     /// [`UNDO_MS`] (see [`Sessions::undelete`]). Whether there was one.
     pub fn delete(&self, id: &str, now_ms: u64) -> Result<bool> {
-        check_id(id)?;
-        let _lock = self.lock()?;
-        self.purge(now_ms)?;
-        for shelf in [Shelf::Hand, Shelf::Archive] {
-            if let Some(mut session) = Self::read(&self.path_in(shelf, id)?)? {
-                session.deleted_ms = Some(now_ms);
-                self.shelve(shelf, Shelf::Deleted, &session)?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.shelves.delete(id, now_ms)
     }
 
     /// Brings session `id` back where it was, if it was deleted less than [`UNDO_MS`]
@@ -1492,20 +1337,7 @@ impl Sessions {
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
     ) -> Result<Option<(Session, Option<String>)>> {
-        check_id(id)?;
-        let _lock = self.lock()?;
-        self.purge(now_ms)?;
-        let Some(mut session) = Self::read(&self.path_in(Shelf::Deleted, id)?)? else {
-            return Ok(None);
-        };
-        session.deleted_ms = None;
-        let (shelf, archived) = if session.archived_ms.is_some() {
-            (Shelf::Archive, None)
-        } else {
-            (Shelf::Hand, self.make_room(&busy, now_ms)?)
-        };
-        self.shelve(Shelf::Deleted, shelf, &session)?;
-        Ok(Some((session, archived)))
+        self.shelves.undelete(id, now_ms, busy)
     }
 
     /// Archives session `id` (refused while it is `busy` or waits for the owner's approval),
@@ -1519,45 +1351,14 @@ impl Sessions {
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
     ) -> Result<Option<(Session, Option<String>)>> {
-        check_id(id)?;
-        let _lock = self.lock()?;
-        let (from, to) = if archived {
-            (Shelf::Hand, Shelf::Archive)
-        } else {
-            (Shelf::Archive, Shelf::Hand)
-        };
-        let Some(mut session) = Self::read(&self.path_in(from, id)?)? else {
-            if Self::read(&self.path_in(to, id)?)?.is_some() {
-                bail!(
-                    "this session {} archived",
-                    if archived { "is" } else { "isn't" }
-                );
-            }
-            return Ok(None);
-        };
-        let other = if archived {
-            if busy(id) {
-                bail!("the lead is answering in this session: wait for its answer or cancel it");
-            }
-            if session.waiting().is_some() {
-                bail!("the lead waits for your approval in this session: answer it first");
-            }
-            session.archived_ms = Some(now_ms);
-            session.pinned = false;
-            None
-        } else {
-            session.archived_ms = None;
-            self.make_room(&busy, now_ms)?
-        };
-        self.shelve(from, to, &session)?;
-        Ok(Some((session, other)))
+        self.shelves.set_archived(id, archived, now_ms, busy)
     }
 
     /// Renames session `id` (at hand or archived), as the owner asks (see [`check_title`]);
     /// none if there is no such session.
     pub fn rename(&self, id: &str, title: &str) -> Result<Option<Session>> {
         let title = check_title(title)?;
-        let renamed = self.update_any(id, |session| {
+        let renamed = self.shelves.update_any(id, |session| {
             session.title = title;
             session.named_by = NamedBy::Owner;
             Ok(())
@@ -1568,29 +1369,13 @@ impl Sessions {
     /// Pins session `id`, so it is never archived to make room, or unpins it; refused when it
     /// is archived. None if there is no such session.
     pub fn pin(&self, id: &str, pinned: bool) -> Result<Option<Session>> {
-        let pinned = self.update_any(id, |session| {
-            if session.archived_ms.is_some() {
-                bail!("this session is archived: restore it to pin it");
-            }
-            session.pinned = pinned;
-            Ok(())
-        })?;
-        Ok(pinned.map(|(session, ())| session))
+        self.shelves.pin(id, pinned)
     }
 
     /// How sessions are kept, as of `now_ms` (forgetting the deleted ones that can't be
     /// brought back any more).
     pub fn kept(&self, now_ms: u64) -> Result<Kept> {
-        let _lock = self.lock()?;
-        self.purge(now_ms)?;
-        Ok(Kept {
-            how: "archive",
-            at_hand: self.ids()?.len(),
-            most_at_hand: MAX_SESSIONS,
-            archived: self.ids_in(Shelf::Archive)?.len(),
-            most_archived: MAX_ARCHIVED,
-            undo_ms: UNDO_MS,
-        })
+        self.shelves.kept(now_ms)
     }
 
     /// The sessions, at hand and archived, whose title or messages have `query` (see
@@ -1598,9 +1383,9 @@ impl Sessions {
     pub fn search(&self, query: &str) -> Result<Vec<Found>> {
         let needle = query.to_lowercase();
         let mut found = Vec::new();
-        for shelf in [Shelf::Hand, Shelf::Archive] {
+        for sessions in [self.shelves.list()?, self.shelves.archived()?] {
             found.extend(
-                self.read_all(shelf)?
+                sessions
                     .iter()
                     .filter_map(|session| Found::of(session, &needle)),
             );
@@ -1619,32 +1404,7 @@ impl Sessions {
         id: &str,
         change: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<Option<(Session, T)>> {
-        let path = self.path(id)?;
-        let _lock = self.lock()?;
-        let Some(mut session) = Self::read(&path)? else {
-            return Ok(None);
-        };
-        let value = change(&mut session)?;
-        self.write(&session)?;
-        Ok(Some((session, value)))
-    }
-
-    /// As [`Sessions::update`], for a session at hand or archived.
-    fn update_any<T>(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut Session) -> Result<T>,
-    ) -> Result<Option<(Session, T)>> {
-        check_id(id)?;
-        let _lock = self.lock()?;
-        for shelf in [Shelf::Hand, Shelf::Archive] {
-            if let Some(mut session) = Self::read(&self.path_in(shelf, id)?)? {
-                let value = change(&mut session)?;
-                self.write_in(shelf, &session)?;
-                return Ok(Some((session, value)));
-            }
-        }
-        Ok(None)
+        self.shelves.update(id, change)
     }
 
     /// The session whose lead asked for approval `id`, and that request.

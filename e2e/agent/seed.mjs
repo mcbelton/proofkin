@@ -1,8 +1,9 @@
 // What the UX check's test agent shows, put there through its own API once it runs: a running
 // plan with hyphenated step names and an issue link per step (from the fake GitHub's
-// tracker), a one-row plan, and a Develop session on a stand-in peer. The stand-in peers
-// (peers.json) bring the machine readings, the folders with checks, the offline peer and the
-// Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items.
+// tracker), a one-row plan, a Develop session on a stand-in peer, and the chat's kept
+// conversations, one of them archived. The stand-in peers (peers.json) bring the machine
+// readings, the folders with checks, the offline peer and the Microsoft 365 digital workers;
+// the fake GitHub (gh.cjs) brings the board's items.
 
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
  * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
@@ -58,6 +59,27 @@ async function until(what, ms, test) {
 
 const stepsOf = (state, plan) => state.tasks.filter((t) => t.plan === plan && t.step);
 
+/** The chat's kept conversations (#1744), as the owner made them: a question to builder-one in
+ * Ask an agent, whose answer stays coming (a stand-in answers no question), a private chat with
+ * builder-two, and one with review-bot-3, archived. Their ids: { ask, private, archived }. Their
+ * words have no hyphen, so none can break at one. */
+async function seedConversations(agent) {
+  const { peers } = await call(agent, "GET", "/api/state");
+  const id = (name) => peers.find((p) => p.name === name).id;
+  const asked = await call(agent, "POST", "/api/chat/ask", {
+    target: id("builder-one"), provider: "copilot", lookup_context: false,
+    prompt: "Which passkey checks still fail on the login page?",
+  });
+  const talk = await call(agent, "POST", "/api/private-chat", {
+    text: "Can you review the session store after lunch?", recipients: [id("builder-two")],
+  });
+  const old = await call(agent, "POST", "/api/private-chat", {
+    text: "Thanks for fixing the provider table in the README.", recipients: [id("review-bot-3")],
+  });
+  await call(agent, "POST", `/api/chat/conversations/${old.item.conversation}/archive`, { archived: true });
+  return { ask: asked.conversation, private: talk.item.conversation, archived: old.item.conversation };
+}
+
 /** Fills the running agent with the content its screens show. What a screen can do without
  * (a step's issue link, the lead's first turn) is waited for a while and said in the agent's
  * log when it doesn't come; `verify` (start.mjs --check) insists on all of it. */
@@ -99,6 +121,7 @@ export async function seed(agent) {
   } catch (err) {
     notes.push(`the Develop session has no message: ${err.message}`);
   }
+  Object.assign(agent, { conversations: await seedConversations(agent) });
   try {
     await until("its running plan's first step done and each step's issue on the board", 30000, async () => {
       const steps = stepsOf(await call(agent, "GET", "/api/state"), running.plan);
@@ -132,6 +155,12 @@ export async function verify(agent) {
   need(sessions.sessions.length === 1, "a Develop session");
   const session = await call(agent, "GET", `/api/develop/sessions/${agent.session}`);
   need((session.messages ?? []).length > 0, "the Develop session's message");
+  const chats = await call(agent, "GET", "/api/chat/conversations");
+  const kept = (id) => chats.conversations.find((c) => c.id === id);
+  need(kept(agent.conversations.ask)?.answering, "an Ask an agent conversation, its answer coming");
+  need(kept(agent.conversations.private)?.with?.kind === "private", "a private chat's conversation");
+  const archive = await call(agent, "GET", "/api/chat/archive");
+  need(archive.conversations.some((c) => c.id === agent.conversations.archived), "an archived conversation");
   const items = await call(agent, "GET", "/api/tracker/items");
   need((items.items ?? []).length >= 5, `the board's ${(items.items ?? []).length} items`);
   const start = await call(agent, "GET", "/api/start");

@@ -1,4 +1,6 @@
-//! An owner's private Work IQ conversation, kept only while the agent runs.
+//! An owner's private Work IQ conversation. The web UI's are kept in the profile (see
+//! [`crate::chats`]) and resumed from their earlier turns for each question (see
+//! [`Conversation::resume`]); the terminal agent's is kept only while it runs.
 
 use std::collections::VecDeque;
 
@@ -36,6 +38,23 @@ impl Conversation {
             agent: agent.map(str::to_owned),
             turns: VecDeque::new(),
         })
+    }
+
+    /// [`Conversation::new`], going on from its earlier `turns` (each question with the
+    /// answer the owner was shown, oldest first): the latest [`MAX_TURNS`] of them within
+    /// [`MAX_CONTEXT_CHARS`] go to Work IQ as the next question's context, as when they were
+    /// asked while the agent ran.
+    pub fn resume<'a>(
+        holder: &Profile,
+        account: WorkIqAccount,
+        agent: Option<&str>,
+        turns: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        let mut conversation = Self::new(holder, account, agent)?;
+        for (question, answer) in turns {
+            conversation.remember(question, answer);
+        }
+        Ok(conversation)
     }
 
     pub fn agent_id(&self) -> Option<&str> {
@@ -149,5 +168,38 @@ mod tests {
         assert!(context.chars().count() <= MAX_CONTEXT_CHARS);
         assert!(!context.contains("First large turn"));
         assert!(context.contains("Second large turn") && context.contains("Third large turn"));
+    }
+
+    /// A conversation resumed from its kept turns, after a restart, gives Work IQ the same
+    /// context as one that went on while the agent ran: its latest turns within the count and
+    /// size limits.
+    #[test]
+    fn a_resumed_conversation_gives_work_iq_its_latest_turns_within_the_limits() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let account = WorkIqAccount {
+            connection: WorkIqConnection::Cli {
+                account: None,
+                program: None,
+            },
+            upn: "owner@example.test".into(),
+            display_name: "Owner".into(),
+            tenant_id: "test".into(),
+            added: 0,
+        };
+        let questions: Vec<String> = (0..8).map(|n| format!("turn-{n}")).collect();
+        let kept = questions.iter().map(|q| (q.as_str(), "Earlier answer."));
+        let resumed = Conversation::resume(&profile, account.clone(), None, kept).unwrap();
+        let mut ran = Conversation::new(&profile, account, None).unwrap();
+        for question in &questions {
+            ran.remember(question, "Earlier answer.");
+        }
+        let context = resumed.context().unwrap();
+        assert_eq!(Some(&context), ran.context().as_ref());
+        assert!(!context.contains("turn-0") && !context.contains("turn-1"));
+        assert!(context.find("turn-2").unwrap() < context.find("turn-7").unwrap());
+        let peer = iroh::SecretKey::generate().public().to_string();
+        let refused = Conversation::resume(&profile, ran.account.clone(), Some(&peer), []);
+        assert!(refused.is_err(), "a peer isn't a Microsoft 365 responder");
     }
 }

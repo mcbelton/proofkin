@@ -1,6 +1,7 @@
 // The audit log (loadAudit in ui/app.js): a delegated sign-off's note, which can run to
 // pages, is folded and stays open across reloads; an automatic merge is one, not a peer's
-// task, including entries from before it was flagged.
+// task, including entries from before it was flagged; and what became of a chat conversation
+// (#1744) is said in the agent's words, not read as a peer's task.
 const assert = require("node:assert/strict");
 const { loadApp, slice } = require("./app-loader.cjs");
 
@@ -55,6 +56,12 @@ const merge = {
   origin: `The boss automatically merged ${url} for its owner (step open-pr of run 20261201-221316-979d9, head ${head}, GitHub account mcbelton).`,
 };
 const task = { ...merge, automatic_merge: undefined, task_id: 9, peer: "worker2", origin: "step fix of run 20261202-000000-00000" };
+// A chat conversation archived to make room, as GET /api/audit has it: its id and the agent's
+// words, none of a task's fields.
+const conversation = {
+  ts_ms: 8, conversation: "archived", id: "0123456789abcdef", why: "room",
+  conversation_text: "Chat conversation 0123456789abcdef archived to make room for another",
+};
 
 async function check() {
   entries = [signoff, merge, { ...merge, automatic_merge: undefined, ts_ms: 7 }, task];
@@ -87,6 +94,16 @@ async function check() {
   }
   // A peer's task still says what it was part of.
   assert.ok(other.textContent.includes(`Part of ${task.origin} on worker2`), other.textContent);
-  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges");
+
+  // A chat conversation's line, among the tasks: the log loads whole (read as a task, it threw,
+  // and the page said so in an error toast each time it loaded its state; #1744).
+  entries = [conversation, task];
+  await page.loadAudit();
+  assert.equal(elements["#audit-count"].textContent, "2");
+  const [chat, after] = items();
+  assert.deepEqual(chat.children.map((n) => n.textContent), [conversation.conversation_text, "at 8"]);
+  assert.ok(!/chars|Part of|undefined/.test(chat.textContent), chat.textContent);
+  assert.ok(after.textContent.includes(`Part of ${task.origin} on worker2`), after.textContent);
+  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, and chat conversations in words");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

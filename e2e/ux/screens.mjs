@@ -1,7 +1,8 @@
 // The screens and dialogs the UX check opens on the test agent, each with the element its
 // checks run on (`root`), how a person gets there, and any assertions of its own (`measure`,
 // run in the page on its root). `plans` are the test agent's plan ids (seed.mjs): the running
-// plan and the one-row plan.
+// plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
+// the private one and the archived one.
 import { expect } from "@playwright/test";
 import { machineReadings } from "./readings.mjs";
 import { sessionRow } from "./develop.mjs";
@@ -108,6 +109,36 @@ export const SCREENS = [
     open: async (page) => {
       await expect(page.locator("#feed")).toBeVisible();
       await expect(page.locator("#composer")).toBeVisible();
+    },
+  },
+  {
+    name: "Conversations",
+    root: "#main",
+    open: async (page, { conversations }) => {
+      // Chat lists its kept conversations beside the conversation (#1744): the Ask an agent one,
+      // its answer coming, opens with its question running.
+      const list = page.locator("#chat-list");
+      await expect(list).toBeVisible();
+      await expect(list.locator(`[data-conversation="${conversations.private}"]`)).toBeVisible();
+      await list.locator(`[data-conversation="${conversations.ask}"] .chat-item-open`).click();
+      await expect(page.locator("#ask-feed")).toBeVisible();
+      await expect(page.locator("#ask-feed .ask-turn")).toHaveCount(1);
+      await expect(page.locator("#ask-feed .ask-status")).toBeVisible();
+      await expect(page.locator(`[data-conversation="${conversations.ask}"] .chat-item-open`)).toHaveAttribute("aria-current", "true");
+    },
+  },
+  {
+    name: "Archived conversation",
+    root: "#main",
+    open: async (page, { conversations }) => {
+      // An archived one, from the list's archived conversations: read, and restored to go on.
+      await page.locator("#chat-archived").click();
+      await expect(page.locator("#chat-shelf")).toBeVisible();
+      await page.locator(`#chat-shelf-list [data-conversation="${conversations.archived}"] .chat-item-open`).click();
+      await expect(page.locator("#private-feed")).toBeVisible();
+      await expect(page.locator("#private-feed .msg")).toHaveCount(1);
+      await expect(page.locator("#chat-audience")).toContainText("This conversation is archived");
+      await expect(page.locator("#send-btn")).toBeDisabled();
     },
   },
   {

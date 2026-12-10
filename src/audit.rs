@@ -560,6 +560,60 @@ pub enum AuditRecord {
     PeerApproval(Box<PeerApprovalRecord>),
     PeerAccount(Box<PeerAccountRecord>),
     KnowledgeShare(Box<KnowledgeShareRecord>),
+    Conversation(ConversationRecord),
+}
+
+/// What became of one of the owner's chat conversations (#1744, see [`crate::chats`]): it was
+/// archived, deleted or purged. Named by its id only: its title and messages, which can quote
+/// what was said (Microsoft 365 content among it), stay in the owner's profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationRecord {
+    pub ts_ms: u64,
+    pub conversation: ConversationEvent,
+    /// The conversation's id.
+    pub id: String,
+    /// Why, when the owner didn't ask for it themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<ConversationWhy>,
+}
+
+/// What became of a chat conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationEvent {
+    Archived,
+    /// Deleted: it can be brought back until its undo time ends.
+    Deleted,
+    /// Removed for good, with its images, once its undo time ended.
+    Purged,
+}
+
+/// Why a chat conversation was archived or deleted, when the owner didn't ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationWhy {
+    /// Archived to make room for another at hand.
+    Room,
+    /// Deleted by the owner's retention setting.
+    Retention,
+}
+
+impl ConversationRecord {
+    /// In words: "Chat conversation 0123456789abcdef archived to make room for another".
+    pub fn describe(&self) -> String {
+        let what = match (self.conversation, self.why) {
+            (ConversationEvent::Archived, Some(ConversationWhy::Room)) => {
+                "archived to make room for another"
+            }
+            (ConversationEvent::Archived, _) => "archived",
+            (ConversationEvent::Deleted, Some(ConversationWhy::Retention)) => {
+                "deleted by the retention setting"
+            }
+            (ConversationEvent::Deleted, _) => "deleted",
+            (ConversationEvent::Purged, _) => "removed for good, with its images",
+        };
+        format!("Chat conversation {} {what}", self.id)
+    }
 }
 
 /// A topic or profile skill of the owner's that a plan step's prompt took to a peer (#1551):
@@ -897,6 +951,15 @@ impl AuditLog {
     /// Notes one topic or skill of the owner's that a plan step's prompt took to a peer (see
     /// [`KnowledgeShareRecord`]).
     pub fn record_knowledge_share(&self, mut record: KnowledgeShareRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes what became of one of the owner's chat conversations, by its id only (see
+    /// [`ConversationRecord`]).
+    pub fn record_conversation(&self, mut record: ConversationRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

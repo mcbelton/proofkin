@@ -103,8 +103,9 @@ function page() {
     },
     renderFeed: () => { seen.feed = context.state.feed; },
     rememberPrivate: noop, renderPlanDraftModels: noop, renderPeers: noop, renderTasks: noop,
-    // The Work IQ conversation (tests/chat_workiq.test.cjs) isn't on this page.
-    syncWorkiqTurns: noop,
+    // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
+    // tests/chat_workiq.test.cjs) aren't on this page.
+    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,

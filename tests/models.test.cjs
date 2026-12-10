@@ -250,7 +250,13 @@ Object.assign(fields, {
     set textContent(text) { previewWrites.push(text); },
     get textContent() { return previewWrites.at(-1) ?? ""; },
   },
-  "chat-lookup-options": {}, "chat-new-ask": {}, "chat-workiq-hint": {}, "feed": {},
+  "chat-lookup-options": {}, "chat-new-ask": {}, "feed": {},
+  // Its words whole on one line too (#1676): its text is that of the parts it holds.
+  "chat-workiq-hint": {
+    parts: [],
+    replaceChildren(...parts) { this.parts = parts; },
+    get textContent() { return this.parts.map((part) => (typeof part === "string" ? part : part.text)).join(""); },
+  },
   "ask-feed": { hidden: true, replaceChildren() {}, append() {} },
   "chat-context": {
     replaceChildren() { this.children = []; },
@@ -289,10 +295,12 @@ const { renderChatAsk, showChatContext, submitComposer } = vm.runInContext(
   [code, renderer, submitter, inputBinding, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
   Object.assign(loadApp({}), {
     state: fakeState, chat: fakeChat, workiq: null, AbortController,
+    // The conversation a question shows in (#1744), drawn on these fake elements.
+    document: { activeElement: null },
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
     $: (sel) => fields[sel.slice(1)],
-    el: (tag, attrs, ...children) => Object.assign({ tag, children }, attrs),
+    el: (tag, attrs, ...children) => Object.assign({ tag, children, append(...more) { this.children.push(...more); } }, attrs),
     providerLabel: (value) => value, chatName: (id) => id,
     authLost: false, composerBusy: false, updateComposer() {}, toast() {},
     upsertTask(task) { dispatched.push(task); },
@@ -317,9 +325,10 @@ async function checkChatSubmit() {
   renderChatAsk();
   fields["chat-effort"].value = "high";
   renderChatAsk();
-  // The line under it names the responder, its name whole on one line (#1676).
+  // The line under it names the responder, its name whole on one line (#1676), and where its
+  // answer shows: in the conversation (#1744), and under Tasks.
   const audience = fields["chat-audience"].parts.map((part) => (typeof part === "string" ? part : [part.class, part.text]));
-  assert.deepStrictEqual(audience, ["Send only your question to ", ["whole-word", "named-peer."], " See Tasks for the reply."]);
+  assert.deepStrictEqual(audience, ["Send only your question to ", ["whole-word", "named-peer."], " Its answer shows here and under Tasks."]);
   const type = (text) => {
     fields["chat-input"].value = text;
     fields["chat-input"].input();

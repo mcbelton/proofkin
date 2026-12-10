@@ -47,7 +47,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
-const { app, loadApp, parts, slice } = require("./app-loader.cjs");
+const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
 const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge"];
 const [part] = process.argv.slice(2);
@@ -243,6 +243,11 @@ const reviewsInfo = {
   never_approve: [".github/**", "CODEOWNERS", "**/CODEOWNERS"], max_lines: 1000, per_hour: 10,
 };
 answer("GET /api/reviews", () => reviewsInfo);
+// The chat's conversations are kept until the owner deletes them: no retention (#1744).
+answer("GET /api/chat/settings", {
+  settings: { retention_days: null }, due: 0,
+  limits: { at_hand: 50, archived: 1000, messages: 200, message_chars: 40000, retention_days: 3650 },
+});
 
 // ---------- the scripts ----------
 const toasts = [];
@@ -297,6 +302,8 @@ run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.j
 run(slice("function limitSize(", "/** The limits form's fields"), "app.js");
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
+// Data and retention's chat conversations (#1744): the setting's state, from the chat's part.
+run(statement("const chatList ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
@@ -305,7 +312,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadWorkers, loadConnect, loadTunnel, loadChatSettings })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -331,7 +338,8 @@ function confirmWith(yes) {
 async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadMergeFreezeSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel()]);
+    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadWorkers(), S.loadConnect(), S.loadTunnel(),
+    S.loadChatSettings()]);
   S.settingsRefresh();
 }
 
@@ -399,7 +407,7 @@ async function sectionsCases() {
     "without-ci": "No shared repository without CI", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
-    "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days",
+    "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
   assert.match(nowValue("data-folder"), /^Profile boss · data in C:\/data · your tasks in C:\/work$/);
