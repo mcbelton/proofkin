@@ -126,6 +126,15 @@ if (args[0] === "pr") {
     }
     if (state.realMerges) realMerge(pinned, 7);
     record({ op: "Merged", variables: { head: pinned } });
+    // With `bossMergeAnswerAfter`, GitHub answers the merge only once the test writes that file
+    // beside the log, so the step's agent sees the merge first (#1878). A test that fails before
+    // writing it leaves no call behind: it answers after 2 minutes.
+    if (state.bossMergeAnswerAfter) {
+      const answer = path.join(__dirname, state.bossMergeAnswerAfter);
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      const until = Date.now() + 120000;
+      while (!fs.existsSync(answer) && Date.now() < until) Atomics.wait(pause, 0, 0, 2);
+    }
     if (state.bossMergeLostAnswer) {
       fs.writeSync(2, "HTTP 504: Gateway Timeout (https://api.github.com/graphql)");
       process.exit(1);

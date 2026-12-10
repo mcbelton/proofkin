@@ -7,8 +7,9 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -913,6 +914,82 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
     }
     boss.shutdown().await;
     worker.shutdown().await;
+}
+
+/// Issue #1878: the fake az runs its calls one at a time, as Azure DevOps applies each request
+/// on its own, so the worker's `az repos pr policy list` can't undo the boss's merge. A list
+/// that starts while the merge changes the state waits for that change and keeps it: the pull
+/// request stays completed, and the list counts. Here the test is the merge midway: it holds the
+/// fake's lock as a call does, read the state before the list started, and completes the pull
+/// request once az recorded the list. Without the lock, the list wrote back the active pull
+/// request it had read: in the review round above, the boss then waited for a completion Azure
+/// DevOps never reported, left the merge to its owner, and the plan didn't finish.
+#[tokio::test]
+async fn the_fake_az_runs_calls_one_at_a_time_so_a_policy_list_keeps_a_merge_completed_meanwhile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fake_az(dir);
+    let state_path = dir.join("state.json");
+    let read_state =
+        || -> Value { serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap() };
+    let active = json!({
+        "pullRequestId": 7,
+        "status": "active",
+        "sourceRefName": format!("refs/heads/{BRANCH}"),
+    });
+    fs::write(
+        &state_path,
+        json!({ "user": USER, "prs": [active] }).to_string(),
+    )
+    .unwrap();
+    // The boss's merge, midway: it holds the lock, and read the state before the list started.
+    let lock = dir.join("state.lock");
+    fs::File::create_new(&lock)
+        .unwrap()
+        .write_all(std::process::id().to_string().as_bytes())
+        .unwrap();
+    let mut merged = read_state();
+    let list = tokio::process::Command::new("node")
+        .arg(dir.join("fake-az.cjs"))
+        .args(["repos", "pr", "policy", "list", "--id=7"])
+        .args([
+            "--organization=https://dev.azure.com/acme",
+            "--output",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(wait(), async {
+        while !fs::read_to_string(dir.join("calls.jsonl"))
+            .unwrap_or_default()
+            .contains("policy")
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("az didn't record the list");
+    // The merge completes the pull request, and lets go of the lock.
+    merged["prs"][0]["status"] = json!("completed");
+    fs::write(&state_path, merged.to_string()).unwrap();
+    fs::remove_file(&lock).unwrap();
+
+    let listed = timeout(wait(), list.wait_with_output())
+        .await
+        .expect("the list didn't end")
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let state = read_state();
+    assert_eq!(state["prs"][0]["status"], "completed", "{state}");
+    assert_eq!(state["policyLists"], 1, "{state}");
+    assert!(!lock.exists(), "the list kept the lock");
 }
 
 /// Issue #1396, part 3: on Azure Repos, a plan's pull request step follows the pull request's

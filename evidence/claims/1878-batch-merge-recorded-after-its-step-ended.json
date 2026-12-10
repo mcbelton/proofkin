@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "BATCH-MERGE-RECORDED-AFTER-ITS-STEP-ENDED-1878",
+      "area": "pull-requests",
+      "claim": "GitHub's merge of a pull request in a merge-queue batch ends its step: the step's agent sees the pull request merged, and the step can end before GitHub answers the boss and the batch records the merge in the merge queue. The plan then still records that merge: it keeps the step whose pull request the batch merges, and once the batch says it merged it, writes the boss's comment and audit record once each, before the run ends with the step's result. Before, the plan looked for the batch's merge only as the step ended, and a merge the batch recorded after that got no comment and no audit record (#1878). A step whose pull request the batch isn't merging at that moment waits for nothing: a batch merges its pull requests in order, each only while it is still queued.",
+      "tests": [
+        "pull_reviews::a_batch_merge_is_recorded_once_when_its_step_ends_before_github_answers_the_boss",
+        "lib::plan::merge_queue::a_step_that_ends_while_its_batch_merges_it_gets_the_merge_once_the_batch_says_so"
+      ]
+    }
+  ]
+}

@@ -4348,6 +4348,60 @@ fn a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run() {
     );
 }
 
+/// Issue #1878: GitHub merged the step's pull request in its batch, and the step's agent saw
+/// that and ended the step, before GitHub answered the boss and the batch said so in the merge
+/// queue. The plan still records that merge, with one comment and one audit record, before the
+/// run ends with the step's result.
+#[test]
+fn a_batch_merge_is_recorded_once_when_its_step_ends_before_github_answers_the_boss() {
+    with_fake_gh(
+        "a_batch_merge_is_recorded_once_when_its_step_ends_before_github_answers_the_boss",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["realMerges"] = json!(true);
+            f.state["workflows"] = json!({ "ci.yml": BATCH_CI });
+            // GitHub answers the boss's merge of the step's pull request once the test says.
+            f.state["bossMergeAnswerAfter"] = json!("merge-answer");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            queue_other_ready(&profile, 5, "first", &five);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            // The batch merged #5, then #7 on GitHub: the step saw #7 merged, ended and left the
+            // queue, while the boss waits for GitHub's answer and the batch has said nothing.
+            let path = profile.merge_queue_path();
+            wait_for("the step to end while its batch merges it", || {
+                let queues = merge_queue::read_all(&path);
+                let left = !queues.batches.is_empty()
+                    && queues.entries.iter().all(|entry| entry.step != "ship");
+                left || run.task.is_finished()
+            })
+            .await;
+            let outcomes = merge_queue::read_all(&path).outcomes;
+            assert!(
+                outcomes.iter().all(|outcome| outcome.step != "ship"),
+                "{outcomes:?}"
+            );
+            assert_eq!(
+                f.calls("Merged"),
+                [
+                    json!({"head": five, "number": 5}),
+                    json!({"head": f.signed})
+                ]
+            );
+            fs::write(gh.join("merge-answer"), "").unwrap();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            merge_recorded_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #1174: a batch whose CI fails is split to find the pull request that breaks it. Its
 /// first half passes and merges; the one left goes alone, gets main merged in, and when CI
 /// fails on that merge, it leaves the queue for its CI-fix round.

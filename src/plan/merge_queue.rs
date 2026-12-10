@@ -313,6 +313,20 @@ pub struct BatchEnd {
     pub alone: Vec<Member>,
 }
 
+/// What a batch did with a pull request whose step ended, for the step's plan (see
+/// [`Queues::ended`], #1878).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Ended {
+    /// Nothing for the plan to record.
+    #[default]
+    Nothing,
+    /// A batch merged it: its outcome, taken, for the plan to record the merge.
+    Merged(Outcome),
+    /// A batch merges it now: it says what it did once GitHub answers, which may be after the
+    /// step's agent saw the merge and the step ended.
+    Merging,
+}
+
 /// The queue key of a repository.
 pub fn repo_key(host: &str, slug: &str) -> String {
     format!("{host}/{slug}").to_ascii_lowercase()
@@ -593,6 +607,31 @@ impl Queues {
             .iter()
             .position(|outcome| outcome.is(run, step, head))?;
         Some(self.outcomes.remove(index))
+    }
+
+    /// What a batch did with the pull request of the run's step `step`, which ended (#1878):
+    /// its merge, taken for the plan to record, or that a batch merges it now. A batch merges
+    /// its members in order, each only while it is still queued, so no other merges once its
+    /// step ended and left its queue.
+    pub fn ended(&mut self, run: &str, step: &str) -> Ended {
+        let merged = self.outcomes.iter().position(|outcome| {
+            outcome.run == run && outcome.step == step && outcome.done == Done::Merged
+        });
+        if let Some(at) = merged {
+            return Ended::Merged(self.outcomes.remove(at));
+        }
+        let merging = self.batches.iter().any(|batch| {
+            batch.stage == Stage::Merging
+                && batch
+                    .unmerged()
+                    .first()
+                    .is_some_and(|member| member.is(run, step))
+        });
+        if merging {
+            Ended::Merging
+        } else {
+            Ended::Nothing
+        }
     }
 
     /// Whether a batch has an outcome for the step's pull request at `head`.
@@ -1048,6 +1087,36 @@ mod tests {
         let head = format!("{:040}", 9);
         let outcome = take_outcome(&path, "r1", "b", &head).unwrap().unwrap();
         assert_eq!(outcome.done, Done::Left("refused".into()));
+    }
+
+    /// Issue #1878: GitHub's merge ends a step, so a step whose pull request its batch merges
+    /// may end before the batch says so. Its plan finds that the batch merges it, then takes
+    /// the merge, once, when the batch says so. A step whose pull request the batch doesn't
+    /// merge now has nothing to wait for: a batch merges in order, each only while queued.
+    #[test]
+    fn a_step_that_ends_while_its_batch_merges_it_gets_the_merge_once_the_batch_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        four_queued(&path);
+        let batch = led(&path, "a", 2);
+        let ended = |step: &str| {
+            update_all(&path, |queues| queues.ended("r1", step))
+                .unwrap()
+                .1
+        };
+        // While the batch is built and tested, it merges none of them.
+        assert_eq!(ended("a"), Ended::Nothing);
+        let merging = keep_batch(&path, &batch, Stage::Merging).unwrap().unwrap();
+        // It merges #5 first, then #9.
+        assert_eq!(ended("a"), Ended::Merging);
+        assert_eq!(ended("b"), Ended::Nothing);
+        batch_merged(&path, &merging, &merging.members[0], "PR_5", Done::Merged).unwrap();
+        let Ended::Merged(outcome) = ended("a") else {
+            panic!("the batch merged #5");
+        };
+        assert_eq!((outcome.number, outcome.id.as_str()), (5, "PR_5"));
+        assert_eq!(ended("a"), Ended::Nothing, "its merge is taken once");
+        assert_eq!(ended("b"), Ended::Merging);
     }
 
     #[test]
