@@ -18,11 +18,14 @@
 //! - A step's task sent to a member waits in that member's queue at its rank
 //!   ([`crate::protocol::Rank`]): the priority the step waits at, and its place in line. A
 //!   member whose hello says `ranks` starts its queue by priority, then each requester's order,
-//!   then arrival, and is told a task's new rank once its plan's priority changes, its owner
-//!   moves it in line or it moves up for waiting long ([`RunOrder::set_tell`]); its load says
-//!   where the boss's tasks are in its queue ([`crate::agent::Agent::queue_at`]). Its owner moves
-//!   a step queued there among the boss's steps queued there at its priority
-//!   ([`move_queued_step`]). An older member starts its queue first in, first out.
+//!   then arrival (a priority above normal counting against other bosses' tasks only from its
+//!   owner's own bosses, unless its owner lets every boss's count), and is told a task's new
+//!   rank once its plan's priority changes, its owner moves it in line or it moves up for
+//!   waiting long ([`RunOrder::set_tell`]); its load says where the boss's tasks are in its
+//!   queue ([`crate::agent::Agent::queue_at`]), and which of them it ranks as normal among
+//!   other bosses' tasks. Its owner moves a step queued there among the boss's steps queued
+//!   there at its priority ([`move_queued_step`]). An older member starts its queue first in,
+//!   first out.
 //!
 //! Nothing here stops or moves a running step: the order only says who takes room as it frees
 //! up. A step that waits for room longer than the owner's limit (two hours unless the profile

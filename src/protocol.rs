@@ -1437,10 +1437,13 @@ impl Origin {
 }
 
 /// Where a task comes in its worker's queue for a slot (#1839). The worker starts the higher
-/// priority first, then by arrival; among one requester's tasks of a priority that have a
-/// place, in the order of their places, in the turns they hold among the others' tasks: one
-/// requester's order never puts its task ahead of another's. A task without a rank (from an
-/// older requester, or not a plan's step) is normal, with no place.
+/// priority first, then by arrival; among one requester's tasks of a priority that have a place,
+/// in the order of their places, in the turns they hold among the others' tasks: one
+/// requester's order never puts its task ahead of another's. A priority above normal counts
+/// against other requesters' tasks only for the worker owner's own requesters (#1325), unless
+/// its owner lets every requester's count: another's task waits as normal among them, its
+/// priority ordering only its requester's tasks. A task without a rank (from an older
+/// requester, or not a plan's step) is normal, with no place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rank {
     /// Its plan's priority, one up for a step that waited past its requester's limit. One this
@@ -1481,6 +1484,11 @@ pub struct QueuedTask {
     pub task_id: u64,
     /// Its place in the sender's whole queue, the others' tasks counted: 1 starts next.
     pub place: u32,
+    /// The sender ranks it as normal among other requesters' tasks, though its priority is
+    /// higher: the receiver isn't its owner's own (#1325), so that priority orders only the
+    /// receiver's tasks there (#1839). Older agents omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_normal: bool,
 }
 
 /// What a delegated task is doing.

@@ -291,10 +291,11 @@ const plansGraph = (() => {
   ///     agent says which of them goes first);
   ///   - `queued`: each of its steps that waits for room, { step, task, where ("line": the boss's
   ///     line, "peer": a peer's queue for a slot), place, of (the squad or peer it waits for, or
-  ///     the peer it is queued at), peer, ranked, priority, raised, text, raisedText, moves }:
-  ///     its place in words ("2nd in line on belton-devbox") and whether it moved up for waiting
-  ///     long, and the ways it moves among those waiting where it does at its priority, next
-  ///     first (none on an older peer, which starts its queue first in, first out).
+  ///     the peer it is queued at), peer, ranked, priority, raised, asNormal, text, raisedText,
+  ///     moves }: its place in words ("2nd in line on belton-devbox", and ", which ranks it as
+  ///     normal among other bosses' tasks" when the peer does, `asNormal`) and whether it moved up
+  ///     for waiting long, and the ways it moves among those waiting where it does at its
+  ///     priority, next first (none on an older peer, which starts its queue first in, first out).
   ///   A wait no plan will meet is a node (`type` "hold") of its own: `key` ("wait:#1398"),
   ///   `wait`, `why` ("no-plan", "blocked", "failed" or "cancelled"), `text` (what it says:
   ///   "#1398: open, and no plan works on it"), `open`, `plans` (the plans here that work or
@@ -443,7 +444,8 @@ const plansGraph = (() => {
   /// Peer `p`'s queue as the agent says it (its `queue`), or null when it doesn't: whether it
   /// starts it by rank, and this agent's tasks in it, next first, each with its place, the plan
   /// step it is (or the task, `task`, of one that isn't a plan's) and the priority it waits at,
-  /// and what the peer's card says of it ("plan 668: graph · 2nd in line · urgent").
+  /// and what the peer's card says of it ("plan 668: graph · 2nd in line · urgent", with ",
+  /// ranked as normal among other bosses' tasks" when the peer ranks it so).
   function queueOf(p) {
     if (!p.queue) return null;
     const ranked = Boolean(p.queue.ranked);
@@ -452,7 +454,8 @@ const plansGraph = (() => {
       const priority = planPriorityLevel(q.rank?.priority).value;
       const what = plan != null && step != null ? `plan ${plan}: ${step}` : q.origin?.task != null ? `task #${q.origin.task}` : "a task";
       const place = ranked ? `${lineOrdinal(q.place)} in line` : `${lineOrdinal(q.place)} of yours`;
-      return { place: q.place, plan, step, task: q.origin?.task ?? null, priority, text: `${what} · ${place}${priority === "normal" ? "" : ` · ${priority}`}` };
+      const ranks = priority === "normal" ? "" : ` · ${priority}${q.as_normal ? `, ranked as ${PEER_AS_NORMAL}` : ""}`;
+      return { place: q.place, plan, step, task: q.origin?.task ?? null, priority, text: `${what} · ${place}${ranks}` };
     }).sort((a, b) => a.place - b.place);
     return { ranked, tasks };
   }

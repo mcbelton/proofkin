@@ -1752,6 +1752,15 @@ function queueCases() {
   assert.deepEqual(queueOf("old-peer"), { ranked: false, tasks: [
     { place: 1, plan: 806, step: "old", task: null, priority: "normal", text: "plan 806: old · 1st of yours" },
   ] });
+  // A peer whose owner doesn't count this agent's priority against other bosses' tasks ranks it as
+  // normal among them, and both cards say so.
+  const lent = queued();
+  lent.peers[0].queue.tasks[0].as_normal = true;
+  const lentGraph = graphOf(lent);
+  assert.equal(lentGraph.peers.find((p) => p.name === "belton-devbox").queue.tasks[0].text,
+    "plan 801: fix · 1st in line · urgent, ranked as normal among other bosses' tasks");
+  assert.deepEqual([nodeOf(lentGraph, 801).queued[0].asNormal, nodeOf(lentGraph, 801).queued[0].text],
+    [true, "1st in line on belton-devbox, which ranks it as normal among other bosses' tasks"]);
 
   // The view: each plan's card lists its steps that wait for room, and the peers' cards their
   // queues in order, an older one's saying it starts its queue first in, first out.

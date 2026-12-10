@@ -223,6 +223,7 @@ impl Agent {
             );
         }
         let resized = slots.set_limits(&limits);
+        let reordered = slots.set_honor(config.honor_priority);
         self.inner
             .work_off
             .store(config.work_off, Ordering::Relaxed);
@@ -247,8 +248,9 @@ impl Agent {
         }
         drop(peers);
         drop(slots);
-        if resized {
-            // More slots may start queued tasks; the peers' cards show the new numbers.
+        if resized || reordered {
+            // More slots may start queued tasks, and the queued tasks may take new turns; the
+            // peers' cards show the new numbers and places.
             self.inner.update_slots(|_| {});
         }
         if changed {

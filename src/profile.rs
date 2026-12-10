@@ -499,6 +499,37 @@ impl KeepAwake {
     }
 }
 
+/// Whose priority above normal starts their tasks ahead of other bosses' tasks waiting for this
+/// agent's slots (#1839, `proofkin agent limits --honor-priority`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum HonorPriority {
+    /// Only your own bosses': another person's boss's tasks wait as normal among the others',
+    /// its priority ordering only its own tasks.
+    #[default]
+    Own,
+    /// Every boss's.
+    All,
+}
+
+impl HonorPriority {
+    fn is_own(&self) -> bool {
+        *self == Self::Own
+    }
+
+    /// In words, as `proofkin agent limits` says it.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Own => {
+                "your own bosses' priority starts their tasks ahead of others'; another person's boss's tasks wait as normal among them (--honor-priority own)"
+            }
+            Self::All => {
+                "every boss's priority starts its tasks ahead of others' (--honor-priority all)"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AvailabilityChoice {
@@ -713,6 +744,12 @@ pub struct ProfileConfig {
     /// owner's alone. No limits request from a peer reaches them, a controlling boss's included.
     #[serde(default, skip_serializing_if = "crate::housekeeping::Limits::is_empty")]
     pub housekeeping: crate::housekeeping::Limits,
+    /// Whose priority above normal starts their tasks ahead of other bosses' tasks waiting for
+    /// this agent's slots (#1839, `proofkin agent limits --honor-priority`): its owner's own
+    /// bosses' only, unless every boss's. Its owner's alone: no limits request from a peer
+    /// reaches it.
+    #[serde(default, skip_serializing_if = "HonorPriority::is_own")]
+    pub honor_priority: HonorPriority,
 }
 
 impl ProfileConfig {
@@ -1214,6 +1251,26 @@ impl Profile {
         profile.config.housekeeping = base.with(change);
         profile.write_config()?;
         Ok(profile.config.housekeeping)
+    }
+
+    /// Sets whose priority above normal starts their tasks ahead of other bosses' tasks waiting
+    /// for this agent's slots (#1839) to `change`, after going back to the default with
+    /// `reset`, and returns it as it is now. Its owner sets it: no peer's request does.
+    pub fn update_honor_priority(
+        &self,
+        change: Option<HonorPriority>,
+        reset: bool,
+    ) -> Result<HonorPriority> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let base = if reset {
+            HonorPriority::default()
+        } else {
+            profile.config.honor_priority
+        };
+        profile.config.honor_priority = change.unwrap_or(base);
+        profile.write_config()?;
+        Ok(profile.config.honor_priority)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {

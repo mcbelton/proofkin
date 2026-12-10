@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,7 @@ use super::{
 };
 use crate::check_slots::{MACHINE_FULL, Machine, RunningTask};
 use crate::plan::Priority;
+use crate::profile::HonorPriority;
 use crate::protocol::{
     MachineInfo, Message, Phase, Progress, QueuedTask, Rank, ResourceLimits, WaitCounts,
 };
@@ -92,6 +94,13 @@ pub(super) struct Slots {
     /// The rank of each task served here, as its requester last gave it (#1839): its place in
     /// the queue whenever it waits for a slot, a pull request step's rounds too.
     ranks: HashMap<TaskId, Rank>,
+    /// The requesters of the tasks served here that are the owner's own, by the one rule of
+    /// #1325, as each one's last task request found it: their priority above normal counts
+    /// against other requesters' tasks (#1839, see [`Slots::among_others`]).
+    own: HashSet<EndpointId>,
+    /// Whose priority above normal counts against other requesters' tasks: the owner's own
+    /// requesters' only, unless every one's (`proofkin agent limits --honor-priority`).
+    honor: HonorPriority,
     /// How many tasks joined the queue so far.
     arrivals: u64,
     pub(super) machine: Option<MachineInfo>,
@@ -144,38 +153,98 @@ impl Slots {
     }
 
     /// Puts the queue in the order its tasks start (#1839): the higher priority first, then the
-    /// one that arrived first. A requester's tasks of one priority that have a place take the
-    /// turns those tasks hold among the others' in the order of their places, so no
-    /// requester's order puts its task ahead of another requester's. A task without a rank,
-    /// as an older requester sends it, is normal and has no place.
+    /// one that arrived first. A priority above normal counts so against other requesters'
+    /// tasks only from a requester whose priority the owner honors ([`Slots::among_others`]):
+    /// another requester's such task waits as normal among them. Each requester's tasks that
+    /// wait at one priority among the others' take the turns they hold there in its own order:
+    /// by priority, then arrival, its tasks of one priority that have a place in the order of
+    /// their places. So no requester's order puts its task ahead of another requester's. A
+    /// task without a rank, as an older requester sends it, is normal and has no place.
     fn order_queue(&mut self) {
-        let ranks = &self.ranks;
-        let rank = |task: &WaitingTask| ranks.get(&task.id).copied().unwrap_or_default();
-        let mut tasks: Vec<WaitingTask> = std::mem::take(&mut self.queue).into();
-        tasks.sort_by_key(|task| (Reverse(rank(task).priority), task.arrived));
-        let mut placed: HashMap<(EndpointId, Priority), Vec<usize>> = HashMap::new();
-        for (turn, task) in tasks.iter().enumerate() {
-            let rank = rank(task);
-            if rank.place.is_some() {
-                placed
-                    .entry((task.id.0, rank.priority))
-                    .or_default()
-                    .push(turn);
-            }
+        let tasks: Vec<WaitingTask> = std::mem::take(&mut self.queue).into();
+        let ranks: Vec<Rank> = tasks.iter().map(|task| self.rank(&task.id)).collect();
+        let peer = |at: usize| tasks[at].id.0;
+        // Each requester's own order, its tasks interleaved with the others'.
+        let mut requester_order: Vec<usize> = (0..tasks.len()).collect();
+        requester_order.sort_by_key(|&at| (Reverse(ranks[at].priority), tasks[at].arrived));
+        take_turns(
+            &mut requester_order,
+            |at| ranks[at].place.map(|_| (peer(at), ranks[at].priority)),
+            |at| (ranks[at].place, tasks[at].arrived),
+        );
+        let mut in_requester_order = vec![0; tasks.len()];
+        for (turn, &at) in requester_order.iter().enumerate() {
+            in_requester_order[at] = turn;
         }
+        // The turns, each requester's tasks taking theirs in its own order.
+        let among_others: Vec<Priority> = (0..tasks.len())
+            .map(|at| self.among_others(&peer(at), ranks[at].priority))
+            .collect();
         let mut order: Vec<usize> = (0..tasks.len()).collect();
-        for turns in placed.into_values() {
-            let mut theirs = turns.clone();
-            theirs.sort_by_key(|&at| (rank(&tasks[at]).place, tasks[at].arrived));
-            for (turn, at) in turns.into_iter().zip(theirs) {
-                order[turn] = at;
-            }
-        }
+        order.sort_by_key(|&at| (Reverse(among_others[at]), tasks[at].arrived));
+        take_turns(
+            &mut order,
+            |at| Some((peer(at), among_others[at])),
+            |at| in_requester_order[at],
+        );
         let mut tasks: Vec<Option<WaitingTask>> = tasks.into_iter().map(Some).collect();
         self.queue = order
             .into_iter()
             .filter_map(|at| tasks[at].take())
             .collect();
+    }
+
+    /// Task `id`'s rank: normal, with no place, for a task not served at one.
+    fn rank(&self, id: &TaskId) -> Rank {
+        self.ranks.get(id).copied().unwrap_or_default()
+    }
+
+    /// The priority a task of requester `peer` at `priority` waits at among other requesters'
+    /// tasks (#1839): its own, or normal for one above normal from a requester that isn't the
+    /// owner's own, unless the owner honors every requester's priority.
+    fn among_others(&self, peer: &EndpointId, priority: Priority) -> Priority {
+        if self.honor == HonorPriority::All || self.own.contains(peer) {
+            priority
+        } else {
+            priority.min(Priority::Normal)
+        }
+    }
+
+    /// Task `id` is served here at rank `rank`, its requester the owner's own or not (`own`):
+    /// whether the queue is in a new order, that requester's tasks waiting there taking their
+    /// turns as it is now.
+    fn serve(&mut self, id: TaskId, rank: Rank, own: bool) -> bool {
+        self.ranks.insert(id, rank);
+        let changed = if own {
+            self.own.insert(id.0)
+        } else {
+            self.own.remove(&id.0)
+        };
+        let queued = changed && self.queue.iter().any(|task| task.id.0 == id.0);
+        if queued {
+            self.order_queue();
+        }
+        queued
+    }
+
+    /// Task `id` is no longer served here.
+    fn forget(&mut self, id: &TaskId) {
+        self.ranks.remove(id);
+        if !self.ranks.keys().any(|(peer, _)| *peer == id.0) {
+            self.own.remove(&id.0);
+        }
+    }
+
+    /// Honors the priority above normal of `honor`'s requesters against other requesters'
+    /// tasks (`proofkin agent limits --honor-priority`): whether the tasks waiting for a slot
+    /// take new turns.
+    pub(super) fn set_honor(&mut self, honor: HonorPriority) -> bool {
+        if self.honor == honor {
+            return false;
+        }
+        self.honor = honor;
+        self.order_queue();
+        !self.queue.is_empty()
     }
 
     /// Its requester gives task `id`, served here, rank `rank` (#1839): whether the queue is
@@ -195,15 +264,20 @@ impl Slots {
     }
 
     /// Requester `peer`'s tasks in the queue, in the order they start, each with its place in
-    /// the whole queue (#1839).
+    /// the whole queue (#1839) and whether it waits there as normal, though its priority is
+    /// higher.
     fn queue_of(&self, peer: &EndpointId) -> Vec<QueuedTask> {
         self.queue
             .iter()
             .zip(1u32..)
             .filter(|(task, _)| task.id.0 == *peer)
-            .map(|(task, place)| QueuedTask {
-                task_id: task.id.1,
-                place,
+            .map(|(task, place)| {
+                let priority = self.rank(&task.id).priority;
+                QueuedTask {
+                    task_id: task.id.1,
+                    place,
+                    as_normal: self.among_others(peer, priority) < priority,
+                }
             })
             .collect()
     }
@@ -425,6 +499,29 @@ impl Slots {
     }
 }
 
+/// Puts the tasks at `turns` (each by its index, in the turns they take) of each group `group`
+/// names in the turns that group's tasks hold there, in the order of `key`; a task in no group
+/// keeps its turn.
+fn take_turns<G: Eq + Hash, K: Ord>(
+    turns: &mut [usize],
+    group: impl Fn(usize) -> Option<G>,
+    key: impl Fn(usize) -> K,
+) {
+    let mut groups: HashMap<G, Vec<usize>> = HashMap::new();
+    for (turn, &at) in turns.iter().enumerate() {
+        if let Some(group) = group(at) {
+            groups.entry(group).or_default().push(turn);
+        }
+    }
+    for held in groups.into_values() {
+        let mut theirs: Vec<usize> = held.iter().map(|&turn| turns[turn]).collect();
+        theirs.sort_by_key(|&at| key(at));
+        for (turn, at) in held.into_iter().zip(theirs) {
+            turns[turn] = at;
+        }
+    }
+}
+
 impl Inner {
     pub(super) fn wait_outside(
         &self,
@@ -522,9 +619,15 @@ impl Inner {
     }
 
     /// Task `id` is served here at rank `rank`, as its request gives it (#1839): normal, with
-    /// no place, from an older requester.
+    /// no place, from an older requester. Its requester's priority above normal counts against
+    /// other requesters' tasks while it is the owner's own (#1325), as it is now: its tasks
+    /// waiting for a slot take new turns if that changed.
     pub(super) fn rank_served(&self, id: TaskId, rank: Rank) {
-        self.slots.lock().unwrap().ranks.insert(id, rank);
+        let own = self.owns_peer(&id.0);
+        let reordered = self.slots.lock().unwrap().serve(id, rank, own);
+        if reordered {
+            self.update_slots(|_| {});
+        }
     }
 
     /// Its requester gives task `id`, served here, rank `rank` (#1839): waiting for a slot, it
@@ -538,7 +641,7 @@ impl Inner {
 
     /// Task `id` is no longer served here.
     pub(super) fn forget_rank(&self, id: &TaskId) {
-        self.slots.lock().unwrap().ranks.remove(id);
+        self.slots.lock().unwrap().forget(id);
     }
 
     pub(super) fn update_slots(&self, change: impl FnOnce(&mut Slots)) {
@@ -1171,6 +1274,8 @@ mod tests {
             SecretKey::generate().public(),
         );
         let mut slots = Slots::default();
+        // The owner's own boss: its priority counts against the others' tasks.
+        slots.own.insert(boss);
         slots.set_limits(&ResourceLimits {
             tasks: Some(1),
             ..ResourceLimits::default()
@@ -1238,5 +1343,114 @@ mod tests {
             .filter_map(|(id, task)| task.try_recv().is_ok().then_some(*id))
             .collect();
         assert_eq!(ran, [4]);
+    }
+
+    /// A worker that serves three bosses a folder: `mine` and `laptop`, which its owner marked
+    /// as its own, and carol's, another person's (#1325).
+    async fn worker_of_three_bosses() -> (crate::agent::Bound, [EndpointId; 3]) {
+        let mut worker = local_peer("worker");
+        let bosses = [(); 3].map(|()| SecretKey::generate().public());
+        for (name, id) in ["mine", "laptop", "carol"].into_iter().zip(bosses) {
+            let mut boss = grant(name, id, DATA_SHARE);
+            boss.own = name != "carol";
+            worker.trust.allow(boss);
+        }
+        (Agent::bind(worker).await.unwrap(), bosses)
+    }
+
+    /// The three bosses' tasks waiting on `worker` for a slot, behind two others' that hold
+    /// both, each served at the rank its request gives it: 3, mine's, normal; 4, carol's,
+    /// urgent; 5, the laptop's, urgent; 6, carol's, normal; 7, carol's, high. They wait as long
+    /// as what this returns is kept.
+    fn queue_their_tasks(
+        worker: &Agent,
+        [mine, laptop, carol]: [EndpointId; 3],
+    ) -> Vec<(Place<'_>, oneshot::Receiver<()>)> {
+        let inner = &worker.inner;
+        let others = SecretKey::generate().public();
+        let mut tasks: Vec<_> = (1..=2)
+            .map(|n| inner.queue_task(&others, n, None, None, false).unwrap())
+            .collect();
+        for (boss, task_id, priority) in [
+            (mine, 3, Priority::Normal),
+            (carol, 4, Priority::Urgent),
+            (laptop, 5, Priority::Urgent),
+            (carol, 6, Priority::Normal),
+            (carol, 7, Priority::High),
+        ] {
+            let rank = Rank {
+                priority,
+                place: None,
+            };
+            inner.rank_served((boss, task_id), rank);
+            tasks.push(inner.queue_task(&boss, task_id, None, None, false).unwrap());
+        }
+        tasks
+    }
+
+    /// The tasks waiting on `worker` for a slot, the next first, and `boss`'s as its load says
+    /// them: each with its place and whether it waits as normal among the others' tasks.
+    fn queue_on(worker: &Agent, boss: &EndpointId) -> (Vec<u64>, Vec<(u64, u32, bool)>) {
+        let slots = worker.inner.slots.lock().unwrap();
+        let order = slots.queue.iter().map(|task| task.id.1).collect();
+        let Message::Load { queue, .. } = slots.load_for(boss, true, false) else {
+            panic!("a load report");
+        };
+        let told = queue
+            .iter()
+            .map(|task| (task.task_id, task.place, task.as_normal))
+            .collect();
+        (order, told)
+    }
+
+    /// Issue #1839: a worker lets a boss's priority above normal start its tasks ahead of other
+    /// bosses' only when that boss is its owner's own, by the one rule of #1325. Carol's urgent
+    /// task, from another person's boss, doesn't start before the owner's earlier normal one,
+    /// while the laptop's, from the owner's own, does. Carol's tasks take the turns they hold
+    /// among the others' as normal, her urgent one still first of them, then her high one, and
+    /// her load says which of them wait as normal.
+    #[tokio::test]
+    async fn another_persons_boss_waits_as_normal_among_the_others_tasks() {
+        let ((worker, _events), bosses) = worker_of_three_bosses().await;
+        let [mine, laptop, carol] = bosses;
+        let tasks = queue_their_tasks(&worker, bosses);
+        let (order, told) = queue_on(&worker, &carol);
+        assert_eq!(order, [5, 3, 4, 7, 6]);
+        assert_eq!(told, [(4, 3, true), (7, 4, true), (6, 5, false)]);
+        assert_eq!(queue_on(&worker, &laptop).1, [(5, 1, false)]);
+        assert_eq!(queue_on(&worker, &mine).1, [(3, 2, false)]);
+        drop(tasks);
+        worker.shutdown().await;
+    }
+
+    /// Issue #1839: once its owner honors every boss's priority (`proofkin agent limits
+    /// --honor-priority all`), a running worker starts the tasks waiting for its slots by
+    /// priority, then arrival, whoever's they are: carol's urgent task, another person's, starts
+    /// first, and her load says none of hers waits as normal. Back to the default (`--reset`),
+    /// her tasks wait as normal among the others' again.
+    #[tokio::test]
+    async fn honoring_every_bosss_priority_restores_the_whole_queues_order() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(home.path(), "worker").unwrap();
+        let ((worker, _events), bosses) = worker_of_three_bosses().await;
+        let carol = bosses[2];
+        let tasks = queue_their_tasks(&worker, bosses);
+        let all = profile.update_honor_priority(Some(HonorPriority::All), false);
+        assert_eq!(all.unwrap(), HonorPriority::All);
+        worker.refresh_pause(&profile).unwrap();
+        assert_eq!(
+            queue_on(&worker, &carol),
+            (
+                vec![4, 5, 7, 3, 6],
+                vec![(4, 1, false), (7, 3, false), (6, 5, false)]
+            )
+        );
+
+        let own = profile.update_honor_priority(None, true);
+        assert_eq!(own.unwrap(), HonorPriority::Own);
+        worker.refresh_pause(&profile).unwrap();
+        assert_eq!(queue_on(&worker, &carol).0, [5, 3, 4, 7, 6]);
+        drop(tasks);
+        worker.shutdown().await;
     }
 }

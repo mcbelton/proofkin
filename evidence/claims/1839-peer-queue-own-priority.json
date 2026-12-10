@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "PEER-QUEUE-OWN-PRIORITY-1839",
+      "area": "agents",
+      "claim": "A worker lets a boss's priority above normal start its tasks ahead of other bosses' tasks waiting for its slots only when that boss is its owner's own, by the one rule of #1325 (issue #1839): another person's boss's tasks wait as normal among the others', in the order they came. So another person's urgent task doesn't start before the owner's earlier normal one, while an urgent one from another of the owner's own bosses does. Among that boss's own tasks its priority, then its places, still orders them, urgent first, then high, in the turns they hold. Each boss's load says which of its tasks the worker ranks as normal though they are higher (as_normal); a boss of the owner's own keeps the whole queue's order by priority, then arrival.",
+      "tests": [
+        "lib::agent::slots::another_persons_boss_waits_as_normal_among_the_others_tasks",
+        "lib::agent::slots::a_peers_queue_starts_by_priority_then_arrival"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-HONOR-ALL-1839",
+      "area": "agents",
+      "claim": "A worker's owner can let every boss's priority count against the others' tasks (issue #1839): `proofkin agent limits --honor-priority all` keeps it in the profile; `--honor-priority own`, the default, or `--reset` goes back. A running worker applies it as it reloads its profile: the tasks waiting for its slots take new turns by priority, then arrival, whoever's they are, another person's urgent task first, and no load says a task waits as normal; back to own, another person's tasks wait as normal among the others' again.",
+      "tests": [
+        "lib::agent::slots::honoring_every_bosss_priority_restores_the_whole_queues_order"
+      ]
+    },
+    {
+      "id": "PEER-QUEUE-AS-NORMAL-1839",
+      "area": "agents",
+      "claim": "A boss is told when a worker that isn't its owner's own ranks its task as normal among other bosses' tasks (issue #1839): raised to high, a plan's step queued on a worker that doesn't count the boss as its owner's own goes first among the boss's own tasks there, and the boss's queue for that worker (Agent::queue_at, which GET /api/state gives as peers[].queue) says as_normal for it, and not for the boss's normal step.",
+      "tests": [
+        "agents::raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer"
+      ]
+    },
+    {
+      "id": "UI-PLAN-PRIORITY-AS-NORMAL-1839",
+      "area": "ui",
+      "claim": "A plan step queued at a peer that ranks it as normal among other bosses' tasks, though its priority is higher (its queue entry's as_normal), says so (issue #1839), so the owner of an urgent plan knows why it waits: on its card in Tasks and on its plan's card in the Plans view (\"2nd in line on carols-box, which ranks it as normal among other bosses' tasks\"), and on that peer's card in the Plans view (\"plan 801: fix · 1st in line · urgent, ranked as normal among other bosses' tasks\").",
+      "tests": [
+        "ui::the_page_reads_a_plans_priority_and_where_its_steps_wait_for_room",
+        "ui::the_plans_views_peer_cards_list_their_queue_and_queued_steps_show_their_place_in_line"
+      ]
+    }
+  ]
+}

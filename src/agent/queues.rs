@@ -1,8 +1,10 @@
 //! Where this agent's tasks wait in its peers' queues for a slot (#1839): the rank it gives a
 //! task while it waits there ([`Agent::rank_task`]), and each peer's queue as this agent knows
 //! it ([`Agent::queue_at`]). A peer whose hello says `ranks` starts its queue by rank and its
-//! load says where this agent's tasks are in it; an older peer starts its queue first in,
-//! first out, is never told a rank, and its queue is taken in the order this agent sent them.
+//! load says where this agent's tasks are in it, and which of them it ranks as normal among
+//! other bosses' tasks, this agent not being its owner's own; an older peer starts its queue
+//! first in, first out, is never told a rank, and its queue is taken in the order this agent
+//! sent them.
 
 use iroh::EndpointId;
 use serde::Serialize;
@@ -32,6 +34,10 @@ pub struct QueuePlace {
     /// Its place in line, 1 next: in the peer's whole queue as the peer says it, or, for an
     /// older peer, among this agent's tasks there.
     pub place: u32,
+    /// The peer ranks it as normal among other bosses' tasks, though its priority is higher:
+    /// this agent isn't its owner's own, so that priority orders only this agent's tasks there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub as_normal: bool,
     /// What it is part of here: its run, plan and step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
@@ -86,10 +92,10 @@ impl Agent {
             )
         };
         let pending = self.inner.pending.lock().unwrap();
-        let order: Vec<(u64, u32)> = if ranked {
+        let order: Vec<(u64, u32, bool)> = if ranked {
             reported
                 .iter()
-                .map(|task| (task.task_id, task.place))
+                .map(|task| (task.task_id, task.place, task.as_normal))
                 .collect()
         } else {
             let mut sent: Vec<u64> = pending
@@ -99,11 +105,14 @@ impl Agent {
                 .collect();
             // Task ids go up as tasks are sent.
             sent.sort_unstable();
-            sent.into_iter().zip(1..).collect()
+            sent.into_iter()
+                .zip(1..)
+                .map(|(task_id, place)| (task_id, place, false))
+                .collect()
         };
         let tasks = order
             .into_iter()
-            .filter_map(|(task_id, place)| {
+            .filter_map(|(task_id, place, as_normal)| {
                 let task = pending.get(&task_id).filter(|task| task.peer == *peer)?;
                 let Some(Message::TaskRequest { origin, rank, .. }) = &task.request else {
                     return None;
@@ -111,6 +120,7 @@ impl Agent {
                 Some(QueuePlace {
                     task_id,
                     place,
+                    as_normal,
                     origin: origin.clone(),
                     rank: *rank,
                 })

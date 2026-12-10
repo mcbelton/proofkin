@@ -67,7 +67,9 @@ function stepQueueEntry(t, peers) {
  * or the peer }), else queued at a peer for a slot, as that peer's `queue` in `peers` says ({ where:
  * "peer", place, of: its name, peer: its id, ranked: whether it starts its queue by rank, else
  * first in, first out, where `place` counts only this agent's tasks }); each with the priority it
- * waits at and whether that is above its plan's (`raised`: it waited past the limit). */
+ * waits at, whether that is above its plan's (`raised`: it waited past the limit), and whether the
+ * peer ranks it as normal among other bosses' tasks though it is higher (`asNormal`: this agent
+ * isn't the peer's owner's own). */
 function stepInLine(t, peers) {
   if (t.plan == null || t.step == null) return null;
   if (t.status !== "waiting" && !(t.status === "running" && t.progress?.phase === "queued")) return null;
@@ -75,7 +77,7 @@ function stepInLine(t, peers) {
   if (line && Number.isFinite(line.place)) {
     return {
       where: "line", place: line.place, of: String(line.of ?? ""), peer: null, ranked: true,
-      priority: planPriorityLevel(line.priority).value, raised: Boolean(line.raised),
+      priority: planPriorityLevel(line.priority).value, raised: Boolean(line.raised), asNormal: false,
     };
   }
   const queued = stepQueueEntry(t, peers);
@@ -85,16 +87,23 @@ function stepInLine(t, peers) {
     where: "peer", place: queued.entry.place, of: String(queued.peer.name ?? ""), peer: queued.peer.id ?? null,
     ranked: Boolean(queued.peer.queue.ranked), priority,
     raised: planPriorityRank(priority) > planPriorityRank(t.plan_run?.priority),
+    asNormal: Boolean(queued.entry.as_normal),
   };
 }
 
+/** What a peer says of a task of this agent's whose priority it ranks as normal among other
+ * bosses' tasks, this agent not being its owner's own (#1839). */
+const PEER_AS_NORMAL = "normal among other bosses' tasks";
+
 /** What a step's card says of its place (stepInLine's `spot`): "2nd in line for #devs", "2nd in
- * line on belton-devbox", or on an older peer, which starts its queue first in, first out and
- * says nothing of other bosses' tasks, "2nd of your steps in line on old-peer". */
+ * line on belton-devbox" (", which ranks it as normal among other bosses' tasks" when it does), or
+ * on an older peer, which starts its queue first in, first out and says nothing of other bosses'
+ * tasks, "2nd of your steps in line on old-peer". */
 function stepInLineText(spot) {
   const place = lineOrdinal(spot.place);
   if (spot.where === "line") return `${place} in line for ${spot.of}`;
-  return spot.ranked ? `${place} in line on ${spot.of}` : `${place} of your steps in line on ${spot.of}`;
+  if (!spot.ranked) return `${place} of your steps in line on ${spot.of}`;
+  return `${place} in line on ${spot.of}${spot.asNormal ? `, which ranks it as ${PEER_AS_NORMAL}` : ""}`;
 }
 
 /** What a step's card says once it moved up a priority for waiting past the limit (stepInLine's

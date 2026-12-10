@@ -15723,7 +15723,9 @@ async fn a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slo
 /// Issue #1839: plans 1 and 2, both normal, each send a step to the worker while both its slots
 /// are busy, plan 1's first: it waits first in the worker's queue. Raising plan 2's priority
 /// tells the worker, which puts plan 2's step first: the boss sees it first in the worker's
-/// queue, and once a slot frees up it starts, while plan 1's waits on, first in line now.
+/// queue, and once a slot frees up it starts, while plan 1's waits on, first in line now. The
+/// worker's owner doesn't count the boss as its own: it says it ranks plan 2's step as normal
+/// among other bosses' tasks, while among the boss's own the step still goes first.
 #[tokio::test]
 async fn raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer() {
     use proofkin::plan::{Line, Order, Priority, RunOrder};
@@ -15759,7 +15761,12 @@ async fn raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer() 
             .iter()
             .map(|task| {
                 let step = task.origin.as_ref().and_then(|o| o.step.clone());
-                (step.unwrap(), task.place, task.rank.priority)
+                (
+                    step.unwrap(),
+                    task.place,
+                    task.rank.priority,
+                    task.as_normal,
+                )
             })
             .collect::<Vec<_>>()
     };
@@ -15768,21 +15775,21 @@ async fn raising_a_waiting_plans_priority_reorders_its_tasks_queued_on_a_peer() 
     wait_until(|| waiting().len() == 1).await;
     let (two, second) = start(2, "edit @worker hang");
     let normal = [
-        ("fix".to_owned(), 1, Priority::Normal),
-        ("edit".to_owned(), 2, Priority::Normal),
+        ("fix".to_owned(), 1, Priority::Normal, false),
+        ("edit".to_owned(), 2, Priority::Normal, false),
     ];
     wait_until(|| waiting() == normal).await;
 
     assert_eq!(two.set_priority(Priority::High), Some(Priority::Normal));
     let raised = [
-        ("edit".to_owned(), 1, Priority::High),
-        ("fix".to_owned(), 2, Priority::Normal),
+        ("edit".to_owned(), 1, Priority::High, true),
+        ("fix".to_owned(), 2, Priority::Normal, false),
     ];
     wait_until(|| waiting() == raised).await;
 
     // A slot frees up: plan 2's step starts, and plan 1's waits on, first in line now.
     drop(busy.pop());
-    let left = [("fix".to_owned(), 1, Priority::Normal)];
+    let left = [("fix".to_owned(), 1, Priority::Normal, false)];
     wait_until(|| waiting() == left).await;
     assert!(
         boss.peers()[0]

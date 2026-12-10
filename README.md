@@ -770,6 +770,13 @@ puts them back to their defaults with the rest. They are the owner's alone: no b
 them, and **This agent > Limits** doesn't show them. The agent's housekeeping applies them
 from its next pass ([Housekeeping](docs/housekeeping.md#the-four-limits)).
 
+**Whose priority jumps its queue.** `--honor-priority own` (the default) lets only your own
+bosses' plan priority above normal start their tasks ahead of other bosses' tasks waiting
+for the agent's slots; another person's boss's tasks wait there as normal among the others'
+([plan priority](#plan-priority)). `--honor-priority all` lets every boss's count. It is
+yours alone too: no boss changes it, and `--reset` puts it back to `own`. A running agent
+gives the tasks waiting their new turns within a second.
+
 <a id="limit-ranges"></a>**What a controlling boss may change.** The machine's owner owns its capacity. From
 another agent, `proofkin peers limits worker --disk-floor 20GiB --profile boss` asks a
 connected peer that grants it control of its limits (`proofkin peers control boss on`, on
@@ -1622,8 +1629,9 @@ work, remove the boss from the worker's allowlist.
 
 One rule says whether a peer is **your own** or another person's (#1325). Linked
 repositories' folders, MCP servers, Microsoft 365 content, automatic approvals, the plans
-your model writes and the [sharing scopes](docs/knowledge-sharing.md) of your knowledge all
-follow it. A peer is your own when:
+your model writes, whose plans' priority jumps your agent's queue ([plan
+priority](#plan-priority)) and the [sharing scopes](docs/knowledge-sharing.md) of your
+knowledge all follow it. A peer is your own when:
 
 - it is one of your digital workers, or, on a digital worker, the agent it works for;
 - you marked it as yours: `proofkin peers own <peer> on --profile P`, `peers allow ... --own`,
@@ -2654,6 +2662,16 @@ hand, then first come, first served:
   once and gives it its new turn. A peer on an older release keeps its queue first in,
   first out. A squad step queued at a member still moves to another member that can start
   it now ([above](#squads-and-plans)), in its turn in the boss's line.
+- **Only the peer's owner's own bosses jump its queue.** A priority above normal starts a
+  boss's tasks ahead of other bosses' only when that boss is [the peer's owner's
+  own](#your-own-peers). Another person's boss's tasks wait as normal among the others', in
+  the order they came, however urgent their plans: its priority only orders its own tasks
+  there, an urgent one in the first of the turns they hold. So another person's urgent plan
+  can't hold back the peer's owner's work, nor another boss's that waited longer. Its card
+  says so (*3rd in line on carols-box, which ranks it as normal among other bosses' tasks*).
+  The peer's owner can let every boss's priority count, with `proofkin agent limits
+  --honor-priority all --profile worker` (`--honor-priority own`, the default, or `--reset`,
+  goes back); no boss can change it.
 - **Plans waiting on overlapping work.** Where the [plan
   conventions](#drafting-a-plan-with-a-model) say `wait: overlapping`, plans that reach
   their start at once and change the same files start by priority, then the order you set
@@ -2678,9 +2696,11 @@ becomes.
   you*). A team run this agent leads for a peer has no **Priority**.
 - **A waiting step's place** shows on its card in **Tasks**: *2nd in line for #devboxes*
   while it waits at the boss, *2nd in line on belton-devbox* in that peer's queue (other
-  bosses' tasks counted), or *2nd of your steps in line on w1* on a peer on an older
-  release. The Plans view lists it on its plan's card (*fix: 2nd in line on
-  belton-devbox*), and each peer's card lists your tasks in its queue, next first.
+  bosses' tasks counted; *2nd in line on carols-box, which ranks it as normal among other
+  bosses' tasks* on another person's peer, [above](#plan-priority)), or *2nd of your steps in
+  line on w1* on a peer on an older release. The Plans view lists it on its plan's card
+  (*fix: 2nd in line on belton-devbox*), and each peer's card lists your tasks in its queue,
+  next first.
 - **A step that waits long moves up.** A step that has waited for room past the limit (two
   hours unless you set another, below), at the boss or queued at its peer, moves up one
   priority, once: low to normal, normal to high, high to urgent. It waits at that priority
@@ -2724,7 +2744,8 @@ becomes.
   waiting long moved it up). Each peer (`peers`) has `queue`, your tasks waiting there for a
   slot: whether it starts its queue by priority (`ranked`), how many tasks wait there in all
   (`queued`), and yours, next first (`tasks`, each with its `task_id`, `place`, `origin` and
-  `rank`).
+  `rank`, and `as_normal` when the peer ranks it as normal among other bosses' tasks, though
+  its priority is higher).
 
 <a id="plan-move"></a>
 
@@ -3618,9 +3639,11 @@ nothing.
   ("plan 752: impl"), its free slots ("2 of 4 slots free · 1 queued"), whether it is
   paused, and your tasks in its queue, next first, each with its place and its priority
   unless normal ("plan 801: fix · 1st in line · urgent", or "task #42" for a task that
-  isn't a plan's step). The card of a peer on an older release says it starts its queue first
-  in, first out ("Its queue: first in, first out (an older release)"), its places counting
-  only your tasks ("1st of yours").
+  isn't a plan's step), and when the peer ranks it as normal among other bosses' tasks, that
+  too ("plan 801: fix · 3rd in line · urgent, ranked as normal among other bosses' tasks",
+  [plan priority](#plan-priority)). The card of a peer on an older release says it starts its
+  queue first in, first out ("Its queue: first in, first out (an older release)"), its places
+  counting only your tasks ("1st of yours").
 - Hovering or focusing a card lights up its arrows, the cards at their other ends and the
   peers its steps run on (for a peer, the plans it runs steps of), and dims the rest. A legend
   says what the arrows, icons and colors mean.
@@ -3760,7 +3783,8 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 - **Queued**: "waiting for a free slot on worker (2 tasks ahead)". A serving agent runs 2
   tasks at a time and queues up to 10 more, unless its owner set others (`proofkin agent
   limits --tasks N --queue N`). It starts the tasks it queued by their plans'
-  [priority](#plan-priority), then in the order they came; an agent on an older release
+  [priority](#plan-priority), then in the order they came, another person's boss's tasks
+  as normal among the others' unless its owner says otherwise; an agent on an older release
   starts them first in, first out.
   A plan step pinned to a peer whose queue is full doesn't fail: it waits at the boss
   ("waiting: worker's queue is full, 10 of 10") and goes when the queue has room. A squad

@@ -72,17 +72,19 @@ const inLine = (place, priority, raised = false) => ({
   card: { line: { place, of: "#devs", priority, ...(raised ? { raised: true } : {}) } },
 });
 /// Peer `name`'s queue: whether it starts it by rank, and this agent's tasks there (`entries`:
-/// [place, plan, step, priority]).
+/// [place, plan, step, priority, whether it ranks it as normal among other bosses' tasks]).
 const peer = (id, name, ranked, entries) => ({
   id, name, capabilities: ["copilot"], queue: {
     peer: name, ranked, queued: entries.length,
-    tasks: entries.map(([place, plan, s, priority], i) => ({
+    tasks: entries.map(([place, plan, s, priority, asNormal], i) => ({
       task_id: 100 + i, place, origin: { run: `r${plan}`, plan, step: s }, rank: priority ? { priority, place } : { place },
+      ...(asNormal ? { as_normal: true } : {}),
     })),
   },
 });
 const peers = () => [
   peer("p1", "belton-devbox", true, [[1, 30, "fix", "urgent"], [2, 31, "perf", "urgent"], [3, 32, "docs"]]),
+  peer("p2", "carols-box", true, [[2, 36, "lent", "urgent", true]]),
   peer("p5", "old-peer", false, [[1, 33, "old"]]),
 ];
 
@@ -101,16 +103,20 @@ function helperCases() {
   // Where a step waits for room: in the boss's line, as its card's `line` says it ...
   const spot = (t) => call("stepInLine", t, peers());
   assert.deepEqual(spot(step(1, 20, "check", "waiting", null, inLine(1, "high", true))),
-    { where: "line", place: 1, of: "#devs", peer: null, ranked: true, priority: "high", raised: true });
+    { where: "line", place: 1, of: "#devs", peer: null, ranked: true, priority: "high", raised: true, asNormal: false });
   // ... or queued at a peer, as that peer's queue says, at the priority it was told: above its
   // plan's once it waited past the limit.
   assert.deepEqual(spot(step(2, 32, "docs", "running", null, atPeer("belton-devbox"))),
-    { where: "peer", place: 3, of: "belton-devbox", peer: "p1", ranked: true, priority: "normal", raised: false });
+    { where: "peer", place: 3, of: "belton-devbox", peer: "p1", ranked: true, priority: "normal", raised: false, asNormal: false });
   assert.equal(spot(step(3, 31, "perf", "running", "high", atPeer("belton-devbox"))).raised, true, "urgent over its plan's high");
   assert.equal(spot(step(4, 30, "fix", "running", "urgent", atPeer("belton-devbox"))).raised, false);
+  // A peer whose owner doesn't count this agent's priority against other bosses' tasks ranks it as
+  // normal among them, and says so.
+  assert.deepEqual(spot(step(10, 36, "lent", "running", "urgent", atPeer("carols-box"))),
+    { where: "peer", place: 2, of: "carols-box", peer: "p2", ranked: true, priority: "urgent", raised: false, asNormal: true });
   // On an older peer, which starts its queue first in, first out.
   assert.deepEqual(spot(step(5, 33, "old", "running", null, atPeer("old-peer"))),
-    { where: "peer", place: 1, of: "old-peer", peer: "p5", ranked: false, priority: "normal", raised: false });
+    { where: "peer", place: 1, of: "old-peer", peer: "p5", ranked: false, priority: "normal", raised: false, asNormal: false });
   // None for a step that runs, ended, or isn't a plan's, nor one no line or queue has.
   const running = step(6, 32, "docs", "running", null, { progress: { phase: "running", text: "the model is working" } });
   assert.deepEqual([running, step(7, 32, "docs", "done"), { ...step(8, 32, "docs", "waiting"), plan: null }, step(9, 40, "x", "waiting")].map(spot),
@@ -120,6 +126,8 @@ function helperCases() {
   assert.deepEqual(text(spot(step(1, 20, "check", "waiting", null, inLine(2, "high", true)))),
     ["2nd in line for #devs", "moved up to high for waiting long"]);
   assert.deepEqual(text(spot(step(2, 32, "docs", "running", null, atPeer("belton-devbox")))), ["3rd in line on belton-devbox", null]);
+  assert.deepEqual(text(spot(step(10, 36, "lent", "running", "urgent", atPeer("carols-box")))),
+    ["2nd in line on carols-box, which ranks it as normal among other bosses' tasks", null]);
   assert.deepEqual(text(spot(step(5, 33, "old", "running", null, atPeer("old-peer")))), ["1st of your steps in line on old-peer", null]);
 }
 
