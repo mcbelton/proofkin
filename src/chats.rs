@@ -16,7 +16,8 @@
 //! of a conversation goes to a model or a peer: a question asked in it goes on its own, and
 //! only a Work IQ responder gets its own earlier turns as context (see
 //! [`Conversation::workiq_turns`]), as before they were kept. One that holds Microsoft 365
-//! content is marked so ([`Conversation::m365`]).
+//! content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365 its answers
+//! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]).
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
+use crate::chat_actions::{Action, MAX_KEPT, Status};
 use crate::develop::{check_title, cut, snippet, title_of};
 use crate::images::{ImageRef, ImageStore, NewImage};
 use crate::profile::{Profile, WorkIqAccount};
@@ -97,6 +99,10 @@ pub struct Conversation {
     /// When the owner last brought it back (restored or undeleted it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_ms: Option<u64>,
+    /// The next steps in Microsoft 365 its answers offer (#1745, see [`crate::chat_actions`]),
+    /// oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 /// Who gave a conversation its title.
@@ -378,6 +384,7 @@ impl Conversation {
             archived_ms: None,
             deleted_ms: None,
             restored_ms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -569,6 +576,38 @@ impl Conversation {
         let since = self.archived_ms.map_or(active, |at| at.min(active));
         let since = since.max(self.restored_ms.unwrap_or_default());
         Some(since.saturating_add(u64::from(days) * DAY_MS))
+    }
+
+    /// The owner's question asked as task `task`, and the answer it got, when it got one.
+    pub fn turn(&self, task: u64) -> Option<(&Message, &Message)> {
+        let (at, answer) =
+            self.messages.iter().enumerate().rev().find(|(_, m)| {
+                m.role == Role::Answer && m.ended.is_none() && m.task == Some(task)
+            })?;
+        let (_, question) = self.question_before(at, task)?;
+        Some((question, answer))
+    }
+
+    /// Adds `actions`, the next steps an answer offers; past [`MAX_KEPT`], the oldest that
+    /// aren't being made go.
+    pub fn add_actions(&mut self, actions: Vec<Action>) {
+        self.actions.extend(actions);
+        while self.actions.len() > MAX_KEPT {
+            let Some(oldest) = self.actions.iter().position(|a| a.state != Status::Making) else {
+                break;
+            };
+            self.actions.remove(oldest);
+        }
+    }
+
+    /// Whether `action` can still be made here: the conversation is at hand, and wasn't
+    /// archived or deleted since the action was proposed (then brought back).
+    pub fn still_offers(&self, action: &Action) -> bool {
+        self.archived_ms.is_none()
+            && self.deleted_ms.is_none()
+            && self
+                .restored_ms
+                .is_none_or(|restored| restored < action.proposed_ms)
     }
 }
 
@@ -804,6 +843,28 @@ impl Conversations {
     pub fn answered(&self, id: &str, message: Message) -> Result<Option<(Conversation, bool)>> {
         self.shelves
             .update_any(id, |conversation| Ok(conversation.answered(message)))
+    }
+
+    /// Changes conversation `id`, only at hand, with `change` under the folder's lock, and
+    /// saves it unless `change` fails. Returns it and what `change` returned; none if there is
+    /// no such conversation at hand. Its actions change so (see [`crate::chat_actions`]): an
+    /// archived or deleted conversation's can't be made.
+    pub fn update_at_hand<V>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> Result<V>,
+    ) -> Result<Option<(Conversation, V)>> {
+        self.shelves.update(id, change)
+    }
+
+    /// As [`Conversations::update_at_hand`], for one at hand or archived: how an action that
+    /// was being made ended is kept, wherever its conversation went meanwhile.
+    pub fn update_kept<V>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation) -> Result<V>,
+    ) -> Result<Option<(Conversation, V)>> {
+        self.shelves.update_any(id, change)
     }
 
     /// Keeps a private `message` to `members` (their keys, sorted, this agent's among them)

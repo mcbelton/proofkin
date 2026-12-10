@@ -7,6 +7,8 @@
 //!
 //! What an ask and a private message keep in their conversation, and how an ask's answer is
 //! kept once it comes, is here too (see [`keep_question`], [`keep_private`] and [`follow`]).
+//! An answer kept from a responder on the owner's own agent then gets the next steps it points
+//! to in Microsoft 365 proposed (see [`super::chat_actions`]).
 //! The page is told a conversation changed by its id alone, never what it says. A deleted
 //! conversation is removed from the disk when its undo time ends, and the retention runs
 //! hourly, whether the page is opened again or not (see [`watch`]).
@@ -40,6 +42,8 @@ pub(super) struct Chats {
     asking: Mutex<HashMap<u64, Asking>>,
     /// Told when a conversation is deleted or the retention changes.
     changed: Arc<Notify>,
+    /// The next steps being proposed and the actions being made (see [`super::chat_actions`]).
+    pub(super) actions: super::chat_actions::Busy,
 }
 
 /// An ask whose answer is coming: its conversation, and the responder asked.
@@ -55,12 +59,16 @@ impl Chats {
         self.asking.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The conversations an answer is coming in: they aren't archived.
+    /// The conversations an answer is coming in, or an action is being made in: they aren't
+    /// archived.
     fn answering(&self) -> HashSet<String> {
-        self.asking()
+        let mut busy: HashSet<String> = self
+            .asking()
             .values()
             .map(|asking| asking.conversation.clone())
-            .collect()
+            .collect();
+        busy.extend(self.actions.making_in());
+        busy
     }
 }
 
@@ -80,7 +88,7 @@ fn not_found() -> ApiError {
 }
 
 /// Tells the owner's pages that conversation `id` changed: its id alone.
-fn told(s: &Shared, id: &str) {
+pub(super) fn told(s: &Shared, id: &str) {
     s.send(json!({ "type": "chats", "conversation": id }));
 }
 
@@ -253,7 +261,7 @@ fn follow(s: &AppState, conversation: &str, task: u64, target: &str, m365: bool)
 }
 
 /// Keeps how ask `task` ended, as its task `view` says, in its conversation (see [`ending`]).
-fn keep_ending(s: &Shared, task: u64, view: &TaskView) {
+fn keep_ending(s: &AppState, task: u64, view: &TaskView) {
     let Some((conversation, target, m365)) = s
         .chats
         .asking()
@@ -299,7 +307,7 @@ fn ending(target: &str, task: u64, view: &TaskView, m365: bool, at: u64) -> Mess
 /// task still runs, is left to its ask. Each ending is kept as of when its task ended, else
 /// as of the conversation's last activity: the agent starting again isn't activity, so it
 /// moves no conversation up the list nor puts off its retention.
-fn settle(s: &Shared) {
+fn settle(s: &AppState) {
     let store = Conversations::of(&s.info.profile);
     let kept = store.list().and_then(|mut all| {
         all.extend(store.archived()?);
@@ -348,10 +356,17 @@ fn settle(s: &Shared) {
 }
 
 /// Keeps `message`, how a question ended, in conversation `id`, unless it is kept already;
-/// the feed says when it can't be, never what it says.
-pub(super) fn keep_answer(s: &Shared, id: &str, message: Message) {
+/// the feed says when it can't be, never what it says. An answer newly kept from a responder
+/// on the owner's own agent then gets its next steps proposed (see [`super::chat_actions`]).
+pub(super) fn keep_answer(s: &AppState, id: &str, message: Message) {
+    let proposes = super::chat_actions::proposes(&message);
     match Conversations::of(&s.info.profile).answered(id, message) {
-        Ok(Some((_, true))) => told(s, id),
+        Ok(Some((_, true))) => {
+            told(s, id);
+            if let Some(task) = proposes {
+                super::chat_actions::propose_after(s, id, task);
+            }
+        }
         Ok(_) => {}
         Err(e) => s.system(
             "warn",
@@ -401,12 +416,16 @@ fn listed(conversation: &Conversation, answering: &HashSet<String>) -> Value {
 }
 
 /// A conversation with all its messages, as the page shows it: when it was last active,
-/// whether an answer is coming in it, and the images sent with its questions, each with the
-/// link that serves it.
+/// whether an answer is coming in it, the images sent with its questions, each with the
+/// link that serves it, the next steps its answers offer (`actions`, see
+/// [`super::chat_actions`]) and the answers (by their tasks) whose next steps are being proposed
+/// (`proposing`).
 fn view(s: &Shared, conversation: &Conversation) -> Value {
     let mut view = serde_json::to_value(conversation).unwrap_or_else(|_| json!({}));
     view["last_activity_ms"] = json!(conversation.last_activity_ms());
     view["answering"] = json!(s.chats.answering().contains(&conversation.id));
+    view["actions"] = super::chat_actions::shown(s, conversation);
+    view["proposing"] = json!(s.chats.actions.proposing_in(&conversation.id));
     if let Some(messages) = view["messages"].as_array_mut() {
         for (at, (message, kept)) in messages.iter_mut().zip(&conversation.messages).enumerate() {
             if !kept.images.is_empty() {
@@ -747,13 +766,15 @@ fn forget(s: &Shared, id: &str) {
 /// agent starts, then when the first deleted one's undo time ends, hourly while a retention
 /// is set, and after each deletion or change of the retention, until the agent stops. When
 /// the agent starts, it first keeps how the questions it stopped before answering ended (see
-/// [`settle`]).
+/// [`settle`]), and how the actions it was making from Chat did (see
+/// [`super::chat_actions::settle`]).
 pub(super) fn watch(s: &AppState) {
     let shared = Arc::downgrade(s);
     let (changed, agent) = (s.chats.changed.clone(), s.agent.clone());
     tokio::spawn(async move {
         if let Some(s) = shared.upgrade() {
             settle(&s);
+            super::chat_actions::settle(&s);
         }
         loop {
             let Some(s) = shared.upgrade() else { return };

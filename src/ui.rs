@@ -43,6 +43,7 @@ use crate::workiq::notice::Notifier;
 
 mod capacity;
 mod chat;
+mod chat_actions;
 mod chats;
 mod checks;
 mod connect;
@@ -182,6 +183,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
+    include_str!("../ui/app/22-chat-actions.js"),
     include_str!("../ui/app/25-first-steps.js"),
     include_str!("../ui/app/30-squads.js"),
     include_str!("../ui/app/35-plan-settings.js"),
@@ -1897,6 +1899,20 @@ async fn start_inner(
         .route(
             "/api/chat/conversations/{id}/messages/{message}/images/{at}",
             get(chats::image),
+        )
+        // The next steps an answer offers in Microsoft 365 (#1745): the owner's to edit, sign
+        // off and make once.
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}",
+            post(chat_actions::edit),
+        )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/make",
+            post(chat_actions::make),
+        )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/dismiss",
+            post(chat_actions::dismiss),
         )
         .route("/api/chat/archive", get(chats::list_archived))
         .route("/api/chat/search", get(chats::search))

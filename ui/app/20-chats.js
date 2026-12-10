@@ -324,11 +324,12 @@ function askAnswerNode(task) {
 }
 
 /** Draws the Ask conversation's turns where it was read: at its end, or where it was scrolled
- * to, the control that had the focus focused again. */
+ * to, the control that had the focus focused again (a field with its caret where it was). */
 function renderAskConversation() {
   const log = $("#ask-feed");
   const active = document.activeElement;
   const focused = active && log.contains(active) ? active.id : "";
+  const caret = focused ? chatCaret(active) : null;
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const top = log.scrollTop;
   log.replaceChildren(...chat.thread.turns.map((turn) => askTurnNode(turn)));
@@ -337,7 +338,9 @@ function renderAskConversation() {
       : "Ask a question to start a new conversation. It is kept with its answers, in the list of conversations." }));
   }
   log.scrollTop = atEnd || !top ? log.scrollHeight : top;
-  if (focused) document.getElementById(focused)?.focus();
+  const again = focused ? document.getElementById(focused) : null;
+  again?.focus();
+  if (again && caret) again.setSelectionRange?.(...caret);
 }
 
 /** The Ask conversation's question still waiting for Microsoft 365, if any. */
@@ -346,8 +349,9 @@ function pendingWorkiqTurn() {
 }
 
 /** One turn: the question, then while its responder answers what it is doing and Stop, then
- * the answer, or why there is none (with Try again for Microsoft 365). `announce` reads out an
- * ending that just happened. */
+ * the answer with the next steps in Microsoft 365 it points to (ui/app/22-chat-actions.js), or
+ * why there is none (with Try again for Microsoft 365). `announce` reads out an ending that just
+ * happened. */
 function askTurnNode(turn, announce = false) {
   const { task, name } = turn;
   const node = el("article", { class: "ask-turn" },
@@ -377,6 +381,8 @@ function askTurnNode(turn, announce = false) {
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
+    const steps = chatActionsNode(turn);
+    if (steps) node.append(steps);
   } else if (task.status === "unanswered") {
     node.append(el("p", { class: "muted", text: "No answer was kept for this question." }));
   } else {
@@ -1754,6 +1760,7 @@ function forgetChatList() {
     conversations: [], kept: null, shelf: null, found: null, undo: null, renaming: null, listError: "",
   });
   chat.privateShown = null;
+  forgetChatActions();
   $("#chat-conversations").replaceChildren();
   $("#chat-shelf-list").replaceChildren();
   $("#chat-undo").replaceChildren();

@@ -17,6 +17,7 @@ pub mod boundary;
 pub mod capacity;
 mod cargo_deps;
 pub mod changed_tests;
+pub mod chat_actions;
 mod chat_context;
 pub mod chats;
 mod check_cost;

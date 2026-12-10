@@ -544,6 +544,62 @@ textarea { resize: vertical; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 .ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
+/* The next steps in Microsoft 365 under an answer (#1745, ui/app/22-chat-actions.js): a card each,
+   its kind and state on top, what it acts on and does, exactly its change on an inset, then its
+   buttons, the one that signs the change off on the right. Its state shows in words, and in the
+   color of its edge. */
+.chat-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.chat-actions > p { margin: 0; }
+.chat-actions-h { margin: 0; font-size: 13px; font-weight: 600; }
+.chat-action-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.chat-action {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border); border-inline-start: 4px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.chat-action[data-state="making"] { border-inline-start-color: var(--accent); }
+.chat-action[data-state="done"] { border-inline-start-color: var(--success); }
+.chat-action:is([data-state="refused"], [data-state="failed"]) { border-inline-start-color: var(--danger); }
+.chat-action:is([data-state="unavailable"], [data-state="gone"], [data-state="changed"], [data-state="uncertain"]) { border-inline-start-color: var(--warn); }
+.chat-action p { margin: 0; }
+.chat-action-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.chat-action-top h4 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.chat-action-top .status, .chat-action-top .badge { flex: none; white-space: nowrap; }
+.chat-action .status.warn { background: var(--warn-soft); color: var(--warn); }
+.chat-action-target { font-size: 12.5px; color: var(--muted); }
+.chat-action-change {
+  margin: 0; padding: 8px 10px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px;
+  background: var(--surface-2); border-radius: var(--radius-sm); font-size: 13px;
+}
+.chat-action-change dt { color: var(--muted); }
+.chat-action-change dd { margin: 0; min-width: 0; }
+.chat-action-lines { white-space: pre-wrap; }
+.chat-action-people { display: flex; flex-wrap: wrap; gap: 4px; }
+.chat-action-person { padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+.chat-action-person.flagged { border: 1px dashed var(--warn); background: var(--warn-soft); }
+.chat-action-flag {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px;
+  background: var(--warn-soft); border-radius: var(--radius-sm);
+}
+.chat-action-flag > p { flex: 1 1 16rem; min-width: 0; }
+.chat-action-flag-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-action-fix { font-size: 12.5px; }
+.chat-action-said a { color: var(--accent); font-weight: 600; }
+.chat-action :is(.chat-action-said, .chat-action-fix, .form-error) code { padding: 1px 5px; border-radius: 4px; background: var(--surface-2); color: var(--text); }
+.chat-action-exact summary { width: max-content; max-width: 100%; padding: 3px 0; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.chat-action-exact pre {
+  margin: 4px 0 0; padding: 8px 10px; max-height: 16rem; overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-2); border-radius: var(--radius-sm);
+}
+.chat-action-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-action-buttons > .btn.small { align-self: center; }
+.chat-action-make { margin-inline-start: auto; }
+.chat-action .form-error:empty { display: none; }
+.chat-action-form { display: flex; flex-direction: column; gap: 10px; }
+.chat-action-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.chat-action-field label { font-size: 13px; font-weight: 600; }
+.chat-action-field :is(input, textarea) { width: 100%; }
+.chat-action-form-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .chat-options > label { font-size: 13px; font-weight: 600; }
 .chat-options > select { max-width: 100%; text-overflow: ellipsis; }
 .chat-options fieldset {

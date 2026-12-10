@@ -1,0 +1,751 @@
+//! The next steps a chat answer offers in Microsoft 365 (#1745, see [`crate::chat_actions`]),
+//! on the owner's web UI. Once an answer from a responder on the owner's own agent (this
+//! agent's model, Microsoft 365 Copilot or a Work IQ agent) is kept in its conversation, this
+//! agent's model proposes them in the background ([`propose_after`]), with Work IQ signed in;
+//! they are kept in the conversation, each with the item it acts on (a meeting, an event, or
+//! the mail a reply answers) as Work IQ's `fetch` reads it, and
+//! `GET /api/chat/conversations/{id}` shows them ([`shown`]). Like every route of the owner's
+//! conversations, these answer only the owner's own session, and the page is told a
+//! conversation changed by its id alone:
+//!
+//! - `POST /api/chat/conversations/{id}/actions/{action}` edits a draft: `subject`, `text`,
+//!   and the recipients `to`, `cc` and `bcc` (a mail's) or `attendees` (an event's), each
+//!   given replacing what the draft has. Its digest changes with it.
+//! - `POST /api/chat/conversations/{id}/actions/{action}/make` with `{"digest": ...}`: the
+//!   card's button. It signs off exactly the change whose digest the card showed, and makes
+//!   it once through Work IQ's change tools, only when it can be made; it answers how it
+//!   ended. A draft that changed since (409), one made or being made already (409), or one
+//!   that can't be made now (400, with what is missing) sends nothing.
+//! - `POST /api/chat/conversations/{id}/actions/{action}/dismiss`: the owner doesn't want it.
+//!
+//! An archived or deleted conversation's actions, and those proposed before it was brought
+//! back, can't be made any more. Each change made writes an audit line without its words; it,
+//! and the read of the items, count against the Work IQ budget (purpose `chat-action`). An
+//! action being made when the agent stops is never sent again: when the agent starts, it is
+//! kept as of unknown outcome ([`settle`]).
+
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::Context;
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{ApiError, AppState, Shared, bad_request, internal, now_ms};
+use crate::audit::{AuditLog, ChatActionOutcome, ChatActionRecord};
+use crate::chat_actions::{
+    self, Action, Availability, CHANGED, Clicked, Edit, Ended, Grounds, Kind, Missing, SignedOff,
+    Status,
+};
+use crate::chats::{self, Conversation, Conversations, Message, Role, With};
+use crate::llm::{Access, LlmTask, Provider, TaskContext};
+use crate::workiq::audit::{CallContext, Purpose};
+use crate::workiq::client::Client;
+use crate::workiq::context::client_for_profile;
+use crate::workiq::gateway::{Approval, ChangeApprover};
+
+/// How long this agent's model may take to propose an answer's next steps.
+const PROPOSE_WAIT: Duration = Duration::from_secs(300);
+/// How long Work IQ may take to read the items the proposed steps act on.
+const READ_WAIT: Duration = Duration::from_secs(60);
+/// How an action that was being made when the agent stopped ended, as far as is known.
+const STOPPED_WHILE_MAKING: &str = "Outcome unknown: the agent stopped while Work IQ was making \
+                                    it. Check in Microsoft 365 whether it was made before trying \
+                                    again";
+const ARCHIVED: &str = "this conversation is archived, so its actions can't be made any more: \
+                        copy them or open their items instead";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now() -> u64 {
+    u64::try_from(now_ms()).unwrap_or(u64::MAX)
+}
+
+type Holding<K> = Arc<Mutex<HashMap<String, HashSet<K>>>>;
+
+/// Holds `key` in its conversation's set until dropped.
+struct Held<K: Eq + Hash> {
+    holding: Holding<K>,
+    conversation: String,
+    key: K,
+}
+
+impl<K: Eq + Hash + Clone> Held<K> {
+    fn new(holding: &Holding<K>, conversation: &str, key: K) -> Self {
+        lock(holding)
+            .entry(conversation.to_owned())
+            .or_default()
+            .insert(key.clone());
+        Self {
+            holding: holding.clone(),
+            conversation: conversation.to_owned(),
+            key,
+        }
+    }
+}
+
+impl<K: Eq + Hash> Drop for Held<K> {
+    fn drop(&mut self) {
+        let mut holding = lock(&self.holding);
+        if let Some(keys) = holding.get_mut(&self.conversation) {
+            keys.remove(&self.key);
+            if keys.is_empty() {
+                holding.remove(&self.conversation);
+            }
+        }
+    }
+}
+
+/// The answers whose next steps this agent's model proposes now, and the actions being made
+/// now, by conversation.
+#[derive(Default)]
+pub(super) struct Busy {
+    proposing: Holding<u64>,
+    making: Holding<String>,
+}
+
+impl Busy {
+    /// The answers (their tasks) of conversation `conversation` whose next steps this agent's
+    /// model proposes now.
+    pub(super) fn proposing_in(&self, conversation: &str) -> Vec<u64> {
+        let mut tasks: Vec<u64> = lock(&self.proposing)
+            .get(conversation)
+            .map(|tasks| tasks.iter().copied().collect())
+            .unwrap_or_default();
+        tasks.sort_unstable();
+        tasks
+    }
+
+    /// The conversations an action is being made in now: they aren't archived meanwhile.
+    pub(super) fn making_in(&self) -> Vec<String> {
+        lock(&self.making).keys().cloned().collect()
+    }
+}
+
+/// Why an action can't be changed as asked.
+#[derive(Debug)]
+enum Refusal {
+    /// There is no such action in the conversation (404).
+    Unknown,
+    /// It isn't a draft any more, its draft changed since its card showed it, or it can't be
+    /// made any more (409).
+    Conflict(String),
+    /// What was asked breaks a rule (400).
+    Bad(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Unknown => f.write_str("there is no such action in this conversation"),
+            Refusal::Conflict(why) | Refusal::Bad(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn conflict(why: impl ToString) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": why.to_string() })),
+    )
+}
+
+fn not_found(what: &str) -> ApiError {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": what })))
+}
+
+fn no_conversation() -> ApiError {
+    not_found("there is no such conversation")
+}
+
+/// What an action lacks to be made now, and who can fix it (400).
+fn unavailable(missing: &Missing) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": missing.describe(), "missing": missing.kind() })),
+    )
+}
+
+fn refused(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<Refusal>() {
+        Some(Refusal::Unknown) => not_found("there is no such action in this conversation"),
+        Some(Refusal::Conflict(why)) => conflict(why),
+        Some(Refusal::Bad(why)) => bad_request(why),
+        None => internal(format!("{error:#}")),
+    }
+}
+
+fn redacted(error: &anyhow::Error) -> String {
+    crate::redact::redact(&format!("{error:#}")).0
+}
+
+/// Refused unless `action` is a draft.
+fn draft(action: &Action) -> Result<(), Refusal> {
+    let ended = || {
+        action
+            .ended
+            .as_ref()
+            .map_or_else(String::new, |ended| format!(": {}", ended.text))
+    };
+    match action.state {
+        Status::Draft => Ok(()),
+        Status::Making => Err(Refusal::Conflict(
+            "this action is being made now: it is sent once, and never again".into(),
+        )),
+        Status::Dismissed => Err(Refusal::Conflict("this action was dismissed".into())),
+        Status::Done | Status::Refused | Status::Failed | Status::Uncertain => Err(
+            Refusal::Conflict(format!("this action was made once already{}", ended())),
+        ),
+    }
+}
+
+/// Changes action `action` of conversation `id`, at hand and still offering it, with `change`
+/// under the folder's lock (see [`Conversations::update_at_hand`]). Returns the conversation
+/// and what `change` returned. An archived or deleted conversation's actions, and those it
+/// offered before it was brought back, can't be changed or made any more.
+fn change_action<V>(
+    s: &Shared,
+    id: &str,
+    action: &str,
+    change: impl FnOnce(&mut Action) -> Result<V, Refusal>,
+) -> Result<(Conversation, V), ApiError> {
+    if !chats::is_id(id) {
+        return Err(no_conversation());
+    }
+    let store = Conversations::of(&s.info.profile);
+    let changed = store
+        .update_at_hand(id, |conversation| {
+            let at = conversation
+                .actions
+                .iter()
+                .position(|a| a.id == action)
+                .ok_or(Refusal::Unknown)?;
+            if !conversation.still_offers(&conversation.actions[at]) {
+                return Err(Refusal::Conflict(Missing::Gone.describe()).into());
+            }
+            Ok(change(&mut conversation.actions[at])?)
+        })
+        .map_err(refused)?;
+    match changed {
+        Some(changed) => Ok(changed),
+        None => Err(match store.get(id).map_err(internal)? {
+            Some(_) => conflict(ARCHIVED),
+            None => no_conversation(),
+        }),
+    }
+}
+
+/// Action `action` of conversation `id`, as it is now, if it can still be made: at hand, a
+/// draft, and with the digest its card showed (`digest`).
+fn signed_off(
+    s: &Shared,
+    id: &str,
+    action: &str,
+    digest: &str,
+) -> Result<(Conversation, Action), ApiError> {
+    if !chats::is_id(id) {
+        return Err(no_conversation());
+    }
+    let store = Conversations::of(&s.info.profile);
+    let conversation = store
+        .get(id)
+        .map_err(internal)?
+        .ok_or_else(no_conversation)?;
+    if conversation.archived_ms.is_some() {
+        return Err(conflict(ARCHIVED));
+    }
+    let found = conversation
+        .actions
+        .iter()
+        .find(|a| a.id == action)
+        .cloned()
+        .ok_or_else(|| not_found("there is no such action in this conversation"))?;
+    if !conversation.still_offers(&found) {
+        return Err(conflict(Missing::Gone.describe()));
+    }
+    draft(&found).map_err(|refusal| conflict(refusal.to_string()))?;
+    if found.digest() != digest {
+        return Err(conflict(CHANGED));
+    }
+    Ok((conversation, found))
+}
+
+/// `action` of `conversation` as the page shows it: whether it can be made now (by
+/// `available`), else what it lacks.
+fn view(conversation: &Conversation, action: &Action, available: &Availability) -> Value {
+    let grounds = conversation
+        .turn(action.task)
+        .map(|(question, answer)| Grounds::new(&question.text, &answer.text, &answer.sources));
+    let missing = if conversation.still_offers(action) {
+        available.missing(&action.change.tool, action.tool_offered)
+    } else {
+        Some(Missing::Gone)
+    };
+    action.view(grounds.as_ref(), missing.as_ref())
+}
+
+/// The actions of `conversation`'s answers as the page shows them (see [`Action::view`]).
+pub(super) fn shown(s: &Shared, conversation: &Conversation) -> Value {
+    if conversation.actions.is_empty() {
+        return json!([]);
+    }
+    let available = Availability::of(&s.profile_now());
+    Value::Array(
+        conversation
+            .actions
+            .iter()
+            .map(|action| view(conversation, action, &available))
+            .collect(),
+    )
+}
+
+/// Action `action` as the page shows it, in `conversation` when that is still kept.
+fn shown_one(s: &Shared, conversation: Option<&Conversation>, action: &Action) -> Value {
+    match conversation {
+        Some(conversation) => view(conversation, action, &Availability::of(&s.profile_now())),
+        None => action.view(None, None),
+    }
+}
+
+/// Writes the audit line of `action` of conversation `conversation`, which ended: its kind,
+/// tool, path and how it ended, never its words.
+fn audit(s: &Shared, conversation: &str, action: &Action) {
+    let outcome = match action.state {
+        Status::Done => ChatActionOutcome::Done,
+        Status::Refused => ChatActionOutcome::Refused,
+        Status::Failed => ChatActionOutcome::Failed,
+        Status::Uncertain => ChatActionOutcome::Uncertain,
+        Status::Draft | Status::Dismissed | Status::Making => return,
+    };
+    AuditLog::new(s.info.profile.audit_path()).record_chat_action(ChatActionRecord {
+        ts_ms: 0,
+        chat_action: outcome,
+        kind: action.kind,
+        tool: action.change.tool.clone(),
+        path: action.change.path.clone(),
+        conversation: conversation.to_owned(),
+        action: action.id.clone(),
+    });
+}
+
+/// Keeps how `action` of conversation `id` ended (`status`, `ended`), wherever the
+/// conversation is now, and writes its audit line. Returns the conversation, unless it is gone,
+/// and the action as it ended.
+fn finish(
+    s: &Shared,
+    id: &str,
+    mut action: Action,
+    status: Status,
+    ended: Ended,
+) -> (Option<Conversation>, Action) {
+    action.state = status;
+    action.ended = Some(ended);
+    let kept = Conversations::of(&s.info.profile).update_kept(id, |conversation| {
+        if let Some(found) = conversation.actions.iter_mut().find(|a| a.id == action.id) {
+            found.state = action.state;
+            found.ended.clone_from(&action.ended);
+        }
+        Ok(())
+    });
+    let conversation = match kept {
+        Ok(kept) => kept.map(|(conversation, ())| conversation),
+        Err(e) => {
+            s.system(
+                "warn",
+                format!(
+                    "How a change made from Chat ended couldn't be kept in its conversation: \
+                     {e:#}. The audit log has it."
+                ),
+            );
+            None
+        }
+    };
+    audit(s, id, &action);
+    (conversation, action)
+}
+
+/// The task of `message`, an answer, when its next steps are proposed: a responder on the
+/// owner's own agent gave it (this agent's model, Microsoft 365 Copilot or a Work IQ agent).
+pub(super) fn proposes(message: &Message) -> Option<u64> {
+    let by = message.by.as_deref()?;
+    let ours = by == "local" || With::is_workiq(by);
+    (message.role == Role::Answer && message.ended.is_none() && ours)
+        .then_some(message.task)
+        .flatten()
+}
+
+/// Has this agent's model propose, in the background, the next steps the answer to task
+/// `task` in conversation `id` points to: only with Work IQ signed in (without it, nothing
+/// changes) and a model on this agent.
+pub(super) fn propose_after(s: &AppState, id: &str, task: u64) {
+    if s.executor.is_none() || s.profile_now().workiq_account().is_err() {
+        return;
+    }
+    let (s, id) = (s.clone(), id.to_owned());
+    tokio::spawn(async move { propose(&s, &id, task).await });
+}
+
+/// How the model is told who answered: `by`, a responder as Chat names it.
+fn responder(by: &str) -> String {
+    match (by, by.strip_prefix("workiq:")) {
+        ("local", _) => "this agent's model".to_owned(),
+        ("workiq", _) => "Microsoft 365 Copilot".to_owned(),
+        (_, Some(agent)) => format!("the Work IQ agent {agent}"),
+        _ => "the responder".to_owned(),
+    }
+}
+
+/// The model that proposes the next steps of the answer to task `task`, of those this agent
+/// `serves`: the one the owner asked, when this agent's model answered, else the first
+/// provider's default.
+fn proposer(s: &Shared, serves: &[Provider], task: u64) -> Option<(Provider, Option<String>)> {
+    let asked = lock(&s.tasks)
+        .iter()
+        .find(|t| t.id == task)
+        .and_then(|t| t.chat.clone());
+    if let Some(asked) = asked.filter(|asked| asked.target == "local")
+        && let Some(provider) = asked.provider.filter(|p| serves.contains(p))
+    {
+        return Some((provider, asked.model));
+    }
+    serves.first().map(|provider| (*provider, None))
+}
+
+/// This agent's model proposes the next steps the answer to task `task` in conversation `id`
+/// points to, from the question, the answer and what the owner's Work IQ tools can do (see
+/// [`chat_actions::prompt`]). The ones that pass the checks are kept in the conversation, if it
+/// is still at hand, each with the item it acts on as Work IQ's `fetch` reads it, in one call
+/// (purpose `chat-action`), when Work IQ offers `fetch` (see [`chat_actions::Item`]). With
+/// none, or when it can't be asked, none is shown.
+async fn propose(s: &AppState, id: &str, task: u64) {
+    let Some(executor) = s.executor.clone() else {
+        return;
+    };
+    let Ok((holder, account)) = s.profile_now().workiq_account() else {
+        return;
+    };
+    let store = Conversations::of(&s.info.profile);
+    let Ok(Some(conversation)) = store.get(id) else {
+        return;
+    };
+    let Some((question, answer)) = conversation.turn(task) else {
+        return;
+    };
+    let (question, answer) = (question.clone(), answer.clone());
+    let Some((provider, model)) = proposer(s, &executor.providers(), task) else {
+        return;
+    };
+    let Ok(_work) = s.agent.try_work_in_progress() else {
+        return;
+    };
+    let _label = s
+        .agent
+        .name_active_work("Chat: next steps in Microsoft 365".into());
+    let proposing = Held::new(&s.chats.actions.proposing, id, task);
+    super::chats::told(s, id);
+    let asked = async {
+        let client = client_for_profile(&holder)?;
+        let tools = client.list_tools().await?;
+        let by = responder(answer.by.as_deref().unwrap_or_default());
+        let prompt =
+            chat_actions::prompt(&question.text, &by, &answer.text, &answer.sources, &tools);
+        let mut ask = LlmTask::new(provider, prompt);
+        ask.model = model;
+        ask.question_only = true;
+        let folder = crate::factory::draft::EmptyFolder::new()?;
+        let ctx = TaskContext::new(Access::ReadOnly, folder.path());
+        let ran = s.agent.while_online(executor.execute(&ask, &ctx)).await?;
+        anyhow::Ok((ran.output, tools, client))
+    };
+    if let Ok(Ok((output, tools, client))) = tokio::time::timeout(PROPOSE_WAIT, asked).await {
+        let grounds = Grounds::new(&question.text, &answer.text, &answer.sources);
+        let proposed = chat_actions::proposed(&output);
+        let mut actions = chat_actions::check(proposed, &grounds, task, now());
+        for action in &mut actions {
+            action.tool_offered = tools.iter().any(|tool| tool.name == action.change.tool);
+        }
+        let paths = chat_actions::item_paths(&actions);
+        if !paths.is_empty() && tools.iter().any(|tool| tool.name == "fetch") {
+            // A read the owner's own cards show; one that fails leaves them without it.
+            let urls: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let context = CallContext::local(Purpose::ChatAction);
+            let read = tokio::time::timeout(READ_WAIT, client.fetch_in(&context, &urls)).await;
+            if let Ok(Ok(result)) = read {
+                chat_actions::keep_items(&mut actions, &paths, &result, &account.upn);
+            }
+        }
+        if !actions.is_empty()
+            && let Err(e) = store.update_at_hand(id, |conversation| {
+                conversation.add_actions(actions);
+                Ok(())
+            })
+        {
+            s.system(
+                "warn",
+                format!(
+                    "The next steps an answer points to couldn't be kept in its conversation: \
+                     {e:#}"
+                ),
+            );
+        }
+    }
+    drop(proposing);
+    super::chats::told(s, id);
+}
+
+/// `POST /api/chat/conversations/{id}/actions/{action}`: edits a draft's words, subject or
+/// recipients (see [`Action::edit`]). Any earlier sign-off doesn't cover it any more.
+pub(super) async fn edit(
+    State(s): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    body: Result<Json<Edit>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(edit) = body.map_err(|_| {
+        bad_request("Give what to change: subject, text, to, cc, bcc or attendees.")
+    })?;
+    let (conversation, edited) = change_action(&s, &id, &action, |found| {
+        draft(found)?;
+        found.edit(&edit).map_err(Refusal::Bad)?;
+        found.signed_off = None;
+        Ok(found.clone())
+    })?;
+    super::chats::told(&s, &id);
+    Ok(Json(shown_one(&s, Some(&conversation), &edited)))
+}
+
+/// `POST /api/chat/conversations/{id}/actions/{action}/dismiss`: the owner doesn't want a
+/// draft.
+pub(super) async fn dismiss(
+    State(s): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let at = now();
+    let (conversation, dismissed) = change_action(&s, &id, &action, |found| {
+        draft(found)?;
+        found.state = Status::Dismissed;
+        found.ended = Some(Ended::new(at, "Dismissed"));
+        Ok(found.clone())
+    })?;
+    super::chats::told(&s, &id);
+    Ok(Json(shown_one(&s, Some(&conversation), &dismissed)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MakeBody {
+    /// The digest of the change, as the action's card showed it.
+    digest: String,
+}
+
+/// `POST /api/chat/conversations/{id}/actions/{action}/make`: the card's button. The owner
+/// signs off exactly the change its card showed, by its digest, and it is made once (see
+/// [`make_once`]); answers how it ended.
+pub(super) async fn make(
+    State(s): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    body: Result<Json<MakeBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(MakeBody { digest }) = body.map_err(|_| {
+        bad_request("Give the digest of the change you sign off, as its card shows it.")
+    })?;
+    // Made in a task of its own: a page that goes away meanwhile doesn't stop it halfway, so
+    // how it ended is always kept.
+    tokio::spawn(make_once(s, id, action, digest))
+        .await
+        .map_err(|e| internal(format!("making the change stopped: {e}")))?
+}
+
+/// Makes action `action` of conversation `id`, signed off as `digest`, once, as an interactive
+/// task's change is made (docs/work-iq.md, section 7): only a draft whose change still has that
+/// digest, and only when it can be made (Work IQ signed in, Microsoft 365 changes on for the
+/// profile whose account it uses, the tool offered). It is kept as being made before it is
+/// sent, so that a second click, a reload or a restart can't send it again; then how it ended,
+/// with its audit line.
+async fn make_once(
+    s: AppState,
+    id: String,
+    action: String,
+    digest: String,
+) -> Result<Json<Value>, ApiError> {
+    let (_, shown) = signed_off(&s, &id, &action, &digest)?;
+    let tool = shown.change.tool.clone();
+    let profile = s.profile_now();
+    if let Some(missing) = Availability::of(&profile).missing(&tool, true) {
+        return Err(unavailable(&missing));
+    }
+    let (holder, _) = profile
+        .workiq_account()
+        .map_err(|e| bad_request(redacted(&e)))?;
+    let client = client_for_profile(&holder).map_err(|e| bad_request(redacted(&e)))?;
+    let tools = client
+        .list_tools()
+        .await
+        .map_err(|e| bad_request(redacted(&e)))?;
+    let offered = tools.iter().any(|t| t.name == tool);
+    if offered != shown.tool_offered {
+        let _ = Conversations::of(&s.info.profile).update_kept(&id, |conversation| {
+            if let Some(found) = conversation.actions.iter_mut().find(|a| a.id == action) {
+                found.tool_offered = offered;
+            }
+            Ok(())
+        });
+        super::chats::told(&s, &id);
+    }
+    if !offered {
+        return Err(unavailable(&Missing::Tool(tool)));
+    }
+    // The click signs off exactly the change its card showed, by its digest, as a task's owner
+    // signs off a change.
+    let title = format!("{} from Chat", shown.kind.describe());
+    let clicked = Clicked {
+        digest: digest.clone(),
+    };
+    match clicked
+        .approve(&title, &shown.sign_off_text(), Duration::ZERO)
+        .await
+    {
+        Approval::Approved => {}
+        Approval::Declined(why) | Approval::Failed(why) => return Err(conflict(why)),
+        Approval::TimedOut => return Err(conflict(CHANGED)),
+    }
+    let context = CallContext::local(Purpose::ChatAction);
+    if shown.kind == Kind::EventTime {
+        match organizes(&client, &context, &shown.change.path).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let why = "Not made: you don't organize this meeting, so only its organizer \
+                           can move it. Propose a new time instead";
+                let (conversation, ended) =
+                    finish(&s, &id, shown, Status::Failed, Ended::new(now(), why));
+                super::chats::told(&s, &id);
+                return Ok(Json(shown_one(&s, conversation.as_ref(), &ended)));
+            }
+            Err(e) => {
+                return Err(bad_request(format!(
+                    "Nothing was changed: whether you organize this meeting couldn't be read. {}",
+                    redacted(&e)
+                )));
+            }
+        }
+    }
+    let _making = Held::new(&s.chats.actions.making, &id, action.clone());
+    let at = now();
+    // Kept as being made before it is sent: it is sent once, as signed off, and never again.
+    let (_, making) = change_action(&s, &id, &action, |found| {
+        draft(found)?;
+        if found.digest() != digest {
+            return Err(Refusal::Conflict(CHANGED.into()));
+        }
+        found.state = Status::Making;
+        found.signed_off = Some(SignedOff {
+            digest: digest.clone(),
+            at_ms: at,
+        });
+        Ok(found.clone())
+    })?;
+    super::chats::told(&s, &id);
+    let result = client
+        .call_tool_in(&context, &tool, making.change.arguments())
+        .await;
+    if let Err(error) = &result
+        && chat_actions::not_sent(error)
+    {
+        // A budget refused it before it was sent: it is a draft still.
+        let _ = Conversations::of(&s.info.profile).update_kept(&id, |conversation| {
+            if let Some(found) = conversation.actions.iter_mut().find(|a| a.id == action) {
+                found.state = Status::Draft;
+                found.signed_off = None;
+            }
+            Ok(())
+        });
+        super::chats::told(&s, &id);
+        return Err(bad_request(redacted(error)));
+    }
+    let (status, ended) = chat_actions::ended(&tool, &result, making.web_url.as_deref(), now());
+    let (conversation, made) = finish(&s, &id, making, status, ended);
+    super::chats::told(&s, &id);
+    Ok(Json(shown_one(&s, conversation.as_ref(), &made)))
+}
+
+/// Whether the owner organizes the event at `path`, as Microsoft Graph says (`isOrganizer`,
+/// read with Work IQ's `fetch`).
+async fn organizes(client: &Client, context: &CallContext, path: &str) -> anyhow::Result<bool> {
+    let result = client
+        .fetch_in(context, &[&format!("{path}?$select=isOrganizer")])
+        .await?;
+    let (answer, _) = result.answer_with_status();
+    let entity = answer.pointer("/results/0").unwrap_or(&*answer);
+    if let Some(status) = entity
+        .get("statusCode")
+        .and_then(Value::as_u64)
+        .filter(|status| *status >= 400)
+    {
+        anyhow::bail!("Microsoft Graph answered {status}");
+    }
+    entity
+        .pointer("/data/isOrganizer")
+        .or_else(|| entity.get("isOrganizer"))
+        .and_then(Value::as_bool)
+        .context("Work IQ didn't say whether you organize it")
+}
+
+/// Keeps, when the agent starts, how the actions it was making when it stopped ended: whether
+/// Work IQ made them isn't known, so they are never sent again (docs/work-iq.md, section 7).
+pub(super) fn settle(s: &Shared) {
+    let store = Conversations::of(&s.info.profile);
+    let kept = store.list().and_then(|mut all| {
+        all.extend(store.archived()?);
+        Ok(all)
+    });
+    // Reading them failed: the conversations' own settling says so.
+    let Ok(conversations) = kept else {
+        return;
+    };
+    for conversation in conversations {
+        if !conversation
+            .actions
+            .iter()
+            .any(|action| action.state == Status::Making)
+        {
+            continue;
+        }
+        let ended = Ended::new(now(), STOPPED_WHILE_MAKING);
+        let settled = store.update_kept(&conversation.id, |conversation| {
+            let mut settled = Vec::new();
+            for action in &mut conversation.actions {
+                if action.state == Status::Making {
+                    action.state = Status::Uncertain;
+                    action.ended = Some(ended.clone());
+                    settled.push(action.clone());
+                }
+            }
+            Ok(settled)
+        });
+        match settled {
+            Ok(Some((_, settled))) => {
+                for action in &settled {
+                    audit(s, &conversation.id, action);
+                }
+                super::chats::told(s, &conversation.id);
+            }
+            Ok(None) => {}
+            Err(e) => s.system(
+                "warn",
+                format!(
+                    "The actions being made from Chat when the agent stopped couldn't be kept as \
+                     of unknown outcome: {e:#}"
+                ),
+            ),
+        }
+    }
+}

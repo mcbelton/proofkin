@@ -15217,7 +15217,9 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 /// The web UI's audit log folds a delegated sign-off's note (it can run to pages) and keeps
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
 /// for entries from before merges were flagged; a chat conversation's line says what became
-/// of it in the agent's words, not as a peer's task (tests/audit_panel.test.cjs, run in node).
+/// of it in the agent's words, not as a peer's task, and a change made from an answer's card
+/// in Chat says what was made, not as a conversation's line (tests/audit_panel.test.cjs, run in
+/// node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");
@@ -22200,6 +22202,30 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Under an answer in Ask an agent, the next steps in Microsoft 365 it points to (#1745) are
+/// cards, at most 6, none when no step can be taken, and a line says while they are proposed.
+/// Each shows its kind, target and summary, and exactly its change: a mail's recipients, subject
+/// and first lines, a meeting's response and any new time it proposes, any other change's verb,
+/// path and the start of its body. The owner edits a draft's words and recipients in its card and
+/// removes a recipient the card flags. The button names the action and signs off exactly the
+/// change shown, by its digest, once; a draft edited since needs a new sign-off; being made and
+/// after, after a reload too, nothing sends it again. The card says how it ended or what it
+/// lacks, with its draft to copy and its item to open (tests/chat_action_cards.test.cjs, run in
+/// node).
+#[test]
+fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_action_cards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat's next steps tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,
@@ -22532,8 +22558,15 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
     for said in [asked, "moved to May", "Launch plan"] {
         assert!(!sent.contains(said), "the peer got {said:?}: {sent}");
     }
-    // Titled here: no model, the owner's or the peer's, was asked to name it.
-    assert!(here.calls.lock().unwrap().is_empty());
+    // Titled here: no model, the owner's or the peer's, was asked to name it. The owner's own
+    // model is asked only for the next steps in Microsoft 365 the answer points to (#1745).
+    let asked_here = here.calls.lock().unwrap().clone();
+    assert!(
+        asked_here
+            .iter()
+            .all(|call| call.prompt.contains("## Next steps in Microsoft 365")),
+        "{asked_here:?}"
+    );
 
     // The peer keeps none of it, and its own web UI lists, reads and finds nothing of it.
     let theirs = Profile::open_in(home.path(), "teammate").unwrap().dir;
