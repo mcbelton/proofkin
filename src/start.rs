@@ -397,7 +397,8 @@ pub async fn run(name: &str, args: StartArgs) -> Result<()> {
         };
         println!(
             "\nNext: start the web UI (proofkin --name {} --providers {providers} --ui) and say \
-             what you want to build under Get started or Develop: the lead drafts the first plan.",
+             what you want to build under Get started or on the Lead tab: the lead drafts the \
+             first plan.",
             profile.name
         );
     }

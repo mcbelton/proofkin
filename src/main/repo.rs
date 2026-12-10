@@ -728,7 +728,7 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                     made.folder, me.name
                 ),
                 None => println!(
-                    "next: open Develop in the web UI on folder {}, or grant it to a peer: \
+                    "next: open the Lead tab in the web UI on folder {}, or grant it to a peer: \
                      proofkin peers allow <peer> --profile {} --delegate --access {access} \
                      --share data,{}",
                     made.folder, me.name, made.folder

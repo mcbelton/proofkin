@@ -134,8 +134,12 @@ const TOOLS: [&str; 24] = [
     "release_publish",
     "upgrade_peers",
 ];
-/// How tasks and plans the lead started say who asked for them.
+/// How tasks and plans the lead started say who asked for them, as they are stored: still the
+/// tab's name before it was Lead, so that tasks from before and after read the same (the page
+/// shows it as "asked by a lead session").
 pub(super) const VIA: &str = "Develop";
+/// How the activity feed and the audit log name what a lead did.
+pub(super) const LEAD: &str = "Lead";
 
 /// The lead sessions' running turns and their tools.
 #[derive(Default)]
@@ -227,7 +231,7 @@ impl Origin {
 
     /// Who asked for a change, as a task's or plan's "cancelled by" says.
     fn by(&self) -> String {
-        format!("{VIA} (lead session \"{}\")", self.title)
+        format!("lead session \"{}\"", self.title)
     }
 }
 
@@ -1140,7 +1144,7 @@ pub(in crate::ui) mod tests {
                 .unwrap()
                 .iter()
                 .filter_map(|item| item["text"].as_str())
-                .filter(|text| text.starts_with("Develop:"))
+                .filter(|text| text.starts_with("Lead:"))
                 .map(str::to_owned)
                 .collect()
         }
@@ -1150,7 +1154,7 @@ pub(in crate::ui) mod tests {
             AuditLog::read(&self.server.shared.info.profile.audit_path(), 100)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|entry| entry.peer.starts_with("Develop:"))
+                .filter(|entry| entry.peer.starts_with("Lead:"))
                 .collect()
         }
 
@@ -1703,7 +1707,7 @@ pub(in crate::ui) mod tests {
         assert_eq!(
             f.feed(),
             [format!(
-                "Develop: ran plan {started}, as issue acme/app#5 closed as completed (kept with \
+                "Lead: ran plan {started}, as issue acme/app#5 closed as completed (kept with \
                  run_plan_after) (lead session \"{title}\")"
             )]
         );
@@ -1807,7 +1811,7 @@ pub(in crate::ui) mod tests {
         assert!(
             feed.iter()
                 .any(|line| line.starts_with(
-                    "Develop: couldn't run a plan of 1 step once pull request acme/app#12 merges"
+                    "Lead: couldn't run a plan of 1 step once pull request acme/app#12 merges"
                 ) && line.ends_with("pull request acme/app#12 closed without merging")),
             "{feed:?}"
         );
@@ -1933,7 +1937,7 @@ pub(in crate::ui) mod tests {
         let profile = f.server.shared.profile_now();
         let saved = profile.knowledge().read("release-changes").unwrap();
         for line in [
-            "<!-- source: Develop: the changes merged into acme/app since v1.2.0 -->\n",
+            "<!-- source: Lead: the changes merged into acme/app since v1.2.0 -->\n",
             "# Release notes for acme/app since v1.2.0\n",
             "## Features\n\n- Export orders as CSV (#20) by @alice\n  - closes #11: CSV export \
              (feature)\n",
@@ -1946,7 +1950,7 @@ pub(in crate::ui) mod tests {
         assert_eq!(
             f.feed(),
             [format!(
-                "Develop: saved the 1 pull request merged into acme/app since v1.2.0 as \
+                "Lead: saved the 1 pull request merged into acme/app since v1.2.0 as \
                  knowledge release-changes (lead session \"{title}\")"
             )]
         );
@@ -2031,10 +2035,9 @@ pub(in crate::ui) mod tests {
         let title = session["title"].as_str().unwrap();
         let feed = f.feed();
         for line in [
-            "Develop: release v1.3.0 of acme/app: tagged commit abcdef0 of main as v1.3.0"
-                .to_owned(),
+            "Lead: release v1.3.0 of acme/app: tagged commit abcdef0 of main as v1.3.0".to_owned(),
             format!(
-                "Develop: published App v1.3.0 as the latest release of acme/app: \
+                "Lead: published App v1.3.0 as the latest release of acme/app: \
                  https://github.com/acme/app/releases/tag/v1.3.0 (1 asset matching SHA256SUMS) \
                  (lead session \"{title}\")"
             ),
@@ -2084,9 +2087,9 @@ pub(in crate::ui) mod tests {
         );
         let feed = f.feed();
         assert!(
-            feed.iter().any(|line| line.starts_with(
-                "Develop: couldn't publish release v1.3.0 of the tracker's repository"
-            ) && line.ends_with(why)),
+            feed.iter().any(|line| line
+                .starts_with("Lead: couldn't publish release v1.3.0 of the tracker's repository")
+                && line.ends_with(why)),
             "{feed:?}"
         );
         let audit = f.audit();
@@ -2303,7 +2306,7 @@ pub(in crate::ui) mod tests {
         );
         let title = session["title"].as_str().unwrap();
         let line = format!(
-            "Develop: ran the live checks of v0.99.0 as plan {plan}, as worker runs v0.99.0 \
+            "Lead: ran the live checks of v0.99.0 as plan {plan}, as worker runs v0.99.0 \
              (lead session \"{title}\")"
         );
         let feed = f.feed();

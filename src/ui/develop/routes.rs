@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(answered["tools"][0]["arguments"]["plan"], edited);
         let feed = f.feed();
         assert_eq!(feed.len(), 1, "{feed:?}");
-        assert!(feed[0].starts_with(&format!("Develop: ran plan {plan}")));
+        assert!(feed[0].starts_with(&format!("Lead: ran plan {plan}")));
         let (_, Json(error)) = run().await.unwrap_err();
         assert!(
             error["error"]

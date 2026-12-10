@@ -3,7 +3,7 @@
     {
       "id": "UI-LEAD-TAB-1815",
       "area": "web ui",
-      "claim": "The composer's fourth tab is Lead (issue #1815), not Develop: the tab says Lead, with \"(needs you)\" beside it while a session waits, its tooltip and its pane's heading say Lead or a lead and never Develop, and each project's button in Settings › Projects says Lead, with the accessible name \"Lead on project <name>\". The UX check finds the tab by its name, Lead, and asserts no tab of the composer is named Develop. The other text that named the tab says Lead too: Get started's Open in Lead, its hint and toast, its summary once every step is done, its last step's detail (\"1 lead session started\", or \"Lead opens on <folder> with your text\"), New repository's Open Lead, and the owner's decisions, which a lead session now saves as said \"in a lead session\" and whose Knowledge page text speaks of the leads. The /api/develop/... routes, element ids, the profile's develop folder, stored sessions and the CLI's output stay as they were.",
+      "claim": "The composer's fourth tab is Lead (issue #1815), not Develop: the tab says Lead, with \"(needs you)\" beside it while a session waits, its tooltip and its pane's heading say Lead or a lead and never Develop, and each project's button in Settings › Projects says Lead, with the accessible name \"Lead on project <name>\". The UX check finds the tab by its name, Lead, and asserts no tab of the composer is named Develop. The other text that named the tab says Lead too: Get started's Open in Lead, its hint and toast, its summary once every step is done, its last step's detail (\"1 lead session started\", or \"Lead opens on <folder> with your text\"), New repository's Open Lead, the owner's decisions, which a lead session now saves as said \"in a lead session\" and whose Knowledge page text speaks of the leads, and the CLI's two hints that named the tab: proofkin start's last line tells you to say what you want to build \"under Get started or on the Lead tab\", and proofkin repo new without a worker says \"next: open the Lead tab in the web UI on folder <folder>\". What a lead does is in the activity feed and the audit log as \"Lead: ...\" (as \"Lead: filed #42 ...\", and the release notes it saves say so), and a step or task it cancels says it was cancelled by its lead session, named by its title; lines written before keep their words. The /api/develop/... routes, element ids, the profile's develop folder, stored sessions, a task's stored via (Develop, which the page shows as asked by a lead session) and the CLI's commands, flags and what they do stay as they were.",
       "tests": [
         "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests",
         "ui::the_squads_card_and_peer_choices_list_the_built_in_any",
@@ -11,7 +11,13 @@
         "ui::get_starteds_step_3_counts_the_checks_on_the_workers_folders",
         "ui::get_started_shows_without_folders_and_hides_once_a_repository_is_linked",
         "lib::start::each_step_shows_its_missing_and_done_states",
-        "lib::ui::develop::remember::a_decision_the_owner_states_is_remembered_once_approved_and_read_from_then_on"
+        "lib::ui::develop::remember::a_decision_the_owner_states_is_remembered_once_approved_and_read_from_then_on",
+        "agents::proofkin_start_with_flags_links_a_repository_without_questions",
+        "lib::ui::develop::changes::an_issue_is_filed_after_the_owner_approves_it_and_is_in_the_feed_and_audit",
+        "lib::ui::develop::changes::a_plan_refused_by_its_check_is_fixed_approved_and_run",
+        "lib::ui::develop::changes::a_step_a_lead_cancels_says_its_lead_session_cancelled_it",
+        "lib::ui::develop::turns::a_lead_turn_on_a_peer_reads_there_and_this_agent_runs_its_tool_calls",
+        "lib::ui::develop::release_notes_saves_the_changes_since_the_last_release_once_approved"
       ],
       "live": [
         {

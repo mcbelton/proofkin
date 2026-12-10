@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::{
-    Change, Done, Origin, VIA, after, follow, now, plan_summary, record, repo_arg, text_arg,
+    Change, Done, LEAD, Origin, VIA, after, follow, now, plan_summary, record, repo_arg, text_arg,
 };
 use crate::develop::EventKind;
 use crate::plan::Plan;
@@ -399,7 +399,7 @@ async fn notes(s: &Shared, repo: Option<&str>, since: Option<&str>, topic: &str)
     let notes = crate::release_notes::notes(&AsApi(api.as_ref()), &slug, since).await?;
     let markdown = notes.markdown();
     let source = format!(
-        "{VIA}: the changes merged into {} since {}",
+        "{LEAD}: the changes merged into {} since {}",
         notes.repo, notes.since
     );
     profile
@@ -469,7 +469,7 @@ fn publish(s: &Arc<Shared>, origin: &Origin, release: &Release, arguments: &Valu
     );
     let (tag, repo) = (version.clone(), slug.clone());
     tokio::spawn(async move {
-        let prefix = format!("{VIA}: release {tag} of {repo}");
+        let prefix = format!("{LEAD}: release {tag} of {repo}");
         let mut progress = |line: String| shared.system("info", format!("{prefix}: {line}"));
         let published =
             release_publish::publish(api.as_ref(), &repo, &request, &mut progress).await;

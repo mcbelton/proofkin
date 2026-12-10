@@ -208,12 +208,14 @@ It names the proposal by its size and SHA-256, never its words, and the session 
 its title, which may be your first message:
 
 ```text
-Develop: remembered a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
-Develop: changed a decision of yours, as you reworded and approved it (lead session 4be0c1d2e3f40516)
-Develop: forgot a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
-Develop: you rejected remembering a decision of yours (lead session 4be0c1d2e3f40516)
-Develop: couldn't forget a decision of yours (lead session 4be0c1d2e3f40516): that decision isn't among the owner's decisions any more: it was changed or deleted since the lead asked
+Lead: remembered a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
+Lead: changed a decision of yours, as you reworded and approved it (lead session 4be0c1d2e3f40516)
+Lead: forgot a decision of yours, as you approved (lead session 4be0c1d2e3f40516)
+Lead: you rejected remembering a decision of yours (lead session 4be0c1d2e3f40516)
+Lead: couldn't forget a decision of yours (lead session 4be0c1d2e3f40516): that decision isn't among the owner's decisions any more: it was changed or deleted since the lead asked
 ```
+
+A line written before the Develop tab was named Lead starts with `Develop:` instead.
 
 The activity feed says the same of each approval, naming the session by its title instead; a
 rejection isn't in it. Each edit or delete on the Knowledge page is an audit line too, naming the

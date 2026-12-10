@@ -9087,6 +9087,13 @@ async fn proofkin_start_with_flags_links_a_repository_without_questions() {
     );
     assert!(step(&first, "4. Choose where work runs").starts_with("  OK"));
     assert!(step(&first, "5. What do you want to build?").starts_with("  MISS"));
+    assert!(
+        first.contains(
+            "say what you want to build under Get started or on the Lead tab: the lead drafts \
+             the first plan."
+        ),
+        "{first}"
+    );
     let profile = Profile::open_in(&home.path().join("profiles"), "me").unwrap();
     assert!(
         matches!(&profile.config.github, Some(proofkin::profile::GithubAuth::Gh { user, host })

@@ -9563,7 +9563,7 @@ themes).
 - **Its answer**: the peer signs the turn's result as it signs a task's; an answer that
   isn't signed isn't shown. If the peer goes offline during the turn, the turn ends as
   failed and the session says so.
-- **Audit**: this agent's audit log records the turn as `Develop: lead session "…"`, saying
+- **Audit**: this agent's audit log records the turn as `Lead: lead session "…"`, saying
   it ran on the peer with this agent's lead tools; the peer's records the task as for
   `lead session "…"`, read-only.
 
@@ -9726,16 +9726,17 @@ colors (WCAG AA) in both themes.
   and never written to the checkout. The tools refuse the web UI's token, requests from a
   browser, and the turn's own token once the turn ends or is cancelled.
 - Each change is in the activity feed and the agent's audit log, naming the session:
-  `Develop: filed #12 "Title" (lead session "…")`, `Develop: ran plan P (lead session "…")`,
-  `Develop: cancelled task 7 (…)`, `Develop: resumed run R as plan P (run R2) (…)`,
-  `Develop: cancelled the automatic resume of run R (…)`,
-  `Develop: commented on pull request acme/app#12 with 2 line comments (…)`,
-  `Develop: published … as the latest release of acme/app: … (…)`,
-  `Develop: remembered a decision of yours, as you approved (…)`, or
-  `Develop: couldn't …` with the error. The tasks of a plan it ran say they were asked by
-  a lead session. Each answer you give it about your decisions is audited without their
-  words, naming the session by its id, not its title
-  ([more](docs/owner-decisions.md#7-the-audit-log-and-the-activity-feed)).
+  `Lead: filed #12 "Title" (lead session "…")`, `Lead: ran plan P (lead session "…")`,
+  `Lead: cancelled task 7 (…)`, `Lead: resumed run R as plan P (run R2) (…)`,
+  `Lead: cancelled the automatic resume of run R (…)`,
+  `Lead: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Lead: published … as the latest release of acme/app: … (…)`,
+  `Lead: remembered a decision of yours, as you approved (…)`, or
+  `Lead: couldn't …` with the error (lines written before the tab was named Lead start with
+  `Develop:`). The tasks of a plan it ran say they were asked by a lead session, and a task
+  or plan it cancelled says it was cancelled by `lead session "…"`. Each answer you give it
+  about your decisions is audited without their words, naming the session by its id, not its
+  title ([more](docs/owner-decisions.md#7-the-audit-log-and-the-activity-feed)).
 
 ## Stand-in
 
