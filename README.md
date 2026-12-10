@@ -980,9 +980,11 @@ it: then they use the display name of your Work IQ account, or else the profile'
 web UI sets it in **Settings › This agent › Your name**.
 
 Your name is also your display name wherever people read who did something (#1890):
-- **Pull requests**: their descriptions and comments name you, *Opened by Proofkin for
-  **Belton Albert***, also when one of your workers opens them, and the boss's merge comment
-  says *merged this pull request for Belton Albert*.
+- **Pull requests**: one a worker opens for your plan's step names your agent by the name
+  the worker's allowlist has for it, with your name beside it only as code: *Opened by
+  Proofkin for **boss** (`Belton Albert`)*. As code, the name your agent sends mentions no
+  one and links nothing, and the allowlist name still says who asked. The boss's merge
+  comment says *merged this pull request for Belton Albert*.
 - **The web UI**: its header shows it, with the profile's name in its tooltip, and your
   lines in the feed say *Belton Albert (you)*.
 - **Your peers**: your agent tells them, and their web UIs show it as your agent's owner
@@ -4207,9 +4209,10 @@ ship after ok pr @alice:shop
   request with its owner's GitHub account. The pull request closes the issues the work is
   for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
   [proof](#pull-request-proof), and says who asked for it and who did the work (#1208):
-  - **who asked**: the asking agent, by the name the folder's allowlist has for it, and the
-    GitHub account it [proved](#linked-repositories-follow-githubs-permissions) it signs in
-    with (#1204), as a link that notifies no one;
+  - **who asked**: the asking agent, by the name the folder's allowlist has for it, with the
+    name its owner gave themselves beside it only as code, if its agent said one (#1890), and
+    the GitHub account it [proved](#linked-repositories-follow-githubs-permissions) it signs
+    in with (#1204), as a link that notifies no one;
   - **the plan run**: the plan and the evidence run the step is part of;
   - **who did it**: the agent that signed the work, the agent release it worked as (if
     any), and the AI agent and model that made the change, as the work's commit names

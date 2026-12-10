@@ -11,7 +11,7 @@
     {
       "id": "DISPLAY-NAME-PEERS",
       "area": "profiles",
-      "claim": "An agent tells its peers its owner's display name in its hello, an optional field older peers ignore, and again in a display_name message when the owner changes or clears it. A peer keeps it for display: its web API sends it with that peer (display_name) and on its chat lines in the feed, while the allowlist name stays the peer's identity. The pull request a worker opens for a boss's step names the boss's owner by it (\"Opened by Proofkin for **Belton Albert**\"), and the worker's audit records the boss's tasks under its allowlist name.",
+      "claim": "An agent tells its peers its owner's display name in its hello, an optional field older peers ignore, and again in a display_name message when the owner changes or clears it. A peer keeps it for display: its web API sends it with that peer (display_name) and on its chat lines in the feed, while the allowlist name stays the peer's identity. The pull request a worker opens for a boss's step names the boss by its allowlist name, with that name beside it only as code (\"Opened by Proofkin for **boss** (`Belton Albert`)\"), so a name like `@acme/security <a href=https://x.test>Bob</a> #12` mentions no one, links nothing and references no issue there, and the worker's audit records the boss's tasks under its allowlist name.",
       "tests": [
         "lib::ui::profile_name::a_peer_receives_the_owners_display_name_and_keeps_it_for_display",
         "agents::a_set_display_name_is_in_the_pull_request_description_while_the_audit_keeps_the_name"

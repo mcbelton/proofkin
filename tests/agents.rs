@@ -7294,12 +7294,14 @@ async fn a_pull_request_step_carries_the_step_issues_made_after_the_run_started(
     assert!(body.starts_with("Closes #12\nCloses #11\n\n"), "{body}");
 }
 
-/// Issue #1890: the boss's owner gave themselves a name, which its hello tells the worker: the
-/// pull request the worker opens for the boss's step names them by it ("Opened by Proofkin for
-/// **Belton Albert**"). The boss's allowlist name stays its identity: the worker's audit
-/// records its tasks under `boss`.
+/// Issue #1890: the boss's owner gave themselves a name, which its hello tells the worker. The
+/// pull request the worker opens for the boss's step names the boss by its allowlist name, which
+/// the worker's owner chose, with that name beside it only as code: one like
+/// `@acme/security <a href=https://x.test>Bob</a> #12` mentions no one, links nothing and
+/// references no issue. The worker's audit records the boss's tasks under `boss` too.
 #[tokio::test]
 async fn a_set_display_name_is_in_the_pull_request_description_while_the_audit_keeps_the_name() {
+    const NAME: &str = "@acme/security <a href=https://x.test>Bob</a> #12";
     let repo = git_repo();
     let audited = tempfile::tempdir().unwrap();
     let audit = audited.path().join("audit.jsonl");
@@ -7323,7 +7325,7 @@ async fn a_set_display_name_is_in_the_pull_request_description_while_the_audit_k
     worker.audit = Some(Arc::new(AuditLog::new(audit.clone())));
     let (worker, _worker_events) = worker.start().await;
     let (boss, _boss_events) = boss
-        .start_with(|config| config.display_name = Some("Belton Albert".into()))
+        .start_with(|config| config.display_name = Some(NAME.into()))
         .await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -7333,7 +7335,7 @@ async fn a_set_display_name_is_in_the_pull_request_description_while_the_audit_k
             .peer_display_names()
             .get(&boss.id())
             .map(String::as_str),
-        Some("Belton Albert")
+        Some(NAME)
     );
     let plan =
         Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
@@ -7364,13 +7366,23 @@ async fn a_set_display_name_is_in_the_pull_request_description_while_the_audit_k
         states["ship"]
     );
     let (_, ask, issues, asked) = pulls.calls.lock().unwrap()[0].clone();
-    assert_eq!(asked.by, "Belton Albert");
+    assert_eq!(
+        (asked.by.as_str(), asked.display_name.as_deref()),
+        ("boss", Some(NAME))
+    );
     let body = proofkin::pulls::description(&issues, "acme/app", &asked, &ask.signoffs);
     assert!(
-        body.contains("Opened by Proofkin for **Belton Albert**, as a pull request step"),
+        body.contains(&format!(
+            "Opened by Proofkin for **boss** (`{NAME}`), as a pull request step"
+        )),
         "{body}"
     );
-    assert!(!body.contains("boss"), "{body}");
+    // GitHub reads mentions, links, HTML and issue references only outside code spans.
+    let outside: String = body.split('`').step_by(2).collect();
+    assert!(
+        !outside.contains(['@', '<', '#']) && !outside.contains("x.test"),
+        "{body}"
+    );
     let entries = AuditLog::read(&audit, 100).unwrap();
     assert!(!entries.is_empty());
     for entry in &entries {
