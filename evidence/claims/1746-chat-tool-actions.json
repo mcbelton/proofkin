@@ -1,0 +1,87 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-TOOLS-1746-TOOLBOX",
+      "area": "chat actions",
+      "claim": "When this agent's model proposes an answer's next steps (#1745), it is also told the tools the owner has now, built as it proposes: Work IQ's change tools only when Microsoft 365 changes are on; the GitHub account gh is signed in with, by its login and host; the Azure DevOps repositories connected with an account, with the account in words; Proofkin's own actions, as the Develop lead has them (drafting a plan that starts on the owner's sign-off, and a task on a digital worker); and each tool of the MCP servers the owner's folders offer (not paused, their plugin on, the folder letting tasks call the tool), as folder/server/tool with whether it reads or changes things and its arguments' schema, inside the external-content envelope. A hint an MCP tool doesn't give takes the MCP specification's default: readOnlyHint false, and destructiveHint true for a tool that isn't read-only. A tool that may destroy things isn't listed, nor one whose name approves or merges a pull request, and no token is in the list: accounts go by their names, servers by their folder's and their own names, never their environment or headers, and a token in what a server says of its tools (their descriptions and argument schemas) is redacted. The model writes these steps in a second fenced tool-actions block, one JSON object a line.",
+      "tests": [
+        "lib::chat_tools::the_model_is_told_the_owners_tools_without_a_token",
+        "lib::chat_tools::a_missing_mcp_hint_takes_the_specifications_default",
+        "lib::ui::chat_tools::a_destructive_mcp_tool_is_never_offered",
+        "lib::ui::chat_tools::a_review_never_approves"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-CHECKED",
+      "area": "chat actions",
+      "claim": "The server holds each step the model proposes to the owner's tools and to its kind's rules, whatever the prompt said: it is a pull_request_comment, a pull_request_review, a plan, a worker_task, an mcp_call or an mcp_read; it comes from words of the owner's question or of the answer's own, never only from what the answer quotes (#1213); a pull request, or the issue a plan is for, is in one of the owner's repositories or one those words name, by a number they say; a review comments or requests changes, and one that would approve or merge is dropped; an MCP step's kind is its tool's, so a tool that reads makes an mcp_read card whatever the model wrote; and a tool that may destroy things, by its hint or by the default, gets no card. A step no tool of the owner's can make now (gh signed out, no Azure DevOps account for its repository, no such digital worker or one that isn't running, no folder offering the server, a tool its server doesn't list) keeps its card, which says what is missing (missing, missing_kind); its button makes nothing and answers the same (400). Secrets in what a step sends are redacted.",
+      "tests": [
+        "lib::chat_tools::proposals_are_held_to_the_owners_tools_on_the_server",
+        "lib::ui::chat_tools::a_pull_request_comment_is_made_once_after_its_sign_off",
+        "lib::ui::chat_tools::a_review_never_approves",
+        "lib::ui::chat_tools::a_read_only_tool_runs_only_on_click"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-CARDS",
+      "area": "chat actions",
+      "claim": "GET /api/chat/conversations/{id} shows these steps' cards in actions, after #1745's: each with its kind (kind, kind_text, and verb, its button's word), what makes it (via: github, azure_devops, mcp or proofkin), what it acts on (pull, tool, goal and issue, worker and folder), the words, plan or arguments it will make (fields, and shown, what its sign-off shows), its digest, the fields the owner may edit, its draft to copy, whether its plan is being drafted, what is missing (missing, missing_kind) and its outcome (state, ended, result). #1745's routes edit, dismiss and make them by their ids: an edit changes a card's words, its drafted plan or its tool's arguments, and its digest with them.",
+      "tests": [
+        "lib::ui::chat_tools::a_pull_request_comment_is_made_once_after_its_sign_off",
+        "lib::ui::chat_tools::a_review_never_approves",
+        "lib::ui::chat_tools::a_plan_is_drafted_and_started_only_on_sign_off",
+        "lib::ui::chat_tools::a_destructive_mcp_tool_is_never_offered"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-SIGNED-OFF",
+      "area": "chat actions",
+      "claim": "A card's button (POST /api/chat/conversations/{id}/actions/{action}/make with the digest its card showed) signs off exactly what the card makes, as #1745's cards are signed off, and makes it once: a card edited since needs a sign-off of its own, and the old one makes nothing (409); it is kept as being made before it is made, so of two clicks at once one makes it and the other nothing, and a click after it was made makes nothing (409). An action being made when the agent stopped is kept, when the agent starts again, as of unknown outcome, and is never made again. A comment or a review is posted with the owner's own account: gh's on GitHub, the account its repository is connected with on Azure DevOps. The card shows how it ended: done (with the comment's link when the host gives one), failed with why, or of unknown outcome.",
+      "tests": [
+        "lib::ui::chat_tools::a_pull_request_comment_is_made_once_after_its_sign_off",
+        "lib::ui::chat_tools::a_review_never_approves",
+        "lib::ui::chat_tools::a_plan_is_drafted_and_started_only_on_sign_off",
+        "lib::ui::chat_tools::an_action_being_made_when_the_agent_stopped_is_never_made_again"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-REVIEW",
+      "area": "chat actions",
+      "claim": "A review from Chat never approves a pull request and never merges one, as the Develop lead's review tool doesn't, and nothing else from Chat does: a proposed review that would approve or merge gets no card, nor does a comment or a review with a line that tells a bot to approve or merge (/approve, /lgtm, /merge, bors r+, @dependabot merge, @mergifyio queue), nor an MCP call whose tool's name approves, merges or completes a pull request or whose arguments do (an APPROVE event, an approving vote, auto-complete, a merge strategy, a completed status), even of a tool its server marks as destroying nothing; the model isn't told of such a tool, an edit can't add such words or arguments (400, the card unchanged), and a card's button checks again before it makes anything (409, nothing called). A kept review posts a comment or a request for changes, on GitHub (its review event COMMENT or REQUEST_CHANGES) and on Azure DevOps (a comment of its own, never a vote); where a request for changes is posted as a comment (always on Azure DevOps, and on GitHub on the owner's own pull request), it starts with **Changes requested.**, which its card's sign-off shows, and its outcome says it was a comment. Its card and its sign-off say it never approves.",
+      "tests": [
+        "lib::ui::chat_tools::a_review_never_approves",
+        "lib::chat_tools::proposals_are_held_to_the_owners_tools_on_the_server",
+        "lib::chat_tools::nothing_from_chat_approves_or_merges_a_pull_request"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-PLAN",
+      "area": "chat actions",
+      "claim": "A plan card's plan is drafted for its goal (and issue) once it is proposed, by the profile's own model as the Develop lead's draft_plan drafts one, and shown in the card with the errors Run plan's check finds; the card can't be signed off while it is being drafted. Nothing starts until the owner signs off exactly the plan the card shows: a sign-off of the card before the owner edited the plan starts nothing (409), theirs of what it says now starts the plan once, and a click after starts nothing again.",
+      "tests": [
+        "lib::ui::chat_tools::a_plan_is_drafted_and_started_only_on_sign_off"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-MCP",
+      "area": "chat actions",
+      "claim": "An MCP tool its annotations mark destructive is never offered: the model isn't told of it, a proposal of it gets no card, and before a card's tool is called its server is asked again what the tool does, so a tool marked destructive since the card was proposed is never called (409) and its card says what is missing. A read-only tool's card runs its tool only when the owner clicks it, once, with exactly the arguments the card shows; what it answered comes back to the card (result) as external content, redacted, from which no action comes, whatever it says.",
+      "tests": [
+        "lib::ui::chat_tools::a_destructive_mcp_tool_is_never_offered",
+        "lib::ui::chat_tools::a_read_only_tool_runs_only_on_click",
+        "lib::chat_tools::a_missing_mcp_hint_takes_the_specifications_default"
+      ]
+    },
+    {
+      "id": "CHAT-TOOLS-1746-AUDIT",
+      "area": "chat actions",
+      "claim": "Each action made from these cards writes a line in the profile's audit.jsonl (chat_tool_action) with its kind, what made it (github, azure_devops, mcp or proofkin), what it acted on by name (a pull request, an MCP server's tool, a plan, a digital worker) and how it ended, by the ids of its conversation and action: never its words, its plan, its arguments or what it brought back. proofkin audit and the web UI's audit log say it in words as an action made from Chat.",
+      "tests": [
+        "lib::ui::chat_tools::a_pull_request_comment_is_made_once_after_its_sign_off",
+        "lib::ui::chat_tools::a_plan_is_drafted_and_started_only_on_sign_off",
+        "lib::ui::chat_tools::a_read_only_tool_runs_only_on_click",
+        "lib::ui::chat_tools::an_action_being_made_when_the_agent_stopped_is_never_made_again"
+      ]
+    }
+  ]
+}

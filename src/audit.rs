@@ -563,6 +563,7 @@ pub enum AuditRecord {
     Conversation(ConversationRecord),
     ChatAction(Box<ChatActionRecord>),
     PlanPriority(PlanPriorityRecord),
+    ChatToolAction(Box<ChatToolActionRecord>),
 }
 
 /// What became of one of the owner's chat conversations (#1744, see [`crate::chats`]): it was
@@ -652,19 +653,63 @@ impl ChatActionRecord {
     /// In words: "Chat action 0123456789abcdef (teams_reply) in conversation fedcba9876543210:
     /// create_entity /chats/19:…/messages, done".
     pub fn describe(&self) -> String {
-        let outcome = match self.chat_action {
-            ChatActionOutcome::Done => "done",
-            ChatActionOutcome::Refused => "refused by policy",
-            ChatActionOutcome::Failed => "failed",
-            ChatActionOutcome::Uncertain => "outcome unknown",
-        };
         format!(
-            "Chat action {} ({}) in conversation {}: {} {}, {outcome}",
+            "Chat action {} ({}) in conversation {}: {} {}, {}",
             self.action,
             self.kind.name(),
             self.conversation,
             self.tool,
-            self.path
+            self.path,
+            self.chat_action.words()
+        )
+    }
+}
+
+impl ChatActionOutcome {
+    /// How it ended, in words.
+    fn words(self) -> &'static str {
+        match self {
+            ChatActionOutcome::Done => "done",
+            ChatActionOutcome::Refused => "refused by policy",
+            ChatActionOutcome::Failed => "failed",
+            ChatActionOutcome::Uncertain => "outcome unknown",
+        }
+    }
+}
+
+/// What the owner made from an action in Chat through their other tools (#1746, see
+/// [`crate::chat_tools`]): its kind, what made it (`github`, `azure_devops`, `mcp` or
+/// `proofkin`), what it acted on by name (a pull request, an MCP server's tool, a plan, a
+/// digital worker's task), and how it ended, with the ids of its conversation and action.
+/// Never its text, its arguments or its result, which stay in the owner's conversation. Its
+/// outcome is `chat_action`, as a change in Microsoft 365's is, so the audit log says both
+/// alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatToolActionRecord {
+    pub ts_ms: u64,
+    /// How it ended.
+    pub chat_action: ChatActionOutcome,
+    pub kind: crate::chat_tools::Kind,
+    pub via: String,
+    pub target: String,
+    /// The conversation's id.
+    pub conversation: String,
+    /// The action's id.
+    pub action: String,
+}
+
+impl ChatToolActionRecord {
+    /// In words: "Chat action 0123456789abcdef (pull_request_comment) in conversation
+    /// fedcba9876543210: github acme/app#12, done".
+    pub fn describe(&self) -> String {
+        format!(
+            "Chat action {} ({}) in conversation {}: {} {}, {}",
+            self.action,
+            self.kind.name(),
+            self.conversation,
+            self.via,
+            self.target,
+            self.chat_action.words()
         )
     }
 }
@@ -1056,6 +1101,15 @@ impl AuditLog {
 
     /// Notes a change to a plan's priority (see [`PlanPriorityRecord`]).
     pub fn record_plan_priority(&self, mut record: PlanPriorityRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes how an action the owner made from Chat through their other tools ended, without
+    /// its text, arguments or result (see [`ChatToolActionRecord`]).
+    pub fn record_chat_tool_action(&self, mut record: ChatToolActionRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

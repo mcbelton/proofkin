@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-TOOLS-1746-UI-CARDS",
+      "area": "chat actions",
+      "claim": "On the web UI, an answer's next steps through the owner's other tools (#1746) show in #1745's cards, under the heading Next steps, oldest first, with #1745's layout, sign-off and keys, each showing exactly what it makes: a pull request (and whether it is on GitHub or Azure DevOps) with its comment whole, or its review (a comment or a request for changes, saying it never approves nor merges, and for a request for changes that it is a comment that starts with **Changes requested.** where the host can't take one: on Azure DevOps, and on GitHub on the owner's own pull request) with no control on any card that approves or merges; a plan's goal, its issue and its drafted text whole, started by Start the plan, or Drafting the plan while it is drafted, which can't start; a digital worker, its folder and its task; an MCP server, its folder, the tool, whether it changes things or only reads, and its arguments. What a card's button signs off (Exact change) is what its sign-off shows, with its digest. A read-only tool's card runs its tool only when the owner presses Read, once, and what it answered shows on the card as external content, with its source, as does a digital worker's result; nothing is made from it. A card no tool can make says what is missing, its button disabled; once made, it says how it ended (done with the comment's link, failed, or of unknown outcome). A card's words, plan or tool arguments are edited in it, arguments that aren't a JSON object refused inline, keeping what was typed. An answer shows 6 cards at most, and 6 more for each digital worker's task that ended done, whose result offers cards of its own.",
+      "tests": [
+        "ui::chat_tool_cards_show_exactly_what_they_make_and_read_only_on_click"
+      ]
+    }
+  ]
+}

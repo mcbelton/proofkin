@@ -22473,6 +22473,27 @@ fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Under an answer, the next steps through the owner's other tools (#1746) show in #1745's cards,
+/// each with exactly what it makes: a pull request's comment or review, with no control that
+/// approves or merges; a plan's drafted text, started by its sign-off; a digital worker and its
+/// task; an MCP server, tool and arguments. A read-only tool runs only when the owner clicks Read,
+/// once, and what it answers, like a digital worker's result, shows on its card as external
+/// content, from which nothing is made. A card says what is missing when no tool can make it, and
+/// how it ended once made (tests/chat_tool_cards.test.cjs, run in node).
+#[test]
+fn chat_tool_cards_show_exactly_what_they_make_and_read_only_on_click() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_tool_cards.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat's tool cards tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,

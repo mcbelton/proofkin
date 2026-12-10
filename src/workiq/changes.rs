@@ -330,9 +330,13 @@ fn check_path(path: &str) -> std::result::Result<(), String> {
 /// The SHA-256 of `changes`, in hex, over their canonical JSON (keys sorted, no spaces):
 /// what a sign-off shows and the apply step checks before it makes them.
 pub fn digest(changes: &[Change]) -> String {
-    let value = serde_json::to_value(changes).unwrap_or(Value::Null);
+    digest_of(&serde_json::to_value(changes).unwrap_or(Value::Null))
+}
+
+/// The SHA-256 of `value`, in hex, over its canonical JSON (keys sorted, no spaces).
+pub(crate) fn digest_of(value: &Value) -> String {
     let mut text = String::new();
-    canonical(&value, &mut text);
+    canonical(value, &mut text);
     data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes()))
 }
 

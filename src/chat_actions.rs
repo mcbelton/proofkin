@@ -943,6 +943,29 @@ fn has_address(text: &str, address: &str) -> bool {
     false
 }
 
+/// Whether `text` has `needle` as words of their own: a needle that starts (or ends) with a
+/// letter or a digit has neither right before (or after) it.
+fn said(text: &str, needle: &str) -> bool {
+    let starts_apart = needle.chars().next().is_some_and(|c| !c.is_alphanumeric());
+    let ends_apart = needle
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_alphanumeric());
+    let clear = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+    let mut from = 0;
+    while let Some(found) = text[from..].find(needle) {
+        let start = from + found;
+        let end = start + needle.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if (starts_apart || clear(before)) && (ends_apart || clear(after)) {
+            return true;
+        }
+        from = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// Where the words an action comes from are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Basis {
@@ -989,6 +1012,25 @@ impl Grounds {
         has_address(&self.question, address) || has_address(&self.own, address)
     }
 
+    /// Whether the question or the answer's own words say `words`, as words of their own: not
+    /// followed by a letter or a digit (`#12` isn't said by `#123`), nor after one. A link's
+    /// address counts, as written.
+    pub(crate) fn says(&self, words: &str) -> bool {
+        let needle = normalized(words);
+        let raw = words.trim().to_lowercase();
+        (!needle.is_empty()
+            && [&self.question, &self.own]
+                .iter()
+                .any(|text| said(text, &needle)))
+            || (!raw.is_empty() && said(&self.written.to_lowercase(), &raw))
+    }
+
+    /// Whether `because`, the words an action says it comes from, are the question's or the
+    /// answer's own (#1213): not only in what it quotes, nor nowhere.
+    pub(crate) fn in_own_words(&self, because: &str) -> bool {
+        self.basis(because) == Basis::Own
+    }
+
     /// Whether only what the answer quotes names `address`.
     fn only_quoted(&self, address: &str) -> bool {
         !self.names(address) && has_address(&self.quoted, address)
@@ -1011,7 +1053,7 @@ impl Grounds {
     }
 
     /// `url`, when it is a link the answer cites or its own words (or the question) have.
-    fn link(&self, url: &str) -> Option<String> {
+    pub(crate) fn link(&self, url: &str) -> Option<String> {
         let url = url.trim();
         let known = url.starts_with("https://")
             && url.len() <= MAX_URL_CHARS
@@ -1258,7 +1300,9 @@ pub struct Action {
 }
 
 /// What the owner changes in a draft: each field given replaces what the draft has (its
-/// recipients by their addresses, any of them removed).
+/// recipients by their addresses, any of them removed). A card of the owner's other tools
+/// (#1746, see [`crate::chat_tools`]) takes `text` (its words, or its plan) or `arguments` (an
+/// MCP tool's).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
@@ -1274,6 +1318,8 @@ pub struct Edit {
     pub bcc: Option<Vec<String>>,
     #[serde(default)]
     pub attendees: Option<Vec<String>>,
+    #[serde(default)]
+    pub arguments: Option<Map<String, Value>>,
 }
 
 impl Edit {
@@ -1288,7 +1334,7 @@ impl Edit {
     }
 
     /// The names of the fields it gives.
-    fn given(&self) -> Vec<&'static str> {
+    pub(crate) fn given(&self) -> Vec<&'static str> {
         let mut given = Vec::new();
         if self.subject.is_some() {
             given.push(SUBJECT);
@@ -1301,12 +1347,15 @@ impl Edit {
                 given.push(name);
             }
         }
+        if self.arguments.is_some() {
+            given.push("arguments");
+        }
         given
     }
 }
 
 /// The line of a sign-off that names the change's digest.
-fn digest_line(digest: &str) -> String {
+pub(crate) fn digest_line(digest: &str) -> String {
     format!("SHA-256 of the change: `{digest}`")
 }
 
@@ -1690,14 +1739,17 @@ fn from_proposal(
 }
 
 /// What this agent's model is asked, to propose the next steps an answer points to: the rules
-/// and the kinds, what the owner's Work IQ `tools` can do, the owner's `question`, then the
-/// `responder`'s `answer` with its `sources`, in the external-content envelope (#1213).
+/// and the kinds, what the owner's Work IQ `tools` can do (when Microsoft 365 changes are on),
+/// the owner's other tools now (`toolbox`, #1746: see [`crate::chat_tools::section`]), the
+/// owner's `question`, then the `responder`'s `answer` with its `sources`, in the
+/// external-content envelope (#1213).
 pub fn prompt(
     question: &str,
     responder: &str,
     answer: &str,
     sources: &[Source],
     tools: &[Tool],
+    toolbox: &crate::chat_tools::Toolbox,
 ) -> String {
     let kinds: String = Kind::ALL
         .iter()
@@ -1724,12 +1776,17 @@ pub fn prompt(
         .into_iter()
         .filter(|name| !tools.iter().any(|tool| tool.name == *name))
         .collect();
-    let mut can = if offered.is_empty() {
+    let mut can = if !toolbox.workiq_changes {
+        "Microsoft 365 changes are off for your owner's profile, so Work IQ's change tools \
+         aren't among their tools now: propose the steps in Microsoft 365 all the same; their \
+         cards say what is missing."
+            .to_owned()
+    } else if offered.is_empty() {
         "Work IQ offers none of its change tools to this account.".to_owned()
     } else {
         crate::boundary::wrap("workiq:tools", &offered.join("\n"))
     };
-    if !lacking.is_empty() {
+    if toolbox.workiq_changes && !lacking.is_empty() {
         can += &format!(
             "\n\nWork IQ doesn't offer {} to this account: propose the steps that need {} \
              all the same; their cards say what is missing.",
@@ -1761,12 +1818,18 @@ pub fn prompt(
             "body": { "body": { "contentType": "text", "content": "The deck is ready." } },
         },
     });
+    let others = crate::chat_tools::section(toolbox);
+    let in_all = if others.is_empty() {
+        ""
+    } else {
+        ", in all, with the steps through your owner's other tools below"
+    };
     crate::boundary::guard(&format!(
         "## Next steps in Microsoft 365\n\n\
          Your owner asked a question in Chat and got the answer below. Propose the steps in \
          Microsoft 365 the answer points to, which your owner may want to take with their own \
-         account: at most {MAX_PER_ANSWER}. You only propose: each step becomes a card your \
-         owner reads, edits and signs off, and nothing is changed unless they do.\n\n\
+         account: at most {MAX_PER_ANSWER}{in_all}. You only propose: each step becomes a card \
+         your owner reads, edits and signs off, and nothing is changed unless they do.\n\n\
          The kinds of steps, and nothing else (none deletes anything):\n{kinds}\n\
          ## What your owner's Work IQ tools can do\n\n{can}\n\n\
          ## Rules\n\n\
@@ -1791,6 +1854,7 @@ pub fn prompt(
          line: what it does), `because`, `webUrl` (optional) and `change` (`tool`, `path`, \
          `body` and, for an update, the ETag as `ifMatch` when the answer gives it):\n\n\
          ```{FENCE}\n{example}\n```\n\n\
+         {others}\
          ## Your owner's question\n\n{question}\n\n\
          ## The answer, from {responder}\n\n{}\n",
         crate::boundary::wrap_limited("chat:answer", &said, MAX_ANSWER_CHARS),
@@ -2548,7 +2612,17 @@ mod tests {
             label: "General".into(),
             link: Some(LAUNCH.into()),
         };
-        let text = prompt(QUESTION, "Microsoft 365 Copilot", answer, &[source], &tools);
+        let text = prompt(
+            QUESTION,
+            "Microsoft 365 Copilot",
+            answer,
+            &[source],
+            &tools,
+            &crate::chat_tools::Toolbox {
+                workiq_changes: true,
+                ..Default::default()
+            },
+        );
         assert!(text.starts_with(crate::boundary::DIRECTIVE), "{text}");
         let (rules, said) = text
             .split_once("<external_content source=\"chat:answer\">")

@@ -44,6 +44,9 @@ pub(super) struct Chats {
     changed: Arc<Notify>,
     /// The next steps being proposed and the actions being made (see [`super::chat_actions`]).
     pub(super) actions: super::chat_actions::Busy,
+    /// The plans being drafted for cards, and where the cards of the owner's other tools reach
+    /// (see [`super::chat_tools`]).
+    pub(super) tools: super::chat_tools::Tools,
 }
 
 /// An ask whose answer is coming: its conversation, and the responder asked.
@@ -770,7 +773,7 @@ fn forget(s: &Shared, id: &str) {
 /// is set, and after each deletion or change of the retention, until the agent stops. When
 /// the agent starts, it first keeps how the questions it stopped before answering ended (see
 /// [`settle`]), and how the actions it was making from Chat did (see
-/// [`super::chat_actions::settle`]).
+/// [`super::chat_actions::settle`] and [`super::chat_tools::settle`]).
 pub(super) fn watch(s: &AppState) {
     let shared = Arc::downgrade(s);
     let (changed, agent) = (s.chats.changed.clone(), s.agent.clone());
@@ -778,6 +781,7 @@ pub(super) fn watch(s: &AppState) {
         if let Some(s) = shared.upgrade() {
             settle(&s);
             super::chat_actions::settle(&s);
+            super::chat_tools::settle(&s);
         }
         loop {
             let Some(s) = shared.upgrade() else { return };

@@ -17,7 +17,9 @@
 //! only a Work IQ responder gets its own earlier turns as context (see
 //! [`Conversation::workiq_turns`]), as before they were kept. One that holds Microsoft 365
 //! content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365 its answers
-//! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]).
+//! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]), and those
+//! through the owner's other tools ([`Conversation::tool_actions`], see
+//! [`crate::chat_tools`]).
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
 use crate::chat_actions::{Action, MAX_KEPT, Status};
+use crate::chat_tools::ToolAction;
 use crate::develop::{check_title, cut, snippet, title_of};
 use crate::images::{ImageRef, ImageStore, NewImage};
 use crate::profile::{Profile, WorkIqAccount};
@@ -104,6 +107,10 @@ pub struct Conversation {
     /// oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// The next steps its answers offer through the owner's other tools (#1746, see
+    /// [`crate::chat_tools`]), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_actions: Vec<ToolAction>,
 }
 
 /// Who gave a conversation its title.
@@ -391,6 +398,7 @@ impl Conversation {
             deleted_ms: None,
             restored_ms: None,
             actions: Vec::new(),
+            tool_actions: Vec::new(),
         }
     }
 
@@ -606,14 +614,36 @@ impl Conversation {
         }
     }
 
+    /// Adds `actions`, the next steps an answer offers through the owner's other tools; past
+    /// [`MAX_KEPT`], the oldest that aren't being made go.
+    pub fn add_tool_actions(&mut self, actions: Vec<ToolAction>) {
+        self.tool_actions.extend(actions);
+        while self.tool_actions.len() > MAX_KEPT {
+            let Some(oldest) = self
+                .tool_actions
+                .iter()
+                .position(|a| a.state != Status::Making)
+            else {
+                break;
+            };
+            self.tool_actions.remove(oldest);
+        }
+    }
+
     /// Whether `action` can still be made here: the conversation is at hand, and wasn't
     /// archived or deleted since the action was proposed (then brought back).
     pub fn still_offers(&self, action: &Action) -> bool {
+        self.still_offers_since(action.proposed_ms)
+    }
+
+    /// Whether an action proposed at `proposed_ms` can still be made here (see
+    /// [`Conversation::still_offers`]).
+    pub fn still_offers_since(&self, proposed_ms: u64) -> bool {
         self.archived_ms.is_none()
             && self.deleted_ms.is_none()
             && self
                 .restored_ms
-                .is_none_or(|restored| restored < action.proposed_ms)
+                .is_none_or(|restored| restored < proposed_ms)
     }
 }
 
