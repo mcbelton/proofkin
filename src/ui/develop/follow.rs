@@ -714,6 +714,12 @@ fn wake(s: &AppState, id: &str) {
     if s.develop.turns().contains_key(id) {
         return;
     }
+    // While a restart waits, no turn starts: what happened wakes the lead after it, or a
+    // minute later if it no longer waits (#1800).
+    if s.agent.restart_waits() {
+        schedule(s, id, now() + 60_000);
+        return;
+    }
     let at = now();
     let store = Sessions::of(&s.info.profile);
     let lead = store.settings().unwrap_or_default().turns_per_day;

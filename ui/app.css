@@ -110,6 +110,14 @@ svg text { stroke: none; }
   gap: 8px; padding: 8px 12px;
   background: var(--info-soft); border: 1px solid var(--border);
 }
+/* A restart its owner asked for waits for the agent to be idle (#1800): under the top bar until
+   the agent is back. */
+.restart-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px;
+  padding: 8px 20px; background: var(--info-soft); border-bottom: 1px solid var(--border);
+}
+.restart-banner[hidden] { display: none; }
+.restart-banner p { margin: 0; overflow-wrap: anywhere; }
 dialog[open]:has(> .update-banner:not([hidden])) { display: flex; flex-direction: column; }
 dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { min-height: 0; }
 
@@ -1906,6 +1914,8 @@ dialog h2 { font-size: 16px; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
 .check input { margin-top: 3px; accent-color: var(--accent); }
 .form-error { margin: 0; color: var(--danger); font-size: 13px; min-height: 1.2em; }
+/* The agent restarts in a moment (#1800): a notice to ask again, not a failure. */
+.form-error .restarting-notice { color: var(--muted); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog-actions .btn.danger:first-child { margin-right: auto; }
 .share-team { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }

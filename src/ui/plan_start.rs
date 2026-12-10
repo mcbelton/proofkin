@@ -485,7 +485,7 @@ fn start_plan_now_with(
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
-        .try_work_in_progress()
+        .try_work(crate::agent::WorkKind::PlanRun)
         .map_err(|error| error.to_string())?;
     let plan = Plan::parse(&text).map_err(|e| format!("{e:#}"))?;
     let profile = s.profile_now();

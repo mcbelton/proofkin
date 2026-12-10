@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "RESTART-WAIT-SHOWN-IN-UI-1800",
+      "area": "web-ui",
+      "claim": "While a restart its owner asked for (`proofkin --upgrade`) waits for the agent to be idle, the web UI shows, in a banner under its top bar and under Settings › This agent, the agent's status: the release it will restart to and what it waits for (\"Will restart to v9.9.9 when idle; waiting for 1 chat question\"). Both follow the status as it changes and go once the agent is back without one (#1800).",
+      "tests": [
+        "ui::peer_cards_and_local_settings_show_the_sign_in_service"
+      ]
+    },
+    {
+      "id": "RESTART-REFUSAL-IS-A-NOTICE-1800",
+      "area": "web-ui",
+      "claim": "When the agent turns new work away because a restart waits (503 with `restarting`), the web UI shows its words where the request was made as a notice to ask again once it's back, not as a failure, keeping what was typed: a chat question in Chat, Ask again on a Tasks card, the plan designer's Describe a workflow (without marking the description invalid), and the lead's next turn after an approval in Develop. Other refusals still show as errors (#1800).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests",
+        "ui::describing_a_workflow_gives_a_plan_shown_as_its_graph"
+      ]
+    }
+  ]
+}

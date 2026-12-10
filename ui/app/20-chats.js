@@ -466,7 +466,7 @@ async function askWorkiq(chosen, text, input = null) {
     if (i >= 0) thread.turns.splice(i, 1);
     if (authLost || thread !== chat.thread) return;
     if (input && !input.value) input.value = text;
-    $("#chat-error").textContent = err.message;
+    showRequestError($("#chat-error"), err);
     renderAskConversation();
     renderChatAsk();
   }

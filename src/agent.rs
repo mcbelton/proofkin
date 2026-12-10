@@ -62,7 +62,9 @@ use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
-pub use peer_upgrade::{UpgradeActivity, UpgradeWait};
+pub use peer_upgrade::{
+    RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeWait, Work, WorkKind,
+};
 pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
 
@@ -392,6 +394,12 @@ pub enum Event {
     },
     /// A request, decision or result in either direction.
     PeerUpgrade(UpgradeActivity),
+    /// What a restart its owner asked for waits for changed, or it no longer waits (#1800):
+    /// `begun` when it just started to.
+    RestartWait {
+        wait: Option<RestartWait>,
+        begun: bool,
+    },
     /// A peer's models, or the ones its account offers, changed (see
     /// [`PeerInfo::models`] and [`PeerInfo::offers`]).
     PeerModels {
@@ -801,7 +809,10 @@ struct PeerHandle {
 /// a connection, so it survives a duplicate connection being replaced.
 struct PendingTask {
     peer: EndpointId,
-    _work: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    /// Holds this agent busy (see [`Agent::work_in_progress`]) until the result comes, unless
+    /// the plan run that waits for it takes it up again after a restart (see
+    /// [`Agent::keep_through_restart`]).
+    work: Option<Work>,
     reply: oneshot::Sender<Result<Delivered, String>>,
     /// The request, re-sent over every new connection to `peer` until answered: a
     /// request queued on a connection that is then replaced would otherwise be lost.
@@ -1049,6 +1060,10 @@ struct Inner {
     worktrees_dir: PathBuf,
     /// Approval requests waiting for this agent's user, by local id.
     approvals: Mutex<BTreeMap<u64, IncomingApproval>>,
+    /// The answers this agent gave to peers' approval requests, by requester and request, and
+    /// when: a request sent again, by a requester back from a restart, gets the same answer
+    /// (#1800).
+    answered: Mutex<HashMap<(EndpointId, u64), (tokio::time::Instant, Message)>>,
     /// Serializes reading and publishing this profile setting to open sign-offs.
     delegate_signoffs: Mutex<watch::Sender<bool>>,
     /// Peers' tasks waiting for a slot and holding one.
@@ -1087,6 +1102,8 @@ struct Inner {
     reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
     /// Pull request reviews asked of peers and not answered yet, by request id.
     review_waits: Mutex<HashMap<u64, peer_reviews::ReviewWait>>,
+    /// The reviews this agent runs, or posted, for peers, by what they review (#1800).
+    reviewed: Mutex<HashMap<peer_reviews::ReviewKey, peer_reviews::Reviewed>>,
     /// Pull request approvals asked of peers and not answered yet, by request id.
     approve_waits: Mutex<HashMap<u64, peer_approvals::ApproveWait>>,
     /// See [`AgentConfig::repo_link_profile`].
@@ -1291,6 +1308,7 @@ impl Agent {
             kept: Mutex::new(HashSet::new()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
+            answered: Mutex::new(HashMap::new()),
             delegate_signoffs: Mutex::new(watch::Sender::new(false)),
             slots: Mutex::new(Slots::default()),
             machine,
@@ -1315,6 +1333,7 @@ impl Agent {
             bundles: Mutex::new(HashMap::new()),
             reviewer: config.reviewer,
             review_waits: Mutex::new(HashMap::new()),
+            reviewed: Mutex::new(HashMap::new()),
             approve_waits: Mutex::new(HashMap::new()),
             repo_link_profile: config.repo_link_profile,
             repo_link_waits: Mutex::new(HashMap::new()),
@@ -1973,6 +1992,22 @@ impl Agent {
     /// agent, or an ordinary task or approval request for the task grace.
     pub fn keep_on_exit(&self, task_id: u64) {
         self.inner.kept.lock().unwrap().insert(task_id);
+    }
+
+    /// Leaves task `task_id` running when this agent stops, as [`Agent::keep_on_exit`] does,
+    /// and lets this agent restart while it waits for the task (#1800): the plan run that
+    /// waits for it keeps it for a restart and takes it up again after one, so a restart
+    /// loses nothing of it.
+    pub(crate) fn keep_through_restart(&self, task_id: u64) {
+        self.keep_on_exit(task_id);
+        let work = self
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .get_mut(&task_id)
+            .and_then(|task| task.work.take());
+        drop(work);
     }
 
     pub(crate) fn report_automatic_merge(&self, text: String) {

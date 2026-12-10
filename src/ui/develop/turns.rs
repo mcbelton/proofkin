@@ -71,7 +71,7 @@ pub(super) fn begin_with(
             Place::Here(runner, share.path)
         }
     };
-    let active = s.agent.try_work_in_progress().map_err(bad_request)?;
+    let active = crate::ui::new_work(&s.agent, crate::agent::WorkKind::DevelopTurn)?;
     let turn = develop::new_id();
     {
         let mut turns = s.develop.turns();

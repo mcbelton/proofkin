@@ -10410,6 +10410,69 @@ async fn plans_prove_claims_with_checks_and_a_team_members_approval() {
     assert!(alice.approvals().is_empty());
 }
 
+/// Issue #1800: a sign-off its approver answers while the boss that asked is away, restarting,
+/// isn't lost: the approver keeps its signed answer, and gives it again when the boss, back,
+/// asks again for the same request as its run does, rather than asking its user a second time.
+#[tokio::test]
+async fn an_approver_gives_a_boss_back_from_a_restart_the_answer_it_gave_while_it_was_away() {
+    let mut alice = Node::new("alice");
+    let mut boss = Node::new("boss");
+    mutual(&mut alice, &mut boss);
+    // The same boss once it restarts: its key and allowlist.
+    let mut back = Node::new("boss");
+    back.key = boss.key.clone();
+    back.trust = boss.trust.clone();
+    let (alice, mut alice_events) = alice.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(alice.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let ask = proofkin::agent::ApprovalAsk {
+        title: "Plan step ok".into(),
+        text: "Ship it?".into(),
+        preview: Default::default(),
+        changes: false,
+    };
+    let task_id = boss.new_task_id();
+    let asking = tokio::spawn({
+        let (boss, ask, approver) = (boss.clone(), ask.clone(), alice.id());
+        async move {
+            boss.request_approval_as(Some(approver), task_id, &ask)
+                .await
+        }
+    });
+    let Event::ApprovalRequested { id, .. } = next_matching(&mut alice_events, |e| {
+        matches!(e, Event::ApprovalRequested { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+
+    // The boss stops to restart; its run keeps the request, which stays open.
+    boss.keep_on_exit(task_id);
+    boss.shutdown().await;
+    asking.abort();
+    wait_until(|| alice.peers().is_empty()).await;
+    assert_eq!(alice.approvals().len(), 1);
+    // Its approver answers meanwhile: the boss, away, doesn't get it.
+    alice.answer_approval(id, true, "ship it").await.unwrap();
+
+    // Back, the boss asks again for the same request, and gets the answer given.
+    let (boss, _be) = back.start().await;
+    boss.connect(alice.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let answered = timeout(
+        wait(),
+        boss.rejoin_approval(Some(alice.id()), task_id, &ask),
+    )
+    .await
+    .expect("the approver gave the answer it kept")
+    .unwrap();
+    assert!(answered.ok && answered.verified, "{answered:?}");
+    assert_eq!(answered.output, "Approved by alice: ship it");
+    assert!(alice.approvals().is_empty(), "its user isn't asked again");
+}
+
 #[tokio::test]
 async fn plans_save_verified_results_as_knowledge_and_use_it_later() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);

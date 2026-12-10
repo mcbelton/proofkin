@@ -79,10 +79,30 @@ Run `proofkin --upgrade` (or `proofkin --update`) to install the latest release.
 replaces the release binary in place after checking the download against `SHA256SUMS`
 and its attestation of who built it (below).
 If both the agent and its [sign-in service](#running-an-agent-unattended) are running,
-the command asks the agent to restart through the service when idle. Otherwise, a
-running agent keeps the old version until you restart it. A digital worker started by
-its owner's agent restarts with that agent. For builds from source, update the way you
-built Proofkin. For private repositories, use the installer instead.
+the command asks the agent to restart through the service when idle; otherwise, a
+running agent keeps the old version until you restart it. A boss restarts by itself this
+way even with plans running, so you don't need to stop it. It waits only for the local work
+a restart would lose: chat questions (also those to the digital workers it supervises),
+plan drafts, Develop turns, checks and tasks, and the short sections of a web UI plan run
+that save its record, post to GitHub, merge or start a step. While the restart waits, a
+new section waits up to 30 seconds before it starts, so sections that keep starting can't
+hold the restart off; one that takes in a step's result or a sign-off that came doesn't
+wait. A plan run that waits, for its steps on peers, CI, sign-offs or `wait:`, doesn't
+hold up the restart: the run [goes on after it](#plan-resume), without posting a comment,
+merging or starting a step a second time, or losing a step's result or a sign-off. A
+sign-off you answer once the restart has begun is refused, as a notice to answer again
+once the agent is back and asks again. A plan run that isn't kept for a restart, such as
+a scheduled plan on an agent without its web UI, holds it up until the run ends. While the
+restart waits, the agent takes no new chat questions (also to its digital workers), plan
+drafts, Develop turns, tasks or checks: it answers at once that it is restarting in a
+moment, to ask again once it's back. The web UI shows that answer as a notice where you
+asked, not as a failure, and a banner under its top bar says what the restart waits for
+until the agent is back. Nor does the agent propose next steps in Microsoft 365 for a chat
+answer that comes meanwhile. **Settings › This agent**, `proofkin peers list` and `/peers` on
+its terminal say so too, such as "Will restart to v0.57.0 when idle; waiting for 1 chat
+question". A digital worker started by its owner's agent restarts with that agent. For
+builds from source, update the way you built Proofkin. For private repositories, use the
+installer instead.
 
 To let an agent update itself, turn on **Install new releases when idle** beside
 **Automatic peer upgrades** in the **Plans** card, or run
@@ -2503,7 +2523,12 @@ again (it waits up to 30 seconds for them):
   awake time for that peer; after that the step fails (a squad step can move to another
   member).
 - A sign-off is asked again under the same request, without duplicating an approval
-  that's still open. Remote approval requests still use the ordinary task grace.
+  that's still open. One its approver on another agent answered while the agent was away
+  isn't asked of them again: their agent keeps the answer for 24 hours and gives it to the
+  request asked again. Remote approval requests still use the ordinary task grace.
+- A pull request step's peer reviews are asked for again, but a peer doesn't review the
+  same head twice: asked again, its agent gives the review it is running or posted (kept
+  for 24 hours), and nothing more goes on GitHub.
 - The steps after them run as usual, the run's issues on GitHub are the ones it had, those
   its steps got after it started included (nothing is made again; the step issues GitHub's
   limit still held back are made once it allows), and the run is saved once, when it ends.

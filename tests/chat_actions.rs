@@ -42,11 +42,16 @@ const ANA_MAIL_LINK: &str = "https://outlook.office.com/mail/inbox/id/AAMkAnaMai
 
 /// This agent's model, as it proposes next steps: a reply in the launch chat for the answer
 /// about it, and for Ana's mail a reply to her with what a model fooled by the instruction her
-/// mail quotes adds (a copy to eve, a forward to eve, declining the board meeting).
+/// mail quotes adds (a copy to eve, a forward to eve, declining the board meeting). With
+/// `held`, it answers [`HELD`] once that gate opens.
 #[derive(Default)]
 struct Proposer {
     prompts: Mutex<Vec<String>>,
+    held: Option<Arc<tokio::sync::Semaphore>>,
 }
+
+/// The question [`Proposer::held`] holds.
+const HELD: &str = "When does Osprey launch?";
 
 #[async_trait]
 impl Executor for Proposer {
@@ -56,6 +61,11 @@ impl Executor for Proposer {
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.prompts.lock().unwrap().push(task.prompt.clone());
+        if task.prompt == HELD
+            && let Some(gate) = &self.held
+        {
+            gate.acquire().await.unwrap().forget();
+        }
         let steps = if task.prompt.contains("sent you the launch notes") {
             mail_steps()
         } else if task.prompt.contains(ASKED) {
@@ -164,9 +174,22 @@ struct Page {
 }
 
 async fn page(home: &Path, proposer: Arc<Proposer>) -> Page {
+    page_run(home, proposer, false).await
+}
+
+/// [`page`], its agent run by its sign-in service when `service`, which restarts it when asked
+/// (#1800).
+async fn page_run(home: &Path, proposer: Arc<Proposer>, service: bool) -> Page {
     let mut config = AgentConfig::new(OWNER, SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
+    if service {
+        let profile = Profile::open_in(home, OWNER).unwrap();
+        let run = json!({ "args": [], "working_dir": home });
+        std::fs::write(profile.dir.join("service.json"), run.to_string()).unwrap();
+        config.upgrade_profile = Some(profile);
+        config.service = true;
+    }
     let (agent, events) = Agent::bind(config).await.unwrap();
     let info = UiInfo {
         profile: Profile::open_in(home, OWNER).unwrap(),
@@ -330,6 +353,18 @@ fn audited(profile: &Profile) -> (Vec<ChatActionRecord>, String) {
 
 fn temp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
+}
+
+/// Waits until `done` holds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let waited = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(wait(), waited)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
 }
 
 /// An answer from Microsoft 365 Copilot that points to a reply in a Teams chat gets a card:
@@ -787,5 +822,54 @@ async fn an_archived_or_deleted_conversations_actions_cant_be_made_any_more() {
     let (status, gone) = owner.make(&id, &card, &digest).await;
     assert_eq!(status, 404, "{gone}");
     assert!(writes(state.path()).is_empty());
+    owner.agent.shutdown().await;
+}
+
+/// Issue #1800: an answer that comes while a restart its owner asked for (`proofkin
+/// --upgrade`) waits for its question is kept, but gets no next steps proposed: that would be
+/// new work, which the restart would wait for as well. The restart goes ahead once the question
+/// is answered, and this agent's model is asked nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_comes_while_a_restart_waits_gets_no_next_steps_and_the_restart_goes_on() {
+    let (home, bin, state) = (temp(), temp(), temp());
+    let cli = fake_workiq_cli_at(bin.path(), state.path(), "chat-actions");
+    let profile = sign_in(home.path(), &cli, true);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let proposer = Arc::new(Proposer {
+        held: Some(gate.clone()),
+        ..Proposer::default()
+    });
+    let owner = page_run(home.path(), proposer, true).await;
+    // Asked of this agent's model, the question runs as `proofkin --upgrade` asks for a restart.
+    let body = json!({
+        "target": "local", "provider": "copilot", "prompt": HELD, "lookup_context": false,
+    });
+    let (status, asked) = owner.call("POST", "/api/chat/ask", body).await;
+    assert_eq!(status, 200, "{asked}");
+    let id = asked["conversation"].as_str().unwrap().to_owned();
+    until("the model answers it", || !owner.prompts().is_empty()).await;
+    std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    until("the restart waits for it", || owner.agent.restart_waits()).await;
+
+    gate.add_permits(1);
+    tokio::time::timeout(wait(), owner.agent.wait_restarting())
+        .await
+        .expect("the agent restarts once the question is answered");
+    let shown = tokio::time::timeout(wait(), async {
+        loop {
+            let (status, shown) = owner.conversation(&id).await;
+            assert_eq!(status, 200, "{shown}");
+            let messages = shown["messages"].as_array().unwrap();
+            if messages.iter().any(|m| m["role"] == "answer") {
+                return shown;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("its answer is kept");
+    assert_eq!(shown["actions"], json!([]), "{shown}");
+    assert_eq!(shown["proposing"], json!([]), "{shown}");
+    assert_eq!(owner.prompts(), [HELD], "no next steps were asked for");
     owner.agent.shutdown().await;
 }

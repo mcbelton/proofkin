@@ -8,10 +8,20 @@ use iroh::EndpointId;
 use tokio::sync::{oneshot, watch};
 
 use super::delegation::{CancelOnDrop, reply_result};
+use super::peer_upgrade::{Restarting, UPGRADING, Work, WorkKind};
 use super::{Agent, Delivered, Event, Inner, PeerGone, PendingTask, peer_control};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::llm::{Executor, LlmTask};
 use crate::protocol::{Message, Origin};
+
+/// What an answer to this agent's own request is told once a restart holds the agent idle:
+/// the request comes back with it, to be answered then (#1800).
+pub const RESTARTING_ANSWER: &str = "This agent is restarting in a moment to finish its upgrade. \
+     Answer again once it's back: it asks you again then.";
+
+/// How long an answer to this agent's own request holds it busy once the work that waits for
+/// it has it, such as a plan run, which takes it in at once with its own hold (#1800).
+const ANSWER_HAND_ON: Duration = Duration::from_secs(5);
 
 /// An approval request waiting for this agent's user.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -263,7 +273,7 @@ impl Agent {
             task_id,
             PendingTask {
                 peer: target,
-                _work: None,
+                work: None,
                 reply,
                 request: request.clone(),
                 progress: None,
@@ -512,7 +522,7 @@ impl Agent {
         if let Some(answered) = self.answer_knowledge_approval(id, answer, delegated.is_some()) {
             return answered;
         }
-        let request = {
+        let (request, hold) = {
             let mut approvals = self.inner.approvals.lock().unwrap();
             let request = approvals
                 .get(&id)
@@ -532,7 +542,18 @@ impl Agent {
                     bail!("say what to change");
                 }
             }
-            approvals.remove(&id).expect("the request is still open")
+            // An answer to this agent's own request, such as its plan run's sign-off, holds it
+            // busy until the run has it: a restart doesn't lose it (#1800). Once a restart
+            // holds the agent idle, it is refused, and the request stays open.
+            let hold = if request.requester == self.id() {
+                self.answer_hold()?
+            } else {
+                None
+            };
+            (
+                approvals.remove(&id).expect("the request is still open"),
+                hold,
+            )
         };
         let _ = self.inner.events.send(Event::ApprovalClosed { id });
         let approved = answer == Answer::Approve;
@@ -597,6 +618,14 @@ impl Agent {
                     round: None,
                 }),
             );
+            // The run that waits for it takes it in at once, with a hold of its own: until it
+            // has, this one keeps a restart off.
+            if let Some(hold) = hold {
+                tokio::spawn(async move {
+                    tokio::time::sleep(ANSWER_HAND_ON).await;
+                    drop(hold);
+                });
+            }
         } else {
             let msg = Message::TaskResult {
                 task_id: request.task_id,
@@ -610,9 +639,28 @@ impl Agent {
                 usage: None,
                 round: None,
             };
+            // Kept for its requester to ask for again, back from a restart that lost the
+            // answer or kept it from coming (#1800).
+            self.inner
+                .keep_answer(request.requester, request.task_id, &msg);
             self.inner.deliver(request.requester, msg).await;
         }
         Ok(())
+    }
+
+    /// Holds this agent busy while an answer to its own request goes to the work that waits
+    /// for it (see [`ANSWER_HAND_ON`]). While a restart or an upgrade's install holds it idle,
+    /// the answer would be lost: it is refused (#1800). Held idle only for a moment, such as
+    /// while it goes offline, it goes without a hold: nothing restarts.
+    fn answer_hold(&self) -> Result<Option<Work>> {
+        if let Some(hold) = self.inner.upgrades.try_work(Some(WorkKind::RunSection)) {
+            return Ok(Some(hold));
+        }
+        if self.restarting() || self.restart_waits() {
+            return Err(anyhow::Error::new(Restarting).context(RESTARTING_ANSWER));
+        }
+        ensure!(!self.inner.upgrades.installing(), "{UPGRADING}");
+        Ok(None)
     }
 }
 
@@ -696,6 +744,26 @@ impl Inner {
         Some(id)
     }
 
+    /// Keeps `answer`, this agent's answer to `requester`'s approval request `task_id`, for
+    /// [`Inner::kept_answer`]: as long as a plan step's result is kept for its requester (see
+    /// [`super::AgentConfig::step_retention`]).
+    pub(super) fn keep_answer(&self, requester: EndpointId, task_id: u64, answer: &Message) {
+        let mut answered = self.answered.lock().unwrap();
+        answered.retain(|_, (at, _)| at.elapsed() < self.step_retention);
+        answered.insert(
+            (requester, task_id),
+            (tokio::time::Instant::now(), answer.clone()),
+        );
+    }
+
+    /// The answer this agent gave to `requester`'s approval request `task_id`, if it is kept:
+    /// what it says to the request sent again, rather than asking its user again (#1800).
+    pub(super) fn kept_answer(&self, requester: &EndpointId, task_id: u64) -> Option<Message> {
+        let answered = self.answered.lock().unwrap();
+        let (at, answer) = answered.get(&(*requester, task_id))?;
+        (at.elapsed() < self.step_retention).then(|| answer.clone())
+    }
+
     /// Drops `requester`'s approval request for its `task_id` (withdrawn).
     pub(super) fn withdraw_approval(&self, requester: &EndpointId, task_id: u64) {
         let ids: Vec<u64> = {
@@ -747,7 +815,7 @@ impl Inner {
             task_id,
             PendingTask {
                 peer: me,
-                _work: None,
+                work: None,
                 reply,
                 request: None,
                 progress: None,

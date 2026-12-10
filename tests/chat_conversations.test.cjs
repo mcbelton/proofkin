@@ -395,6 +395,15 @@ async function m365Cases() {
   assert.equal($("#chat-error").textContent, "This conversation's Microsoft 365 answers came for another account. Start a new conversation.");
   assert.equal($("#chat-error").getAttribute("role"), "alert");
   assert.equal($("#chat-input").value, "Who reviews it?");
+  // Turned away because the agent restarts in a moment to finish its upgrade (#1800): its words
+  // as a notice to ask again once it's back, not as a failure, keeping what was typed.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+  routes = { "POST /api/chat/ask": () => ({ status: 503, body: { error: restarting, restarting: true } }) };
+  await sandbox.submitComposer();
+  const notice = $("#chat-error").querySelector(".restarting-notice");
+  assert.ok(notice, "a notice, not an error");
+  assert.equal(notice.textContent, restarting);
+  assert.equal($("#chat-input").value, "Who reviews it?");
   routes = {};
   $("#chat-input").value = "";
 }

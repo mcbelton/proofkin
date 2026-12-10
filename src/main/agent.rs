@@ -631,6 +631,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::Chat { from, text, .. } => println!("<{from}> {text}"),
                 Event::PrivateChat(_) => {}
                 Event::PeerUpgrade(activity) => println!("{}", activity.text),
+                Event::RestartWait {
+                    wait: Some(wait),
+                    begun: true,
+                } => println!("{}", wait.text()),
+                Event::RestartWait { .. } => {}
                 Event::PeerControl { warn: _, text } => println!("{text}"),
                 Event::PeerReview { warn: _, text } => println!("{text}"),
                 Event::PeerAccount { warn: _, text } => println!("{text}"),
@@ -828,6 +833,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 }
             }
             "/peers" => {
+                if let Some(wait) = agent.restart_wait() {
+                    println!("  This agent: {}", wait.text());
+                }
                 let peers = agent.peers();
                 for peer in &peers {
                     let shares: Vec<String> = peer
@@ -1010,7 +1018,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 match parsed {
                     Err(e) => eprintln!("{e:#}"),
                     Ok((text, plan, ready, work, track_plan)) => {
-                        let doing_work = match agent.try_work_in_progress() {
+                        let doing_work = match agent.try_work(proofkin::agent::WorkKind::PlanRun) {
                             Ok(guard) => guard,
                             Err(error) => {
                                 eprintln!("{error:#}");
@@ -1251,7 +1259,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     m365 = None;
                     println!("New Microsoft 365 conversation.");
                 } else {
-                    match agent.try_work_in_progress() {
+                    match agent.try_new_work(proofkin::agent::WorkKind::ChatQuestion) {
                         Ok(_work) => {
                             let _label = agent.name_active_work("Microsoft 365 chat".into());
                             let ask = ask_m365(&profile, &mut m365, rest);
@@ -1273,7 +1281,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     let executor = executor.clone();
                     let label = format!("{} (local)", task.provider);
                     let ctx = local.clone();
-                    let work = match agent.try_work_in_progress() {
+                    let work = match agent.try_new_work(proofkin::agent::WorkKind::Task) {
                         Ok(guard) => guard,
                         Err(error) => {
                             eprintln!("{error:#}");

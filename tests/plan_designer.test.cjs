@@ -391,9 +391,12 @@ async function describeCase() {
   const text = "a @w:app One";
   const asked = [];
   let fail = null;
+  // An error as the page's api() throws it, with the agent's answer.
+  let failWith = null;
   const page = designer(text, {
     describe: async (goal) => {
       asked.push(goal);
+      if (failWith) throw failWith;
       if (fail) throw new Error(fail);
       return drafted;
     },
@@ -430,10 +433,26 @@ async function describeCase() {
   assert.equal(go.textContent, "Draft the workflow");
   assert.equal(page.text, text, "the plan unchanged");
 
+  // The agent turns the draft away because it restarts in a moment to finish its upgrade
+  // (#1800): its words as a notice to ask again once it's back, not an error on what was typed.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+  goal.removeAttribute("aria-invalid");
+  fail = null;
+  failWith = Object.assign(new Error(restarting), { status: 503, body: { error: restarting, restarting: true } });
+  await fire(form(), "submit");
+  failWith = null;
+  const notice = error.querySelector(".restarting-notice");
+  assert.ok(notice, "a notice, not an error");
+  assert.equal(notice.textContent, restarting);
+  assert.equal(goal.getAttribute("aria-invalid"), null, "nothing wrong with what was typed");
+  assert.equal(goal.value, "Fix the login bug, then let me sign it off");
+  assert.equal(go.disabled, false);
+  assert.equal(page.text, text, "the plan unchanged");
+
   // Drafted: the plan replaces this one, shown as its graph, the first step focused.
   fail = null;
   await fire(form(), "submit");
-  assert.deepEqual(asked, ["Fix the login bug, then let me sign it off", "Fix the login bug, then let me sign it off"]);
+  assert.deepEqual(asked, ["Fix the login bug, then let me sign it off", "Fix the login bug, then let me sign it off", "Fix the login bug, then let me sign it off"]);
   assert.equal(page.text, drafted.plan);
   assert.equal(section.hidden, true, "the form closes");
   assert.equal(button.getAttribute("aria-expanded"), "false");

@@ -141,7 +141,7 @@ pub(super) fn start_resumed(
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
-        .try_work_in_progress()
+        .try_work(crate::agent::WorkKind::PlanRun)
         .map_err(|error| error.to_string())?;
     let crate::resume::ReadyResume {
         resumed,
@@ -291,7 +291,7 @@ pub(super) fn start_resumed(
 }
 
 pub(super) enum PlanStart {
-    New(tokio::sync::OwnedRwLockReadGuard<()>),
+    New(crate::agent::Work),
     Restarted,
 }
 
@@ -570,7 +570,10 @@ async fn watch_waits(
             ))
             .await;
         }
+        // What it saw met, or blocked, is kept with the run before a restart (#1800).
+        let section = Box::pin(shared.agent.run_section()).await;
         let (met, blocked) = pauses.saw(seen);
+        drop(section);
         for text in blocked {
             shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
         }
@@ -737,6 +740,8 @@ pub(super) async fn check_start(
     if checked {
         linked.read_pulls(&profile).await;
     }
+    // The waits it finds are kept with the run before a restart (#1800).
+    let _section = Box::pin(shared.agent.run_section()).await;
     let mut starting = shared.starting.lock().unwrap();
     // Its owner may have started it without waiting meanwhile.
     if !starting.contains(&plan_id) {
@@ -885,9 +890,18 @@ async fn run_plan_here(
         saved,
         start,
     } = launch;
-    let (_work, restarted) = match start {
+    // It holds this agent busy while its start posts to GitHub and saves what it is kept with
+    // for a restart, and from then on only while it does something else a restart would cut
+    // short: it goes on after a restart (#1800, see [`crate::plan::run_plan_reporting`]).
+    let (starting, restarted) = match start {
         PlanStart::New(active) => (active, false),
-        PlanStart::Restarted => (shared.agent.work_in_progress().await, true),
+        PlanStart::Restarted => (
+            shared
+                .agent
+                .work_in_progress(crate::agent::WorkKind::PlanRun)
+                .await,
+            true,
+        ),
     };
     let _awake = shared.agent.plan_in_progress();
     let dir = shared.info.profile.runs_in_progress_dir();
@@ -983,21 +997,16 @@ async fn run_plan_here(
             }
         }
     };
-    if let Some(t) = &tracking
-        && !restarted
-    {
-        show_tracked(&shared, &step_ids, &t.tracked, 0);
+    if let Some(t) = &tracking {
+        t.hold_with(&shared.agent);
+        if !restarted {
+            show_tracked(&shared, &step_ids, &t.tracked, 0);
+        }
     }
     // Steps that ended before a restart, or in the run this one resumes, were shown and
     // tracked then: until a sign-off has one done again.
     let mut ended_before: std::collections::HashSet<String> =
         progress.finished.keys().cloned().collect();
-    if restarted {
-        tokio::select! {
-            _ = wait_for_peers(&shared, &ready, &ended_before) => {},
-            _ = cancellation.cancelled() => {},
-        }
-    }
     let resume = progress.resume();
     let work_log = match (&resuming, &earlier) {
         (Some(r), Some(earlier)) => {
@@ -1080,6 +1089,16 @@ async fn run_plan_here(
             }
         });
         plan_priority::show_priority(&shared, &step_ids, order.priority());
+    }
+    // All it took in on its start is kept: from now on it holds this agent busy only while
+    // it does what a restart would cut short (#1800).
+    drop(starting);
+    // After a restart, its peers connect again before its steps that didn't start are sent.
+    if restarted {
+        tokio::select! {
+            _ = wait_for_peers(&shared, &ready, &ended_before) => {},
+            _ = cancellation.cancelled() => {},
+        }
     }
     // What it waits for holds it until met (#1094); the plans and open pull requests that
     // touch its files show on its card as it starts.
@@ -1295,6 +1314,10 @@ async fn run_plan_here(
         },
     )
     .await;
+    // Its end holds this agent busy: its tracking's last posts, its saved record, and its
+    // retrospective and development lessons (#1800). It takes its end in at once, as it does
+    // what came to it.
+    let _ending = Box::pin(shared.agent.take_in()).await;
     // An ended plan has nothing left to pause, resume or move.
     watcher.abort();
     if let Some(overlaps) = overlaps {

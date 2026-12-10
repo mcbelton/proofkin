@@ -260,7 +260,7 @@ async function tryChecksDetect() {
   } catch (err) {
     if (open !== checksDetect.open) return;
     $("#checks-detect-status").textContent = "";
-    $("#checks-detect-error").textContent = err.message;
+    showRequestError($("#checks-detect-error"), err);
   } finally {
     if (open === checksDetect.open) {
       checksDetectBusy(false);
@@ -793,7 +793,8 @@ function renderApprovals() {
           : how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
       } catch (err) {
         button.disabled = false;
-        error.textContent = err.message;
+        // Refused while the agent restarts in a moment (#1800): a notice, the note kept.
+        showRequestError(error, err);
       }
     };
     const details = el("details", { open: pull }, el("summary", { text: "What you're approving" }),

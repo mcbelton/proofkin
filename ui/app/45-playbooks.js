@@ -972,7 +972,7 @@ async function submitPlanDraft(e) {
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Draft without images.
     if (images?.failed(err)) images.point();
-    else error.textContent = err.message;
+    else showRequestError(error, err);
   } finally {
     planDrafting = false;
     images?.disable(false);

@@ -625,6 +625,10 @@ pub(in crate::ui) async fn decide(
         Err((_, Json(error))) => {
             reply["session"] = view(s, &session);
             reply["next_turn"] = error["error"].clone();
+            // Refused because the agent restarts in a moment: a notice, not a failure (#1800).
+            if error["restarting"] == true {
+                reply["restarting"] = json!(true);
+            }
             follow::after_turn(s, &session.id);
         }
     }

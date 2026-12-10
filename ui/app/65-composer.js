@@ -454,9 +454,9 @@ async function submitComposer(e) {
     // Images the agent refused: the box says so in its words, with Send without images.
     refused = Boolean(imageBox?.failed(err));
     if (refused) return;
-    if (chatting) $("#chat-error").textContent = err.message;
-    else if (developing) $("#develop-error").textContent = err.message;
-    else toast(err.message, "error");
+    if (chatting) showRequestError($("#chat-error"), err);
+    else if (developing) showRequestError($("#develop-error"), err);
+    else toast(err.message, isRestarting(err) ? "" : "error");
   } finally {
     composerBusy = false;
     updateComposer();

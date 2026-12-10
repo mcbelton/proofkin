@@ -10,7 +10,8 @@
 //   automatically ("approves PRs") or by asking its owner ("approves if asked").
 // approvals: a peer's request to approve a pull request waits in the owner's Approvals with
 //   what code checked and a link to it, and is answered with Approve or Decline (a note
-//   optional), while other requests still need a note to reject.
+//   optional), while other requests still need a note to reject. An answer refused while the
+//   agent restarts shows as a notice (#1800).
 // audit:     the approving peer's audit log shows each approval and decline, in words.
 "use strict";
 const assert = require("node:assert/strict");
@@ -182,6 +183,8 @@ async function approvalsCases() {
   };
   const sent = [];
   const toasts = [];
+  // What the agent answers instead, when set: the page's api() throws it.
+  let refusal = null;
   const state = {
     approvals: [{
       id: 41, from: "boss", title: "Approve ada/app#7 for boss?", text: "What code checked on that head:\n\n- checks: ci passed",
@@ -194,7 +197,10 @@ async function approvalsCases() {
   const render = Object.assign(loadApp({}), {
     Node, document, state,
     $: (sel) => nodes[sel],
-    api: async (url, options) => sent.push({ url, body: JSON.parse(options.body) }),
+    api: async (url, options) => {
+      if (refusal) throw refusal;
+      sent.push({ url, body: JSON.parse(options.body) });
+    },
     toast: (text) => toasts.push(text),
     renderMarkdown: (text) => new Node("markdown", text),
     mdPreview: { attach: (note) => ({ box: note }) },
@@ -238,6 +244,25 @@ async function approvalsCases() {
   await button(other, "Reject").click();
   assert.equal(sent.length, 2, "nothing is sent without a note");
   assert.equal(find(other, (n) => classes(n).includes("form-error")).textContent, "Say why you reject it.");
+
+  // Refused once the agent restarts in a moment to finish its upgrade (#1800): its words show as
+  // a notice to answer again once it's back, not as a failure, and the note and Approve stay.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Answer again once it's back: it asks you again then.";
+  refusal = Object.assign(new Error(restarting), { status: 503, body: { error: restarting, restarting: true } });
+  find(other, (n) => n.tag === "textarea").value = "Not yet";
+  await button(other, "Approve").click();
+  const error = find(other, (n) => classes(n).includes("form-error"));
+  const notice = find(error, (n) => classes(n).includes("restarting-notice"));
+  assert.ok(notice, "a notice, not an error");
+  assert.equal(error.textContent, restarting);
+  assert.equal(find(other, (n) => n.tag === "textarea").value, "Not yet");
+  assert.equal(button(other, "Approve").disabled, false);
+  assert.equal(toasts.length, 2, "not answered");
+  // Another refusal is an error again.
+  refusal = Object.assign(new Error("there is no open approval request 42"), { status: 400, body: {} });
+  await button(other, "Approve").click();
+  assert.equal(find(error, (n) => classes(n).includes("restarting-notice")), undefined);
+  assert.equal(error.textContent, "there is no open approval request 42");
   console.log("ok: a peer's approval request waits in Approvals, answered with Approve or Decline");
 }
 

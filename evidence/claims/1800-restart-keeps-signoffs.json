@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "RESTART-TAKES-IN-SIGNOFF-1800",
+      "area": "upgrades",
+      "claim": "A sign-off its owner answers while a restart its owner asked for (`proofkin --upgrade`) waits, here for a chat question that ends at once, is taken in by its plan run at once and kept before the restart goes ahead: the run doesn't wait on the restart to take in what came to it, and the restart doesn't lose it (#1800).",
+      "tests": [
+        "upgrade::a_sign_off_answered_while_a_restart_waits_is_taken_in_before_the_restart"
+      ]
+    },
+    {
+      "id": "RESTART-REFUSES-LATE-ANSWER-1800",
+      "area": "upgrades",
+      "claim": "Once a requested restart holds the boss idle, its owner's answer to its run's sign-off, which the restart would lose, is refused with words that say to answer again once the agent is back, and the sign-off stays open for the run to ask again after the restart. The web UI shows that refusal on the request as a notice, not as a failure, keeping the note (#1800).",
+      "tests": [
+        "upgrade::an_answer_once_a_restart_holds_the_boss_idle_is_refused_and_the_sign_off_stays_open",
+        "ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline"
+      ]
+    },
+    {
+      "id": "APPROVER-KEEPS-ANSWER-1800",
+      "area": "plans",
+      "claim": "An approver on another agent keeps the signed answer it gave to a boss's sign-off: when the boss, back from a restart during which the answer couldn't reach it, asks again for the same request, it gets that answer, verified, and the approver's user isn't asked a second time (#1800).",
+      "tests": [
+        "agents::an_approver_gives_a_boss_back_from_a_restart_the_answer_it_gave_while_it_was_away"
+      ]
+    },
+    {
+      "id": "REVIEWER-KEEPS-REVIEW-1800",
+      "area": "pull-requests",
+      "claim": "A peer that reviews a boss's pull requests reviews each head once for it: when the boss, back from a restart that lost its answer, asks again for the review of the same head, it gets the review that runs or was posted, and no second review goes on GitHub; a new head is reviewed again (#1800).",
+      "tests": [
+        "lib::agent::peer_reviews::a_review_asked_again_for_the_same_head_gets_the_one_running_or_posted_not_a_second"
+      ]
+    }
+  ]
+}

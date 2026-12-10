@@ -11,7 +11,8 @@
 
 /** The tasks whose Ask again request runs, by ID. */
 const taskAskAgainBusy = new Set();
-/** Why Ask again failed, in the agent's words, by task ID, until it is tried again. */
+/** Why Ask again failed, by task ID, until it is tried again: the agent's words, and whether it
+ * is restarting in a moment (a notice to ask again then, not a failure, #1800). */
 const taskAskAgainErrors = new Map();
 
 /** What the card of a question with images says, in place of Ask again. */
@@ -61,7 +62,9 @@ function taskAskAgainNodes(t) {
       onclick: () => askTaskAgain(t),
     }, busy ? "Asking…" : "Ask again")));
     const error = taskAskAgainErrors.get(t.id);
-    if (error) nodes.push(el("p", { class: "form-error", role: "alert", text: error }));
+    if (error?.restarting) {
+      nodes.push(el("p", { class: "form-error", role: "alert" }, el("span", { class: "restarting-notice", text: error.message })));
+    } else if (error) nodes.push(el("p", { class: "form-error", role: "alert", text: error.message }));
   }
   return nodes;
 }
@@ -84,7 +87,7 @@ async function askTaskAgain(t) {
     if (!state.tasks.some((x) => x.id === task.id)) upsertTask(task);
     toast(`Asked again as task #${task.id}`);
   } catch (err) {
-    taskAskAgainErrors.set(t.id, err.message);
+    taskAskAgainErrors.set(t.id, { message: err.message, restarting: isRestarting(err) });
   } finally {
     taskAskAgainBusy.delete(t.id);
     renderTasks();

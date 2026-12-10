@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "RESTART-WHILE-PLANS-WAIT-1800",
+      "area": "upgrades",
+      "claim": "A restart its owner asked for (`proofkin --upgrade`'s request to the agent's sign-in service) goes ahead at once while a plan run only waits, here for its step on a peer: the run no longer holds the agent busy from start to end. The run goes on after the restart as the same run: its step is waited for again, not sent again, and the run is saved once when it ends (#1800).",
+      "tests": [
+        "ui::a_requested_restart_goes_ahead_while_a_plan_waits_on_a_peer_and_the_run_goes_on"
+      ]
+    },
+    {
+      "id": "RESTART-AFTER-RUN-SECTIONS-1800",
+      "area": "upgrades",
+      "claim": "A plan run kept for a restart holds the agent busy only in the sections a restart would cut short, such as saving its record, posting to GitHub, merging or starting a step: a requested restart waits while one runs, and goes ahead once it ends, while the run waits for its sign-off (#1800).",
+      "tests": [
+        "upgrade::a_requested_restart_waits_while_a_run_saves_its_record_not_while_it_waits"
+      ]
+    }
+  ]
+}

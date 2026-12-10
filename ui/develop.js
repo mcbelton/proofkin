@@ -1827,7 +1827,10 @@ async function developDecide(approval, { approve, note = "", decision = null }, 
       : decision === null ? "Approved: the lead is told what came of it"
         : "Approved as you edited it: the lead is told what came of it");
     developShow(res.session);
-    if (res.next_turn) $("#develop-error").textContent = `The lead couldn't answer: ${res.next_turn}`;
+    if (res.next_turn && res.restarting) {
+      // The agent restarts in a moment (#1800): a notice to go on once it's back, not a failure.
+      $("#develop-error").replaceChildren(el("span", { class: "restarting-notice", text: `The lead couldn't answer yet: ${res.next_turn}` }));
+    } else if (res.next_turn) $("#develop-error").textContent = `The lead couldn't answer: ${res.next_turn}`;
     $("#develop-input").focus();
   } catch (err) {
     developState.deciding = null;
