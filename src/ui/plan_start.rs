@@ -418,7 +418,7 @@ pub(super) fn wait_problems(
     let running = running_plans(s);
     let runs_dir = s.info.profile.runs_dir();
     crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
-        crate::plan::waits::known_plan(&runs_dir, &running, n)
+        crate::plan::waits::known_plan(&runs_dir, &running, &s.ending, n)
     })
 }
 

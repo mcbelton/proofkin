@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-ENDING-1763",
+      "area": "plans",
+      "claim": "A plan counts as known to wait: plan N from its start until its record is saved, then from the saved record. The boss marks a plan whose run has ended as ending before it leaves the running plans, and drops the mark once its record is saved, after its tracking finishes on GitHub. In between, the plan check, POST /api/plans and start_plan accept wait: plan N on it. A wait on it, or on the plan its run resumes, is neither met nor failed and its step doesn't start. Once the record is saved, the wait is judged from it and is met when the record says the plan finished with its pull requests merged. A plan number that never ran here is still refused with \"wait: there is no plan N: name a plan that is running or ran here\".",
+      "tests": [
+        "lib::plan::waits::a_plan_that_ended_is_known_and_waited_for_until_its_record_is_saved",
+        "lib::ui::plan_runs::a_plan_waiting_for_one_that_ended_starts_once_its_record_is_saved"
+      ]
+    }
+  ]
+}

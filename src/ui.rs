@@ -608,6 +608,9 @@ struct Shared {
     running: Mutex<HashMap<u64, TaskControl>>,
     /// How to pause and resume each running plan and its steps, by plan ID (#1035).
     plans: Mutex<HashMap<u64, PlanControl>>,
+    /// The plans whose run has ended, from before they leave `plans` until their record is
+    /// saved (#1763): only `wait: plan N` checks see them (see [`plan_runs::leave_running`]).
+    ending: crate::plan::waits::Ending,
     /// The plans of `plans` that haven't started (#1593): until they pass the check at their
     /// start (see [`plan_runs::check_start`]), they hold no other plan. Held while that check
     /// runs, so that the checks run one at a time.
@@ -1506,6 +1509,7 @@ async fn start_inner(
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
+        ending: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
