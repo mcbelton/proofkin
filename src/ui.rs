@@ -121,8 +121,8 @@ use plan_controls::{
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
-    retry_pull_request, run_pull_request_ci, running_plans, spawn_plan, start_resumed,
-    start_scheduler,
+    resume_run_for, retry_pull_request, run_pull_request_ci, running_plans, spawn_plan,
+    start_resumed, start_scheduler,
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
@@ -2852,6 +2852,11 @@ struct PlanProgress {
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
+    /// The session keeping watch started or resumed it, or a run it resumes (#1814): the boss
+    /// leaves to its owner the merge of a pull request of it that changes `.proofkin/`, across
+    /// restarts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_watch: bool,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see

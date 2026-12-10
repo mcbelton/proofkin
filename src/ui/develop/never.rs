@@ -5,7 +5,10 @@
 //! The code that runs the lead tools refuses such a change before it asks the owner or makes it
 //! (see [`refusal`]), and the session's prompt says so too. No lead tool approves or merges a
 //! pull request, for any session: a review is a comment or a request for changes (see
-//! [`super::changes`]).
+//! [`super::changes`]). A plan may change `.proofkin/` without naming it, so the runs the
+//! session starts or resumes carry that origin, and the boss leaves to the owner the merge of
+//! a pull request of theirs that changes `.proofkin/` (see
+//! [`crate::plan::RunContext::by_watch`]).
 
 use super::*;
 use crate::plan::{Recipients, Step, Target};
@@ -186,11 +189,130 @@ fn others_acted_on(s: &Shared, change: &Change, steps: &[Step]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        approve_asked, copilot, fixture, keep_watch, plan_running_here, scope, tools_of, trusted,
-        use_tool,
+        Fixture, approve_asked, copilot, fixture, keep_watch, plan_running_here, scope, tools_of,
+        trusted, use_tool,
     };
     use super::*;
+    use crate::runs::RunRecord;
     use crate::trust::TrustedPeer;
+    use crate::ui::PlanProgress;
+
+    /// Whether plan `plan`'s run, going, carries the session keeping watch as its origin, as it
+    /// is kept for a restart.
+    async fn carries_watch(s: &Shared, plan: u64) -> bool {
+        let path = PlanProgress::path(&s.info.profile.runs_in_progress_dir(), plan);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let kept = std::fs::read(&path).ok();
+                if let Some(kept) =
+                    kept.and_then(|b| serde_json::from_slice::<PlanProgress>(&b).ok())
+                {
+                    return kept.by_watch;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run is kept for a restart")
+    }
+
+    /// Session `id` calls `tool` with `args` on its own: the plan it ran or resumed.
+    async fn made_on_its_own(f: &Fixture, id: &str, tool: &str, args: Value) -> u64 {
+        let tools = tools_of(f, id, Mode::OnItsOwn);
+        let (failed, said) = use_tool(f, &tools, tool, args).await;
+        assert!(!failed, "{said}");
+        let (_, plan) = said.split_once("\"plan\": ").expect(&said);
+        let end = plan.find(|c: char| !c.is_ascii_digit()).unwrap();
+        plan[..end].parse().unwrap()
+    }
+
+    /// Cancels plan `plan` once its sign-off step ok waits: its run's record, once saved.
+    async fn stopped(s: &AppState, plan: u64) -> RunRecord {
+        let waiting = || {
+            let tasks = s.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .find(|t| t.plan == Some(plan) && t.step.as_deref() == Some("ok"))
+                .filter(|t| matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })))
+                .map(|t| t.id)
+        };
+        let kept = PlanProgress::path(&s.info.profile.runs_in_progress_dir(), plan);
+        let wait = async {
+            let id = loop {
+                match waiting() {
+                    Some(id) => break id,
+                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            let Json(cancelled) = crate::ui::cancel_task(State(s.clone()), Path(id))
+                .await
+                .unwrap();
+            let run = cancelled["run"].as_str().unwrap().to_owned();
+            let runs = s.info.profile.runs_dir();
+            while !runs.join(&run).join("run.json").is_file() || kept.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            RunRecord::load(&runs, &run).unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the run stops and is saved")
+    }
+
+    /// Issue #1814: a run the session keeping watch starts carries that origin, kept with the
+    /// run for a restart and in its record; so does a run it resumes, and a run that resumes
+    /// one it started, though the owner resumes it. The boss doesn't merge a pull request of
+    /// theirs that changes `.proofkin/`, whatever the plan said. The same plan started from the
+    /// Plan tab, or by a session that doesn't keep watch, doesn't carry it.
+    #[tokio::test]
+    async fn what_the_session_keeping_watch_runs_or_resumes_carries_that_origin() {
+        let f = fixture(false).await;
+        f.sign_in(copilot);
+        let s = f.shared();
+        let watching = f.session().await;
+        keep_watch(&f, &watching).await;
+        let other = f.session().await;
+        let text = "retro: off\nok approve @me Approve the convention for the plan conventions";
+        let plan = json!({ "plan": text });
+
+        let by_watch = made_on_its_own(&f, &watching, "run_plan", plan.clone()).await;
+        assert!(carries_watch(&s, by_watch).await);
+        let by_other = made_on_its_own(&f, &other, "run_plan", plan).await;
+        assert!(!carries_watch(&s, by_other).await);
+        let Json(started) = crate::ui::create_plan(
+            State(s.clone()),
+            Json(crate::ui::PlanBody {
+                text: text.to_owned(),
+                images: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+        let from_the_plan_tab = started["plan"].as_u64().unwrap();
+        assert!(!carries_watch(&s, from_the_plan_tab).await);
+
+        // Its record carries it, and so does the run that resumes it, though the owner resumes it.
+        let watched = stopped(&s, by_watch).await;
+        assert!(watched.by_watch);
+        let Json(resumed) = crate::ui::resume_run(
+            State(s.clone()),
+            Path(watched.id.clone()),
+            Json(Default::default()),
+        )
+        .await
+        .unwrap();
+        let resumed = resumed["plan"].as_u64().unwrap();
+        assert!(carries_watch(&s, resumed).await);
+        assert!(stopped(&s, resumed).await.by_watch);
+        // A run the session keeping watch resumes carries it too.
+        let owners = stopped(&s, from_the_plan_tab).await;
+        assert!(!owners.by_watch);
+        let run = json!({ "run": owners.id });
+        let resumed = made_on_its_own(&f, &watching, "resume_run", run).await;
+        assert!(carries_watch(&s, resumed).await);
+        assert!(!stopped(&s, by_other).await.by_watch);
+        f.agent.shutdown().await;
+    }
 
     /// Issue #1814: whatever its mode, the session keeping watch is refused a review that
     /// approves or merges a pull request, cancelling a sign-off step or a step of a plan whose

@@ -623,8 +623,8 @@ pub(super) async fn carry_out(
             Err(e) => (None, Err(e)),
         },
         Change::ResumeRun { run, ask } => {
-            let resumed =
-                super::resume_run(State(s.clone()), Path(run.clone()), Json(ask.clone())).await;
+            let session = Some(origin.session.as_str());
+            let resumed = super::resume_run_for(s, run, ask, session).await;
             match resumed {
                 Ok(Json(started)) => {
                     let plan = started["plan"].as_u64().unwrap_or_default();

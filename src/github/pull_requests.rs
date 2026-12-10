@@ -638,6 +638,58 @@ impl GithubCredentials {
         Ok(Some(by_boss))
     }
 
+    /// The paths pull request `ready` changes at its ready head, as GitHub lists its files,
+    /// a renamed file's old path too (#1814): read while GitHub reports that head before and
+    /// after, and only when GitHub lists them all (it lists 3,000 at most).
+    pub(crate) async fn plan_pull_paths(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<String>> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            bail!("the boss isn't signed in to GitHub on {host}");
+        }
+        self.plan_pull_at_head(slug, ready).await?;
+        let api = GhApi::new(self.clone());
+        let mut paths = Vec::new();
+        for page in 1..=30 {
+            let endpoint = format!(
+                "repos/{slug}/pulls/{}/files?per_page=100&page={page}",
+                ready.number
+            );
+            let listed = api.rest("GET", &endpoint, None).await?;
+            let files = listed
+                .as_array()
+                .context("GitHub didn't list the files the pull request changes")?;
+            for file in files {
+                let path = file["filename"]
+                    .as_str()
+                    .context("GitHub didn't name a file the pull request changes")?;
+                paths.push(path.to_owned());
+                paths.extend(file["previous_filename"].as_str().map(str::to_owned));
+            }
+            if files.len() < 100 {
+                self.plan_pull_at_head(slug, ready).await?;
+                return Ok(paths);
+            }
+        }
+        bail!("GitHub lists only the first 3,000 files a pull request changes")
+    }
+
+    /// Fails unless GitHub reports pull request `ready` open at its ready head.
+    async fn plan_pull_at_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<()> {
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("OPEN") {
+            bail!("GitHub didn't report the pull request as open");
+        }
+        if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
+            bail!("the pull request's head changed on GitHub");
+        }
+        Ok(())
+    }
+
     /// Merges the base branch into the branch of the pull request `ready` names through
     /// GitHub's update-branch API, as the boss, with a merge commit as the step's agent would
     /// make, and only while its head is still the ready head (#1164). Any refusal other than

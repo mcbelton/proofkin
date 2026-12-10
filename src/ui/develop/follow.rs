@@ -189,6 +189,12 @@ pub(super) fn watching(s: &Shared) -> Option<String> {
     index(s, |index| index.watching.clone())
 }
 
+/// Whether lead session `session` (none: no session asked) keeps watch, so that the run it
+/// starts or resumes now carries that origin (see [`crate::plan::RunContext::by_watch`]).
+pub(in crate::ui) fn started_by_watch(s: &Shared, session: Option<&str>) -> bool {
+    session.is_some_and(|id| watching(s).as_deref() == Some(id))
+}
+
 /// `sessions`, and the session keeping watch (once).
 fn with_watching(s: &Shared, mut sessions: Vec<String>) -> Vec<String> {
     if let Some(watching) = watching(s)

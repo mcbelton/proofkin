@@ -9880,6 +9880,18 @@ and `remember`, `update` and `forget` still ask you first, as in any session. A 
 would run on another person's peer, which other sessions ask you about first, is refused
 outright for the session keeping watch.
 
+A plan can change `.proofkin/` without naming it ("add a convention to the plan conventions
+file"), so the boss also checks what the work changes: it doesn't merge on its own a pull
+request that changes `.proofkin/` (a file in it, or one moved out of it) in a run the session
+keeping watch started or resumed, or in a run that resumes one of those, whoever resumes it,
+whatever the plan said. Before such a pull request joins its merge queue or is merged, the
+boss reads the files its ready head changes on GitHub; when one is in `.proofkin/`, or it
+can't read them all, it leaves the merge to you. The step's card says *the boss left the
+merge to you: it changes .proofkin/, which a session keeping watch never changes*, naming the
+file, and the step waits for a person: merge it on GitHub, close it, or use **Try the merge
+again** to have the boss merge it anyway. The same plan started from the Plan tab merges as
+before.
+
 **Its budgets**:
 
 - Its own turns a day: 100 by default (the lead's, if that is fewer), from 1 to the lead's

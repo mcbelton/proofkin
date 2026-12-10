@@ -1530,6 +1530,10 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// The session keeping watch started or resumed the run, or one it resumes (#1814): the
+    /// boss leaves to its owner the merge of a pull request of it that changes `.proofkin/`,
+    /// whatever the plan said (see [`crate::runs::RunRecord::by_watch`]).
+    pub by_watch: bool,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,

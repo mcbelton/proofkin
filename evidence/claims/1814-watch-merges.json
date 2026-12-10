@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-WATCH-MERGE-1",
+      "area": "lead sessions",
+      "claim": "Whatever its plan says, the boss doesn't merge on its own a pull request that changes .proofkin/ (a file in it, or one moved out of it) in a run the session keeping watch started or resumed, or in a run that resumes one of those, whoever resumes it (issue #1814). Before such a pull request joins its merge queue or is merged, alone or by the boss watching it without its peer, the boss reads the files its ready head changes on GitHub, pinned to that head. It leaves the merge to its owner when one is in .proofkin/, and also when it can't read them all. The step's card then says \"the boss left the merge to you: it changes .proofkin/, which a session keeping watch never changes\", naming the file, and the step waits for a person. Its owner may merge it on GitHub, close it, or have the boss merge it anyway with Try the merge again. The same plan started from the Plan tab, or by a session that doesn't keep watch, merges as before, and its files aren't read.",
+      "tests": [
+        "pull_reviews::a_watch_started_plans_pull_request_that_changes_proofkin_is_held_not_merged",
+        "pull_reviews::the_same_plan_started_from_the_plan_tab_merges_its_pull_request_that_changes_proofkin",
+        "pull_reviews::a_watch_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner",
+        "lib::plan::merges::a_change_to_proofkin_or_an_unread_list_of_files_leaves_the_merge_to_the_owner"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-MERGE-2",
+      "area": "lead sessions",
+      "claim": "A plan the session keeping watch runs carries that origin from its start, in the checkpoint kept for a restart and in its saved record (issue #1814). So does a run that session resumes, and a run that resumes a run that carries it, though the owner resumes it. The same plan started from the Plan tab, or by a session that doesn't keep watch, doesn't carry it.",
+      "tests": [
+        "lib::ui::develop::never::what_the_session_keeping_watch_runs_or_resumes_carries_that_origin"
+      ]
+    }
+  ]
+}

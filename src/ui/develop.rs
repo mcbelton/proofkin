@@ -78,7 +78,7 @@ use tokio::task::AbortHandle;
 
 use super::{
     ApiError, AppState, Shared, TaskView, bad_request, cancel_running, connect, draft_plan,
-    internal, now_ms, plan_check, resume_run, run_details, start_plan_for,
+    internal, now_ms, plan_check, resume_run_for, run_details, start_plan_for,
 };
 use crate::agent::{Delivered, LeadCall, PeerGone, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog};
