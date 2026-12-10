@@ -513,6 +513,7 @@ mod tests {
             reply: Some(Reply(
                 "Alice Smith's stand-in (AI): Alice Smith is out.".into(),
             )),
+            off_subject: None,
             model: None,
         };
         log::record(profile, &question, None, &judged).unwrap()

@@ -1890,6 +1890,59 @@ fn channel_add_needs_a_work_iq_sign_in_and_changes_nothing() {
     );
 }
 
+/// `show` says which removed topics left which places: once `topic remove` removes budget,
+/// each listed chat, team and channel whose pick named it says that budget left it, a chat
+/// left with no topic that it only takes messages, and a channel answering from its team's
+/// topics, or a place answering from all of them, says nothing of it.
+#[test]
+fn show_says_which_places_a_removed_topic_left() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    with_topics_to_offer(home);
+    for (name, knowledge) in [
+        ("payments-release", "payments-release"),
+        ("onboarding", "onboarding"),
+        ("budget", "team-practices"),
+    ] {
+        standin(home, &topic_add(name, name, &["--knowledge", knowledge]));
+    }
+    let team = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    let mut file = config(home);
+    file["chats"] = json!([
+        { "id": "19:design@thread.v2", "name": "Design review", "topics": ["budget"] },
+        { "id": "19:lunch@thread.v2", "name": "Lunch" }
+    ]);
+    file["teams"] = json!([{ "id": team, "name": "Payments", "topics": ["onboarding", "budget"] }]);
+    let channel = |name: &str, id: &str| json!({ "team": "Payments", "team_id": team, "channel": name, "channel_id": id });
+    let mut releases = channel("Releases", "19:releases@thread.tacv2");
+    releases["topics"] = json!(["budget", "payments-release"]);
+    file["channels"] = json!([releases, channel("General", "19:general@thread.tacv2")]);
+    let path = profile_dir(home).join("standin.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+
+    standin(home, &["topic", "remove", "Budget"]);
+    let shown = standin(home, &["show"]);
+    let left = "(budget left it when it was removed from the stand-in)";
+    for place in [
+        format!(
+            "Design review (group chat): when you're mentioned, while you're away; answers from \
+             no topic, so it only takes messages {left}; Lunch (group chat): when you're \
+             mentioned, while you're away\n"
+        ),
+        format!(
+            "Payments: when you're mentioned, while you're away; answers from onboarding {left}\n"
+        ),
+        format!("Payments / Releases (answers from payments-release {left}), Payments / General;"),
+    ] {
+        assert!(shown.contains(&place), "{place:?} isn't in:\n{shown}");
+    }
+    assert_eq!(shown.matches("budget left it").count(), 3, "{shown}");
+    let saved = config(home);
+    assert_eq!(saved["chats"][0]["topics"], json!([]));
+    assert_eq!(saved["chats"][0]["removed_topics"], json!(["budget"]));
+    assert_eq!(saved["channels"][1].get("removed_topics"), None, "{saved}");
+}
+
 /// `digest` prints the digest of alice's time away: with none yet, that there is none and how
 /// to see the last days; with `--since`, the questions of that time counted by decision and
 /// the taken messages that still wait in the queue, oldest first, each with who asked and the

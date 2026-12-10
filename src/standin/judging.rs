@@ -221,6 +221,11 @@ pub struct Judgment {
     /// The reply the asker gets: the answer or the take-a-message reply, or none for a skip
     /// and for an answer candidate the model hasn't decided yet.
     pub reply: Option<Reply>,
+    /// When the question was asked in a place the owner listed and none of the place's topics
+    /// covers it: what the stand-in did with it there, staying quiet or taking a message (see
+    /// [`listening::Place`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_subject: Option<listening::OffSubject>,
     /// The provider and the model it was asked of, when the model was asked (see
     /// [`Asking::describe`]), for the stand-in's log; `standin ask` doesn't show it.
     #[serde(skip)]
@@ -456,7 +461,23 @@ impl StandIn {
         posted: &[Posted],
         kb: &KnowledgeBase,
     ) -> Judgment {
-        let (decision, rule, reason) = self.decide(owner, question, posted, kb);
+        self.judge_in(owner, question, posted, kb, &listening::Place::default())
+    }
+
+    /// [`StandIn::judge`], for a question asked in `place` (see [`listening::Place`]): rule 7
+    /// looks only at the topics it answers from there. A place whose pick has none left only
+    /// takes messages, and so does one with none in answer mode, unless it stays quiet off its
+    /// subject: then the model still routes the question among the place's topics, so that a
+    /// question for one of them gets a message taken and one off them no reply.
+    pub fn judge_in(
+        &self,
+        owner: &Owner,
+        question: &Question,
+        posted: &[Posted],
+        kb: &KnowledgeBase,
+        place: &listening::Place,
+    ) -> Judgment {
+        let (decision, rule, reason) = self.decide(owner, question, posted, kb, place);
         let reply =
             (decision == Decision::TakeMessage).then(|| self.take_message_reply(&owner.name, None));
         let reasons = vec![reason.clone()];
@@ -469,18 +490,20 @@ impl StandIn {
             answer: None,
             sources: Vec::new(),
             reply,
+            off_subject: None,
             model: None,
         }
     }
 
-    /// The decision of the first fixed rule that stops `question`, the rule and why (see
-    /// [`StandIn::judge`]).
+    /// The decision of the first fixed rule that stops `question`, asked in `place`, the rule
+    /// and why (see [`StandIn::judge`]).
     fn decide(
         &self,
         owner: &Owner,
         question: &Question,
         posted: &[Posted],
         kb: &KnowledgeBase,
+        place: &listening::Place,
     ) -> (Decision, u8, String) {
         use Decision::{AnswerCandidate, Skip, TakeMessage};
         let asker = &question.asker;
@@ -526,16 +549,49 @@ impl StandIn {
         if self.topics.is_empty() {
             return (TakeMessage, 7, "the stand-in has no topics yet".to_owned());
         }
-        let (answering, only_messages) = self.answering_topics(kb);
-        if answering.is_empty() {
-            let why = format!("no topic is in answer mode: {}", only_messages.join("; "));
+        let topics = self.topics_in(place);
+        if topics.is_empty() {
+            // Only a pick leaves a place no topic: it never turns into all of them.
+            let name = place
+                .name
+                .as_deref()
+                .unwrap_or("the place where it was asked");
+            let why =
+                format!("{name} answers from none of your topics, so it only takes messages there");
             return (TakeMessage, 7, why);
         }
-        let why = format!(
-            "no rule stopped it: the model routes it to a topic that answers ({}) or takes a \
-             message",
-            answering.join(", ")
-        );
+        let (answering, only_messages) = self.answering_topics(&topics, kb);
+        if answering.is_empty() {
+            let why = match &place.name {
+                Some(name) => format!(
+                    "no topic {name} answers from is in answer mode: {}",
+                    only_messages.join("; ")
+                ),
+                None => format!("no topic is in answer mode: {}", only_messages.join("; ")),
+            };
+            // Where it stays quiet off the place's subject, only the model can tell a question
+            // for one of the place's topics, which gets a message taken, from one off them.
+            if place.off_subject_now() == listening::OffSubject::StayQuiet {
+                let why = format!(
+                    "{why}, but the stand-in stays quiet there off the place's subject, so the \
+                     model routes it among the place's topics"
+                );
+                return (AnswerCandidate, 8, why);
+            }
+            return (TakeMessage, 7, why);
+        }
+        let why = match &place.name {
+            Some(name) => format!(
+                "no rule stopped it: the model routes it to a topic that answers in {name} ({}), \
+                 or it doesn't answer",
+                answering.join(", ")
+            ),
+            None => format!(
+                "no rule stopped it: the model routes it to a topic that answers ({}) or takes a \
+                 message",
+                answering.join(", ")
+            ),
+        };
         (AnswerCandidate, 8, why)
     }
 
@@ -603,19 +659,19 @@ impl StandIn {
             .then(|| format!("the asker is outside your organization ({ours})"))
     }
 
-    /// The names of the topics that answer, and for each other topic, why it only takes
-    /// messages: it is in take-message mode, or its knowledge in `kb` holds Microsoft 365
-    /// content the labels don't allow, or can't be read (see [`StandIn::topics_not_allowed`]).
-    fn answering_topics(&self, kb: &KnowledgeBase) -> (Vec<&str>, Vec<String>) {
-        let not_allowed = self.topics_not_allowed(kb);
+    /// The names of the topics of `topics` that answer, and for each other one, why it only
+    /// takes messages: it is in take-message mode, or its knowledge in `kb` holds Microsoft
+    /// 365 content the labels don't allow, or can't be read (see [`Topic::not_allowed`]).
+    fn answering_topics<'a>(
+        &self,
+        topics: &[&'a Topic],
+        kb: &KnowledgeBase,
+    ) -> (Vec<&'a str>, Vec<String>) {
+        let labels = self.labels();
         let mut answering = Vec::new();
         let mut only_messages = Vec::new();
-        for topic in &self.topics {
-            let why = not_allowed
-                .iter()
-                .find(|(other, _)| std::ptr::eq(*other, topic))
-                .map(|(_, why)| why);
-            match (topic.mode, why) {
+        for topic in topics {
+            match (topic.mode, topic.not_allowed(kb, &labels)) {
                 (TopicMode::TakeMessage, _) => {
                     only_messages.push(format!("'{}' is in take-message mode", topic.name));
                 }

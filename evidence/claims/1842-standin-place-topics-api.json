@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "STAND-PLACE-CHANNEL-ADD-TOPICS",
+      "area": "stand-in",
+      "claim": "proofkin standin channel add --topics a,b answers in the channel from those of the stand-in's topics (whatever their case, kept by the stand-in's names), or from all of them with --topics all; a topic the stand-in doesn't have is refused before Work IQ is asked, listing the topics it has, and changes nothing. Without --topics, a new channel has no topics of its own, so it answers from its team's when its team is listed, and one looked up again keeps its own (#1842).",
+      "tests": [
+        "ui::channel_add_topics_picks_the_standins_topics_and_refuses_one_it_lacks"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-LISTENING-API",
+      "area": "stand-in",
+      "claim": "GET and PUT /api/standin/listening carry each listed chat's, team's and channel's topics (a pick of the stand-in's or \"all\"), what it does with a question off them (null for its mode's default, which GET gives too) and its brief, with the topics a removed topic left; GET's options give the stand-in's topics, the Off-subject values and the longest brief. What GET gives, sent back, saves the same. PUT refuses a topic the stand-in doesn't have (listing those it has), topics that aren't \"all\" or a list, an unknown Off-subject value and a brief over 1,000 characters (counted as characters), each naming its field, like chats[0].topics, and changing nothing (#1842).",
+      "tests": [
+        "ui::the_listening_api_saves_each_places_topics_off_subject_and_brief_and_refuses_wrong_ones"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-SHOW-REMOVED",
+      "area": "stand-in",
+      "claim": "After proofkin standin topic remove, show says which places the removed topic left: each listed chat, team and channel whose pick named it says so, a chat left with no topic that it only takes messages, and a channel answering from its team's topics, or a place answering from all of them, says nothing of it (#1842).",
+      "tests": [
+        "standin::show_says_which_places_a_removed_topic_left"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-TRY-IT-API",
+      "area": "stand-in",
+      "claim": "POST /api/standin/try takes an optional place the owner listed (a chat, a team, or a team's channel, by their IDs) and judges the question as if asked there: with a model that always names another topic, routing is offered only the place's topics and the question is off its subject, so the answer says the place stays quiet, with no reply; in a place that answers from the topic, it answers from it. It never replies there and never queues a message: the profile's files stay as they were. A place not listed, or not a chat, team or channel, is refused, naming the field place (#1842).",
+      "tests": [
+        "ui::trying_a_question_in_a_place_routes_only_among_its_topics_and_keeps_nothing"
+      ]
+    }
+  ]
+}

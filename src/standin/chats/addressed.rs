@@ -38,12 +38,19 @@ impl Listener<'_> {
         if kind == ChatKind::OneOnOne {
             return true;
         }
-        if mentions_owner(message, self.owner) || self.names(text) {
+        if self.mentioned(message, text) {
             return true;
         }
         self.mode == Mode::AnyQuestion
             && !mentions_someone_else(message, self.owner)
             && is_question(text)
+    }
+
+    /// Whether the message `message`, of plain text `text`, mentions the owner: a Teams
+    /// @mention of them, or a name that mentions them (see [`Listener::names`]), as where the
+    /// stand-in listens when they are mentioned.
+    pub(in crate::standin) fn mentioned(&self, message: &Value, text: &str) -> bool {
+        mentions_owner(message, self.owner) || self.names(text)
     }
 
     /// Whether `text` names the owner: one of [`Listener::names`], its words whole and in
@@ -108,7 +115,7 @@ mod tests {
         message, utc,
     };
     use super::*;
-    use crate::standin::listening::ListenedChat;
+    use crate::standin::listening::{ChatType, ListenedChat};
     use crate::standin::{Decision, Owner, StandIn};
 
     /// The group chat `id`, listed as "Release chat", listening in `mode`, `when`.
@@ -440,6 +447,102 @@ mod tests {
         alice.serve(&messages(ONE), list(one, None));
         alice.at("2026-12-15 09:06").await;
         assert_eq!(found(&alice), ["one-2"]);
+    }
+
+    /// Off the subject of a chat set to any question to the group, a question that mentions no
+    /// one gets no reply and isn't queued, though the log keeps it; one that @mentions the
+    /// owner there is taken as a message all the same, and so is one in a chat set to when the
+    /// owner is mentioned, which takes a message by default. Each of those replies is posted
+    /// once, labeled, and the model is asked only to route.
+    #[tokio::test]
+    async fn an_off_subject_question_stays_quiet_in_an_any_question_chat_unless_it_mentions_you() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        let standup = ListenedChat {
+            name: "Standup".to_owned(),
+            kind: ChatType::Meeting,
+            ..listed(MEETING, Mode::Mentioned, When::Away)
+        };
+        alice.change(|standin| {
+            let group = listed(GROUP, Mode::AnyQuestion, When::Away);
+            standin.set_listened_chats(vec![group, standup])
+        });
+        alice.at("2026-12-15 09:00").await;
+        let chats = vec![
+            chat(GROUP, "group", "2026-12-15 09:01:30", None),
+            chat(MEETING, "meeting", "2026-12-15 09:01:40", None),
+        ];
+        alice.serve(CHATS, list(chats, None));
+        let lunch = format!("<p>{QUESTION} Anyone up for lunch?</p>");
+        let to_alice = format!("<p><at id=\"0\">Alice</at> {QUESTION} lunch on Friday?</p>");
+        let group = vec![
+            message(
+                "group-2",
+                megan(),
+                "2026-12-15 09:01:30",
+                &to_alice,
+                &[OWNER],
+            ),
+            message("group-1", megan(), "2026-12-15 09:01", &lunch, &[]),
+        ];
+        alice.serve(&messages(GROUP), list(group, None));
+        let meeting = vec![message(
+            "meeting-1",
+            adele(),
+            "2026-12-15 09:01:40",
+            &to_alice,
+            &[OWNER],
+        )];
+        alice.serve(&messages(MEETING), list(meeting, None));
+        alice.at("2026-12-15 09:02").await;
+
+        assert_eq!(found(&alice), ["group-1", "group-2", "meeting-1"]);
+        assert_eq!(alice.asked(), 3, "the model is asked only to route");
+        let taken =
+            "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for them.";
+        let entries = alice.entries();
+        let decisions: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let id = entry.question_id.as_deref().unwrap_or_default();
+                (id, entry.decision, entry.rule, entry.reply.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                ("group-1", Decision::Skip, 8, None),
+                ("group-2", Decision::TakeMessage, 8, Some(taken)),
+                ("meeting-1", Decision::TakeMessage, 8, Some(taken)),
+            ]
+        );
+        let quiet = "it is off the subject of the group chat \"Release chat\", where the stand-in \
+                     stays quiet: no reply, and it isn't queued";
+        assert_eq!(
+            (entries[0].reason.as_str(), &entries[0].posting),
+            (quiet, &None)
+        );
+        let mentions = "it is off the subject of the group chat \"Release chat\", where the \
+                        stand-in stays quiet, but it mentions you, so it takes a message: a \
+                        question that mentions you is never dropped silently";
+        assert_eq!(entries[1].reason, mentions);
+        let standup =
+            "it is off the subject of the meeting chat \"Standup\", so it takes a message";
+        assert_eq!(entries[2].reason, standup);
+
+        let posts = alice.posts();
+        let quoted: Vec<&Value> = posts
+            .iter()
+            .map(|post| &post["jsonBody"]["messageIds"])
+            .collect();
+        assert_eq!(quoted, [&json!(["group-2"]), &json!(["meeting-1"])]);
+        let now = u64::try_from(utc("2026-12-15 09:02")).unwrap();
+        let queue = log::queue(&alice.profile, now).unwrap();
+        let queued: Vec<&str> = queue
+            .iter()
+            .map(|entry| entry.question_id.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(queued, ["group-2", "meeting-1"]);
     }
 
     /// A question asked in the 1:1 chat, with the text `text`, from a person outside the

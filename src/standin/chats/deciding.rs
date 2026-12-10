@@ -88,6 +88,7 @@ impl Decider {
                 answer: None,
                 sources: Vec::new(),
                 reply: None,
+                off_subject: None,
                 model: None,
             }
         } else {
@@ -102,9 +103,11 @@ impl Decider {
                 away: absence.away || present,
                 ..absence.clone()
             };
+            // Where the owner listed the chat or channel, only from its topics.
+            let place = place_of(&standin, asked);
             let judged = standin
-                .decide_when(
-                    profile, owner, &question, &posted, &answering, running, bridge,
+                .decide_in(
+                    profile, owner, &question, &posted, &answering, &place, running, bridge,
                 )
                 .await;
             if present {
@@ -184,6 +187,20 @@ fn listening_of(standin: &StandIn, asked: &Asked) -> Listen {
     match &asked.thread {
         Some(thread) => standin.listening_in_channel(&thread.team, &asked.chat),
         None => standin.listening_in_chat(&asked.chat, asked.kind),
+    }
+}
+
+/// How the stand-in answers where `asked` was asked, as `standin` says now (see [`Place`]):
+/// in its chat, or in its channel of its thread's team, for a question that mentions the
+/// owner or not.
+fn place_of(standin: &StandIn, asked: &Asked) -> Place {
+    let place = match &asked.thread {
+        Some(thread) => standin.place_in_channel(&thread.team, &asked.chat),
+        None => standin.place_in_chat(&asked.chat, asked.kind),
+    };
+    Place {
+        mentioned: asked.mentioned,
+        ..place
     }
 }
 

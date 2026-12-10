@@ -18,7 +18,8 @@ use super::{ApiError, AppState, bad_request, internal};
 use crate::profile::Profile;
 use crate::standin::channels::{self, Channel};
 use crate::standin::listening::{
-    ChatType, ListenedChat, ListenedTeam, Mode, UnlistedChats, When, checked_channel,
+    ChatType, ListenedChat, ListenedTeam, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceTopics,
+    UnlistedChats, When, checked_channel,
 };
 use crate::standin::{StandIn, owner_name, places};
 use crate::workiq::client::Client;
@@ -86,43 +87,125 @@ fn options<T: ValueEnum + Serialize>(describe: fn(&T) -> &'static str) -> Vec<Va
         .collect()
 }
 
+/// `entry`'s field `topics` (the request's field `field`): `"all"`, or a list of the
+/// stand-in's topic names; left out or null, none of its own (all topics, or for a channel,
+/// its team's).
+fn entry_topics(entry: &Map<String, Value>, field: &str) -> Result<Option<PlaceTopics>, ApiError> {
+    let field = format!("{field}.topics");
+    let wrong = |given: &Value| {
+        let why = format!("{field} is \"all\" or a list of the stand-in's topics, not {given}");
+        refused(&field, why)
+    };
+    match entry.get("topics") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(word)) if word.trim().eq_ignore_ascii_case("all") => {
+            Ok(Some(PlaceTopics::All))
+        }
+        Some(Value::Array(names)) => {
+            let names = names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned).ok_or_else(|| wrong(name)))
+                .collect::<Result<_, _>>()?;
+            Ok(Some(PlaceTopics::Picked(names)))
+        }
+        Some(given) => Err(wrong(given)),
+    }
+}
+
+/// `entry`'s field `off_subject` (the request's field `field`); left out or null, none: the
+/// default for its mode (see [`OffSubject::default_for`]).
+fn entry_off_subject(
+    entry: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<OffSubject>, ApiError> {
+    match entry.get("off_subject") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => choice(&format!("{field}.off_subject"), value).map(Some),
+    }
+}
+
+/// What a listed place answers from, as [`view`] gives it: its `topics` (null: none of its
+/// own), `off_subject` (null: the default for its mode, `off_subject_default`), `brief`, and
+/// the topics removed from the stand-in that left its pick (`removed_topics`).
+fn answers_of(
+    topics: Option<&PlaceTopics>,
+    off_subject: Option<OffSubject>,
+    mode: Mode,
+    brief: &str,
+    removed: &[String],
+) -> Value {
+    json!({
+        "topics": topics,
+        "off_subject": off_subject,
+        "off_subject_default": OffSubject::default_for(mode),
+        "brief": brief,
+        "removed_topics": removed,
+    })
+}
+
+/// `place`, a listed chat, team or channel as [`view`] gives it, with what it answers from
+/// (`answers`, see [`answers_of`]).
+fn with_answers(mut place: Value, answers: Value) -> Value {
+    if let (Some(place), Value::Object(answers)) = (place.as_object_mut(), answers) {
+        place.extend(answers);
+    }
+    place
+}
+
 /// Where `profile`'s stand-in `standin` listens, as the routes answer it: the setting for the
 /// chats not listed, the mention names and the owner's display name, each listed chat, team
-/// and channel with its mode and when (and a channel whether it was looked up), each in words
-/// (`shown`), and the values each setting takes (`options`).
+/// and channel with its mode and when (and a channel whether it was looked up), what it
+/// answers from there (see [`answers_of`]), each in words (`shown`), and the values each
+/// setting takes (`options`, with the stand-in's topics and the longest brief).
 pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
     let chats: Vec<Value> = standin
         .chats
         .iter()
         .map(|chat| {
-            json!({
+            let place = json!({
                 "id": chat.id,
                 "name": chat.name,
                 "kind": chat.kind,
                 "mode": chat.mode,
                 "when": chat.when,
                 "shown": chat.describe(),
-            })
+            });
+            let answers = answers_of(
+                chat.topics.as_ref(),
+                chat.off_subject,
+                chat.mode,
+                &chat.brief,
+                &chat.removed_topics,
+            );
+            with_answers(place, answers)
         })
         .collect();
     let teams: Vec<Value> = standin
         .teams
         .iter()
         .map(|team| {
-            json!({
+            let place = json!({
                 "id": team.id,
                 "name": team.name,
                 "mode": team.mode,
                 "when": team.when,
                 "shown": team.describe(),
-            })
+            });
+            let answers = answers_of(
+                team.topics.as_ref(),
+                team.off_subject,
+                team.mode,
+                &team.brief,
+                &team.removed_topics,
+            );
+            with_answers(place, answers)
         })
         .collect();
     let channels: Vec<Value> = standin
         .channels
         .iter()
         .map(|channel| {
-            json!({
+            let place = json!({
                 "team": channel.team,
                 "team_id": channel.team_id,
                 "channel": channel.channel,
@@ -131,9 +214,18 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "when": channel.when,
                 "looked_up": channel.resolved(),
                 "shown": channel.describe(&profile.name),
-            })
+            });
+            let answers = answers_of(
+                channel.topics.as_ref(),
+                channel.off_subject,
+                channel.mode,
+                &channel.brief,
+                &channel.removed_topics,
+            );
+            with_answers(place, answers)
         })
         .collect();
+    let topics: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
     json!({
         "unlisted_chats": standin.unlisted_chats,
         "unlisted_chats_shown": standin.unlisted_chats.describe(),
@@ -148,6 +240,9 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
             "when": options::<When>(|when| when.describe()),
             "unlisted_chats": options::<UnlistedChats>(|unlisted| unlisted.describe()),
             "kind": options::<ChatType>(|kind| kind.describe()),
+            "off_subject": options::<OffSubject>(|off| off.describe()),
+            "topics": topics,
+            "max_brief_chars": MAX_BRIEF_CHARS,
         },
     })
 }
@@ -216,7 +311,16 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
     if let Some(value) = body.get("mention_names") {
         changes.mention_names = Some(list("mention_names", value)?);
     }
-    let known = ["id", "name", "kind", "mode", "when"];
+    let known = [
+        "id",
+        "name",
+        "kind",
+        "mode",
+        "when",
+        "topics",
+        "off_subject",
+        "brief",
+    ];
     if let Some(found) = entries(body, "chats", &known)? {
         let mut chats = Vec::new();
         for (field, entry) in found {
@@ -226,13 +330,24 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 kind: entry_choice(entry, "kind", &field)?,
                 mode: entry_choice(entry, "mode", &field)?,
                 when: entry_choice(entry, "when", &field)?,
+                topics: entry_topics(entry, &field)?,
+                off_subject: entry_off_subject(entry, &field)?,
+                brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 ..ListenedChat::default()
             };
             chats.push(chat.checked().map_err(|e| refused_in(&field, e))?);
         }
         changes.chats = Some(chats);
     }
-    let known = ["id", "name", "mode", "when"];
+    let known = [
+        "id",
+        "name",
+        "mode",
+        "when",
+        "topics",
+        "off_subject",
+        "brief",
+    ];
     if let Some(found) = entries(body, "teams", &known)? {
         let mut teams = Vec::new();
         for (field, entry) in found {
@@ -241,13 +356,26 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 name: entry_text(entry, "name", &field)?.unwrap_or_default(),
                 mode: entry_choice(entry, "mode", &field)?,
                 when: entry_choice(entry, "when", &field)?,
+                topics: entry_topics(entry, &field)?,
+                off_subject: entry_off_subject(entry, &field)?,
+                brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 ..ListenedTeam::default()
             };
             teams.push(team.checked().map_err(|e| refused_in(&field, e))?);
         }
         changes.teams = Some(teams);
     }
-    let known = ["team", "team_id", "channel", "channel_id", "mode", "when"];
+    let known = [
+        "team",
+        "team_id",
+        "channel",
+        "channel_id",
+        "mode",
+        "when",
+        "topics",
+        "off_subject",
+        "brief",
+    ];
     if let Some(found) = entries(body, "channels", &known)? {
         let mut list = Vec::new();
         for (field, entry) in found {
@@ -258,6 +386,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 channel_id: entry_text(entry, "channel_id", &field)?,
                 mode: entry_choice(entry, "mode", &field)?,
                 when: entry_choice(entry, "when", &field)?,
+                topics: entry_topics(entry, &field)?,
+                off_subject: entry_off_subject(entry, &field)?,
+                brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 ..Channel::default()
             };
             let checked = checked_channel(channel);
@@ -268,17 +399,45 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
     Ok(changes)
 }
 
+/// Checks the topics of each place of the list `list` (`picks`, in its order) against
+/// `standin`'s (see [`StandIn::check_place_topics`]), naming each as the stand-in does, with
+/// `field` the field it checks (like `chats[0].topics`). Refused, listing the stand-in's
+/// topics, when one names a topic it doesn't have.
+fn check_topics<'a>(
+    standin: &StandIn,
+    list: &str,
+    picks: impl Iterator<Item = &'a mut Option<PlaceTopics>>,
+    field: &mut String,
+) -> anyhow::Result<()> {
+    for (index, topics) in picks.enumerate() {
+        *field = format!("{list}[{index}].topics");
+        *topics = standin.check_place_topics(topics.take()).map_err(|e| {
+            let names: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+            if names.is_empty() {
+                anyhow::anyhow!("{e:#}; it has no topics yet")
+            } else {
+                anyhow::anyhow!("{e:#}; its topics are {}", names.join(", "))
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// Saves the listening settings `body` names, each whole: `unlisted_chats`,
 /// `mention_names` (a list, or a text separated by commas), and the lists `chats` (`id`,
 /// `name`, `kind`, `mode`, `when`), `teams` (`id`, `name`, `mode`, `when`) and `channels`
-/// (`team`, `team_id`, `channel`, `channel_id`, `mode`, `when`), a mode or when left out
-/// being its default. All of them or, when one is refused (naming its field), none. Answers
-/// where the stand-in listens now (see [`view`]).
+/// (`team`, `team_id`, `channel`, `channel_id`, `mode`, `when`), each also with what it
+/// answers from there: `topics` (`"all"` or a list of the stand-in's topics), `off_subject`
+/// and `brief` (at most [`MAX_BRIEF_CHARS`] characters). A setting left out has its default:
+/// a place's topics none of its own (all of them, or for a channel, its team's), and what it
+/// does off them the default for its mode. All of them or, when one is refused (naming its
+/// field, like `chats[0].topics`), none. Answers where the stand-in listens now (see
+/// [`view`]).
 pub(super) async fn put(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let changes = changes_in(&body)?;
+    let mut changes = changes_in(&body)?;
     let profile = s.profile_now();
     let mut field = String::new();
     let saved = StandIn::update_keys(&profile.standin_path(), &KEYS, |standin| {
@@ -288,6 +447,18 @@ pub(super) async fn put(
         if let Some(names) = changes.mention_names {
             field = "mention_names".to_owned();
             standin.set_mention_names(&names)?;
+        }
+        if let Some(chats) = changes.chats.as_mut() {
+            let picks = chats.iter_mut().map(|chat| &mut chat.topics);
+            check_topics(standin, "chats", picks, &mut field)?;
+        }
+        if let Some(teams) = changes.teams.as_mut() {
+            let picks = teams.iter_mut().map(|team| &mut team.topics);
+            check_topics(standin, "teams", picks, &mut field)?;
+        }
+        if let Some(list) = changes.channels.as_mut() {
+            let picks = list.iter_mut().map(|channel| &mut channel.topics);
+            check_topics(standin, "channels", picks, &mut field)?;
         }
         if let Some(chats) = changes.chats {
             field = "chats".to_owned();

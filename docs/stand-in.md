@@ -229,9 +229,12 @@ Fixed rules come first, in order: is the stand-in on and the owner away, is the 
 other than the owner, a bot or another stand-in, is the asker not on the deny list, is no limit
 reached, is the question not about a never-answer subject, is the asker in the owner's
 organization (and on the allow list, when one is set), is everyone who can read a reply in a
-group chat, meeting chat or watched channel in the organization too, and is a topic in
-`answer` mode. Then
-the model routes the question to one of the owner's topics, to `never` or to `none`. The steps
+group chat, meeting chat or watched channel in the organization too, and is a topic it answers
+from where the question was asked in `answer` mode. Then
+the model routes the question to one of those topics, to `never` or to `none`; in a place the
+owner listed, `none` means the question is off the place's subject, and the place says whether
+the stand-in stays quiet or takes a message (see
+[What it answers from in each place](#what-it-answers-from-in-each-place)). The steps
 are in [The answer pipeline](#the-answer-pipeline).
 
 ### The answer or the take-a-message reply
@@ -287,8 +290,9 @@ the owner:
 > *Name* can confirm when they're back.
 
 **A skip**: the asker sees nothing. That happens, for example, when the owner isn't away, when
-the asker is a bot, another stand-in or on the deny list, when a limit is reached, or when the
-owner has already read the message. The question is still logged, but not queued.
+the asker is a bot, another stand-in or on the deny list, when a limit is reached, when the
+owner has already read the message, or when a question that doesn't mention the owner is off
+the subject of a place set to stay quiet. The question is still logged, but not queued.
 
 ### Back, and the digest
 
@@ -406,9 +410,13 @@ placeholders until those commands' work items settle them.
 | `never[]` | Subjects it never answers, always taking a message instead. A question matches a subject by a case-insensitive phrase match, before the model. Each subject is one line of text, kept once whatever its case. The list is left out of the file for the default. Once the owner changes it, the file keeps it as it is, even empty, so a default subject the owner removed doesn't come back ([#827](https://github.com/mcbelton/proofkin/issues/827)). | Compensation and pay, HR matters, legal matters, health, personal matters, passwords and secrets |
 | `audience` | Who gets answers: `everyone`, plus optional `allow[]` and `deny[]`. People on the deny list get no reply. When an allow list is set, people not on it get the take-a-message reply. The lists may name peers. Only people in the owner's organization get answers. | `everyone`, with empty `allow[]` and `deny[]` |
 | `escalation` | Who to contact for urgent issues: a name, and optionally a Teams user ID. | None |
-| `channels[]` | Teams channels to watch for @mentions: a team and a channel each, as `team` and `channel` (the names Teams showed) and `team_id` and `channel_id` (their IDs) ([#839](https://github.com/mcbelton/proofkin/issues/839)), and how it listens there, `mode` and `when` (see [Where it listens](#where-it-listens)). | None |
-| `chats[]` | Group and meeting chats the owner listed: `id`, `name`, `kind` (`group` or `meeting`), `mode` and `when` (see [Where it listens](#where-it-listens)). | None |
-| `teams[]` | Teams the owner listed, for all their channels but those in `channels[]`: `id`, `name`, `mode` and `when`. | None |
+| `channels[]` | Teams channels to watch for @mentions: a team and a channel each, as `team` and `channel` (the names Teams showed) and `team_id` and `channel_id` (their IDs) ([#839](https://github.com/mcbelton/proofkin/issues/839)), how it listens there, `mode` and `when`, and what it answers from there, `topics`, `off_subject` and `brief` (see [Where it listens](#where-it-listens) and [What it answers from in each place](#what-it-answers-from-in-each-place)). | None |
+| `chats[]` | Group and meeting chats the owner listed: `id`, `name`, `kind` (`group` or `meeting`), `mode`, `when`, `topics`, `off_subject` and `brief` (see [Where it listens](#where-it-listens)). | None |
+| `teams[]` | Teams the owner listed, for all their channels but those in `channels[]`: `id`, `name`, `mode`, `when`, `topics`, `off_subject` and `brief`. | None |
+| `…[].topics` | The topics a listed chat, team or channel answers from: `"all"`, or a list of the stand-in's topic names. Left out, all of them; for a channel, its team's if its team is in `teams[]`, else all of them ([#1842](https://github.com/mcbelton/proofkin/issues/1842)). | All topics; a channel, its team's |
+| `…[].off_subject` | What a listed place does with a question none of its topics covers: `stay-quiet` or `take-message`. Left out, the default for its `mode`. | `stay-quiet` where `mode` is `any-question`, else `take-message` |
+| `…[].brief` | The owner's brief for a listed place: who asks there and about what, at most 1,000 characters. A channel with none takes its team's. | None |
+| `…[].removed_topics` | Kept by Proofkin, not set: the topics removed from the stand-in that left the place's pick, until its pick names them again, or it no longer has a pick. | None |
 | `unlisted_chats` | What it does in the chats not in `chats[]`: `one-on-one-and-mentions` (1:1 chats answered, group and meeting chats on @mentions), `one-on-one` (1:1 chats only) or `off`. | `one-on-one-and-mentions` |
 | `mention_names` | Names besides the owner's display name that count as mentioning them, like `Belton` or `BA`: each one line of 2 to 64 characters, kept once whatever its case, at most 20. | None |
 | `status_message` | Whether to set the Teams status message while away. | Off |
@@ -431,7 +439,8 @@ as `unlisted_chats` says. A mode or when left out of the file has its default, s
 without these settings, and a channel added before them, listens as before: 1:1 chats
 answered, group and meeting chats and watched channels on @mentions, while the owner is away.
 `channel add` keeps a channel's mode and when when it looks it up again (an `off` one becomes
-`mentioned`), and `channel list` and `show` give them unless they are the defaults.
+`mentioned`), and its topics, off-subject setting and brief unless `--topics` gives new
+topics; `channel list` and `show` give them unless they are the defaults.
 
 The watcher follows these settings:
 
@@ -461,12 +470,86 @@ in `channels[]` listens as the team does. Before posting, the stand-in checks th
 again: a reply in a place turned off meanwhile, or set to answer only while the owner is away
 once they are back, is held and waits in the queue.
 
+#### What it answers from in each place
+
+Each listed group chat, meeting chat, team and channel also says what the stand-in answers
+there ([#1842](https://github.com/mcbelton/proofkin/issues/1842)): the topics it answers from,
+what it does with a question none of them covers, and the owner's brief for the place. These
+hold only in a place the owner listed. A 1:1 chat, a chat not listed, a channel not listed
+whose team isn't listed either, a peer's or an agent's question and `proofkin standin ask` are
+answered as before: from every topic, taking a message for a question none covers, without a
+brief.
+
+- **Topics** (`topics`): *All topics*, the default, or a pick of the stand-in's topics. All
+  topics means every topic the stand-in has, and those added later. A channel without topics
+  of its own takes its team's, if its team is listed, else all topics; a channel set to
+  `"all"` answers from all topics whatever its team's. `channel add --topics` and the
+  listening API name the stand-in's topics in any case, and refuse one it doesn't have,
+  listing those it has. A pick written by hand that names a topic the stand-in doesn't have
+  answers without it. Topic routing there offers only the place's topics (see
+  [Topic routing](#2-topic-routing)).
+- **A removed topic leaves its places.** `topic remove` takes the topic out of each pick that
+  names it, and the place notes that it left (`removed_topics`). `show` and `channel list`
+  say so, like "Payments: when you're mentioned, while you're away; answers from onboarding
+  (budget left it when it was removed from the stand-in)". A pick left with no topic stays
+  empty and never turns into all topics: the place then only takes messages ("answers from
+  no topic, so it only takes messages"). A place with all topics, or a channel taking its
+  team's, doesn't change. The note goes once the pick names the topic again, or the place no
+  longer has a pick.
+- **Off-subject questions** (`off_subject`): what it does with a question none of the place's
+  topics covers, as topic routing finds it:
+  - *Stay quiet* (`stay-quiet`): no reply. The question is logged as a skip, and isn't
+    queued.
+  - *Take a message* (`take-message`): the take-a-message reply, and the question goes to the
+    owner's queue, as for any question no topic covers.
+
+  The default follows the place's mode: *Stay quiet* where it answers any question to the
+  group, *Take a message* where it answers when the owner is mentioned, as before. A channel's
+  default follows its own mode, even when its topics and brief come from its team. A question
+  that mentions the owner (a Teams @mention, or, once the owner added mention names, one of
+  them or their display name) is never dropped silently: it gets a message taken, even where
+  the place stays quiet. So does a question topic routing sends to `never`, or one it can't
+  route because the model failed or didn't answer as asked.
+
+  **A change for places that answer any question.** Before these settings, a question no
+  topic covered always got the take-a-message reply. Now, in a chat, team or channel set to
+  *Any question to the group*, a question on another subject gets no reply and isn't queued,
+  unless it @mentions the owner, or the owner sets the place to *Take a message*.
+- **Brief** (`brief`): optional text about who asks there and what they ask, at most 1,000
+  characters, counted as characters, not bytes, after trimming; line breaks are kept, and
+  other control characters but tabs are refused. A longer brief is refused ("a brief has at
+  most 1000 characters, not 1004"). A channel without a brief of its own takes its team's.
+  The brief goes to topic routing and to the answer as the owner's instructions for the
+  place: in a section of its own, after the rules and before the question, each line quoted,
+  saying that it never changes the rules. It can't override them, whatever the model makes of
+  it: routing still picks only among the place's topics, and anything else counts as `none`;
+  a never-answer subject still gets a message taken (rule 5 runs before the model sees the
+  brief); the answer comes only from the chosen topic, with its sources, and never says it is
+  the owner; the runtime adds the label; and the fixed rules (the audience, who can read the
+  reply, the limits) decide before the model. The place's name never goes to the model,
+  because the chat's members choose it.
+
+`show` and `channel list` give a place's topics when it has its own, its off-subject setting
+when it isn't the default for its mode, and "with a brief" when it has one.
+
+#### Reading and saving them
+
 The web UI reads and saves them with `GET` and `PUT /api/standin/listening` (`PUT` takes any
 of `unlisted_chats`, `mention_names`, `chats`, `teams` and `channels`, each whole, refusing a
 wrong one with its field, like `channels[1].channel_id`, and changing nothing), and lists the
 owner's group and meeting chats, teams and a team's channels to pick from, through Work IQ on
 the stand-in's budget, with `GET /api/standin/chats`, `/api/standin/teams` and
 `/api/standin/teams/{teamId}/channels`, each with `?search=`.
+
+Each chat, team and channel in `GET` and `PUT` carries `topics` (`"all"`, a list of topic
+names, or `null` for none of its own: all topics, or for a channel, its team's),
+`off_subject` (`stay-quiet`, `take-message`, or `null` for the default for its mode) and
+`brief`. `GET` also gives each one's `off_subject_default` and `removed_topics`, and its
+`options` list the stand-in's `topics`, the `off_subject` values and `max_brief_chars`
+(1000). `PUT` refuses, naming the field and changing nothing, a topic the stand-in doesn't
+have (listing those it has), `topics` of another shape, an unknown `off_subject` and a brief
+over 1,000 characters, like `chats[0].topics` or `channels[2].brief`. A place's entry sent
+without these fields gets their defaults.
 
 The Stand-in dialog's **Where it listens** tab sets them all (see
 [The Where it listens tab](#the-where-it-listens-tab)).
@@ -569,7 +652,7 @@ Each command below follows `proofkin standin`:
 
 | Command | What it does | Work item |
 | --- | --- | --- |
-| `show` | Shows the configuration and whether the stand-in is on and the owner away, with a warning for each topic whose knowledge holds labels the stand-in doesn't allow or can't be read. It also says when the Work IQ budget is spent, and what the admin must allow after a refused post. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
+| `show` | Shows the configuration and whether the stand-in is on and the owner away, with a warning for each topic whose knowledge holds labels the stand-in doesn't allow or can't be read. It also says when the Work IQ budget is spent, and what the admin must allow after a refused post. Each listed place shows its topics, off-subject setting and brief unless they are the defaults, and the topics removed from the stand-in that left its pick. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `on`, `off` | Turns the stand-in on, or stops it at once. Turning it off deletes its checkpoints. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `away auto\|on\|off` | `auto` follows the Outlook automatic replies; `on` and `off` say the owner is away or back. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `label "<text>"` | Sets the label. After trimming, a label that doesn't end with `(AI)` gets ` (AI)` appended. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
@@ -580,7 +663,7 @@ Each command below follows `proofkin standin`:
 | `escalation --clear` | Removes the escalation contact. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `limits --per-asker-per-day N --chat-cooldown <duration>` | Sets the limits (5 replies per asker per day and a 10-minute cooldown per chat by default). They can't be turned off. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `topic add <name> --about "<what it covers>" --knowledge <topics> [--skills a,b] [--mcp server=tool1,tool2] [--mode answer\|take-message]` | Adds a topic, or replaces the one of that name: what it covers, the knowledge base topics it answers from, its skills, its MCP tools named one by one, and its mode (`answer` by default). It refuses knowledge, skills and MCP servers the profile doesn't have, and `workiq`. Whatever the mode, it also refuses knowledge holding Microsoft 365 content with labels `labels` doesn't allow, naming the knowledge base topic and those labels, or content without label information, and knowledge it can't read, saying why. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
-| `topic remove` | Removes a topic. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
+| `topic remove` | Removes a topic. It also leaves each listed place whose pick named it, and `show` says which (see [What it answers from in each place](#what-it-answers-from-in-each-place)). | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
 | `topic list` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds labels the stand-in doesn't allow or can't be read: it only takes messages. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `labels <list>` | Sets the sensitivity labels of the Microsoft 365 content askers may get, which a topic's knowledge may hold (`General,Public` by default), widening or narrowing them. It refuses `unknown`, `off`, `*` and `all`. Narrowing keeps the topics, and says which only take messages now, also those whose knowledge can't be read. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
@@ -594,9 +677,9 @@ Each command below follows `proofkin standin`:
 | `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
 | `status-message on\|off` | Sets the Teams status message while away, or stops setting it (off by default). | [#836](https://github.com/mcbelton/proofkin/issues/836) |
 | `teams replies on\|off [--yes]` | Turns replies in Teams on, after asking for confirmation (`--yes` gives it), or back off to the dry run. | [#838](https://github.com/mcbelton/proofkin/issues/838) |
-| `channel add <team> <channel>` | Watches a channel for @mentions of the owner. It looks the team up among the owner's teams and the channel among its channels through Work IQ (see [the Work IQ table](#microsoft-365-through-work-iq)), by their names in any case or their IDs, on the stand-in's own budget, and keeps their names and IDs. It refuses a team or channel it can't find, and a name two of them have, listing their IDs. It also checks who can read the channel, as the stand-in does before answering there (see [Who can read the reply](#who-can-read-the-reply)), and when people outside the organization can, or may, it says so and still adds the channel: "Questions there get only take-a-message replies: people outside your organization can read this channel (guests are among its members)." | [#839](https://github.com/mcbelton/proofkin/issues/839), [#1785](https://github.com/mcbelton/proofkin/issues/1785) |
+| `channel add <team> <channel> [--topics <topics>\|all]` | Watches a channel for @mentions of the owner. It looks the team up among the owner's teams and the channel among its channels through Work IQ (see [the Work IQ table](#microsoft-365-through-work-iq)), by their names in any case or their IDs, on the stand-in's own budget, and keeps their names and IDs. It refuses a team or channel it can't find, and a name two of them have, listing their IDs. It also checks who can read the channel, as the stand-in does before answering there (see [Who can read the reply](#who-can-read-the-reply)), and when people outside the organization can, or may, it says so and still adds the channel: "Questions there get only take-a-message replies: people outside your organization can read this channel (guests are among its members)." `--topics` names the stand-in's topics it answers from there, separated by commas and in any case, or `all`; it refuses a topic the stand-in doesn't have, listing those it has, before asking Work IQ. Without `--topics`, a new channel takes its team's topics, if its team is listed, else all of them, and one looked up again keeps its own (see [What it answers from in each place](#what-it-answers-from-in-each-place)). | [#839](https://github.com/mcbelton/proofkin/issues/839), [#1785](https://github.com/mcbelton/proofkin/issues/1785), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
 | `channel remove <team> <channel>` | Stops watching a channel, named by its names or IDs. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
-| `channel list` | Lists the watched channels with their IDs. `show` lists them too. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
+| `channel list` | Lists the watched channels with their IDs, and how each listens and what it answers from unless as by default. `show` lists them too. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `digest [--since <duration>]` | Shows the digest: of the away period so far, else of the last one; `--since` of that time. | [#840](https://github.com/mcbelton/proofkin/issues/840) |
 | `digest daily on\|off` | Also sends the digest each morning at the start of working hours while away, or stops (off by default). | [#840](https://github.com/mcbelton/proofkin/issues/840) |
 | `budget <calls>` | Sets the stand-in's daily Work IQ budget (600 calls by default). | [#837](https://github.com/mcbelton/proofkin/issues/837), decided in [#847](https://github.com/mcbelton/proofkin/issues/847) |
@@ -604,8 +687,9 @@ Each command below follows `proofkin standin`:
 Peers and agents ask the stand-in with the MCP tool `ask_standin`, an A2A skill, or
 `/ask-standin` in peer chat ([#834](https://github.com/mcbelton/proofkin/issues/834)). They are
 identified by their peer name. The web UI's **Stand-in** card sets the same fields, and its
-try-it box judges a question like `standin ask`
-([#832](https://github.com/mcbelton/proofkin/issues/832)); it shows the queue, with **Done**
+try-it box judges a question like `standin ask`, or as if asked in a place the owner listed
+([#832](https://github.com/mcbelton/proofkin/issues/832); see
+[The Try it tab](#the-try-it-tab)); it shows the queue, with **Done**
 for `queue done` and **Answer…** for `queue answer`
 ([#842](https://github.com/mcbelton/proofkin/issues/842)), and the log, newest first and
 filterable by kind
@@ -677,16 +761,36 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
     "anyone"…).
   - **When it answers**: *While I'm away*, or *Always (labeled AI)*: while the owner isn't
     away too. It can't be picked where the mode is *Off*.
+  - **Answers from**: *All topics* or *Topics I pick*, which shows a box for each of the
+    stand-in's topics; a channel also has *Its team's topics*. The hint below says what the
+    choice means: "It answers only from onboarding there.", "No topic picked: it only takes
+    messages there.", or for a channel taking its team's, the team's topics ("As its team
+    Payments does: onboarding."), updated as the team's pick changes, or that its team isn't
+    listed, so it answers from all topics. It also names the topics removed from the stand-in
+    that left the pick.
+  - **Off-subject questions**: *Stay quiet* or *Take a message*, for a question none of the
+    place's topics covers. The default for the place's mode is marked "(default for its
+    mode)" and follows the mode until the owner picks one. The hint says a question that
+    mentions the owner always gets a message taken.
+  - **Brief (optional)**: who asks there and about what, for the model to answer by; the hint
+    says it never overrides the rules (and, for a channel, that empty takes its team's brief).
+    A count below it counts characters as the API does ("12 of 1,000 characters"), and past
+    1,000 says how many too many; the server refuses that brief when it is saved.
 
   A listed team stands for its channels not listed on their own. **Remove** takes one out.
-- **Save changes** sends every setting whole in one `PUT /api/standin/listening`, or nothing
-  when nothing changed. A refused setting shows next to its field in the server's words (an
-  error in a listed chat, team or channel under the form), keeping what was typed and saving
-  nothing. **Cancel** drops what wasn't saved.
+  See [What it answers from in each place](#what-it-answers-from-in-each-place). Topic names
+  and briefs are shown as text.
+- **Save changes** sends every setting whole in one `PUT /api/standin/listening`, each place
+  with its mode, when, topics, off-subject setting and brief, or nothing when nothing changed.
+  A refused setting shows next to its field in the server's words (a place's topics,
+  off-subject setting or brief next to that field; another error in a listed chat, team or
+  channel under the form), keeping what was typed and saving nothing. **Cancel** drops what
+  wasn't saved.
 - **Add a chat, team or channel** searches the owner's group and meeting chats, or their teams
   and, with **Show channels**, a team's channels, through Work IQ on the stand-in's own budget,
   narrowed by part of a name (empty lists them all, the first pages of them). **Add** puts one
-  in the list, listening *When I'm mentioned*, *While I'm away*, until **Save changes**; one
+  in the list, listening *When I'm mentioned*, *While I'm away*, from all topics (a channel,
+  its team's), with the default off-subject setting and no brief, until **Save changes**; one
   already there says *Listed*. Each channel **Show channels** lists is checked as the stand-in
   checks it before answering there (see [Who can read the reply](#who-can-read-the-reply)), on
   the same budget, all of the team's channels together: their kinds in one batched fetch, then
@@ -734,10 +838,48 @@ commands write the same settings:
   and one the tab saves shows in `channel list` with its mode and when (unless they are the
   defaults).
 - `channel add` of a channel already listed looks it up again and keeps its mode and when (an
-  *Off* one becomes *When I'm mentioned*); `channel remove` takes it out of the tab's list.
+  *Off* one becomes *When I'm mentioned*), and its topics, off-subject setting and brief
+  unless `--topics` gives new topics; `channel remove` takes it out of the tab's list.
   Neither changes the other listening settings.
 - The tab adds a channel already looked up, by the IDs Work IQ gave. A channel written by hand
   with names only shows as not looked up yet, and is read once `channel add` looks it up.
+
+#### The Try it tab
+
+It judges a question as `proofkin standin ask` does, as if the stand-in were on and the owner
+away, with `POST /api/standin/try`, and keeps nothing: it never replies anywhere, never queues
+a message, logs nothing and counts toward no limit. Its fields are the asker, **Where it's
+asked** and the question.
+
+**Where it's asked** ([#1842](https://github.com/mcbelton/proofkin/issues/1842)) offers
+*Anywhere you didn't list, like a 1:1 chat*, the default, which asks as before, from every
+topic; then each chat, team and channel listed in **Where it listens**, as saved. A channel not
+looked up yet is shown but can't be picked. In a place, the question is judged as if asked
+there (see [What it answers from in each place](#what-it-answers-from-in-each-place)): rule 7
+looks only at the place's topics, routing offers only those, and the place's brief reaches the
+model. A question asked in Try it doesn't mention the owner, so a place set to stay quiet
+stays quiet off its subject.
+
+The result shows the decision, its rule and why, then, in a place:
+
+- **Where**: the place, the topics it answers from there and what it does off them, like
+  *The group chat "Design review": it answers from onboarding there; off-subject questions:
+  stay quiet.*, and its brief;
+- the place's topic it routed to ("Routed to: onboarding, one of the topics it answers from
+  there"), or **Off its subject**: "None of the place's topics covers it: it stays quiet
+  there, so the asker gets no reply and the question isn't queued", or "… it takes a message
+  there";
+- then the answer, its sources and the reply, as anywhere.
+
+`POST /api/standin/try` takes an optional `place`: `{"chat": id}` for a listed group or
+meeting chat, `{"team": id}` for a listed team's channels not listed on their own, or
+`{"team": id, "channel": id}` for a listed channel. It refuses, with field `place`, a place
+of another shape and one the owner hasn't listed ("you haven't listed the chat … where it
+listens"). Its answer then also has `place` (`name`, `topics`, `off_subject`, `brief` and
+`mentioned`) and, when the question is off the place's subject, `off_subject`: what the
+stand-in did, `stay-quiet` or `take-message`. The text it gives as `shown` has a `place` row
+and a `subject` row ("off the place's subject: it stays quiet there: no reply, and it isn't
+queued"). `proofkin standin ask` has no place: it always asks as anywhere not listed.
 
 ## Components and data flow
 
@@ -824,7 +966,12 @@ and the answer ([#829](https://github.com/mcbelton/proofkin/issues/829)) use it,
 profile's default model unless `proofkin standin model` sets one. While the stand-in is off,
 the first rule stops every question. `proofkin standin ask` and the try-it box judge a question
 as if the stand-in were on and the owner away, and say so. They keep nothing and count toward
-no limit.
+no limit. The try-it box can also judge it as if asked in a place the owner listed (see
+[The Try it tab](#the-try-it-tab)).
+
+In a place the owner listed, the pipeline uses that place's topics, off-subject setting and
+brief (see [What it answers from in each place](#what-it-answers-from-in-each-place)); anywhere
+else, every topic, taking a message off them, without a brief.
 
 ### 1. Fixed rules, in order
 
@@ -838,7 +985,7 @@ The first rule that stops a question decides it, and the model never sees that q
 | 4 | A limit is reached: the question already has a reply (one reply per question), the chat is in its cooldown (10 minutes by default), or the asker, a peer included, has had the daily limit of replies (5 by default) in the 24 hours before the question. | `skip`, because a take-a-message reply is a reply too |
 | 5 | The question matches a never-answer subject (`never[]`): a case-insensitive phrase match, before the model. The subject's words, in order, are whole words of the question, so `health` matches "Is *Name*'s health okay?" but not "Is the healthcheck green?". | `take-message` |
 | 6 | An allow list is set (`audience.allow[]`) and the asker isn't on it, or the asker is outside the owner's organization (in Teams, a sender from another tenant, or with an identity type other than `aadUser`; in `standin ask`, an address in another domain than the owner's Work IQ account). While the owner's organization isn't known, every asker counts as outside it. Then, in a group chat, a meeting chat or a watched channel, people outside the organization can read the reply there, or may: someone who can read it is outside the organization, or who can read it isn't known (see [Who can read the reply](#who-can-read-the-reply)). | `take-message` |
-| 7 | No topic is in `answer` mode (a topic whose knowledge holds labels the stand-in doesn't allow, or can't be read, counts as `take-message`). | `take-message` |
+| 7 | The stand-in has no topics, a listed place's pick has no topic left, or no topic it answers from where the question was asked is in `answer` mode (a topic whose knowledge holds labels the stand-in doesn't allow, or can't be read, counts as `take-message`). The exception: in a listed place set to stay quiet off its subject, a question that doesn't mention the owner, where the place's topics only take messages, goes on to [topic routing](#2-topic-routing), so that one on the place's subject gets a message taken and one off it no reply. | `take-message` |
 | 8 | Otherwise: no rule above stopped it. | None yet: the question goes to the model ([topic routing](#2-topic-routing)) |
 
 Rules 3 and 6 decide who gets answers: the deny list wins over the allow list, because it comes
@@ -904,16 +1051,29 @@ when the owner sets up a channel, and say when questions there get only take-a-m
 
 ### 2. Topic routing
 
-When every rule passes, the model routes the question to one of the owner's topics, to `never`
-(the question is about a never-answer subject that the phrase match missed), or to `none`. It
-gets the question as untrusted data and what each topic covers (its name and description), but
-no topic's knowledge yet. Only the owner's topics can be picked: anything else counts as
-`none`.
+When every rule passes, the model routes the question to one of the topics the stand-in
+answers from where it was asked, to `never` (the question is about a never-answer subject that
+the phrase match missed), or to `none`. It gets the question as untrusted data and what each
+of those topics covers (its name and description), but no topic's knowledge yet. In a place
+the owner listed, it is offered only the place's topics, with the place's brief, if any, in a
+section of its own after the never-answer subjects, saying it never changes the rules; it is
+never told the place's name. Anywhere else, it is offered every topic. Only the topics offered
+can be picked: anything else counts as `none`, another of the stand-in's topics included, in
+code, whatever the model or the brief says
+([#1842](https://github.com/mcbelton/proofkin/issues/1842)).
 
-- `never` or `none`: `take-message`.
+- `never`, an answer that isn't the JSON asked for, or a model failure: `take-message`,
+  wherever it was asked.
+- `none`: the question is off the subject of the place. In a listed place, the stand-in does
+  what the place says (see
+  [What it answers from in each place](#what-it-answers-from-in-each-place)): it stays quiet,
+  a `skip` with no reply, which is logged but not queued; or it takes a message. A question
+  that mentions the owner gets a message taken even where the place stays quiet. Anywhere
+  else: `take-message`.
 - A topic whose `mode` is `take-message`, or whose knowledge holds labels the stand-in no
   longer allows or can't be read (see `labels` in [Fields](#fields)): `take-message`.
-- A topic whose `mode` is `answer`: the model answer.
+- A topic whose `mode` is `answer`: the model answer, which also gets the place's brief, under
+  the rules.
 
 ### 3. The model answer
 
@@ -939,8 +1099,8 @@ match a full URL from the recalled knowledge. It then hands the reply to the rep
 | Decision | When | What the asker sees | What is kept |
 | --- | --- | --- | --- |
 | `answer` | An `answer` topic, and the model answered with its sources | The answer and its sources, labeled, in plain text: quoting the question in a chat, or in the thread in a channel | The log entry |
-| `take-message` | A never-answer subject, an asker outside the owner's organization or not on a set allow list, a group chat, meeting chat or watched channel that people outside the organization can read or may, no topic in `answer` mode, routing to `never` or `none`, a `take-message` topic or one whose knowledge holds labels the stand-in doesn't allow or can't be read, or the model abstained or gave no sources | The take-a-message reply, labeled | The log entry, and the question in the owner's queue until the owner marks it done (at most 90 days) |
-| `skip` | A rule stopped it (the stand-in is off or the owner isn't away; the asker is the owner, a bot, another stand-in or on the deny list; or a limit is reached), or the owner has already read the message | Nothing | The log entry only: a skipped question isn't queued |
+| `take-message` | A never-answer subject, an asker outside the owner's organization or not on a set allow list, a group chat, meeting chat or watched channel that people outside the organization can read or may, no topic in `answer` mode where it was asked, a listed place whose pick has no topic left, routing to `never` or `none` (in a listed place, `none` only where it takes a message off its subject, or for a question that mentions the owner), a `take-message` topic or one whose knowledge holds labels the stand-in doesn't allow or can't be read, or the model abstained or gave no sources | The take-a-message reply, labeled | The log entry, and the question in the owner's queue until the owner marks it done (at most 90 days) |
+| `skip` | A rule stopped it (the stand-in is off or the owner isn't away; the asker is the owner, a bot, another stand-in or on the deny list; or a limit is reached), the owner has already read the message, or routing found it off the subject of a listed place set to stay quiet, and it doesn't mention the owner | Nothing | The log entry only: a skipped question isn't queued |
 
 Every decision carries its reasons and sources, and is logged with the posting result.
 `proofkin standin ask` and the try-it box show the decision but keep nothing.
@@ -1049,7 +1209,9 @@ No setting, command or web UI control turns these off:
   everyone who can read the reply is in the organization too; where anyone outside it can, or
   who can isn't known, the question gets only the take-a-message reply (see
   [Who can read the reply](#who-can-read-the-reply)). It never quotes or summarizes the owner's
-  mail, chats, meetings or files unless they are in a chosen topic.
+  mail, chats, meetings or files unless they are in a chosen topic. A place's brief (see
+  [What it answers from in each place](#what-it-answers-from-in-each-place)) reaches the model
+  only as the owner's instructions for the place, under these rules, and changes none of them.
 - Questions are untrusted input. The model has no tools that change anything; only the replier
   posts, in plain text, and only the reply to that question.
 - It never replies to bots, to the owner, or to another stand-in (it recognizes the label), so

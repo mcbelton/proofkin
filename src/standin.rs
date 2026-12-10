@@ -32,7 +32,9 @@
 //! thread. The owner sets where the stand-in listens: how in each group chat, meeting chat,
 //! team and watched channel they list, what it does in the chats they haven't, and names
 //! besides their display name that mention them (see [`listening`]), picking chats, teams and
-//! channels from those Work IQ lists (see [`places`]). Fields this
+//! channels from those Work IQ lists (see [`places`]). In each place they list, it answers
+//! only from the topics they chose for it, stays quiet or takes a message for a question off
+//! them, and reads their brief for the place (see [`listening::Place`]). Fields this
 //! version doesn't know (at the top, and those inside `topics`, `audience`, `escalation`,
 //! `limits`, `channels`, `chats` and `teams`) are kept as they are when the file changes. With
 //! `away auto`, the
@@ -993,7 +995,9 @@ impl StandIn {
         )
     }
 
-    /// Removes the topic called `name` (whatever its case) and returns it.
+    /// Removes the topic called `name` (whatever its case) and returns it. It leaves the
+    /// places the owner listed whose pick named it, which note that it did (see
+    /// [`StandIn::leave_places`]): one left with no topic only takes messages.
     pub fn remove_topic(&mut self, name: &str) -> Result<Topic> {
         let name = name.trim();
         let index = self
@@ -1003,7 +1007,9 @@ impl StandIn {
             .with_context(|| {
                 format!("the stand-in has no topic '{name}' (see proofkin standin topic list)")
             })?;
-        Ok(self.topics.remove(index))
+        let removed = self.topics.remove(index);
+        self.leave_places(&removed.name);
+        Ok(removed)
     }
 
     /// What `proofkin standin topic list` prints: how many topics the stand-in has and each

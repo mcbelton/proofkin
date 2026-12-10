@@ -9928,12 +9928,12 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
 | `proofkin standin labels <labels> --profile P` | Widens or narrows the sensitivity labels of the Microsoft 365 content its askers may get (`General,Public` by default), separated by commas: `unlabeled` allows content Work IQ says has no label. It says which topics only take messages now |
 | `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), and whether it answers (the default) or only takes messages for you. Lists are separated by commas |
-| `proofkin standin topic remove <name> --profile P` | Removes a topic |
+| `proofkin standin topic remove <name> --profile P` | Removes a topic. Each listed chat, team or channel whose pick named it loses it, and `show` says so; one left with no topic only takes messages (see [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)) |
 | `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
-| `proofkin standin channel add <team> <channel> --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. It needs Work IQ signed in (`proofkin auth login workiq`) |
+| `proofkin standin channel add <team> <channel> [--topics <topics>\|all] --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. `--topics` names the stand-in's topics it answers from there, separated by commas, or `all`; a topic the stand-in doesn't have is refused, listing those it has, before Work IQ is asked. Without it, a new channel answers from its team's topics if you listed its team, else from all of them, and one looked up again keeps its own. It needs Work IQ signed in (`proofkin auth login workiq`) |
 | `proofkin standin channel remove <team> <channel> --profile P` | Stops watching a channel, named by its names (in any case) or IDs |
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
@@ -9973,14 +9973,23 @@ opens a dialog that changes everything the commands above change, in five tabs:
   labeled AI). A search finds your chats, teams and a team's channels through Work IQ to add;
   a channel that people outside your organization can read, or may, says under it, as
   `standin channel add` does, that questions there get only take-a-message replies.
+  Each listed place also has **Answers from** (All topics, Topics I pick, or for a channel,
+  Its team's topics), **Off-subject questions** (Stay quiet or Take a message, defaulting by
+  its mode) and an optional **Brief** of who asks there and about what, with a count of its
+  characters, at most 1,000 (see
+  [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)).
   **Save changes** saves them all. Last poll says which chats and channels it read and when
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
   (everyone, only some people, or everyone but some), the sensitivity labels, the escalation
   contact (empty both fields to remove it) and the limits.
 - **Try it** (also **Try a question…** on the card): a name and a question, like `standin
-  ask`. It shows the decision, the rule, why, the topic and sources, and the reply as the
-  asker would get it, and keeps nothing. [Images](#images-in-a-message) attached to the
+  ask`, and **Where it's asked**: anywhere you didn't list (as `standin ask`), or a chat, team
+  or channel you listed and saved, where it answers only from that place's topics, with its
+  brief. It shows the decision, the rule, why, the topic and sources, and the reply as the
+  asker would get it; in a place, also the place, and the topic it routed to there or that
+  the question is off the place's subject and what the place does then. It keeps nothing.
+  [Images](#images-in-a-message) attached to the
   question go to the stand-in's model only, and aren't kept either.
 
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
@@ -10037,7 +10046,10 @@ add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with 
 state. A change the commands refuse is refused with their message and the field that is
 wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with `{"asker",
 "question"}` judges a question as `standin ask` does, keeping nothing, and gives what
-`ask --json` gives, with the text `ask` prints as `shown`. `GET /api/standin/queue` gives
+`ask --json` gives, with the text `ask` prints as `shown`; with `"place"` (`{"chat": id}`,
+`{"team": id}` or `{"team": id, "channel": id}`, one you listed) it judges it as if asked
+there, and also gives the `place` and, off its subject, `off_subject` (`stay-quiet` or
+`take-message`). `GET /api/standin/queue` gives
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
 (`done`) and the queue now, refusing a question that doesn't go into the queue, and
@@ -10055,7 +10067,9 @@ each with `at_ms`. `GET /api/standin/digest` gives the digest as `standin digest
 `since` or null, `notices` the sign-off notices setting or null, times in milliseconds), with
 `?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
 the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
-listens (the watched channels among it, as `standin channel` changes them), and `GET
+listens (the watched channels among it, as `standin channel` changes them), with each listed
+place's `topics`, `off_subject` and `brief`, refusing a topic the stand-in doesn't have, an
+unknown `off_subject` and a brief over 1,000 characters with their field, and `GET
 /api/standin/chats`, `/api/standin/teams` and `/api/standin/teams/{teamId}/channels`, with
 `?search=`, list your group and meeting chats, teams and channels through Work IQ to pick
 from (see [Where it listens](docs/stand-in.md#where-it-listens)). These serve only your page:
@@ -10135,6 +10149,19 @@ nothing of the log goes to peers.
   the same rules, with replies that don't say you are out. A chat you didn't list follows
   the unlisted chats' setting, and a listed team's channels its own. `show` lists, under
   `polls`, the chats and channels the polls read and when.
+  In each chat, team and channel you list, it answers only from the topics you pick there
+  (all of them by default; a channel without its own takes its team's): routing offers only
+  those, and any other topic counts as none. A question none of them covers is off the
+  place's subject: where it answers any question to the group it stays quiet by default (no
+  reply, logged but not queued), and where it answers when you're mentioned it takes a
+  message, as before. Off the subject, a question that mentions you (a Teams @mention, or one
+  of your mention names) always gets a message taken. So a place
+  set to any question to the group now stays quiet on other subjects unless the question
+  @mentions you, or you set it to Take a message. A place's brief (at most 1,000 characters)
+  goes to the model under the rules, and can't change them: it can't add topics, answer a
+  never-answer subject or drop the label. A topic you remove leaves the places that picked
+  it, and `show` says so; a place left with no topic only takes messages (see
+  [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)).
 - **Teams replies.** `proofkin standin teams replies on` (off by default) makes the stand-in
   post its replies in your Teams chats. It needs the stand-in to answer by a stand-in agent
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.

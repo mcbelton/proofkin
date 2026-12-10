@@ -507,7 +507,34 @@ impl StandIn {
         running: Option<&dyn Executor>,
         bridge: PathBuf,
     ) -> Judgment {
-        let judged = self.judge_when(owner, question, posted, &profile.knowledge(), absence);
+        let anywhere = super::listening::Place::default();
+        self.decide_in(
+            profile, owner, question, posted, absence, &anywhere, running, bridge,
+        )
+        .await
+    }
+
+    /// [`StandIn::decide_when`], for a question asked in `place` (see
+    /// [`super::listening::Place`]): the fixed rules look only at the place's topics (see
+    /// [`StandIn::judge_in`]), and the model routes only among them, doing what the place
+    /// says with a question none of them covers (see [`StandIn::respond_in`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide_in(
+        &self,
+        profile: &Profile,
+        owner: &Owner,
+        question: &Question,
+        posted: &[Posted],
+        absence: &Absence,
+        place: &super::listening::Place,
+        running: Option<&dyn Executor>,
+        bridge: PathBuf,
+    ) -> Judgment {
+        let kb = profile.knowledge();
+        let judged = self
+            .as_in(absence)
+            .judge_in(owner, question, posted, &kb, place);
+        let judged = self.dated(owner, judged, absence);
         if judged.decision != Decision::AnswerCandidate {
             return judged;
         }
@@ -519,11 +546,11 @@ impl StandIn {
                 if executor.providers().contains(&answerer.provider) =>
             {
                 let asking = answerer.asking(executor);
-                self.respond(profile, owner, question, judged, &asking)
+                self.respond_in(profile, owner, question, judged, place, &asking)
                     .await
             }
             _ => {
-                self.respond_with_model(profile, owner, question, judged, bridge)
+                self.respond_with_model_given(profile, owner, question, judged, place, bridge, &[])
                     .await
             }
         };

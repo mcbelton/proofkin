@@ -26862,6 +26862,359 @@ async fn standin_channel_add_and_the_tabs_channels_say_when_only_take_a_message_
     agent.shutdown().await;
 }
 
+/// Gives alice's stand-in, through her web UI at `port` with its access `token`, the topics
+/// payments-release and onboarding, each answering from the knowledge base topic of its name.
+async fn standin_two_topics(port: u16, token: &str) {
+    for (name, about) in [
+        ("payments-release", "The payments release"),
+        ("onboarding", "How new people join the team"),
+    ] {
+        let topic = json!({ "about": about, "knowledge": [name] });
+        let path = format!("/api/standin/topics/{name}");
+        standin_call(port, token, "PUT", &path, topic, 200).await;
+    }
+}
+
+/// `GET` and `PUT /api/standin/listening` carry what each listed chat, team and channel
+/// answers from: its topics (a pick of the stand-in's, named as the stand-in names them, or
+/// "all"), what it does with a question off them (null: the default for its mode, which the
+/// answer gives too) and its brief, with the stand-in's topics, the Off-subject values and the
+/// longest brief among the options. What GET gives, sent back, saves the same. PUT refuses a
+/// topic the stand-in doesn't have (listing those it has), topics that aren't "all" or a list,
+/// an Off-subject value it doesn't know and a brief over 1,000 characters (counted as
+/// characters: 1,000 two-byte ones are fine), each naming its field and changing nothing. A
+/// topic removed from the stand-in leaves the pick, which says so.
+#[tokio::test]
+async fn the_listening_api_saves_each_places_topics_off_subject_and_brief_and_refuses_wrong_ones() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    const DESIGN: &str = "19:design@thread.v2";
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_two_topics(port, &token).await;
+    let listening = "/api/standin/listening";
+
+    let before = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    let options = &before["options"];
+    assert_eq!(options["topics"], json!(["payments-release", "onboarding"]));
+    assert_eq!(options["max_brief_chars"], 1000);
+    let off_subject: Vec<&Value> = options["off_subject"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| &option["id"])
+        .collect();
+    assert_eq!(off_subject, ["stay-quiet", "take-message"], "{options}");
+
+    let brief = "Designers ask here, mostly about dates.";
+    let save = json!({
+        "chats": [{
+            "id": DESIGN, "name": "Design review", "kind": "group", "mode": "any-question",
+            "topics": [" Onboarding "], "off_subject": "take-message", "brief": brief
+        }],
+        "teams": [{ "id": PAYMENTS, "name": "Payments", "topics": ["payments-release"] }],
+        "channels": [{
+            "team": "Payments", "team_id": PAYMENTS, "channel": "Releases",
+            "channel_id": RELEASES, "mode": "any-question", "topics": "ALL",
+            "off_subject": "stay-quiet"
+        }]
+    });
+    let saved = standin_call(port, &token, "PUT", listening, save.clone(), 200).await;
+    let chat = &saved["chats"][0];
+    assert_eq!(chat["topics"], json!(["onboarding"]), "{saved}");
+    assert_eq!(chat["off_subject"], "take-message");
+    assert_eq!(chat["off_subject_default"], "stay-quiet");
+    assert_eq!(chat["brief"], brief);
+    assert_eq!(chat["removed_topics"], json!([]));
+    let shown = chat["shown"].as_str().unwrap();
+    let answers = "; answers from onboarding; off-subject questions: take a message; with a brief";
+    assert!(shown.ends_with(answers), "{shown}");
+    let team = &saved["teams"][0];
+    assert_eq!(team["topics"], json!(["payments-release"]), "{saved}");
+    assert_eq!(team["off_subject"], Value::Null);
+    assert_eq!(team["off_subject_default"], "take-message");
+    assert_eq!(team["brief"], "");
+    let channel = &saved["channels"][0];
+    assert_eq!(channel["topics"], "all", "{saved}");
+    assert_eq!(channel["off_subject"], "stay-quiet");
+    let file = profile.standin_path();
+    let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        config["chats"][0]["topics"],
+        json!(["onboarding"]),
+        "{config}"
+    );
+    assert_eq!(config["chats"][0]["brief"], brief);
+    assert_eq!(config["teams"][0].get("off_subject"), None, "{config}");
+    assert_eq!(
+        standin_call(port, &token, "GET", listening, Value::Null, 200).await,
+        saved
+    );
+
+    // Sent back as GET gives it, with only the fields saving takes, it saves the same.
+    let sent = |list: &str, keys: &[&str]| -> Value {
+        let entries = saved[list].as_array().unwrap().iter().map(|entry| {
+            let kept: serde_json::Map<String, Value> = keys
+                .iter()
+                .map(|key| (key.to_string(), entry[*key].clone()))
+                .collect();
+            Value::Object(kept)
+        });
+        Value::Array(entries.collect())
+    };
+    let answers = ["mode", "when", "topics", "off_subject", "brief"];
+    let back = json!({
+        "chats": sent("chats", &[&["id", "name", "kind"][..], &answers].concat()),
+        "teams": sent("teams", &[&["id", "name"][..], &answers].concat()),
+        "channels": sent(
+            "channels",
+            &[&["team", "team_id", "channel", "channel_id"][..], &answers].concat()
+        ),
+    });
+    let kept = std::fs::read(&file).unwrap();
+    let again = standin_call(port, &token, "PUT", listening, back, 200).await;
+    assert_eq!(again, saved);
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    let too_long = "é".repeat(1001);
+    let refusals = [
+        (
+            "/chats/0",
+            "topics",
+            json!(["onboarding", "payroll"]),
+            "chats[0].topics",
+            "the stand-in has no topic 'payroll' (see proofkin standin topic list); its topics \
+             are payments-release, onboarding"
+                .to_owned(),
+        ),
+        (
+            "/teams/0",
+            "topics",
+            json!("some"),
+            "teams[0].topics",
+            "teams[0].topics is \"all\" or a list of the stand-in's topics, not \"some\""
+                .to_owned(),
+        ),
+        (
+            "/teams/0",
+            "off_subject",
+            json!("ignore"),
+            "teams[0].off_subject",
+            "teams[0].off_subject is stay-quiet or take-message, not \"ignore\"".to_owned(),
+        ),
+        (
+            "/channels/0",
+            "brief",
+            json!(too_long),
+            "channels[0].brief",
+            "a brief has at most 1000 characters, not 1001".to_owned(),
+        ),
+    ];
+    for (entry, key, value, field, error) in refusals {
+        let mut wrong = save.clone();
+        wrong.pointer_mut(entry).unwrap()[key] = value;
+        let refused = standin_call(port, &token, "PUT", listening, wrong, 400).await;
+        assert_eq!(refused, json!({ "error": error, "field": field }));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            kept,
+            "{field} changed the file"
+        );
+    }
+    let mut longest = save.clone();
+    longest["channels"][0]["brief"] = json!("é".repeat(1000));
+    let saved = standin_call(port, &token, "PUT", listening, longest, 200).await;
+    assert_eq!(saved["channels"][0]["brief"], json!("é".repeat(1000)));
+
+    let removed = "/api/standin/topics/onboarding";
+    standin_call(port, &token, "DELETE", removed, Value::Null, 200).await;
+    let after = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    assert_eq!(after["chats"][0]["topics"], json!([]), "{after}");
+    assert_eq!(after["chats"][0]["removed_topics"], json!(["onboarding"]));
+    let shown = after["chats"][0]["shown"].as_str().unwrap();
+    let left = "answers from no topic, so it only takes messages (onboarding left it when it was \
+                removed from the stand-in)";
+    assert!(shown.contains(left), "{shown}");
+    assert_eq!(after["options"]["topics"], json!(["payments-release"]));
+    agent.shutdown().await;
+}
+
+/// `POST /api/standin/try` with a `place` the owner listed judges the question as if asked
+/// there, routing only among the place's topics: the fake model always names
+/// payments-release, but in Design review, which answers from onboarding alone, routing is
+/// offered only onboarding and the question is off its subject, so the place stays quiet (no
+/// reply, nothing queued); in the Payments team's channels, which answer from
+/// payments-release, it answers from it. Asking in a place never replies there nor queues a
+/// message: the profile's files stay as they were. A place not listed, or not a chat, team or
+/// channel, is refused, naming the field.
+#[tokio::test]
+async fn trying_a_question_in_a_place_routes_only_among_its_topics_and_keeps_nothing() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const DESIGN: &str = "19:design@thread.v2";
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    standin_two_topics(port, &token).await;
+    let places = json!({
+        "chats": [{
+            "id": DESIGN, "name": "Design review", "kind": "group", "mode": "any-question",
+            "topics": ["onboarding"]
+        }],
+        "teams": [{ "id": PAYMENTS, "name": "Payments", "topics": ["payments-release"] }]
+    });
+    standin_call(port, &token, "PUT", "/api/standin/listening", places, 200).await;
+    let before = profile_files(&profile.dir);
+    let try_path = "/api/standin/try";
+    let question = "When does the payments release ship?";
+    let asked_in = |place: Value| {
+        json!({
+            "asker": "Adele Vance <adele@contoso.com>", "question": question, "place": place
+        })
+    };
+
+    let design = asked_in(json!({ "chat": DESIGN }));
+    let quiet = standin_call(port, &token, "POST", try_path, design, 200).await;
+    assert_eq!(quiet["place"]["name"], "the group chat \"Design review\"");
+    assert_eq!(quiet["place"]["topics"], json!(["onboarding"]));
+    assert_eq!(quiet["place"]["off_subject"], "stay-quiet");
+    assert_eq!(quiet["decision"], "skip", "{quiet}");
+    assert_eq!(quiet["off_subject"], "stay-quiet");
+    assert_eq!(quiet["topic"], Value::Null);
+    assert_eq!(quiet["reply"], Value::Null);
+    let shown = quiet["shown"].as_str().unwrap();
+    let subject = "\n  subject   off the place's subject: it stays quiet there: no reply, and it \
+                   isn't queued\n";
+    assert!(shown.contains(subject), "{shown}");
+    let routings: Vec<String> = model
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|prompt| prompt.contains("You route a question"))
+        .cloned()
+        .collect();
+    let [routing] = routings.as_slice() else {
+        panic!("one routing prompt, not {routings:?}");
+    };
+    assert!(routing.contains("\n- onboarding: "), "{routing}");
+    assert!(!routing.contains("- payments-release:"), "{routing}");
+
+    let payments = asked_in(json!({ "team": PAYMENTS }));
+    let answered = standin_call(port, &token, "POST", try_path, payments, 200).await;
+    assert_eq!(answered["place"]["name"], "the team \"Payments\"");
+    assert_eq!(answered["decision"], "answer", "{answered}");
+    assert_eq!(answered["topic"], "payments-release");
+    assert_eq!(answered.get("off_subject"), None, "{answered}");
+
+    let lunch = asked_in(json!({ "chat": "19:lunch@thread.v2" }));
+    let refused = standin_call(port, &token, "POST", try_path, lunch, 400).await;
+    let why = "you haven't listed the chat 19:lunch@thread.v2 where it listens";
+    assert_eq!(refused, json!({ "error": why, "field": "place" }));
+    let channel_alone = asked_in(json!({ "channel": "19:releases0a1b2c@thread.tacv2" }));
+    let refused = standin_call(port, &token, "POST", try_path, channel_alone, 400).await;
+    assert_eq!(refused["field"], "place", "{refused}");
+
+    assert_eq!(
+        profile_files(&profile.dir),
+        before,
+        "trying a question in a place changed the profile's files"
+    );
+    assert!(!profile.dir.join("standin").exists());
+    agent.shutdown().await;
+}
+
+/// `proofkin standin channel add --topics` (with the fake Work IQ CLI's teams) answers in the
+/// channel from the topics it names, as the stand-in names them, or all: refused, before Work
+/// IQ is asked and changing nothing, when one isn't the stand-in's, listing those it has.
+/// Without `--topics`, the channel has none of its own, so it takes its team's; one looked
+/// up again keeps its own.
+#[tokio::test]
+async fn channel_add_topics_picks_the_standins_topics_and_refuses_one_it_lacks() {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::listening::PlaceTopics;
+
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+    const PAY_GENERAL: &str = "19:paygeneral@thread.tacv2";
+
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let (profile, agent, port, token) =
+        standin_ui(&profiles, Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_in_mode(&profile, "teams");
+    standin_two_topics(port, &token).await;
+    let channel_add = |args: &[&str]| -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .args(["standin", "channel", "add"])
+            .args(args)
+            .args(["--profile", "alice"])
+            .output()
+            .unwrap()
+    };
+    let added = |args: &[&str]| -> String {
+        let out = channel_add(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "channel add {args:?}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let file = profile.standin_path();
+    let config = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+
+    let kept = std::fs::read(&file).unwrap();
+    let log = cli_state.path().join("log.txt");
+    let read_log = || std::fs::read_to_string(&log).unwrap_or_default();
+    let calls = read_log();
+    let out = channel_add(&["Payments", "Releases", "--topics", "onboarding,payroll"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let unknown = "the stand-in has no topic 'payroll' (see proofkin standin topic list); its \
+                   topics are payments-release, onboarding";
+    assert!(stderr.contains(unknown), "{stderr}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        kept,
+        "a refused add changed the file"
+    );
+    assert_eq!(read_log(), calls, "a refused add asked Work IQ");
+
+    let out = added(&["Payments", "Releases", "--topics", " ONBOARDING "]);
+    assert_ne!(read_log(), calls, "channel add didn't look the channel up");
+    let shown = format!(
+        "\n  Payments / Releases: team {PAYMENTS}, channel {RELEASES}; answers from onboarding\n"
+    );
+    assert!(out.contains("now watches"), "{out}");
+    assert!(out.contains(&shown), "{out}");
+    assert_eq!(config()["channels"][0]["topics"], json!(["onboarding"]));
+
+    let team = json!({
+        "teams": [{ "id": PAYMENTS, "name": "Payments", "topics": ["payments-release"] }]
+    });
+    standin_call(port, &token, "PUT", "/api/standin/listening", team, 200).await;
+    added(&["Payments", "General"]);
+    assert_eq!(config()["channels"][1].get("topics"), None, "{}", config());
+    let standin = StandIn::load(&file).unwrap();
+    let general = standin.place_in_channel(PAYMENTS, PAY_GENERAL);
+    let teams = PlaceTopics::Picked(vec!["payments-release".to_owned()]);
+    assert_eq!(general.topics, teams);
+
+    let again = added(&["Payments", "Releases"]);
+    assert!(again.contains("still watches"), "{again}");
+    assert_eq!(config()["channels"][0]["topics"], json!(["onboarding"]));
+    added(&["Payments", "Releases", "--topics", "all"]);
+    assert_eq!(config()["channels"][0]["topics"], "all");
+    let releases = StandIn::load(&file)
+        .unwrap()
+        .place_in_channel(PAYMENTS, RELEASES);
+    assert_eq!(releases.topics, PlaceTopics::All);
+    agent.shutdown().await;
+}
+
 /// The Stand-in dialog's Where it listens tab (tests/standin.test.cjs `listening`, on the
 /// page's own scripts against alice's web UI, with Work IQ the fake Work IQ CLI's teams and
 /// chats): it sits between Topics and Who and limits; shows the channel `proofkin standin
@@ -26869,8 +27222,13 @@ async fn standin_channel_add_and_the_tabs_channels_say_when_only_take_a_message_
 /// channel the polls read and when; lists and searches the group and meeting chats, the teams
 /// and a team's channels; adds a chat, a team and a channel, sets each one's mode and when it
 /// answers, removes one, and sets the default for chats not listed and the mention names;
-/// shows a refused mention name next to its field, saving nothing; and saves with the
-/// request the API's channel test sends. `channel list` then shows the channels it saved.
+/// sets what each place answers from: All topics or a pick of the stand-in's (a channel
+/// showing when it takes its team's, as the team's pick says; the pick read from the
+/// browser's NodeList, which the fake page's arrays can't stand for, as an array), Off-subject
+/// questions following its mode until picked, and a brief with a count of its characters as
+/// the API counts them, after trimming; shows a refused mention name and a brief over 1,000
+/// characters next to their fields, saving nothing; and saves each setting whole. `channel
+/// list` then shows the channels it saved.
 #[tokio::test]
 async fn the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists() {
     const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
@@ -26913,6 +27271,7 @@ async fn the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_wo
     });
     let polls_path = proofkin::standin::polls::path(&profile);
     std::fs::write(&polls_path, polls.to_string()).unwrap();
+    standin_two_topics(port, &token).await;
 
     standin_page("listening", port, &token).await;
 
@@ -26921,8 +27280,16 @@ async fn the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_wo
     assert_eq!(after["unlisted_chats"], "one-on-one", "{after}");
     assert_eq!(after["mention_names"], json!(["Belton", "BA"]));
     assert_eq!(after["chats"][0]["id"], "19:design@thread.v2", "{after}");
+    assert_eq!(
+        after["chats"][0]["topics"],
+        json!(["onboarding"]),
+        "{after}"
+    );
     assert_eq!(after["teams"][0]["id"], PAYMENTS, "{after}");
     assert_eq!(after["teams"][0]["mode"], "off", "{after}");
+    assert_eq!(after["teams"][0]["topics"], json!(["payments-release"]));
+    let brief = after["channels"][1]["brief"].as_str().unwrap();
+    assert_eq!(brief.chars().count(), 1000, "{after}");
     let list = channel_cli(&["list"]);
     assert!(
         list.starts_with("profile 'alice': the stand-in watches 2 Teams channels"),
@@ -26937,10 +27304,54 @@ async fn the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_wo
     assert!(
         list.contains(&format!(
             "\n  Payments / Releases: team {PAYMENTS}, channel {RELEASES}; any question to the \
-             group, always\n"
+             group, always; off-subject questions: take a message; with a brief\n"
         )),
         "{list}"
     );
+    agent.shutdown().await;
+}
+
+/// The Stand-in dialog's Try it (tests/standin.test.cjs `try-place`) asks a question as if in
+/// a chat, team or channel the owner listed and saved, picked in Where it's asked (one not
+/// looked up yet can't be picked), or anywhere not listed, as before, sending no place. In
+/// Design review, which answers from onboarding alone, the question is off its subject and
+/// the place stays quiet, and the result says so, with the place's brief as text; in the
+/// Payments team, it shows the place's topic it routed to. A place no longer listed is
+/// refused next to Where it's asked. Trying keeps nothing: only the listening settings the
+/// case changes itself change, and nothing is logged or queued.
+#[tokio::test]
+async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_its_subject() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_two_topics(port, &token).await;
+    let places = json!({
+        "chats": [{
+            "id": "19:design@thread.v2", "name": "Design review", "kind": "group",
+            "mode": "any-question", "topics": ["onboarding"],
+            "brief": "Designers ask here about <b>dates</b>"
+        }],
+        "teams": [{ "id": PAYMENTS, "name": "Payments", "topics": ["payments-release"] }],
+        "channels": [{ "team": "Platform", "channel": "Announcements" }]
+    });
+    standin_call(port, &token, "PUT", "/api/standin/listening", places, 200).await;
+    let config = profile.standin_path();
+    let others = |mut files: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>| {
+        files.remove(&config);
+        files
+    };
+    let before = others(profile_files(&profile.dir));
+
+    standin_page("try-place", port, &token).await;
+
+    assert_eq!(
+        others(profile_files(&profile.dir)),
+        before,
+        "trying a question in a place changed the profile's files"
+    );
+    assert!(!profile.dir.join("standin").exists(), "nothing is logged");
     agent.shutdown().await;
 }
 

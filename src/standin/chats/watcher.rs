@@ -1034,6 +1034,7 @@ mod tests {
                 sender,
                 text: "Hi Alice Smith, QUESTION-TEXT is the build green?".to_owned(),
                 read: false,
+                mentioned: true,
                 outsiders: None,
             }
         );

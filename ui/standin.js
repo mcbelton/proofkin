@@ -57,6 +57,7 @@ const STANDIN_FIELDS = {
   subject: "standin-never-subject",
   asker: "standin-try-asker",
   question: "standin-try-question",
+  place: "standin-try-place",
 };
 
 const STANDIN_AWAY = {
@@ -804,7 +805,14 @@ const STANDIN_LISTEN_WHEN = {
   always: "Always (labeled AI)",
 };
 
-// The control each field the server names in an error of the listening form belongs to; an
+// What a listed place does with a question none of its topics covers, as its select offers it.
+const STANDIN_OFF_SUBJECT = {
+  "stay-quiet": "Stay quiet",
+  "take-message": "Take a message",
+};
+
+// The control each field the server names in an error of the listening form belongs to: these,
+// and each listed chat's, team's and channel's own (see standinListeningFields); any other
 // error in a listed chat, team or channel shows under the form.
 const STANDIN_LISTENING_FIELDS = {
   unlisted_chats: "standin-unlisted",
@@ -813,15 +821,106 @@ const STANDIN_LISTENING_FIELDS = {
 
 const STANDIN_LISTED_KINDS = ["chats", "teams", "channels"];
 
+/// A place's topics as saving sends them: null (none of its own), "all", or a list, copied.
+function standinTopicsOf(topics) {
+  return Array.isArray(topics) ? [...topics] : topics ?? null;
+}
+
 /// The listed chats, teams and channels of `listening` (as /api/standin/listening answers it),
 /// each with only the fields saving sends, in the order it sends them.
 function standinListenedOf(listening) {
+  const answers = ({ topics, off_subject, brief }) =>
+    ({ topics: standinTopicsOf(topics), off_subject: off_subject ?? null, brief: brief ?? "" });
   return {
-    chats: listening.chats.map(({ id, name, kind, mode, when }) => ({ id, name, kind, mode, when })),
-    teams: listening.teams.map(({ id, name, mode, when }) => ({ id, name, mode, when })),
-    channels: listening.channels.map(({ team, team_id, channel, channel_id, mode, when }) =>
-      ({ team, team_id, channel, channel_id, mode, when })),
+    chats: listening.chats.map((c) => ({ id: c.id, name: c.name, kind: c.kind, mode: c.mode, when: c.when, ...answers(c) })),
+    teams: listening.teams.map((t) => ({ id: t.id, name: t.name, mode: t.mode, when: t.when, ...answers(t) })),
+    channels: listening.channels.map((c) => ({
+      team: c.team, team_id: c.team_id, channel: c.channel, channel_id: c.channel_id, mode: c.mode, when: c.when,
+      ...answers(c),
+    })),
   };
+}
+
+/// The IDs of the controls of the listed place at `index` of `kind` start with this.
+function standinPlaceId(kind, index) {
+  return `standin-${kind}-${index}`;
+}
+
+/// The controls of each listed chat, team and channel, by the fields the server names in an
+/// error (like `chats[0].brief`), with the form's own (STANDIN_LISTENING_FIELDS).
+function standinListeningFields() {
+  const fields = { ...STANDIN_LISTENING_FIELDS };
+  for (const kind of STANDIN_LISTED_KINDS) {
+    standinState.listening[kind].forEach((_, i) => {
+      const id = standinPlaceId(kind, i);
+      fields[`${kind}[${i}].topics`] = `${id}-topics`;
+      fields[`${kind}[${i}].off_subject`] = `${id}-off-subject`;
+      fields[`${kind}[${i}].brief`] = `${id}-brief`;
+    });
+  }
+  return fields;
+}
+
+/// What a place does off its topics unless the owner says otherwise, by its mode: where it
+/// answers any question, it stays quiet; elsewhere, it takes a message.
+function standinOffSubjectDefault(mode) {
+  return mode === "any-question" ? "stay-quiet" : "take-message";
+}
+
+/// Topics as a place answers from them, in words: "all topics", "a, b" or "no topic".
+function standinTopicsWords(topics) {
+  if (!Array.isArray(topics)) return "all topics";
+  return topics.length ? topics.join(", ") : "no topic";
+}
+
+/// A brief's length as the API counts it: in characters, not bytes nor UTF-16 units, with a
+/// line break counted once however it is typed, after trimming.
+function standinBriefLength(text) {
+  return [...text.replace(/\r\n?/g, "\n").trim()].length;
+}
+
+/// The listed team the channel `place` belongs to, if it is listed.
+function standinTeamOf(place) {
+  const id = (place.team_id ?? "").toLowerCase();
+  return id ? standinState.listening.teams.find((team) => (team.id ?? "").toLowerCase() === id) ?? null : null;
+}
+
+/// What the Answers from choice of the place `place` of `kind` means, below it: where its
+/// topics come from, and the topics removed from the stand-in that left its pick.
+function standinTopicsHint(kind, place) {
+  let hint;
+  if (Array.isArray(place.topics)) {
+    hint = place.topics.length
+      ? `It answers only from ${place.topics.join(", ")} there.`
+      : "No topic picked: it only takes messages there.";
+  } else if (kind === "channels" && place.topics === null) {
+    const team = standinTeamOf(place);
+    hint = team
+      ? `As its team ${team.name || team.id} does: ${standinTopicsWords(team.topics)}.`
+      : "Its team isn't listed, so it answers from all topics.";
+  } else {
+    hint = "Every topic the stand-in has, and those you add later.";
+  }
+  const removed = standinState.removed?.get(place) ?? [];
+  if (removed.length) hint += ` ${standinJoin(removed)} left it when ${removed.length === 1 ? "it was" : "they were"} removed from the stand-in.`;
+  return hint;
+}
+
+/// Shows again what each listed channel without topics of its own takes from its team.
+function standinRefreshChannelTopics() {
+  standinState.listening.channels.forEach((place, i) => {
+    const hint = document.getElementById(`${standinPlaceId("channels", i)}-topics-hint`);
+    if (hint) hint.textContent = standinTopicsHint("channels", place);
+  });
+}
+
+/// The count under a brief: how many characters of the most it has, and how many too many.
+function standinBriefCount(count, text) {
+  const max = standinState.info.listening.options.max_brief_chars;
+  const length = standinBriefLength(text);
+  const over = length - max;
+  count.className = over > 0 ? "small warn-text" : "muted small";
+  count.textContent = `${length.toLocaleString("en-US")} of ${max.toLocaleString("en-US")} characters${over > 0 ? `: ${over.toLocaleString("en-US")} too many` : ""}`;
 }
 
 /// Where the stand-in listens as saved, as PUT /api/standin/listening would send it.
@@ -855,7 +954,11 @@ function standinFillListening() {
   $("#standin-mention-names-hint").textContent = `Names besides ${yours}, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.`;
   $("#standin-listened-status").textContent = "";
   standinState.listening = standinListenedOf(listening);
+  // The topics removed from the stand-in that left each saved place's pick, by its entry.
+  standinState.removed = new WeakMap(STANDIN_LISTED_KINDS.flatMap((kind) =>
+    standinState.listening[kind].map((place, i) => [place, listening[kind][i].removed_topics ?? []])));
   renderStandinListened();
+  standinFillTryPlaces();
 }
 
 /// A listed chat's, team's or channel's name (`kind` is `chats`, `teams` or `channels`).
@@ -912,16 +1015,112 @@ function standinListedItem(kind, place) {
 
 function renderStandinListened() {
   const listed = standinState.listening;
-  const items = STANDIN_LISTED_KINDS.flatMap((kind) => listed[kind].map((place) => standinListenedEntry(kind, place)));
+  const items = STANDIN_LISTED_KINDS.flatMap((kind) => listed[kind].map((place, i) => standinListenedEntry(kind, place, i)));
   $("#standin-listened-list").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
     text: "None yet: add a group chat, meeting chat, team or channel below, then set how it listens there.",
   })]));
 }
 
-/// A listed chat, team or channel: its name, what it is, its mode and when it answers there,
-/// each changed in the list until it is saved, and Remove.
-function standinListenedEntry(kind, place) {
+/// A field of a listed place: `label` above `control` (whose ID it is for), then `hints`, then
+/// where the server's error about it shows.
+function standinPlaceField(control, label, ...hints) {
+  return el("div", { class: "field" },
+    el("label", { for: control.id }, label),
+    control,
+    ...hints,
+    el("p", { class: "form-error field-error", id: `${control.id}-error`, role: "alert" }));
+}
+
+/// What the listed `place` of `kind` (the `index`th) answers from there, each changed in the
+/// list until it is saved: Answers from (all topics, a pick of the stand-in's, or for a
+/// channel, its team's), Off-subject questions (the default for its mode until picked; see
+/// `syncDefault`, which the mode calls) and its brief, with a count of its characters.
+function standinPlaceAnswers(kind, place, index, name) {
+  const id = standinPlaceId(kind, index);
+  const options = standinState.info.listening.options;
+  const offered = [...options.topics];
+  if (Array.isArray(place.topics)) for (const t of place.topics) if (!offered.includes(t)) offered.push(t);
+
+  const ways = [["all", "All topics"], ["pick", "Topics I pick"]];
+  if (kind === "channels") ways.unshift(["team", "Its team's topics"]);
+  const topics = el("select", { id: `${id}-topics`, class: "standin-place-topics", "aria-describedby": `${id}-topics-hint ${id}-topics-error` },
+    ...ways.map(([value, text]) => el("option", { value, text })));
+  const way = () => (Array.isArray(place.topics) ? "pick" : kind === "channels" && place.topics === null ? "team" : "all");
+  topics.value = way();
+  const topicsHint = el("span", { class: "muted small", id: `${id}-topics-hint` });
+  const showHint = () => {
+    topicsHint.textContent = standinTopicsHint(kind, place);
+    if (kind === "teams") standinRefreshChannelTopics();
+  };
+  showHint();
+  const boxes = offered.map((topic) => standinPick("standin-place-topic", topic,
+    Array.isArray(place.topics) && place.topics.includes(topic), topic));
+  const pickList = el("fieldset", { class: "field standin-topic-pick", hidden: way() !== "pick" },
+    el("legend", { text: `Topics it answers from in ${name}` }),
+    ...(boxes.length ? boxes : [el("p", { class: "muted small", text: "The stand-in has no topics yet: add one in Topics." })]));
+  const picked = () => [...pickList.querySelectorAll("input.standin-place-topic")].filter((c) => c.checked).map((c) => c.value);
+  pickList.addEventListener("change", () => {
+    place.topics = picked();
+    showHint();
+  });
+  topics.addEventListener("change", () => {
+    // All topics is a chat's or a team's default; a channel says so, or it takes its team's.
+    place.topics = topics.value === "pick" ? picked() : topics.value === "all" && kind === "channels" ? "all" : null;
+    pickList.hidden = topics.value !== "pick";
+    showHint();
+  });
+
+  const offSubject = el("select", { id: `${id}-off-subject`, class: "standin-place-off-subject", "aria-describedby": `${id}-off-subject-hint ${id}-off-subject-error` },
+    ...options.off_subject.map((o) => el("option", { value: o.id })));
+  const syncDefault = () => {
+    const fallback = standinOffSubjectDefault(place.mode);
+    for (const o of offSubject.querySelectorAll("option")) {
+      const words = STANDIN_OFF_SUBJECT[o.value] ?? o.value;
+      o.textContent = o.value === fallback ? `${words} (default for its mode)` : words;
+    }
+    offSubject.value = place.off_subject ?? fallback;
+  };
+  syncDefault();
+  offSubject.addEventListener("change", () => {
+    place.off_subject = offSubject.value;
+  });
+
+  const brief = el("textarea", {
+    id: `${id}-brief`, class: "standin-place-brief", rows: "2", spellcheck: "true",
+    "aria-describedby": `${id}-brief-hint ${id}-brief-count ${id}-brief-error`,
+  });
+  brief.value = place.brief;
+  const count = el("span", { id: `${id}-brief-count` });
+  standinBriefCount(count, place.brief);
+  brief.addEventListener("input", () => {
+    place.brief = brief.value;
+    standinBriefCount(count, brief.value);
+  });
+  const briefHint = kind === "channels"
+    ? "Who asks here and about what, for the model to answer by. It never overrides the rules. Empty: its team's brief."
+    : "Who asks here and about what, for the model to answer by. It never overrides the rules.";
+
+  return {
+    syncDefault,
+    nodes: [
+      el("div", { class: "standin-listen standin-listen-answers" },
+        standinPlaceField(topics, "Answers from", topicsHint),
+        standinPlaceField(offSubject, "Off-subject questions", el("span", {
+          class: "muted small", id: `${id}-off-subject-hint`,
+          text: "When none of its topics here covers a question. Stay quiet: no reply, and it isn't queued. A question that mentions you always gets a message taken.",
+        }))),
+      pickList,
+      standinPlaceField(brief, ["Brief ", el("span", { class: "muted", text: "(optional)" })],
+        el("span", { class: "muted small", id: `${id}-brief-hint`, text: briefHint }), count),
+    ],
+  };
+}
+
+/// A listed chat, team or channel (the `index`th of `kind`): its name, what it is, its mode
+/// and when it answers there, what it answers from there (see standinPlaceAnswers), each
+/// changed in the list until it is saved, and Remove.
+function standinListenedEntry(kind, place, index) {
   const options = standinState.info.listening.options;
   const name = standinPlaceName(kind, place);
   const choices = (list, words) => list.map((o) => el("option", { value: o.id, text: words[o.id] ?? o.shown }));
@@ -932,9 +1131,11 @@ function standinListenedEntry(kind, place) {
     ...choices(options.when, STANDIN_LISTEN_WHEN));
   when.value = place.when;
   when.disabled = place.mode === "off";
+  const answers = standinPlaceAnswers(kind, place, index, name);
   mode.addEventListener("change", () => {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
+    answers.syncDefault();
   });
   when.addEventListener("change", () => {
     place.when = when.value;
@@ -948,7 +1149,8 @@ function standinListenedEntry(kind, place) {
     el("div", { class: "standin-listen" },
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
-      remove));
+      remove),
+    ...answers.nodes);
 }
 
 /// Adds `place` to the list of `kind`, until it is saved; focus goes to its mode.
@@ -989,7 +1191,7 @@ async function standinSaveListening() {
     saved = await standinBusy($("#standin-listening-submit"), "Saving…", () =>
       api("/api/standin/listening", { method: "PUT", body: JSON.stringify(body) }));
   } catch (err) {
-    standinShowError(form, err, "#standin-listening-error", STANDIN_LISTENING_FIELDS);
+    standinShowError(form, err, "#standin-listening-error", standinListeningFields());
     return;
   }
   standinState.info = { ...standinState.info, listening: saved };
@@ -1011,9 +1213,13 @@ function standinAddButton(kind, place, name, text = "Add") {
   });
 }
 
+/// What a place added from a search answers from until it is set: none of its own topics (all
+/// of them, or for a channel, its team's), the default for its mode off them, and no brief.
+const STANDIN_NEW_ANSWERS = Object.freeze({ topics: null, off_subject: null, brief: "" });
+
 /// A chat the search found, with Add.
 function standinFoundChat(chat) {
-  const place = { id: chat.id, name: chat.name, kind: chat.kind, mode: "mentioned", when: "away" };
+  const place = { id: chat.id, name: chat.name, kind: chat.kind, mode: "mentioned", when: "away", ...STANDIN_NEW_ANSWERS };
   const name = standinPlaceName("chats", place);
   return el("li", { class: "standin-entry standin-found", "data-id": chat.id },
     el("div", { class: "standin-entry-head", text: name }),
@@ -1023,7 +1229,7 @@ function standinFoundChat(chat) {
 
 /// A team the search found, with Add team, and its channels (each with Add) once shown.
 function standinFoundTeam(team) {
-  const place = { id: team.id, name: team.name, mode: "mentioned", when: "away" };
+  const place = { id: team.id, name: team.name, mode: "mentioned", when: "away", ...STANDIN_NEW_ANSWERS };
   const name = standinPlaceName("teams", place);
   const channels = standinState.found.channels[team.id];
   const show = el("button", {
@@ -1034,7 +1240,7 @@ function standinFoundTeam(team) {
   const listed = (channels ?? []).map((channel) => {
     const found = {
       team: channel.team, team_id: channel.team_id, channel: channel.channel, channel_id: channel.channel_id,
-      mode: "mentioned", when: "away",
+      mode: "mentioned", when: "away", ...STANDIN_NEW_ANSWERS,
     };
     return el("li", { class: "standin-found-channel" },
       el("span", { class: "standin-grow", text: channel.channel }),
@@ -1125,19 +1331,76 @@ function renderStandinRead() {
 
 // ---------- Try it ----------
 
+/// Try it's Where it's asked: anywhere not listed, as before, or each chat, team and channel
+/// listed as saved, by what POST /api/standin/try takes as its `place` (as JSON). A channel not
+/// looked up yet can't be picked. What was picked stays picked while it is offered.
+function standinFillTryPlaces() {
+  const select = $("#standin-try-place");
+  if (!select) return;
+  const kept = select.value;
+  const listening = standinState.info.listening;
+  const option = (place, text) => el("option", { value: place ? JSON.stringify(place) : "", disabled: place === null, text });
+  const options = [
+    option(undefined, "Anywhere you didn't list, like a 1:1 chat"),
+    ...listening.chats.map((chat) => option({ chat: chat.id },
+      `${standinPlaceName("chats", chat)} (${chat.kind === "meeting" ? "meeting chat" : "group chat"})`)),
+    ...listening.teams.map((team) => option({ team: team.id }, `${standinPlaceName("teams", team)} (team)`)),
+    ...listening.channels.map((channel) => channel.team_id && channel.channel_id
+      ? option({ team: channel.team_id, channel: channel.channel_id }, `${standinPlaceName("channels", channel)} (channel)`)
+      : option(null, `${standinPlaceName("channels", channel)} (channel, not looked up yet)`)),
+  ];
+  select.replaceChildren(...options);
+  select.value = options.some((o) => o.value === kept && !o.disabled) ? kept : "";
+}
+
+/// Where a trial was asked as if, in words: the place, what it answers from there and what it
+/// does off those topics.
+function standinTryWhere(place) {
+  const topics = Array.isArray(place.topics) && !place.topics.length
+    ? "no topic, so it only takes messages" : standinTopicsWords(place.topics);
+  const off = (STANDIN_OFF_SUBJECT[place.off_subject] ?? place.off_subject).toLowerCase();
+  const name = place.name.charAt(0).toUpperCase() + place.name.slice(1);
+  const mentioned = place.mentioned && place.off_subject === "stay-quiet"
+    ? " The question mentions you, so off them it takes a message." : "";
+  return `${name}: it answers from ${topics} there; off-subject questions: ${off}.${mentioned}`;
+}
+
+/// What a trial in a place decided about its subject: the place's topic it routed to, or that
+/// the question is off the place's subject and what the place does then.
+function standinTrySubject(trial) {
+  if (trial.off_subject) {
+    const does = trial.off_subject === "stay-quiet"
+      ? "it stays quiet there, so the asker gets no reply and the question isn't queued"
+      : "it takes a message there";
+    return el("p", { class: "small standin-try-subject" },
+      el("span", { class: "badge neutral", text: "Off its subject" }), ` None of the place's topics covers it: ${does}.`);
+  }
+  if (trial.topic) {
+    return el("p", { class: "small standin-try-subject" },
+      el("span", { class: "muted", text: "Routed to: " }), trial.topic,
+      el("span", { class: "muted", text: ", one of the topics it answers from there" }));
+  }
+  return null;
+}
+
 function renderStandinTry(trial) {
   const [word, cls] = STANDIN_DECISIONS[trial.decision] ?? [trial.decision, "badge neutral"];
   const asker = trial.asker.email && trial.asker.email !== trial.asker.name
     ? `${trial.asker.name} <${trial.asker.email}>` : trial.asker.name;
   const sources = trial.sources ?? [];
+  const place = trial.place;
   $("#standin-try-result").replaceChildren(...[
     el("h4", { text: "Decision" }),
     el("p", {}, el("span", { class: cls, text: word }), el("span", { class: "muted small", text: ` by rule ${trial.rule}` })),
+    place ? el("h4", { text: "Where" }) : null,
+    place ? el("p", { class: "small", text: standinTryWhere(place) }) : null,
+    place?.brief ? el("p", { class: "small" }, el("span", { class: "muted", text: "Its brief: " }), place.brief) : null,
     el("h4", { text: "Why" }),
     trial.reasons.length > 1
       ? el("ol", { class: "plain-list" }, ...trial.reasons.map((reason) => el("li", { text: reason })))
       : el("p", { text: trial.reason }),
-    trial.topic ? el("p", { class: "small" }, el("span", { class: "muted", text: "Topic: " }), trial.topic) : null,
+    place ? standinTrySubject(trial)
+      : trial.topic ? el("p", { class: "small" }, el("span", { class: "muted", text: "Topic: " }), trial.topic) : null,
     sources.length ? el("h4", { text: "Sources" }) : null,
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map((s) =>
       el("li", { text: [s.title, s.section, s.link].filter(Boolean).join(" · ") }))) : null,
@@ -1179,7 +1442,12 @@ async function standinTry() {
     return;
   }
   const sent = images?.payload() ?? [];
-  const body = { asker: $("#standin-try-asker").value, question: $("#standin-try-question").value, ...(sent.length ? { images: sent } : {}) };
+  const place = $("#standin-try-place")?.value ?? "";
+  const body = {
+    asker: $("#standin-try-asker").value, question: $("#standin-try-question").value,
+    ...(place ? { place: JSON.parse(place) } : {}),
+    ...(sent.length ? { images: sent } : {}),
+  };
   let trial;
   try {
     images?.disable(true);

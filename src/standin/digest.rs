@@ -1284,6 +1284,7 @@ mod tests {
                 sources: if answer { sources } else { Vec::new() },
                 reply: (decision != Decision::Skip)
                     .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned())),
+                off_subject: None,
                 model: None,
             };
             log::record(&self.profile, &question, None, &judged).unwrap()

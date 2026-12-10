@@ -490,16 +490,26 @@ pub(super) enum StandinChannelCommand {
   proofkin standin channel add Payments Releases --profile alice
   proofkin standin channel add "Payments team" "Release planning" --profile alice
   proofkin standin channel add 8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f Releases --profile alice
+  proofkin standin channel add Payments Releases --topics payments-release,onboarding \
+      --profile alice
 Give the names as Teams shows them (their case doesn't matter), or the IDs. When two of your
 teams or channels have the same name, it lists their IDs: give the one you mean. It also says
 when people outside your organization can read the channel (it is shared, guests or people from
 another organization are among its members, or Proofkin can't read them): questions there get
-only take-a-message replies. It needs Work IQ signed in (proofkin auth login workiq)."#)]
+only take-a-message replies. It needs Work IQ signed in (proofkin auth login workiq).
+--topics names the stand-in's topics (proofkin standin topic list) it answers from there, or
+all; it refuses a topic the stand-in doesn't have, listing those it has. Without --topics, the
+channel answers from its team's topics if you listed its team, else from all of them, and one
+looked up again keeps its own."#)]
     Add {
         /// The team's name, or its ID.
         team: String,
         /// The channel's name, or its ID.
         channel: String,
+        /// The stand-in's topics it answers from in the channel, separated by commas (their
+        /// case doesn't matter), or all.
+        #[arg(long, value_name = "TOPICS")]
+        topics: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -793,17 +803,25 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
         StandinChannelCommand::Add {
             team,
             channel,
+            topics,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
+            let pick = topics.as_deref().map(place_topics).transpose()?;
+            if pick.is_some() {
+                // Refused before Work IQ is asked, so a mistyped topic costs no calls.
+                let standin = StandIn::load(&profile.standin_path())?;
+                picked_topics(&standin, pick.clone())?;
+            }
             let client = channels::connect(&profile)?;
-            let found = channels::resolve(&client, &team, &channel).await?;
+            let mut found = channels::resolve(&client, &team, &channel).await?;
             let (team_id, channel_id) = (
                 found.team_id.clone().unwrap_or_default(),
                 found.channel_id.clone().unwrap_or_default(),
             );
             let outside = places::outsiders(&client, &profile, &team_id, &channel_id).await;
             let (replaced, shown) = StandIn::update_channels(&profile.standin_path(), |standin| {
+                found.topics = picked_topics(standin, pick)?;
                 let replaced = standin.add_channel(found.clone());
                 let saved = standin.channels.iter().find(|saved| saved.same(&found));
                 let shown = saved.unwrap_or(&found).describe(&profile.name);
@@ -846,6 +864,41 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--topics` of `channel add`: all, or the topics' names separated by commas.
+fn place_topics(given: &str) -> Result<proofkin::standin::listening::PlaceTopics> {
+    use proofkin::standin::listening::PlaceTopics;
+    if given.trim().eq_ignore_ascii_case("all") {
+        return Ok(PlaceTopics::All);
+    }
+    let names: Vec<String> = given
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        bail!("give --topics as the stand-in's topics separated by commas, or all");
+    }
+    Ok(PlaceTopics::Picked(names))
+}
+
+/// `pick`, the topics a place answers from, with each named as the stand-in names it (see
+/// [`proofkin::standin::StandIn::check_place_topics`]); refused, listing the topics the
+/// stand-in has, when it names one it doesn't have.
+fn picked_topics(
+    standin: &proofkin::standin::StandIn,
+    pick: Option<proofkin::standin::listening::PlaceTopics>,
+) -> Result<Option<proofkin::standin::listening::PlaceTopics>> {
+    standin.check_place_topics(pick).map_err(|e| {
+        let names: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
+        if names.is_empty() {
+            anyhow!("{e:#}; it has no topics yet (see proofkin standin topic add)")
+        } else {
+            anyhow!("{e:#}; its topics are {}", names.join(", "))
+        }
+    })
 }
 
 /// Turns posting the stand-in's replies in Teams on, after showing the rules that can't be
