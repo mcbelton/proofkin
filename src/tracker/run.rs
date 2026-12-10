@@ -261,8 +261,8 @@ impl Run {
         // them under for those it made, takes them, and makes only the missing ones again,
         // those refused as full under the issue that continues the full one. Those GitHub
         // still doesn't answer for, or the pacer holds back, are made later too, looked for
-        // again first, as are all those it didn't answer for when it can't look; those
-        // refused as full are then made again at once.
+        // again first, as are all those it didn't answer for or refused as full when it
+        // can't look.
         let mut making = new;
         // Why GitHub didn't answer for some of them the last time, and for which steps.
         let (mut unsure_why, mut unsure_steps) = (None, Vec::new());
@@ -314,12 +314,18 @@ impl Run {
             }
             // Those GitHub didn't answer for are looked for once; then they wait.
             let parents = chain.get(first_parent..).unwrap_or_default();
+            let mut unread = None;
             let found = match parents.first() {
                 Some(first) if round == 1 || !full.is_empty() => {
                     tokio::time::sleep(LOOKUP_PAUSE).await;
                     let numbers: Vec<u64> = parents.iter().map(|i| i.number).collect();
-                    let read = tracker.issues_in(&first.repo, &numbers).await;
-                    read.ok().map(|mut found| sub_issues(&mut found, &numbers))
+                    match tracker.issues_in(&first.repo, &numbers).await {
+                        Ok(mut found) => Some(sub_issues(&mut found, &numbers)),
+                        Err(e) => {
+                            unread = Some(format!("{e:#}"));
+                            None
+                        }
+                    }
                 }
                 _ => None,
             };
@@ -327,6 +333,15 @@ impl Run {
                 late.at = late.at.max(Some(tokio::time::Instant::now() + LATE_RETRY));
                 late.why = unsure_why.as_deref().map(unanswered_note);
                 late.issues.append(&mut unsure);
+            }
+            // Nor are those refused as full made again unlooked for: GitHub may have made one
+            // (#1774). They wait too, and the run's problems say GitHub didn't answer.
+            if let Some(why) = unread.filter(|_| !full.is_empty()) {
+                late.at = late.at.max(Some(tokio::time::Instant::now() + LATE_RETRY));
+                late.why = Some(unread_note(&why));
+                unsure_steps.extend(full.iter().map(|(step, _)| step.clone()));
+                unsure_why.get_or_insert(why);
+                late.issues.append(&mut full);
             }
             making = Vec::new();
             for (step, issue) in unsure.into_iter().chain(full) {
@@ -1048,7 +1063,8 @@ impl Run {
     /// works on, as when a later run tracks the same steps. Only the steps without one get a
     /// new issue, with the assignee, labels and type they would have had; when those issues
     /// can't be read, none does. Those GitHub refuses as the run's issue is full are looked
-    /// for again under it before they are made under the issue that continues it (#1774).
+    /// for again under it before they are made under the issue that continues it (#1774), and
+    /// wait to be looked for again when it can't be read.
     /// The tasks sent from then on carry each issue found or made,
     /// the run keeps it for a restart (see [`Run::share`]), and it follows its step (see
     /// [`Run::follow_late`]).
@@ -1093,8 +1109,8 @@ impl Run {
         let mut making = new;
         // GitHub may have made the one it refused as the issue they went under was full that
         // filled it (#1774): those refused as full are looked for there first, and only the
-        // missing ones are made again under the issue that continues it (all of them when
-        // those issues can't be read).
+        // missing ones are made again under the issue that continues it (none when those
+        // issues can't be read: they are looked for again later).
         for round in 1..=PLACING_ROUNDS {
             let issues: Vec<NewIssue> = making.iter().map(|(_, issue)| issue.clone()).collect();
             let linking: &[(&str, &Issue)] = if round == 1 { &link } else { &[] };
@@ -1159,13 +1175,19 @@ impl Run {
             }
             tokio::time::sleep(LOOKUP_PAUSE).await;
             let numbers: Vec<u64> = chain.iter().map(|i| i.number).collect();
-            let read = self.tracker.issues_in(&self.issue.repo, &numbers).await;
-            let subs = read.ok().map(|mut found| sub_issues(&mut found, &numbers));
+            let subs = match self.tracker.issues_in(&self.issue.repo, &numbers).await {
+                Ok(mut found) => sub_issues(&mut found, &numbers),
+                Err(e) => {
+                    let retry = tokio::time::Instant::now() + LATE_RETRY;
+                    self.late.at = self.late.at.max(Some(retry));
+                    self.late.why = Some(unread_note(&format!("{e:#}")));
+                    self.late.issues.append(&mut full);
+                    break;
+                }
+            };
             making = Vec::new();
             for (step, issue) in full {
-                let found = subs
-                    .as_deref()
-                    .and_then(|subs| step_issue_in(subs, &self.run_id, &step, &mut self.claim));
+                let found = step_issue_in(&subs, &self.run_id, &step, &mut self.claim);
                 let Some((sub, earlier)) = found else {
                     making.push((step, issue));
                     continue;
@@ -1357,6 +1379,12 @@ const LIMIT_REACHED: &str = "GitHub's limit for creating issues was reached";
 /// and why (see [`Unanswered`]): not that their labels or type were refused.
 fn unanswered_note(why: &str) -> String {
     format!("GitHub didn't answer while making the steps' issues ({why})")
+}
+
+/// Why step issues GitHub refused as their parent is full still wait: the issues they were
+/// asked for under couldn't be read (`why`) to look for the one GitHub may have made (#1774).
+fn unread_note(why: &str) -> String {
+    format!("the run's issues couldn't be read: {why}")
 }
 
 /// What a run's problems say when it starts without `n` step issues: GitHub's limit held them

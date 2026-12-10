@@ -182,7 +182,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Fake, FakeIssue, config, done, problems};
+    use crate::tracker::testing::{Fake, FakeIssue, TLS_TIMEOUT, config, done, problems};
     use crate::tracker::tracking::start_with;
 
     /// Issue `n`, "Small findings", and its sub-issues `subs`, closed: GitHub's maximum of
@@ -583,5 +583,92 @@ mod tests {
         let next = parents[2].filter(|n| *n > 108);
         assert!(next.is_some(), "{parents:?}");
         assert_eq!(parents, [Some(10), Some(10), next]);
+    }
+
+    /// When GitHub doesn't answer the run's look for the step issues it refused as the run's
+    /// issue is full (#1774), the run doesn't make them again at once: GitHub may have made
+    /// the one that filled it. They wait like those GitHub didn't answer for (#1658), and a
+    /// minute later the run looks for them again under the full issue and the one continuing
+    /// it before it makes the missing ones, both when the step issues are made at the start
+    /// and when GitHub's limit held them back until later. Each step gets one issue, and the
+    /// run's problems don't say GitHub's limit held back those it couldn't look for.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_issue_filling_up_when_its_issues_cant_be_read_gives_each_step_one_issue() {
+        let text = "track: #10\n\
+                    gate @worker Check the gate\n\
+                    docs @worker Write the docs\n\
+                    review @worker Review the change\n\
+                    ship @worker Ship it\n\
+                    notes @worker Write the notes";
+        let plan = Plan::parse(text).unwrap();
+        let wait = Duration::from_secs(10);
+        let unanswered = format!(
+            "GitHub didn't answer while making the steps' issues ({TLS_TIMEOUT}); 4 step issues \
+             were created later"
+        );
+        let limited = "GitHub's limit for creating issues was reached; 5 step issues were \
+                       created when it allowed";
+        // The step issues are made at the start, or GitHub refuses them as submitted too quickly
+        // then and they are made later. GitHub doesn't answer the look that follows its refusal
+        // of them as full: the second read of issues at the start, else the third (after the
+        // run's issue is read for them).
+        let cases = [
+            ("acme/filling-unread", false, unanswered.as_str()),
+            ("acme/filling-late-unread", true, limited),
+        ];
+        for (repo, late, said) in cases {
+            let issues = full_issue(10, 11..=108);
+            let quick = if late {
+                vec![(0, Some(wait))]
+            } else {
+                Vec::new()
+            };
+            let reads = if late {
+                vec![false, false, true]
+            } else {
+                vec![false, true]
+            };
+            let fake = Arc::new(Fake {
+                issues: std::sync::Mutex::new(issues.into_iter().map(|i| (i.number, i)).collect()),
+                refuse_filling: true,
+                too_quick: std::sync::Mutex::new(quick.into()),
+                read_failures: std::sync::Mutex::new(reads.into()),
+                ..Fake::default()
+            });
+            // A repository of its own, without a board: claims are per process, and tests run
+            // at once.
+            let tracker = TrackerConfig {
+                repo: repo.into(),
+                project: None,
+                ..config()
+            };
+            let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let mut states = BTreeMap::new();
+            for step in &plan.steps {
+                tracking.update(&step.id, &done("worker", None));
+                states.insert(step.id.clone(), done("worker", None));
+            }
+            let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            record.id = "r1".into();
+            let tracked = tracking.finish(&record).await;
+            let issues = fake.issues.lock().unwrap();
+            let mut parents = Vec::new();
+            for step in &plan.steps {
+                let marked: Vec<&FakeIssue> = issues
+                    .values()
+                    .filter(|i| i.body.contains(&step_marker(&step.id)))
+                    .collect();
+                assert_eq!(marked.len(), 1, "{repo}: step {}", step.id);
+                assert_eq!(tracked.steps[&step.id].number, marked[0].number, "{repo}");
+                parents.push(marked[0].parent);
+            }
+            let next = parents[2].filter(|n| *n > 108);
+            assert!(next.is_some(), "{repo}: {parents:?}");
+            assert_eq!(parents, [Some(10), Some(10), next, next, next], "{repo}");
+            assert_eq!(tracked.problems, [said], "{repo}");
+        }
     }
 }

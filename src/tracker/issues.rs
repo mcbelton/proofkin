@@ -1417,8 +1417,8 @@ mod tests {
     /// GitHub's maximum of 100 sub-issues, then fail the request (#1658), while the rest,
     /// refused as the issue is full, go under the issue that continues it. The run looks for
     /// them under both: it tracks those GitHub made where they are and makes only the missing
-    /// ones, at once, or a minute later when GitHub didn't answer the look either. No step
-    /// gets two issues.
+    /// ones, at once, or a minute later when GitHub didn't answer the look either, those it
+    /// refused as full too. No step gets two issues.
     #[tokio::test(start_paused = true)]
     async fn step_issues_github_didnt_answer_for_are_looked_for_under_every_parent() {
         // More steps than a request makes issues (20).
@@ -1475,8 +1475,10 @@ mod tests {
                 let under = if marked[0].number <= 110 { 10 } else { 111 };
                 assert_eq!(marked[0].parent, Some(under), "{repo}: step {}", step.id);
             }
+            // When GitHub didn't answer the look, the 5 it refused as #10 is full wait with the
+            // 20 it didn't answer for (#1774).
             let made = format!(
-                "GitHub didn't answer while making the steps' issues ({failed}); 20 step issues \
+                "GitHub didn't answer while making the steps' issues ({failed}); 25 step issues \
                  were created later"
             );
             let made: Vec<String> = if unread { vec![made] } else { Vec::new() };
