@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PUSH-INTERNAL-ERROR-RETRY",
+      "area": "pull-requests",
+      "claim": "A push GitHub rejects with an internal error of its git service, a ! [remote rejected] whose reason, or the remote: line before it, says fatal error in ... (such as commit_refs_rules) or Internal Server Error, is tried again with the waits other refusals that pass get (5, 15 and 45 s), and goes through on the next try once GitHub takes it; one that lasts through every wait fails with git's words. The reason is read whole when it wraps onto the next lines, as when its ) stands alone. Lasting refusals (protected branch hook declined, pre-receive hook declined, permission denied, non-fast-forward, stale info) still fail at once, after one try, even when their reason wraps or an internal error was said before them.",
+      "tests": [
+        "lib::github::git::a_push_github_rejects_with_an_internal_error_is_tried_again_and_goes_through",
+        "lib::github::git::a_remote_rejections_reason_is_read_when_it_wraps_onto_the_next_line",
+        "lib::github::git::lasting_push_refusals_are_not_tried_again_even_after_an_internal_error"
+      ]
+    }
+  ]
+}

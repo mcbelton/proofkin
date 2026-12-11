@@ -93,53 +93,20 @@ impl GithubCredentials {
     ) -> Result<String> {
         // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
         let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
-        let mut cmd = Command::new(git);
-        if let Some(dir) = dir {
-            cmd.arg("-C").arg(dir);
-        }
-        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-        for var in INHERITED_CREDENTIAL_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.envs(self.git_env());
-        let mut delays = retry_delays.iter().copied();
-        loop {
-            let out = cmd.output().await.context("running git")?;
-            if out.status.success() {
-                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        let env = self.git_env();
+        retry_git(args, retry_delays, || {
+            let mut cmd = Command::new(&git);
+            if let Some(dir) = dir {
+                cmd.arg("-C").arg(dir);
             }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if let Some(refusal) = crate::github_policy::Refusal::of(&stderr) {
-                // An enterprise policy refusal doesn't pass by waiting: say what to do.
-                bail!(
-                    "git {} failed: {refusal}",
-                    args.first().copied().unwrap_or_default(),
-                );
+            cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+            for var in INHERITED_CREDENTIAL_VARS {
+                cmd.env_remove(var);
             }
-            let Some(reason) = (!retry_delays.is_empty())
-                .then(|| push_retry_reason(&stderr))
-                .flatten()
-            else {
-                bail!(
-                    "git {} failed: {}",
-                    args.first().copied().unwrap_or_default(),
-                    stderr.trim()
-                );
-            };
-            let Some(secs) = delays.next() else {
-                return Err(PushRefused {
-                    reason,
-                    stderr: stderr.trim().to_owned(),
-                }
-                .into());
-            };
-            let _ = PUSH_PROGRESS.try_with(|report| {
-                report(format!(
-                    "GitHub refused the push ({reason}); trying again in {secs} s"
-                ));
-            });
-            tokio::time::sleep(retry_wait(secs)).await;
-        }
+            cmd.envs(env.iter().cloned());
+            async move { cmd.output().await }
+        })
+        .await
     }
 
     /// The https URL of `slug` on this account's host.
@@ -579,20 +546,134 @@ impl GithubCredentials {
     }
 }
 
+/// Runs git (`attempt`) with `args`, and runs it again after each refusal that passes
+/// ([`push_retry_reason`]), first waiting each of `retry_delays` seconds in turn; without
+/// `retry_delays`, it runs git once.
+async fn retry_git<F, Fut>(args: &[&str], retry_delays: &[u64], mut attempt: F) -> Result<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<std::process::Output>>,
+{
+    let mut delays = retry_delays.iter().copied();
+    loop {
+        let out = attempt().await.context("running git")?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(refusal) = crate::github_policy::Refusal::of(&stderr) {
+            // An enterprise policy refusal doesn't pass by waiting: say what to do.
+            bail!(
+                "git {} failed: {refusal}",
+                args.first().copied().unwrap_or_default(),
+            );
+        }
+        let Some(reason) = (!retry_delays.is_empty())
+            .then(|| push_retry_reason(&stderr))
+            .flatten()
+        else {
+            bail!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                stderr.trim()
+            );
+        };
+        let Some(secs) = delays.next() else {
+            return Err(PushRefused {
+                reason,
+                stderr: stderr.trim().to_owned(),
+            }
+            .into());
+        };
+        let _ = PUSH_PROGRESS.try_with(|report| {
+            report(format!(
+                "GitHub refused the push ({reason}); trying again in {secs} s"
+            ));
+        });
+        tokio::time::sleep(retry_wait(secs)).await;
+    }
+}
+
+/// Refusals of a push that waiting doesn't mend, in git's and GitHub's words.
+const LASTING_PUSH_REFUSALS: [&str; 5] = [
+    "non-fast-forward",
+    "stale info",
+    "protected branch",
+    "permission denied",
+    "hook declined",
+];
+
+/// GitHub's git service failing on its side, as `said`: its own fatal error (such as
+/// `fatal error in commit_refs_rules`) or an Internal Server Error.
+fn server_error(said: &str) -> Option<String> {
+    let lower = said.to_ascii_lowercase();
+    if let Some(at) = lower.find("fatal error in ") {
+        return Some(said[at..].trim_end_matches(')').trim().to_owned());
+    }
+    lower
+        .contains("internal server error")
+        .then(|| "Internal Server Error".to_owned())
+}
+
+/// The reason in `line`, git's `! [remote rejected] src -> dst (reason)`. GitHub may end its
+/// reason with a line break, so the reason can go on over the lines that follow, up to its
+/// `)`: they are taken from `rest`.
+fn rejection_reason<'a>(
+    line: &str,
+    rest: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> String {
+    // A ref's name has no spaces, so its reason starts at the first " (".
+    let Some((_, reason)) = line.split_once(" (") else {
+        return String::new();
+    };
+    let mut reason = reason.to_owned();
+    while !reason.ends_with(')') {
+        let Some(next) = rest.next_if(|next| {
+            !["!", "To ", "error:", "fatal:", "remote:", "hint:"]
+                .iter()
+                .any(|start| next.starts_with(start))
+        }) else {
+            break;
+        };
+        reason.push(' ');
+        reason.push_str(next);
+    }
+    reason.trim_end_matches(')').trim().to_owned()
+}
+
 /// A short reason to retry a failed push. An explicit rejection takes precedence over
 /// a transient-looking diagnostic elsewhere in git's output. Besides the failures that pass
 /// for any call to GitHub ([`Said`]), a push tries again after any server error GitHub's git
-/// service gives, and after a refusal it doesn't explain (`(failed)`).
+/// service gives (such as `fatal error in commit_refs_rules`), in a rejection's reason or on
+/// a line before it, and after a refusal it doesn't explain (`(failed)`).
 fn push_retry_reason(stderr: &str) -> Option<String> {
     let mut failed = false;
     let mut explained = false;
+    let mut server = false;
     let mut reason = None;
-    for line in stderr.lines().map(str::trim) {
-        if line.starts_with("! [remote rejected]") && line.ends_with(" (failed)") {
-            failed = true;
-            continue;
+    let mut lines = stderr.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("! [remote rejected]") {
+            let rejected = rejection_reason(line, &mut lines);
+            if rejected == "failed" {
+                failed = true;
+                continue;
+            }
+            if let Some(error) = server_error(&rejected) {
+                reason.get_or_insert(error);
+                continue;
+            }
+            let lasting = LASTING_PUSH_REFUSALS
+                .iter()
+                .any(|refusal| rejected.to_ascii_lowercase().contains(refusal));
+            // Whatever reason GitHub gives after saying its git service failed passes too,
+            // unless a `remote: error:` line explained it (a ruleset's GH013).
+            if server && !lasting && !explained {
+                continue;
+            }
+            return None;
         }
-        if line.starts_with("! [rejected]") || line.starts_with("! [remote rejected]") {
+        if line.starts_with("! [rejected]") {
             return None;
         }
         if line.starts_with("To ")
@@ -601,20 +682,14 @@ fn push_retry_reason(stderr: &str) -> Option<String> {
         {
             continue;
         }
-        let detail = line
+        let said = line
             .strip_prefix("fatal: unable to access '")
             .and_then(|line| line.split_once("': "))
-            .map_or(line, |(_, detail)| detail)
-            .to_ascii_lowercase();
-        if [
-            "non-fast-forward",
-            "stale info",
-            "protected branch",
-            "permission denied",
-            "hook declined",
-        ]
-        .iter()
-        .any(|refusal| detail.contains(refusal))
+            .map_or(line, |(_, detail)| detail);
+        let detail = said.to_ascii_lowercase();
+        if LASTING_PUSH_REFUSALS
+            .iter()
+            .any(|refusal| detail.contains(refusal))
         {
             return None;
         }
@@ -623,10 +698,11 @@ fn push_retry_reason(stderr: &str) -> Option<String> {
             Said::Passing(transient) => Some(transient.to_string()),
             Said::Nothing => match http_status(&detail) {
                 Some(code @ 500..=599) => Some(format!("HTTP {code}")),
-                _ if detail.contains("internal server error") => {
-                    Some("Internal Server Error".into())
+                _ => {
+                    let error = server_error(said);
+                    server |= error.is_some();
+                    error
                 }
-                _ => None,
             },
         };
         if let Some(transient) = transient {
@@ -745,5 +821,168 @@ mod tests {
         ]
         .join(&eol);
         assert_eq!(push_retry_reason(&mixed), None);
+    }
+
+    /// What git said when GitHub failed on its side as plan 1353's step pushed (#2006): the
+    /// reason ends with a line break, so its `)` stands alone on the next line.
+    const COMMIT_REFS_RULES: &str = concat!(
+        "remote: fatal error in commit_refs_rules\n",
+        "To https://github.com/mcbelton/proofkin.git\n",
+        " ! [remote rejected]   p2p/boss/2062-1796945293 -> p2p/boss/2062-1796945293 ",
+        "(fatal error in commit_refs_rules\n",
+        ")\n",
+        "error: failed to push some refs to 'https://github.com/mcbelton/proofkin.git'\n",
+    );
+
+    fn exit(code: u8) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(i32::from(code) << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(u32::from(code))
+        }
+    }
+
+    /// Pushes with a fake git that fails with each of `refusals` in turn, then succeeds: what
+    /// the push answers, how many times git ran, and what the step's card was told.
+    async fn push_through(refusals: &[&str]) -> (Result<String>, usize, Vec<String>) {
+        let runs = std::sync::Mutex::new(0);
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = std::sync::Arc::clone(&notes);
+        let report: Box<dyn Fn(String) + Send + Sync> =
+            Box::new(move |note| noted.lock().unwrap().push(note));
+        let pushed = PUSH_PROGRESS.scope(
+            report,
+            retry_git(&["push"], PUSH_RETRY_DELAYS, || {
+                let mut run = runs.lock().unwrap();
+                let out = match refusals.get(*run) {
+                    Some(stderr) => std::process::Output {
+                        status: exit(1),
+                        stdout: Vec::new(),
+                        stderr: stderr.as_bytes().to_vec(),
+                    },
+                    None => std::process::Output {
+                        status: exit(0),
+                        stdout: b"pushed".to_vec(),
+                        stderr: Vec::new(),
+                    },
+                };
+                *run += 1;
+                async move { Ok(out) }
+            }),
+        );
+        let answer = pushed.await;
+        let runs = *runs.lock().unwrap();
+        let notes = notes.lock().unwrap().clone();
+        (answer, runs, notes)
+    }
+
+    /// GitHub's internal error, as in #2006, passes: the push is tried again after the same
+    /// wait as other refusals that pass, and goes through on the next try. One that lasts
+    /// through every wait fails with git's words, as other refusals that pass do.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_github_rejects_with_an_internal_error_is_tried_again_and_goes_through() {
+        assert_eq!(
+            push_retry_reason(COMMIT_REFS_RULES).as_deref(),
+            Some("fatal error in commit_refs_rules"),
+        );
+        let (answer, runs, notes) = push_through(&[COMMIT_REFS_RULES]).await;
+        assert_eq!(answer.unwrap(), "pushed");
+        assert_eq!(runs, 2);
+        assert_eq!(
+            notes,
+            ["GitHub refused the push (fatal error in commit_refs_rules); trying again in 5 s"],
+        );
+
+        let (answer, runs, notes) = push_through(&[COMMIT_REFS_RULES; 4]).await;
+        assert_eq!(runs, 4);
+        assert_eq!(notes.len(), 3);
+        let refused = answer.unwrap_err().downcast::<PushRefused>().unwrap();
+        assert_eq!(refused.reason, "fatal error in commit_refs_rules");
+        assert_eq!(refused.stderr, COMMIT_REFS_RULES.trim());
+    }
+
+    /// The reason of a remote rejection is read whole when it wraps onto the next lines, and
+    /// GitHub's internal error is read in the reason or in the `remote:` line before it.
+    #[test]
+    fn a_remote_rejections_reason_is_read_when_it_wraps_onto_the_next_line() {
+        let mut rest = [")", "error: failed to push some refs to 'origin'"]
+            .into_iter()
+            .peekable();
+        assert_eq!(
+            rejection_reason(
+                "! [remote rejected] src -> dst (fatal error in commit_refs_rules",
+                &mut rest,
+            ),
+            "fatal error in commit_refs_rules",
+        );
+        assert_eq!(
+            rest.next(),
+            Some("error: failed to push some refs to 'origin'")
+        );
+        for (stderr, reason) in [
+            (
+                " ! [remote rejected] src -> dst (fatal error in commit_refs_rules\n)",
+                "fatal error in commit_refs_rules",
+            ),
+            (
+                " ! [remote rejected] src -> dst (Internal Server\nError)",
+                "Internal Server Error",
+            ),
+            (
+                " ! [remote rejected] src -> dst (Internal Server Error)",
+                "Internal Server Error",
+            ),
+            (
+                "remote: fatal error in commit_refs_rules\n ! [remote rejected] src -> dst (failed)",
+                "fatal error in commit_refs_rules",
+            ),
+            (
+                "remote: fatal error in commit_refs_rules\n ! [remote rejected] src -> dst \
+                 (failed to update ref)",
+                "fatal error in commit_refs_rules",
+            ),
+        ] {
+            assert_eq!(
+                push_retry_reason(stderr).as_deref(),
+                Some(reason),
+                "{stderr}"
+            );
+        }
+    }
+
+    /// Refusals that waiting doesn't mend still fail at once, after one try, whether their
+    /// reason wraps or GitHub's internal error was said before them.
+    #[tokio::test(start_paused = true)]
+    async fn lasting_push_refusals_are_not_tried_again_even_after_an_internal_error() {
+        for rejected in [
+            " ! [remote rejected] src -> dst (protected branch hook declined)",
+            " ! [remote rejected] src -> dst (pre-receive hook declined)",
+            " ! [remote rejected] src -> dst (pre-receive hook\ndeclined)",
+            " ! [remote rejected] src -> dst (permission denied)",
+            " ! [rejected] src -> dst (non-fast-forward)",
+            " ! [rejected] src -> dst (stale info)",
+            "remote: error: GH013: Repository rule violations found for refs/heads/dst.\n \
+             ! [remote rejected] src -> dst (push declined due to repository rule violations)",
+        ] {
+            for stderr in [
+                rejected.to_owned(),
+                format!("remote: fatal error in commit_refs_rules\n{rejected}"),
+                format!("remote: Internal Server Error\n{rejected}"),
+                format!(
+                    "{rejected}\n ! [remote rejected] a -> b (fatal error in commit_refs_rules\n)"
+                ),
+            ] {
+                assert_eq!(push_retry_reason(&stderr), None, "{stderr}");
+                let (answer, runs, notes) = push_through(&[stderr.as_str()]).await;
+                assert!(answer.is_err(), "{stderr}");
+                assert_eq!(runs, 1, "{stderr}");
+                assert!(notes.is_empty(), "{stderr}");
+            }
+        }
     }
 }
