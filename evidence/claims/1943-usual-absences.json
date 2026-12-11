@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "USUAL-ABSENCES-LEARNED",
+      "area": "peers",
+      "claim": "An agent notes when each peer connects and each outage it sees from start to end (past the disconnect grace), keeps them in its profile's peer-presence.json for 21 days without an outage still going on when it stopped, and learns from the last 14 days the times of day each peer is usually away in its time zone: ten-minute slots away on at least 3 days and 70% of the days watched, in runs of 30 minutes to 20 hours, starting and ending when the outages covering them typically did (away 00:20-06:00 daily). The learning follows the history as it grows, and the Peers pane's data gives each allowlisted peer its usual_absences (issue #1943).",
+      "tests": [
+        "lib::presence::a_peers_usual_absence_is_learned_from_its_outages_and_follows_its_history",
+        "lib::presence::a_rare_or_short_absence_is_not_usual",
+        "lib::presence::the_book_keeps_outages_in_its_file_but_not_one_still_going_on",
+        "agents::a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence"
+      ]
+    },
+    {
+      "id": "USUAL-ABSENCES-PLACEMENT",
+      "area": "plans",
+      "claim": "A squad step isn't started on a member when it is expected to outlast the time before that member's next usual absence, or that absence has started, if another member can take it, its card saying why (on w2: w1 skipped: it is usually away 00:20-06:00 (6 of the last 7 days), which starts in 50 min, and this step should take about 1 h 10 min). A step is expected to take half an hour for its model plus its checks' typical time on the member (else the longest on another member), at most its timeout=. If no other member can take it, it starts as before; a step pinned to a peer stays with it (issue #1943).",
+      "tests": [
+        "lib::plan::absences::a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence",
+        "agents::a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence"
+      ]
+    }
+  ]
+}

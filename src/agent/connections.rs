@@ -190,6 +190,7 @@ impl Inner {
         // A peer back within the disconnect grace was never reported gone, so it
         // isn't reported as joining again either.
         if self.announced.lock().unwrap().insert(id) {
+            self.presence.note(&id.to_string(), true);
             let _ = self.events.send(Event::PeerConnected {
                 name: handle.name.clone(),
                 id,
@@ -243,6 +244,7 @@ impl Inner {
         }
         self.control_disconnected(id);
         if self.announced.lock().unwrap().remove(&id) {
+            self.presence.note(&id.to_string(), false);
             let _ = self.events.send(Event::PeerDisconnected {
                 name: name.to_owned(),
                 id,
@@ -696,7 +698,7 @@ impl Inner {
     /// Reports progress to the requester and keeps the last live update for a reconnect. A
     /// pull request step's progress names its pull request and how CI stands on its head.
     pub(super) fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
-        if progress.pull.is_none() || progress.ci.is_none() {
+        {
             let served = self.served.lock().unwrap();
             if let Some((pull, _, asks)) = served.pulls.get(&(*peer, task_id)) {
                 if progress.pull.is_none() {
@@ -705,6 +707,8 @@ impl Inner {
                 if progress.ci.is_none() {
                     progress.ci = *asks.ci.lock().unwrap();
                 }
+                // A round merging its base branch in says so all along (#1943).
+                progress.merging |= asks.merging.load(Ordering::SeqCst);
             }
         }
         if progress.retro.is_none() {

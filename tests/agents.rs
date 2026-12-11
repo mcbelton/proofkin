@@ -5346,6 +5346,67 @@ async fn a_linked_task_resolves_new_conflicts_in_the_same_attempt() {
         && p.attempt == Some(1)));
 }
 
+/// A model that changes README.md while someone pushes another change to it, then takes
+/// `resolving` to resolve the conflict the repository update brings.
+struct SlowConflictResolver {
+    repo: Arc<LinkedRepo>,
+    resolving: Duration,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for SlowConflictResolver {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if task.prompt.contains("left conflicts in these files:") {
+            tokio::time::sleep(self.resolving).await;
+            resolve_conflicts(&ctx.workspace)?;
+            return Ok(Ran::new("resolved them", None));
+        }
+        std::fs::write(ctx.workspace.join("README.md"), "made by the model\n")?;
+        self.repo.push("README.md", "new upstream\n");
+        Ok(Ran::new("edited it", None))
+    }
+}
+
+/// Issue #1943, through a run: the time a step resolves the conflicts the repository's newer
+/// commits brought doesn't use up its `timeout=`. Its model takes 25 s to resolve them, longer
+/// than the step's `timeout=20s`; its worker says it merges meanwhile, so the step is done, not
+/// cancelled. Were that time counted, its timeout would cancel it while it resolves them.
+#[tokio::test]
+async fn a_steps_timeout_leaves_out_the_time_it_resolves_conflicts_with_main() {
+    let repo = Arc::new(LinkedRepo::new());
+    let model = Arc::new(SlowConflictResolver {
+        repo: repo.clone(),
+        resolving: Duration::from_secs(25),
+        runs: AtomicUsize::new(0),
+    });
+    let ((_worker, _we), (boss, _be)) = linked_worker(&repo, Some(model.clone()), &[], false).await;
+    let plan = Plan::parse("edit @worker:app timeout=20s edit the file").unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let StepState::Done { output, .. } = &states["edit"] else {
+        panic!("{:?}", states["edit"]);
+    };
+    assert!(
+        output.contains("brought up to date with the repository's latest commit"),
+        "{output}"
+    );
+    assert_eq!(
+        model.runs.load(Ordering::SeqCst),
+        2,
+        "it resolved the conflict"
+    );
+}
+
 #[tokio::test]
 async fn a_linked_task_fails_if_it_leaves_conflicts_from_the_repository_update() {
     let (repo, done, seen) =
@@ -13879,6 +13940,159 @@ async fn a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minut
     );
 }
 
+/// Issue #1943: a step pinned to a peer that stays away (w1, which never connects) waits its
+/// grace (10 minutes by default; here a minute lasts 100 ms) rather than failing, then moves to
+/// its folder's squad (#any: the plan names none) and runs on a member that can take it, its
+/// card saying why. With `pin=strict` it stays with its peer and fails at once, as before.
+#[tokio::test]
+async fn a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_unless_strict() {
+    let mut boss = Node::new("boss");
+    let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
+    mutual(&mut w2, &mut boss);
+    let (boss, _boss_events) = boss.start().await;
+    let (w2, _w2_events) = w2.start().await;
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let minute = Duration::from_millis(100);
+    let ctx = RunContext {
+        fallback_minute: Some(minute),
+        ..Default::default()
+    };
+    let plan = Plan::parse("build @w1 do it").unwrap();
+    let started = std::time::Instant::now();
+    let mut cards = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, state| {
+            if let StepState::WaitingForPeer { progress }
+            | StepState::Running {
+                progress: Some(progress),
+                ..
+            } = state
+            {
+                cards.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= minute * 10, "it waited its grace");
+    assert!(
+        matches!(&states["build"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert_eq!(
+        cards.first().map(String::as_str),
+        Some("w1 is not connected; it moves to #any if w1 stays away for 10 minutes"),
+        "{cards:?}"
+    );
+    let moved =
+        "moved here: w1 stayed away for 10 minutes, so it moved to #any: w1 is not connected";
+    assert!(
+        cards.iter().any(|card| card.starts_with(moved)),
+        "{cards:?}"
+    );
+    assert_eq!(
+        ctx.moves.now(),
+        std::collections::BTreeMap::from([(
+            "build".to_owned(),
+            proofkin::plan::Target::Squad("any".into())
+        )])
+    );
+
+    let strict = Plan::parse("build @w1 pin=strict do it").unwrap();
+    let ctx = RunContext {
+        fallback_minute: Some(minute),
+        ..Default::default()
+    };
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &strict, &ctx, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&states["build"], StepState::Failed { error, .. } if error.contains("w1 is not connected")),
+        "{states:?}"
+    );
+    assert!(ctx.moves.now().is_empty());
+}
+
+/// Issue #1943: the boss learns when a peer is usually away from when it saw it connect and go
+/// away, as its profile keeps them. w1 was away on each of the last seven days from 20 minutes
+/// after this time of day, for three hours: a squad step, expected to take at least half an
+/// hour, isn't started on w1 (first by name) while w2 is free, and its card says why.
+#[tokio::test]
+async fn a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence() {
+    use chrono::{Local, TimeDelta, TimeZone};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut boss = Node::new("boss");
+    let mut w1 = Node::new("w1").serving(vec![Provider::Copilot]);
+    let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
+    mutual(&mut w1, &mut boss);
+    mutual(&mut w2, &mut boss);
+    let soon = Local::now().naive_local() + TimeDelta::minutes(20);
+    let outages: Vec<serde_json::Value> = (1..=7)
+        .filter_map(|days| {
+            let day = soon - TimeDelta::days(days);
+            let from = Local.from_local_datetime(&day).earliest()?.timestamp();
+            Some(serde_json::json!({ "from": from, "to": from + 3 * 3_600 }))
+        })
+        .collect();
+    let mut peers = serde_json::Map::new();
+    peers.insert(
+        w1.id().to_string(),
+        serde_json::json!({
+            "since": proofkin::runs::unix_now() - 8 * 86_400,
+            "outages": outages,
+        }),
+    );
+    std::fs::create_dir_all(&profile.dir).unwrap();
+    std::fs::write(
+        profile.peer_presence_path(),
+        serde_json::json!({ "peers": peers }).to_string(),
+    )
+    .unwrap();
+    let (boss, _be) = boss
+        .start_with(|config| config.key_profile = Some(profile.clone()))
+        .await;
+    let (w1, _e1) = w1.start().await;
+    let (w2, _e2) = w2.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let absences = boss.usual_absences();
+    assert_eq!(absences.len(), 1, "{absences:?}");
+    assert_eq!(absences[&w1.id().to_string()].len(), 1, "{absences:?}");
+
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["w1".into(), "w2".into()]).unwrap();
+    let plan = Plan::parse("work #devs do it").unwrap();
+    let mut progress = Vec::new();
+    let states = run_plan(&boss, &squads, &plan, |_, state| {
+        if let StepState::Running {
+            progress: Some(p), ..
+        } = state
+        {
+            progress.push(p.text.clone());
+        }
+    })
+    .await;
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    assert!(
+        progress.iter().any(|p| {
+            p.starts_with("on w2: w1 skipped: it is usually away ")
+                && p.contains("(7 of the last 8 days), which starts in ")
+                && p.contains("and this step should take about 30 min")
+        }),
+        "{progress:?}"
+    );
+}
+
 /// With work kept off the boss's machine (`proofkin machine work off`), a squad step never
 /// goes to an agent there, even when none elsewhere can run it: it waits, saying why, and
 /// goes there once work may run on it again. A step named for that agent still goes to it.
@@ -14028,6 +14242,198 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
             .any(|(peer, text)| peer == "here" && text.starts_with(moved)),
         "{seen:?}"
     );
+}
+
+/// Issue #1943: a running plan places each step with its squad's members as they are when the
+/// step is placed, not when the run started. #devboxes is w1 when the run starts, and its owner
+/// puts w2 in its place as step a ends: b goes to w2, added mid-run, and not to w1, removed,
+/// though w1 is idle and first by name.
+#[tokio::test]
+async fn a_member_added_to_a_squad_mid_run_takes_its_next_step_and_a_removed_one_none() {
+    let mut boss = Node::new("boss");
+    let mut w1 = Node::new("w1").serving(vec![Provider::Copilot]);
+    let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
+    mutual(&mut w1, &mut boss);
+    mutual(&mut w2, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (w1, _w1e) = w1.start().await;
+    let (w2, _w2e) = w2.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let path = profile.squads_path();
+    let devboxes = |members: &[&str]| {
+        let mut squads = SquadStore::default();
+        let members = members.iter().map(|m| (*m).to_owned()).collect();
+        squads.set("devboxes", members).unwrap();
+        squads
+    };
+    let started = devboxes(&["w1"]);
+    started.save(&path).unwrap();
+    let ctx = RunContext {
+        owner_profile: Some(profile),
+        ..RunContext::default()
+    };
+    let plan = Plan::parse("a #devboxes do a\nb after a #devboxes do b").unwrap();
+    let run = run_plan_with(&boss, &started, &plan, &ctx, |id, state| {
+        if id == "a" && matches!(state, StepState::Done { .. }) {
+            devboxes(&["w2"]).save(&path).unwrap();
+        }
+    });
+    let states = timeout(wait(), run).await.unwrap();
+    assert!(
+        matches!(&states["a"], StepState::Done { peer, .. } if peer == "w1"),
+        "{states:?}"
+    );
+    assert!(
+        matches!(&states["b"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    let _ = (w1, w2);
+}
+
+/// Issue #1943: when a member's connection drops, the squad step queued on it whose model hadn't
+/// started moves at once to another connected member that can run it, though that one can't
+/// start it now either, its card saying why. The step running on that member stays, waiting the
+/// 900 s a lost connection gets for it to come back.
+#[tokio::test]
+async fn a_queued_squad_step_moves_when_its_member_disconnects_while_a_running_one_waits() {
+    use proofkin::agent::MAX_CONCURRENT_TASKS;
+    let mut boss = Node::new("boss");
+    let mut w1 = Node::new("w1").serving(vec![Provider::Copilot]);
+    let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
+    mutual(&mut w1, &mut boss);
+    mutual(&mut w2, &mut boss);
+    let (boss, _be) = boss.start().await;
+    let (w1, _w1e) = w1.start().await;
+    let (w2, _w2e) = w2.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    assert_eq!(boss.step_task_grace(), Duration::from_secs(900));
+    let mut squads = SquadStore::default();
+    squads.set("one", vec!["w1".into()]).unwrap();
+    squads
+        .set("devboxes", vec!["w1".into(), "w2".into()])
+        .unwrap();
+
+    // A plan's step runs on w1, its model started there.
+    let (said, mut held) = mpsc::unbounded_channel();
+    let holding = tokio::spawn({
+        let (boss, squads) = (boss.clone(), squads.clone());
+        async move {
+            let plan = Plan::parse("hold #one hang").unwrap();
+            run_plan(&boss, &squads, &plan, |_, state| {
+                let _ = said.send(state.clone());
+            })
+            .await
+        }
+    });
+    timeout(wait(), async {
+        while let Some(state) = held.recv().await {
+            if matches!(&state, StepState::Running { peer, progress: Some(p) }
+                if peer == "w1" && p.phase == Phase::Running)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("it runs on w1");
+    // w1's other slot is taken, and both of w2's with one more task waiting there: the next
+    // step queues on w1, the less busy.
+    let fill = |worker: &Agent, count: usize| -> Vec<_> {
+        (0..count)
+            .map(|_| {
+                let task = LlmTask::new(Provider::Copilot, "hang");
+                boss.send_task(worker.id(), task, None).unwrap()
+            })
+            .collect()
+    };
+    let _w1_busy = fill(&w1, MAX_CONCURRENT_TASKS - 1);
+    let w2_busy = fill(&w2, MAX_CONCURRENT_TASKS + 1);
+    wait_until(|| {
+        let peers = boss.peers();
+        let load = |name: &str| {
+            let peer = peers.iter().find(|p| p.name == name)?;
+            peer.load.map(|l| (l.running as usize, l.queued as usize))
+        };
+        load("w1") == Some((MAX_CONCURRENT_TASKS, 0))
+            && load("w2") == Some((MAX_CONCURRENT_TASKS, 1))
+    })
+    .await;
+
+    let (said, mut cards) = mpsc::unbounded_channel();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move {
+            let plan = Plan::parse("work #devboxes do it").unwrap();
+            run_plan(&boss, &squads, &plan, |_, state| {
+                if let StepState::Running {
+                    peer,
+                    progress: Some(progress),
+                } = state
+                {
+                    let _ = said.send((peer.clone(), progress.text.clone()));
+                }
+            })
+            .await
+        }
+    });
+    timeout(wait(), async {
+        while let Some((peer, text)) = cards.recv().await {
+            if peer == "w1" && text.starts_with("waiting for a free slot on w1") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("it waits on w1");
+
+    assert!(boss.disconnect(w1.id()));
+    let moved = "moved here: w1: its connection dropped before the step started there";
+    timeout(wait(), async {
+        while let Some((peer, text)) = cards.recv().await {
+            if peer == "w2" && text.starts_with(moved) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("it moves to w2 while w2 is still full");
+    drop(w2_busy);
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+
+    // The running step stays on w1, waiting for it to come back.
+    let waiting = "lost the connection to w1; waiting up to 900 s for it to come back";
+    timeout(wait(), async {
+        while let Some(state) = held.recv().await {
+            if matches!(&state, StepState::Running { peer, progress: Some(p) }
+                if peer == "w1" && p.phase == Phase::Reconnecting && p.text.contains(waiting))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the running step waits for w1");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!holding.is_finished(), "it still waits for w1");
+    while let Ok(state) = held.try_recv() {
+        assert!(
+            matches!(&state, StepState::Running { peer, .. } if peer == "w1"),
+            "{state:?}"
+        );
+    }
+    holding.abort();
+    let _ = w2;
 }
 
 #[tokio::test]

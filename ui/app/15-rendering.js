@@ -619,6 +619,7 @@ function renderPeers() {
     ].filter(Boolean);
     const upgradeWait = peerUpgradeWaitText(p);
     const modelRefused = peerModelRefused(p);
+    const away = usualAbsencesWords(peerUsualAbsences(p.id));
     // Compact: its name and what it's doing, then its version and status. What it is, its
     // machine, its footprint, hints and actions open with Details.
     const open = peerDetailsOpen.has(p.id);
@@ -652,7 +653,9 @@ function renderPeers() {
           p.availability?.service ? el("span", {
             title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
             text: " · restarts on its own",
-          }) : null),
+          }) : null,
+          // When it is usually away, learned from when it connected and went away (#1943).
+          away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
         el("div", { class: "peer-details", id: detailsId, hidden: !open },
           el("span", { class: "peer-id" }, "Endpoint id ",
             el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
@@ -755,6 +758,7 @@ function renderPeers() {
         t.own
           ? el("span", { class: "trust-own", title: "You marked this peer as your own, so its tasks may use account-backed offers without being named for each server", text: "Your peer" })
           : null,
+        trustAbsences(t),
         trustUsage(t),
         el("div", { class: "peer-actions" },
           el("button", {
@@ -1502,6 +1506,40 @@ function peerLimitsButton(peer) {
     title: "The memory and disk floors, processor ceiling and task budget this peer keeps on its machine",
     onclick: () => openPeerLimits(peer, id),
   }, "Machine limits…");
+}
+
+/** When peer `id` is usually away, as this agent learned it from when the peer connected and
+ * went away (#1943): its allowlist entry's `usual_absences`; none while none is learned. */
+function peerUsualAbsences(id) {
+  return (state.trusted ?? []).find((t) => t.id === id)?.usual_absences ?? [];
+}
+
+/** A peer's usual absences in words: their list ("away 00:20–06:00 daily"), on how many of the
+ * days watched, and in a tooltip when the next is; null when none is learned. */
+function usualAbsencesWords(absences) {
+  if (!absences?.length) return null;
+  const each = absences.map((a) => {
+    const next = a.next_start_ms != null && a.next_end_ms != null
+      ? `; next from ${stamp(a.next_start_ms)} to ${stamp(a.next_end_ms)}` : "";
+    return `${a.text}: on ${a.days} of the last ${a.of} days${next}`;
+  });
+  return {
+    list: absences.map((a) => a.text).join(", "),
+    title: ["Learned from when it connected and went away. The boss doesn't start a long squad step on it just before.", ...each]
+      .join(String.fromCharCode(10)),
+    days: absences.map((a) => `${a.days} of the last ${a.of} days`).join(", "),
+  };
+}
+
+/** On an allowlisted peer's entry, when it is usually away (#1943): "Usually away 00:20–06:00
+ * daily (6 of the last 7 days)"; none while none is learned. */
+function trustAbsences(t) {
+  const away = usualAbsencesWords(t.usual_absences);
+  if (!away) return null;
+  return el("span", {
+    class: "trust-absences", title: away.title,
+    text: `Usually ${away.list} (${away.days})`,
+  });
 }
 
 /** What an allowlisted peer's tasks used of your model accounts today and this month, and

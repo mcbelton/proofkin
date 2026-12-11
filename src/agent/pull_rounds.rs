@@ -1004,6 +1004,29 @@ pub(super) struct FetchedPullBranch {
     pub(super) commit: String,
 }
 
+/// While a pull request step's round merges its base branch in, each progress it reports
+/// says so (see [`Progress::merging`]), until this is dropped (#1943).
+struct MergingRound(Option<std::sync::Arc<PullAsks>>);
+
+impl MergingRound {
+    fn start(asks: Option<std::sync::Arc<PullAsks>>) -> Self {
+        if let Some(asks) = &asks {
+            asks.merging
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self(asks)
+    }
+}
+
+impl Drop for MergingRound {
+    fn drop(&mut self) {
+        if let Some(asks) = &self.0 {
+            asks.merging
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub(super) struct PullStatuses<'a> {
     pub(super) pulls: &'a dyn PullRequests,
     pub(super) share: &'a str,
@@ -1579,6 +1602,8 @@ impl Inner {
             creds,
             commit: fetched,
         } = fetched;
+        // Its requester's timeout leaves out the time this round takes (#1943).
+        let _merging = MergingRound::start(self.pull_asks(id, task_id));
         let progress = |note: &str| self.pull_progress(id, task_id, opened, note);
         let base = &conflict.base;
         let target = format!("{base} at `{fetched}`");
@@ -4475,5 +4500,57 @@ mod tests {
         assert_eq!(took_words(Duration::from_millis(3_600_400)), "60 minutes");
         assert_eq!(took_words(Duration::from_secs(3_659)), "60 minutes");
         assert_eq!(took_words(Duration::from_millis(59_900)), "59 seconds");
+    }
+
+    /// Issue #1943: while a pull request step's round merges its base branch in, each progress
+    /// it reports says so, whichever part of the round sends it (the merge, its model resolving
+    /// conflicts), as its requester's timeout leaves that time out. Before and after the
+    /// round, none does.
+    #[tokio::test]
+    async fn a_round_merging_the_base_branch_says_so_in_each_progress_it_reports() {
+        let config = crate::agent::tests::local_peer("w1");
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let inner = &agent.inner;
+        let requester = SecretKey::generate().public();
+        let url = "https://github.com/acme/app/pull/7";
+        let pull = crate::pulls::retry::PullRef {
+            number: 7,
+            url: url.to_owned(),
+        };
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let asks = Arc::new(PullAsks::default());
+        inner
+            .served
+            .lock()
+            .unwrap()
+            .pulls
+            .insert((requester, 7), (pull, notify, asks));
+        let opened = Opened {
+            number: 7,
+            url: url.to_owned(),
+            state: "OPEN".to_owned(),
+            existed: true,
+            proof: false,
+        };
+        let said = || {
+            let progress = inner.last_progress.lock().unwrap();
+            progress.get(&(requester, 7)).map(|p| p.merging)
+        };
+        let waiting = "waiting for GitHub checks on `abc1234`";
+        inner.pull_progress(&requester, 7, &opened, waiting);
+        assert_eq!(said(), Some(false));
+        {
+            let _merging = MergingRound::start(inner.pull_asks(&requester, 7));
+            let merge = "conflict update: merging main at `def5678` into feature";
+            inner.pull_progress(&requester, 7, &opened, merge);
+            assert_eq!(said(), Some(true));
+            let resolving = "conflict update with main at `def5678` · attempt 1 of 2: the \
+                             model is resolving pull request conflicts";
+            inner.send_progress(&requester, 7, Progress::new(Phase::Running, resolving));
+            assert_eq!(said(), Some(true));
+        }
+        inner.pull_progress(&requester, 7, &opened, waiting);
+        assert_eq!(said(), Some(false));
+        agent.shutdown().await;
     }
 }

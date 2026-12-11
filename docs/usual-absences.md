@@ -1,0 +1,64 @@
+# Usual absences
+
+Issue [#1943](https://github.com/mcbelton/proofkin/issues/1943). A machine that sleeps every
+night, from about 00:20 to 06:05, drops its peers' connections while it sleeps. A boss that
+starts a long step on one of them at 23:30, as at noon, sees it fail when the machine sleeps.
+So the boss learns when each peer is usually away and plans around it.
+
+## How absences are learned
+
+- Each agent notes when each peer connects, and each outage it sees from start to end: from
+  when it reports the peer gone (past the disconnect grace, so a connection that drops and
+  comes straight back isn't one) to when the peer connects again. Standby counts: a peer on
+  standby drops its connection.
+- It keeps them in its profile's `peer-presence.json` for 21 days. An outage still going on
+  when the agent stops is left out, as how long it lasted isn't known.
+- From the last 14 days (or since it first saw the peer), it counts in ten-minute slots of
+  the day, in the boss machine's time zone. A slot is usually away when the peer was away for
+  all of it on at least 3 days, and on at least 70% of the days the agent watched it then.
+- A run of such slots from 30 minutes to 20 hours long is a usual absence. It starts and ends
+  when the outages that cover its first and last slots typically (the median) started and
+  ended, to the minute: *away 00:20–06:00 daily*.
+- The absences are learned again as the history grows: what a peer did more than 14 days ago
+  no longer counts, so a peer that changes its hours gets its new ones within two weeks.
+
+## How a step's expected length is estimated
+
+A step is expected to take half an hour for its model's work, plus the time its checks
+(`verify=`) typically take that member in the step's folder: the median of its last five
+passing runs, as the boss's evidence runs say. Without such a run there, it takes the longest
+another member of the squad typically takes. A step with a `timeout=` is expected to take at
+most that.
+
+## Placing a step
+
+A squad step (`#squad` or `#any`) isn't started on a member when it is expected to outlast the
+time before that member's next usual absence, or when that absence has started, if another
+member can take it now. Its card says why:
+
+*on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the last 7 days), which starts in
+50 min, and this step should take about 1 h 10 min*
+
+If no other member can take it, it starts as before. A step pinned to a peer (`@peer`) stays
+with its peer; while the peer is away it [follows its squad](../README.md#plan-move) after its
+grace. Once the member it went to reports its own progress, the step's card in Tasks and on
+the plan graph still says why it went there (its card's `placed`, see
+[the plan view's data](plan-view-data.md)).
+
+## In the Peers pane
+
+A connected peer's card in the Peers pane says when it is usually away after its version:
+*Proofkin v0.60.0 · usually away 00:20–06:00 daily*. Its tooltip says on how many of the days
+watched, and when the next one starts and ends. Each peer's entry on the allowlist
+(**Settings** › **Peers**) says it too, online or not: *Usually away 00:20–06:00 daily (6 of
+the last 7 days)*. A peer with none learned says nothing of it.
+
+The `peers` message the Peers pane reads gives each allowlisted peer in `trusted` a
+`usual_absences` list, empty when none is learned. Each has:
+
+| Field | What it is |
+| --- | --- |
+| `text` | In words: `away 00:20–06:00 daily` |
+| `start_minute`, `end_minute` | Its times, in minutes after midnight in the boss machine's time zone; one past midnight ends earlier than it starts |
+| `days`, `of` | On how many of the days the boss watched the peer it was away then, and of how many |
+| `next_start_ms`, `next_end_ms` | Its next start and end, or the one going on, in Unix milliseconds, for `stamp(...)` |

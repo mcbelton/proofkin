@@ -1616,6 +1616,11 @@ pub struct Progress {
     /// for it there. None while it works, and from agents that don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// The step merges its base branch in or resolves the conflicts that brought (#1943): a
+    /// step's work brought up to date with the repository, or a pull request step's round
+    /// merging its base. Its `timeout=` doesn't count that time. Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging: bool,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

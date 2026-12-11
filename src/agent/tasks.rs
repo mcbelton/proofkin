@@ -1076,7 +1076,12 @@ impl Inner {
             Ok(TaskBase::Kept { why }) => kept(&why),
             Err(error) => kept(&format!("{error:#}")),
         };
-        self.send_progress(id, task_id, Progress::new(Phase::Running, text.clone()));
+        // Conflicts to resolve: the step goes on merging (#1943).
+        let progress = Progress {
+            merging: !conflicts.is_empty(),
+            ..Progress::new(Phase::Running, text.clone())
+        };
+        self.send_progress(id, task_id, progress);
         Ok(Some((format!("Note: {text}."), conflicts)))
     }
 
@@ -1664,6 +1669,8 @@ Your task:
             let progress = Progress {
                 attempt: Some(used),
                 attempts: Some(attempts),
+                // Its timeout leaves out the time it resolves conflicts (#1943).
+                merging: resolving,
                 ..Progress::new(Phase::Running, text)
             };
             self.send_progress(id, task_id, progress.clone());

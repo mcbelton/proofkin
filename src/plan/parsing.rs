@@ -9,7 +9,7 @@ use super::priority::parse_line as parse_priority;
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
     ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_LABEL_CHARS,
-    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, NamedWorkItem,
+    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, NamedWorkItem, Pin,
     Plan, SquadStore, Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, label_ok,
     valid_workiq_agent_id, waits,
 };
@@ -695,7 +695,7 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 /// Step options (`name=value`, before what to do).
 const STEP_OPTIONS: &[&str] = &[
     "verify", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp", "save",
-    "agent", "levels", "timeout", "issue", "workiq", "model", "effort",
+    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -782,6 +782,11 @@ connected peer that can run the step there (`#any` alone: its data folder).
 connected the step goes to the squad at once, and while it waits on the peer for a free slot \
 (or for the peer to resume) it moves to the squad after `move-after=N` minutes (1 to 1440, \
 default 10). Not for sign-offs, pull request, team or `@workiq` steps.
+- A model step pinned to a peer without `or #squad` follows its folder's squad when its peer \
+stays away: while the peer is offline, on standby or asleep it waits `move-after=N` minutes \
+(default 10), then moves to the squad the plan's other steps or the folder's plan conventions \
+use there, else to `#any`, to a member with the folder and the access it needs. `pin=strict` \
+keeps it waiting for its peer instead; not with `or #squad` or `move-after=`, nor on a squad step.
 
 A model step's options are `key=value` words after who runs it and before what to do (the \
 first word that isn't one starts what to do). Lists are a,b, and add up when repeated; the \
@@ -878,7 +883,7 @@ Only `offline` takes `now` (stops running steps); otherwise it waits for the pee
 No folder, squad, `@me`, `@workiq`, options or task text.";
 
 /// The longest `timeout=` a step may have (a week).
-const MAX_TIMEOUT: u64 = 7 * 24 * 3600;
+pub(super) const MAX_TIMEOUT: u64 = 7 * 24 * 3600;
 
 /// Seconds in a step's `timeout=` value: a number and a unit (s, m, h or d).
 pub(crate) fn parse_timeout(value: &str) -> Result<u64> {
@@ -1155,6 +1160,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut delegate_off = false;
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
+    let mut pin = Pin::default();
     let mut once = std::collections::HashSet::new();
     loop {
         match words.peek().copied() {
@@ -1188,24 +1194,33 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "merge"
                         | "approvers"
                         | "move-after"
+                        | "pin"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
                 }
                 match key {
                     "move-after" => {
-                        let Some(fallback) = &mut fallback else {
-                            bail!(
-                                "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N): how many minutes it waits on its peer first"
-                            );
-                        };
                         let n: u64 = value.parse().map_err(|_| {
                             anyhow!("move-after= needs a number of minutes, got {value:?}")
                         })?;
                         if !(1..=MAX_MOVE_AFTER).contains(&n) {
                             bail!("move-after= must be between 1 and {MAX_MOVE_AFTER} minutes");
                         }
-                        fallback.move_after = Some(n);
+                        // With `or #squad`, its fallback's; else how long it waits while its
+                        // peer is away before it follows its folder's squad (#1943).
+                        match &mut fallback {
+                            Some(fallback) => fallback.move_after = Some(n),
+                            None => pin.move_after = Some(n),
+                        }
+                    }
+                    "pin" => {
+                        if value != "strict" {
+                            bail!(
+                                "pin= only takes 'strict' (it keeps the step on its peer); got {value:?}"
+                            );
+                        }
+                        pin.strict = true;
                     }
                     "delegate" => {
                         if !approve && !pr {
@@ -1506,6 +1521,38 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if levels.is_some() && !team {
         bail!("levels= is for team steps (name team @lead ...)");
     }
+    // A step pinned to a peer follows its folder's squad when its peer stays away, unless it
+    // is strict (#1943).
+    let pinned = matches!(&target, Target::Peer(peer) if peer != "me") && !approve;
+    if pin.strict {
+        if !pinned || pr || team {
+            bail!(
+                "pin=strict is for a step a model runs pinned to a peer (@peer:folder): it keeps the step there; step '{id}' {}",
+                if approve {
+                    "is a person's sign-off"
+                } else if pr {
+                    "opens a pull request, which stays with the peer that holds its branch"
+                } else if team {
+                    "is a team step, which stays with its lead"
+                } else {
+                    "isn't pinned to a peer"
+                }
+            );
+        }
+        if fallback.is_some() {
+            bail!(
+                "step '{id}' can't have both pin=strict and 'or #squad': pin=strict keeps it on its peer"
+            );
+        }
+        if pin.move_after.is_some() {
+            bail!("step '{id}' can't have both pin=strict and move-after=: it never moves");
+        }
+    }
+    if pin.move_after.is_some() && (!pinned || pr || team) {
+        bail!(
+            "move-after= is for a step a model runs pinned to a peer (@peer:folder move-after=N, or @peer:folder or #squad move-after=N): how many minutes it waits on its peer before it moves to its squad"
+        );
+    }
     let model_option = if model.is_some() {
         Some("model=".to_owned())
     } else if effort.is_some() {
@@ -1572,6 +1619,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         changes,
         base,
         fallback,
+        pin,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -2711,8 +2759,8 @@ p after a pr @bob:app {option}"
                 "only a step pinned to a peer",
             ),
             (
-                "build @w1:app move-after=5 Build it",
-                "move-after= is for a step with a fallback",
+                "build #qa:app move-after=5 Build it",
+                "move-after= is for a step a model runs pinned to a peer",
             ),
             ("build @w1:app or #devboxes:app Build it", "takes no folder"),
             (
@@ -2726,6 +2774,70 @@ p after a pr @bob:app {option}"
             (
                 "a @w1:app Do it\nship after a pr @w1:app or #qa",
                 "stays with the peer that holds its branch",
+            ),
+        ] {
+            let refused = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(refused.contains(error), "{text}: {refused}");
+        }
+    }
+
+    /// A step pinned to a peer follows its folder's squad when its peer stays away (#1943):
+    /// `move-after=N` says how long it waits first, and `pin=strict` keeps it on its peer. The
+    /// plan check takes `pin=strict` only on a step pinned to a peer, without `or #squad` or
+    /// `move-after=`.
+    #[test]
+    fn pin_strict_keeps_a_pinned_step_on_its_peer_and_move_after_sets_its_grace() {
+        let step = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let strict = step("build @w1:app pin=strict verify=test Build it");
+        assert_eq!(
+            (strict.pin, strict.fallback, strict.prompt.as_str()),
+            (
+                Pin {
+                    strict: true,
+                    move_after: None
+                },
+                None,
+                "Build it"
+            )
+        );
+        assert_eq!(
+            step("build @w1:app move-after=30 Build it").pin,
+            Pin {
+                strict: false,
+                move_after: Some(30)
+            }
+        );
+        assert_eq!(step("build @w1:app Build it").pin, Pin::default());
+        for (text, error) in [
+            (
+                "build #qa:app pin=strict Build it",
+                "isn't pinned to a peer",
+            ),
+            ("build #any pin=strict Build it", "isn't pinned to a peer"),
+            (
+                "a @w1:app Do it\nship after a pr @w1:app pin=strict",
+                "stays with the peer that holds its branch",
+            ),
+            (
+                "build @w1:app or #qa pin=strict Build it",
+                "both pin=strict and 'or #squad'",
+            ),
+            (
+                "build @w1:app pin=strict move-after=5 Build it",
+                "both pin=strict and move-after=",
+            ),
+            ("ok approve @w1 pin=strict Check it", "a person's sign-off"),
+            (
+                "build @w1:app pin=loose Build it",
+                "pin= only takes 'strict'",
+            ),
+            (
+                "build @w1:app pin=strict pin=strict Build it",
+                "pin= is given twice",
+            ),
+            (
+                "a @w1:app Do it\nship after a pr @w1:app move-after=5",
+                "move-after= is for a step a model runs",
             ),
         ] {
             let refused = format!("{:#}", Plan::parse(text).unwrap_err());

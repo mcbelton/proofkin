@@ -31,7 +31,7 @@ pr_labels: windows
 
 | Key | What it does | Plan text it gives |
 |---|---|---|
-| `squad: name` | Steps in the folder run on this squad (`#name` also works) | `#name:folder` as who runs the step |
+| `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
 | `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs | `verify=a,b` on each model step |
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one; for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
@@ -113,6 +113,35 @@ except `checks: ci`, which also guides the review rounds and CI fixes of the rep
 pull requests, whatever the plan's own `checks:` line says, and `pr_labels:`, which the boss
 gives every pull request step in the repository's folders when it sends it
 ([Labels for pull requests](#labels-for-pull-requests)).
+
+## Steps that need their machine
+
+A step a model runs, pinned to a peer (`build @w1:app Build it`), doesn't fail when its peer
+is offline, on standby or asleep ([#1943](https://github.com/mcbelton/proofkin/issues/1943)).
+It waits a grace period, `move-after=N` minutes on the step (1 to 1440, 10 by default),
+then moves to a squad it can run in: the squad most of the plan's other steps in its folder
+run on or fall back to, else the folder's `squad:` convention, else `#any`, the peers that
+share the folder with the access the step needs. Its card says where it moved and why
+([a pinned step follows its squad](../README.md#plan-move)).
+
+For a step that truly needs its machine, such as one that uses hardware, a tool or files
+only that machine has, write `pin=strict`:
+
+```text
+gpu @w1:app pin=strict Run the benchmarks on the GPU
+```
+
+It never moves to a squad by itself. It fails as before when its peer isn't connected, and
+the boss's [automatic resume](../README.md#what-the-boss-does-by-itself) gives that peer up
+to an hour to come back. `pin=strict` takes neither `or #squad` nor `move-after=`, and the
+plan check refuses it on a squad step, a sign-off, a pull request step and a team step.
+
+When the model drafts a plan, a step runs on the `squad:` convention unless your goal names
+its peer or the step says `pin=strict`: plan conventions leave a `pin=strict` step on its
+peer, and the plan check doesn't warn that it departs from `squad:`. So name the peer in
+your goal (`run the benchmarks on @w1 with pin=strict`) to have the model write it that way.
+The text after the front matter can say which of the repository's steps need their machine,
+and the model follows it.
 
 ## Overlaps that make no plan wait
 

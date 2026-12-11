@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "PEER-ABSENCES-UI-1943-1",
+      "area": "ui",
+      "claim": "The Peers pane says when each connected peer is usually away, as the boss learned it from when the peer connected and went away (issue #1943): after its version, usually away 00:20–06:00 daily, with on how many of the days watched and when the next one is in its tooltip. Each allowlist entry says it too, online or not (Usually away 00:20–06:00 daily (6 of the last 7 days)). A peer with none learned, or an older boss's state without them, says nothing of it.",
+      "tests": [
+        "ui::the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away"
+      ]
+    },
+    {
+      "id": "STEP-PLACED-1943-1",
+      "area": "ui",
+      "claim": "A plan step's card keeps what the boss said when it sent the step where it runs or ran (card.placed, issue #1943) once its peer's progress says other things: a queued step moved off a member whose connection dropped, a pinned step moved to a squad after its grace, a member skipped before its usual absence, and a step run again with more time after its timeout cancelled it while it merged. Waiting to be sent again drops it, and nothing is kept when the boss only said it sent it. Its card in Tasks and on the plan graph says it under what the step does now, and in the graph card's accessible name, but not the parts its progress (while shown) or its note says already.",
+      "tests": [
+        "lib::ui::plan_view::a_steps_card_keeps_why_the_boss_sent_it_where_it_runs",
+        "ui::a_steps_card_says_why_the_boss_sent_it_where_it_runs"
+      ]
+    },
+    {
+      "id": "STEP-MERGING-UI-1943-1",
+      "area": "ui",
+      "claim": "A running step's Timeout line on its card in Tasks says, while its member merges its base branch in, that this time doesn't count toward its timeout (merging its base branch now, which doesn't count), after the boss's words for what it used and the time it merged before (issue #1943); its tooltip says the time it merges doesn't count, nor the time it waits on its peer.",
+      "tests": [
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    }
+  ]
+}

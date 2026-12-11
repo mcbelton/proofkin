@@ -576,7 +576,8 @@ pub(crate) fn check_resume_members(
     Ok(())
 }
 
-/// Picks from connected peers, except those that handed this work down or already tried it.
+/// Picks from connected peers, except those that handed this work down or already tried it. A
+/// squad step isn't started on a member about to be away, if another can take it (#1943).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -644,22 +645,36 @@ pub(super) fn pick_peer(
         .collect();
     // A plan step goes only where its folder can start it now (#1286).
     let folders = gate_folders.then(|| folder_uses(agent, step, ctx, &peers));
-    choose_peer_with(
+    // Not on a member about to be away, if another can take it (#1943).
+    let absences = agent.usual_absences();
+    let now = crate::runs::unix_now();
+    let leaving = super::absences::leaving(
         step,
         &peers,
         squads,
-        &loads.by_peer,
-        &loads.pending_by_machine,
-        heavy,
-        maker,
         history,
-        agent.machine_id().as_deref(),
-        agent.work_off(),
-        &agent.upgrade_drains(),
-        holder,
-        folders.as_ref(),
-        route_refusal,
-    )
+        &absences,
+        now,
+        &chrono::Local,
+    );
+    super::absences::around(&peers, &leaving, |peers| {
+        choose_peer_with(
+            step,
+            peers,
+            squads,
+            &loads.by_peer,
+            &loads.pending_by_machine,
+            heavy,
+            maker,
+            history,
+            agent.machine_id().as_deref(),
+            agent.work_off(),
+            &agent.upgrade_drains(),
+            holder,
+            folders.as_ref(),
+            &route_refusal,
+        )
+    })
 }
 
 /// How busy each of `peers`' folder for `step` is (#1286), by peer: the boss's own tasks
