@@ -12582,7 +12582,8 @@ with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence
 runs only that check, and `--test-output FILE` matches the claims against a saved
 `cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Where
 [cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
-(each test in a process of its own, the test files in parallel) and reads its results under
+(each test in a process of its own, the test files in parallel; a test still running after 5
+minutes is ended and fails) and reads its results under
 the same test ids; elsewhere, or with `--cargo-test`, it runs `cargo test`. The report lists
 the 10 slowest tests (**Slowest tests**; `slowest_tests` in `report.json`) when nextest
 timed them. When

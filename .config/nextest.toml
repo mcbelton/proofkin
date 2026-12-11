@@ -3,6 +3,9 @@
 
 [profile.evidence]
 fail-fast = false
+# A test still running after 5 minutes is ended and fails under its name, instead of holding the
+# whole run (#2048). The slowest test on Windows CI takes 84 to 138 s.
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [profile.evidence.junit]
 path = "junit.xml"

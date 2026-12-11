@@ -25,6 +25,7 @@ use proofkin::{
     TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -28958,6 +28959,10 @@ struct TunnelUi {
     printed: Arc<Mutex<String>>,
 }
 
+/// How long the fake host processes may take to see stop-all, which they look for every
+/// 100 ms, and exit.
+const TUNNEL_HOSTS_EXIT: Duration = Duration::from_secs(10);
+
 impl TunnelFixture {
     async fn new() -> Self {
         let agent = TrackerFixture::new();
@@ -29073,18 +29078,78 @@ impl TunnelFixture {
             .collect()
     }
 
+    /// The PIDs of the host processes started so far that still run this fixture's fake
+    /// devtunnel: another process can get the PID of a host that ended.
+    fn running_hosts(&self, system: &mut System) -> Vec<Pid> {
+        let pids: Vec<Pid> = std::fs::read_to_string(self.dir.join("hosts.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once(' ')?.1.parse().ok())
+            .map(Pid::from_u32)
+            .collect();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_cmd(UpdateKind::Always),
+        );
+        let script = self.agent.home.path().join("fake-devtunnel.cjs");
+        pids.into_iter()
+            .filter(|pid| {
+                system.process(*pid).is_some_and(|host| {
+                    !matches!(host.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+                        && host.cmd().iter().any(|arg| script == *arg)
+                })
+            })
+            .collect()
+    }
+
+    /// Waits for the host processes to exit after stop-all is written, and kills those still
+    /// running after [`TUNNEL_HOSTS_EXIT`]: their PIDs.
+    fn wait_for_hosts_to_exit(&self) -> Vec<Pid> {
+        let Ok(mut system) = System::new() else {
+            return Vec::new();
+        };
+        let deadline = std::time::Instant::now() + TUNNEL_HOSTS_EXIT;
+        let mut running = self.running_hosts(&mut system);
+        while !running.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            running = self.running_hosts(&mut system);
+        }
+        for pid in &running {
+            if let Some(host) = system.process(*pid) {
+                host.kill();
+            }
+        }
+        running
+    }
+
     /// Ends the fake host processes left running, as when the agent is killed.
-    async fn end_hosts(&self) {
+    fn end_hosts(&self) {
         let stop = self.dir.join("stop-all");
         std::fs::write(&stop, "").unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let killed = self.wait_for_hosts_to_exit();
+        assert!(
+            killed.is_empty(),
+            "the fake devtunnel hosts {killed:?} didn't see stop-all within {TUNNEL_HOSTS_EXIT:?}"
+        );
         std::fs::remove_file(&stop).unwrap();
     }
 }
 
 impl Drop for TunnelFixture {
     fn drop(&mut self) {
+        // The hosts must see stop-all before the fixture's folder goes, and stop-all with it. On
+        // Windows a host is cmd.exe's child, so it outlives a killed agent: it would run on to
+        // its 10-minute limit, holding the agent's output pipes, which the test's runtime waits
+        // for as it shuts down (#2048).
         let _ = std::fs::write(self.dir.join("stop-all"), "");
+        let killed = self.wait_for_hosts_to_exit();
+        assert!(
+            killed.is_empty() || std::thread::panicking(),
+            "the fake devtunnel hosts {killed:?} didn't see stop-all within {TUNNEL_HOSTS_EXIT:?}"
+        );
     }
 }
 
@@ -29466,7 +29531,7 @@ async fn a_started_tunnel_is_hosted_checked_end_to_end_and_restarted_after_a_cra
 
     // Killed with the tunnel on, the agent hosts it again when it starts, and checks it.
     ui.child.kill().await.unwrap();
-    fixture.end_hosts().await;
+    fixture.end_hosts();
     let mut ui = fixture.start(Some(ui_port)).await;
     let resumed = ui
         .status_until("the tunnel hosted again", |s| s["check"]["ok"] == true)
@@ -29590,7 +29655,14 @@ async fn a_tunnel_whose_live_stream_is_wedged_is_replaced_by_a_new_one_and_delet
             .iter()
             .any(|text| text.contains("replaced the Dev Tunnel fake-1.test with fake-2.test")),
     );
+    // The fixture sees the host the killed agent leaves, so end_hosts and its drop wait for it
+    // instead of passing at once (#2048).
+    let Ok(mut system) = System::new() else {
+        panic!("can't list the processes");
+    };
+    assert!(!fixture.running_hosts(&mut system).is_empty());
     ui.child.kill().await.unwrap();
+    fixture.end_hosts();
 }
 
 /// `proofkin ui tunnel` does what the card does through the running agent: status, setup,
