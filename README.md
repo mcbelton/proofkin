@@ -2422,9 +2422,10 @@ report after api,tests @helper Write a one-paragraph status report
   at least 3 days and 70% of the days watched, lasting 30 minutes to 20 hours, is a usual
   absence (*away 00:20–06:00 daily*). The agent keeps 21 days of it in the profile's
   `peer-presence.json`, with when it was up and an outage still going on when it stopped.
-  It expects a step to take 30 minutes plus the usual time of its checks on that member
-  (the median of its last 5 passing runs), at most its `timeout=`. It doesn't start a squad
-  step on a member whose next usual absence starts before the step should end, or has
+  It expects a step to take 30 minutes for its model, at most its `timeout=`, plus the usual
+  time of its checks on that member (the median of its last 5 passing runs), which its
+  timeout doesn't cap ([check time and timeouts](docs/check-time.md)). It doesn't start a
+  squad step on a member whose next usual absence starts before the step should end, or has
   started, if another member can run it: the step goes to that member, even one it has to
   wait for; its card says why (*on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the
   last 7 days), which starts in 50 min, and this step should take about 1 h 10 min*). If

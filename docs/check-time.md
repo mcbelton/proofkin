@@ -49,6 +49,9 @@ each check keeps its own limit on its member (30 minutes a run for a step's chec
 check that runs out of time stops the task without using an attempt. So a step whose model
 finishes within its `timeout=` isn't cancelled while its checks run, however long they take.
 Like a wait in a queue, a wait for a check slot or for the machine's resources has no limit.
+The boss counts them apart too when it estimates how long a step should take, to place it
+around a member's [usual absence](usual-absences.md#how-a-steps-expected-length-is-estimated):
+its timeout caps only its model's half hour, not its checks' usual time.
 
 ## A timeout while its checks run
 

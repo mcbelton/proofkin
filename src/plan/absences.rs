@@ -18,9 +18,9 @@ use crate::presence::UsualAbsence;
 const MODEL_MS: u64 = 30 * 60_000;
 
 /// How long `step` is expected to take on `peer`, in milliseconds: [`MODEL_MS`] for its
-/// model's work, and the time its checks typically take `peer` in its folder, or, with no
-/// passing run of them there, the longest they typically take another of `members`; at most
-/// its `timeout=`.
+/// model's work, at most its `timeout=`, and the time its checks typically take `peer` in its
+/// folder, or, with no passing run of them there, the longest they typically take another of
+/// `members`. Its timeout doesn't cap the time its checks take, which counts apart (#2004).
 pub(super) fn expected_ms(
     step: &Step,
     peer: &str,
@@ -36,9 +36,10 @@ pub(super) fn expected_ms(
                 .max()
         })
         .unwrap_or(0);
-    let ms = MODEL_MS + checks;
-    step.timeout
-        .map_or(ms, |seconds| ms.min(seconds.saturating_mul(1000)))
+    let model = step.timeout.map_or(MODEL_MS, |seconds| {
+        MODEL_MS.min(seconds.saturating_mul(1000))
+    });
+    model + checks
 }
 
 /// A member a step shouldn't start on, as its next usual absence is too near, and why.
@@ -221,11 +222,11 @@ mod tests {
         );
         assert_eq!(
             placed(
-                &parse("build #dev:app verify=test timeout=40m Build it"),
+                &parse("build #dev:app verify=test timeout=5m Build it"),
                 evening
             ),
             usual,
-            "its timeout is shorter"
+            "its timeout is shorter than its model's half hour"
         );
         assert_eq!(
             placed(&parse("build #solo:app verify=test Build it"), evening),
@@ -236,6 +237,49 @@ mod tests {
         assert_eq!(
             leaving(&pinned, &peers, &squads, &history, &absences, evening, &Utc),
             vec![]
+        );
+    }
+
+    /// Issue #2004: a step's checks count apart from its `timeout=`, so its timeout caps only
+    /// its model's half hour of the time it should take. w1 is usually away from 00:20, and
+    /// its test check typically takes it 25 minutes: at 23:40, a step with `timeout=20m`
+    /// should take 45 minutes there, not 20, so it isn't started on w1, which leaves in 40.
+    #[test]
+    fn a_steps_timeout_doesnt_cap_the_time_its_checks_should_take() {
+        let peers = checked_peers(&["w1", "w2"]);
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        let now = MIDNIGHT + 86_400 - 20 * 60;
+        let history = CheckHistory::of_runs(
+            &[run(vec![ran(
+                "w1",
+                "app",
+                now - 3_600,
+                &[("test", 1_500, Some(0))],
+            )])],
+            now,
+        );
+        let absences = BTreeMap::from([(
+            peers[0].id.to_string(),
+            vec![UsualAbsence {
+                start_minute: 20,
+                end_minute: 6 * 60,
+                days: 6,
+                of: 7,
+            }],
+        )]);
+        let step = Plan::parse("build #dev:app verify=test timeout=20m Build it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            leaving(&step, &peers, &squads, &history, &absences, now, &Utc),
+            vec![Leaving {
+                name: "w1".to_owned(),
+                why: "it is usually away 00:20–06:00 (6 of the last 7 days), which starts in \
+                      40 min, and this step should take about 45 min"
+                    .to_owned(),
+            }]
         );
     }
 }
