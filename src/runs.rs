@@ -1024,7 +1024,7 @@ impl RunRecord {
         if self.checked_pull_request().is_some() {
             writeln!(
                 md,
-                "No claims; GitHub checks are recorded with the pull request step below."
+                "No claims; CI checks are recorded with the pull request step below."
             )
             .expect("writing to a String");
             writeln!(md).expect("writing to a String");
@@ -1180,7 +1180,7 @@ impl RunRecord {
             } else if let Some(pull) = &e.pull_request {
                 writeln!(
                     md,
-                    "- GitHub checks for pull request #{} merged at `{}`:",
+                    "- CI checks for pull request #{} merged at `{}`:",
                     pull.number, pull.head
                 )
                 .expect("writing to a String");
@@ -1696,6 +1696,56 @@ mod tests {
         );
         let failing = done("fixed", Some(work(false)), true);
         assert_eq!(verdict(failing, pull("SUCCESS")), Verdict::Unverified);
+    }
+
+    /// #1894: on Azure Repos a merged pull request's checks are its Azure Pipelines builds, so
+    /// the run report calls them CI checks, as it does a merged GitHub pull request's.
+    #[test]
+    fn the_run_report_lists_a_merged_pull_requests_ci_checks_on_any_host() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "impl @worker:repo Fix the parser\n\
+                    ship after impl pr @worker:repo Fix the parser";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        // A GitHub check run, and an Azure Pipelines build of a blocking build validation.
+        for name in ["CI / test", "Build (CI)"] {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            e.pull_request = Some(MergedPullRequest {
+                number: 7,
+                head: "abc1234".into(),
+                checks: vec![PullRequestCheck {
+                    name: name.into(),
+                    required: true,
+                    result: "SUCCESS".into(),
+                    millis: None,
+                }],
+            });
+            let states = BTreeMap::from([
+                (
+                    "impl".to_owned(),
+                    done("fixed", Some(task_evidence(&key, "fixed", true)), true),
+                ),
+                (
+                    "ship".to_owned(),
+                    done("merged", Some(e.sign("merged", &key)), true),
+                ),
+            ]);
+            let report = RunRecord::new("boss", "x", text, &plan, &states, 0).render_markdown();
+            assert!(
+                report.contains(
+                    "No claims; CI checks are recorded with the pull request step below.\n"
+                ),
+                "{report}"
+            );
+            assert!(
+                report.contains(&format!(
+                    "- CI checks for pull request #7 merged at `abc1234`:\n  - `{name}` \
+                     (required): SUCCESS\n"
+                )),
+                "{report}"
+            );
+            assert!(!report.contains("GitHub checks"), "{report}");
+        }
     }
 
     #[test]
