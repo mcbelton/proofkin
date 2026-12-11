@@ -22,6 +22,11 @@ use crate::trust::TrustStore;
 use crate::upgrade::{Installed, PeerUpdater, Version};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// How long a boss waits to ask a peer again after it refused an upgrade because another
+/// proofkin process was upgrading its install ([`crate::upgrade::INSTALL_BUSY`]).
+const UPGRADE_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// How many times a boss asks again after such refusals before it stops.
+const UPGRADE_RETRIES: u32 = 3;
 pub(super) const MAX_IDLE_WAIT: Duration = Duration::from_secs(6 * 3600);
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const HISTORY_LIMIT: usize = 100;
@@ -328,6 +333,9 @@ struct Asked {
     /// The feed said the peer drains.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     drain_noted: bool,
+    /// Which time this boss asks again after "try again" refusals (none: the first ask).
+    #[serde(skip)]
+    retry: u32,
 }
 
 impl Attempts {
@@ -845,7 +853,7 @@ impl Inner {
             .iter()
             .find(|(id, peer)| peer.name == name_or_id || id.to_string() == name_or_id)
             .with_context(|| format!("{name_or_id} is not connected"))?;
-        self.ask_upgrade(id, peer, false, now)
+        self.ask_upgrade(id, peer, false, now, 0)
     }
 
     fn ask_upgrade(
@@ -854,6 +862,7 @@ impl Inner {
         peer: &PeerHandle,
         automatic: bool,
         now: bool,
+        retry: u32,
     ) -> Result<()> {
         if peer.standby() {
             if automatic {
@@ -939,6 +948,7 @@ impl Inner {
                 since: Some(waiting.map_or(at, |(_, since, _)| since)),
                 now,
                 drain_noted: waiting.is_some_and(|(_, _, noted)| noted),
+                retry,
             },
         );
         if automatic {
@@ -952,6 +962,9 @@ impl Inner {
         } else {
             format!("Asked {} to upgrade to v{requested}", peer.name)
         };
+        if retry > 0 {
+            text.push_str(&format!(" (retry {retry} of {UPGRADE_RETRIES})"));
+        }
         if let Some((earlier, since, _)) = waiting {
             text.push_str(&format!(
                 "; its request for v{earlier} has waited {}",
@@ -1061,7 +1074,12 @@ impl Inner {
         }
     }
 
-    pub(super) fn upgrade_status(&self, peer: EndpointId, request_id: u64, status: UpgradeStatus) {
+    pub(super) fn upgrade_status(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        request_id: u64,
+        status: UpgradeStatus,
+    ) {
         let Some(name) = self
             .peers
             .lock()
@@ -1095,6 +1113,12 @@ impl Inner {
             return; // A report replayed on reconnect.
         }
         let (warn, text) = describe_status(&name, &format!("v{}", asked.requested), &status);
+        let requested = asked.requested;
+        // Another proofkin process was upgrading the peer's install, such as another agent
+        // of it: once it is done, the peer can take the upgrade.
+        let retry = matches!(&status, UpgradeStatus::Refused { reason }
+            if reason.trim_end().ends_with(crate::upgrade::INSTALL_BUSY))
+        .then_some((asked.retry + 1, asked.now));
         match status {
             UpgradeStatus::Waiting { .. }
             | UpgradeStatus::Installing
@@ -1106,6 +1130,83 @@ impl Inner {
             }
         }
         self.note_upgrade(&mut attempts, warn, text);
+        let Some((retry, now)) = retry else {
+            return;
+        };
+        if retry > UPGRADE_RETRIES {
+            self.note_upgrade(
+                &mut attempts,
+                true,
+                format!(
+                    "Stopped asking {name} to upgrade to v{requested}: another proofkin process was still upgrading its install after {UPGRADE_RETRIES} retries"
+                ),
+            );
+            return;
+        }
+        self.note_upgrade(
+            &mut attempts,
+            false,
+            format!(
+                "Will ask {name} again to upgrade to v{requested} in {} s (retry {retry} of {UPGRADE_RETRIES}): another proofkin process was upgrading its install",
+                UPGRADE_RETRY_WAIT.as_secs()
+            ),
+        );
+        drop(attempts);
+        self.retry_upgrade(peer, name, requested, now, retry);
+    }
+
+    /// Whether `peer` has a request to upgrade from this boss that it still answers.
+    fn upgrade_pending(&self, peer: EndpointId) -> bool {
+        let attempts = self.upgrades.attempts.lock().unwrap();
+        attempts
+            .asked
+            .get(&peer.to_string())
+            .is_some_and(|asked| attempts.pending(peer, asked))
+    }
+
+    /// Asks `peer` again, after [`UPGRADE_RETRY_WAIT`], to upgrade to `requested`: it refused
+    /// because another proofkin process was upgrading its install.
+    fn retry_upgrade(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        name: String,
+        requested: Version,
+        now: bool,
+        retry: u32,
+    ) {
+        let inner = Arc::downgrade(self);
+        self.upgrades.runtime.spawn(async move {
+            tokio::time::sleep(UPGRADE_RETRY_WAIT).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let asked = {
+                let peers = inner.peers.lock().unwrap();
+                match peers.get(&peer) {
+                    // It upgraded meanwhile, as when someone asked it again.
+                    Some(handle)
+                        if handle
+                            .version
+                            .as_deref()
+                            .and_then(version)
+                            .is_some_and(|running| running >= requested) =>
+                    {
+                        return;
+                    }
+                    // Someone asked it again meanwhile: that request stands.
+                    Some(_) if inner.upgrade_pending(peer) => return,
+                    Some(handle) => inner.ask_upgrade(peer, handle, false, now, retry),
+                    None => Err(anyhow::anyhow!("{name} is not connected")),
+                }
+            };
+            if let Err(error) = asked {
+                inner.note_upgrade(
+                    &mut inner.upgrades.attempts.lock().unwrap(),
+                    true,
+                    format!("Could not ask {name} again to upgrade to v{requested}: {error:#}"),
+                );
+            }
+        });
     }
 
     pub(super) fn replay_upgrade_reports(
@@ -1606,7 +1707,7 @@ impl Inner {
                         && saved.get(id).is_some()
                         && peer.can_upgrade
                     {
-                        let _ = self.ask_upgrade(*id, peer, true, false);
+                        let _ = self.ask_upgrade(*id, peer, true, false, 0);
                     }
                 }
             }
@@ -1781,6 +1882,163 @@ mod tests {
         assert!(tokio::time::timeout(second, checks.recv()).await.is_err());
         tokio::time::resume();
         worker.shutdown().await;
+    }
+
+    /// A peer refuses an upgrade because another proofkin process upgrades its install, as
+    /// another agent of it does: the boss asks again after a short wait, a few times, and
+    /// the feed says each retry and that it stopped. Other refusals aren't asked again.
+    #[tokio::test]
+    async fn the_boss_asks_again_after_a_try_again_refusal_and_stops_after_the_last_try() {
+        let mut config = crate::agent::tests::local_peer("boss");
+        config.version = "0.40.0".into();
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let mut sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        {
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some("0.39.0".into());
+            handle.can_upgrade = true;
+        }
+        async fn next_request(sent: &mut mpsc::UnboundedReceiver<Message>) -> u64 {
+            loop {
+                if let Message::UpgradeRequest { request_id, .. } = sent.recv().await.unwrap() {
+                    return request_id;
+                }
+            }
+        }
+        let refuse = |request_id, reason: &str| {
+            boss.inner.upgrade_status(
+                worker,
+                request_id,
+                UpgradeStatus::Refused {
+                    reason: reason.into(),
+                },
+            );
+        };
+        let busy = format!(
+            r"C:\agents\bin\proofkin.exe {}",
+            crate::upgrade::INSTALL_BUSY
+        );
+
+        tokio::time::pause();
+        boss.request_peer_upgrade("worker").unwrap();
+        refuse(next_request(&mut sent).await, &busy);
+        for _ in 0..UPGRADE_RETRIES {
+            let refused = Instant::now();
+            let request_id = next_request(&mut sent).await;
+            assert!(refused.elapsed() >= UPGRADE_RETRY_WAIT);
+            refuse(request_id, &busy);
+        }
+        let wait = UPGRADE_RETRY_WAIT * 2;
+        let asked_again = tokio::time::timeout(wait, next_request(&mut sent)).await;
+        assert!(asked_again.is_err(), "it stopped asking");
+
+        boss.request_peer_upgrade("worker").unwrap();
+        let limited = "GitHub's limit on requests without a token from this network is used up for now; sign in the GitHub CLI (gh auth login) or set GH_TOKEN to use your account's limit, or try again then; nothing was changed";
+        refuse(next_request(&mut sent).await, limited);
+        let asked_again = tokio::time::timeout(wait, next_request(&mut sent)).await;
+        assert!(asked_again.is_err(), "only 'try again' is retried");
+        tokio::time::resume();
+
+        let feed: Vec<_> = boss
+            .upgrade_activity()
+            .into_iter()
+            .map(|note| (note.warn, note.text))
+            .collect();
+        let refused = format!("worker refused the upgrade to v0.40.0: {busy}");
+        let mut expected = vec![
+            (false, "Asked worker to upgrade to v0.40.0".to_owned()),
+            (true, refused.clone()),
+        ];
+        for retry in 1..=UPGRADE_RETRIES {
+            expected.extend([
+                (
+                    false,
+                    format!(
+                        "Will ask worker again to upgrade to v0.40.0 in 30 s (retry {retry} of 3): another proofkin process was upgrading its install"
+                    ),
+                ),
+                (
+                    false,
+                    format!("Asked worker to upgrade to v0.40.0 (retry {retry} of 3)"),
+                ),
+                (true, refused.clone()),
+            ]);
+        }
+        expected.extend([
+            (
+                true,
+                "Stopped asking worker to upgrade to v0.40.0: another proofkin process was still upgrading its install after 3 retries".to_owned(),
+            ),
+            (false, "Asked worker to upgrade to v0.40.0".to_owned()),
+            (
+                true,
+                format!("worker refused the upgrade to v0.40.0: {limited}"),
+            ),
+        ]);
+        assert_eq!(feed, expected);
+        boss.shutdown().await;
+    }
+
+    /// Someone asks a peer again while the boss waits to retry its "try again" refusal: the
+    /// boss doesn't ask on top of that request, and the feed doesn't warn that it couldn't.
+    #[tokio::test]
+    async fn a_retry_waits_on_a_request_someone_made_meanwhile() {
+        let mut config = crate::agent::tests::local_peer("boss");
+        config.version = "0.40.0".into();
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let mut sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        {
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some("0.39.0".into());
+            handle.can_upgrade = true;
+        }
+        async fn next_request(sent: &mut mpsc::UnboundedReceiver<Message>) -> u64 {
+            loop {
+                if let Message::UpgradeRequest { request_id, .. } = sent.recv().await.unwrap() {
+                    return request_id;
+                }
+            }
+        }
+
+        tokio::time::pause();
+        boss.request_peer_upgrade("worker").unwrap();
+        let busy = format!("/agents/bin/proofkin {}", crate::upgrade::INSTALL_BUSY);
+        boss.inner.upgrade_status(
+            worker,
+            next_request(&mut sent).await,
+            UpgradeStatus::Refused { reason: busy },
+        );
+        boss.request_peer_upgrade("worker").unwrap();
+        boss.inner.upgrade_status(
+            worker,
+            next_request(&mut sent).await,
+            UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
+        );
+        let asked_again =
+            tokio::time::timeout(UPGRADE_RETRY_WAIT * 2, next_request(&mut sent)).await;
+        assert!(asked_again.is_err(), "the retry wasn't sent");
+        tokio::time::resume();
+
+        let feed = boss.upgrade_activity();
+        assert!(
+            feed.iter()
+                .all(|note| !note.text.starts_with("Could not ask")),
+            "{feed:?}"
+        );
+        assert_eq!(
+            feed.last().map(|note| note.text.as_str()),
+            Some("worker will upgrade to v0.40.0 when idle"),
+        );
+        boss.shutdown().await;
     }
 
     #[tokio::test]
