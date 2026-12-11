@@ -75,11 +75,14 @@ use crate::workiq::content::{Audience, Source, UNLABELED};
 use crate::workiq::context::{ClientWork, GROUNDING_FALLBACK_NOTE, WorkContext};
 use crate::workiq::notice::Notifier;
 
+mod absences;
+mod away;
 mod checking;
 mod controls;
 pub mod conventions;
 mod finished_runs;
 mod forecast;
+mod live_squads;
 mod m365;
 pub mod merge_queue;
 mod merges;
@@ -126,6 +129,7 @@ pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
 pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
 pub(crate) use running::run_plan_reporting;
+pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
 pub use step_clock::TimedOut;
 pub use waits::{Overlap, Wait, WaitOn};
@@ -438,6 +442,28 @@ pub struct Step {
     /// #squad`, with `move-after=N`): see [`Fallback`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
+    /// How a step pinned to a peer without a fallback squad treats its peer staying away
+    /// (`pin=strict`, `move-after=N`, #1943): see [`Pin`].
+    #[serde(default, skip_serializing_if = "Pin::is_default")]
+    pub pin: Pin,
+}
+
+/// A step pinned to a peer with no fallback squad of its own (#1943): while its peer is away
+/// (not connected, paused, on standby or asleep) it waits `move_after` minutes (default
+/// [`DEFAULT_MOVE_AFTER`]), then moves to its folder's squad, unless it is `strict`
+/// (`pin=strict`), when it waits for its peer as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_after: Option<u64>,
+}
+
+impl Pin {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// How long a pinned step with a fallback waits on its peer before it moves, unless it says

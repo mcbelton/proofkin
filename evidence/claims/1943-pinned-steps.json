@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "PIN-AWAY-FOLLOWS-SQUAD",
+      "area": "plans",
+      "claim": "A step a model runs pinned to a peer on its owner's allowlist, with no or #squad and no pin=strict, waits for its peer while it is offline, on standby or asleep (not connected, paused, or its connection dropped before the step started) for its grace, move-after=N minutes (1 to 1440, default 10), its card saying where it goes, then moves rather than failing to the squad most of the plan's other steps in its folder run on or fall back to, else its folder's plan conventions' squad, else #any, its card saying moved here: <peer> stayed away for N minutes, so it moved to #<squad>: <why>. A peer that is only busy holds it as before. It goes only to a member that can run it (its folder and access), never to the peer that did the work it checks, and while none can it keeps waiting for its peer. One pinned to a name not on the allowlist never waits for it nor moves: it fails at once, as before (issue #1943).",
+      "tests": [
+        "agents::a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_unless_strict",
+        "lib::plan::running::a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace",
+        "lib::plan::away::a_pinned_step_follows_its_folders_squad_else_the_conventions_else_any",
+        "lib::plan::away::only_a_peer_away_counts_not_one_that_is_busy",
+        "lib::plan::away::a_waiting_card_says_where_the_step_goes_and_its_move_says_why"
+      ]
+    },
+    {
+      "id": "PIN-STRICT",
+      "area": "plans",
+      "claim": "pin=strict on a step a model runs pinned to a peer keeps it with that peer as before issue #1943: it never moves to a squad by itself, and a peer that isn't connected fails it. The plan check and the plan editor accept it there, and refuse it on a squad, sign-off, pull request or team step and with or #squad or move-after=; the planner's plan format names it (issue #1943).",
+      "tests": [
+        "agents::a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_unless_strict",
+        "lib::plan::parsing::pin_strict_keeps_a_pinned_step_on_its_peer_and_move_after_sets_its_grace",
+        "lib::plan::checking::the_plan_check_accepts_pin_strict_on_a_step_pinned_to_a_peer",
+        "lib::plan::parsing::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
+        "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::typing_in_a_plan_suggests_option_keys_header_lines_and_step_kinds_with_their_meaning",
+        "ui::ctrl_space_opens_the_plan_suggestions_at_the_caret"
+      ]
+    },
+    {
+      "id": "PIN-AWAY-AT-START",
+      "area": "plans",
+      "claim": "A plan whose step a model runs is pinned to a peer on the allowlist that isn't connected when the plan starts or resumes still starts: the plan check warns that the step waits for its peer and moves to a squad that can run it if the peer stays away for its grace. With pin=strict, or for a name not on the allowlist, it stays an error (issue #1943).",
+      "tests": [
+        "lib::plan::checking::the_plan_check_lets_a_step_pinned_to_an_absent_peer_start_unless_strict"
+      ]
+    },
+    {
+      "id": "PIN-STRICT-CONVENTIONS",
+      "area": "plans",
+      "claim": "Plan conventions leave a pin=strict step on its peer: applying them, as drafting does, doesn't move it to their squad: (it still gets their verify= checks), and the plan check doesn't warn that it departs from squad:, so a drafted plan with pin=strict passes the plan check (issue #1943).",
+      "tests": [
+        "lib::plan::conventions::plan_conventions_leave_a_pin_strict_step_on_its_peer"
+      ]
+    }
+  ]
+}

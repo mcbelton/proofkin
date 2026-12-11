@@ -831,6 +831,21 @@ pub fn preflight(
                     {
                         // It can be started by an online step even when it has no connection yet.
                         report(Some(step), false, format!("{name} is not connected"));
+                    } else if super::away::follows_squad(step)
+                        && recipients.trust.get_by_name(name).is_some()
+                    {
+                        // It waits for its peer, then follows its folder's squad (#1943).
+                        let minutes = step.pin.move_after.unwrap_or(super::DEFAULT_MOVE_AFTER);
+                        report(
+                            Some(step),
+                            false,
+                            format!(
+                                "{name} is not connected: the step waits for it, and moves to a \
+                                 squad that can run it if {name} stays away for {minutes} \
+                                 minute{}",
+                                if minutes == 1 { "" } else { "s" }
+                            ),
+                        );
                     } else {
                         report(Some(step), true, format!("{name} is not connected"));
                     }
@@ -2128,6 +2143,95 @@ ship after build pr #any:app",
                  without clippy: its lint check will fail; on their machines, proofkin doctor \
                  --profile <its profile> names the fix"
             ]
+        );
+    }
+
+    /// Issue #1943: the plan check takes `pin=strict` on a step pinned to a peer: it finds
+    /// nothing in it that it wouldn't find without it, and doesn't take it for task text.
+    #[test]
+    fn the_plan_check_accepts_pin_strict_on_a_step_pinned_to_a_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let peers = checked_peers(&["w1", "w2"]);
+        let found = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            assert_eq!(plan.steps[0].pin.strict, text.contains("pin=strict"));
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .map(|p| format!("{} {}", p.error, p.message))
+                .collect::<Vec<_>>()
+        };
+        let strict = found("work @w1:app pin=strict check it");
+        assert_eq!(strict, found("work @w1:app check it"));
+        assert!(!strict.iter().any(|m| m.contains("pin=")), "{strict:?}");
+    }
+
+    /// Issue #1943: a plan with a step pinned to a peer on the allowlist that isn't connected
+    /// (asleep, say) can start: the step waits its grace for the peer, then follows its squad,
+    /// and the plan check says so as a warning. With `pin=strict` it can't run without its
+    /// peer, nor can a step pinned to a name not on the allowlist: both stay errors.
+    #[test]
+    fn the_plan_check_lets_a_step_pinned_to_an_absent_peer_start_unless_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let peers = checked_peers(&["w1", "w2"]);
+        let asleep = checked_peers(&["w3"]).remove(0);
+        let mut trust = TrustStore::default();
+        trust.allow(crate::trust::TrustedPeer {
+            name: asleep.name.clone(),
+            id: asleep.id,
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 5,
+            access: Access::Full,
+            shares: vec!["app".into()],
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        });
+        let recipients = Recipients::new(trust, Vec::new());
+        let found = |text: &str| {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &recipients,
+            )
+            .into_iter()
+            .filter(|p| p.message.contains("is not connected"))
+            .map(|p| (p.error, p.message))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found("work @w3:app check it"),
+            [(
+                false,
+                "w3 is not connected: the step waits for it, and moves to a squad that can run \
+                 it if w3 stays away for 10 minutes"
+                    .to_owned()
+            )]
+        );
+        assert_eq!(
+            found("work @w3:app move-after=1 check it")[0].1,
+            "w3 is not connected: the step waits for it, and moves to a squad that can run it \
+             if w3 stays away for 1 minute"
+        );
+        let refused = [(true, "w3 is not connected".to_owned())];
+        assert_eq!(found("work @w3:app pin=strict check it"), refused);
+        assert_eq!(
+            found("work @w9:app check it"),
+            [(true, "w9 is not connected".to_owned())],
+            "a name not on the allowlist"
         );
     }
 

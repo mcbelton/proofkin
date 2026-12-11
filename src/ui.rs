@@ -1127,6 +1127,9 @@ impl Shared {
         let usage = crate::peer_usage::Ledger::load(&self.info.profile.peer_usage_path())
             .unwrap_or_default();
         let today = crate::peer_usage::today();
+        // The times each peer is usually away, as this agent learned them (#1943).
+        let absences = self.agent.usual_absences();
+        let now = crate::runs::unix_now();
         let trusted: Vec<Value> = allowlist
             .peers
             .iter()
@@ -1176,6 +1179,19 @@ impl Shared {
                     "other_person": allowlist.is_other_person(&t.id),
                     // Another person's peer the owner shares this machine's readings with.
                     "machine_readings": allowlist.machine_readings.contains(&t.id),
+                    // When it is usually away, learned from when it connected and went away
+                    // (#1943): each with its times in this machine's time zone (`start_minute`,
+                    // `end_minute`), `text` ("away 00:20–06:00 daily"), on how many `days` `of`
+                    // those watched, and its next `next_start_ms` and `next_end_ms`.
+                    "usual_absences": absences
+                        .get(&t.id.to_string())
+                        .map(|absences| {
+                            absences
+                                .iter()
+                                .map(|absence| absence.shown(now, &chrono::Local))
+                                .collect::<Vec<Value>>()
+                        })
+                        .unwrap_or_default(),
                 })
             })
             .collect();

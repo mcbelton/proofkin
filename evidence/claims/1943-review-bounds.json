@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-TIME-1943-BOUND",
+      "area": "plans",
+      "claim": "The time a step merges its base branch in is left out of its timeout= only up to as long as its timeout (issue #1943): once it has merged that long, the time it merges counts toward its timeout, so a merge that doesn't end can't hold its slot and a step runs at most twice its timeout in all. A step with timeout=1h whose model works 40 minutes, then whose member stays merging, isn't cancelled in its first hour merging (ran 40 min of its 1 h, not counting 50 min merging its base branch) and is cancelled two hours after it started (it ran 1 h); cancelled while it merges, it runs again once with twice its timeout. Its card's Timeout line says, while it merges past that, merging its base branch now, which counts: it has merged as long as its timeout.",
+      "tests": [
+        "lib::plan::step_clock::a_step_whose_member_stays_merging_past_its_timeout_is_cancelled",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    },
+    {
+      "id": "USUAL-ABSENCES-RESTARTS",
+      "area": "peers",
+      "claim": "An agent learns a peer's usual absences only from the times it was up itself (from its start to its last note that it still is, noted every 5 minutes; notes more than 10 minutes apart, as when its machine slept, end one), so a time it was down counts as neither away nor present (issue #1943). An outage going on when it stops is kept in peer-presence.json and goes on once it starts again, until the peer connects, and an allowlisted peer that hasn't connected 2 minutes after it starts is away from that start: a peer away every night from 00:20 to 06:00 is still learned away 00:20-06:00 daily when the agent restarts during 3 of 7 nights.",
+      "tests": [
+        "lib::presence::a_peer_away_every_night_is_learned_though_the_agent_restarts_during_3_of_7_nights",
+        "lib::presence::the_book_keeps_outages_one_still_going_on_and_when_the_agent_was_up_in_its_file"
+      ]
+    }
+  ]
+}

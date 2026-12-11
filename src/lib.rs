@@ -65,6 +65,7 @@ pub mod plan_draft;
 pub mod plan_improve;
 pub mod playbooks;
 pub mod plugins;
+pub mod presence;
 pub mod preview;
 pub mod profile;
 pub mod project;

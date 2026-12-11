@@ -740,6 +740,7 @@ impl RunRecord {
             changes: None,
             base: None,
             fallback: None,
+            pin: Default::default(),
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims

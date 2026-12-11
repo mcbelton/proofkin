@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "SQUAD-LIVE-MEMBERS",
+      "area": "squads",
+      "claim": "A running plan places each step with its squad's members as its owner's squads file has them when the step is placed, not when the run started, fallback squads included: a member added mid-run takes the plan's next step and a removed one takes none. Without a squads file the run keeps the squads it started with, and a file that doesn't parse leaves them as last read.",
+      "tests": [
+        "agents::a_member_added_to_a_squad_mid_run_takes_its_next_step_and_a_removed_one_none",
+        "lib::plan::live_squads::a_runs_squads_follow_their_file_as_it_changes"
+      ]
+    },
+    {
+      "id": "SQUAD-LOST-MEMBER-QUEUE",
+      "area": "squads",
+      "claim": "When a member's connection drops, a squad step queued on it whose model hadn't started moves at once to another connected member that can run it, even one that can't start it now, its card saying moved here: <member>: its connection dropped before the step started there. A step running there keeps the 900 s wait for its member to come back.",
+      "tests": [
+        "agents::a_queued_squad_step_moves_when_its_member_disconnects_while_a_running_one_waits"
+      ]
+    }
+  ]
+}

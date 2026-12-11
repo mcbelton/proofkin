@@ -14,7 +14,7 @@
     {
       "id": "PLAN-STEP-MOVES-1050-2",
       "area": "plans",
-      "claim": "A step pinned to a peer takes a fallback squad (@peer:folder or #squad, with move-after=N minutes, 1 to 1440, default 10): while its peer isn't connected it goes to the squad at once; while it waits there for a free slot or for the peer to resume it moves to the squad after move-after= minutes, saying why, as a held-back squad step does. Squad, sign-off, pull request and team steps take no fallback, the fallback takes no folder, and move-after= needs one (issue #1050).",
+      "claim": "A step pinned to a peer takes a fallback squad (@peer:folder or #squad, with move-after=N minutes, 1 to 1440, default 10): while its peer isn't connected it goes to the squad at once; while it waits there for a free slot or for the peer to resume it moves to the squad after move-after= minutes, saying why, as a held-back squad step does. Squad, sign-off, pull request and team steps take no fallback, the fallback takes no folder, and move-after= is only for a model step pinned to a peer: without or #squad it is how long the step waits while its peer is away (issue #1050, #1943).",
       "tests": [
         "lib::plan::parsing::a_pinned_step_takes_a_fallback_squad_and_how_long_it_waits_on_its_peer",
         "lib::plan::running::a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minutes",

@@ -959,6 +959,9 @@ struct PullAsks {
     /// The round the peer the step moved from was in, handed on with the takeover, and that
     /// peer's name (#1600): this step's round on the same head goes on with it.
     handed: Mutex<Option<(String, crate::pulls::MovedRound)>>,
+    /// A round merges the base branch in, resolving its conflicts: each progress it reports
+    /// says so, as its requester's timeout leaves that time out (#1943).
+    merging: AtomicBool,
 }
 
 struct TaskRun {
@@ -1105,6 +1108,8 @@ struct Inner {
     machine: Option<Machine>,
     /// The last hour of each peer's machine, as their agents report it (issue #1112).
     machine_history: Mutex<crate::telemetry::MachineHistory>,
+    /// When each peer connected and went away, and the times it is usually away (#1943).
+    presence: Arc<crate::presence::PresenceBook>,
     /// What each served task last reported, by (peer, task id): sent again when its
     /// requester asks again after a reconnect.
     last_progress: Mutex<HashMap<(EndpointId, u64), Progress>>,
@@ -1358,6 +1363,12 @@ impl Agent {
             slots: Mutex::new(Slots::default()),
             machine,
             machine_history: Mutex::default(),
+            presence: Arc::new(crate::presence::PresenceBook::open(
+                config
+                    .key_profile
+                    .as_ref()
+                    .map(crate::profile::Profile::peer_presence_path),
+            )),
             last_progress: Mutex::new(HashMap::new()),
             team: config.team,
             pulls: config.pulls,
@@ -1421,6 +1432,9 @@ impl Agent {
         if let Some(profile) = config.housekeeping {
             tokio::spawn(inner.clone().watch_housekeeping(profile));
         }
+        // When it is up, and the allowlisted peers that don't connect once it starts (#1943).
+        let started = inner.presence.start();
+        tokio::spawn(inner.clone().watch_presence(started));
         let agent = Self {
             inner: inner.clone(),
         };
@@ -1695,6 +1709,12 @@ impl Agent {
     pub fn machine_history(&self) -> BTreeMap<String, Vec<crate::protocol::MachineSample>> {
         let now_ms = crate::check_history::now_ms();
         self.inner.machine_history.lock().unwrap().snapshot(now_ms)
+    }
+
+    /// The times each peer is usually away, as this agent learned them from when it saw them
+    /// connect and go away (#1943), by endpoint ID: see [`crate::presence::usual_absences`].
+    pub fn usual_absences(&self) -> BTreeMap<String, Vec<crate::presence::UsualAbsence>> {
+        self.inner.presence.usual()
     }
 
     /// The connected peers with their machines and the last hour of each, for
@@ -2566,6 +2586,43 @@ impl Inner {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
+    /// Keeps in its presence book when this agent is up, noting every few minutes that it
+    /// still is, and notes the allowlisted peers that haven't connected a little after it
+    /// started at `started` as away since then (#1943, see [`crate::presence`]).
+    async fn watch_presence(self: Arc<Self>, started: u64) {
+        let mut shutdown = self.shutdown.subscribe();
+        let grace = Duration::from_secs(crate::presence::CONNECT_GRACE);
+        tokio::select! {
+            () = tokio::time::sleep(grace) => {}
+            _ = shutdown.wait_for(|stopped| *stopped) => return,
+        }
+        let allowlisted: Vec<EndpointId> = self
+            .trust
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .map(|peer| peer.id)
+            .collect();
+        {
+            // Held while they are noted, so a peer that connects meanwhile ends its outage.
+            let announced = self.announced.lock().unwrap();
+            let missing: Vec<String> = allowlisted
+                .iter()
+                .filter(|id| !announced.contains(*id))
+                .map(ToString::to_string)
+                .collect();
+            self.presence.missing(&missing, started);
+        }
+        let beat = Duration::from_secs(crate::presence::BEAT);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(beat) => self.presence.beat(),
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }

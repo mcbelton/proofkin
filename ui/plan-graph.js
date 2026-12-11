@@ -297,6 +297,7 @@ const planGraph = (() => {
         failure: t.status === "failed" ? card.failure || clip(firstLine(t.output), 200) || null : null,
         wait: waitOf(t, status, statuses),
         waited: card.waits ?? [],
+        placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),
       };
     }));
     const run = steps.find((s) => s.t.plan_run)?.t.plan_run ?? {};
@@ -306,6 +307,16 @@ const planGraph = (() => {
       waits: run.waits ?? [],
     };
     return graph;
+  }
+
+  /// Why the boss sent a step where it runs or ran (its card's `placed`, #1943), but for the
+  /// parts of it that what its card shows already (`shown`: its progress or note) says; null
+  /// when that leaves nothing.
+  function placedOf(placed, ...shown) {
+    if (!placed) return null;
+    const said = shown.filter(Boolean);
+    const parts = String(placed).split("; ").filter((part) => part && !said.some((text) => text.includes(part)));
+    return parts.length ? parts.join("; ") : null;
   }
 
   /// The peer task `t` runs on, as " on w1", if known.
@@ -553,6 +564,7 @@ const planGraph = (() => {
     const model = modelWords(n).join(" · ");
     return [
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
+      n.status && n.status !== "resumed" && n.placed ? { role: "placed", text: n.placed, indent: true } : null,
       mark ? { role: "mark", text: MARKS[mark].line } : null,
       ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
       checks ? { role: "checks", text: `Checks: ${checks}` } : null,
@@ -936,6 +948,7 @@ const planGraph = (() => {
     error: "pg-line pg-problem",
     warning: "pg-line pg-problem",
     now: "pg-line pg-now",
+    placed: "pg-line pg-placed",
     checks: "pg-line pg-checks",
     model: "pg-line pg-model",
     "pull-state": "pg-line pg-pull-state",

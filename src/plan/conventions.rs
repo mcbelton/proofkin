@@ -385,6 +385,17 @@ impl Linked {
         }
     }
 
+    /// The squad the plan conventions of `step`'s folder run its steps on (`squad:`), when the
+    /// profile has it (or it is `#any`).
+    pub fn squad_of(&self, step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Option<&str> {
+        let squad = self
+            .of_step(step, peers, squads)?
+            .conventions
+            .squad
+            .as_deref()?;
+        (squads.get(squad).is_some() || squads.is_any(squad)).then_some(squad)
+    }
+
     /// The labels pull request step `step` adds to the pull request it opens: its own
     /// (`labels=`), then those the plan conventions of its folder's repository give its pull
     /// requests (`pr_labels:`), each once, case aside, as GitHub tells labels apart. The
@@ -474,12 +485,12 @@ impl Linked {
     }
 
     /// Plan `text` with the conventions of its steps' folders applied: a step there that
-    /// isn't a sign-off, a team or `@workiq` step and has no fallback runs on the
-    /// conventions' squad, unless `owner_words` name the peer or squad it is on; its model
-    /// steps get the conventions' `verify=` checks; the plan gets their `checks:` line if
-    /// it has none and they agree on one, and the `wait:` lines of their `wait: overlapping`
-    /// ([`Self::overlap_waits`]). `tracker` is the plans' tracker repository, which a plan
-    /// can wait for a pull request of. A plan that doesn't parse is left as it is.
+    /// isn't a sign-off, a team or `@workiq` step and has neither a fallback nor `pin=strict`
+    /// runs on the conventions' squad, unless `owner_words` name the peer or squad it is on;
+    /// its model steps get the conventions' `verify=` checks; the plan gets their `checks:`
+    /// line if it has none and they agree on one, and the `wait:` lines of their `wait:
+    /// overlapping` ([`Self::overlap_waits`]). `tracker` is the plans' tracker repository,
+    /// which a plan can wait for a pull request of. A plan that doesn't parse is left as it is.
     pub fn apply(
         &self,
         text: &str,
@@ -515,6 +526,7 @@ impl Linked {
                 && step.team.is_none()
                 && step.availability.is_none()
                 && step.fallback.is_none()
+                && !step.pin.strict
                 && step.target != Target::Squad(squad.clone())
                 && !names(owner_words, &step.target)
             {
@@ -745,6 +757,7 @@ impl Linked {
                 && !step.approve
                 && step.team.is_none()
                 && step.availability.is_none()
+                && !step.pin.strict
                 && step.target != Target::Squad(squad.clone())
                 && step.fallback.as_ref().is_none_or(|f| f.squad != *squad)
             {
@@ -1297,6 +1310,39 @@ mod tests {
         assert_eq!(
             linked.overlap_problems(&elsewhere, &[], &squads, overlaps),
             [overlap.problem()]
+        );
+    }
+
+    /// Issue #1943: a step that says `pin=strict` truly needs its machine. Applying its folder's
+    /// plan conventions (as drafting does) leaves it on its peer, where a step without it goes
+    /// to the conventions' squad, and the plan check doesn't warn that it departs from them,
+    /// so the drafted plan passes the check, which refuses `pin=strict` on a squad step.
+    #[test]
+    fn plan_conventions_leave_a_pin_strict_step_on_its_peer() {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse("---\nsquad: devs\nverify: test\n---\n").unwrap(),
+            }],
+            ..Linked::default()
+        };
+        let mut squads = SquadStore::default();
+        squads.set("devs", vec!["w1".into()]).unwrap();
+        let text = "gpu @w1:app pin=strict Run the benchmarks\nfix @w1:app Fix it";
+        let applied = linked.apply(text, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        assert_eq!(plan.steps[0].target, Target::Peer("w1".into()), "{applied}");
+        assert!(plan.steps[0].pin.strict, "{applied}");
+        assert_eq!(plan.steps[0].checks, ["test"], "it still gets verify=");
+        assert_eq!(plan.steps[1].target, Target::Squad("devs".into()));
+        let departures = linked.departures(&plan, &[], &squads, PlanChecks::Local);
+        assert!(
+            departures
+                .iter()
+                .all(|p| p.step.as_deref() != Some("gpu") || !p.message.contains("squad: devs")),
+            "{departures:#?}"
         );
     }
 

@@ -2287,7 +2287,12 @@ report after api,tests @helper Write a one-paragraph status report
 ```
 
 - `@peer` runs on that peer; `#squad` picks an online member that serves the provider and
-  shares the folder. It compares **machines first**: tasks running across their peers,
+  shares the folder. **Squads are read live:** a running plan reads its owner's
+  `squads.json` each time it places a step, `or #squad` fallbacks included, so a member you
+  add mid-run takes the plan's next steps, and one you remove takes no new ones. Without the
+  file, the plan keeps the squads it started with; while the file doesn't parse, the last
+  good read. A team run, with no owner profile, keeps the squads it started with. It
+  compares **machines first**: tasks running across their peers,
   plus checks waiting for a shared check slot and your pending tasks sent to any peer on
   that machine. The pending tasks count as soon as they are sent, before another machine
   report arrives. Among equally loaded machines it compares the members' own tasks: what
@@ -2397,9 +2402,38 @@ report after api,tests @helper Write a one-paragraph status report
   can, it stays queued. A check never moves to the member that did the work it checks, and
   no step moves to a member whose tools fail its checks while its own member's pass them.
   It also moves when its member leaves the squad (*moved here: worker3: it left #devboxes*).
-  A step whose model has started stays. Steps on a named `@peer`, pull request steps and
+  **A queued step leaves a peer that disconnects:** when its member's connection drops
+  before its model starts, it moves at once to another connected member that can run it,
+  even one that can't start it now (*moved here: worker3: its connection dropped before the
+  step started there*); while none can, it waits for its member as before. A step whose
+  model has started stays, and the boss waits up to 900 s (15 minutes of awake time) for
+  its member to come back, as before. Steps on a named `@peer` (but see
+  [a pinned step follows its squad](#plan-move)), pull request steps and
   **Move to…** keep working as before, though a pull request step moves for a round its
   peer can't start (below).
+- **A long step isn't started just before a member's usual absence.** The boss learns when
+  each peer is usually away from when it saw it connect and go away (a drop shorter than the
+  disconnect grace doesn't count, and an allowlisted peer that hasn't connected 2 minutes
+  after the boss starts is away from then), counting only the times the boss was up
+  itself, so a restart while a peer sleeps doesn't make that night look present. It keeps
+  it current as the history grows: from the last 14 days, a time when the peer was away on
+  at least 3 days and 70% of the days watched, lasting 30 minutes to 20 hours, is a usual
+  absence (*away 00:20–06:00 daily*). The agent keeps 21 days of it in the profile's
+  `peer-presence.json`, with when it was up and an outage still going on when it stopped.
+  It expects a step to take 30 minutes plus the usual time of its checks on that member
+  (the median of its last 5 passing runs), at most its `timeout=`. It doesn't start a squad
+  step on a member whose next usual absence starts before the step should end, or has
+  started, if another member can run it: the step goes to that member, even one it has to
+  wait for; its card says why (*on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the
+  last 7 days), which starts in 50 min, and this step should take about 1 h 10 min*). If
+  no other member can, it starts there as before. Only daily absences are
+  learned, and a step pinned to a peer isn't moved before its peer's absence. The **Peers**
+  pane says when each peer is usually away (*usually away 00:20–06:00 daily*, its tooltip
+  how often and when next), and so does its allowlist entry in Settings. Once a step's
+  member reports its own progress, its card in Tasks and on the plan graph still says why
+  the boss sent it there: moved off a member that dropped or stayed away, a member skipped
+  before its usual absence, or run again with more time. See
+  [docs/usual-absences.md](docs/usual-absences.md).
 - **A pull request step moves for a round its peer can't start.** Once its pull request is
   open, a pull request step on a squad (`#any` included) runs its CI-fix, review and
   conflict rounds on the peer holding its branch. When that peer can't start one, because
@@ -2547,8 +2581,17 @@ report after api,tests @helper Write a one-paragraph status report
   before its task starts doesn't count: for a free slot, its machine or a folder, or for its
   peer to upgrade or come back. The clock stops again if the step goes back to waiting
   (moved, or queued again after a refusal), and a step moved while it runs starts its clock
-  again on the new member, counting only the time it runs there. Once its task runs, its
-  card says how much of its timeout it has used (*Timeout: ran 16 min of its 1 h*). Work
+  again on the new member, counting only the time it runs there. Nor does the time its
+  member says it merges its base branch in or resolves the conflicts that brought, up to as
+  long as its timeout: its work brought up to date with the repository, or a pull request
+  round merging main ([merge time and timeouts](docs/merge-time.md)). Past that, the time it
+  merges counts, so a merge that doesn't end can't hold its slot: a step runs at most twice
+  its timeout. Once its task runs, its card says how much of its timeout it has used
+  (*Timeout: ran 16 min of its 1 h, not counting 25 min merging its base branch*), and while
+  its member merges, whether this time counts. If its timeout still cancels it while it
+  merges (it merged longer than its timeout, or a member on an older release doesn't say
+  when it merges), the boss runs it again by itself, once, with twice the timeout it ran
+  with, at most 7 days. Work
   the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
   from its start. To give a step its timeout cancelled more time, resume it with a new
   timeout ([resuming a run](#run-resume)).
@@ -2892,10 +2935,38 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
     says **moved here**: *it waited 15 minutes on belton-devbox-office2: …*.
 
   The fallback takes no folder (the step keeps its own), and only a step pinned to a peer
-  has one: not a squad, sign-off, pull request or team step. The plan check refuses a
+  has one: not a squad, sign-off, pull request or team step. It goes to the squad's members
+  as they are when it moves, as squads are read live. Without `or #squad`, a pinned step
+  still follows a squad when its peer stays away (below). The plan check refuses a
   fallback that isn't a squad, and says when the peer isn't connected (*w1 is not
   connected: it goes to #devboxes instead*). A fallback never goes to an agent on the
   boss's machine while [work is kept off it](#work-off).
+- **A pinned step follows its squad when its peer stays away.** A step a model runs, pinned
+  to a peer on your allowlist with no `or #squad`, waits for that peer while it is offline,
+  on standby or asleep, for a grace period: `move-after=N` minutes on the step (1 to 1440),
+  10 by default. Its card says *w1 is not connected; it moves to #devboxes if w1 stays away
+  for 10 minutes*. Then it moves, rather than failing, to the squad the plan's other steps use in
+  its folder (the one most of them run on or fall back to), else the squad of the folder's
+  [plan conventions](docs/plan-conventions.md), else `#any`: the peers that share the folder with
+  the access the step needs. It goes only to a member that can run it, never to the peer
+  that did the work it checks; while none can, it keeps waiting for its own peer. Its card
+  says **moved here**: *w1 stayed away for 10 minutes, so it moved to #devboxes: w1 is not
+  connected*. Only the time its peer is away counts toward the grace: a peer that is only
+  busy holds it as before and stops the clock, and a step whose model started there keeps
+  the 900 s wait for its peer's connection, as before. A plan whose pinned peer (on your
+  allowlist) isn't connected when it starts or resumes still starts: the plan check only
+  warns, *w1 is not connected: the step waits for it, and moves to a squad that can run it if
+  w1 stays away for 10 minutes*. A step pinned to a name not on your allowlist, mistyped or
+  removed, never follows a squad: the plan check refuses it, and a run that starts anyway,
+  such as a resume, fails it at once, or keeps it at the boss for a peer you
+  [removed](#plan-gone-peer), as before. For a step that truly needs its
+  machine, `pin=strict` keeps it on its peer as before (`build @w1:app pin=strict Build
+  it`): it never moves to a squad by itself, so it fails when its peer isn't connected, and
+  the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to
+  come back. The plan check refuses `pin=strict` on a squad step, a sign-off, pull request
+  or team step, and with `or #squad` or `move-after=`. Plan conventions leave a `pin=strict`
+  step on its peer: drafting doesn't move it to their `squad:`, and the plan check doesn't
+  warn that it departs from it.
 - The web UI does it with `POST /api/plans/{id}/steps/{step}/move` and
   `{"to": "@peer"}` or `{"to": "#squad"}`, with `"why"` for a reason if you give one (at
   most 300 characters). It answers `{"message": …}`, 404 for a plan not running here or an
@@ -3109,10 +3180,25 @@ While the boss runs, it resumes a plan that stopped because a peer stopped or co
 not be reached, the worker reported a stopped model run or check (such as a timeout or
 an out-of-memory error), or GitHub still refused a pull request push after its retries.
 A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
-of awake time to reconnect before failing the step. The boss waits five minutes before
+(900 s) of awake time to reconnect before failing the step, and a step whose model has
+started keeps that wait. A squad step queued on a worker whose model hasn't started doesn't
+wait: it moves at once to another connected member that can run it
+([squads and plans](#squads-and-plans)). The boss waits five minutes before
 the first resume and twenty before the second. A squad step goes to another able member,
-using the least loaded machine first; a named peer has up to an hour from the stop to
-reconnect. A resume places steps as a run does: a squad or `#any` step doesn't go to a
+using the least loaded machine first, from the squad as it is then. A step a model runs,
+pinned to a peer that is offline, on standby or asleep, doesn't stop its plan: it waits its
+grace period (`move-after=`, 10 minutes by default), then moves to a squad it can run in,
+its card saying where and why ([a pinned step follows its squad](#plan-move)). With
+`pin=strict`, or for a pinned step that doesn't move, such as a pull request or team step,
+it fails as before, and the named peer has up to an hour from the stop to reconnect.
+Time a step or a pull request round spends merging main into its work or resolving the
+conflicts that brings counts apart from its `timeout=`, as queue time does, up to as long as
+its timeout. If its timeout still cancels it while it merges (it merged longer than its
+timeout, or a member on an older release doesn't say when it merges), the boss runs it
+again by itself, once, with twice the timeout it ran with, at most 7 days
+(`timeout=2h` runs again with `timeout=4h`); a pull request step goes on with its pull
+request ([merge time and timeouts](docs/merge-time.md)). A second timeout fails it.
+A resume places steps as a run does: a squad or `#any` step doesn't go to a
 member whose provider refused its model at session start in the last 30 minutes
 (`proofkin plans model-refusal <minutes> --profile boss` changes this), or whose model list
 lacks the model or is empty, and a step pinned to a peer that refused its model waits for it,
@@ -5497,9 +5583,11 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
-| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, or time the machine sleeps. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, or the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)). A timeout while it merges runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
+| `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
+| `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 
 <a id="checks-that-fail-without-the-change"></a>
 
@@ -5639,7 +5727,8 @@ review @alice:app verify=test Check the change:
 - **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
   counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
   doesn't count either; Claude and Codex runs have no limit of their own; a step's
-  `timeout=`, which counts all the time its task runs, stops any sooner). A run that stops
+  `timeout=`, which counts all the time its task runs except [merging its base
+  branch](docs/merge-time.md), stops any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped. After a Copilot run, the next attempt also sees the worktree's changes since
@@ -5681,7 +5770,7 @@ review @alice:app verify=test Check the change:
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
   this machine (3 checks running)**. A step's own `timeout=` still counts that wait, as it
-  counts all the time the step's task runs.
+  counts all the time the step's task runs, except the time it merges its base branch in.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no
@@ -12717,6 +12806,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
+- [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

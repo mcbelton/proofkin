@@ -2380,6 +2380,12 @@ impl Profile {
         }
     }
 
+    /// When this profile's agent saw each peer connect and go away, for the times each is
+    /// usually away (see [`crate::presence`]).
+    pub fn peer_presence_path(&self) -> PathBuf {
+        self.dir.join("peer-presence.json")
+    }
+
     /// Log of tasks peers ran on this profile's agents (see [`crate::audit`]).
     pub fn audit_path(&self) -> PathBuf {
         self.dir.join("audit.jsonl")

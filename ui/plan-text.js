@@ -28,7 +28,7 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"], ["labels", "labels"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort or search.
   const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base"]);
@@ -96,7 +96,8 @@ const planText = (() => {
       ci: "ci=off leaves failing checks to people",
       draft: "draft=on opens a draft, marked ready once checks and reviews allow it",
       merge: "merge=owner leaves the merge to the owner; merge=hold holds it until you release it",
-      "move-after": "minutes a step waits on its peer before going to its fallback squad (or #squad)",
+      "move-after": "minutes a pinned step waits on its peer before it moves to its squad (or #squad)",
+      pin: "pin=strict keeps a pinned step on its peer: it never moves to a squad",
     },
     kinds: {
       approve: "a sign-off: a person approves the work so far before the steps after it go on",
@@ -120,8 +121,9 @@ const planText = (() => {
   function takesOption(step, key) {
     const option = LISTS.get(key) ?? key;
     if (!OPTION_KEYS.has(key) || step.availability) return false;
-    // How long a pinned step waits on its peer is only for a step with a fallback squad.
-    if (option === "move-after") return Boolean(step.fallback);
+    // How long a pinned step waits on its peer before it moves to its squad, or that it never does.
+    if (option === "move-after") return movesFromPeer(step) && !valuesOf(step, "pin").length;
+    if (option === "pin") return movesFromPeer(step) && !step.fallback && !valuesOf(step, "move-after").length;
     if (step.pr) return IN_PR.has(option);
     if (PR_ONLY.has(option)) return false;
     if ((option === "changes" || option === "delegate") && !step.approve) return false;
@@ -129,6 +131,15 @@ const planText = (() => {
     if (step.approve && NOT_IN_SIGNOFF.has(option)) return false;
     if (step.team && NOT_IN_TEAM.has(option)) return false;
     return !(isWorkiq(step.target) && NOT_IN_WORKIQ.has(option));
+  }
+  /// Whether `step` is pinned to a peer (@peer or @peer:folder, not @me or @workiq), not a sign-off.
+  function pinnedToPeer(step) {
+    const target = step.target ?? "";
+    return /^@[^:]+/.test(target) && target.split(":")[0] !== "@me" && !isWorkiq(target) && !step.approve;
+  }
+  /// Whether `step` moves to a squad when it waits on its pinned peer (#1943): a model step.
+  function movesFromPeer(step) {
+    return pinnedToPeer(step) && !step.pr && !step.team;
   }
   // What a step with workiq= searches in Microsoft 365, by source (src/plan.rs WORKIQ_SOURCES).
   const WORKIQ_SOURCES = [
@@ -170,7 +181,9 @@ const planText = (() => {
     approversOption: "Only a pull request step says who approves it (approvers=).",
     approversValue: "Use approvers=auto, ask, people or none.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
-    moveAfterOption: "move-after= is for a step with a fallback squad (@peer:folder or #squad move-after=N).",
+    moveAfterOption: "move-after= is for a model step pinned to a peer (@peer:folder move-after=N): how long it waits on its peer before it moves to its squad.",
+    pinOption: "pin=strict is for a model step pinned to a peer (@peer:folder), without or #squad or move-after=.",
+    pinValue: "Use pin=strict to keep the step on its peer.",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
     ownStep: (id) => `Step ${id} can't wait for itself.`,
   };
@@ -377,7 +390,13 @@ const planText = (() => {
         if (![value].flat().includes(valueOf(part))) return { error: ERRORS[`${option}Value`] };
       }
       if (!step.approve && optionOf(part) === "changes") return { error: ERRORS.changesOption };
-      if (!step.fallback && optionOf(part) === "move-after") return { error: ERRORS.moveAfterOption };
+      if (optionOf(part) === "move-after" && (!movesFromPeer(step) || valuesOf(step, "pin").length)) {
+        return { error: ERRORS.moveAfterOption };
+      }
+      if (optionOf(part) === "pin") {
+        if (!movesFromPeer(step) || step.fallback || valuesOf(step, "move-after").length) return { error: ERRORS.pinOption };
+        if (valueOf(part) !== "strict") return { error: ERRORS.pinValue };
+      }
       if (optionOf(part) === "delegate") {
         if (!step.approve && !step.pr) return { error: "Only a sign-off or pull request step can use delegate=off." };
         if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to leave this review to a person." };
@@ -740,7 +759,10 @@ const planText = (() => {
         else if (values.some((v) => ![value].flat().includes(v))) need("step", i, "target", ERRORS[`${option}Value`]);
       }
       if (!s.approve && valuesOf(s, "changes").length) need("step", i, "target", ERRORS.changesOption);
-      if (!s.fallback && valuesOf(s, "move-after").length) need("step", i, "target", ERRORS.moveAfterOption);
+      const pins = valuesOf(s, "pin");
+      if (valuesOf(s, "move-after").length && (!movesFromPeer(s) || pins.length)) need("step", i, "target", ERRORS.moveAfterOption);
+      if (pins.length && (!movesFromPeer(s) || s.fallback)) need("step", i, "target", ERRORS.pinOption);
+      else if (pins.some((v) => v !== "strict")) need("step", i, "target", ERRORS.pinValue);
       if (s.fallback && (s.approve || s.team || s.pr || !/^@[^:]+/.test(s.target ?? "") || s.target.split(":")[0] === "@me"
         || isWorkiq(s.target))) need("step", i, "target", ERRORS.fallbackTarget);
       // A pull request step without a title takes that of the work it opens; one that makes the

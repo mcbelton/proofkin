@@ -18152,6 +18152,48 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Peers pane says when each connected peer is usually away, learned from when it
+/// connected and went away (#1943), with on how many days and when the next one is in its
+/// tooltip; each allowlist entry says it too, online or not. A peer with none learned, or an
+/// older boss's state without them, says nothing of it. The cases
+/// (tests/peer_absences.test.cjs) run in node.
+#[test]
+fn the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer_absences.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the peer absence tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A step's card in Tasks and on the plan graph says why the boss sent it where it runs or
+/// ran (#1943), once its peer's progress says other things: a queued step moved off a member
+/// whose connection dropped, a pinned step moved to a squad after its grace, a member skipped
+/// before its usual absence, and a step run again with more time after its timeout cancelled
+/// it while it merged; never what its progress or note says already. The cases
+/// (tests/step_placed.test.cjs) run in node on the small fake page of tests/fake-page.cjs.
+#[test]
+fn a_steps_card_says_why_the_boss_sent_it_where_it_runs() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_placed.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step placement tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A stopped run offers Resume… on its plan's card in Tasks and in its evidence run, whose
 /// line also links the run it resumes and the runs that resume it. The dialog lists what
 /// resuming reuses and runs, then each failed step's choice and a note, labelled above and

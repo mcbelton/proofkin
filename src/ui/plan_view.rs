@@ -65,6 +65,15 @@ pub(super) struct StepCard {
     /// the priority it waits at and whether waiting long moved it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) line: Option<crate::plan::Place>,
+    /// What the boss said when it sent it to the peer it runs or ran on (#1943): why it moved
+    /// there, the members it skipped and why, or that it runs again with more time. Kept once
+    /// its peer's progress says other things; none while it waits to be sent, or when the
+    /// boss only said it sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) placed: Option<String>,
+    /// It waits to be sent again, by the boss: what it says once sent is why it went there.
+    #[serde(skip)]
+    pub(super) unsent: bool,
     /// How far its attempt, or a pull request step's round, got while it runs (#1600): what
     /// Move to… says moving it now drops. Not part of the plan view.
     #[serde(skip)]
@@ -348,9 +357,27 @@ impl StepCard {
     fn saw(&mut self, state: &StepState, pull: bool, at: u128) -> bool {
         let before = self.peer.clone();
         let wait = match state {
-            StepState::Waiting | StepState::Skipped { .. } => None,
-            StepState::WaitingForPeer { progress } => wait_kind(progress),
+            StepState::Skipped { .. } => None,
+            StepState::Waiting => {
+                self.not_sent();
+                None
+            }
+            StepState::WaitingForPeer { progress } => {
+                self.not_sent();
+                wait_kind(progress)
+            }
             StepState::Running { peer, progress } => {
+                // Sent anew, the boss says why it went there (#1943).
+                if self.unsent || self.peer.as_ref() != Some(peer) {
+                    self.placed = progress
+                        .as_ref()
+                        .map(|progress| progress.text.trim())
+                        .filter(|text| {
+                            !text.is_empty() && *text != crate::plan::unstarted_text(peer)
+                        })
+                        .map(str::to_owned);
+                    self.unsent = false;
+                }
                 // An attempt or round on another peer is another one (#1600).
                 if self.peer.as_ref() != Some(peer) {
                     self.so_far = SoFar::default();
@@ -398,6 +425,12 @@ impl StepCard {
             seen.saw(state, pull);
         }
         self.peer != before
+    }
+
+    /// It waits to be sent (again): it is on no peer the boss sent it to, so far.
+    fn not_sent(&mut self) {
+        self.placed = None;
+        self.unsent = true;
     }
 
     /// It waits for `kind` from `at` on (none: for nothing): a wait for something else ends
@@ -993,6 +1026,8 @@ mod tests {
             ..Progress::new(phase, text)
         };
         let mut task = step_view(1, 1, &plan.steps[0], None);
+        let sent = Progress::new(Phase::Queued, crate::plan::unstarted_text("w1"));
+        show_state(&mut task, &running("w1", sent), 1_000, none);
         let queued = Progress::new(Phase::Queued, "waiting for a free slot (1 task ahead)");
         show_state(&mut task, &running("w1", queued), 1_000, none);
         let model = attempt(1, Phase::Running, "the model is working");
@@ -1079,6 +1114,124 @@ mod tests {
         );
     }
 
+    /// A step's card keeps what the boss said when it sent the step where it runs (#1943): a
+    /// queued step moved off a member whose connection dropped, a pinned step moved to a squad
+    /// once its peer stayed away, a member skipped before its usual absence, and a step run
+    /// again with more time after its timeout cancelled it while it merged. Its peer's own
+    /// progress doesn't replace it; waiting to be sent again drops it.
+    #[test]
+    fn a_steps_card_keeps_why_the_boss_sent_it_where_it_runs() {
+        let plan = Plan::parse("build #qa:app Build it\nfix @w1:app Fix it").unwrap();
+        let none = |_: &str| None::<PeerInfo>;
+        let running = |peer: &str, phase, text: &str| StepState::Running {
+            peer: peer.into(),
+            progress: Some(Progress::new(phase, text)),
+        };
+        let placed = |task: &TaskView| task.card.placed.clone();
+
+        // Sent to w1 with nothing more to say, then queued there: nothing to keep.
+        let mut task = step_view(1, 1, &plan.steps[0], None);
+        let sent = crate::plan::unstarted_text("w1");
+        show_state(&mut task, &running("w1", Phase::Queued, &sent), 1_000, none);
+        let slot = "waiting for a free slot (1 task ahead)";
+        show_state(&mut task, &running("w1", Phase::Queued, slot), 2_000, none);
+        assert_eq!(placed(&task), None);
+        // Its connection dropped before it started: moved to w2, which works on it, and it
+        // ends there.
+        let moved = "moved here: w1: its connection dropped before the step started there";
+        show_state(&mut task, &running("w2", Phase::Queued, moved), 3_000, none);
+        let working = "the model is working";
+        show_state(
+            &mut task,
+            &running("w2", Phase::Running, working),
+            4_000,
+            none,
+        );
+        assert_eq!(placed(&task).as_deref(), Some(moved));
+        show_state(&mut task, &done("Built it"), 5_000, none);
+        assert_eq!(placed(&task).as_deref(), Some(moved));
+        assert_eq!(serde_json::to_value(&task.card).unwrap()["placed"], moved);
+
+        // Pinned to w1, which stays away: it waits, then moves to the folder's squad.
+        let mut pinned = step_view(2, 1, &plan.steps[1], None);
+        let away = StepState::WaitingForPeer {
+            progress: Progress::new(
+                Phase::PeerPaused,
+                "w1 is not connected; it moves to #any if w1 stays away for 10 minutes",
+            ),
+        };
+        show_state(&mut pinned, &away, 1_000, none);
+        assert_eq!(placed(&pinned), None);
+        let moved = "moved here: w1 stayed away for 10 minutes, so it moved to #any: w1 is not \
+                     connected";
+        show_state(
+            &mut pinned,
+            &running("w2", Phase::Running, moved),
+            2_000,
+            none,
+        );
+        show_state(
+            &mut pinned,
+            &running("w2", Phase::Running, working),
+            3_000,
+            none,
+        );
+        assert_eq!(placed(&pinned).as_deref(), Some(moved));
+
+        // A member skipped before its usual absence, with the boss's other notes.
+        let mut skipped = step_view(3, 1, &plan.steps[0], None);
+        let why = "on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the last 7 days), \
+                   which starts in 50 min, and this step should take about 1 h 10 min";
+        show_state(
+            &mut skipped,
+            &running("w2", Phase::Queued, why),
+            1_000,
+            none,
+        );
+        show_state(
+            &mut skipped,
+            &running("w2", Phase::Running, working),
+            2_000,
+            none,
+        );
+        assert_eq!(placed(&skipped).as_deref(), Some(why));
+
+        // Its timeout cancelled it while it merged: it waits, then runs again on the same
+        // peer with more time.
+        let mut resumed = step_view(4, 1, &plan.steps[1], None);
+        let sent = StepState::Running {
+            peer: "w1".into(),
+            progress: None,
+        };
+        show_state(&mut resumed, &sent, 1_000, none);
+        show_state(
+            &mut resumed,
+            &running("w1", Phase::Running, working),
+            2_000,
+            none,
+        );
+        show_state(&mut resumed, &StepState::Waiting, 3_000, none);
+        assert_eq!(placed(&resumed), None);
+        let again = "run again with timeout=4h: its timeout=2h cancelled it while it merged its \
+                     base branch";
+        show_state(
+            &mut resumed,
+            &running("w1", Phase::Running, again),
+            4_000,
+            none,
+        );
+        show_state(
+            &mut resumed,
+            &running("w1", Phase::Running, working),
+            5_000,
+            none,
+        );
+        assert_eq!(placed(&resumed).as_deref(), Some(again));
+        // Held again before it is sent: it is nowhere the boss sent it.
+        show_state(&mut resumed, &StepState::Waiting, 6_000, none);
+        assert_eq!(placed(&resumed), None);
+    }
+
     /// A pull request step's card says whether its pull request is open yet, how CI stands on
     /// its head as its agent says (or passing once its agent found it ready), and whether it
     /// merged or was closed without being merged; its waits for CI, a person, GitHub and the
@@ -1103,6 +1256,12 @@ mod tests {
         let shown = |t: &TaskView| serde_json::to_value(&t.card).unwrap()["pull"].clone();
         let mut task = step_view(2, 1, &plan.steps[1], None);
         assert_eq!(shown(&task), json!({ "state": "not_open" }));
+        // The boss sends it, with nothing more to say; then its peer opens it.
+        let sent = StepState::Running {
+            peer: "w".into(),
+            progress: None,
+        };
+        show_state(&mut task, &sent, 1_000, none);
         let opening = StepState::Running {
             peer: "w".into(),
             progress: Some(Progress::new(

@@ -1616,6 +1616,12 @@ pub struct Progress {
     /// for it there. None while it works, and from agents that don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// The step merges its base branch in or resolves the conflicts that brought (#1943): a
+    /// step's work brought up to date with the repository, or a pull request step's round
+    /// merging its base. Its `timeout=` doesn't count that time, up to as long as the timeout.
+    /// Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging: bool,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1682,11 +1688,15 @@ pub struct Progress {
 /// How much of its `timeout=` a step has used (see [`Progress::timeout`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutUse {
-    /// The awake time its task ran, and its timeout, in seconds.
+    /// The awake time that counted toward its timeout, and its timeout, in seconds.
     pub ran_secs: u64,
     pub timeout_secs: u64,
     /// What its card says: "ran 16 min of its 1 h".
     pub text: String,
+    /// It has merged its base branch in as long as its timeout, the most its timeout leaves
+    /// out (#1943): the time it merges counts from now on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging_counts: bool,
 }
 
 /// How long a check usually takes a member: the median of its last passing runs there (see

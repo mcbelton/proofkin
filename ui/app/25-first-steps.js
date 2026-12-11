@@ -568,6 +568,18 @@ function stepModelSkips(t, shown, nowMs = Date.now()) {
   return [`waiting: ${name}'s ${why(w)}; it goes to ${name} again at ${stamp(w.skipped_until_ms)}, or move it (Move to…)`];
 }
 
+/** What step task `t`'s card says of why the boss sent it where it runs or ran (`card.placed`,
+ * #1943), but for what its card says already: its progress (while that shows) or its note.
+ * Null when that leaves nothing. */
+function stepPlacedText(t) {
+  const placed = t.card?.placed;
+  if (!placed) return null;
+  const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
+  const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
+  const parts = placed.split("; ").filter((part) => part && !shown.some((text) => text.includes(part)));
+  return parts.length ? parts.join("; ") : null;
+}
+
 function taskNode(t, planGoing = false) {
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
@@ -646,12 +658,17 @@ function taskNode(t, planGoing = false) {
   if ((t.status === "running" || paused) && t.progress?.text) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
       progressTimeNode(t.progress)));
-    // How much of its timeout it has used, as the boss says it once its task runs (#1629).
+    // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
+    // that the time it merges its base branch in doesn't count, until it has merged as long as
+    // its timeout (#1943).
     if (t.progress.timeout?.text) {
+      const merging = !t.progress.merging ? ""
+        : t.progress.timeout.merging_counts ? "; merging its base branch now, which counts: it has merged as long as its timeout"
+        : "; merging its base branch now, which doesn't count";
       node.append(el("p", {
         class: "task-activity step-timeout",
-        title: "Only the time its task runs counts toward its timeout, not the time it waits on its peer",
-        text: `Timeout: ${t.progress.timeout.text}`,
+        title: "Only the time its task runs counts toward its timeout, not the time it waits on its peer, nor the time it merges its base branch in, up to as long as its timeout",
+        text: `Timeout: ${t.progress.timeout.text}${merging}`,
       }));
     }
     // What the model is doing, only while one works: while the step waits, since when.
@@ -660,6 +677,13 @@ function taskNode(t, planGoing = false) {
     } else if (t.progress.activity) {
       node.append(...taskActivityNode(t.progress.activity));
     }
+  }
+  // Why the boss sent it where it runs or ran (#1943), once its peer's progress says other
+  // things: why it moved there, the members it skipped and why, or that it runs again with
+  // more time.
+  const placed = stepPlacedText(t);
+  if (placed) {
+    node.append(el("p", { class: "task-meta step-placed", title: "Why the boss sent it to this peer", text: placed }));
   }
   // Where a plan step waits for room, its place in line, and that it moved up a priority for
   // waiting long (#1839).
