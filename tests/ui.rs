@@ -26322,6 +26322,119 @@ async fn editing_a_skill_keeps_its_sharing_and_customize_copies_a_built_in_one()
     agent.shutdown().await;
 }
 
+/// A skill saved with front matter YAML can't read before saving refused it (#2033): its
+/// description continued at column 0, as the owner's troubleshooting guide had it.
+const UNREADABLE_SKILL: &str = "---\nname: plex\ndescription: Use it when runtime calls fail to \
+                                get or\nset values\n---\nTroubleshoot.\n";
+
+/// POST /api/skills and POST /api/agents refuse front matter YAML can't read, saying its key,
+/// its line and what to do, and save nothing (#2033). Front matter YAML reads saves, a folded
+/// description listed whole; a skill saved with front matter YAML can't read before stays
+/// listed, with what can be read of its description and the error for its row.
+#[tokio::test]
+async fn saving_a_skill_or_an_agent_refuses_front_matter_yaml_cant_read_and_the_list_flags_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let host = format!("127.0.0.1:{port}");
+    let said =
+        "description, line 4: indent a continuation line, or put the description on one line";
+    for path in ["/api/skills", "/api/agents"] {
+        let body = json!({ "name": "", "text": UNREADABLE_SKILL }).to_string();
+        let refused = request(port, "POST", path, &host, Some(&token), Some(&body)).await;
+        assert_eq!(refused.status, 400, "{path}: {}", refused.body);
+        assert_eq!(refused.json()["error"], said, "{path}");
+    }
+    for path in ["/api/skills/plex", "/api/agents/plex"] {
+        let got = request(port, "GET", path, &host, Some(&token), None).await;
+        assert_eq!(got.status, 404, "{path} saved nothing: {}", got.body);
+    }
+
+    let folded = "---\nname: folded\ndescription: >\n  Use it when runtime calls\n  fail to get \
+                  values\n---\nDo it.\n";
+    for path in ["/api/skills", "/api/agents"] {
+        let body = json!({ "name": "", "text": folded }).to_string();
+        let saved = request(port, "POST", path, &host, Some(&token), Some(&body)).await;
+        assert_eq!(saved.status, 200, "{path}: {}", saved.body);
+    }
+    std::fs::write(profile.skills().dir().join("plex.md"), UNREADABLE_SKILL).unwrap();
+    let listed = request(port, "GET", "/api/skills", &host, Some(&token), None)
+        .await
+        .json();
+    let row = |name: &str| {
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("{name} isn't listed: {listed}"))
+            .clone()
+    };
+    let plex = row("plex");
+    assert_eq!(plex["front_matter_error"], said);
+    assert_eq!(
+        plex["description"],
+        "Use it when runtime calls fail to get or set values"
+    );
+    let whole = "Use it when runtime calls fail to get values\n";
+    assert_eq!(row("folded")["description"], whole);
+    assert_eq!(row("folded").get("front_matter_error"), None);
+    let agents = listed["agents"].as_array().unwrap();
+    let folded_agent = agents.iter().find(|a| a["name"] == "folded").unwrap();
+    assert_eq!(folded_agent["description"], whole);
+    agent.shutdown().await;
+}
+
+/// Plugins & tools › Skills shows a long description whole and notes front matter YAML can't
+/// read (#2033; tests/skill_edit.test.cjs descriptions, on the page's own scripts against the
+/// owner's web UI): a 400-character description is all in its row, which wraps it and stops at
+/// 3 lines, and in its tooltip; a skill saved with front matter YAML can't read says on its row
+/// that its description can't be read in full, its tooltip says where and what to do, and it
+/// keeps its Edit; the skill and agent forms show a save's refusal and keep what was typed.
+#[tokio::test]
+async fn the_skills_list_shows_a_long_description_whole_and_notes_front_matter_yaml_cant_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    let skills = profile.skills();
+    let long: String = "Use it when runtime calls fail to get or set values. "
+        .repeat(8)
+        .chars()
+        .take(400)
+        .collect();
+    let (first, rest) = long.split_at(long[..200].rfind(' ').unwrap());
+    let text = format!(
+        "---\nname: long-one\ndescription: >-\n  {first}\n  {}\n---\nFollow the runbook.\n",
+        rest.trim_start()
+    );
+    skills.add("long-one", &text).unwrap();
+    std::fs::write(skills.dir().join("plex.md"), UNREADABLE_SKILL).unwrap();
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skill_edit.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .arg("descriptions")
+        .output()
+        .await
+        .expect("node must be installed to run the skill list tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    let listed = skills.list();
+    let long_one = listed.iter().find(|s| s.name == "long-one").unwrap();
+    assert_eq!(long_one.description, long);
+    assert!(
+        skills.text("refused").is_err(),
+        "the skill form saved nothing"
+    );
+    assert!(
+        skills.agent("refused").is_err(),
+        "the agent form saved nothing"
+    );
+    agent.shutdown().await;
+}
+
 /// Runs one part of the knowledge sharing cases (tests/knowledge_shares.test.cjs) in node, on
 /// ui/index.html and ui/app.js's own functions.
 fn knowledge_share_ui_cases(part: &str) {

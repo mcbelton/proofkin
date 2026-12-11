@@ -991,6 +991,7 @@ mod tests {
             description: "Reviews a\nchange".into(),
             source: "profile",
             plugin: None,
+            front_matter_error: None,
         }];
         let task = LlmTask::new(
             Provider::Copilot,

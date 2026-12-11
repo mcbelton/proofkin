@@ -553,9 +553,10 @@ pub(crate) async fn draft(
     })
 }
 
-/// How a new repository skill describes itself in its front matter.
+/// How a new repository skill describes itself in its front matter: in quotes, which YAML needs
+/// for its ": ".
 const DESCRIPTION: &str =
-    "How to change this repository: its layout, how to build and test it, and its conventions";
+    "\"How to change this repository: its layout, how to build and test it, and its conventions\"";
 
 /// A skill the repository keeps in `.proofkin/skills/` (see [`crate::repository_skills`]),
 /// or one it doesn't have yet, which Learn this repository drafts and proposes.
@@ -1343,9 +1344,17 @@ mod tests {
             skill_file("app-dev", &format!("\n{reviewed}\n\n")).unwrap(),
             format!("{reviewed}\n")
         );
+        let added = skill_file("app-dev", "Run `make test`.").unwrap();
         assert_eq!(
-            skill_file("app-dev", "Run `make test`.").unwrap(),
+            added,
             format!("---\nname: app-dev\ndescription: {DESCRIPTION}\n---\n\nRun `make test`.\n")
+        );
+        // Front matter YAML reads (#2033).
+        assert_eq!(crate::skills::front_matter_error(&added), None);
+        assert_eq!(
+            parse(&added).0,
+            "How to change this repository: its layout, how to build and test it, and its \
+             conventions"
         );
         for (text, error) in [
             (

@@ -14,6 +14,37 @@ Run `make lint` before you finish. Keep functions under 50 lines.
 Proofkin puts a step's skills in its prompt (`### Skill: <name>` and the text after the
 front matter), so every peer and provider works the same way.
 
+## Front matter
+
+Skill and agent files (an agent's format is in the
+[README](../README.md#agents)) start with YAML front matter between `---` lines, and
+Proofkin reads it as YAML does. `description:` may be:
+
+- one line: `description: How we write user-facing text`;
+- a plain value continued on lines indented under its key: each line break reads as a
+  space, an empty line as a line break;
+- a folded block (`description: >`, or `>-` without its last line break), whose lines join
+  with spaces, or a literal block (`description: |`), which keeps its line breaks;
+- a quoted value (`"..."` or `'...'`), which may hold `: ` and `#` and span lines; in double
+  quotes, `\` starts an escape such as `\n` or `\"`.
+
+Put a description in quotes when it starts with a character YAML gives a meaning to, such as
+`*`, `&`, `!`, `[`, `{`, `|`, `>`, `@` or `%`, or holds `: ` or ` #`: YAML reads `*Note*` as
+an alias, `&` and `!` as an anchor or a tag that aren't part of the text, and what follows
+` #` as a comment.
+
+Saving a skill or an agent (in **Plugins & tools**, with `POST /api/skills` or
+`POST /api/agents`, or with `proofkin skill add` or `proofkin agent add`) refuses front matter
+YAML can't read, saves nothing, and says where and what to do:
+
+```text
+description, line 4: indent a continuation line, or put the description on one line
+```
+
+A skill saved with such front matter before still works, with what can be read of it, and its
+row in **Plugins & tools › Skills** says its description can't be read in full; its tooltip
+says where and what to do.
+
 ## Where skills live
 
 | Where | What | Who changes it |

@@ -1,6 +1,6 @@
 ---
 name: review-leadership
-description: Prepare the leadership team (LT) review deck (Marp): bottom line up front, impact, timeline, risks and the ask
+description: "Prepare the leadership team (LT) review deck (Marp): bottom line up front, impact, timeline, risks and the ask"
 ---
 # Leadership review deck
 

@@ -1,6 +1,6 @@
 ---
 name: split-move
-description: Splitting a large file into parts as a plain move, verified by script: the same tests by name, path-only edits outside the split, and parts that concatenate byte-identical to the original
+description: "Splitting a large file into parts as a plain move, verified by script: the same tests by name, path-only edits outside the split, and parts that concatenate byte-identical to the original"
 ---
 # Split a large file as a plain move
 

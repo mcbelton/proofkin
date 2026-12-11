@@ -329,7 +329,8 @@ pub(crate) fn catalog_text(catalog: &Catalog) -> String {
     let none = |empty: bool| if empty { "none\n" } else { "" };
     let mut text = String::from("Skills (`skills`):\n");
     for (name, about) in &catalog.skills {
-        text += &format!("- {name}: {}\n", about.lines().next().unwrap_or_default());
+        // A description over several lines (a YAML block) is one item, whole.
+        text += &format!("- {name}: {}\n", crate::team::one_line(about));
     }
     text += none(catalog.skills.is_empty());
     text += "\nKnowledge topics (`memory.context`): ";
@@ -605,6 +606,20 @@ pub(crate) mod tests {
             lines.into_inner().unwrap(),
             ["copilot's model (gpt-6-sol) is writing the draft"]
         );
+    }
+
+    /// The skills a blueprint may name are one item each, with their whole description: one
+    /// written over several lines (a YAML block, #2033) on its item's line.
+    #[test]
+    fn the_catalog_lists_each_skill_as_one_item_with_its_whole_description() {
+        let mut catalog = catalog();
+        catalog.skills.insert(
+            "plex".into(),
+            "Use it when runtime calls\nfail to get or set values\n".into(),
+        );
+        let text = catalog_text(&catalog);
+        let item = "\n- plex: Use it when runtime calls fail to get or set values\n- risk-review:";
+        assert!(text.contains(item), "{text}");
     }
 
     #[tokio::test]

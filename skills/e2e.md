@@ -1,6 +1,6 @@
 ---
 name: e2e
-description: Write Playwright end-to-end UX tests of a web app from its spec and test plan: every user flow with the keyboard, both themes, axe accessibility and screenshots
+description: "Write Playwright end-to-end UX tests of a web app from its spec and test plan: every user flow with the keyboard, both themes, axe accessibility and screenshots"
 ---
 # Write end-to-end UX tests
 

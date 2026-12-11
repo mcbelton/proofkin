@@ -986,12 +986,33 @@ function renderSkillList() {
           "aria-label": `${own ? "Edit" : "Customize"} skill ${s.name}`, onclick: () => editSkill(s.name, own),
         }, own ? "Edit" : "Customize"),
         own ? el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
-      s.description ? el("div", { class: "task-meta", text: s.description }) : null)))) : null;
+      skillDescription(s))))) : null;
   box.replaceChildren(...[
     group("Yours", tools.skills.filter((s) => s.source === "profile"), true),
     group("From plugins", tools.skills.filter((s) => s.source === "plugin"), false),
     group("Built in", tools.skills.filter((s) => s.source === "built-in"), false),
   ].filter(Boolean));
+}
+
+/** The lines a skill's description shows in its row; longer, its tooltip has all of it. */
+const SKILL_DESCRIPTION_LINES = 3;
+
+/** Skill `s`'s description in its row (#2033): all of it, wrapping, stopping at
+ * SKILL_DESCRIPTION_LINES lines with the whole description in its tooltip once it may be longer
+ * (more lines, or more characters than the narrowest row fits in them). A skill saved with front
+ * matter YAML can't read says so instead of showing what can be read, and its tooltip says where
+ * and what to do. */
+function skillDescription(s) {
+  if (s.front_matter_error) {
+    return el("p", {
+      class: "note", title: s.front_matter_error, "aria-description": s.front_matter_error,
+      text: "Its description can't be read in full: YAML can't read its front matter.",
+    });
+  }
+  const text = (s.description ?? "").trim();
+  if (!text) return null;
+  const long = text.split("\n").length > SKILL_DESCRIPTION_LINES || text.length > SKILL_DESCRIPTION_LINES * 40;
+  return el("div", { class: "task-meta skill-desc", text, title: long ? text : null });
 }
 
 /** The Skills form's save button's words: Save changes while editing your own skill, Save

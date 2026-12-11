@@ -2980,6 +2980,12 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
   .merge-switch[aria-checked="true"]::before { background: Highlight radial-gradient(circle at 23px 50%, HighlightText 6px, transparent 7px); border-color: Highlight; }
 }
 .skill-group + .skill-group { margin-top: 8px; }
+/* A skill's description in its row (#2033): all of it, wrapping, at most 3 lines (its tooltip has
+   the rest); a literal block's line breaks stay. */
+.skill-desc {
+  white-space: pre-line; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
+}
 dialog .dialog-body { overflow: hidden; }
 dialog .tool-form input[type="text"], dialog .tool-form textarea, dialog .tool-form select { width: 100%; }
 dialog .tool-form .field-inline select { width: auto; }

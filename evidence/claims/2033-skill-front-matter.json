@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "SKILL-FRONT-MATTER-READ",
+      "area": "skills",
+      "claim": "Skill and agent front matter reads as YAML reads it, through one reader that parse, front_matter and the agents' reader share, so the skills list, the prompts and saving get the same values: a description on one line, a plain value continued on indented lines (folded into spaces, an empty line a line break), folded (>, >-, >+) and literal (|, with an indentation digit) blocks with their chomping, the spaces past a block's indentation on a line that has nothing else kept, and values in double or single quotes with their escapes, on one line or several; an alias (*name) reads as the value of the anchor before it (&name), its copies at most the front matter's size; a CRLF file reads as its LF one. Front matter YAML can't read gives its key, its first line at fault counted from the file's first line, and what to do (\"description, line 4: indent a continuation line, or put the description on one line\" for a continuation at column 0; \": \" in a value without quotes, a value starting with * that isn't an alias of an anchor before it alone on its line, a block's empty line before its first line with more spaces than it, a quote or a bracket left open, front matter never closed, and the rest), and reads what it can of it. Front matter YAML reads, with lists, maps, comments, anchors and aliases, keys marked with ?, keys the reader doesn't use and nesting deeper than it reads, is never refused.",
+      "tests": [
+        "lib::skills::front_matter_reads_folded_literal_continued_and_quoted_values_whole",
+        "lib::skills::front_matter_yaml_cant_read_says_its_key_line_and_fix_and_reads_what_it_can",
+        "lib::skills::front_matter_reads_an_alias_as_its_anchors_value_and_refuses_one_yaml_cant_read",
+        "lib::skills::a_block_keeps_spaces_past_its_indentation_and_refuses_an_empty_line_wider_than_its_first"
+      ]
+    },
+    {
+      "id": "SKILL-FRONT-MATTER-SAVE",
+      "area": "skills",
+      "claim": "Saving a skill or an agent (Skills::add and add_agent, so POST /api/skills, POST /api/agents, the Plugins & tools forms and proofkin skill add or agent add) refuses front matter YAML can't read with its key, line and what to do, and saves nothing. A skill saved with such front matter before stays in the skills list and the prompts with what can be read of it; GET /api/skills gives its row the error (front_matter_error); in the prompts' \"- name: description\" lists (a plan's, and the agent factory's draft) each description, a multi-line one included, is one item, whole.",
+      "tests": [
+        "lib::skills::saving_refuses_front_matter_yaml_cant_read_and_the_list_flags_a_skill_saved_with_it",
+        "lib::factory::draft::the_catalog_lists_each_skill_as_one_item_with_its_whole_description",
+        "ui::saving_a_skill_or_an_agent_refuses_front_matter_yaml_cant_read_and_the_list_flags_it"
+      ]
+    },
+    {
+      "id": "SKILL-FRONT-MATTER-LIST",
+      "area": "skills",
+      "claim": "In Plugins & tools › Skills a long description shows whole in its row: all its text is there, wrapping and stopping at 3 lines, with the whole description in its tooltip once it may be longer. A skill saved with front matter YAML can't read says on its row that its description can't be read in full instead of showing what can be read, its tooltip says where and what to do, and it keeps its Edit. The skill and agent forms show a save's refusal (the key, the line and what to do) and keep what was typed.",
+      "tests": [
+        "ui::the_skills_list_shows_a_long_description_whole_and_notes_front_matter_yaml_cant_read"
+      ]
+    }
+  ]
+}

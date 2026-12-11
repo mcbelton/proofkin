@@ -1,6 +1,6 @@
 ---
 name: perf
-description: Write load tests (k6) or benchmarks (criterion, the language's harness) for a service or library from its SLOs, then analyze what the perf check measured: what is slow, the likely causes in the code and fixes
+description: "Write load tests (k6) or benchmarks (criterion, the language's harness) for a service or library from its SLOs, then analyze what the perf check measured: what is slow, the likely causes in the code and fixes"
 ---
 # Performance tests and their analysis
 

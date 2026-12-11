@@ -1,6 +1,6 @@
 ---
 name: review-product
-description: Prepare the product (PM) review deck (Marp): user value, stories, prototype walkthrough, scope and success measures
+description: "Prepare the product (PM) review deck (Marp): user value, stories, prototype walkthrough, scope and success measures"
 ---
 # Product review deck
 

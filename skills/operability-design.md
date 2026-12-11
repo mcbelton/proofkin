@@ -1,6 +1,6 @@
 ---
 name: operability-design
-description: Plan how the feature is released, observed and fixed: rollout, rollback, SLOs, metrics, dashboards, alerts, runbooks
+description: "Plan how the feature is released, observed and fixed: rollout, rollback, SLOs, metrics, dashboards, alerts, runbooks"
 ---
 # Operations plan
 

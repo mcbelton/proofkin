@@ -149,7 +149,9 @@ pub(super) fn run_skill(command: SkillCommand) -> Result<()> {
     match command {
         SkillCommand::List { profile } => {
             for s in Profile::open(&profile.name)?.skills().list() {
-                println!("  {:<22} {:<9} {}", s.name, s.source, s.description);
+                // A description over several lines (a YAML block) on its one line.
+                let description = s.description.split_whitespace().collect::<Vec<_>>();
+                println!("  {:<22} {:<9} {}", s.name, s.source, description.join(" "));
             }
         }
         SkillCommand::Show { name, profile } => {
@@ -220,7 +222,9 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
             };
             let width = agents.iter().map(|a| from(a).len()).max().unwrap_or(0);
             for a in &agents {
-                println!("  {:<22} {:<width$} {}", a.name, from(a), a.description);
+                let description = a.description.split_whitespace().collect::<Vec<_>>();
+                let description = description.join(" ");
+                println!("  {:<22} {:<width$} {description}", a.name, from(a));
                 let uses = uses(a);
                 if !uses.is_empty() {
                     println!("  {:<22} {:<width$} {uses}", "", "");
@@ -237,8 +241,8 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
                     .map(|p| format!(" (plugin {p})"))
                     .unwrap_or_default()
             );
-            if !a.description.is_empty() {
-                println!("  {}", a.description);
+            if !a.description.trim().is_empty() {
+                println!("  {}", a.description.trim());
             }
             let uses = uses(&a);
             if !uses.is_empty() {
