@@ -193,10 +193,20 @@ async fn ui_events(port: u16, path: &str, token: &str) -> Lines<BufReader<TcpStr
 
 async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool) -> Value {
     tokio::time::timeout(wait(), async {
+        let mut name = None;
         loop {
             let line = events.next_line().await.unwrap().expect("stream closed");
+            if let Some(event) = line.strip_prefix("event: ") {
+                name = Some(event.to_owned());
+            }
             // SSE data is a JSON line; HTTP chunk lengths and keepalives are not.
             if let Some(data) = line.strip_prefix("data: ") {
+                // The private chat's messages come on the activity stream under their own
+                // event name (#2020), never as activity.
+                let named = name.take();
+                if public && named.as_deref() == Some(PRIVATE_CHAT_EVENT) {
+                    continue;
+                }
                 let event: Value = serde_json::from_str(data).unwrap();
                 if event["type"] == "keepalive" {
                     continue;
@@ -1549,6 +1559,151 @@ async fn private_select_all_is_a_fixed_group_not_a_public_broadcast() {
     let activity = alice.call("GET", "/api/state", None).await;
     assert!(!activity.body.contains("private select all"));
     assert!(!activity.body.contains("same group"));
+}
+
+/// The event name of a private chat message on the page's stream, `/api/events` (#2020).
+const PRIVATE_CHAT_EVENT: &str = "private-chat";
+
+/// The data of the next private chat message on a page's stream, `/api/events`.
+async fn next_private_on_page(events: &mut Lines<BufReader<TcpStream>>) -> Value {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            if line == format!("event: {PRIVATE_CHAT_EVENT}") {
+                let data = events.next_line().await.unwrap().expect("its data");
+                let data = data
+                    .strip_prefix("data: ")
+                    .expect("data after the event name");
+                return serde_json::from_str(data).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("a private chat message on the page's stream")
+}
+
+/// A tab needs one stream (#2020): the page's stream, `/api/events`, carries each private
+/// chat message, sent and received, as a `private-chat` event with the data the chat's own
+/// stream sends, which names the chat by its members, to a tab's session and to the link.
+#[tokio::test]
+async fn a_session_that_may_read_the_private_chat_gets_its_messages_on_the_page_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice] = chat_pages(home.path(), ["boss", "alice"], None).await;
+    connect_chat(&boss, &alice).await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    let mut page = ui_events(boss.port, "/api/events", &session).await;
+    let mut linked = boss.events("/api/events").await;
+    let mut own = ui_events(boss.port, "/api/private-chat/events", &session).await;
+    let mut members = vec![boss.id(), alice.id()];
+    members.sort();
+
+    let received = alice.private("to the boss", vec![boss.id()]).await;
+    assert_eq!(received.status, 200, "{}", received.body);
+    let on_own = next_chat_event(&mut own, false).await;
+    assert_eq!(on_own["text"], "to the boss");
+    assert_eq!(on_own["from"], alice.id());
+    assert_eq!(on_own["members"], json!(members));
+    assert_eq!(next_private_on_page(&mut page).await, on_own);
+    assert_eq!(next_private_on_page(&mut linked).await, on_own);
+
+    let sent = boss.private("from the boss", vec![alice.id()]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    let item = sent.json()["item"].clone();
+    assert_eq!(item["members"], json!(members));
+    assert_eq!(next_chat_event(&mut own, false).await, item);
+    assert_eq!(next_private_on_page(&mut page).await, item);
+    assert_eq!(next_private_on_page(&mut linked).await, item);
+    boss.agent.shutdown().await;
+    alice.agent.shutdown().await;
+}
+
+/// The private chat's messages go only to the streams of a session that may read the chat
+/// (#2020): another agent's page, a session signed out while its stream is open, and an
+/// integration's token get none of them on `/api/events`.
+#[tokio::test]
+async fn a_session_that_may_not_read_the_private_chat_gets_none_of_it_on_the_page_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice, observer] =
+        chat_pages(home.path(), ["boss", "alice", "observer"], None).await;
+    connect_chat(&boss, &alice).await;
+    connect_chat(&boss, &observer).await;
+    let marker = "boss only private marker";
+    let mut boss_page = boss.events("/api/events").await;
+    let mut observer_page = observer.events("/api/events").await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    let mut signed_out = ui_events(boss.port, "/api/events", &session).await;
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    assert_eq!(ui::sign_out_sessions(&profile).unwrap(), 1);
+    let integration = boss.call("POST", "/api/connect", None).await;
+    assert_eq!(integration.status, 200);
+    let integration = integration.json()["token"].as_str().unwrap().to_owned();
+
+    let sent = alice.private(marker, vec![boss.id()]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(next_private_on_page(&mut boss_page).await["text"], marker);
+
+    let denied = tokio::time::timeout(
+        wait(),
+        request(
+            boss.port,
+            "GET",
+            "/api/events",
+            &boss.host,
+            Some(&integration),
+            None,
+        ),
+    )
+    .await
+    .expect("an integration's stream closes at once");
+    assert_eq!(denied.status, 401);
+    assert!(!denied.body.contains(marker), "{}", denied.body);
+
+    let signed_out = tokio::time::timeout(wait(), async {
+        let mut lines = Vec::new();
+        while let Some(line) = signed_out.next_line().await.unwrap() {
+            lines.push(line);
+        }
+        lines
+    })
+    .await
+    .expect("a signed-out session's stream ends");
+    assert!(
+        !signed_out
+            .iter()
+            .any(|line| line.contains(marker) || line.contains(PRIVATE_CHAT_EVENT)),
+        "{signed_out:?}"
+    );
+
+    let public = boss
+        .call(
+            "POST",
+            "/api/chat",
+            Some(json!({ "text": "public marker" })),
+        )
+        .await;
+    assert_eq!(public.status, 200, "{}", public.body);
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = observer_page
+                .next_line()
+                .await
+                .unwrap()
+                .expect("stream closed");
+            assert!(
+                !line.contains(marker) && !line.contains(PRIVATE_CHAT_EVENT),
+                "{line}"
+            );
+            if line.contains("public marker") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the other agent's page reached the public marker");
+    assert!(!observer.history().await.to_string().contains(marker));
+    for page in [&boss, &alice, &observer] {
+        page.agent.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -19381,10 +19536,43 @@ fn the_github_sign_in_page_shows_the_code_where_to_enter_it_and_why() {
 
 #[test]
 fn the_page_says_when_it_cant_reach_the_agent() {
+    api_errors_case("unreachable");
+}
+
+/// A request that hasn't answered within its limit (15 s; 10 minutes for requests known to do
+/// slow work; none for checks tried once) is cancelled, so the browser never sends it later,
+/// and says the browser is waiting for a free connection to Proofkin (#2020); a download
+/// button that reads the answer itself has the same limit and comes back. One that fails
+/// sooner says its own error, an answer clears its limit, and the page's own cancel stays a
+/// cancel (tests/api_errors.test.cjs).
+#[test]
+fn a_request_held_back_past_its_limit_is_cancelled_and_says_the_browser_waits_for_a_connection() {
+    api_errors_case("held-back");
+}
+
+/// The page's own reads through api(), such as /api/state and /api/ops, have no limit: a busy
+/// agent may take longer than 15 s to answer them, and the page waits for the answer and loads
+/// its state, never saying the browser waits for a connection (#2020;
+/// tests/api_errors.test.cjs).
+#[test]
+fn a_slow_answer_to_the_pages_own_read_still_loads_its_state() {
+    api_errors_case("slow-state");
+}
+
+/// Resuming a run waits up to 10 s for peers to reconnect, then checks the plan, so it has the
+/// limit of requests known to be slow: its button stays busy (Resuming…) past 15 s until the
+/// agent answers, then shows the run it resumed in (#2020; tests/api_errors.test.cjs).
+#[test]
+fn a_resume_past_15_s_keeps_its_button_busy_until_the_agent_answers() {
+    api_errors_case("slow-resume");
+}
+
+fn api_errors_case(case: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = std::process::Command::new("node")
         .arg(root.join("tests").join("api_errors.test.cjs"))
         .arg(root.join("ui").join("app.js"))
+        .arg(case)
         .output()
         .expect("node must be installed to run the web UI request tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -19448,12 +19636,22 @@ fn refreshing_while_live_updates_are_delayed_pauses_while_the_tab_is_hidden() {
     stream_delay_case("hidden");
 }
 
-/// When the agent ends a stream (its `reopen` event), the page opens the stream and the
-/// private chat's again at once and reloads them, so a change made while the stream was
-/// closed shows (tests/stream_delay.test.cjs).
+/// When the agent ends a stream (its `reopen` event), the page opens the stream again at once
+/// and reloads the state and the private chat, whose messages come on that stream, so a change
+/// made while the stream was closed shows (tests/stream_delay.test.cjs).
 #[test]
 fn the_page_reopens_a_stream_the_agent_ended_and_reloads_the_state() {
     stream_delay_case("reopen");
+}
+
+/// A tab holds one stream, /api/events, which brings the private chat's messages too, and a
+/// hidden tab holds none (#2020): it closes its stream as it is hidden and opens none while
+/// hidden; shown again, it opens it, and the stream's open reads again the state, the skills,
+/// the private chat (from scratch) and the conversation shown, as a reconnect after an error
+/// does. A tab opened hidden opens its stream once shown (tests/stream_delay.test.cjs).
+#[test]
+fn a_hidden_tab_closes_its_stream_and_shown_again_reads_what_it_shows() {
+    stream_delay_case("hidden-tab");
 }
 
 fn stream_delay_case(case: &str) {
@@ -19705,8 +19903,8 @@ async fn a_signed_out_tab_shows_the_banner_and_stops_its_requests() {
     // Each way out asks first, and stops once the session has ended.
     let guard = regex::Regex::new(r"if \(authLost\) (throw|return)\b").unwrap();
     for (head, out) in [
-        ("async function api(path, options = {}) {", "fetch("),
-        ("async function downloadRun(id, button) {", "fetch("),
+        ("async function api(path, options = {}) {", "limitedFetch("),
+        ("async function downloadRun(id, button) {", "limitedFetch("),
         ("function pollGhFlow() {", "setTimeout("),
         ("function connectEvents() {", "new EventSource("),
     ] {

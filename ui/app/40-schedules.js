@@ -679,7 +679,7 @@ async function downloadE2eFile(runId, file, button) {
   button.disabled = true;
   try {
     if (authLost) throw new Error(SESSION_ENDED);
-    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/e2e/${encodeURIComponent(file.sha256)}`,
+    const res = await limitedFetch(`/api/runs/${encodeURIComponent(runId)}/e2e/${encodeURIComponent(file.sha256)}`,
       { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) {
       showAuthError();
@@ -706,7 +706,7 @@ async function downloadRun(id, button) {
   button.disabled = true;
   try {
     if (authLost) throw new Error(SESSION_ENDED);
-    const res = await fetch(`/api/runs/${encodeURIComponent(id)}/file`, { headers: { Authorization: `Bearer ${token}` } });
+    const res = await limitedFetch(`/api/runs/${encodeURIComponent(id)}/file`, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) {
       showAuthError();
       throw new Error(SESSION_ENDED);

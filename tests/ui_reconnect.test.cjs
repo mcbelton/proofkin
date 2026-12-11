@@ -61,8 +61,8 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     renderMe: () => seen.renders++,
     renderPlanDraftModels: noop, renderPeers: noop, renderFeed: noop, renderTasks: noop,
     // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
-    // tests/chat_workiq.test.cjs) aren't on this page.
-    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
+    // tests/chat_workiq.test.cjs), the private chat and the skills aren't on this page.
+    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,

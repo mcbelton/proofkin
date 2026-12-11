@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "UI-ONE-STREAM-PER-TAB-2020",
+      "area": "web ui",
+      "claim": "Several tabs of the web UI no longer use up the browser's 6 HTTP/1.1 connections to the agent, which left new requests waiting forever (issue #2020). A tab holds at most one live stream: /api/events, which brings the private chat's messages (private-chat) and its catch-up (private-chat-refresh); the page opens no stream of the private chat's own. A hidden tab holds none (Page Visibility): it closes its stream as it is hidden and opens none while hidden; shown again it opens it, and each open of the stream (the first, one after the tab was hidden, a reconnect after an error, a reopen at the stream's lifetime) reads again the state, the skills, the private chat's messages and the conversation shown, so the tab shows what changed meanwhile. A tab opened hidden opens its stream once shown. A request through the page's api() that changes something (any but a GET: the page's own reads have no limit), or a download button or the GitHub sign-in button that reads the agent's answer itself, that hasn't answered within its limit is cancelled, so the browser never sends it later, its button comes back, and the page says \"The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.\"; a request that fails sooner says its own error. The limit is 15 s, 10 minutes for requests known to do slow work (a model drafts, checks or answers; the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer; resuming a run, which waits for peers to reconnect and checks the plan; uploads with images), and none for checks tried once. In a real browser, five tabs in one browser context save a skill's sharing in every tab, with one tab shown and four hidden (whichever is shown) and with all five shown, each holding one stream at most; a hidden tab's stream closes and, shown again, the tab shows a message sent in its open private chat and a skill added while it was hidden; and a save the agent never answers gives back Save sharing with the message once the page's clock passes 15 s.",
+      "tests": [
+        "ui::a_hidden_tab_closes_its_stream_and_shown_again_reads_what_it_shows",
+        "ui::a_request_held_back_past_its_limit_is_cancelled_and_says_the_browser_waits_for_a_connection",
+        "ui::the_page_reopens_a_stream_the_agent_ended_and_reloads_the_state",
+        "ui::a_stream_that_never_opens_still_loads_the_state_and_refreshes_until_one_opens"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/streams.spec.mjs connections to the agent*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

@@ -23,7 +23,8 @@ function page(token, answer) {
     toast: (text, kind) => seen.toasts.push({ text, kind }),
     $: (selector) => ({ replaceChildren: (...nodes) => { if (selector === "#feed") seen.feed = nodes; } }),
     el: (tag, attrs, ...children) => ({ tag, text: attrs?.text, children }),
-    connectEvents: () => seen.connected++, connectPrivateChat() {},
+    connectEvents: () => seen.connected++,
+    document: { visibilityState: "visible", addEventListener() {} },
     loadState: async () => { seen.stateLoads++; },
   });
   vm.runInContext([

@@ -72,7 +72,8 @@ const eol = String.fromCharCode(10);
 
   // Every part's functions are strict, as under the first part's "use strict" on the page; a
   // stack names the part's file and the function's line there.
-  const bare = loadApp({});
+  // Its timers never fire: every function is called with nothing, and none may run on after.
+  const bare = loadApp({ setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {} });
   for (const part of parts) {
     const own = [...functions.keys()].filter((name) => part.source.includes(functions.get(name)));
     assert.ok(own.length > 0, `${part.name} declares functions`);

@@ -30,6 +30,8 @@ export default defineConfig({
   },
   projects: [
     { name: "self-test", testMatch: /self-test\.spec\.mjs/ },
+    // The page's connections to the agent (#2020): its live stream, hidden tabs, held requests.
+    { name: "streams", testMatch: /streams\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
   ],

@@ -1,8 +1,9 @@
 // Live updates a relay holds back (#1080): the page loads its state without waiting for the
 // stream, says "Live updates delayed" when the stream hasn't opened within 5 s or goes silent,
 // refreshes the state every 10 s while the tab is shown, keeps trying the stream, and opens a
-// stream the agent ended again at once. Runs ui/app.js's live updates, startSession and
-// connectPrivateChat with a fake clock and fake EventSource.
+// stream the agent ended again at once. The private chat's messages come on that one stream
+// (#2020), and a hidden tab closes it: shown again, it opens it and reads again what it shows.
+// Runs ui/app.js's live updates and startSession with a fake clock and fake EventSource.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, slice } = require("./app-loader.cjs");
@@ -43,16 +44,16 @@ function fakeClock() {
   };
 }
 
-function page() {
+function page({ hidden = false } = {}) {
   const clock = fakeClock();
   const sources = [];
-  const seen = { state: 0, chat: 0, toasts: [], feed: [] };
+  const seen = { state: 0, chat: 0, skills: 0, chatShown: 0, remembered: [], toasts: [], feed: [] };
   const agent = { feed: ["first"] };
   const label = { textContent: "Connecting…" };
   const pill = { dataset: {}, title: "", querySelector: (sel) => { assert.equal(sel, ".label"); return label; } };
   const visibility = [];
   const document = {
-    visibilityState: "visible",
+    visibilityState: hidden ? "hidden" : "visible",
     addEventListener(type, listener) { assert.equal(type, "visibilitychange"); visibility.push(listener); },
     activeElement: null,
     querySelectorAll: () => [],
@@ -74,13 +75,14 @@ function page() {
     addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); }
     close() { this.readyState = EventSource.CLOSED; }
     open() { this.readyState = EventSource.OPEN; this.onopen(); }
-    emit(type) { for (const listener of this.listeners[type] ?? []) listener({ data: "{}" }); }
+    emit(type, data = "{}") { for (const listener of this.listeners[type] ?? []) listener({ data }); }
   }
   const noop = () => {};
+  const chat = { history: new Map([[1, { id: 1 }]]), drafts: new Map(), active: "all" };
   const context = Object.assign(loadApp({}), {
     ...clock, document, EventSource,
     signIn: Promise.resolve(null), authLost: false, token: "tab-session",
-    state: {}, chat: { history: new Map(), drafts: new Map(), active: "all" },
+    state: {}, chat,
     $: (sel) => nodes[sel],
     api: async (route, options) => {
       if (route === "/api/private-chat") {
@@ -102,7 +104,9 @@ function page() {
       label.textContent = "Online";
     },
     renderFeed: () => { seen.feed = context.state.feed; },
-    rememberPrivate: noop, renderPlanDraftModels: noop, renderPeers: noop, renderTasks: noop,
+    rememberPrivate: (items, live = false) => seen.remembered.push({ items, live }),
+    chatReloadPrivate: () => seen.chatShown++,
+    renderPlanDraftModels: noop, renderPeers: noop, renderTasks: noop,
     // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
     // tests/chat_workiq.test.cjs) aren't on this page.
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
@@ -111,7 +115,7 @@ function page() {
     loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop, loadPlaybooks: async () => {},
-    loadSkills: async () => {}, loadGithub: async () => {}, loadWorkiq: async () => {},
+    loadSkills: async () => { seen.skills++; }, loadGithub: async () => {}, loadWorkiq: async () => {},
     loadTracker: async () => {},
   });
   vm.runInContext([
@@ -120,14 +124,14 @@ function page() {
   ].join(eol), context);
   const { startSession } = context;
   const streams = () => sources.filter((s) => s.url.startsWith("/api/events?"));
-  const chats = () => sources.filter((s) => s.url.startsWith("/api/private-chat/events?"));
+  const open = () => sources.filter((s) => s.readyState !== EventSource.CLOSED);
   const visible = async (shown) => {
     document.visibilityState = shown ? "visible" : "hidden";
     for (const listener of visibility) listener();
     await settle();
   };
   return {
-    clock, seen, agent, pill, label, streams, chats, visible,
+    clock, seen, agent, chat, pill, label, sources, streams, open, visible,
     start: async () => { await startSession(); await settle(); },
   };
 }
@@ -148,7 +152,8 @@ async function neverOpens() {
   assert.equal(tab.seen.state, 2, "the state is read again as soon as updates are delayed");
   assert.equal(tab.streams().length, 2, "a new stream is tried in the background");
   assert.equal(tab.streams()[0].readyState, 2, "the stream held back is closed");
-  assert.equal(tab.chats().length, 2, "so is the private chat's, which never opened either");
+  assert.equal(tab.open().length, 1, "the tab holds one stream, the private chat's messages on it too");
+  assert.equal(tab.seen.chat, 1, "the private chat is read again with the state");
   assert.equal(tab.seen.toasts.length, 0);
 
   // A change on the agent shows with the next refresh, every 10 s, and the pill stays delayed.
@@ -210,21 +215,17 @@ async function reopen() {
   const tab = page();
   await tab.start();
   tab.streams()[0].open();
-  tab.chats()[0].open();
   await tab.clock.advance(0);
   assert.equal(tab.seen.state, 2);
   assert.equal(tab.seen.chat, 1);
 
-  // The agent ends both streams once their lifetime is up; a change is made meanwhile.
+  // The agent ends the stream once its lifetime is up; a change is made meanwhile.
   tab.agent.feed.push("made while the stream was closed");
   tab.streams()[0].emit("reopen");
-  tab.chats()[0].emit("reopen");
   assert.equal(tab.streams()[0].readyState, 2);
   assert.equal(tab.streams().length, 2, "the page opens the stream again at once");
-  assert.equal(tab.chats()[0].readyState, 2);
-  assert.equal(tab.chats().length, 2, "and the private chat's");
+  assert.equal(tab.sources.length, 2, "and no stream of the private chat's own");
   tab.streams()[1].open();
-  tab.chats()[1].open();
   await tab.clock.advance(0);
   assert.equal(tab.seen.state, 3, "the reopened stream reloads the state");
   assert.equal(tab.seen.chat, 2, "and the private chat catches up");
@@ -237,7 +238,69 @@ async function reopen() {
   assert.equal(tab.streams().length, 2);
 }
 
-const run = { "never-opens": neverOpens, hidden, reopen }[process.argv[3]];
+/** A hidden tab holds no stream (#2020): it closes it as it is hidden, opens no other while
+ * hidden, and shown again opens one, whose open reads again the state, the skills, the private
+ * chat (its history from scratch, as the agent may have restarted) and the conversation shown.
+ * A reconnect after an error catches up the same way. The private chat's messages come on the
+ * page's stream, and its refresh reads its history again. A tab opened hidden opens its stream
+ * once it is shown. */
+async function hiddenTab() {
+  const tab = page();
+  await tab.start();
+  tab.streams()[0].open();
+  await tab.clock.advance(0);
+  assert.deepEqual([tab.seen.state, tab.seen.chat, tab.seen.chatShown], [2, 1, 1]);
+  const skills = tab.seen.skills;
+
+  tab.streams()[0].emit("private-chat", JSON.stringify({ id: 7, text: "lunch?" }));
+  assert.equal(JSON.stringify(tab.seen.remembered.at(-1)), JSON.stringify({ items: [{ id: 7, text: "lunch?" }], live: true }),
+    "a private chat message on the page's stream shows as it comes");
+  tab.streams()[0].emit("private-chat-refresh", "history");
+  await tab.clock.advance(0);
+  assert.equal(tab.seen.chat, 2, "a page too slow to keep up reads the private chat again");
+  assert.equal(tab.seen.chatShown, 2);
+
+  await tab.visible(false);
+  assert.equal(tab.streams()[0].readyState, 2, "hidden, the tab closes its stream");
+  assert.equal(tab.open().length, 0);
+  await tab.clock.advance(120000);
+  assert.equal(tab.sources.length, 1, "and opens none while hidden, not even when its watches would");
+  assert.equal(tab.label.textContent, "Online", "a hidden tab's stream isn't delayed: it is closed");
+  assert.equal(tab.seen.state, 2);
+
+  // Changed while hidden; shown again, the tab opens its stream, which reads it all again.
+  tab.agent.feed.push("made while the tab was hidden");
+  tab.chat.history.set(2, { id: 2 });
+  await tab.visible(true);
+  assert.equal(tab.streams().length, 2, "shown again, the tab opens its stream");
+  assert.equal(tab.open().length, 1);
+  tab.streams()[1].open();
+  await tab.clock.advance(0);
+  assert.equal(tab.seen.state, 3);
+  assert.deepEqual(tab.seen.feed, ["first", "made while the tab was hidden"]);
+  assert.equal(tab.seen.chat, 3, "the private chat's messages are read again");
+  assert.equal(tab.chat.history.size, 0, "from scratch: an agent's restart starts its message IDs over");
+  assert.equal(tab.seen.chatShown, 3, "and the conversation shown");
+  assert.equal(tab.seen.skills, skills + 1, "and the skills, whose events a hidden tab misses");
+  await tab.visible(true);
+  assert.equal(tab.streams().length, 2, "a shown tab with its stream opens no other");
+
+  // The browser reconnects after an error: the open catches up the same way.
+  tab.streams()[1].onerror();
+  tab.streams()[1].open();
+  await tab.clock.advance(0);
+  assert.deepEqual([tab.seen.state, tab.seen.chat], [4, 4]);
+  assert.equal(tab.seen.toasts.length, 0);
+
+  const later = page({ hidden: true });
+  await later.start();
+  assert.equal(later.seen.state, 1, "a tab opened hidden loads its state");
+  assert.equal(later.sources.length, 0, "but opens no stream while hidden");
+  await later.visible(true);
+  assert.equal(later.streams().length, 1, "and opens it once shown");
+}
+
+const run = { "never-opens": neverOpens, hidden, reopen, "hidden-tab": hiddenTab }[process.argv[3]];
 assert(run, `unknown case ${process.argv[3]}`);
 run().then(
   () => console.log(`ok: ${process.argv[3]}`),

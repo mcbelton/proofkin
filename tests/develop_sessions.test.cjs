@@ -331,7 +331,8 @@ async function deleteCases() {
   assert.equal(D.developState.open, null);
   assert.equal($("#develop-new").getAttribute("aria-current"), "true");
   assert.equal($("#develop-feed").querySelector("h2").textContent, "A new lead session");
-  assert.deepEqual(timers.map((t) => t.ms), [600000]);
+  // The Undo's timer (each request's limit ends with its answer).
+  assert.deepEqual(timers.filter((t) => !t.cleared).map((t) => t.ms), [600000]);
   routes = {
     "POST /api/develop/sessions/s1/undelete": () => ({
       status: 404, body: { error: "this session can't be brought back: a deleted session can be for 10 minutes" },

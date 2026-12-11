@@ -1,7 +1,7 @@
 // ---------- chat conversations ----------
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
-  source: null, ask: null, lookup: null, lookupTexts: new Map(),
+  ask: null, lookup: null, lookupTexts: new Map(),
   m365: { account: null, agents: [] },
   // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
   // (`conversation`, with its messages), or a new one (both null); and its turns as drawn.
@@ -884,24 +884,14 @@ function rememberPrivate(items, live = false) {
   renderPrivateFeed();
 }
 
-function connectPrivateChat() {
+/** Reads the private chat's messages again (its live ones come on the page's stream, #2020), and
+ * the conversation shown. `fresh`: as the stream opens, when the agent may have restarted,
+ * which keeps neither the history nor its message IDs. */
+function catchUpPrivateChat(fresh = false) {
   if (authLost) return;
-  const source = new EventSource(`${PRIVATE_CHAT}/events?token=${encodeURIComponent(token)}`);
-  chat.source = source;
-  const catchUp = () => api(PRIVATE_CHAT).then(rememberPrivate).catch((err) => toast(err.message, "error"));
-  source.onopen = () => {
-    // Private history and its message IDs are not kept across agent starts.
-    chat.history.clear();
-    catchUp();
-  };
-  source.addEventListener("refresh", catchUp);
-  // The agent ends each stream after a while: open a new one at once, which catches up.
-  source.addEventListener("reopen", () => {
-    if (chat.source !== source) return;
-    source.close();
-    connectPrivateChat();
-  });
-  source.onmessage = (update) => rememberPrivate([JSON.parse(update.data)], true);
+  if (fresh) chat.history.clear();
+  api(PRIVATE_CHAT).then(rememberPrivate).catch((err) => toast(err.message, "error"));
+  chatReloadPrivate();
 }
 
 

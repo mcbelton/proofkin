@@ -73,8 +73,8 @@ function earlyPage() {
     syncEditorModels: noop, renderMe: noop, renderPlanDraftModels: noop, renderFeed: noop,
     renderTasks: () => seen.taskRenders.push(Array.from(state.tasks, (t) => `${t.id}:${t.status}`)),
     // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
-    // tests/chat_workiq.test.cjs) aren't on this page.
-    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
+    // tests/chat_workiq.test.cjs), the private chat and the skills aren't on this page.
+    syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
     renderApprovals: noop, renderSquads: noop, renderWorkers: noop,
     redrawChats: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
