@@ -28,6 +28,10 @@ pub struct Problem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     pub error: bool,
+    /// A note for the reader, below the warnings, that asks nothing of the plan (#2034): the
+    /// web UI shows it as an info line, collapsed until opened.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub info: bool,
     pub message: String,
     /// Changes to the plan that resolve it, which the web UI offers as buttons.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -625,6 +629,7 @@ pub fn preflight(
             claim: None,
             code: Some("todo-task"),
             error: true,
+            info: false,
             message: format!("the task is still \"{TODO_TASK}\": say what the step should do"),
             fixes: Vec::new(),
         })
@@ -635,6 +640,7 @@ pub fn preflight(
             claim: None,
             code: None,
             error,
+            info: false,
             message,
             fixes: Vec::new(),
         })
@@ -1070,6 +1076,7 @@ pub fn preflight(
                     claim: Some(claim.id.clone()),
                     code: Some(code),
                     error: false,
+                    info: false,
                     message,
                     fixes,
                 })
@@ -1211,6 +1218,7 @@ fn machine_budget_warnings(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore)
             claim: None,
             code: None,
             error: false,
+            info: false,
             message: format!(
                 "steps {} can run at once on one machine ({}), more than its task budget of {budget}: the others wait there for a free slot",
                 ids.join(", "),

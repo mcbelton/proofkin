@@ -1734,10 +1734,16 @@ async function developCheckNode(id, plan, box) {
     } else if (!checked.problems?.length) {
       box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }));
     } else {
+      // Info notes ask nothing of the plan (#2034): info lines after the problems.
+      const notes = checked.problems.filter((p) => p.info);
+      const problems = checked.problems.filter((p) => !p.info);
       box.replaceChildren(
-        el("p", { class: checked.ok ? "warn" : "bad", text: checked.ok ? "Its check found warnings:" : "Its check found errors: it can't run as it is." }),
-        el("ul", {}, ...checked.problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
-          el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message))));
+        problems.length
+          ? el("p", { class: checked.ok ? "warn" : "bad", text: checked.ok ? "Its check found warnings:" : "Its check found errors: it can't run as it is." })
+          : el("p", { class: "ok", text: "✓ Its check found no problems." }),
+        el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
+          el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message)),
+        ...notes.map(planCheckInfo)));
     }
   };
   const known = developState.checks.get(id);

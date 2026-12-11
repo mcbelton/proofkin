@@ -110,6 +110,7 @@ impl Updated {
                 claim: None,
                 code: Some(CODE),
                 error: false,
+                info: false,
                 message: kept.text(now),
                 fixes: Vec::new(),
             })

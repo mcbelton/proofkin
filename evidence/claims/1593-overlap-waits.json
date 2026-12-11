@@ -3,7 +3,7 @@
     {
       "id": "PLAN-OVERLAP-SHARED-DOCS-1593",
       "area": "plans",
-      "claim": "With wait: overlapping, an overlap only in a repository's shared docs adds no wait: line to a drafted plan: README.md and CHANGELOG.md, or the files a shared: line in its plan conventions names as CODEOWNERS patterns (shared: README.md, docs/** makes docs/guide.md shared and CHANGELOG.md not; shared: [] names none; a pattern with a space is refused). The plan check still shows such an overlap, as a note without a fix to wait for it. An overlap in other files with a plan that has started still adds wait: plan N, as before, even with a shared doc beside them.",
+      "claim": "With wait: overlapping, an overlap only in a repository's shared docs adds no wait: line to a drafted plan: README.md and CHANGELOG.md, or the files a shared: line in its plan conventions names as CODEOWNERS patterns (shared: README.md, docs/** makes docs/guide.md shared and CHANGELOG.md not; shared: [] names none; a pattern with a space is refused). The plan check still shows such overlaps, folded into one info note at its end without a fix to wait for them. An overlap in other files with a plan that has started still adds wait: plan N, as before, even with a shared doc beside them.",
       "tests": [
         "lib::plan::conventions::a_plan_overlapping_a_running_plan_only_in_readme_gets_no_wait_and_the_check_notes_it",
         "lib::plan::conventions::a_shared_line_names_the_docs_whose_overlaps_hold_no_plan",

@@ -1428,7 +1428,7 @@ mod tests {
                 { "wait": "#1400", "state": "met", "text": "#1400 is done", "open": false },
             ])
         );
-        assert!(pauses.wait_for(Wait::Plan(700)));
+        assert!(pauses.wait_for(Wait::Plan(700), Vec::new()));
         pauses.saw(vec![(Wait::Plan(700), crate::plan::waits::Status::Met)]);
         assert!(pauses.stop_waiting());
         let now = pauses.now();

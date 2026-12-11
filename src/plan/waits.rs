@@ -112,6 +112,10 @@ pub struct WaitOn {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// The files that make the plan wait, which it and what it waits for both change, where
+    /// they were known as the wait was added (#2034): its text names them while it waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl WaitOn {
@@ -122,6 +126,7 @@ impl WaitOn {
             wait,
             text,
             blocked: false,
+            files: Vec::new(),
         }
     }
 }
@@ -135,6 +140,20 @@ pub enum Status {
     Blocked(String),
     /// Done: the plan stops waiting for it.
     Met,
+}
+
+impl Status {
+    /// While the plan waits, what it says naming `files`, those that make it wait (#2034):
+    /// "Waiting for plan 7 (Parser) to finish and merge its pull requests: both change
+    /// src/plan.rs".
+    pub fn naming(self, files: &[String]) -> Self {
+        match self {
+            Self::Waiting(text) if !files.is_empty() => {
+                Self::Waiting(format!("{text}: both change {}", files.join(", ")))
+            }
+            other => other,
+        }
+    }
 }
 
 /// Checks `wait:` lines: a bare `#N` needs the plans' tracker repository `repo`, a named
@@ -693,6 +712,7 @@ impl PlanFiles {
             self.files.insert(file.clone());
             self.named.insert(file);
         }
+        self.fold_bare_names();
     }
 
     /// Adds files a commit or a pull request's diff changes.
@@ -700,6 +720,34 @@ impl PlanFiles {
         for file in files {
             self.files.insert(file.clone());
             self.sure.insert(file.clone());
+        }
+        self.fold_bare_names();
+    }
+
+    /// Counts a bare file name a step's text names (`70-live.js`) once, as the path of the
+    /// plan's it is the last part of (`ui/app/70-live.js`), as named (#2034). A file a commit
+    /// or a diff changes is a path from the repository's top, `README.md` too, and stays.
+    fn fold_bare_names(&mut self) {
+        let bare: Vec<String> = self
+            .named
+            .iter()
+            .filter(|file| !file.contains('/') && !self.sure.contains(*file))
+            .cloned()
+            .collect();
+        for name in bare {
+            let end = format!("/{name}");
+            let paths: Vec<String> = self
+                .files
+                .iter()
+                .filter(|file| file.ends_with(&end))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            self.files.remove(&name);
+            self.named.remove(&name);
+            self.named.extend(paths);
         }
     }
 
@@ -775,8 +823,36 @@ pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
 
 /// Whether two file paths name the same file: the same path, or a bare name and a path that
 /// ends with it.
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+/// "This plan changes ui/app.js, src/plan.rs": the start of an overlap's warning.
+fn changes(files: &[String]) -> String {
+    format!("This plan changes {}", files.join(", "))
+}
+
+/// "a", "a and b", "a, b and c".
+pub(super) fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The files `mine` and running plan `theirs` both change, as an overlap with it names them
+/// (#2034).
+pub fn both_change(mine: &PlanFiles, theirs: &Running) -> Vec<String> {
+    let theirs = Running {
+        pulls: Vec::new(),
+        ..theirs.clone()
+    };
+    overlaps(mine, &[], std::slice::from_ref(&theirs), &[], false)
+        .into_iter()
+        .next()
+        .map(|overlap| overlap.files)
+        .unwrap_or_default()
 }
 
 /// A pull request open in a repository, and the files it changes.
@@ -881,6 +957,7 @@ impl Overlap {
             claim: None,
             code: Some("plan_overlap"),
             error: false,
+            info: false,
             message: self.message.clone(),
             fixes,
         }
@@ -891,6 +968,21 @@ impl Overlap {
         self.pulls
             .iter()
             .map(|number| Wait::Issue(NamedIssue::Local(*number)))
+    }
+
+    /// Its warning naming `files`, those of [`Self::files`] that make a plan wait, then
+    /// `too`, the shared docs it changes besides, which make none (#2034): "This plan changes
+    /// ui/app.js (README.md too, which makes no wait), like plan 7 (Parser)".
+    pub fn naming(&self, files: &[String], too: &[String]) -> String {
+        let Some(like) = self.message.strip_prefix(&changes(&self.files)) else {
+            return self.message.clone();
+        };
+        let apart = match too {
+            [] => String::new(),
+            [one] => format!(" ({one} too, which makes no wait)"),
+            many => format!(" ({} too, which make no wait)", listed(many)),
+        };
+        format!("{}{apart}{like}", changes(files))
     }
 
     /// The `wait:` lines that settle it waiting least: one for each of [`Self::pulls`], else
@@ -962,7 +1054,6 @@ pub fn overlaps(
     // Whether the plan waits for pull request `number`: it can wait only for those of the
     // plans' tracker repository.
     let waits_for = |number: u64| pulls_waitable && waits.iter().any(|w| w.is_issue(number));
-    let changes = |files: &[String]| format!("This plan changes {}", files.join(", "));
     let mut found = Vec::new();
     let mut theirs: BTreeSet<u64> = BTreeSet::new();
     for plan in running {

@@ -1685,6 +1685,10 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-problems li { overflow-wrap: anywhere; }
 .plan-problems .fixes { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
 .plan-problems .fixes .btn { color: var(--text); }
+/* An info note (#2034): a line in the text's color, collapsed to what it says until opened. */
+.plan-problems li.info { list-style: none; }
+.plan-problems .info summary { cursor: pointer; }
+.plan-problems .info p { margin: 4px 0 0; font-weight: 400; }
 /* A plan's colors (ui/plan-colors.js): the text box stays the browser's own, its text turned
    transparent only once the layer behind it shows the same text, colored part by part, in
    the same place, font, padding and wrapping. Colors are the theme's (WCAG AA on --surface in

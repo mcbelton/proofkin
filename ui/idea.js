@@ -550,10 +550,16 @@ function ideaShowPlanCheck(check) {
   } else if (!check.problems?.length) {
     box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }));
   } else {
+    // Info notes ask nothing of the plan (#2034): info lines after the problems.
+    const notes = check.problems.filter((p) => p.info);
+    const problems = check.problems.filter((p) => !p.info);
     box.replaceChildren(
-      el("p", { class: check.ok ? "warn" : "bad", text: check.ok ? "Ready to run, with warnings:" : "Can't run yet:" }),
-      el("ul", {}, ...check.problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
-        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message))));
+      problems.length
+        ? el("p", { class: check.ok ? "warn" : "bad", text: check.ok ? "Ready to run, with warnings:" : "Can't run yet:" })
+        : el("p", { class: "ok", text: "✓ Its check found no problems." }),
+      el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
+        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message)),
+      ...notes.map(planCheckInfo)));
   }
 }
 
