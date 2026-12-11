@@ -116,8 +116,9 @@ gives every pull request step in the repository's folders when it sends it
 
 ## Steps that need their machine
 
-A step a model runs, pinned to a peer (`build @w1:app Build it`), doesn't fail when its peer
-is offline, on standby or asleep ([#1943](https://github.com/mcbelton/proofkin/issues/1943)).
+A step a model runs, pinned to a peer on your allowlist (`build @w1:app Build it`), doesn't
+fail when its peer is offline, on standby or asleep
+([#1943](https://github.com/mcbelton/proofkin/issues/1943)).
 It waits a grace period, `move-after=N` minutes on the step (1 to 1440, 10 by default),
 then moves to a squad it can run in: the squad most of the plan's other steps in its folder
 run on or fall back to, else the folder's `squad:` convention, else `#any`, the peers that

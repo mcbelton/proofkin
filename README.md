@@ -2942,10 +2942,10 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   connected: it goes to #devboxes instead*). A fallback never goes to an agent on the
   boss's machine while [work is kept off it](#work-off).
 - **A pinned step follows its squad when its peer stays away.** A step a model runs, pinned
-  to a peer with no `or #squad`, waits for that peer while it is offline, on standby or
-  asleep, for a grace period: `move-after=N` minutes on the step (1 to 1440), 10 by
-  default. Its card says *w1 is not connected; it moves to #devboxes if w1 stays away for 10
-  minutes*. Then it moves, rather than failing, to the squad the plan's other steps use in
+  to a peer on your allowlist with no `or #squad`, waits for that peer while it is offline,
+  on standby or asleep, for a grace period: `move-after=N` minutes on the step (1 to 1440),
+  10 by default. Its card says *w1 is not connected; it moves to #devboxes if w1 stays away
+  for 10 minutes*. Then it moves, rather than failing, to the squad the plan's other steps use in
   its folder (the one most of them run on or fall back to), else the squad of the folder's
   [plan conventions](docs/plan-conventions.md), else `#any`: the peers that share the folder with
   the access the step needs. It goes only to a member that can run it, never to the peer
@@ -2956,7 +2956,10 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   the 900 s wait for its peer's connection, as before. A plan whose pinned peer (on your
   allowlist) isn't connected when it starts or resumes still starts: the plan check only
   warns, *w1 is not connected: the step waits for it, and moves to a squad that can run it if
-  w1 stays away for 10 minutes*. For a step that truly needs its
+  w1 stays away for 10 minutes*. A step pinned to a name not on your allowlist, mistyped or
+  removed, never follows a squad: the plan check refuses it, and a run that starts anyway,
+  such as a resume, fails it at once, or keeps it at the boss for a peer you
+  [removed](#plan-gone-peer), as before. For a step that truly needs its
   machine, `pin=strict` keeps it on its peer as before (`build @w1:app pin=strict Build
   it`): it never moves to a squad by itself, so it fails when its peer isn't connected, and
   the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to

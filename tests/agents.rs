@@ -13941,15 +13941,18 @@ async fn a_pinned_step_with_a_fallback_moves_to_its_squad_after_move_after_minut
     );
 }
 
-/// Issue #1943: a step pinned to a peer that stays away (w1, which never connects) waits its
-/// grace (10 minutes by default; here a minute lasts 100 ms) rather than failing, then moves to
-/// its folder's squad (#any: the plan names none) and runs on a member that can take it, its
-/// card saying why. With `pin=strict` it stays with its peer and fails at once, as before.
+/// Issue #1943: a step pinned to a peer on the boss's allowlist that stays away (w1, which never
+/// connects) waits its grace (10 minutes by default; here a minute lasts 100 ms) rather than
+/// failing, then moves to its folder's squad (#any: the plan names none) and runs on a member
+/// that can take it, its card saying why. With `pin=strict` it stays with its peer and fails at
+/// once, as before, as does a step pinned to a name not on the allowlist: it never waits, and
+/// doesn't move.
 #[tokio::test]
 async fn a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_unless_strict() {
     let mut boss = Node::new("boss");
     let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
     mutual(&mut w2, &mut boss);
+    boss.trusts(&Node::new("w1"), None);
     let (boss, _boss_events) = boss.start().await;
     let (w2, _w2_events) = w2.start().await;
     boss.connect(w2.addr()).await.unwrap();
@@ -14014,6 +14017,29 @@ async fn a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_
     .unwrap();
     assert!(
         matches!(&states["build"], StepState::Failed { error, .. } if error.contains("w1 is not connected")),
+        "{states:?}"
+    );
+    assert!(ctx.moves.now().is_empty());
+
+    let unknown = Plan::parse("build @w9 do it").unwrap();
+    let ctx = RunContext {
+        fallback_minute: Some(minute),
+        ..Default::default()
+    };
+    let mut waited = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &unknown, &ctx, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state {
+                waited.push(progress.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(waited.is_empty(), "{waited:?}");
+    assert!(
+        matches!(&states["build"], StepState::Failed { error, .. } if error.contains("w9 is not connected")),
         "{states:?}"
     );
     assert!(ctx.moves.now().is_empty());

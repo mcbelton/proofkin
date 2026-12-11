@@ -1020,6 +1020,13 @@ pub(crate) async fn run_plan_reporting(
             Some(squad.to_owned())
         }))
     };
+    // A step follows that squad only while its peer is on its owner's allowlist, as the plan
+    // check has it: one pinned to a name not on it, mistyped or removed, never goes elsewhere
+    // unasked. It fails at once or, its peer removed, waits for its owner, as before (#1309).
+    let on_allowlist = |step: &Step| match &step.target {
+        Target::Peer(name) => agent.trusted().get_by_name(name).is_some(),
+        _ => false,
+    };
     // How a step moved from its peer that stays away (#1943) is placed in squad `to`: never on
     // the peer that did the work it checks. None while no member of `to` can run it: it stays
     // with its peer.
@@ -2002,7 +2009,8 @@ pub(crate) async fn run_plan_reporting(
                             if error.is::<PeerGone>()
                                 && !targets.contains_key(&step.id)
                                 && !upgrade_waits.contains_key(&step.id)
-                                && away.contains_key(&step.id) =>
+                                && away.contains_key(&step.id)
+                                && on_allowlist(step) =>
                         {
                             let peer = match &step.target {
                                 Target::Peer(peer) => peer.as_str(),
@@ -2877,6 +2885,9 @@ pub(crate) async fn run_plan_reporting(
             }
             if away.contains_key(&id) {
                 let step = plan.steps.iter().find(|s| s.id == id).expect("known step");
+                if !on_allowlist(step) {
+                    continue;
+                }
                 let Some(route) = away_route(step, &to, &states, &history) else {
                     continue;
                 };
@@ -3190,6 +3201,7 @@ pub(crate) async fn run_plan_reporting(
                     (away.get(&id), &step.target, &result)
                     && error.is::<PeerGone>()
                     && !targets.contains_key(&id)
+                    && on_allowlist(step)
                     && let Some(route) = away_route(
                         step,
                         &Target::Squad(fallback.squad.clone()),
