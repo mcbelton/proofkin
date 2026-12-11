@@ -51,6 +51,10 @@ pub use reviews::ReviewThreads;
 /// How often an open pull request's state is asked of GitHub.
 pub const POLL: Duration = Duration::from_secs(60);
 
+/// How long a pull request step that links its run's Azure Boards work item (#1891) goes
+/// between checks of the link while no branch policy waits for it: each check is an az call.
+pub(crate) const WORK_ITEM_CHECK: Duration = Duration::from_secs(10 * 60);
+
 /// How long a pull request step, and the boss before it merges one, wait for GitHub to
 /// start a check on a head before leaving the merge to a person.
 pub const CHECKS_START_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -219,6 +223,13 @@ pub struct PullRequestAsk {
     /// (#1282). Agents before [`COPILOT_ASK_SINCE`] ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_review: bool,
+    /// The Azure Boards work item of a run tracked there that the pull request links (#1891):
+    /// the step's Task, else the run's work item. On Azure Repos the step links the pull
+    /// request to it when it opens it, and again if the link goes missing, so a branch policy
+    /// that checks for linked work items passes; on GitHub its description names it (`AB#N`)
+    /// for the Azure Boards app to link. Agents before [`WORK_ITEM_SINCE`] ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<crate::plan::NamedWorkItem>,
 }
 
 /// The first release whose pull request steps ask Copilot on their boss's switch
@@ -228,6 +239,10 @@ pub const COPILOT_ASK_SINCE: &str = "0.55.2";
 /// The first release whose pull request steps add the labels they are asked for
 /// ([`PullRequestAsk::labels`]).
 pub const LABELS_SINCE: &str = "0.56.6";
+
+/// The first release whose pull request steps link their run's Azure Boards work item
+/// ([`PullRequestAsk::work_item`]).
+pub const WORK_ITEM_SINCE: &str = "0.56.12";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
@@ -852,6 +867,11 @@ pub struct Status {
     /// CI started. Without one, a head isn't ready to merge even when GitHub reports `CLEAN`
     /// (as it does for a head without checks in a repository without branch protection).
     pub ci_started: bool,
+    /// On Azure Repos, a blocking branch policy that checks for linked work items (Work item
+    /// linking) applies to the pull request and hasn't approved it (#1891): a step that links its
+    /// run's Azure Boards work item checks the link then, and otherwise only every
+    /// [`PullRequests::work_item_check`].
+    pub work_item_linking_unapproved: bool,
 }
 
 impl Status {
@@ -1178,6 +1198,10 @@ pub struct Asked {
     pub github: Option<crate::trust::ProvenGithub>,
     /// Who did the work (#1208); none: the description doesn't say.
     pub done_by: Option<DoneBy>,
+    /// The Azure Boards work item of its run tracked there (#1891), which a GitHub pull
+    /// request's description names as `AB#N` for the Azure Boards app to link it. On Azure
+    /// Repos the step links the pull request to it instead.
+    pub work_item: Option<u64>,
 }
 
 /// The agent and the model that did a pull request's work, as its description names them.
@@ -1413,6 +1437,19 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't label pull requests")
     }
 
+    /// Links pull request `number` of folder `share`'s repository to Azure Boards work item
+    /// `item` (#1891), unless it is linked already: whether it linked it now. Only Azure Repos
+    /// links one so: on GitHub, the pull request's description names it when it is opened
+    /// (see [`Asked::work_item`]).
+    async fn link_work_item(
+        &self,
+        _share: &str,
+        _number: u64,
+        _item: &crate::plan::NamedWorkItem,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The approval policy of base branch `base` for pull request `number` of folder
     /// `share`'s repository (see [`approvals::Policy`]); none when this agent doesn't
     /// follow approvals, and the step then leaves them to GitHub's merge state.
@@ -1476,6 +1513,14 @@ pub trait PullRequests: Send + Sync {
     #[doc(hidden)]
     fn ci_start_wait(&self) -> Duration {
         crate::github::CI_START_WAIT
+    }
+
+    /// How long a pull request step that links its run's Azure Boards work item (#1891) goes
+    /// between checks of the link while no branch policy waits for it (see
+    /// [`Status::work_item_linking_unapproved`]).
+    #[doc(hidden)]
+    fn work_item_check(&self) -> Duration {
+        WORK_ITEM_CHECK
     }
 
     #[doc(hidden)]
@@ -1650,6 +1695,9 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
             format!("Opened by Proofkin for **{by}**{named}, who asked for it.\n")
         }
     };
+    if let Some(id) = asked.work_item {
+        body += &format!("Tracked in Azure Boards as AB#{id}.\n");
+    }
     // The GitHub account they proved they sign in with (#1204), as a link: it notifies no one.
     if let Some(account) = asked.github.as_ref().filter(|account| {
         crate::github::login_ok(&account.login) && crate::authorship::host_ok(&account.host)
@@ -1850,7 +1898,12 @@ impl PullRequests for ProfilePulls {
                 refs.push(issue.clone());
             }
         }
-        let mut body = description(&refs, &repo.slug, asked, &ask.signoffs);
+        // A run tracked in Azure Boards: the description names its work item (#1891).
+        let asked = Asked {
+            work_item: ask.work_item.as_ref().map(|item| item.id),
+            ..asked.clone()
+        };
+        let mut body = description(&refs, &repo.slug, &asked, &ask.signoffs);
         creds.push(&repo, &ask.branch).await?;
         let profile = self.profile.reload()?;
         let proof = match creds.pr_proof(&repo, &ask.branch, &profile).await {
@@ -2238,6 +2291,20 @@ impl PullRequests for ProfilePulls {
         Ok(())
     }
 
+    /// On Azure Repos, with the account the repository is connected to (see
+    /// [`AzureRepos::link_work_item`]). On GitHub, the description names it.
+    async fn link_work_item(
+        &self,
+        share: &str,
+        number: u64,
+        item: &crate::plan::NamedWorkItem,
+    ) -> Result<bool> {
+        match self.azure(share).await? {
+            Some(azure) => azure.link_work_item(number, item).await,
+            None => Ok(false),
+        }
+    }
+
     /// On Azure Repos, none: the step leaves approvals to Azure DevOps' merge state and its
     /// branch policies.
     async fn approval_policy(
@@ -2534,6 +2601,7 @@ mod tests {
             people: approvals::PeopleAsk::Now,
             requester_github: None,
             copilot_review: false,
+            work_item: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

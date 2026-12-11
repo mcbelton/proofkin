@@ -15,6 +15,11 @@
 //! (`--title=@<file>`, `--in-file`), never on its command line, where Windows' batch launcher
 //! and az's own parsing would change it.
 //!
+//! A pull request step of a run tracked in Azure Boards links its pull request to the step's
+//! Task, else the run's work item (`az repos pr work-item`, see [`AzureRepos::link_work_item`]),
+//! when it opens it and again if the link goes missing: a branch policy that checks for linked
+//! work items then passes (#1891).
+//!
 //! Azure Pipelines are the pull request's CI (part 3): its blocking build validations, as their
 //! policy evaluations report them, are its checks. The step waits for them and names the one
 //! that failed; its CI-fix round reads the logs of that build's failed tasks (its timeline and
@@ -37,6 +42,7 @@ use crate::Profile;
 use crate::github::{
     CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck, Repo, TaskBase,
 };
+use crate::plan::NamedWorkItem;
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::reviews::{HostComment, HostThread};
@@ -67,6 +73,9 @@ pub(crate) const POLICY_REJECTED: &str = "AZURE_POLICY_REJECTED";
 
 /// The type of Azure DevOps' build validation policy.
 const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
+
+/// The type of Azure DevOps' work item linking policy (Check for linked work items).
+const WORK_ITEM_LINKING_POLICY: &str = "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e";
 
 /// A blocking build validation that applies to a pull request, as its policy evaluation
 /// reports it: one of the pull request's checks.
@@ -409,7 +418,8 @@ impl AzureRepos {
         }
         let evaluations = self.evaluations(number).await?;
         let builds = builds_of(&evaluations)?;
-        let status = with_builds(status, &builds);
+        let mut status = with_builds(status, &builds);
+        status.work_item_linking_unapproved = linking_unapproved(&evaluations);
         if status.merge_state.as_deref() != Some("CLEAN") {
             return Ok(status);
         }
@@ -640,6 +650,22 @@ impl AzureRepos {
         ])
         .await
         .map(drop)
+    }
+
+    /// Links pull request `number` to Azure Boards work item `item` of a run tracked there
+    /// (#1891) with the account, unless it is linked already: whether it linked it now (see
+    /// [`crate::tracker::link_pull_request`]). Then a branch policy that checks for linked work
+    /// items passes.
+    pub async fn link_work_item(&self, number: u64, item: &NamedWorkItem) -> Result<bool> {
+        crate::tracker::link_pull_request(
+            &self.azure,
+            &self.account,
+            &self.token,
+            Cli::az(),
+            number,
+            item,
+        )
+        .await
     }
 
     /// Comments on pull request `number`, in a thread of its own that is closed at once: it
@@ -1380,6 +1406,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         checks_replaced: false,
         own_status: None,
         ci_started: false,
+        work_item_linking_unapproved: false,
     }
 }
 
@@ -1397,6 +1424,29 @@ pub(crate) fn is_build_policy(config: &Value) -> bool {
         .as_str()
         .is_some_and(|id| id.eq_ignore_ascii_case(BUILD_POLICY))
         || config["type"]["displayName"].as_str() == Some("Build")
+}
+
+/// Whether a blocking work item linking policy (Check for linked work items) in a pull request's
+/// policy `evaluations` (as `az repos pr policy list` lists them) applies to it and hasn't
+/// approved it (see [`Status::work_item_linking_unapproved`]).
+fn linking_unapproved(evaluations: &Value) -> bool {
+    evaluations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|evaluation| {
+            let config = &evaluation["configuration"];
+            let linking = config["type"]["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(WORK_ITEM_LINKING_POLICY))
+                || config["type"]["displayName"].as_str() == Some("Work item linking");
+            linking
+                && blocking(config)
+                && !matches!(
+                    evaluation["status"].as_str(),
+                    Some("approved" | "notApplicable")
+                )
+        })
 }
 
 /// How the blocking branch policies stand in their `evaluations` (as

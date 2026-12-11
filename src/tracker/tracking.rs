@@ -61,9 +61,10 @@ pub struct Tracking {
 impl Tracking {
     /// The tracking of a run tracked outside GitHub (see [`super::boards`]), whose `task`
     /// follows what `tx` tells it and ends with where the run is tracked: it was `tracked` when
-    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue. Once
-    /// [`Tracking::hold_with`] names the run's agent, a step's update and the run's end come
-    /// with a section of the run, for `task` to hold until they are tracked (#1800).
+    /// it started, and `kept` keeps it as it is now. Its steps' tasks carry no issue, but its
+    /// pull request steps' pull requests link its work items (see [`IssueRefs::in_boards`]).
+    /// Once [`Tracking::hold_with`] names the run's agent, a step's update and the run's end
+    /// come with a section of the run, for `task` to hold until they are tracked (#1800).
     pub(super) fn following(
         tx: tokio::sync::mpsc::UnboundedSender<Msg>,
         task: tokio::task::JoinHandle<TrackedRun>,
@@ -73,7 +74,7 @@ impl Tracking {
         Self {
             tx,
             task,
-            refs: IssueRefs::default(),
+            refs: IssueRefs::in_boards(&tracked),
             texts: HashMap::new(),
             tracked,
             kept,
@@ -140,11 +141,26 @@ impl Tracking {
 /// The issue references each step's task carries, by step (`owner/repo#N`): its own issue,
 /// then those of the steps whose work it applies (see [`crate::plan::RunContext::issues`]).
 /// A run's tracking shares them with the run, so the step issues it makes after the run
-/// started (see [`Run::catch_up`]) are in the tasks sent from then on.
+/// started (see [`Run::catch_up`]) are in the tasks sent from then on. A run tracked in Azure
+/// Boards has none, but the work items its pull request steps' pull requests link (see
+/// [`IssueRefs::work_item`]).
 #[derive(Debug, Clone, Default)]
-pub struct IssueRefs(Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>);
+pub struct IssueRefs {
+    refs: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// Where a run tracked in Azure Boards is tracked: its work item and its Tasks.
+    boards: Option<Arc<TrackedRun>>,
+}
 
 impl IssueRefs {
+    /// Those of a run tracked as `tracked` says, in Azure Boards (#1891): its steps' tasks
+    /// carry no issue, and its pull request steps' pull requests link its work items.
+    pub fn in_boards(tracked: &TrackedRun) -> Self {
+        Self {
+            refs: Arc::default(),
+            boards: tracked.in_boards().then(|| Arc::new(tracked.clone())),
+        }
+    }
+
     /// Step `step`'s, as they are now: none while it has no issue.
     pub fn get(&self, step: &str) -> Vec<String> {
         self.lock().get(step).cloned().unwrap_or_default()
@@ -155,8 +171,20 @@ impl IssueRefs {
         *self.lock() = refs;
     }
 
+    /// The work item pull request step `step`'s pull request links, for a run tracked in
+    /// Azure Boards (#1891): the step's Task, else the run's work item. None for a run tracked
+    /// on GitHub.
+    pub fn work_item(&self, step: &str) -> Option<NamedWorkItem> {
+        let tracked = self.boards.as_deref()?;
+        let item = tracked.steps.get(step).or(tracked.issue.as_ref())?;
+        Some(NamedWorkItem {
+            project: tracked.repo.clone()?,
+            id: item.number,
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<String>>> {
-        self.0
+        self.refs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -164,7 +192,10 @@ impl IssueRefs {
 
 impl FromIterator<(String, Vec<String>)> for IssueRefs {
     fn from_iter<I: IntoIterator<Item = (String, Vec<String>)>>(refs: I) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(refs.into_iter().collect())))
+        Self {
+            refs: Arc::new(std::sync::Mutex::new(refs.into_iter().collect())),
+            boards: None,
+        }
     }
 }
 

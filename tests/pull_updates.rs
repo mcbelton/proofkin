@@ -1870,6 +1870,7 @@ impl StoppedPull<'_> {
             people: Default::default(),
             requester_github: None,
             copilot_review: false,
+            work_item: None,
         }));
         ctx.moves = RunMoves::new([("ship".to_owned(), Target::Peer("replacement".into()))].into());
         ctx.resume.sent.insert(
@@ -3667,6 +3668,7 @@ async fn run_case(gh: &Path, case: Case) {
         people: Default::default(),
         requester_github: None,
         copilot_review: false,
+        work_item: None,
     }));
     let original_ask = task.clone();
     let pending = boss

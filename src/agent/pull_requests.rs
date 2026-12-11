@@ -19,6 +19,7 @@ use crate::authorship;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{Repeat, retry_transient};
 use crate::llm::{Access, LlmTask};
+use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, Waiting};
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
@@ -357,6 +358,8 @@ impl Inner {
                 approval: None,
                 github,
                 done_by: Some(crate::pulls::DoneBy::of(&signed, model)),
+                // Set by `ProfilePulls::open` on GitHub only, whose description names it.
+                work_item: None,
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
@@ -727,6 +730,18 @@ impl Inner {
             (*id, task_id),
             (opened.into(), Arc::clone(&retry_signal), Arc::clone(&asks)),
         );
+        // Its run's work item in Azure Boards (#1891): linked now, before its card says what it
+        // waits for; why it couldn't be, if it couldn't. Each check of the link is an az call:
+        // a poll checks it again only while a branch policy that checks for linked work items
+        // hasn't approved the pull request, else once `work_item_check` went by.
+        let mut unlinked = match &ask.work_item {
+            Some(item) => self
+                .link_work_item(pulls, id, task_id, share, opened, item, false)
+                .await
+                .err(),
+            None => None,
+        };
+        let mut link_checked = tokio::time::Instant::now();
         self.send_progress(
             id,
             task_id,
@@ -880,6 +895,22 @@ impl Inner {
                 continue;
             }
             dropped = None;
+            if let Some(item) = &ask.work_item
+                && (now.work_item_linking_unapproved
+                    || link_checked.elapsed() >= pulls.work_item_check())
+            {
+                let again = unlinked.is_none();
+                let linked = self
+                    .link_work_item(pulls, id, task_id, share, opened, item, again)
+                    .await;
+                link_checked = tokio::time::Instant::now();
+                // Its card said it linked it: it says again what the step waits for, or that the
+                // pull request is ready, as the boss merges only one its card says is ready.
+                if linked == Ok(true) {
+                    last_wait.clear();
+                }
+                unlinked = linked.err();
+            }
             let Some(tip) = now.head.as_ref().filter(|tip| tip.branch == ask.branch) else {
                 report(
                     &mut last_wait,
@@ -1764,6 +1795,8 @@ impl Inner {
                 if !reasons.is_empty() {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
+                // Why its Azure Boards work item isn't linked: a branch policy may need it.
+                notes.extend(unlinked.clone());
                 let mut note = notes.join("; ");
                 // Once the rounds are used up, what it says of the failed check names Retry.
                 if can_retry && !ci_names_retry && !cancelled_retry {
@@ -1849,6 +1882,11 @@ impl Inner {
                     |boss| format!("ready to merge: {boss} merges it once it's green"),
                 ),
             };
+            // Why its Azure Boards work item isn't linked, though no branch policy needs it.
+            let note = match &unlinked {
+                Some(why) => format!("{note}; {why}"),
+                None => note,
+            };
             if last_wait != note || ready_head != tip.commit || approvals != approvals_sent {
                 ready_head.clone_from(&tip.commit);
                 approvals_sent.clone_from(&approvals);
@@ -1899,6 +1937,43 @@ impl Inner {
             self.pull_wait(id, task_id, opened, &notice, Waiting::Github);
         }
         review
+    }
+
+    /// Links pull request `opened` to its run's Azure Boards work item `item` (#1891) unless
+    /// it is linked already, saying so on the step's card when it links it (`again`: it was
+    /// linked, and the link went missing): whether it linked it now, or why it couldn't, for the
+    /// card to say while the step waits.
+    #[allow(clippy::too_many_arguments)]
+    async fn link_work_item(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        item: &NamedWorkItem,
+        again: bool,
+    ) -> std::result::Result<bool, String> {
+        match pulls.link_work_item(&share.name, opened.number, item).await {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                let note = if again {
+                    format!(
+                        "linked it to Azure Boards work item {} again: the link was missing",
+                        item.id
+                    )
+                } else {
+                    format!("linked it to Azure Boards work item {}", item.id)
+                };
+                self.pull_progress(id, task_id, opened, &note);
+                Ok(true)
+            }
+            Err(error) => Err(crate::redact::redact(&format!(
+                "couldn't link it to Azure Boards work item {}: {error:#}",
+                item.id
+            ))
+            .0),
+        }
     }
 
     pub(super) fn pull_progress(&self, id: &EndpointId, task_id: u64, opened: &Opened, note: &str) {

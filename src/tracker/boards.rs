@@ -25,7 +25,11 @@
 //!   and puts its Tasks under that one, which says which run works on it when the run starts,
 //!   and gets the run's summary when it ends. It keeps its state, title and description: it may
 //!   hold other work. The plan drafter reads its title, description, acceptance criteria and
-//!   discussion (see [`work_item_for_draft`]).
+//!   discussion (see [`work_item_for_draft`]);
+//! - a pull request step's pull request links the step's Task, else the run's work item: on
+//!   Azure Repos the step links it with the account of the pull request's repository, so a branch
+//!   policy that checks for linked work items passes (see [`link_pull_request`]), and on GitHub
+//!   its description names it (`AB#N`) for the Azure Boards app to link.
 //!
 //! Everything goes through the Azure CLI, `az boards work-item` and `az devops invoke` for the
 //! process's types and states, and a work item's comments, with the account of a repository
@@ -34,7 +38,8 @@
 //! lacks in which project, and the run goes on untracked. What Proofkin writes there goes to az
 //! in files, never on its command line, as for Azure Repos. A run only changes the work items
 //! it made, its own and its Tasks, and the one its plan names, under which it puts its Tasks
-//! and in whose discussion it comments.
+//! and in whose discussion it comments; a pull request step links its pull request to one of
+//! them, and changes nothing else there.
 
 use super::*;
 use crate::azure_repos::AzFiles;
@@ -44,9 +49,11 @@ use crate::repo_account::{
 };
 
 mod following;
+mod pull_links;
 mod text;
 
 pub(super) use following::{resume, start};
+pub(crate) use pull_links::link_pull_request;
 
 /// How a plan's `tracker:` and a tracker link name an Azure DevOps project, before
 /// `<organization>/<project>`.

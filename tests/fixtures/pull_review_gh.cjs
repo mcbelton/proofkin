@@ -145,13 +145,16 @@ if (args[0] === "pr") {
   assert.ok(state.openNew);
   assert.equal(args[args.indexOf("--body-file") + 1], "-");
   // A direct ask says who asked; a plan's pull request step names the plan instead.
+  const body = fs.readFileSync(0, "utf8");
   assert.match(
-    fs.readFileSync(0, "utf8"),
+    body,
     /^Opened by Proofkin for \*\*boss\*\*, (who asked for it\.\n|as a pull request step of their plan)/,
   );
   const draft = args.includes("--draft");
   assert.equal(draft, state.expectDraft ?? false);
-  record({ op: "OpenPullRequest", variables: { draft } });
+  // The lines naming Azure Boards work items, for the Azure Boards app to link (#1891).
+  const boards = body.split("\n").filter((line) => /AB#\d+/.test(line));
+  record({ op: "OpenPullRequest", variables: boards.length ? { draft, boards } : { draft } });
   console.log(["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"));
   process.exit(0);
 }

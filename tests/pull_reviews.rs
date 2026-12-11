@@ -1156,6 +1156,7 @@ impl Fixture {
             people: Default::default(),
             requester_github: Some("boss".into()),
             copilot_review: false,
+            work_item: None,
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
@@ -5496,6 +5497,62 @@ async fn labels_once_opened(mut f: Fixture, run: MergePlan, labels: &[&str]) {
         other => panic!("{other:?}"),
     }
     f.shutdown().await;
+}
+
+/// Issue #1891: on GitHub, a plan's pull request step of a run tracked in Azure Boards names the
+/// Task its run's tracking made for it in its pull request's description as `AB#N`, the Azure
+/// Boards GitHub app's syntax, for the app to link the Task to the pull request.
+#[test]
+fn on_github_a_pull_request_step_of_a_run_tracked_in_azure_boards_names_its_task_as_ab_n() {
+    with_fake_gh(
+        "on_github_a_pull_request_step_of_a_run_tracked_in_azure_boards_names_its_task_as_ab_n",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["openNew"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            profile.config.github = Some(GithubAuth::Gh {
+                user: "boss".into(),
+                host: "github.com".into(),
+            });
+            profile.config.plan_merge = PlanMerge::Owner;
+            profile.save().unwrap();
+            let item = |id: u64| proofkin::tracker::IssueRef {
+                number: id,
+                url: format!("https://dev.azure.com/acme/app/_workitems/edit/{id}"),
+            };
+            let tracked = proofkin::tracker::TrackedRun {
+                repo: Some("ado:acme/app".into()),
+                issue: Some(item(40)),
+                steps: [("impl".to_owned(), item(41)), ("ship".to_owned(), item(42))].into(),
+                ..Default::default()
+            };
+            let ctx = RunContext {
+                owner_profile: Some(profile),
+                run_id: Some("boss-merge-test".into()),
+                issues: proofkin::tracker::IssueRefs::in_boards(&tracked),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let lines = [
+                "tracker: ado:acme/app",
+                "impl @worker:app Signed work",
+                ship,
+            ];
+            let run = f.run_merge_plan(&lines, ctx);
+            run.says("ready for you to merge").await;
+            // It names the Task, without closing it: the run's tracking moves its state.
+            assert_eq!(
+                f.calls("OpenPullRequest"),
+                [json!({ "draft": false, "boards": ["Tracked in Azure Boards as AB#42."] })]
+            );
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            f.shutdown().await;
+        },
+    );
 }
 
 /// The workflows of a repository whose windows.yml runs on the `windows` label, as this

@@ -403,6 +403,7 @@ pub(crate) fn pr_ask(
         people: crate::pulls::approvals::PeopleAsk::Now,
         requester_github: None,
         copilot_review: false,
+        work_item: None,
     })
 }
 

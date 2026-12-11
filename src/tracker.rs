@@ -81,6 +81,7 @@
 //! project, gives it a work item there and each step a Task under it, through the Azure CLI
 //! with the account of a repository connected in that project.
 //! `track: ado:<organization>/<project>#N` puts the Tasks under that existing work item instead.
+//! A pull request step's pull request links its Task (see [`IssueRefs::work_item`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -127,6 +128,7 @@ mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
 pub use board::{AddItems, AddResult, Added};
+pub(crate) use boards::link_pull_request;
 pub use boards::{
     BOARDS_PREFIX, BoardsInfo, BoardsLink, BoardsProject, LinkedBoards, boards_link, boards_status,
     is_work_item_url, names_boards, prepare_boards_link, work_item_for_draft,

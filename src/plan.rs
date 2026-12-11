@@ -1579,7 +1579,8 @@ pub struct RunContext {
     /// The issues each step's task carries, by step (`owner/repo#N`, see
     /// [`crate::tracker`]), as they are when it is sent: its commit references them, a pull
     /// request closes them. The run's tracking adds the step issues it makes after the run
-    /// started (see [`crate::tracker::Tracking::refs`]).
+    /// started (see [`crate::tracker::Tracking::refs`]). For a run tracked in Azure Boards, the
+    /// work item each pull request step's pull request links instead (#1891).
     pub issues: crate::tracker::IssueRefs,
     /// The text of the issue each step that names one (`issue=#N`) works on, by step
     /// (see [`crate::tracker::Tracking::texts`]): put in front of its task as external

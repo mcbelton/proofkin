@@ -217,10 +217,14 @@ report up to date.
   wait for people*). Fix: ask people to review Proofkin's pull requests, or change the
   branch's rules. The link opens the repository's rulesets on GitHub, or the project's
   repository settings on Azure DevOps.
-- Azure Repos' **Check for linked work items**: **Needs a person** (*every Proofkin pull
-  request waits for a person to link a work item, as Proofkin links none to its pull requests,
-  not even a run's Tasks in Azure Boards*). Fix: link a work item to each pull request, or make
-  the branch's work item policy optional.
+- Azure Repos' **Check for linked work items**: **Needs a person**, unless your plan runs are
+  tracked in the Azure Boards of a project of the repository's organization, whose pull request
+  steps link their pull requests to their Tasks (*every Proofkin pull request waits for a person
+  to link a work item, as Proofkin links them only for plan runs tracked in the Azure Boards of
+  the repository's organization, to their steps' Tasks*). Fix: track the plan runs there
+  (`proofkin tracker link ado:<organization>/<project>`), link a work item to each pull request,
+  or make the branch's work item policy optional
+  ([Linking pull requests to their Tasks](azure-devops.md#linking-pull-requests-to-their-tasks)).
 - A rule Doctor couldn't read: **Works partly**, as a rule it can't see may hold its pull
   requests. Fix: run `proofkin doctor --profile <worker>` with an account that can read them.
 - Not read yet: **Missing**. Fix: on GitHub, `proofkin doctor --profile <worker>`; on Azure

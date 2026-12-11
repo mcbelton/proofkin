@@ -1072,6 +1072,19 @@ fn azure_ci_row(seen: &Seen, ci: &CiSeen, on: &Host) -> Row {
     )
 }
 
+/// Whether the owner's plan runs link their pull requests to work items, as a branch policy
+/// that checks for linked work items needs: they are tracked in the Azure Boards of a project of
+/// the repository's organization, where a pull request step links its pull request to its Task
+/// (#1891).
+fn links_work_items(seen: &Seen, on: &Host) -> bool {
+    match (on, &seen.boards) {
+        (Host::Azure(Some(azure)), Some(boards)) => boards
+            .organization
+            .eq_ignore_ascii_case(&azure.organization),
+        _ => false,
+    }
+}
+
 fn merge_rules_row(seen: &Seen, on: &Host) -> Row {
     let Some(rules) = &seen.rules else {
         let (why, fix_text, link) = match on {
@@ -1105,21 +1118,23 @@ fn merge_rules_row(seen: &Seen, on: &Host) -> Row {
         return row(Area::MergeRules, Status::Missing, why, fix(fix_text, link));
     };
     let settings = on.rules_link(&seen.repo);
-    if rules.work_items {
+    if rules.work_items && !links_work_items(seen, on) {
         return row(
             Area::MergeRules,
             Status::NeedsAPerson,
             "Check for linked work items: every Proofkin pull request waits for a person to link \
-             a work item, as Proofkin links none to its pull requests, not even a run's Tasks in \
-             Azure Boards"
+             a work item, as Proofkin links them only for plan runs tracked in the Azure Boards \
+             of the repository's organization, to their steps' Tasks"
                 .into(),
             fix(
                 format!(
-                    "Link a work item to each pull request, or make the {} branch's work item \
-                     policy optional",
+                    "Track plan runs in the Azure Boards of a project of the repository's \
+                     organization (proofkin tracker link ado:<organization>/<project>), link a \
+                     work item to each pull request, or make the {} branch's work item policy \
+                     optional",
                     rules.branch
                 ),
-                settings,
+                format!("{DOCS}docs/azure-devops.md#linking-pull-requests-to-their-tasks"),
             ),
         );
     }
@@ -1697,6 +1712,41 @@ mod tests {
             row.why
                 .starts_with("Connect a repository hasn't read the main branch's policies")
         );
+    }
+
+    /// Issue #1891: Check for linked work items needs no person once the owner's plan runs are
+    /// tracked in the Azure Boards of a project of the repository's organization, whose pull
+    /// request steps link their pull requests to their Tasks; in another organization's, or on
+    /// GitHub, it still does, and the fix says how to track the runs there.
+    #[test]
+    fn linked_work_items_need_no_person_once_runs_are_tracked_in_azure_boards_of_its_organization()
+    {
+        let mut seen = azure();
+        seen.rules.as_mut().unwrap().work_items = true;
+        seen.boards = Some(BoardsProject::parse("ado:Acme/planning").unwrap());
+        let row = row_of(&seen, Area::MergeRules);
+        assert_eq!(row.status, Status::WorksFully, "{row:#?}");
+
+        for boards in [Some("ado:contoso/shop"), None] {
+            seen.boards = boards.map(|named| BoardsProject::parse(named).unwrap());
+            let row = row_of(&seen, Area::MergeRules);
+            assert_eq!(row.status, Status::NeedsAPerson, "{boards:?}");
+            assert!(
+                row.why.ends_with(
+                    "as Proofkin links them only for plan runs tracked in the Azure Boards of \
+                     the repository's organization, to their steps' Tasks"
+                ),
+                "{row:#?}"
+            );
+            let fix = row.fix.as_ref().unwrap();
+            assert!(
+                fix.text.starts_with("Track plan runs in the Azure Boards"),
+                "{fix:#?}"
+            );
+            assert!(
+                link(&row).ends_with("docs/azure-devops.md#linking-pull-requests-to-their-tasks")
+            );
+        }
     }
 
     #[test]
