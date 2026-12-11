@@ -326,7 +326,7 @@ pub fn read(documents: &[NewDocument]) -> Result<Vec<AttachedText>> {
         .into_iter()
         .zip(documents)
         .map(|((told, kind), document)| {
-            let (text, more) = text_of(kind, &told.name, &document.data)?;
+            let (text, more) = text_of(kind, &told.name, &document.data, MAX_TEXT_CHARS)?;
             Ok(AttachedText::read(
                 Source::Document,
                 &told.name,
@@ -337,11 +337,23 @@ pub fn read(documents: &[NewDocument]) -> Result<Vec<AttachedText>> {
         .collect()
 }
 
+/// The text of `document`, read as [`read`] reads it, but neither redacted nor cut: its name as
+/// [`check`] gives it, its text, and whether a PDF's text after its first `max_chars`
+/// characters was left unread. A stand-in topic's file source is read with it (see
+/// [`crate::standin::sources`]).
+pub fn read_text(document: &NewDocument, max_chars: usize) -> Result<(String, String, bool)> {
+    let (told, kind) = checked(std::slice::from_ref(document))?
+        .pop()
+        .ok_or_else(|| anyhow!("there is no document"))?;
+    let (text, more) = text_of(kind, &told.name, &document.data, max_chars)?;
+    Ok((told.name, text, more))
+}
+
 /// The text of document `name` of kind `kind`, and whether some of it was left unread because
-/// there was already more than a model gets.
-fn text_of(kind: Kind, name: &str, data: &[u8]) -> Result<(String, bool)> {
+/// there were already more than `max_chars` characters.
+fn text_of(kind: Kind, name: &str, data: &[u8], max_chars: usize) -> Result<(String, bool)> {
     let (text, more) = match kind {
-        Kind::Pdf => pdf::text(data, MAX_TEXT_CHARS).map_err(|e| anyhow!("{name} {e}"))?,
+        Kind::Pdf => pdf::text(data, max_chars).map_err(|e| anyhow!("{name} {e}"))?,
         Kind::Word => {
             let text = crate::docx::to_markdown(data)
                 .map_err(|e| anyhow!("{name} can't be read: {e:#}"))?;

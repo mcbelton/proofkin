@@ -26226,6 +26226,7 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "post_at": null,
         "draft_at": null,
         "fresh_days": null,
+        "sources": [],
         "confidence_shown": "post at 80 (the default), draft at 50 (the default)",
         "warning": null,
         "shown": topic.describe()
@@ -26283,6 +26284,124 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
     assert_eq!(StandIn::load(&file).unwrap().never_subjects(), subjects);
     assert_eq!(state["never"]["subjects"], json!(subjects));
     assert_eq!(state["never"]["default"], false);
+    agent.shutdown().await;
+}
+
+/// The stand-in API adds, lists, refreshes and removes a topic's sources, as `proofkin standin
+/// source` does: a file is kept as a private knowledge base topic the topic answers from; a
+/// refresh replaces its text, and one that fails keeps the last copy and says why; it refuses,
+/// naming the field and keeping nothing, a topic the stand-in doesn't have, a link it doesn't
+/// fetch, and weekly refresh of a file.
+#[tokio::test]
+async fn the_standin_api_adds_refreshes_and_removes_a_topics_sources() {
+    use proofkin::knowledge::scope::Scope;
+    use proofkin::standin::StandIn;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let pay = "/api/standin/topics/payments-release";
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    let sources = format!("{pay}/sources");
+    let listed = standin_call(port, &token, "GET", &sources, Value::Null, 200).await;
+    assert_eq!(listed["sources"], json!([]));
+    assert_eq!(
+        (listed["max_sources"].clone(), listed["max_chars"].clone()),
+        (json!(20), json!(64_000))
+    );
+
+    let file = |name: &str, text: &str| json!({ "name": name, "data": data_encoding::BASE64.encode(text.as_bytes()) });
+    let notes = json!({ "file": file("notes.md", "The release ships on 4 June.") });
+    let added = standin_call(port, &token, "POST", &sources, notes, 200).await;
+    let knowledge = "payments-release-source-1";
+    assert_eq!(added["added"]["id"], 1, "{added}");
+    assert_eq!(
+        added["added"]["origin"],
+        json!({ "kind": "file", "name": "notes.md" })
+    );
+    assert_eq!(added["added"]["knowledge"], knowledge);
+    assert_eq!(added["added"]["chars"], 28);
+    assert_eq!(added["added"]["reads_again"], false);
+    assert_eq!(added["sources"].as_array().unwrap().len(), 1);
+    let kb = profile.knowledge();
+    assert!(kb.read(knowledge).unwrap().contains("ships on 4 June"));
+    assert_eq!(kb.sharing(knowledge).unwrap().scope, Scope::Private);
+    let state = standin_call(port, &token, "GET", "/api/standin", Value::Null, 200).await;
+    assert_eq!(
+        state["topics"][0]["knowledge"],
+        json!(["payments-release", knowledge])
+    );
+    assert_eq!(state["topics"][0]["sources"][0]["id"], 1);
+
+    let before = std::fs::read(profile.standin_path()).unwrap();
+    let refusals = [
+        (
+            "/api/standin/topics/nope/sources".to_owned(),
+            json!({ "link": "https://wiki.contoso.com/" }),
+            "topic",
+            "the stand-in has no topic 'nope' (see proofkin standin topic list)",
+        ),
+        (
+            sources.clone(),
+            json!({ "link": "ftp://wiki.contoso.com/" }),
+            "link",
+            "a ftp: link isn't fetched: only http and https links are",
+        ),
+        (
+            sources.clone(),
+            json!({ "file": file("a.md", "A."), "weekly": true }),
+            "weekly",
+            "a file is read only when you give it, so it isn't refreshed each week: refresh it \
+             by giving it again",
+        ),
+    ];
+    for (path, body, field, why) in refusals {
+        let refused = standin_call(port, &token, "POST", &path, body, 400).await;
+        assert_eq!(
+            (refused["field"].as_str(), refused["error"].as_str()),
+            (Some(field), Some(why))
+        );
+    }
+    assert_eq!(std::fs::read(profile.standin_path()).unwrap(), before);
+
+    let refresh = format!("{sources}/1/refresh");
+    let refused = standin_call(port, &token, "POST", &refresh, Value::Null, 400).await;
+    let why = "the file notes.md is read only when you give it: give it again to refresh it";
+    assert_eq!(
+        (refused["field"].as_str(), refused["error"].as_str()),
+        (Some("source"), Some(why))
+    );
+    let again = json!({ "file": file("notes.md", "The release ships on 11 June.") });
+    let done = standin_call(port, &token, "POST", &refresh, again, 200).await;
+    assert_eq!(done["refreshed"]["failed"], Value::Null, "{done}");
+    let text = kb.read(knowledge).unwrap();
+    assert!(
+        text.contains("ships on 11 June") && !text.contains("4 June"),
+        "{text}"
+    );
+    let broken = json!({ "file": file("notes.pdf", "not a PDF") });
+    let failed = standin_call(port, &token, "POST", &refresh, broken, 400).await;
+    assert_eq!(failed["field"], "refresh");
+    let why = failed["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("notes.pdf is named as a PDF but isn't one"),
+        "{why}"
+    );
+    assert_eq!(failed["sources"][0]["failed"]["why"], why);
+    assert_eq!(kb.read(knowledge).unwrap(), text, "it keeps the last copy");
+
+    let one = format!("{sources}/1");
+    let refused = standin_call(port, &token, "PUT", &one, json!({ "weekly": true }), 400).await;
+    assert_eq!(refused["field"], "weekly");
+    let removed = standin_call(port, &token, "DELETE", &one, Value::Null, 200).await;
+    assert_eq!(removed["sources"], json!([]));
+    assert!(
+        kb.read(knowledge).is_err(),
+        "its knowledge base topic is removed"
+    );
+    let saved = StandIn::load(&profile.standin_path()).unwrap();
+    assert_eq!(saved.topics[0].knowledge, ["payments-release"]);
     agent.shutdown().await;
 }
 
@@ -27642,6 +27761,94 @@ async fn the_standin_dialog_picks_the_model_and_the_stand_in_agent_from_what_the
     assert_eq!(kept.model.as_deref(), Some("retired-model"));
     assert_eq!(kept.agent.as_deref(), Some("old-helper"));
     assert_eq!(kept.retention(), 40);
+    agent.shutdown().await;
+}
+
+/// Stand-in › Topics lists a topic's sources and adds, refreshes and removes them
+/// (tests/standin.test.cjs `sources`): changing a topic lists each source with its kind, size,
+/// labels, when it was read, when it is read again, what was cut and the knowledge that keeps
+/// it, with its weekly refresh switch (a link's or a search's), Refresh and Remove; a new topic
+/// has none yet. A file picked is added; a link that can't be fetched, a search refused and
+/// a 21st source show the server's words where they belong, keeping nothing. A refresh that
+/// fails keeps the last copy's size and when it was read, saying why; at 20 sources Add is
+/// off, saying why. Everything is labelled, tied to its errors, and in keyboard order.
+#[tokio::test]
+async fn the_standin_topics_tab_lists_adds_refreshes_and_removes_a_topics_sources() {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::sources::{Origin, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let pay = "/api/standin/topics/payments-release";
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    // A link and a Microsoft 365 search, as a fetch and Work IQ would have added them: the
+    // link's refresh is refused (it is a loopback address), and the search, labeled and cut,
+    // is read again each week.
+    let kb = profile.knowledge();
+    kb.write("payments-release-source-1", "The release notes.", "")
+        .unwrap();
+    kb.write("payments-release-source-2", "Launch is in May.", "")
+        .unwrap();
+    let read_at = Utc::now().timestamp() - 3600;
+    let source = |id: u32, origin: Origin, chars: usize| Source {
+        id,
+        origin,
+        knowledge: format!("payments-release-source-{id}"),
+        chars,
+        labels: Vec::new(),
+        read_at,
+        cut: None,
+        weekly: false,
+        failed: None,
+        other: serde_json::Map::new(),
+    };
+    let link = Origin::Link {
+        url: "http://127.0.0.1:9/notes".into(),
+    };
+    let search = Origin::Search {
+        query: "launch plan".into(),
+        from: Some("email".into()),
+    };
+    StandIn::update(&profile.standin_path(), |standin| {
+        let topic = &mut standin.topics[0];
+        topic.sources.push(source(1, link, 18));
+        topic.sources.push(Source {
+            labels: vec!["General".into()],
+            cut: Some("Cut at 17 characters: about 40 more were not kept.".into()),
+            weekly: true,
+            ..source(2, search, 17)
+        });
+        for id in [1, 2] {
+            topic
+                .knowledge
+                .push(format!("payments-release-source-{id}"));
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    standin_page("sources", port, &token).await;
+
+    let saved = StandIn::load(&profile.standin_path()).unwrap();
+    let sources = &saved.topics[0].sources;
+    assert_eq!(sources.len(), 20);
+    assert!(sources.iter().all(|s| s.id != 2), "the search is removed");
+    assert!(kb.read("payments-release-source-2").is_err());
+    let (linked, notes) = (&sources[0], &sources[1]);
+    assert_eq!(
+        (linked.id, linked.read_at, linked.weekly),
+        (1, read_at, false)
+    );
+    assert!(linked.failed.is_some(), "{linked:?}");
+    assert_eq!(notes.id, 3);
+    assert!(notes.failed.is_some(), "{notes:?}");
+    let text = kb.read("payments-release-source-3").unwrap();
+    assert!(
+        text.contains("ships on 11 June"),
+        "it keeps the last copy: {text}"
+    );
     agent.shutdown().await;
 }
 

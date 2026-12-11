@@ -43,6 +43,10 @@ pub struct Topic {
     /// signal; none: [`confidence::DEFAULT_FRESH_DAYS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_days: Option<u32>,
+    /// Its sources (see [`sources`]): files, links and Microsoft 365 searches the owner
+    /// added to it, each kept as a knowledge base topic it answers from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<sources::Source>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -127,6 +131,7 @@ impl Topic {
             post_at: None,
             draft_at: None,
             fresh_days: None,
+            sources: Vec::new(),
             other: Map::new(),
         }
     }
@@ -423,6 +428,10 @@ impl Topic {
         if let Some(days) = self.fresh_days {
             rows.push(("fresh", format!("{days} days")));
         }
+        if !self.sources.is_empty() {
+            let origins: Vec<String> = self.sources.iter().map(|s| s.origin.short()).collect();
+            rows.push(("sources", origins.join("; ")));
+        }
         for (field, value) in rows {
             text.push_str(&format!("  {field:<10} {value}\n"));
         }
@@ -572,7 +581,11 @@ impl NotAllowed {
 /// Why the Microsoft 365 content of the knowledge base topic `knowledge`, marked with the
 /// labels `mark`, may not go to askers who may only get content with `labels`, if it may not.
 /// Content without label information (`unknown`) never may; names compare without case.
-fn mark_not_allowed(knowledge: &str, mark: &[String], labels: &[String]) -> Option<NotAllowed> {
+pub(super) fn mark_not_allowed(
+    knowledge: &str,
+    mark: &[String],
+    labels: &[String],
+) -> Option<NotAllowed> {
     if mark
         .iter()
         .any(|label| label.trim().eq_ignore_ascii_case(UNKNOWN))

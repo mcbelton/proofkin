@@ -395,6 +395,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // When the owner is back, and each morning with `standin digest daily on`, the digest of
     // their time away goes through the profile's sign-off notices.
     proofkin::standin::digest::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // The stand-in topics' links and Microsoft 365 searches the owner turned weekly refresh on
+    // for are read again each week while the stand-in is on, on its own Work IQ budget.
+    proofkin::standin::sources::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
     // The Teams chat watcher's dry run: it decides on each question it finds and logs it in
     // the stand-in's log, posting nothing; the agent's log never shows a question's text.
     let standin_log: proofkin::standin::away::Log = Arc::new(|line: &str| println!("{line}"));

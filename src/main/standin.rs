@@ -413,6 +413,10 @@ examples:
     /// Add, remove or list the topics the stand-in answers from.
     #[command(subcommand)]
     Topic(StandinTopicCommand),
+    /// Add, list, refresh or remove a topic's sources: files, links and Microsoft 365
+    /// searches, each kept as a knowledge base topic the topic answers from.
+    #[command(subcommand)]
+    Source(StandinSourceCommand),
     /// Add, remove or list the subjects the stand-in never answers: for questions about them,
     /// it takes a message for you instead.
     #[command(subcommand)]
@@ -592,6 +596,93 @@ rules always come first: no score answers a question they stop."#)]
     /// List the stand-in's topics, with their knowledge, skills, MCP tools and mode, and which
     /// only take messages because their knowledge holds labels the stand-in doesn't allow.
     List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinSourceCommand {
+    /// Add a source to a stand-in topic: a file (Markdown, text, PDF or Word), a link to a web
+    /// page or a GitHub file, fetched once, or a Microsoft 365 search, as kb import workiq runs
+    /// one. It is kept as a knowledge base topic of its own, private, which the topic answers
+    /// from.
+    #[command(after_help = r#"examples:
+  proofkin standin source add payments-release --file release-notes.pdf --profile alice
+  proofkin standin source add payments-release --link https://wiki.contoso.com/release --weekly \
+      --profile alice
+  proofkin standin source add payments-release --search "payments release dates" --from files \
+      --weekly --profile alice
+A topic has at most 20 sources, and a source keeps at most 64,000 characters: the rest is cut,
+and its text ends with a line saying so. A search whose results have sensitivity labels the
+stand-in doesn't allow (proofkin standin labels), or no label information, is refused. A link is
+fetched only over http or https, and never from a private address. With --weekly, the agent
+reads a link or a search again each week while the stand-in is on, on the stand-in's own Work IQ
+budget; a file is read again only when you give it again."#)]
+    Add {
+        /// The stand-in topic's name.
+        topic: String,
+        /// A Markdown (.md), text (.txt), PDF or Word (.docx) file, at most 10 MB.
+        #[arg(long, value_name = "PATH", group = "source")]
+        file: Option<PathBuf>,
+        /// A link to a web page or a GitHub file.
+        #[arg(long, value_name = "URL", group = "source")]
+        link: Option<String>,
+        /// What to search Microsoft 365 for, through Work IQ.
+        #[arg(long, value_name = "QUERY", group = "source")]
+        search: Option<String>,
+        /// Where the search looks, as a step's workiq= takes it: all (default), or a list of
+        /// email, meetings, files, teams, people, connectors.
+        #[arg(long, requires = "search")]
+        from: Option<String>,
+        /// Read a link or a search again each week.
+        #[arg(long)]
+        weekly: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// List a stand-in topic's sources, each with its knowledge base topic, size, labels, when
+    /// it was read, how it is refreshed, what was cut, and why its last refresh failed.
+    List {
+        /// The stand-in topic's name.
+        topic: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Read a source again and replace its text. A refresh that fails keeps the last copy and
+    /// says why. A file is read again from the file you give.
+    #[command(after_help = r#"examples:
+  proofkin standin source refresh payments-release 2 --profile alice
+  proofkin standin source refresh payments-release 1 --file release-notes.pdf --profile alice"#)]
+    Refresh {
+        /// The stand-in topic's name.
+        topic: String,
+        /// The source's number, as proofkin standin source list shows it.
+        id: u32,
+        /// The file again, for a file source.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Turn the weekly refresh of a link or a search on or off.
+    Weekly {
+        /// The stand-in topic's name.
+        topic: String,
+        /// The source's number.
+        id: u32,
+        #[arg(value_enum)]
+        state: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a source from a stand-in topic, and its knowledge base topic unless another
+    /// stand-in topic answers from it.
+    Remove {
+        /// The stand-in topic's name.
+        topic: String,
+        /// The source's number.
+        id: u32,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1013,6 +1104,7 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
             println!("the agent removes older questions when it starts and once a day");
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
+        StandinCommand::Source(command) => run_standin_source(command).await?,
         StandinCommand::Never(command) => run_standin_never(command)?,
         StandinCommand::Channel(command) => run_standin_channel(command).await?,
     }
@@ -1428,6 +1520,119 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let standin = StandIn::load(&profile.standin_path())?;
             print!("{}", standin.describe_topics(&profile));
+        }
+    }
+    Ok(())
+}
+
+/// A file given to `standin source add` or `refresh`, as a document named for its file.
+fn source_file(path: &std::path::Path) -> Result<proofkin::attachments::NewDocument> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(proofkin::attachments::NewDocument::new(name, data))
+}
+
+/// Adds, lists, refreshes or removes a stand-in topic's sources, or turns their weekly refresh
+/// on or off.
+async fn run_standin_source(command: StandinSourceCommand) -> Result<()> {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::sources::{self, NewSource, Web};
+    let now = chrono::Utc::now().timestamp();
+    match command {
+        StandinSourceCommand::Add {
+            topic,
+            file,
+            link,
+            search,
+            from,
+            weekly,
+            profile,
+        } => {
+            let new = match (file, link, search) {
+                (Some(path), None, None) => NewSource::File(source_file(&path)?),
+                (None, Some(link), None) => NewSource::Link(link),
+                (None, None, Some(query)) => NewSource::Search { query, from },
+                _ => bail!("give the source: --file <path>, --link <url> or --search \"<query>\""),
+            };
+            let profile = Profile::open(&profile.name)?;
+            let source =
+                sources::add(&profile, &topic, &new, weekly, &Web::new(&profile), now).await?;
+            println!(
+                "profile '{}': added source {} to the stand-in topic '{topic}': {}",
+                profile.name,
+                source.id,
+                source.origin.describe()
+            );
+            print!("{}", source.describe());
+        }
+        StandinSourceCommand::List { topic, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_sources(&profile, &topic)?);
+        }
+        StandinSourceCommand::Refresh {
+            topic,
+            id,
+            file,
+            profile,
+        } => {
+            let file = file.as_deref().map(source_file).transpose()?;
+            let profile = Profile::open(&profile.name)?;
+            let call = proofkin::workiq::audit::CallContext::local(
+                proofkin::workiq::audit::Purpose::KnowledgeImport,
+            );
+            let reader = Web::new(&profile);
+            let done = sources::refresh(&profile, &topic, id, file, &reader, &call, now).await?;
+            print!("{}", done.source.describe());
+            if let Some(why) = done.failed {
+                bail!(
+                    "couldn't refresh source {id} of the topic '{topic}': {why}; it keeps its last copy"
+                );
+            }
+            println!(
+                "profile '{}': refreshed source {id} of the stand-in topic '{topic}'",
+                profile.name
+            );
+        }
+        StandinSourceCommand::Weekly {
+            topic,
+            id,
+            state,
+            profile,
+        } => {
+            let on = state == Switch::On;
+            let mut shown = String::new();
+            let (profile, _) = change_standin(&profile, |standin| {
+                shown = standin.set_source_weekly(&topic, id, on)?.describe();
+                Ok(())
+            })?;
+            let done = if on {
+                "reads it again each week"
+            } else {
+                "no longer reads it again each week"
+            };
+            println!(
+                "profile '{}': the agent {done}: source {id} of the stand-in topic '{topic}'",
+                profile.name
+            );
+            print!("{shown}");
+        }
+        StandinSourceCommand::Remove { topic, id, profile } => {
+            let opened = Profile::open(&profile.name)?;
+            let mut removed = None;
+            change_standin(&profile, |standin| {
+                removed = Some(standin.remove_source(&opened, &topic, id)?);
+                Ok(())
+            })?;
+            let removed = removed.context("the source wasn't removed")?;
+            println!(
+                "profile '{}': removed source {id} from the stand-in topic '{topic}': {}",
+                opened.name,
+                removed.origin.describe()
+            );
         }
     }
     Ok(())

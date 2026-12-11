@@ -94,6 +94,7 @@ mod sharing;
 mod standin;
 mod standin_choices;
 mod standin_listening;
+mod standin_sources;
 mod start;
 mod tasks;
 mod tools;
@@ -2470,6 +2471,20 @@ async fn start_inner(
         .route(
             "/api/standin/topics/{name}",
             put(standin::put_topic).delete(standin::delete_topic),
+        )
+        .route(
+            "/api/standin/topics/{name}/sources",
+            get(standin_sources::list)
+                .post(standin_sources::add)
+                .layer(attached_limit()),
+        )
+        .route(
+            "/api/standin/topics/{name}/sources/{id}",
+            put(standin_sources::change).delete(standin_sources::remove),
+        )
+        .route(
+            "/api/standin/topics/{name}/sources/{id}/refresh",
+            post(standin_sources::refresh).layer(attached_limit()),
         )
         .route("/api/standin/never", post(standin::add_never))
         .route(

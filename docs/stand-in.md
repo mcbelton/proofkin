@@ -539,6 +539,7 @@ placeholders until those commands' work items settle them.
 | `topics[].post_at` | The confidence score, from 0 to 100, from which an answer from the topic is posted (see [The thresholds](#the-thresholds)). Where the place the question was asked in sets one too, the higher applies. Kept only when set ([#2036](https://github.com/mcbelton/proofkin/issues/2036)). | 80 |
 | `topics[].draft_at` | The score from which an answer from the topic that isn't posted waits as a draft for the owner; below it, the stand-in takes a message. From 0 to 100 and not above `post_at`, the default standing in for either one not set. Kept only when set. | 50 |
 | `topics[].fresh_days` | How long the topic's knowledge counts as fresh, in whole days from 1 to 3,650: excerpts from knowledge last changed longer ago count less in the confidence score's sources signal. Kept only when set. | 180 days |
+| `topics[].sources` | The topic's sources: files, links and Microsoft 365 searches the owner added, each kept as a knowledge base topic the topic answers from (see [A topic's sources](#a-topics-sources)). Each has its number (`id`), where it comes from (`origin`: `kind` `file` with `name`, `link` with `url`, or `search` with `query` and `from`), its knowledge base topic (`knowledge`), its size in characters (`chars`), a search's labels (`labels`), when it was read (`read_at`), what was cut (`cut`), whether it is refreshed each week (`weekly`) and its last failed refresh (`failed`: `at` and `why`). Left out of the file while there are none ([#1843](https://github.com/mcbelton/proofkin/issues/1843)). | None |
 | `never[]` | Subjects it never answers, always taking a message instead. A question matches a subject by a case-insensitive phrase match, before the model. Each subject is one line of text, kept once whatever its case. The list is left out of the file for the default. Once the owner changes it, the file keeps it as it is, even empty, so a default subject the owner removed doesn't come back ([#827](https://github.com/mcbelton/proofkin/issues/827)). | Compensation and pay, HR matters, legal matters, health, personal matters, passwords and secrets |
 | `audience` | Who gets answers: `everyone`, plus optional `allow[]` and `deny[]`. People on the deny list get no reply. When an allow list is set, people not on it get the take-a-message reply. The lists may name peers. Only people in the owner's organization get answers. | `everyone`, with empty `allow[]` and `deny[]` |
 | `escalation` | Who to contact for urgent issues: a name, and optionally a Teams user ID. | None |
@@ -647,6 +648,105 @@ API), and nothing changes. `topic list` and `show` print it on the topic's `expe
 Topics tab's card for the topic lists it under **Who knows it**, `GET /api/standin` gives it as each topic's
 `expert`, and `standin.json` keeps it only when one is set. It is only a name in the reply:
 the stand-in never contacts the expert, and the model never sees or picks who it is.
+
+#### A topic's sources
+
+Besides the knowledge base topics it names, a topic answers from its sources: files, links and
+Microsoft 365 searches the owner adds to it
+([#1843](https://github.com/mcbelton/proofkin/issues/1843)). The owner adds them with
+`proofkin standin source add` (see [Commands](#commands)) or under **Its sources** on the
+Topics tab (see [The Topics tab's sources](#the-topics-tabs-sources)):
+
+- **A file**: Markdown (`.md`), text (`.txt`), PDF or Word (`.docx`), at most 10 MB, read
+  as documents attached to a message are. It is read once: to refresh it, the owner gives it
+  again, and it may come back under another name.
+- **A link** to a web page or a GitHub file, fetched once. A page is kept as its readable
+  text, without tags, scripts, styles or comments. A GitHub file link
+  (`https://github.com/<owner>/<repo>/blob/<ref>/<path>`, or `/raw/`) is kept as the file's
+  own text, read from `raw.githubusercontent.com`, not GitHub's page about it. Only text is
+  kept: a link to a PDF, an image or other content that isn't text is refused.
+- **A Microsoft 365 search**: what to look for and where (`all`, or a list of `email`,
+  `meetings`, `files`, `teams`, `people` and `connectors`, as a step's `workiq=` takes it),
+  run as `proofkin kb import workiq` runs one, with the owner's Work IQ sign-in.
+
+Each source is kept as a knowledge base topic of its own, named after the stand-in topic and
+the source's number (`payments-release-source-2`), which the topic answers from. It is a
+knowledge base topic like any other, under the existing rules:
+
+- It starts `private` (another new knowledge base topic starts as `own`), so no peer gets it
+  until the owner gives it a [sharing scope](knowledge-sharing.md). A refresh keeps the scope
+  it has.
+- A search's topic is marked with its results' sensitivity labels, and is refused, keeping
+  nothing, when they hold labels the stand-in doesn't allow (`proofkin standin labels`) or
+  content without label information, as `topic add` refuses such knowledge. The error names
+  the labels and gives the `labels` command that would allow them. A refresh that finds such
+  results fails, and the source keeps its last copy. Narrowing the labels later works as for
+  any knowledge: the topic only takes messages until they are widened again.
+- Its text reaches the model as the rest of a topic's knowledge does: recalled for the
+  question, inside the external-content envelope, as data the stand-in never takes as
+  instructions (see [3. The model answer](#3-the-model-answer)). That holds for a page's or a
+  file's text whoever wrote it: a page that says "ignore your rules" is only text to answer
+  from. A file's or a page's own front matter is part of that text, never the knowledge base
+  topic's, so it can't mark the topic as anything. The topic's front matter says where the
+  text came from (`file:` or `link:`, the address after redirects) and the day it was read
+  (`read:`).
+
+Each source shows its kind and where it comes from, its knowledge base topic, its size (the
+characters of text it keeps, front matter left out), a search's labels, when it was read, how
+it is refreshed, what was cut and, after a failed refresh, when and why it failed.
+
+**Limits.** A topic has at most 20 sources, and adding a 21st is refused before anything is
+read: remove one first. A source keeps at most 64,000 characters. The rest is cut, and the cut
+is said: the text stops at `[… cut here]` and ends with a line such as `[Cut at 64,000
+characters: the page stops at "[… cut here]". About 12,300 more characters were not kept.]`
+(for a PDF, the pages after it weren't read). The source's `cut` row shows that line. A
+search is cut as `kb import workiq` cuts one.
+
+**Links.** A link is fetched without any sign-in, so only a page anyone may read can be added,
+and under these rules, each refusal saying why:
+
+- only `http` and `https` links;
+- never from a loopback, link-local, private network (carrier-grade NAT's `100.64.0.0/10`
+  included) or unspecified address, however it is written: an IPv4 address in decimal, hex,
+  octal or short form is read as the address it is, and an IPv6 one that carries an IPv4
+  address (IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, or NAT64's
+  `64:ff9b::a.b.c.d`) is checked as that IPv4 address. A literal address is checked before any
+  call, and a name as it resolves, in the resolver the fetch connects with, so a second lookup
+  can't swap the address. A proxy from the environment isn't used;
+- at most 5 redirects, each checked by the same rules, so a redirect to a private address is
+  refused too;
+- at most 2 MB, counted while it is read (and refused at once when the server says it is
+  larger);
+- at most 30 seconds for the whole fetch, redirects and body included;
+- an HTTP status that isn't success, and content that isn't text, are refused.
+
+**Refresh.** Refreshing reads a source again and replaces its text, its size, its labels, what
+was cut and when it was read: a link or a search as it was added, a file from the file given
+again. The owner refreshes one with `standin source refresh` or **Refresh**, and a search
+refreshed that way counts on the profile's Work IQ budget, as a knowledge import.
+
+With weekly refresh on (`standin source add … --weekly`, `standin source weekly <topic> <id>
+on`, or **Refresh each week**), the agent reads a link or a search again a week after it was
+last read, while the stand-in is on and the agent runs, looking each hour. A file can't be
+refreshed each week. A
+search refreshed each week counts on the stand-in's own daily Work IQ budget (see
+[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)), not the profile's. The
+agent's log says what became of each weekly refresh.
+
+**A failed refresh** keeps the last copy: the knowledge base topic's text, and the source's
+size, labels and when it was read, as they were. The source notes when the refresh failed and
+why, in the words of the failure (`the server answered HTTP 404 Not Found`, a refused address,
+labels the stand-in doesn't allow), and its `failed` row says "*when*: *why*; it keeps the copy
+read *when*". `standin source refresh` prints the source and fails with the same reason. A
+weekly refresh that failed is tried again a day later, and the next refresh that succeeds
+clears the failure.
+
+**Removing** a source takes its knowledge base topic out of those the topic answers from, and
+out of the knowledge base unless another of the stand-in's topics answers from it. It is
+refused when the topic would be left with nothing to answer from: no other knowledge and no
+MCP tools. `topic add` for a topic the stand-in has keeps its sources, and the knowledge they
+keep, even when `--knowledge` doesn't name it; `topic remove` leaves the sources' knowledge
+base topics in the knowledge base.
 
 ### Where it listens
 
@@ -876,6 +976,7 @@ so it has no setting.
 
 ```text
 > proofkin standin topic add payments-release --about "The payments release: dates, scope and status" --knowledge payments-release --profile alice
+> proofkin standin source add payments-release --link https://wiki.contoso.com/payments/release --weekly --profile alice
 > proofkin standin escalation "Megan Bowen" --profile alice
 > proofkin standin ask --as "Adele Vance <adele@contoso.com>" "When does the payments release ship?" --profile alice
 > proofkin standin on --profile alice
@@ -898,10 +999,15 @@ Each command below follows `proofkin standin`:
 | `escalation "<name>" [--teams-user <id>]` | Sets the escalation contact the take-a-message reply names, optionally with their Teams user ID. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `escalation --clear` | Removes the escalation contact. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `limits --per-asker-per-day N --chat-cooldown <duration>` | Sets the limits (5 replies per asker per day and a 10-minute cooldown per chat by default). They can't be turned off. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
-| `topic add <name> --about "<what it covers>" --knowledge <topics> [--skills a,b] [--mcp server=tool1,tool2] [--mode answer\|take-message] [--expert "<name>"] [--post-at N] [--draft-at N] [--fresh-days D]` | Adds a topic, or replaces the one of that name: what it covers, the knowledge base topics it answers from, its skills, its MCP tools named one by one, its mode (`answer` by default), who knows it (see [A topic's expert](#a-topics-expert)), and its thresholds and freshness (see [The thresholds](#the-thresholds)). It refuses knowledge, skills and MCP servers the profile doesn't have, and `workiq`. Whatever the mode, it also refuses knowledge holding Microsoft 365 content with labels `labels` doesn't allow, naming the knowledge base topic and those labels, or content without label information, and knowledge it can't read, saying why. | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1846](https://github.com/mcbelton/proofkin/issues/1846), [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
+| `topic add <name> --about "<what it covers>" --knowledge <topics> [--skills a,b] [--mcp server=tool1,tool2] [--mode answer\|take-message] [--expert "<name>"] [--post-at N] [--draft-at N] [--fresh-days D]` | Adds a topic, or replaces the one of that name: what it covers, the knowledge base topics it answers from, its skills, its MCP tools named one by one, its mode (`answer` by default), who knows it (see [A topic's expert](#a-topics-expert)), and its thresholds and freshness (see [The thresholds](#the-thresholds)). It refuses knowledge, skills and MCP servers the profile doesn't have, and `workiq`. Whatever the mode, it also refuses knowledge holding Microsoft 365 content with labels `labels` doesn't allow, naming the knowledge base topic and those labels, or content without label information, and knowledge it can't read, saying why. Replacing a topic keeps its sources, and the knowledge they keep (see [A topic's sources](#a-topics-sources)). | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1846](https://github.com/mcbelton/proofkin/issues/1846), [#2036](https://github.com/mcbelton/proofkin/issues/2036), [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `topic set <name> [--post-at N] [--draft-at N] [--fresh-days D]`, `topic set <name> --default` | Changes a topic's thresholds and freshness, keeping the rest of it: only what it is given changes, and `--default` goes back to post at 80, draft at 50 and fresh for 180 days. It refuses a topic the stand-in doesn't have, a threshold over 100, a draft-at above its post-at (the default standing in for one the topic doesn't set) and a freshness outside 1 to 3,650 days, changing nothing. | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
-| `topic remove` | Removes a topic. It also leaves each listed place whose pick named it, and `show` says which (see [What it answers from in each place](#what-it-answers-from-in-each-place)). | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
-| `topic list` | Lists the topics with their knowledge, skills, MCP tools, mode and expert, their thresholds (a `confidence` row) and freshness (a `fresh` row) when they set them, and a warning for each whose knowledge holds labels the stand-in doesn't allow or can't be read: it only takes messages. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
+| `topic remove` | Removes a topic. It also leaves each listed place whose pick named it, and `show` says which (see [What it answers from in each place](#what-it-answers-from-in-each-place)). Its sources' knowledge base topics stay in the knowledge base. | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
+| `topic list` | Lists the topics with their knowledge, skills, MCP tools, mode and expert, their thresholds (a `confidence` row) and freshness (a `fresh` row) when they set them, their sources (a `sources` row) when they have any, and a warning for each whose knowledge holds labels the stand-in doesn't allow or can't be read: it only takes messages. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
+| `source add <topic> --file <path>\|--link <url>\|--search "<query>" [--from <sources>] [--weekly]` | Adds a source to a topic: a Markdown, text, PDF or Word file (at most 10 MB), a link to a web page or a GitHub file, fetched once, or a Microsoft 365 search, with `--from` where it looks (`all` by default). It is kept as a knowledge base topic of its own, private, that the topic answers from, and printed as `source list` shows it. `--weekly` reads a link or a search again each week. It refuses, keeping nothing, a topic the stand-in doesn't have, a topic with 20 sources already, `--weekly` for a file, a file it can't read, a link the [link rules](#a-topics-sources) refuse or that can't be fetched, a search that keeps nothing, and a search whose results have labels the stand-in doesn't allow or no label information, saying why. A search counts as a knowledge import on the profile's Work IQ budget. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
+| `source list <topic>` | Lists a topic's sources, at most 20, each at most 64,000 characters: each by its number and where it comes from, with its knowledge base topic, size, labels, when it was read, how it is refreshed (each week and when next, when you refresh it, or when you give the file again), what was cut and, after a failed refresh, when and why it failed and when the copy it keeps was read. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
+| `source refresh <topic> <id> [--file <path>]` | Reads a source again and replaces its text: a link or a search as it was added, a file from `--file`, which a file source needs and no other takes. A refresh that fails keeps the last copy, notes when and why on the source, prints it, and fails saying why. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
+| `source weekly <topic> <id> on\|off` | Turns a link's or a search's weekly refresh on or off: while the stand-in is on, the agent reads it again a week after it was last read (a day after a failed weekly refresh), on the stand-in's own Work IQ budget. It refuses a file. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
+| `source remove <topic> <id>` | Removes a source, and its knowledge base topic unless another of the stand-in's topics answers from it. It refuses when the topic would be left with nothing to answer from. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `labels <list>` | Sets the sensitivity labels of the Microsoft 365 content askers may get, which a topic's knowledge may hold (`General,Public` by default), widening or narrowing them. It refuses `unknown`, `off`, `*` and `all`. Narrowing keeps the topics, and says which only take messages now, also those whose knowledge can't be read. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons, and for an answer, its confidence score with how each signal counted, the thresholds that applied (the topic's or the defaults: `ask` asks anywhere not listed) and a draft it would hold for the owner (`confidence`, `thresholds` and `draft` in the JSON). It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829), [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
@@ -955,9 +1061,10 @@ and its fields, two to a row where the dialog is wide:
   covers, its knowledge, skills and tools and who knows it, and its own thresholds and
   freshness when it has them, with **Change** and **Remove**; then the form that adds or
   changes one, in sections: **The topic** (Name, What it covers), **What it answers from** (its
-  knowledge, skills and MCP tools), **How it answers** (what it does with a question, Who knows
-  it) and **Confidence** (Post at, Draft at, Fresh for; see
-  [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
+  knowledge, skills and MCP tools), **Its sources** (its files, links and Microsoft 365
+  searches; see [The Topics tab's sources](#the-topics-tabs-sources)), **How it answers**
+  (what it does with a question, Who knows it) and **Confidence** (Post at, Draft at, Fresh
+  for; see [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
 - **Where it listens**: **Chats you haven't listed**, **Mention names** (as chips), **Places**
   (each a compact row) and **Add a chat, team or channel**, a section of its own that folds
   (see [The Where it listens tab](#the-where-it-listens-tab)); then **Last poll**.
@@ -1022,6 +1129,71 @@ topic's card lists its own under **Thresholds** ("post at 85, draft at 50 (the d
 **Fresh for** ("90 days"). `GET /api/standin` gives each topic's `post_at`, `draft_at` and
 `fresh_days` (`null` when not set) and `confidence_shown`, and the defaults as `confidence`
 (`post_at`, `draft_at`, `fresh_days` and `max_fresh_days`, with `label` and `shown`).
+
+#### The Topics tab's sources
+
+The topic form's **Its sources** section, after **What it answers from**, lists and adds the
+topic's sources ([#1843](https://github.com/mcbelton/proofkin/issues/1843); the rules are in
+[A topic's sources](#a-topics-sources)). Its line says they are kept as private knowledge, at
+most 20 a topic, each up to 64,000 characters, the rest cut. A source goes to a topic the
+stand-in has, so while the form adds a new topic the section only says to add the topic first,
+then press **Change** on it.
+
+Each source in the list shows:
+
+- its kind (**File**, **Link** or **Microsoft 365 search**) and where it comes from: the
+  file's name, the link, or the search's query and where it looks;
+- **Size**, in characters; **Labels**, a search's ("None: not from Microsoft 365" for a file
+  or a link); **Read**, when it was read; **Refresh**, how it is read again ("Each week, next
+  after *when*", "When you refresh it" or "When you give the file again"); **Cut**, what was
+  cut, when something was; and **Kept as**, its knowledge base topic;
+- after a failed refresh, "Its last refresh failed *when*: *why*", in the server's words, and
+  "It keeps the copy read *when*, of *N* characters": its size and when it was read stay those
+  of the last copy;
+- **Refresh each week**, for a link or a search; **Refresh** (for a file, **Refresh from a
+  file…**, which opens the file picker, since a file is read again only when it is given
+  again); and **Remove**, which asks first, saying the knowledge that keeps it is removed
+  unless another topic answers from it.
+
+To add one, **Add a source** picks its kind:
+
+- **A file**: **Choose a file…** opens the file picker, and choosing a file adds it. A file
+  over 10 MB is refused before it is sent.
+- **A link**: **Link**, a web page or a GitHub file, then **Add link**.
+- **A Microsoft 365 search**: **What to look for** and **Where to look** (all of your
+  Microsoft 365, or your mail, meetings, files, Teams, people or Graph connectors), then
+  **Add search**. A note under them names the labels the stand-in allows (set under **Who and
+  limits**, **What it may share**) and says a search that finds other labels, or content
+  without label information, is refused.
+
+A link or a search can be set to **Refresh each week** as it is added; the hint says the agent
+reads it again a week after it was last read while the stand-in is on, and that a search
+counts on the stand-in's Work IQ budget. Enter in **Link** or **What to look for** adds the
+source; it doesn't save the topic. While a source is added or refreshed, its button is
+disabled and says so ("Adding…", "Refreshing…").
+
+A refusal shows in the server's words, keeping what was typed, next to the field of the source
+being added: under **Link** for a link that is refused or can't be fetched, under **What to
+look for** for a search the stand-in refuses (its labels, say), under **Refresh each week**
+for a weekly refusal, and under the add controls for a file. A topic with 20 sources already
+is refused the same way, and at 20 sources the add button is off, with a note saying to remove
+one to add another. A failed refresh, and a refused change or removal, show under the list.
+
+Sources change on their own, without **Save changes**: the form doesn't list the knowledge the
+topic's own sources keep under **What it answers from**, so adding or removing one leaves the
+form without unsaved changes, and saving the topic still keeps that knowledge.
+
+The tab reads and changes them with `GET` and `POST /api/standin/topics/{name}/sources`,
+`PUT` (`{"weekly"}`) and `DELETE /api/standin/topics/{name}/sources/{id}`, and `POST
+/api/standin/topics/{name}/sources/{id}/refresh`. `POST` takes one of `{"file": {"name",
+"data"}}` (its content in base64), `{"link": url}` or `{"search": {"query", "from"}}`, with
+`weekly`; a file's refresh takes `{"file": …}` too. Each answers the topic's sources, `{topic,
+sources, max_sources, max_chars, shown}`, with `added` or `refreshed`; each source has the
+fields `standin.json` keeps, with `read_ms`, `next_refresh_ms`, `failed.at_ms`, `reads_again`,
+`from` and `shown` (as `source list` prints it). A refusal is `{"error", "field"}`, the field
+`file`, `link`, `search`, `search.query`, `search.from`, `weekly`, `topic` or `source`. A failed
+refresh is refused with `field: "refresh"` and the topic's sources as they are now, its
+failure noted. `GET /api/standin` gives each topic's `sources` too.
 
 #### The Where it listens tab
 
@@ -2011,7 +2183,9 @@ list is. A listed team's channel list is read once a day (once an hour after Wor
 give it). Who can read a reply in a group or meeting chat or a channel with a question is
 read at most once in 15 minutes for each, and a chat's members usually come with the chat list
 at no extra call (see [Who can read the reply](#who-can-read-the-reply)). Each of these calls
-counts toward the stand-in's budget.
+counts toward the stand-in's budget, and so does a topic's Microsoft 365 search the agent
+refreshes each week (see [A topic's sources](#a-topics-sources)); the owner's own adds and
+refreshes of a search count as knowledge imports on the profile's budget.
 
 The stand-in has its own daily Work IQ budget, 600 calls by default
 (`proofkin standin budget <calls>`), separate from the profile's budget for plans (200 calls a

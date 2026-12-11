@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -16,7 +16,7 @@ const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
-  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks"];
+  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -47,6 +47,7 @@ const sandbox = Object.assign(loadApp({}), {
   },
   toast: (message) => toasts.push(message),
   stamp,
+  btoa,
   setTimeout,
   clearTimeout,
   console,
@@ -2233,6 +2234,233 @@ async function draftsCases() {
   audit(card);
 }
 
+// ---------- a topic's sources ----------
+/// A file the page's file picker gives: its name, size and bytes.
+class PickedFile {
+  constructor(name, text, size = null) {
+    const bytes = Buffer.from(text);
+    Object.assign(this, { name, type: "", size: size ?? bytes.length, bytes });
+  }
+  async arrayBuffer() {
+    return this.bytes.buffer.slice(this.bytes.byteOffset, this.bytes.byteOffset + this.bytes.length);
+  }
+}
+
+async function sourcesCases() {
+  const { audit, inOrder } = auditing();
+  const path = "/api/standin/topics/payments-release/sources";
+  const sourcesOf = async () => (await saved()).topics.find((t) => t.name === "payments-release").sources;
+  const item = (id) => $(`#standin-source-list li[data-id="${id}"]`);
+  /// The facts of source `id` as its row lists them: term → what it says.
+  const factsOf = (id) => {
+    const dl = item(id).querySelector("dl").children;
+    return Object.fromEntries(dl.filter((n) => n.localName === "dt").map((dt) => [dt.textContent, words(dt.nextElementSibling)]));
+  };
+  const file = (name, text) => ({ name, data: Buffer.from(text).toString("base64") });
+  /// Picks `picked` in the file picker `sel`, as the browser does once a button opened it.
+  const choose = (sel, picked) => {
+    $(sel).files = [picked];
+    return fire($(sel), "change");
+  };
+  const link = "http://127.0.0.1:9/notes";
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+
+  // A new topic has none yet: they are added to a topic the stand-in has. Its card lists them.
+  assert.ok(!$("#standin-sources-new").hidden && $("#standin-sources-body").hidden);
+  assert.equal(textOf("#standin-sources-new"), "Add the topic first, then press Change on it to add files, links and Microsoft 365 searches.");
+  const card = () => $('button[aria-label="Change payments-release"]').closest("li");
+  const cardFacts = () => Object.fromEntries(card().querySelectorAll("dl dt").map((dt) => [dt.textContent, words(dt.nextElementSibling)]));
+  assert.equal(cardFacts().Sources, `${link}; "launch plan" in email`);
+
+  // Changing the topic lists them, each with its kind, size, labels, when it was read, when it
+  // is read again, what was cut and the knowledge that keeps it; their knowledge isn't among
+  // the knowledge to pick, and nothing is unsaved.
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.ok($("#standin-sources-new").hidden && !$("#standin-sources-body").hidden);
+  let sources = await sourcesOf();
+  const [linked, searched] = sources;
+  assert.deepEqual(document.querySelectorAll("#standin-topic-form input.standin-knowledge").map((c) => c.value).sort(),
+    ["onboarding", "payments-release"]);
+  assert.equal($("#standin-topic-unsaved").textContent, "");
+  assert.deepEqual(words(item(1).querySelector(".standin-source-head")), `Link ${link}`);
+  assert.deepEqual(factsOf(1), {
+    Size: "18 characters", Labels: "None: not from Microsoft 365", Read: stamp(linked.read_ms),
+    Refresh: "When you refresh it", "Kept as": "payments-release-source-1",
+  });
+  assert.ok(!$("#standin-source-1-weekly").checked);
+  assert.equal($("#standin-source-1-refresh").textContent, "Refresh");
+  assert.equal(words(item(2).querySelector(".standin-source-head")), 'Microsoft 365 search "launch plan" in email');
+  assert.deepEqual(factsOf(2), {
+    Size: "17 characters", Labels: "General", Read: stamp(searched.read_ms),
+    Refresh: `Each week, next after ${stamp(searched.next_refresh_ms)}`, Cut: searched.cut,
+    "Kept as": "payments-release-source-2",
+  });
+  assert.ok($("#standin-source-2-weekly").checked);
+  audit(dialog);
+  inOrder(dialog, "input.standin-mcp-tool", "#standin-source-1-weekly", "#standin-source-1-refresh", "#standin-source-1-remove",
+    "#standin-source-2-weekly", "#standin-source-2-refresh", "#standin-source-2-remove", 'input[name="standin-source-kind"]',
+    "#standin-source-add", 'input[name="standin-topic-mode"]', "#standin-topic-submit");
+
+  // A file: Add opens the picker, and the file picked is added, as private knowledge the topic
+  // answers from.
+  assert.equal($("#standin-source-add").textContent, "Choose a file…");
+  assert.ok(!$("#standin-source-file-hint").hidden && $("#standin-source-link-field").hidden && $("#standin-source-weekly-field").hidden);
+  let sent = requests.length;
+  await fire($("#standin-source-add"), "click");
+  assert.equal(requests.length, sent, "Choose a file… only opens the picker");
+  await choose("#standin-source-file", new PickedFile("notes.md", "The release ships on 4 June."));
+  assert.deepEqual(requests[sent], { method: "POST", path });
+  assert.deepEqual(bodies[sent], { file: file("notes.md", "The release ships on 4 June.") });
+  sources = await sourcesOf();
+  assert.equal(sources.length, 3);
+  assert.equal(lastToast(), "Source notes.md added to payments-release");
+  assert.equal(words(item(3).querySelector(".standin-source-head")), "File notes.md");
+  assert.deepEqual(factsOf(3), {
+    Size: "28 characters", Labels: "None: not from Microsoft 365", Read: stamp(sources[2].read_ms),
+    Refresh: "When you give the file again", "Kept as": "payments-release-source-3",
+  });
+  assert.ok(!$("#standin-source-3-weekly"), "a file isn't refreshed each week");
+  assert.equal($("#standin-source-3-refresh").textContent, "Refresh from a file…");
+  assert.equal(document.activeElement, $("#standin-source-add"));
+  assert.ok(cardFacts().Sources.endsWith("; notes.md"), cardFacts().Sources);
+  assert.ok(!document.querySelectorAll("#standin-topic-form input.standin-knowledge").some((c) => c.value === "payments-release-source-3"));
+  assert.equal($("#standin-topic-unsaved").textContent, "", "adding a source leaves the topic form as it was");
+  // One over 10 MB is refused before it is sent.
+  sent = requests.length;
+  await choose("#standin-source-file", new PickedFile("big.pdf", "%PDF-", 11 * 1024 * 1024));
+  assert.equal(requests.length, sent);
+  assert.equal($("#standin-source-error").textContent,
+    "big.pdf is larger than 10 MB: a source file is PDF, Word (.docx), Markdown (.md) or text (.txt), up to 10 MB.");
+  assert.equal(document.activeElement, $("#standin-source-add"));
+
+  // A link that can't be fetched is refused next to it, in the server's words, keeping what
+  // was typed; Enter adds it too, without saving the topic.
+  await pick("standin-source-kind", "link");
+  assert.equal($("#standin-source-error").textContent, "", "picking another kind clears the error");
+  assert.ok(!$("#standin-source-link-field").hidden && !$("#standin-source-weekly-field").hidden && $("#standin-source-file-hint").hidden);
+  assert.equal($("#standin-source-add").textContent, "Add link");
+  await type("#standin-source-link", link);
+  tick("#standin-source-weekly");
+  let why = await refusal("POST", path, { link, weekly: true }, "link");
+  sent = requests.length;
+  const adding = fire($("#standin-source-add"), "click");
+  assert.equal($("#standin-source-add").textContent, "Adding…");
+  assert.ok($("#standin-source-add").disabled);
+  await adding;
+  assert.deepEqual(bodies[sent], { link, weekly: true });
+  shownAt("standin-source-link", why);
+  assert.equal($("#standin-source-link").value, link);
+  sent = requests.length;
+  const enter = await fire($("#standin-source-link"), "keydown", { key: "Enter" });
+  assert.ok(enter.defaultPrevented, "Enter doesn't submit the topic form");
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path }]);
+  shownAt("standin-source-link", why);
+  assert.equal((await sourcesOf()).length, 3, "a refused source keeps nothing");
+
+  // A Microsoft 365 search: what to look for, where, and the labels its askers may get; one
+  // refused shows next to what to look for.
+  await pick("standin-source-kind", "search");
+  assert.ok(!$("#standin-source-query-field").hidden && !$("#standin-source-from-field").hidden && $("#standin-source-link-field").hidden);
+  assert.equal($("#standin-source-add").textContent, "Add search");
+  const allowed = (await saved()).labels.labels;
+  assert.ok(allowed.length);
+  assert.equal(textOf("#standin-source-labels-hint"),
+    `What it finds keeps its sensitivity labels. Its askers may get ${allowed.join(", ")} (Who and limits, What it may share): a search that finds other labels, or content without label information, is refused.`);
+  await pickFrom("#standin-source-from", "email");
+  why = await refusal("POST", path, { search: { query: "", from: "email" }, weekly: true }, "search");
+  sent = requests.length;
+  await fire($("#standin-source-add"), "click");
+  assert.deepEqual(bodies[sent], { search: { query: "", from: "email" }, weekly: true });
+  shownAt("standin-source-query", why);
+  audit(dialog);
+
+  // A refresh that fails keeps the last copy: its size and when it was read stay, and it says
+  // why, in the server's words.
+  sent = requests.length;
+  const refreshing = fire($("#standin-source-1-refresh"), "click");
+  assert.equal($("#standin-source-1-refresh").textContent, "Refreshing…");
+  await refreshing;
+  assert.deepEqual(requests[sent], { method: "POST", path: `${path}/1/refresh` });
+  const failed = (await sourcesOf())[0];
+  assert.ok(failed.failed, "the refresh fails: a loopback link isn't fetched");
+  assert.equal(failed.read_ms, linked.read_ms);
+  assert.equal($("#standin-source-list-error").textContent, `Couldn't refresh ${link}: ${failed.failed.why}`);
+  assert.equal(textOf("#standin-source-1-failed"), `Its last refresh failed ${stamp(failed.failed.at_ms)}: ${failed.failed.why}`);
+  assert.ok(words(item(1)).includes(`It keeps the copy read ${stamp(linked.read_ms)}, of 18 characters.`), words(item(1)));
+  assert.equal(factsOf(1).Size, "18 characters");
+  assert.equal(factsOf(1).Read, stamp(linked.read_ms));
+  assert.equal($("#standin-source-1-refresh").getAttribute("aria-describedby"), "standin-source-1-failed");
+  assert.equal(document.activeElement, $("#standin-source-1-refresh"));
+  audit(dialog);
+
+  // Weekly refresh, on and off.
+  tick("#standin-source-1-weekly");
+  sent = requests.length;
+  await fire($("#standin-source-1-weekly"), "change");
+  assert.deepEqual([requests[sent], bodies[sent]], [{ method: "PUT", path: `${path}/1` }, { weekly: true }]);
+  let now = (await sourcesOf())[0];
+  assert.ok(now.weekly);
+  assert.equal(factsOf(1).Refresh, `Each week, next after ${stamp(now.next_refresh_ms)}`);
+  assert.equal(lastToast(), `${link} is refreshed each week`);
+  assert.equal(document.activeElement, $("#standin-source-1-weekly"));
+  assert.ok($("#standin-source-1-weekly").checked);
+  tick("#standin-source-1-weekly", false);
+  await fire($("#standin-source-1-weekly"), "change");
+  assert.ok(!(await sourcesOf())[0].weekly);
+  assert.equal(factsOf(1).Refresh, "When you refresh it");
+
+  // A file is refreshed from the file given again; one the agent can't read keeps the last copy.
+  sent = requests.length;
+  await fire($("#standin-source-3-refresh"), "click");
+  assert.equal(requests.length, sent, "Refresh from a file… only opens the picker");
+  await choose("#standin-source-3-file", new PickedFile("notes.md", "The release ships on 11 June."));
+  assert.deepEqual([requests[sent], bodies[sent]], [{ method: "POST", path: `${path}/3/refresh` }, { file: file("notes.md", "The release ships on 11 June.") }]);
+  assert.equal(lastToast(), "Refreshed notes.md");
+  assert.equal(factsOf(3).Size, "29 characters");
+  assert.equal($("#standin-source-list-error").textContent, "");
+  await choose("#standin-source-3-file", new PickedFile("notes.pdf", "not a PDF"));
+  now = (await sourcesOf())[2];
+  assert.ok(now.failed?.why.startsWith("notes.pdf is named as a PDF but isn't one"), JSON.stringify(now));
+  assert.equal($("#standin-source-list-error").textContent, `Couldn't refresh notes.md: ${now.failed.why}`);
+  assert.equal(factsOf(3).Size, "29 characters");
+
+  // At 20 sources, the most a topic has, Add is off, saying why; removing one turns it on.
+  await pick("standin-source-kind", "file");
+  for (let i = 0; i < 16; i += 1) {
+    assert.equal((await raw("POST", path, { file: file(`more-${i}.md`, `More ${i}.`) })).status, 200);
+  }
+  await fire($("#standin-source-add"), "click");
+  await choose("#standin-source-file", new PickedFile("last.md", "The last one."));
+  assert.equal((await sourcesOf()).length, 20);
+  assert.equal($("#standin-source-list").children.length, 20);
+  assert.equal(textOf("#standin-source-full"), "It has 20 sources, the most a topic has: remove one to add another.");
+  assert.ok($("#standin-source-add").disabled);
+  audit(dialog);
+  sent = requests.length;
+  await confirming($("#standin-source-2-remove"), true, 'Remove the source "launch plan" in email?');
+  assert.deepEqual(requests[sent], { method: "DELETE", path: `${path}/2` });
+  assert.equal(lastToast(), 'Source "launch plan" in email removed');
+  assert.ok(!item(2));
+  assert.equal(textOf("#standin-source-full"), "");
+  assert.ok(!$("#standin-source-add").disabled);
+  assert.ok(!cardFacts().Sources.includes("launch plan"));
+  // Added elsewhere meanwhile: the server's refusal says why.
+  assert.equal((await raw("POST", path, { file: file("elsewhere.md", "Added elsewhere.") })).status, 200);
+  why = await refusal("POST", path, { file: file("late.md", "Too late.") }, "file");
+  await fire($("#standin-source-add"), "click");
+  await choose("#standin-source-file", new PickedFile("late.md", "Too late."));
+  assert.equal($("#standin-source-error").textContent, why);
+  assert.ok(why.includes("20 sources already"), why);
+  assert.equal(document.activeElement, $("#standin-source-add"));
+  assert.equal((await sourcesOf()).length, 20);
+
+  // Cancel goes back to adding a topic.
+  await fire($("#standin-topic-cancel"), "click");
+  assert.ok(!$("#standin-sources-new").hidden && $("#standin-sources-body").hidden);
+}
+
 // ---------- labels, keyboard and contrast ----------
 const controls = 'button, input:not([type="hidden"]), select, textarea, a[href], summary';
 const named = `${controls}, progress, [tabindex], [role=tab], [role=radio], [role=tablist], [role=radiogroup]`;
@@ -2393,6 +2621,7 @@ async function accessibilityCases() {
     "#standin-topic-form": [
       ["The topic", ["#standin-topic-name", "#standin-topic-about"]],
       ["What it answers from", ["#standin-topic-knowledge", "#standin-topic-skills", "#standin-topic-mcp"]],
+      ["Its sources", ["#standin-sources-new", "#standin-source-list", "#standin-source-add"]],
       ["How it answers", ["#standin-topic-mode", "#standin-topic-expert"]],
       ["Confidence", ["#standin-topic-post-at", "#standin-topic-draft-at", "#standin-topic-fresh-days"]],
     ],
@@ -2529,6 +2758,7 @@ const cases = {
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
   "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
   confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
+  sources: sourcesCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

@@ -3127,6 +3127,17 @@ details.form-section { display: block; }
 .standin-topic-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .standin-topic-about { margin: 0; overflow-wrap: anywhere; }
 .standin-topic-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Topics › Its sources: each source a row, its kind and where it comes from, its facts, why its
+   last refresh failed, then its weekly refresh, Refresh and Remove; then adding one. */
+.standin-sources-body, .standin-source-add { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.standin-sources { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.standin-source { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.standin-source p { margin: 0; overflow-wrap: anywhere; }
+.standin-source-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; font-weight: 600; }
+.standin-source-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.standin-source-kinds { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+#standin-source-add { align-self: flex-start; }
+#standin-source-full:empty { display: none; }
 .standin-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 /* Try it: the question and its result side by side where the dialog is wide. */
 .standin-try { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; align-items: start; }

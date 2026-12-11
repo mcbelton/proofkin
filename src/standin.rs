@@ -45,7 +45,9 @@
 //! the owner as they named themselves (see [`owner_name`]), and each conversation hears the
 //! away line, or the owner's own away message, once while they are away (see
 //! [`conversations`]). Try it says what is missing for the stand-in to answer a question it
-//! takes a message for, and where to add it (see [`Missing`]).
+//! takes a message for, and where to add it (see [`Missing`]). A topic's sources, files, links
+//! and Microsoft 365 searches the owner adds to it, are each kept as knowledge it answers from,
+//! read again when the owner asks or each week (see [`sources`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -86,6 +88,7 @@ pub mod places;
 pub mod polls;
 mod responding;
 mod settings;
+pub mod sources;
 pub mod status;
 mod text;
 mod topics;
@@ -989,13 +992,25 @@ impl StandIn {
     /// Adds `topic` once it passes [`Topic::check`] against `profile` and its knowledge can be
     /// read and holds only Microsoft 365 content the stand-in's askers may get (see
     /// [`StandIn::labels`]), whatever its mode, or replaces the topic of that name (whatever
-    /// its case), keeping its place and the fields this version doesn't know. Returns whether
-    /// it replaced one; when a check fails, nothing changes.
+    /// its case), keeping its place, its sources (see [`sources`]), whose knowledge base topics
+    /// it still answers from while they exist, and the fields this version doesn't know.
+    /// Returns whether it replaced one; when a check fails, nothing changes.
     pub fn add_topic(&mut self, profile: &Profile, mut topic: Topic) -> Result<bool> {
+        let same = |old: &Topic| old.name.eq_ignore_ascii_case(&topic.name);
+        let index = self.topics.iter().position(same);
+        if let Some(index) = index {
+            topic.sources = self.topics[index].sources.clone();
+            let known = profile.knowledge().names();
+            for source in &topic.sources {
+                let name = &source.knowledge;
+                if known.contains(name) && !topic.knowledge.contains(name) {
+                    topic.knowledge.push(name.clone());
+                }
+            }
+        }
         topic.check(profile)?;
         self.check_labels(profile, &topic)?;
-        let same = |old: &Topic| old.name.eq_ignore_ascii_case(&topic.name);
-        match self.topics.iter().position(same) {
+        match index {
             Some(index) => {
                 let old = &mut self.topics[index];
                 let mut other = std::mem::take(&mut old.other);

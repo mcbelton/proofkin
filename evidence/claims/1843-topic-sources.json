@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TOPIC-SOURCES",
+      "area": "stand-in",
+      "claim": "A stand-in topic's sources (src/standin/sources.rs): a file (Markdown, text, PDF or Word, read as message attachments are), a link (fetched once with the link source fetch) or a Microsoft 365 search (run as kb import workiq runs one, marked with its results' labels) is each kept as a knowledge base topic of its own, private, which the topic answers from, and answers in Try it. The topic keeps with each source where it came from, its size, its labels, when it was read, what was cut and, after a failed refresh, when and why. A search whose labels the stand-in's labels don't allow, or without label information, is refused, saying why and how to allow them, and nothing is kept. A refresh reads the source again and replaces its text; one that fails keeps the last copy and says why; a file is read again only from the file given again. A topic has at most 20 sources, the 21st refused before anything is read, and a source keeps at most 64,000 characters, the rest cut with a line saying so. A link's text reaches the model as external content in an envelope it can't close, after the rule for external content. Weekly refresh, which the owner turns on per link or search (never a file), reads it again a week after it was read, or a day after a failed refresh, only while the stand-in is on, a search on the stand-in's own Work IQ budget. The web UI's routes add, list, refresh, change and remove sources as proofkin standin source does, naming the refused field. None of the tests reaches the network or Work IQ.",
+      "tests": [
+        "lib::standin::sources::each_kind_of_source_is_added_as_private_knowledge_and_answers_in_try_it",
+        "lib::standin::sources::a_labeled_source_the_stand_ins_labels_dont_allow_is_refused",
+        "lib::standin::sources::a_refresh_replaces_the_text_and_a_failed_one_keeps_the_last_copy",
+        "lib::standin::sources::a_topic_has_at_most_20_sources_of_at_most_64000_characters",
+        "lib::standin::sources::a_links_text_reaches_the_model_as_external_content",
+        "lib::standin::sources::weekly_refresh_runs_only_for_the_sources_turned_on_on_the_stand_ins_budget",
+        "ui::the_standin_api_adds_refreshes_and_removes_a_topics_sources"
+      ]
+    }
+  ]
+}
