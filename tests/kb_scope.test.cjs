@@ -76,6 +76,13 @@ const checkedScope = () => radios().filter((r) => r.checked).map((r) => r.value)
 const chips = (id) => $(id).querySelectorAll("label").map((l) => l.textContent);
 const lineOf = (list, name) => $(list).querySelectorAll("button").find((b) => b.querySelector(".task-title")?.textContent === name);
 const badgeOf = (list, name) => lineOf(list, name).querySelector(".sharing-badge");
+/// What the line of `name` in `list` says beyond what it shows: its button is named by what it
+/// shows, the badge with it (WCAG 2.5.3), and the rest is its description.
+const aboutOf = (list, name) => {
+  const line = lineOf(list, name);
+  assert.equal(line.getAttribute("aria-label"), null, `${name}'s button is named by what it shows`);
+  return $(`#${line.getAttribute("aria-describedby")}`).textContent;
+};
 
 /// What the endpoint answers for `method path` with the page's token, as JSON, with its status.
 async function raw(method, p) {
@@ -139,9 +146,9 @@ async function run() {
   // Each topic's line shows its scope, its tooltip why, and its button says it.
   assert.equal(badgeOf("#kb-list", "architecture").textContent, "Any peer");
   assert.equal(badgeOf("#kb-list", "architecture").getAttribute("title"), "Shared with any peer. Topics from before sharing scopes keep Any peer.");
-  assert.equal(lineOf("#kb-list", "architecture").getAttribute("aria-label"), "Open knowledge topic architecture, shared with any peer");
+  assert.equal(aboutOf("#kb-list", "architecture"), "Open knowledge topic, shared with any peer");
   assert.equal(badgeOf("#kb-list", "notes").textContent, "Own peers");
-  assert.equal(lineOf("#kb-list", "notes").getAttribute("aria-label"), "Open knowledge topic notes, shared with your own peers");
+  assert.equal(aboutOf("#kb-list", "notes"), "Open knowledge topic, shared with your own peers");
 
   // Opened, a topic says who it goes to and why, with the four scopes to choose from, each
   // saying what it does; nothing to save yet.
@@ -182,7 +189,7 @@ async function run() {
   assert.ok(save().disabled && cancel().disabled, "saved: nothing left to save");
   assert.equal(sandbox.document.activeElement, radios().find((r) => r.value === "peers"), "focus on the scope it saved");
   assert.equal(badgeOf("#kb-list", "notes").textContent, "Named peers");
-  assert.equal(lineOf("#kb-list", "notes").getAttribute("aria-label"), "Open knowledge topic notes, shared with your own peers, @alice and #devboxes");
+  assert.equal(aboutOf("#kb-list", "notes"), "Open knowledge topic, shared with your own peers, @alice and #devboxes");
 
   // Marking it personal picks Private, and saving makes it private until it gets another scope.
   const personal = $("#run-sharing-personal");
@@ -195,7 +202,7 @@ async function run() {
   assert.equal($("#run-sharing-now").textContent, "Private to you: no plan step gets it. You marked it personal: it stays private until you give it another scope.");
   assert.equal(toasts.at(-1), "Topic notes: private to you, marked personal");
   assert.equal(badgeOf("#kb-list", "notes").textContent, "Private");
-  assert.equal(lineOf("#kb-list", "notes").getAttribute("aria-label"), "Open knowledge topic notes, private to you");
+  assert.equal(aboutOf("#kb-list", "notes"), "Open knowledge topic, private to you");
 
   // Only the owner changes it: without the page's token, or with another, the agent refuses
   // and the topic keeps its scope and its mark.
@@ -239,9 +246,9 @@ async function run() {
   // personal mark); a built-in skill has no scope.
   await page.loadSkills();
   assert.equal(badgeOf("#skill-list", "house-style").textContent, "Any peer");
-  assert.equal(lineOf("#skill-list", "house-style").getAttribute("aria-label"), "Open skill house-style, shared with any peer");
+  assert.equal(aboutOf("#skill-list", "house-style"), "Open skill, shared with any peer");
   assert.equal(lineOf("#skill-list", "code-review").querySelector(".sharing-badge"), null, "a built-in skill has no scope");
-  assert.equal(lineOf("#skill-list", "code-review").getAttribute("aria-label"), "Open skill code-review");
+  assert.equal(aboutOf("#skill-list", "code-review"), "Open skill");
   await open("#skill-list", "house-style");
   assert.equal($("#run-sharing-now").textContent, "Shared with any peer. Every skill of yours starts as Any peer.");
   assert.equal($("#run-sharing-personal"), null, "only topics are marked personal");

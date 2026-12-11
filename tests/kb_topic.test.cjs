@@ -67,7 +67,9 @@ for (const id of ["#run-dialog", "#confirm-dialog"]) {
 const runDialog = $("#run-dialog");
 const remove = $("#run-delete-topic");
 const error = $("#run-delete-error");
-const listed = () => $("#kb-list").querySelectorAll("li").map((li) => li.textContent);
+// What each line shows: its button's words (its description is read, not shown), or the empty
+// list's.
+const listed = () => $("#kb-list").querySelectorAll("li").map((li) => (li.querySelector("button") ?? li).textContent);
 const tick = async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 };
@@ -78,11 +80,14 @@ async function raw(method, p) {
   return { status: res.status, body: await res.json() };
 }
 
-/// Opens the knowledge topic `name` from its line in the Knowledge list: its button says who it
-/// is shared with (each topic here is new, so its own peers').
+/// Opens the knowledge topic `name` from its line in the Knowledge list: its button is named by
+/// what it shows, and its description says who it is shared with (each topic here is new, so
+/// its own peers').
 async function open(name) {
-  const line = $("#kb-list").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === `Open knowledge topic ${name}, shared with your own peers`);
+  const line = $("#kb-list").querySelectorAll("button").find((b) => b.querySelector(".task-title")?.textContent === name);
   assert.ok(line, `the Knowledge list has ${name}: ${listed()}`);
+  assert.equal(line.getAttribute("aria-label"), null);
+  assert.equal($(`#${line.getAttribute("aria-describedby")}`).textContent, "Open knowledge topic, shared with your own peers");
   line.focus();
   await fire(line, "click");
   assert.ok(runDialog.open, `${name} opens`);
