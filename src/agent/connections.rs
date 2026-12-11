@@ -537,6 +537,7 @@ impl Inner {
         }
         if let Some(running) = served.running.get_mut(&key) {
             running.awaiting_replay = None;
+            running.named = None;
             let last = self.last_progress.lock().unwrap().get(&key).cloned();
             if let Some(progress) = last {
                 let _ = handle.tx.send(Message::TaskProgress {
@@ -568,6 +569,7 @@ impl Inner {
                     .and_then(Origin::describe)
                     .map(|label| peer_control::clean_label(&label)),
                 awaiting_replay: None,
+                named: None,
                 branch: task.pull_request.as_ref().map(|ask| ask.branch.clone()),
                 sessions: crate::housekeeping::SessionIds::default(),
             },
@@ -643,7 +645,8 @@ impl Inner {
     }
 
     /// Gives a reconnected peer time to ask again, without affecting steps it re-sends.
-    /// Called with `peers` locked so replay cannot race marking the tasks.
+    /// Called with `peers` locked so replay cannot race marking the tasks. A step the peer
+    /// names as one its kept runs still wait for waits longer (see [`Self::keep_named_steps`]).
     fn wait_for_step_replays(self: &Arc<Self>, peer: EndpointId, conn_id: u64) {
         let mut waiting = false;
         for ((p, _), task) in &mut self.served.lock().unwrap().running {
@@ -655,7 +658,43 @@ impl Inner {
         if !waiting {
             return;
         }
-        let deadline = tokio::time::Instant::now() + self.step_replay_grace;
+        self.stop_unreplayed(peer, conn_id, self.step_replay_grace, false);
+    }
+
+    /// Keeps the plan steps `peer` names on connection `conn_id` as ones its kept runs still
+    /// wait for (#1991) past the grace it has to ask again, up to
+    /// [`AgentConfig::step_named_wait`]: its restart may take longer than the grace before its
+    /// runs go on. Each one still stops once that wait runs out unless the peer sends it again
+    /// or stops it. Steps it doesn't name stop after the grace, as before.
+    pub(super) fn keep_named_steps(self: &Arc<Self>, peer: EndpointId, conn_id: u64, ids: &[u64]) {
+        let peers = self.peers.lock().unwrap();
+        // An old reader cannot name steps on behalf of the current connection.
+        if peers.get(&peer).map(|handle| handle.conn_id) != Some(conn_id) {
+            return;
+        }
+        let mut named = false;
+        for ((p, task_id), task) in &mut self.served.lock().unwrap().running {
+            if *p == peer && task.awaiting_replay == Some(conn_id) && ids.contains(task_id) {
+                task.named = Some(conn_id);
+                named = true;
+            }
+        }
+        drop(peers);
+        if named {
+            self.stop_unreplayed(peer, conn_id, self.step_named_wait, true);
+        }
+    }
+
+    /// Once `wait` has passed, stops `peer`'s plan steps still waiting since connection
+    /// `conn_id` for it to ask again: those it named (`named`), or those it didn't.
+    fn stop_unreplayed(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        conn_id: u64,
+        wait: Duration,
+        named: bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + wait;
         let inner = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
@@ -665,11 +704,32 @@ impl Inner {
                 return; // A new outage is in progress; wait for its own limits.
             }
             for ((p, _), task) in &mut inner.served.lock().unwrap().running {
-                if *p == peer && task.awaiting_replay == Some(conn_id) {
+                if *p == peer
+                    && task.awaiting_replay == Some(conn_id)
+                    && (task.named == Some(conn_id)) == named
+                {
                     task.stop(TaskStop::NotReplayed);
                 }
             }
         });
+    }
+
+    /// Names to `peer`, as it connects, the plan steps this agent's kept runs still wait for
+    /// there and haven't sent again (#1991), so it keeps them past its grace.
+    pub(super) fn name_kept_steps(&self, peer: EndpointId, tx: &mpsc::UnboundedSender<Message>) {
+        let mut task_ids: Vec<u64> = self
+            .named_steps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| **p == peer)
+            .map(|(task_id, _)| *task_id)
+            .collect();
+        if task_ids.is_empty() {
+            return;
+        }
+        task_ids.sort_unstable();
+        let _ = tx.send(Message::KeptSteps { task_ids });
     }
 
     /// Cancels the tasks this agent gave its peers, except those a plan run waits for
@@ -1039,6 +1099,8 @@ async fn run_connection(
     drop(dialed);
     inner.received_catalog(peer_id, &name, catalog);
     inner.send_held(peer_id, &tx);
+    // The steps its kept runs still wait for there, named before any is sent again (#1991).
+    inner.name_kept_steps(peer_id, &tx);
     // It proves its GitHub account again on every connection.
     inner.challenge_account(peer_id, conn_id, &tx, None);
     // And asks GitHub again about its folders whose check failed for a moment: the network
@@ -1382,6 +1444,10 @@ async fn run_connection(
                     if let Some(task) = served.running.get_mut(&key) {
                         task.stop(TaskStop::Requested);
                     }
+                }
+                // Its requester's kept runs still wait for these steps (#1991).
+                Message::KeptSteps { task_ids } => {
+                    inner.keep_named_steps(peer_id, conn_id, &task_ids);
                 }
                 // Its requester changed where its task waits in the queue (#1839).
                 Message::TaskRank { task_id, rank } => inner.rerank((peer_id, task_id), rank),
@@ -1940,6 +2006,160 @@ pub(super) mod tests {
             .expect("a step the current requester did not replay stops");
         assert!(matches!(reason, Ok(TaskStop::NotReplayed)));
         assert!(reconnected.elapsed() >= replay_grace);
+    }
+
+    /// A worker whose requester `boss` reconnected as connection 2, with two plan steps it
+    /// served on connection 1: 147 (`named`) and 148 (`unnamed`).
+    struct Reconnected {
+        worker: Agent,
+        boss: EndpointId,
+        named: oneshot::Receiver<TaskStop>,
+        unnamed: oneshot::Receiver<TaskStop>,
+        task: LlmTask,
+        origin: Origin,
+        _sent: Vec<mpsc::UnboundedReceiver<Message>>,
+    }
+
+    async fn reconnected_worker(replay_grace: Duration, named_wait: Duration) -> Reconnected {
+        let mut config = local_peer("worker");
+        config.step_replay_grace = replay_grace;
+        config.step_named_wait = named_wait;
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let boss = SecretKey::generate().public();
+        let (_, first) = register_task_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "still working");
+        let origin = Origin {
+            step: Some("ui".into()),
+            ..Origin::default()
+        };
+        let inner = &worker.inner;
+        let named = inner
+            .begin_serving(1, (boss, 147), &task, Some(&origin))
+            .unwrap();
+        let unnamed = inner
+            .begin_serving(1, (boss, 148), &task, Some(&origin))
+            .unwrap();
+
+        tokio::time::pause();
+        let (registration, second) = register_task_peer(&worker, boss, 2);
+        assert!(matches!(registration, Registration::Replaced));
+        Reconnected {
+            worker,
+            boss,
+            named,
+            unnamed,
+            task,
+            origin,
+            _sent: vec![first, second],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_step_sent_again_after_the_replay_grace_keeps_running() {
+        let (replay_grace, named_wait) = (Duration::from_secs(2), Duration::from_secs(60));
+        let Reconnected {
+            worker,
+            boss,
+            mut named,
+            unnamed,
+            task,
+            origin,
+            _sent,
+        } = reconnected_worker(replay_grace, named_wait).await;
+        let inner = &worker.inner;
+        let connected = tokio::time::Instant::now();
+        // The boss's kept runs wait for 147 there; 99 isn't running, and an old reader's names
+        // count for nothing.
+        inner.keep_named_steps(boss, 1, &[148]);
+        inner.keep_named_steps(boss, 2, &[147, 99]);
+
+        let reason = tokio::time::timeout(replay_grace + Duration::from_secs(1), unnamed)
+            .await
+            .expect("a step no kept run names stops after the grace");
+        assert!(matches!(reason, Ok(TaskStop::NotReplayed)));
+        assert!(connected.elapsed() >= replay_grace);
+
+        // The boss's run sends it again well after the grace: it is the same task, still running.
+        tokio::time::sleep(replay_grace * 5).await;
+        assert!(matches!(
+            named.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(connected.elapsed() > replay_grace * 5);
+        assert!(
+            inner
+                .begin_serving(2, (boss, 147), &task, Some(&origin))
+                .is_none()
+        );
+        assert!(
+            inner
+                .served
+                .lock()
+                .unwrap()
+                .running
+                .contains_key(&(boss, 147))
+        );
+
+        // And it isn't stopped once the named wait runs out either.
+        tokio::time::sleep(named_wait).await;
+        assert!(matches!(
+            named.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_named_step_never_sent_again_stops_once_its_wait_runs_out() {
+        let (replay_grace, named_wait) = (Duration::from_secs(2), Duration::from_secs(60));
+        let Reconnected {
+            worker,
+            boss,
+            named,
+            _sent,
+            ..
+        } = reconnected_worker(replay_grace, named_wait).await;
+        let connected = tokio::time::Instant::now();
+        worker.inner.keep_named_steps(boss, 2, &[147]);
+
+        let reason = tokio::time::timeout(named_wait + Duration::from_secs(1), named)
+            .await
+            .expect("a named step its boss never sends again doesn't run forever");
+        assert!(matches!(reason, Ok(TaskStop::NotReplayed)));
+        assert!(connected.elapsed() >= named_wait);
+    }
+
+    #[tokio::test]
+    async fn the_boss_names_its_kept_steps_to_each_peer_until_it_lets_go_of_them() {
+        let worker = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let mut config = local_peer("boss");
+        config.kept_steps = vec![(worker, 9), (other, 4), (worker, 3)];
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let named = |peer| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            boss.inner.name_kept_steps(peer, &tx);
+            rx.try_recv().ok()
+        };
+        assert!(matches!(
+            named(worker),
+            Some(Message::KeptSteps { task_ids }) if task_ids == vec![3, 9]
+        ));
+        assert!(named(SecretKey::generate().public()).is_none());
+
+        // A run that doesn't go on lets go of its steps: the connected peer is told to stop it.
+        let mut sent = connected_peer(&boss, other, 1);
+        assert_eq!(boss.release_kept_steps(&[4, 5]), vec![4]);
+        assert!(
+            std::iter::from_fn(|| sent.try_recv().ok())
+                .any(|message| matches!(message, Message::TaskCancel { task_id: 4 }))
+        );
+        assert!(named(other).is_none());
+        // One its run sends again isn't named on the next connection.
+        let _ = boss.rejoin_task(worker, 9, LlmTask::new(Provider::Copilot, "ui"), None);
+        assert!(matches!(
+            named(worker),
+            Some(Message::KeptSteps { task_ids }) if task_ids == vec![3]
+        ));
     }
 
     #[tokio::test]

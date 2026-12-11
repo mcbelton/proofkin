@@ -1325,7 +1325,9 @@ The worker keeps the step's result for 24 hours after it finishes. When the requ
 reconnects and sends the same request, the worker sends the latest progress or the
 kept result without starting over. If the requester reconnects but doesn't ask again
 within two minutes, the worker stops the step with **stopped: boss no longer waits for
-it**. If the requester stays away for 24 hours, it says **stopped: boss was gone for 24 h**.
+it**. A step the requester names as one its kept runs still wait for after a restart waits
+up to 30 minutes instead ([a plan run goes on after its agent restarts](#plan-resume)). If
+the requester stays away for 24 hours, it says **stopped: boss was gone for 24 h**.
 
 An agent that stops on purpose (Ctrl+C, or **Stop** on a digital worker) says so first:
 the tasks it runs for you fail at once ("worker stopped before it finished the task"),
@@ -2651,11 +2653,42 @@ again (it waits up to 30 seconds for them):
 
 So a web UI plan's remote steps aren't cancelled when the agent stops: its peers keep
 working for up to 24 hours without it, and keep their results for 24 hours after finishing.
-The restarted agent has two minutes after reconnecting to ask for its running steps
-again. Task ids go on after a restart (`next-task-id`), so a peer never takes a new task
-for one it is still running. An explicitly cancelled run isn't restarted automatically;
-resume it from its saved record instead. Leaving the terminal prompt cancels and saves
-any `/plan` run still going.
+The restarted agent has two minutes (120 s) after reconnecting to ask for its running steps
+again. Its runs can take longer than that to go on, so as it starts, the web UI reads from
+`runs-in-progress\` the steps its kept runs still wait for at peers, and as the agent
+connects to each peer, it names the ones that run there before any is sent again:
+
+- A peer keeps each step named this way past the 120 s grace until the run sends it again,
+  up to 30 minutes from that connection. A named step no run sends again by then is
+  stopped, so it doesn't run forever.
+- A step no kept run names is still stopped after the 120 s grace with **stopped: boss no
+  longer waits for it**.
+- A kept run that doesn't go on after the restart, or ends before it sent a step again, lets
+  go of its named steps: each one's peer is told to stop it.
+- A peer on an older release ignores the names and keeps the 120 s grace.
+
+A kept step can still come back **stopped: boss no longer waits for it**: its peer is on an
+older release, or its 30 minutes ran out. If that answer comes in the first 20 minutes after
+the agent started, it is a machine reason, not the step's own failure. The run sends the
+step again as new work, and a pull request step goes on with the pull request it followed.
+It is resumed automatically, so neither its plan nor the plans waiting for it wait for a
+person. After those 20 minutes, the step fails as before. For each step its run waited for
+at a peer, the step's card in **Tasks** and on [the plan graph](#the-plan-graph) says what
+became of it, and so does the feed (`Plan run <run>: step <step> ...`):
+
+| What became of it | Its card | The feed |
+| --- | --- | --- |
+| Its run sent it again to its peer | *Sent again to w2 after the restart* | `sent again to w2 after the restart` |
+| Its peer had stopped it, and it went again as new work | A **Resumed automatically** badge: *w2 had stopped it with “no longer waits for it” before the restarted run sent it again, so it is sent again as new work, for machine reasons, not as a failure* | `w2 had stopped it before the restarted run sent it again: it is sent again as new work, for machine reasons`, which the step's note says too |
+| Its run ended before it sent the step again | A warning: *Not sent again to w2 after the restart: its run had ended first, and w2 is told to stop it* | A warning with the same words |
+| Its run doesn't go on after the restart | A warning: *Not sent again to w2 after the restart: its run doesn't go on after the restart, and w2 is told to stop it* | A warning with the same words, after `Plan run <run> doesn't go on after the restart: <why>` |
+
+If a step still stops this way, see
+[A step stopped with "no longer waits for it"](docs/troubleshooting.md#a-step-stopped-with-no-longer-waits-for-it).
+Task ids go on after a restart (`next-task-id`), so a peer never takes a new task for one it
+is still running. An explicitly cancelled run isn't restarted automatically; resume it from
+its saved record instead. Leaving the terminal prompt cancels and saves any `/plan` run
+still going.
 
 <a id="plan-pause"></a>
 
@@ -3204,7 +3237,11 @@ member whose provider refused its model at session start in the last 30 minutes
 lacks the model or is empty, and a step pinned to a peer that refused its model waits for it,
 saying why on its card
 ([A peer whose provider refuses the model](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)).
-Such a refusal uses up no attempt and never stops a run, so it starts no resume. Each
+Such a refusal uses up no attempt and never stops a run, so it starts no resume. After the
+boss restarts, a step its run sent again that comes back **stopped: boss no longer waits for
+it** within 20 minutes of the boss's start goes again as new work in the same run, with
+**Resumed automatically** on its card
+([a plan run goes on after its agent restarts](#plan-resume)). Each
 resume's reason and try number are in the feed (on the terminal, in the output) and the
 evidence run. After two automatic resumes the boss tells the owner if the plan stops again.
 Checks that ran and failed, rejected sign-offs, cancelled runs, and work a model says it

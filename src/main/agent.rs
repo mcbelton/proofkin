@@ -182,6 +182,12 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.housekeeping = Some(profile.clone());
         // Task ids go on after a restart (a plan run resumed waits for its old ones).
         config.task_ids = Some(profile.task_ids_path());
+        // The steps its kept plan runs wait for at peers, which the web UI's runs go on with:
+        // named to each peer as it connects, so the peer keeps them until the runs send them
+        // again, however long the restart takes (#1991).
+        if args.ui {
+            config.kept_steps = proofkin::ui::kept_plan_steps(&profile.runs_in_progress_dir());
+        }
         config.pull_retries = Some(profile.clone());
         // An owner's agent publishes what their factory shares with peers (a worker owns none).
         if profile.config.owner.is_none() {

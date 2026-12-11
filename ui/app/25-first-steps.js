@@ -580,6 +580,31 @@ function stepPlacedText(t) {
   return parts.length ? parts.join("; ") : null;
 }
 
+/** What plan step task `t`'s card says of what became of it when the boss restarted while its
+ * run waited for it at a peer (its `restart`, #1991): sent again to that peer; resumed
+ * automatically as new work, its peer having stopped it as one the boss no longer waited for;
+ * or not sent again, and why (`warn`). Its `lead` is a badge's words, and its `text` leaves out
+ * what its progress (while that shows) or its note says already. Null when nothing is left. */
+function stepRestartWords(t) {
+  const r = t.restart;
+  if (!r?.text) return null;
+  const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
+  const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
+  const said = shown.some((text) => text.includes(r.text));
+  if (r.sent_again && r.text.includes("as new work")) {
+    const peer = r.peer || "its peer";
+    return {
+      lead: "Resumed automatically",
+      text: said ? `${peer} had stopped it with “no longer waits for it” after the restart`
+        : `${peer} had stopped it with “no longer waits for it” before the restarted run sent it again, `
+          + "so it is sent again as new work, for machine reasons, not as a failure",
+      warn: false,
+    };
+  }
+  if (said) return null;
+  return { lead: null, text: `${r.text.charAt(0).toUpperCase()}${r.text.slice(1)}`, warn: !r.sent_again };
+}
+
 function taskNode(t, planGoing = false) {
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
@@ -684,6 +709,14 @@ function taskNode(t, planGoing = false) {
   const placed = stepPlacedText(t);
   if (placed) {
     node.append(el("p", { class: "task-meta step-placed", title: "Why the boss sent it to this peer", text: placed }));
+  }
+  // What became of it when the boss restarted while its run waited for it at a peer (#1991).
+  const restart = stepRestartWords(t);
+  if (restart) {
+    node.append(el("p", {
+      class: `task-meta step-restart${restart.warn ? " warn-text" : ""}`,
+      title: "What became of this step when the boss restarted",
+    }, restart.lead ? el("span", { class: "badge", text: restart.lead }) : null, restart.lead ? " " : null, restart.text));
   }
   // Where a plan step waits for room, its place in line, and that it moved up a priority for
   // waiting long (#1839).

@@ -298,6 +298,7 @@ const planGraph = (() => {
         wait: waitOf(t, status, statuses),
         waited: card.waits ?? [],
         placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),
+        restart: restartOf(t),
       };
     }));
     const run = steps.find((s) => s.t.plan_run)?.t.plan_run ?? {};
@@ -317,6 +318,14 @@ const planGraph = (() => {
     const said = shown.filter(Boolean);
     const parts = String(placed).split("; ").filter((part) => part && !said.some((text) => text.includes(part)));
     return parts.length ? parts.join("; ") : null;
+  }
+
+  /// What became of step task `t` when the boss restarted (#1991), as its card in Tasks says it
+  /// (stepRestartWords, ui/app/25-first-steps.js), in one line; null when that says nothing.
+  function restartOf(t) {
+    const words = typeof stepRestartWords === "function" ? stepRestartWords(t) : null;
+    if (!words) return null;
+    return words.lead ? `${words.lead}: ${words.text}` : words.text;
   }
 
   /// The peer task `t` runs on, as " on w1", if known.
@@ -556,7 +565,8 @@ const planGraph = (() => {
   };
 
   /// What node `n`'s card says under its name, title, kind and status: what it is doing now
-  /// (under its status's words), the change a model suggests (`mark`), the plan check's
+  /// (under its status's words), why the boss sent it there and what became of it when the boss
+  /// restarted, the change a model suggests (`mark`), the plan check's
   /// `problems` with it, its checks, its model and effort, and its issue and pull request (a
   /// running plan's pull request step says when it has none yet).
   function cardLines(n, problems, mark) {
@@ -565,6 +575,7 @@ const planGraph = (() => {
     return [
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
       n.status && n.status !== "resumed" && n.placed ? { role: "placed", text: n.placed, indent: true } : null,
+      n.status && n.status !== "resumed" && n.restart ? { role: "restart", text: n.restart, indent: true } : null,
       mark ? { role: "mark", text: MARKS[mark].line } : null,
       ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
       checks ? { role: "checks", text: `Checks: ${checks}` } : null,
@@ -949,6 +960,7 @@ const planGraph = (() => {
     warning: "pg-line pg-problem",
     now: "pg-line pg-now",
     placed: "pg-line pg-placed",
+    restart: "pg-line pg-restart",
     checks: "pg-line pg-checks",
     model: "pg-line pg-model",
     "pull-state": "pg-line pg-pull-state",

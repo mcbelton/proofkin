@@ -257,6 +257,14 @@ pub enum Message {
     TaskCancel {
         task_id: u64,
     },
+    /// The plan steps the requester's kept runs still wait for at this worker, read from their
+    /// journals as it starts again (#1991). Sent as it connects, before its runs go on: the
+    /// worker keeps each of them running, past the usual grace for its requester to send its
+    /// steps again, until the requester sends it again or stops it. Older peers ignore it and
+    /// keep the grace.
+    KeptSteps {
+        task_ids: Vec<u64>,
+    },
     /// The requester's new rank for its task `task_id` (#1839): its plan's priority changed,
     /// its owner moved it in line by hand, or it moved up for waiting past the limit. The
     /// worker puts the tasks waiting for its slots in the new order. Sent only to peers whose
@@ -2771,6 +2779,29 @@ mod tests {
                     ..Default::default()
                 },
             }
+        );
+    }
+
+    #[test]
+    fn kept_steps_round_trip_and_older_workers_ignore_them() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            TaskCancel {
+                task_id: u64,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+
+        let message = Message::KeptSteps {
+            task_ids: vec![1285, 1301],
+        };
+        let wire = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
+        assert_eq!(
+            serde_json::from_str::<Older>(&wire).unwrap(),
+            Older::Unknown
         );
     }
 

@@ -18195,6 +18195,28 @@ fn a_steps_card_says_why_the_boss_sent_it_where_it_runs() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A plan step's card in Tasks and on the plan graph says what became of it when the boss
+/// restarted while its run waited for it at a peer (#1991): sent again to that peer; resumed
+/// automatically as new work after its peer stopped it with "no longer waits for it"; or not
+/// sent again, as a warning, and why. Neither says what its progress or note says already. The
+/// cases (tests/step-restart.test.cjs) run in node on the small fake page of
+/// tests/fake-page.cjs.
+#[test]
+fn a_steps_card_says_what_became_of_it_when_the_boss_restarted() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step-restart.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step restart tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A stopped run offers Resume… on its plan's card in Tasks and in its evidence run, whose
 /// line also links the run it resumes and the runs that resume it. The dialog lists what
 /// resuming reuses and runs, then each failed step's choice and a note, labelled above and

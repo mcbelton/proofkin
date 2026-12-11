@@ -398,6 +398,7 @@ pub(super) fn step_view(
         attachments: Vec::new(),
         chat: None,
         asked_again: None,
+        restart: None,
     }
 }
 

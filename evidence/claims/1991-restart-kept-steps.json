@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "NET-RESTART-KEPT-1",
+      "area": "network",
+      "claim": "As the boss starts, it reads from its kept plan runs' journals the steps they still wait for at peers as tasks (all but those that had ended), and as it connects to a peer it names that peer's with a KeptSteps message, before its runs go on. The worker keeps a named running step past the 2 min replay grace until the boss sends it again or stops it, for up to 30 min, after which it stops with 'stopped: boss no longer waits for it'. A step no kept run names still stops once the grace runs out, and names an older connection sends count for nothing. A worker that gets no names (an older boss) keeps the grace as before, and a worker that doesn't know KeptSteps ignores it. A step the boss's run sends again isn't named on its next connection, and a kept run that doesn't go on after the restart lets go of its steps: each connected peer is told to stop its own, and the step's card and the feed say it wasn't sent again and why.",
+      "tests": [
+        "lib::agent::connections::a_named_step_sent_again_after_the_replay_grace_keeps_running",
+        "agents::a_restarted_boss_keeps_the_steps_it_names_past_the_replay_grace",
+        "lib::agent::connections::a_named_step_never_sent_again_stops_once_its_wait_runs_out",
+        "lib::agent::connections::the_boss_names_its_kept_steps_to_each_peer_until_it_lets_go_of_them",
+        "lib::protocol::kept_steps_round_trip_and_older_workers_ignore_them",
+        "lib::ui::plan_runs::a_kept_run_that_does_not_go_on_lets_go_of_its_named_steps_and_says_so"
+      ]
+    },
+    {
+      "id": "NET-RESTART-KEPT-2",
+      "area": "network",
+      "claim": "A step a run waited for at a peer when the boss restarted, taken up again and stopped there as one the boss no longer waited for ('no longer waits for it'), within 20 min of the boss's start, is sent again as new work for machine reasons rather than failing: its plan goes on, and the steps after it run with no one asked. The step's card and the feed say it was sent again after the restart ('sent again to worker after the restart'), and then that its peer had stopped it before the restarted run sent it again and it is sent again as new work, for machine reasons; the step's result note says so too.",
+      "tests": [
+        "agents::a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again"
+      ]
+    }
+  ]
+}

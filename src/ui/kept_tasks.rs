@@ -71,6 +71,8 @@ struct StoredTask {
     chat: Option<chat::ChatAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_again: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<crate::plan::StepRestart>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -128,6 +130,7 @@ impl From<&TaskView> for StoredTask {
             attachments: t.attachments.clone(),
             chat: t.chat.clone(),
             asked_again: t.asked_again,
+            restart: t.restart.clone(),
         }
     }
 }
@@ -199,6 +202,7 @@ impl StoredTask {
             attachments: self.attachments,
             chat: self.chat,
             asked_again: self.asked_again,
+            restart: self.restart,
         }
     }
 }
