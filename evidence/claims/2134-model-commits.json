@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "WT-FOLD-MODEL-COMMITS",
+      "area": "worktree",
+      "claim": "When a task's model runs git commit itself, though told not to, the runtime folds those commits into its own signed commit instead of failing the step as 'the model changed nothing' (#2134). It decides from HEAD and the commit the runtime last left HEAD on (the base, or its own earlier commit), never from what the model says, and never folds the runtime's own commits: it resets the branch there with git reset --soft, then stages and commits as the agent's owner, signed when their git signs. The step's change is everything the model committed plus what it left uncommitted, new files too, in one commit on the base; the record's files and patch cover it, and the task's result says the model committed by itself and that its commits were folded.       A model that commits a change and then reverts it changed nothing, and its commits leave the branch; so does one that commits only build and tool caches, which stay out of the commit. If the fold fails, the step fails saying so.",
+      "tests": [
+        "lib::worktree::a_models_own_commit_is_folded_into_the_runtimes_signed_commit",
+        "lib::worktree::a_models_commits_and_uncommitted_changes_make_one_commit",
+              "lib::worktree::a_model_that_commits_and_reverts_changes_nothing",
+              "lib::worktree::a_model_that_commits_only_caches_changes_nothing",
+              "lib::worktree::a_fold_that_fails_says_so"
+      ]
+    }
+  ]
+}

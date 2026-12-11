@@ -2177,6 +2177,9 @@ Your task:
                     if stopped.is_some() {
                         output += &unfinished_location(&commit);
                     }
+                    if let Some(note) = wt.folded_note() {
+                        output = format!("{}\n\n{note}", output.trim_end());
+                    }
                     if !deps {
                         match wt.missing_cargo_lock_update(&commit).await {
                             Ok(true) => {
@@ -2326,7 +2329,10 @@ async fn keep_unfinished_work(
 ) -> String {
     let message = unfinished_message(task, task_id, from, name, why);
     match wt.commit(&message).await {
-        Ok((record, _)) => unfinished_location(&record),
+        Ok((record, _)) => match wt.folded_note() {
+            Some(note) => format!("{}\n\n{note}", unfinished_location(&record)),
+            None => unfinished_location(&record),
+        },
         Err(_) => String::new(),
     }
 }
