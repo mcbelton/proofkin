@@ -428,7 +428,8 @@ function init() {
   $("#chat-conversation").addEventListener("change", (change) => chooseChat(change.target.value));
   for (const id of ["chat-responder", "chat-model", "chat-effort", "chat-lookup"]) {
     $("#" + id).addEventListener("change", () => {
-      // Another responder goes on in the same conversation: it gets the question alone.
+      // Another responder goes on in the same conversation: it gets none of what the last one
+      // was sent, only the turns it answered there itself (#2061).
       if (id === "chat-responder") showChatContext();
       $("#chat-error").textContent = "";
       updateChatAudience();

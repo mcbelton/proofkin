@@ -232,7 +232,7 @@ function askTurnsOf(conversation) {
       task = { ...asked, status: conversation.answering ? "running" : "unanswered", output: null };
     }
     const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
-    turns.push({ task, target, name: askTurnName(conversation, answer, live), kept: true });
+    turns.push({ task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365) });
   });
   return turns;
 }
@@ -245,7 +245,7 @@ function askThreadFrom(thread, conversation) {
   const drawn = new Map(thread.turns.filter((t) => t.task.id != null).map((t) => [t.task.id, t]));
   const kept = askTurnsOf(conversation).map((turn) => {
     const was = drawn.get(turn.task.id);
-    return was ? Object.assign(was, { task: turn.task, name: turn.name, target: turn.target, kept: true }) : turn;
+    return was ? Object.assign(was, { task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365 }) : turn;
   });
   const ids = new Set(kept.map((t) => t.task.id));
   thread.turns = [...kept, ...thread.turns.filter((t) => !t.kept && !ids.has(t.task.id))];
@@ -310,11 +310,26 @@ function chatPickResponder(conversation) {
   renderChatAsk();
 }
 
-/** Whether the Ask conversation holds Microsoft 365 content: as the agent keeps it, or an answer
- * from Microsoft 365 that came since it was read. */
-function chatHoldsM365(thread) {
-  return Boolean(thread.conversation?.m365)
-    || thread.turns.some((t) => t.task.status === "done" && (t.task.workiq || isWorkiqResponder(t.target ?? "")));
+/** What a follow-up to peer `target` carries of the Ask conversation `thread` (#2061), as the
+ * agent decides it: whether the peer answered turns there (`own`), which go with it unless the
+ * owner turned that off for it on the allowlist (`carry`), and whether other responders answered
+ * turns there (`others`), which stay here, Microsoft 365 content among them (`m365`). */
+function chatFollowUp(thread, target) {
+  const carry = state.trusted?.find((t) => t.id === target)?.follow_ups !== false;
+  const follow = { carry, own: false, others: false, m365: false };
+  for (const turn of thread.turns) {
+    if (turn.task.status !== "done") continue;
+    if (turn.target === target) {
+      follow.own = true;
+      continue;
+    }
+    follow.others = true;
+    const by = turn.target ?? "";
+    if (turn.m365 || turn.task.workiq || isWorkiqResponder(by) || state.peers?.some((p) => p.id === by && p.chat_workiq)) {
+      follow.m365 = true;
+    }
+  }
+  return follow;
 }
 
 function askAnswerNode(task) {
@@ -391,6 +406,15 @@ function askTurnNode(turn, announce = false) {
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
+    // Brings the answer along to whoever is asked next (#2061).
+    if (task.output) {
+      node.append(el("div", { class: "task-actions" }, el("button", {
+        "data-icon": "chat",
+        type: "button", class: "btn small", title: "Copy this answer into the question box, as a quote",
+        id: task.id == null ? null : `ask-quote-${task.id}`,
+        onclick: () => quoteInQuestion(task.output),
+      }, "Quote in question")));
+    }
     const steps = chatActionsNode(turn);
     if (steps) node.append(steps);
   } else if (task.status === "unanswered") {
@@ -413,6 +437,19 @@ function askTurnNode(turn, announce = false) {
     }
   }
   return node;
+}
+
+/** Quote in question (#2061): answer `text` as a Markdown quote in the question box, after what
+ * is typed there, the caret after it, to bring it along to whoever is asked next. */
+function quoteInQuestion(text) {
+  const input = $("#chat-input");
+  if (composerBusy || input.readOnly) return;
+  const quote = String(text).trim().split(/\r?\n/).map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
+  const typed = input.value.replace(/\s+$/, "");
+  input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
+  input.focus();
+  input.setSelectionRange?.(input.value.length, input.value.length);
+  if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
 }
 
 /** What a running turn's responder reported: its step, and the answer so far. */
@@ -625,9 +662,10 @@ function renderChatAsk() {
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
 }
 
-/** What the line under Ask an agent's box says: who gets the question and what they don't, or
- * why it can't be asked. A peer never gets a conversation that holds Microsoft 365 content: the
- * agent sends it the question alone, and the line says why. */
+/** What the line under Ask an agent's box says: who gets the question and what goes with it, or
+ * why it can't be asked. A peer's agent gets, with a follow-up, only the turns it answered in the
+ * conversation, unless the owner turned that off for it (#2061): the line says which applies, and
+ * how to bring another responder's answer along when one stays here. */
 function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
   const thread = chat.thread;
   if (archived) return "This conversation is archived: restore it in the list of conversations to go on.";
@@ -636,10 +674,20 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
   }
   if (chosen) {
     const choose = pick.valid ? "" : " Choose an available model and reasoning level.";
-    if (chosen.target !== "local" && chatHoldsM365(thread)) {
-      return `This conversation holds Microsoft 365 content, which never goes to a peer: ${chosen.name} gets only your question, not the conversation. Its answer shows here.${choose}`;
+    const shown = " Its answer shows here and under Tasks.";
+    const quote = " To bring an answer along, use Quote in question under it.";
+    const follow = chosen.target === "local" ? null : chatFollowUp(thread, chosen.target);
+    if (!follow || (!follow.own && !follow.others)) return `Send only your question to ${chosen.name}.${shown}${choose}`;
+    if (!follow.carry) {
+      return `${chosen.name} gets only your question: on the allowlist, its follow-ups don't carry this conversation's turns.${quote}${choose}`;
     }
-    return `Send only your question to ${chosen.name}. Its answer shows here and under Tasks.${choose}`;
+    const kept = follow.m365 ? "the turns from Microsoft 365" : "other responders' turns";
+    if (follow.own) {
+      const carried = `Follow-ups include your last 6 turns with ${chosen.name}`;
+      return follow.others ? `${carried}, not ${kept}.${quote}${choose}` : `${carried}.${shown}${choose}`;
+    }
+    const earlier = follow.m365 ? "the earlier turns came from Microsoft 365" : "other responders answered the earlier turns";
+    return `${chosen.name} gets only your question: ${earlier}.${quote}${choose}`;
   }
   // A Work IQ responder gone with the sign-in leaves the choice empty, as the select shows it.
   if (key && !isWorkiqResponder(key)) return "This responder is unavailable. Reconnect it or choose another responder.";
@@ -1216,7 +1264,7 @@ function chatItemNode(c, found = null, open = chatOpenId()) {
     c.answering ? el("span", { class: "badge", text: "Answering" }) : null,
     c.m365 ? el("span", {
       class: "badge neutral", text: "Microsoft 365",
-      title: "It holds Microsoft 365 content, which stays on this agent: a peer asked in it gets only the question",
+      title: "It holds Microsoft 365 content, which stays on this agent: a peer asked in it gets only the turns it answered there itself",
     }) : null);
   item.append(el("button", {
     type: "button", class: "chat-item-open", "data-focus": `${id}:open`, "aria-current": isOpen ? "true" : null,

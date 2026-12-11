@@ -20,7 +20,7 @@
     {
       "id": "CHAT-KEPT-UI-3",
       "area": "ui",
-      "claim": "In a conversation holding Microsoft 365 content, the line under Ask an agent's box says, when a peer's agent is chosen, that the conversation never goes to a peer and that the peer gets only the question; the list marks such a conversation Microsoft 365, and a refusal from the agent shows under the box in its words, keeping what was typed.",
+      "claim": "In a conversation holding Microsoft 365 content, the line under Ask an agent's box says, when a peer's agent that answered none of it is chosen, that the peer gets only the question because the earlier turns came from Microsoft 365, and how to bring an answer along (#2061); the list marks such a conversation Microsoft 365, and a refusal from the agent shows under the box in its words, keeping what was typed.",
       "tests": [
         "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
       ]

@@ -8756,7 +8756,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   other choices it allows and its model supports. If a model or reasoning level you selected
   is withdrawn after you ask, the question fails rather than substituting another choice.
   Update peers before choosing them as chat responders. Only the typed question goes
-  to the chosen model provider, in an empty workspace without peer memory or built-in tools.
+  to the chosen model provider, in an empty workspace without peer memory or built-in tools;
+  a follow-up to a peer's agent also carries the turns that agent answered in the conversation
+  (see [Chat conversations](#chat-conversations)).
   A Copilot question's model gets its own short instructions instead of the CLI's: it is
   told it has no tools unless it can use Work IQ, and is told nothing about the responder's machine.
   Its reply shows in the conversation and is kept there and under **Tasks**, never in the
@@ -8787,7 +8789,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   characters, after a reload or a restart too, while you can read all of it.
   **New conversation** asks without earlier turns, and the conversation you leave stays in
   the list. Choosing another responder goes on in the same conversation: a Work IQ responder
-  gets only the turns it answered there, and a model responder only your question.
+  or a peer's agent gets only the turns it answered there, and this agent's model only your
+  question.
   Microsoft 365 questions use your own sign-in and go only to Work IQ for their answer, not
   to a peer, the shared-notes lookup or the activity feed. If you ask from a digital
   worker that you allowed to use Work IQ, it uses your account, not the worker's.
@@ -9406,13 +9409,32 @@ Whatever it deletes can be brought back for ten minutes (what saving it deletes,
 Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
 **uses Microsoft 365 (Work IQ)** has answered in it, and the list marks it so.
 
-- No model or peer gets a conversation: each question goes alone to the responder you ask.
-  Asked in a conversation that holds Microsoft 365 content, a peer's agent gets only your
-  question, and the line under the box says so. Only Work IQ gets earlier turns: the latest
-  6, within 16,000 characters, of those that responder answered there for your Work IQ
-  account (see [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)). You can read
-  all of it. To propose an answer's [next steps](#next-steps-from-an-answer), this agent's
-  own model gets that answer and the question it answers, nothing else.
+- No model or peer gets a conversation: a question goes to the responder you ask with only
+  the earlier turns that same responder answered there
+  ([#2061](https://github.com/mcbelton/proofkin/issues/2061)), the latest 6 within 16,000
+  characters, chosen alike for all of them. You can read all of it.
+  - Work IQ gets those it answered there for your Work IQ account (see
+    [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)).
+  - A peer's agent gets your earlier questions to it and its own answers, each answer marked
+    as data: nothing it hasn't seen. So does one asked in a conversation that holds Microsoft
+    365 content: an answer from a peer that uses Microsoft 365 (Work IQ) goes back only to that
+    peer.
+  - This agent's model gets only your question.
+  - Turns another responder answered stay on your agent: Microsoft 365's, another peer's and
+    this agent's model's, and the images and attachments sent with earlier questions. When some
+    do, the question says so ("Earlier turns of this conversation were withheld: they hold
+    Microsoft 365 content from another responder."), so the responder asks for what it needs
+    rather than saying there is nothing before.
+  - The line under the box says which applies, such as "Follow-ups include your last 6 turns
+    with m365-reader" or "m365-reader gets only your question: the earlier turns came from
+    Microsoft 365". To bring an answer along, **Quote in question** under it copies it into
+    the question box as a quote, which you send as part of your question.
+  - **Follow-ups may carry this conversation's turns with it**, in a peer's **Change…** on the
+    allowlist (`follow_ups` in `PUT /api/trust/{id}`), is on by default for every peer, your
+    own and another person's alike. Turned off, that peer gets only your question, also after
+    you add it again.
+- To propose an answer's [next steps](#next-steps-from-an-answer), this agent's own model gets
+  that answer and the question it answers, nothing else.
 - Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
   evidence or GitHub. Its title is made on this agent.
 - Secrets are redacted from its messages, its title and Microsoft 365's citations before it
@@ -10294,7 +10316,8 @@ The routes, for your own web UI session only, as the conversations' are:
   outputs built from it are held to the same grants.
 - Chat conversations that hold Microsoft 365 content stay on your agent: owner-only in the
   profile with secrets redacted, read only through your own web UI. A peer asked in one gets
-  only your question, and the audit names a conversation by its id, never its text
+  your question with only the turns it answered there, never Microsoft 365's, and the audit
+  names a conversation by its id, never its text
   ([Chat conversations](#chat-conversations)).
 - Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
   never the query text) and held to the budgets. Signed evidence records the Work IQ context

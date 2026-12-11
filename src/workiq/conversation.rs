@@ -2,27 +2,21 @@
 //! [`crate::chats`]) and resumed from their earlier turns for each question (see
 //! [`Conversation::resume`]); the terminal agent's is kept only while it runs.
 
-use std::collections::VecDeque;
-
 use anyhow::{Result, bail};
 
 use super::audit::{CallContext, Purpose};
 use super::client::ProgressSink;
 use super::content::{Section, answer_for_owner};
 use super::context::client_for_profile;
-use crate::boundary;
+use crate::chats::Turns;
 use crate::profile::{Profile, WorkIqAccount};
-use crate::redact::redact;
-
-const MAX_TURNS: usize = 6;
-const MAX_CONTEXT_CHARS: usize = 16_000;
 
 /// Bound to the sign-in and the particular Microsoft 365 responder, not a Proofkin peer.
 pub struct Conversation {
     holder: String,
     account: WorkIqAccount,
     agent: Option<String>,
-    turns: VecDeque<String>,
+    turns: Turns,
 }
 
 impl Conversation {
@@ -36,14 +30,14 @@ impl Conversation {
             holder: holder.name.clone(),
             account,
             agent: agent.map(str::to_owned),
-            turns: VecDeque::new(),
+            turns: Turns::new("workiq:ask"),
         })
     }
 
     /// [`Conversation::new`], going on from its earlier `turns` (each question with the
-    /// answer the owner was shown, oldest first): the latest [`MAX_TURNS`] of them within
-    /// [`MAX_CONTEXT_CHARS`] go to Work IQ as the next question's context, as when they were
-    /// asked while the agent ran.
+    /// answer the owner was shown, oldest first): the latest
+    /// [`crate::chats::FOLLOW_UP_TURNS`] of them within [`crate::chats::FOLLOW_UP_CHARS`] go to
+    /// Work IQ as the next question's context, as when they were asked while the agent ran.
     pub fn resume<'a>(
         holder: &Profile,
         account: WorkIqAccount,
@@ -96,44 +90,19 @@ impl Conversation {
     }
 
     fn context(&self) -> Option<String> {
-        (!self.turns.is_empty()).then(|| {
-            let turns = self
-                .turns
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            boundary::guard(&turns)
-        })
+        self.turns.context()
     }
 
     /// Only the policy-filtered answer goes into a follow-up, not its raw reply.
     fn remember(&mut self, question: &str, answer: &str) {
-        let question: String = redact(question).0.chars().take(2_000).collect();
-        let answer: String = answer.chars().take(6_000).collect();
-        let turn = format!(
-            "Question: {question}\nAnswer: {}",
-            boundary::wrap("workiq:ask", &answer)
-        );
-        self.turns.push_back(turn);
-        while self.turns.len() > MAX_TURNS || self.context_chars() > MAX_CONTEXT_CHARS {
-            self.turns.pop_front();
-        }
-    }
-
-    fn context_chars(&self) -> usize {
-        boundary::DIRECTIVE.chars().count()
-            + self
-                .turns
-                .iter()
-                .map(|turn| turn.chars().count() + 2)
-                .sum::<usize>()
+        self.turns.remember(question, answer);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chats::FOLLOW_UP_CHARS;
     use crate::profile::WorkIqConnection;
 
     #[test]
@@ -165,7 +134,7 @@ mod tests {
             thread.remember(question, &long);
         }
         let context = thread.context().unwrap();
-        assert!(context.chars().count() <= MAX_CONTEXT_CHARS);
+        assert!(context.chars().count() <= FOLLOW_UP_CHARS);
         assert!(!context.contains("First large turn"));
         assert!(context.contains("Second large turn") && context.contains("Third large turn"));
     }

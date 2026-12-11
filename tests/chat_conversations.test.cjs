@@ -3,8 +3,8 @@
 // agent conversation and each private chat, latest activity first, with its title, who answers
 // and when it was last active; opening one shows all of it and goes on from there (after a
 // reload too); New conversation starts another; rename in place, pin, archive and restore, the
-// archived ones, delete with an undo, search over titles and messages, archived ones too; why a
-// peer gets only the question in a conversation holding Microsoft 365 content; and the
+// archived ones, delete with an undo, search over titles and messages, archived ones too; what a
+// follow-up to a peer's agent carries of the conversation (#2061), and Quote in question; and the
 // retention on Settings › Data and retention, off by default. The page is ui/index.html's markup
 // and app.js's own code on the small fake page of tests/fake-page.cjs, the agent played by a
 // fake fetch over a few conversations, and timers the cases run themselves.
@@ -319,15 +319,16 @@ async function askCases() {
   assert.ok(!$("#ask-feed").hidden && $("#feed").hidden, "the conversation shows in place of the activity");
   const turns = $("#ask-feed").querySelectorAll(".ask-turn");
   assert.equal(turns.length, 2);
-  assert.match(turns[0].textContent, /^You · T100Why does the parser fail on tabs\?builder-oneTabs are never stripped before the tokens\.$/);
+  assert.match(turns[0].textContent, /^You · T100Why does the parser fail on tabs\?builder-oneTabs are never stripped before the tokens\.Quote in question$/);
   assert.match(turns[1].textContent, /And on spaces\?builder-oneCancelled by you\.$/);
-  assert.equal(turns[1].querySelectorAll("button").length, 0, "Try again is Microsoft 365's");
+  assert.equal(turns[1].querySelectorAll("button").length, 0, "Try again is Microsoft 365's, Quote in question an answer's");
   const image = turns[0].querySelector("ul.image-thumbs img");
   assert.equal(image.getAttribute("alt"), "tabs.png");
   await tick();
   assert.equal(image.getAttribute("src"), `data:image/png;base64,${PNG.toString("base64")}`);
   assert.equal($("#chat-responder").value, `${BUILDER}:copilot`);
-  assert.equal(audience(), "Send only your question to builder-one. Its answer shows here and under Tasks.");
+  // builder-one answered here: a follow-up to it carries its turns (#2061).
+  assert.equal(audience(), "Follow-ups include your last 6 turns with builder-one. Its answer shows here and under Tasks.");
   assert.equal($("#chat-conversation").value, "ask");
 
   // It goes on from there: the next question names the conversation, and shows at once with
@@ -354,7 +355,7 @@ async function askCases() {
   assert.match(askFeed(), /Asking builder-one… 1sWorking on itStop$/);
   server.find("c1").messages.push({ role: "answer", text: "CRLF too: both are whitespace.", at_ms: 700, task: 13, by: BUILDER });
   sandbox.upsertTask({ id: 13, status: "done", prompt: "What about CRLF?", target: "builder-one", started_ms: 600, output: "CRLF too: both are whitespace." });
-  assert.match(askFeed(), /What about CRLF\?builder-oneCRLF too: both are whitespace\.$/);
+  assert.match(askFeed(), /What about CRLF\?builder-oneCRLF too: both are whitespace\.Quote in question$/);
   // The agent says the conversation changed: it is read again, as kept, and the list follows.
   routes = {};
   sandbox.onChatsEvent({ type: "chats", conversation: "c1" });
@@ -366,7 +367,8 @@ async function askCases() {
 
 async function m365Cases() {
   // A conversation holding Microsoft 365 content: Microsoft 365 goes on with its earlier turns,
-  // and a peer asked in it gets only the question, as the line under the box says.
+  // and a peer that answered none of them gets only the question, as the line under the box
+  // says, with how to bring an answer along (#2061).
   sandbox.syncChatWorkiq();
   await tick();
   await fire(row("c3").querySelector(".chat-item-open"), "click");
@@ -379,7 +381,7 @@ async function m365Cases() {
   assert.equal($("#send-btn").disabled, true, "Microsoft 365 answers one question at a time");
   $("#chat-responder").value = `${BUILDER}:copilot`;
   await fire($("#chat-responder"), "change");
-  assert.equal(audience(), "This conversation holds Microsoft 365 content, which never goes to a peer: builder-one gets only your question, not the conversation. Its answer shows here.");
+  assert.equal(audience(), "builder-one gets only your question: the earlier turns came from Microsoft 365. To bring an answer along, use Quote in question under it.");
   assert.deepEqual($("#chat-audience").querySelectorAll(".whole-word").map((w) => w.textContent), ["builder-one"]);
   assert.equal($("#send-btn").disabled, false);
   // This agent's own model isn't a peer: it gets the question alone too, as any responder does.
@@ -614,7 +616,7 @@ async function archiveCases() {
   await tick();
   assert.equal(toasts.at(-1), "Conversation restored; “Can you review the docs?” was archived to make room");
   assert.ok(titles().includes("Old release notes"));
-  assert.equal(audience(), "Send only your question to builder-one. Its answer shows here and under Tasks.");
+  assert.equal(audience(), "Follow-ups include your last 6 turns with builder-one. Its answer shows here and under Tasks.");
   assert.equal($("#send-btn").disabled, false, "restored, it goes on");
   assert.equal(focusKey(), "c4:archive");
   await fire($("#chat-archived"), "click");
@@ -841,6 +843,66 @@ async function retentionCases() {
   routes = {};
 }
 
+async function followUpCases() {
+  // #2061: the line under the box says what a follow-up to a peer's agent carries. It answered
+  // here: its own turns go, not Microsoft 365's, and the line says how to bring an answer along.
+  server.atHand.push(
+    conversation("c7", "Analyze the TruGreen mail", ask(BUILDER, "builder-one"), [
+      { role: "owner", text: "Analyze the TruGreen mail", at_ms: 2000, task: 41 },
+      { role: "answer", text: "The mail asks for a sync on Friday.\n\nSunrise wants a reply.", at_ms: 2010, task: 41,
+        by: "workiq", m365: true, account: "acct" },
+      { role: "owner", text: "Draft a reply to it", at_ms: 2020, task: 42 },
+      { role: "answer", text: "Friday works for us.", at_ms: 2030, task: 42, by: BUILDER },
+    ], { m365: true }),
+    conversation("c8", "Summarize our week", ask("local", "this agent"), [
+      { role: "owner", text: "Summarize our week", at_ms: 2100, task: 51 },
+      { role: "answer", text: "A quiet week.", at_ms: 2110, task: 51, by: "local" },
+    ]),
+  );
+  await sandbox.loadChats();
+  await tick();
+  await fire(row("c7").querySelector(".chat-item-open"), "click");
+  await tick();
+  assert.equal(P.chat.thread.id, "c7");
+  assert.equal($("#chat-responder").value, `${BUILDER}:copilot`);
+  assert.equal(audience(),
+    "Follow-ups include your last 6 turns with builder-one, not the turns from Microsoft 365. To bring an answer along, use Quote in question under it.");
+  // Turned off on the allowlist, it gets only the question.
+  const builder = sandbox.state.trusted.find((t) => t.id === BUILDER);
+  builder.follow_ups = false;
+  sandbox.updateChatAudience();
+  assert.equal(audience(),
+    "builder-one gets only your question: on the allowlist, its follow-ups don't carry this conversation's turns. To bring an answer along, use Quote in question under it.");
+  delete builder.follow_ups;
+  // This agent's model gets the question alone.
+  $("#chat-responder").value = "local:copilot";
+  await fire($("#chat-responder"), "change");
+  assert.equal(audience(), "Send only your question to This agent. Its answer shows here and under Tasks.");
+
+  // Quote in question copies an answer into the box as a quote, after what is typed there, and
+  // leaves the caret in the box.
+  const input = $("#chat-input");
+  input.value = "";
+  await fire($("#ask-quote-41"), "click");
+  assert.equal(input.value, "> The mail asks for a sync on Friday.\n>\n> Sunrise wants a reply.\n\n");
+  assert.equal(document.activeElement, input);
+  assert.equal($("#ask-quote-41").textContent, "Quote in question");
+  assert.equal($("#ask-quote-41").getAttribute("title"), "Copy this answer into the question box, as a quote");
+  input.value = "Turn that into a reply";
+  await fire($("#ask-quote-42"), "click");
+  assert.equal(input.value, "Turn that into a reply\n\n> Friday works for us.\n\n");
+  input.value = "";
+
+  // A peer that answered nothing here, where other responders did: the question alone.
+  await fire(row("c8").querySelector(".chat-item-open"), "click");
+  await tick();
+  assert.equal(P.chat.thread.id, "c8");
+  $("#chat-responder").value = `${BUILDER}:copilot`;
+  await fire($("#chat-responder"), "change");
+  assert.equal(audience(),
+    "builder-one gets only your question: other responders answered the earlier turns. To bring an answer along, use Quote in question under it.");
+}
+
 (async () => {
   layoutCases();
   await listCases();
@@ -855,7 +917,8 @@ async function retentionCases() {
   await searchCases();
   await liveCases();
   await retentionCases();
-  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open whole and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say why a peer gets only the question in a Microsoft 365 conversation, and keep their retention");
+  await followUpCases();
+  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open whole and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say what a follow-up to a peer's agent carries, quote an answer in the question, and keep their retention");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

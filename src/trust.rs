@@ -533,6 +533,12 @@ pub struct TrustStore {
     /// person's peer gets only its free slots and whether there's room, unless listed here.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub machine_readings: BTreeSet<EndpointId>,
+    /// Peers the owner's chat follow-ups go to without the conversation's turns (#2061): the
+    /// owner turned off that follow-ups may carry them. A question to any other peer's agent
+    /// carries the turns of its conversation that peer answered (see
+    /// [`crate::chats::Conversation::follow_up`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub follow_ups_without_turns: BTreeSet<EndpointId>,
     /// Each peer's recovery key, by its endpoint ID, as its first hello told it: a
     /// revocation that recovery key signs drops the peer (see [`Self::apply_revocation`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -595,6 +601,7 @@ impl Default for TrustStore {
             own_accounts: Vec::new(),
             others: BTreeSet::new(),
             machine_readings: BTreeSet::new(),
+            follow_ups_without_turns: BTreeSet::new(),
             recovery: BTreeMap::new(),
             os: BTreeMap::new(),
             retiring: BTreeMap::new(),
@@ -786,6 +793,24 @@ impl TrustStore {
         withheld
     }
 
+    /// Whether the owner's chat follow-ups to `id` may carry the turns of their conversation it
+    /// answered (#2061): they may for every peer, the owner's own and another person's alike,
+    /// until the owner turns that off. A key a successor statement replaced goes as its
+    /// successor.
+    pub fn follow_ups_carry_turns(&self, id: &EndpointId) -> bool {
+        let id = self.get(id).map_or(*id, |p| p.id);
+        !self.follow_ups_without_turns.contains(&id)
+    }
+
+    /// Lets the owner's chat follow-ups to `id` carry the turns it answered, or turns that off.
+    pub fn set_follow_ups_carry_turns(&mut self, id: EndpointId, carry: bool) {
+        if carry {
+            self.follow_ups_without_turns.remove(&id);
+        } else {
+            self.follow_ups_without_turns.insert(id);
+        }
+    }
+
     /// Records `recovery` as the allowlisted peer `id`'s recovery key, the first time its
     /// hello tells one; one already recorded is never replaced. Says whether it recorded it.
     pub fn remember_recovery(&mut self, id: &EndpointId, recovery: EndpointId) -> bool {
@@ -868,6 +893,7 @@ impl TrustStore {
             let hold = self.held.remove(&old_key);
             let moved_own = self.own_marks.own_moved.remove(&old);
             let readings = self.machine_readings.remove(&old);
+            let carry = !self.follow_ups_without_turns.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
                 // The new key's own entry stays as its owner set it.
                 moved.push(entry.name.clone());
@@ -902,6 +928,7 @@ impl TrustStore {
                     self.own_marks.own_moved.remove(&new);
                 }
                 self.set_machine_readings(new, readings);
+                self.set_follow_ups_carry_turns(new, carry);
             }
             for retiring in self.retiring.values_mut() {
                 if retiring.successor == old {
@@ -1024,6 +1051,13 @@ impl TrustStore {
             .is_some_and(|p| self.machine_readings.contains(&p.id))
     }
 
+    /// Whether the owner's chat follow-ups to the entry `allow` would replace (same id or name)
+    /// carry its turns, so re-allowing it without saying keeps the choice; a new entry's do.
+    pub fn follow_ups_carry_turns_of(&self, id: &EndpointId, name: &str) -> bool {
+        self.replaced(id, name)
+            .is_none_or(|p| !self.follow_ups_without_turns.contains(&p.id))
+    }
+
     /// The entry `allow` would replace: the one with id `id`, else the one named `name`.
     pub fn replaced(&self, id: &EndpointId, name: &str) -> Option<&TrustedPeer> {
         self.peers
@@ -1125,6 +1159,7 @@ impl TrustStore {
         self.others.remove(id);
         self.own_marks.own_moved.remove(id);
         self.machine_readings.remove(id);
+        self.follow_ups_without_turns.remove(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.
@@ -2248,6 +2283,62 @@ mod tests {
         assert_eq!(
             store.readings_withheld(),
             BTreeSet::from([old.public(), new.public()])
+        );
+    }
+
+    /// #2061: the owner's chat follow-ups to every peer, the owner's own and another person's
+    /// alike, may carry the turns of their conversation it answered, until the owner turns that
+    /// off for it. The choice is kept, when the peer is allowed again under its name and when its
+    /// key rotates, and forgotten when it's removed.
+    #[test]
+    fn follow_ups_carry_a_peers_turns_until_the_owner_turns_that_off() {
+        let mut store = TrustStore::default();
+        let (own, carol) = (
+            TrustedPeer {
+                own: true,
+                ..peer("own")
+            },
+            peer("carol"),
+        );
+        store.allow(own.clone());
+        store.allow(carol.clone());
+        store.set_other_person(carol.id, true);
+        assert!(store.follow_ups_carry_turns(&own.id));
+        assert!(store.follow_ups_carry_turns(&carol.id));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        store.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("follow_ups")
+        );
+
+        store.set_follow_ups_carry_turns(carol.id, false);
+        store.save(&path).unwrap();
+        let mut loaded = TrustStore::load(&path).unwrap();
+        assert!(!loaded.follow_ups_carry_turns(&carol.id));
+        assert!(loaded.follow_ups_carry_turns(&own.id));
+        assert!(!loaded.follow_ups_carry_turns_of(&SecretKey::generate().public(), "carol"));
+        assert!(loaded.follow_ups_carry_turns_of(&SecretKey::generate().public(), "dave"));
+        loaded.remove("carol");
+        assert!(loaded.follow_ups_without_turns.is_empty());
+
+        let (old, new) = (SecretKey::generate(), SecretKey::generate());
+        let now = crate::runs::unix_now();
+        let (mut store, _, statement) = trusting(&old, &new, now);
+        store.set_follow_ups_carry_turns(old.public(), false);
+        store
+            .apply_successors(std::slice::from_ref(&statement), now)
+            .unwrap();
+        assert!(!store.follow_ups_carry_turns(&new.public()));
+        assert!(
+            !store.follow_ups_carry_turns(&old.public()),
+            "goes as its successor"
+        );
+        assert_eq!(
+            store.follow_ups_without_turns,
+            BTreeSet::from([new.public()])
         );
     }
 

@@ -385,7 +385,8 @@ async function submitComposer(e) {
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
           ...withImages,
           ...withAttachments,
-          // The open conversation goes on: the responder still gets the question alone.
+          // The open conversation goes on: a peer's agent gets only the turns it answered there
+          // with the question (#2061), this agent's model the question alone.
           ...(thread.id === null ? {} : { conversation: thread.id }),
         };
         const { context, conversation, archived_conversation: archived, ...task } = await api("/api/chat/ask", {
@@ -570,6 +571,7 @@ function openGrantDialog(peer, opener) {
   $("#add-delegate").checked = !!peer.can_delegate;
   $("#add-other").checked = !!peer.other_person;
   $("#add-readings").checked = !!peer.other_person && !!peer.machine_readings;
+  $("#add-follow-ups").checked = peer.follow_ups !== false;
   // Full access it already has was chosen explicitly.
   $("#add-allow-shell").checked = !!peer.other_person && !!peer.can_delegate && peer.access === "full";
   $("#add-rate").value = peer.tasks_per_hour ?? 20;
@@ -612,6 +614,7 @@ async function submitAdd(e) {
     shares: delegate ? [...document.querySelectorAll("#add-shares input:checked")].map((i) => i.value) : null,
     other_person: other,
     machine_readings: other && $("#add-readings").checked,
+    follow_ups: $("#add-follow-ups").checked,
     allow_shell: !$("#shell-field").hidden && $("#add-allow-shell").checked,
   };
   // Empty forgets a peer's account when changing it; adding a peer again keeps the one it had.
@@ -652,6 +655,8 @@ async function submitAdd(e) {
       const scopeChanged = availability !== had.availability || limits !== had.limits;
       const readings = grant.machine_readings;
       const hadReadings = !!peer.other_person && !!peer.machine_readings;
+      const followUps = grant.follow_ups;
+      const hadFollowUps = peer.follow_ups !== false;
       const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
         method: "PUT",
         body: JSON.stringify({
@@ -661,15 +666,22 @@ async function submitAdd(e) {
           can_control: control !== !!peer.can_control ? control : undefined,
           control_scope: control && scopeChanged ? { availability, limits } : undefined,
           machine_readings: readings !== hadReadings ? readings : undefined,
+          follow_ups: followUps !== hadFollowUps ? followUps : undefined,
         }),
       }));
       if (!saved) return;
       if (dialog.open) dialog.close();
       toast(`Saved what ${peerShown(peer.name)} may do`);
     } else {
+      // Ticked, adding a peer again keeps what it had: chat follow-ups you turned off for it
+      // stay off until Change… turns them on (#2061).
+      const followUps = grant.follow_ups ? undefined : false;
       const res = await confirmAsYou((confirm) => api("/api/trust", {
         method: "POST",
-        body: JSON.stringify({ ticket, name: $("#add-name").value.trim() || null, github: github || null, own, m365, confirm, ...grant }),
+        body: JSON.stringify({
+          ticket, name: $("#add-name").value.trim() || null, github: github || null, own, m365, confirm, ...grant,
+          follow_ups: followUps,
+        }),
       }));
       if (!res) return;
       if (dialog.open) dialog.close();

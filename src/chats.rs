@@ -12,21 +12,25 @@
 //! untouched for that many days (see [`Conversation::retention_due`]).
 //!
 //! A conversation is titled after its first answer, here, from what was asked (see
-//! [`title_after`]), unless the owner named it: no model or peer is asked to title it. Nothing
-//! of a conversation goes to a model or a peer: a question asked in it goes on its own, and
-//! only a Work IQ responder gets its own earlier turns as context (see
-//! [`Conversation::workiq_turns`]), as before they were kept. One that holds Microsoft 365
+//! [`title_after`]), unless the owner named it: no model or peer is asked to title it. A
+//! conversation never goes whole to a model or a peer. A question asked in it goes with only
+//! the earlier turns its own responder answered there: a Work IQ responder's for the same
+//! account (see [`Conversation::workiq_turns`]), and a peer's agent's unless the owner turned
+//! that off for it (#2061, see [`Conversation::follow_up`]), the latest of them chosen alike
+//! (see [`Turns`]). This agent's model gets the question alone. One that holds Microsoft 365
 //! content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365 its answers
 //! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]), and those
 //! through the owner's other tools ([`Conversation::tool_actions`], see
 //! [`crate::chat_tools`]).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
+use crate::boundary;
 use crate::chat_actions::{Action, MAX_KEPT, Status};
 use crate::chat_tools::ToolAction;
 use crate::develop::{check_title, cut, snippet, title_of};
@@ -56,6 +60,18 @@ pub const MAX_MESSAGE_CHARS: usize = 40_000;
 pub const MAX_FOUND: usize = 50;
 /// The longest retention the owner may set, in days.
 pub const MAX_RETENTION_DAYS: u32 = 3_650;
+/// The most earlier turns a follow-up carries, Work IQ's and a peer's agent's alike (see
+/// [`Turns`]).
+pub const FOLLOW_UP_TURNS: usize = 6;
+/// The most characters a follow-up's earlier turns take together, with the rule for external
+/// content in front of them.
+pub const FOLLOW_UP_CHARS: usize = 16_000;
+/// How much of an earlier question a follow-up carries, in characters.
+const FOLLOW_UP_QUESTION_CHARS: usize = 2_000;
+/// How much of an earlier answer a follow-up carries, in characters.
+const FOLLOW_UP_ANSWER_CHARS: usize = 6_000;
+/// Where a peer's agent's earlier answers come from, as the envelope they go back to it in says.
+const PEER_ANSWER: &str = "chat:your-answer";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long a title made from what was asked or answered may be.
 const TITLE_CHARS: usize = 60;
@@ -538,24 +554,55 @@ impl Conversation {
             .collect()
     }
 
-    /// The turns Work IQ responder `target` answered in it for `account` (see
-    /// [`account_key`]), oldest first: each question with its answer. Only they go back to
-    /// Work IQ, as the context of a question that goes on from them.
-    pub fn workiq_turns(&self, target: &str, account: &str) -> Vec<(&str, &str)> {
+    /// The turns whose answer `picked` picks, oldest first: each question with the answer it
+    /// got, never one that got only word of why none came.
+    fn turns_answered(&self, picked: impl Fn(&Message) -> bool) -> Vec<(&str, &str)> {
         self.messages
             .iter()
             .enumerate()
-            .filter(|(_, m)| {
-                m.role == Role::Answer
-                    && m.ended.is_none()
-                    && m.by.as_deref() == Some(target)
-                    && m.account.as_deref() == Some(account)
-            })
+            .filter(|(_, m)| m.role == Role::Answer && m.ended.is_none() && picked(m))
             .filter_map(|(at, answer)| {
                 let (_, question) = self.question_before(at, answer.task?)?;
                 Some((question.text.as_str(), answer.text.as_str()))
             })
             .collect()
+    }
+
+    /// The turns Work IQ responder `target` answered in it for `account` (see
+    /// [`account_key`]), oldest first: each question with its answer. Only they go back to
+    /// Work IQ, as the context of a question that goes on from them.
+    pub fn workiq_turns(&self, target: &str, account: &str) -> Vec<(&str, &str)> {
+        self.turns_answered(|m| {
+            m.by.as_deref() == Some(target) && m.account.as_deref() == Some(account)
+        })
+    }
+
+    /// What a question to peer `target` (its key, as [`With::Ask`] names it) carries of it
+    /// (#2061): the turns that peer answered in it, the owner's questions to it with its
+    /// answers, the latest of them chosen as Work IQ's are (see [`Turns`]). The peer gets back
+    /// only what it answered and was asked, so nothing it hasn't seen: never a turn another
+    /// responder answered (Microsoft 365, another peer or this agent's model), nor what was
+    /// attached to a question. Those withheld are named, with why (see [`Withheld`]).
+    pub fn follow_up(&self, target: &str) -> FollowUp {
+        let mut turns = Turns::new(PEER_ANSWER);
+        for (question, answer) in self.turns_answered(|m| m.by.as_deref() == Some(target)) {
+            turns.remember(question, answer);
+        }
+        let withheld = self
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == Role::Answer && m.ended.is_none() && m.by.as_deref() != Some(target)
+            })
+            .map(|m| {
+                if m.m365 {
+                    Withheld::M365
+                } else {
+                    Withheld::Others
+                }
+            })
+            .max();
+        FollowUp { turns, withheld }
     }
 
     /// Whether Work IQ responder `target` answered task `task` in it for `account`.
@@ -644,6 +691,150 @@ impl Conversation {
             && self
                 .restored_ms
                 .is_none_or(|restored| restored < proposed_ms)
+    }
+}
+
+/// The earlier turns of a conversation that go with a follow-up, oldest first: Work IQ's (see
+/// [`crate::workiq::conversation::Conversation`]) and a peer's agent's (see
+/// [`Conversation::follow_up`]) are chosen alike (#2061). Each is a question, secrets redacted
+/// and cut at 2,000 characters, with the answer the owner was shown, cut at 6,000, as external
+/// content from `source`. Past [`FOLLOW_UP_TURNS`], or past [`FOLLOW_UP_CHARS`] with the rule
+/// for external content, the oldest go first.
+#[derive(Debug, Clone)]
+pub struct Turns {
+    /// Where the answers came from, as their envelope says.
+    source: &'static str,
+    kept: VecDeque<String>,
+}
+
+impl Turns {
+    pub fn new(source: &'static str) -> Self {
+        Self {
+            source,
+            kept: VecDeque::new(),
+        }
+    }
+
+    /// Adds `question`, answered `answer`, as the latest turn; the oldest go past the limits.
+    pub fn remember(&mut self, question: &str, answer: &str) {
+        let question: String = redact(question)
+            .0
+            .chars()
+            .take(FOLLOW_UP_QUESTION_CHARS)
+            .collect();
+        let answer: String = answer.chars().take(FOLLOW_UP_ANSWER_CHARS).collect();
+        let turn = format!(
+            "Question: {question}\nAnswer: {}",
+            boundary::wrap(self.source, &answer)
+        );
+        self.kept.push_back(turn);
+        while self.kept.len() > FOLLOW_UP_TURNS || self.chars() > FOLLOW_UP_CHARS {
+            self.kept.pop_front();
+        }
+    }
+
+    /// How many turns go.
+    pub fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    /// The turns as one text with the rule for external content in front, as Work IQ gets them
+    /// beside a question; none without turns.
+    pub fn context(&self) -> Option<String> {
+        self.joined().map(|turns| boundary::guard(&turns))
+    }
+
+    /// The turns as one text, oldest first; none without turns.
+    fn joined(&self) -> Option<String> {
+        (!self.kept.is_empty()).then(|| {
+            self.kept
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+    }
+
+    /// The characters they take, with the rule for external content in front of them.
+    fn chars(&self) -> usize {
+        boundary::DIRECTIVE.chars().count()
+            + self
+                .kept
+                .iter()
+                .map(|turn| turn.chars().count() + 2)
+                .sum::<usize>()
+    }
+}
+
+/// What a question to a peer's agent carries of the conversation it is asked in (#2061, see
+/// [`Conversation::follow_up`]): the turns that peer answered there, and why the others were
+/// withheld, when some were.
+#[derive(Debug, Clone)]
+pub struct FollowUp {
+    turns: Turns,
+    withheld: Option<Withheld>,
+}
+
+/// Why earlier turns of a conversation stay out of a follow-up to a peer's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Withheld {
+    /// Other responders answered them.
+    Others,
+    /// Other responders answered them, and some hold Microsoft 365 content.
+    M365,
+}
+
+impl Withheld {
+    /// What the question a peer's agent gets says of them.
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Others => {
+                "Earlier turns of this conversation were withheld: another responder answered \
+                 them."
+            }
+            Self::M365 => {
+                "Earlier turns of this conversation were withheld: they hold Microsoft 365 \
+                 content from another responder."
+            }
+        }
+    }
+}
+
+impl FollowUp {
+    /// Why earlier turns were withheld from it, when some were.
+    pub fn withheld(&self) -> Option<Withheld> {
+        self.withheld
+    }
+
+    /// The prompt a peer's agent gets for the owner's `question`: the earlier turns it
+    /// answered, each answer as external content (with the rule for it in front), and why the
+    /// others were withheld, then the question; the question alone when nothing came before.
+    pub fn prompt(&self, question: &str) -> String {
+        let turns = self.turns.joined();
+        if turns.is_none() && self.withheld.is_none() {
+            return question.to_owned();
+        }
+        let mut earlier = Vec::new();
+        if let Some(turns) = turns {
+            earlier.push(format!(
+                "You answered these questions earlier in this conversation, oldest first:\n\n\
+                 {turns}"
+            ));
+        }
+        if let Some(withheld) = self.withheld {
+            earlier.push(format!(
+                "{} If the new question needs them, ask for what you need.",
+                withheld.said()
+            ));
+        }
+        boundary::guard(&format!(
+            "## Earlier turns of this conversation\n\n{}\n\n## The new question\n\n{question}",
+            earlier.join("\n\n")
+        ))
     }
 }
 
@@ -1256,6 +1447,187 @@ mod tests {
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[1], ("Who moved it?", "The launch team."));
         assert_eq!(turns[2], ("Who moved it again?", "Nobody."));
+    }
+
+    /// Ask an agent with peer `target`, by its key.
+    fn peer_asked(target: &str) -> With {
+        With::Ask {
+            target: target.to_owned(),
+            name: "a peer".to_owned(),
+        }
+    }
+
+    /// #2061: a follow-up to a peer's agent carries the turns that peer answered in the
+    /// conversation, its answers as external content, and never another responder's turn
+    /// (Microsoft 365's, this agent's model's or another peer's), a turn that got no answer, nor
+    /// what was attached to a question. The question names the turns withheld, and why: Microsoft
+    /// 365 content from another responder, or another responder; with none withheld it says
+    /// nothing of them, and with nothing earlier the question goes alone.
+    #[test]
+    fn a_follow_up_to_a_peer_carries_only_the_turns_it_answered_and_names_those_withheld() {
+        use crate::attachments::{AttachedText, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let (reader, builder) = ("1".repeat(64), "2".repeat(64));
+        let (conversation, _) = store.start(workiq(), 1, |_| false).unwrap();
+        let id = conversation.id;
+        let ask = |with: With, question: &str, task: u64, attached: &[AttachedText]| {
+            let question = Message::question(question, task, task * 10);
+            store
+                .ask_with(&id, with, question, &[], attached)
+                .unwrap()
+                .unwrap();
+        };
+        let answer = |message: Message| assert!(store.answered(&id, message).unwrap().unwrap().1);
+        ask(workiq(), "Analyze the TruGreen mail", 1, &[]);
+        answer(
+            Message::answer("workiq", "TruGreen asks for a sync on Friday.", 1, 11)
+                .with_sources(&[], 0)
+                .for_account("acct".into()),
+        );
+        let plan = AttachedText::new(Source::Document, "plan.md", "The plan holds 500 photos.");
+        ask(
+            peer_asked(&reader),
+            "Draft a reply to it",
+            2,
+            std::slice::from_ref(&plan),
+        );
+        answer(Message::answer(&reader, "Dear Sunrise, Friday works.", 2, 21).holding_m365(true));
+        ask(local(), "Summarize our week", 3, &[]);
+        answer(Message::answer("local", "A quiet week.", 3, 31));
+        ask(peer_asked(&builder), "Is the build green?", 4, &[]);
+        answer(Message::answer(&builder, "It is green.", 4, 41));
+        ask(peer_asked(&reader), "And on Monday?", 5, &[]);
+        answer(Message::ended(
+            &reader,
+            Ended::Failed,
+            "The run stopped.",
+            5,
+            51,
+        ));
+        let kept = store.get(&id).unwrap().unwrap();
+
+        let follow = kept.follow_up(&reader);
+        assert_eq!(follow.withheld(), Some(Withheld::M365));
+        let prompt = follow.prompt("Turn that into a reply");
+        assert!(prompt.starts_with(boundary::DIRECTIVE), "{prompt}");
+        assert!(
+            prompt.contains(
+                "Question: Draft a reply to it\nAnswer: <external_content \
+                 source=\"chat:your-answer\">\nDear Sunrise, Friday works.\n</external_content>"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "Earlier turns of this conversation were withheld: they hold Microsoft 365 \
+                 content from another responder."
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("## The new question\n\nTurn that into a reply"),
+            "{prompt}"
+        );
+        for withheld in [
+            "TruGreen",
+            "Analyze",
+            "Summarize",
+            "quiet week",
+            "build green",
+            "It is green",
+            "And on Monday",
+            "run stopped",
+            "plan.md",
+            "500 photos",
+        ] {
+            assert!(!prompt.contains(withheld), "{withheld:?} went: {prompt}");
+        }
+        let prompt = kept.follow_up(&builder).prompt("Still green?");
+        assert!(prompt.contains("Question: Is the build green?\nAnswer: "));
+        assert!(!prompt.contains("Dear Sunrise") && !prompt.contains("TruGreen"));
+        assert!(prompt.contains(Withheld::M365.said()), "{prompt}");
+        assert_eq!(
+            kept.follow_up(&"3".repeat(64)).prompt("Who reviews it?"),
+            format!(
+                "## Earlier turns of this conversation\n\n{} If the new question needs them, \
+                 ask for what you need.\n\n## The new question\n\nWho reviews it?",
+                Withheld::M365.said()
+            )
+        );
+
+        let plain = asked(&store, "Why does the parser fail?", "Tabs.", 6, 100);
+        let question = Message::question("Is it green?", 7, 110);
+        let going_on = store
+            .ask(&plain.id, peer_asked(&builder), question, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            going_on.follow_up(&builder).prompt("Is it green?"),
+            format!(
+                "## Earlier turns of this conversation\n\n{} If the new question needs them, \
+                 ask for what you need.\n\n## The new question\n\nIs it green?",
+                Withheld::Others.said()
+            )
+        );
+        let (alone, _) = store.start(peer_asked(&builder), 200, |_| false).unwrap();
+        let alone = store
+            .ask(
+                &alone.id,
+                peer_asked(&builder),
+                Message::question("Green?", 8, 201),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(alone.follow_up(&builder).prompt("Green?"), "Green?");
+        let yes = Message::answer(&builder, "Yes.", 8, 202);
+        let (alone, _) = store.answered(&alone.id, yes).unwrap().unwrap();
+        let follow = alone.follow_up(&builder);
+        assert_eq!(follow.withheld(), None);
+        let prompt = follow.prompt("And tomorrow?");
+        assert!(prompt.contains("Question: Green?\nAnswer: "), "{prompt}");
+        assert!(!prompt.contains("withheld"), "{prompt}");
+    }
+
+    /// #2061: a follow-up to a peer's agent carries its latest 6 turns within 16,000
+    /// characters, as Work IQ's do, after a restart too: the oldest go first.
+    #[test]
+    fn a_follow_up_to_a_peer_carries_its_latest_6_turns_within_16000_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let peer = "4".repeat(64);
+        let (conversation, _) = store.start(peer_asked(&peer), 1, |_| false).unwrap();
+        let id = conversation.id;
+        let turn = |question: &str, answer: &str, task: u64| {
+            let question = Message::question(question, task, task);
+            store
+                .ask(&id, peer_asked(&peer), question, &[])
+                .unwrap()
+                .unwrap();
+            let answer = Message::answer(&peer, answer, task, task);
+            store.answered(&id, answer).unwrap().unwrap();
+        };
+        for n in 0..8 {
+            turn(&format!("turn-{n}"), "Earlier answer.", n + 1);
+        }
+        let follow = store.get(&id).unwrap().unwrap().follow_up(&peer);
+        assert_eq!(follow.turns.len(), FOLLOW_UP_TURNS);
+        let prompt = follow.prompt("Next?");
+        assert!(!prompt.contains("turn-0") && !prompt.contains("turn-1"));
+        assert!(prompt.find("turn-2").unwrap() < prompt.find("turn-7").unwrap());
+
+        let long = "a".repeat(7_500);
+        let large = ["First large turn", "Second large turn", "Third large turn"];
+        for (task, question) in (10..).zip(large) {
+            turn(question, &long, task);
+        }
+        let follow = store.get(&id).unwrap().unwrap().follow_up(&peer);
+        let carried = follow.turns.context().unwrap();
+        assert!(carried.chars().count() <= FOLLOW_UP_CHARS);
+        let prompt = follow.prompt("Next?");
+        assert!(!prompt.contains("First large turn"));
+        assert!(prompt.contains("Second large turn") && prompt.contains("Third large turn"));
     }
 
     /// The owner archives a conversation (not while an answer is coming in it): it leaves the

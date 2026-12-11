@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-FOLLOW-UP-1",
+      "area": "chat conversations",
+      "claim": "A question to a peer's agent in a kept conversation (POST /api/chat/ask naming the conversation) carries the turns of that conversation that peer answered: the owner's questions to it and its answers, each answer as external content, the latest 6 within 16,000 characters, chosen as Work IQ's are. It never carries a turn another responder answered (Microsoft 365's, another peer's or this agent's model's), a turn that got no answer, nor what was attached to a question; in a conversation that holds Microsoft 365 content, only the turns that same peer answered go, and a Microsoft 365 turn from Work IQ never reaches a peer. An answer the agent keeps once it starts again, for a question it stopped before keeping its answer, is kept as the responder that question asked, not the one the conversation's latest question asked, so it goes back to no other peer (issue #2061).",
+      "tests": [
+        "lib::chats::a_follow_up_to_a_peer_carries_only_the_turns_it_answered_and_names_those_withheld",
+        "lib::chats::a_follow_up_to_a_peer_carries_its_latest_6_turns_within_16000_characters",
+        "ui::a_work_iq_conversation_never_reaches_a_peer",
+        "ui::follow_ups_carry_a_peers_turns_by_default_and_only_the_question_once_turned_off",
+        "ui::an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gave_it"
+      ]
+    },
+    {
+      "id": "CHAT-FOLLOW-UP-2",
+      "area": "chat conversations",
+      "claim": "When earlier turns of a conversation are withheld from a question to a peer's agent, the question says so, and asks the agent to ask for what it needs: 'Earlier turns of this conversation were withheld: they hold Microsoft 365 content from another responder.' when some of them hold Microsoft 365 content, else that another responder answered them. With none withheld it says nothing of them, and with nothing earlier the question goes alone (issue #2061).",
+      "tests": [
+        "lib::chats::a_follow_up_to_a_peer_carries_only_the_turns_it_answered_and_names_those_withheld",
+        "ui::a_work_iq_conversation_never_reaches_a_peer"
+      ]
+    },
+    {
+      "id": "CHAT-FOLLOW-UP-3",
+      "area": "chat conversations",
+      "claim": "The allowlist's per-peer setting Follow-ups may carry this conversation's turns with it (follow_ups in PUT /api/trust/{id} and POST /api/trust, and in each entry of the state's trusted list) is on by default for every peer: the owner's own, one that isn't, and another person's. The agent enforces it where it builds the question: turned off, the peer gets only the question, and turned on again, the turns it answered go with the next one. The choice is kept when the peer is allowed again under its name and when its key rotates, and forgotten when it is removed. The allowlist dialog's Change… shows it as saved and sends it only when changed; Add peer, with it ticked as it starts, leaves it out, so a peer added again keeps follow-ups the owner turned off (issue #2061).",
+      "tests": [
+        "lib::trust::follow_ups_carry_a_peers_turns_until_the_owner_turns_that_off",
+        "ui::follow_ups_carry_a_peers_turns_by_default_and_only_the_question_once_turned_off",
+        "ui::the_allowlist_dialog_only_offers_peer_permissions_in_change_mode"
+      ]
+    },
+    {
+      "id": "CHAT-FOLLOW-UP-UI-1",
+      "area": "ui",
+      "claim": "With a peer's agent chosen in Ask an agent, the line under the box says what a follow-up carries: Follow-ups include your last 6 turns with the peer when it answered in the conversation (and not the turns from Microsoft 365, or other responders' turns, when those stay); that it gets only the question because the earlier turns came from Microsoft 365, or other responders answered them, when it answered none there; and that its follow-ups don't carry the conversation's turns when the owner turned that off on the allowlist. This agent's model gets only the question. Each answer has Quote in question, which copies it into the question box as a Markdown quote after what is typed there, the caret in the box, and the line points to it when turns stay here (issue #2061).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel"
+      ]
+    }
+  ]
+}

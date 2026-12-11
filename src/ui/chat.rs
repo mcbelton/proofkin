@@ -353,8 +353,11 @@ enum Going {
 }
 
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
-/// Model responders get only the question, never the conversation it is asked in; a worker
-/// may grant its owner Work IQ tools on the serving side, not from anything in the request.
+/// Model responders never get the conversation it is asked in: this agent's gets the question
+/// alone, and a peer's agent the question with only the turns that peer answered there, unless
+/// the owner turned that off for it on the allowlist (#2061, see
+/// [`crate::chats::Conversation::follow_up`]). A worker may grant its owner Work IQ tools on the
+/// serving side, not from anything in the request.
 /// The question and its answer are kept in their conversation (see [`super::chats`]), which
 /// the reply names (`conversation`, and `archived_conversation` when another was archived to
 /// make room for a new one).
@@ -385,6 +388,14 @@ pub(super) async fn ask(
         Some(Going::Kept(id)) => Some(super::chats::open(&app, id)?),
     };
     let responder = chat_responder(&body.target)?;
+    // A follow-up to a peer's agent carries the turns that peer answered in the conversation,
+    // and says what was withheld (#2061), unless the owner turned that off for it.
+    let earlier = match (&going_on, responder) {
+        (Some(conversation), Some(peer)) if app.agent.follow_ups_carry_turns(&peer) => {
+            Some(conversation.follow_up(&body.target))
+        }
+        _ => None,
+    };
     let provider = body
         .provider
         .ok_or_else(|| bad_request("Choose a model responder."))?;
@@ -427,7 +438,14 @@ pub(super) async fn ask(
         images: body.images,
         attachments: Default::default(),
     };
-    let task = start_task_with(&app, body, None, Some(asked.clone()), attached)?;
+    let task = start_task_with(
+        &app,
+        body,
+        None,
+        Some(asked.clone()),
+        attached,
+        earlier.as_ref(),
+    )?;
     link_repeat(&app, &asked, task.id);
     // A peer's agent that offers its owner Work IQ may answer with Microsoft 365 content, and
     // so may any responder given an attachment that holds some (#1840).

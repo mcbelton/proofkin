@@ -232,7 +232,8 @@ async function check() {
   page.upsertTask(first);
   assert.match(feed(), /The launch moved to May.*Launch plan.*Results withheld by Work IQ: 1/);
   assert(!feed().includes("Asking Sales"), feed());
-  assert.equal(buttons($("#ask-feed")).length, 0);
+  // An answer offers Quote in question, to bring it along to whoever is asked next (#2061).
+  assert.deepEqual(buttons($("#ask-feed")).map((b) => b.textContent), ["Quote in question"]);
   assert.equal(chat.thread.id, "c1");
   assert(!$("#send-btn").disabled && sendLabel.textContent === "Ask Microsoft 365");
   const card = page.taskNode(state.tasks[0]);

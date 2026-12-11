@@ -21,10 +21,13 @@ for (const id of ["add-upgrade", "add-control", "add-control-limits"]) {
   assert(input, `${id} is a checkbox in the dialog`);
   assert(!input.includes("checked"), `${id} is unchecked by default`);
 }
+// Reset brings back what the markup says: the boxes it ticks, chat follow-ups among them (#2061).
+const ticked = new Set([...dialog.matchAll(/<input id="([^"]+)" type="checkbox"[^>]*\schecked[\s>]/g)].map(([, id]) => id));
+assert.deepEqual([...ticked], ["add-follow-ups"]);
 fields["add-form"].reset = () => {
-  for (const field of Object.values(fields)) {
+  for (const [id, field] of Object.entries(fields)) {
     field.value = "";
-    field.checked = false;
+    field.checked = ticked.has(id);
   }
 };
 fields["add-dialog"].showModal = () => { fields["add-dialog"].open = true; };
@@ -78,14 +81,32 @@ const submit = () => submitAdd({ preventDefault() {} });
     saved = { can_upgrade, can_control };
   }
 
+  // Chat follow-ups carry the peer's turns (#2061): Change… shows the setting as saved, on unless
+  // turned off, and sends it only when changed.
+  const followUps = fields["add-follow-ups"];
+  for (const [had, now] of [[undefined, true], [undefined, false], [false, false], [false, true]]) {
+    openGrantDialog({ ...peer, ...saved, follow_ups: had });
+    assert.equal(followUps.checked, had !== false);
+    followUps.checked = now;
+    await submit();
+    const { body } = requests.shift();
+    assert.equal(body.follow_ups, now === (had !== false) ? undefined : now);
+  }
+
   openAddDialog("ticket");
   assert.equal(management.hidden, true);
+  assert.equal(followUps.checked, true, "on by default for a new peer");
   await submit();
   const { url, method, body } = requests.shift();
   assert.equal(url, "/api/trust");
   assert(!Object.hasOwn(body, "can_upgrade"));
   assert(!Object.hasOwn(body, "can_control"));
+  assert(!Object.hasOwn(body, "follow_ups"), "ticked, a peer added again keeps its choice");
   assert.equal(method, "POST");
+  openAddDialog("ticket");
+  followUps.checked = false;
+  await submit();
+  assert.equal(requests.shift().body.follow_ups, false);
   assert.equal(requests.length, 0);
-  console.log("ok: Change… shows and saves each peer permission, while Add peer does not grant them");
+  console.log("ok: Change… shows and saves each peer permission and whether chat follow-ups carry its turns, while Add peer does not grant them");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

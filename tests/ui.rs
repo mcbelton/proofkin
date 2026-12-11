@@ -19225,6 +19225,10 @@ fn the_allowlist_dialog_scopes_a_control_grant_to_availability_or_limits() {
     capacity_cases("grant");
 }
 
+/// The Allowlist dialog's Change… shows and saves each peer permission, and whether chat
+/// follow-ups carry the peer's turns (#2061), sending only what changed; Add peer grants no
+/// permission, and leaves follow-ups out while ticked so a peer added again keeps its choice
+/// (tests/peer-permissions.test.cjs, run in node).
 #[test]
 fn the_allowlist_dialog_only_offers_peer_permissions_in_change_mode() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -23122,8 +23126,9 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 /// the agent keeps it, after a reload too (one an answer is coming in comes back running), and
 /// goes on in it; New conversation starts another, the last kept in the list. Rename in place,
 /// pin, archive and restore (an archived one opens read only), delete with an undo, and a
-/// search over titles and messages, archived ones too. In a conversation holding Microsoft 365
-/// content, the line under the box says why a peer gets only the question. The retention, off
+/// search over titles and messages, archived ones too. The line under the box says what a
+/// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
+/// answer along (#2061). The retention, off
 /// by default, is on Settings › Data and retention: it says what it deletes before it is saved,
 /// asks first when it deletes now, and one Undo brings those back
 /// (tests/chat_conversations.test.cjs, run in node).
@@ -23445,8 +23450,10 @@ async fn a_conversation_survives_a_restart_and_goes_on() {
 }
 
 /// A conversation holding Microsoft 365 content stays on its owner's agent: asked in it, a
-/// peer's agent gets the question alone, the conversation is titled here without asking any
-/// model or peer, and the peer keeps, lists, reads and finds none of it.
+/// peer's agent gets the question and that earlier turns were withheld, never what Microsoft
+/// 365 said; a follow-up to it carries only the turn it answered (#2061). The conversation is
+/// titled here without asking any model or peer, and the peer keeps, lists, reads and finds none
+/// of it.
 #[tokio::test]
 async fn a_work_iq_conversation_never_reaches_a_peer() {
     let home = tempfile::tempdir().unwrap();
@@ -23494,7 +23501,8 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
         "kept with its secrets redacted: {answer}"
     );
 
-    // The owner asks the peer's agent in it: the peer gets the question alone.
+    // The owner asks the peer's agent in it: the peer gets the question, and that earlier turns
+    // were withheld, never what Microsoft 365 said.
     let question = "Who reviews it next?";
     let (task, going_on) = ask_in(&owner, &peer.id(), question, Some(&id)).await;
     assert_eq!(going_on, id);
@@ -23513,7 +23521,33 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
     assert_eq!(kept["m365"], true, "{kept}");
     let calls = there.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].prompt, question);
+    let withheld = proofkin::chats::Withheld::M365.said();
+    assert_eq!(
+        calls[0].prompt,
+        format!(
+            "## Earlier turns of this conversation\n\n{withheld} If the new question needs \
+             them, ask for what you need.\n\n## The new question\n\n{question}"
+        )
+    );
+    // A follow-up to it carries the turn it answered, and still none of Microsoft 365's.
+    let again = "And after that?";
+    let (task, _) = ask_in(&owner, &peer.id(), again, Some(&id)).await;
+    let done = task_when(owner.port, &owner.token, &task["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    conversation_when(&owner, &id, |c| messages_of(c) == 6).await;
+    let calls = there.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let follow_up = &calls[1].prompt;
+    let earlier = format!(
+        "Question: {question}\nAnswer: <external_content source=\"chat:your-answer\">\n\
+         {output}\n</external_content>"
+    );
+    assert!(follow_up.contains(&earlier), "{follow_up}");
+    assert!(follow_up.contains(withheld), "{follow_up}");
+    assert!(
+        follow_up.ends_with(&format!("## The new question\n\n{again}")),
+        "{follow_up}"
+    );
     let sent = format!("{calls:?}");
     for said in [asked, "moved to May", "Launch plan"] {
         assert!(!sent.contains(said), "the peer got {said:?}: {sent}");
@@ -23545,6 +23579,155 @@ async fn a_work_iq_conversation_never_reaches_a_peer() {
     assert!(
         !state.contains("moved to May") && !state.contains(asked),
         "{state}"
+    );
+    owner.agent.shutdown().await;
+    peer.agent.shutdown().await;
+}
+
+/// #2061: a follow-up to a peer's agent carries the turns of the conversation that peer
+/// answered, by default for every peer: one that isn't the owner's own, and another person's.
+/// Turned off on the allowlist, the peer gets only the question; turned on again, its turns go
+/// with the next one.
+#[tokio::test]
+async fn follow_ups_carry_a_peers_turns_by_default_and_only_the_question_once_turned_off() {
+    let home = tempfile::tempdir().unwrap();
+    let (owner_key, peer_key) = (SecretKey::generate(), SecretKey::generate());
+    let there = Arc::new(ChatResponder::default());
+    let owner = model_chat_page(
+        home.path(),
+        "owner",
+        owner_key.clone(),
+        ("teammate", peer_key.public()),
+        Arc::new(ChatResponder::default()),
+    )
+    .await;
+    let peer = model_chat_page(
+        home.path(),
+        "teammate",
+        peer_key,
+        ("owner", owner_key.public()),
+        there.clone(),
+    )
+    .await;
+    connect_chat(&owner, &peer).await;
+    // The owner's allowlist as saved, as the dialog's Save changes it.
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    owner.agent.trusted().save(&profile.trust_path()).unwrap();
+    let (page, peer_id) = (&owner, peer.id());
+    let peer_id = peer_id.as_str();
+    let grant = format!("/api/trust/{peer_id}");
+    let grant = grant.as_str();
+    let change = |more: Value| async move {
+        let mut body = json!({ "delegate": true, "access": "read-only", "shares": ["data"] });
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        let changed = page.call("PUT", grant, Some(body)).await;
+        assert_eq!(changed.status, 200, "{}", changed.body);
+    };
+    let listed = || async move {
+        let state = page.call("GET", "/api/state", None).await.json();
+        let trusted = state["trusted"].as_array().unwrap();
+        trusted.iter().find(|t| t["id"] == peer_id).unwrap().clone()
+    };
+    let marked = |entry: &Value| {
+        (
+            entry["own"].clone(),
+            entry["other_person"].clone(),
+            entry["follow_ups"].clone(),
+        )
+    };
+    // A peer that isn't the owner's own, as m365-reader is.
+    let entry = listed().await;
+    assert_eq!(
+        marked(&entry),
+        (json!(false), json!(false), json!(true)),
+        "{entry}"
+    );
+    let calls = || there.calls.lock().unwrap().clone();
+    let answered = |id: String, count: usize| async move {
+        let kept = conversation_when(page, &id, |c| messages_of(c) == count).await;
+        kept["messages"][count - 1]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let turn = |question: &str, answer: &str| {
+        format!(
+            "Question: {question}\nAnswer: <external_content source=\"chat:your-answer\">\n\
+             {answer}\n</external_content>"
+        )
+    };
+
+    let first = "Why does the parser fail on tabs?";
+    let (_, id) = ask_in(page, peer_id, first, None).await;
+    let first_answer = answered(id.clone(), 2).await;
+    assert_eq!(
+        calls()[0].prompt,
+        first,
+        "a new conversation: the question alone"
+    );
+    let second = "And on spaces?";
+    ask_in(page, peer_id, second, Some(&id)).await;
+    let second_answer = answered(id.clone(), 4).await;
+    let prompt = calls()[1].prompt.clone();
+    assert!(prompt.contains(&turn(first, &first_answer)), "{prompt}");
+    assert!(
+        prompt.ends_with(&format!("## The new question\n\n{second}")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("withheld"), "{prompt}");
+
+    // Another person's peer: its turns go with a follow-up too.
+    change(json!({ "other_person": true })).await;
+    let entry = listed().await;
+    assert_eq!(
+        marked(&entry),
+        (json!(false), json!(true), json!(true)),
+        "{entry}"
+    );
+    let third = "And on newlines?";
+    ask_in(page, peer_id, third, Some(&id)).await;
+    let third_answer = answered(id.clone(), 6).await;
+    let prompt = calls()[2].prompt.clone();
+    for (question, answer) in [(first, &first_answer), (second, &second_answer)] {
+        assert!(prompt.contains(&turn(question, answer)), "{prompt}");
+    }
+    assert!(
+        prompt.ends_with(&format!("## The new question\n\n{third}")),
+        "{prompt}"
+    );
+
+    // Turned off: only the question goes.
+    change(json!({ "follow_ups": false })).await;
+    let entry = listed().await;
+    assert_eq!(
+        marked(&entry),
+        (json!(false), json!(true), json!(false)),
+        "{entry}"
+    );
+    let fourth = "And on carriage returns?";
+    ask_in(page, peer_id, fourth, Some(&id)).await;
+    let fourth_answer = answered(id.clone(), 8).await;
+    assert_eq!(calls()[3].prompt, fourth);
+
+    // Turned on again: the turns it answered go with the next question.
+    change(json!({ "follow_ups": true })).await;
+    assert_eq!(listed().await["follow_ups"], true);
+    let fifth = "Which one fails first?";
+    ask_in(page, peer_id, fifth, Some(&id)).await;
+    answered(id.clone(), 10).await;
+    let prompt = calls()[4].prompt.clone();
+    for (question, answer) in [
+        (first, &first_answer),
+        (second, &second_answer),
+        (third, &third_answer),
+        (fourth, &fourth_answer),
+    ] {
+        assert!(prompt.contains(&turn(question, answer)), "{prompt}");
+    }
+    assert!(
+        prompt.ends_with(&format!("## The new question\n\n{fifth}")),
+        "{prompt}"
     );
     owner.agent.shutdown().await;
     peer.agent.shutdown().await;
@@ -23709,6 +23892,88 @@ async fn a_question_cut_off_by_a_restart_ends_without_making_its_conversation_ac
         .map(|c| c["id"].as_str().unwrap())
         .collect();
     assert_eq!(order, [answered.as_str(), cut.as_str()], "{listed}");
+    page.agent.shutdown().await;
+}
+
+/// #2061: an answer the agent keeps once it starts again, for a question whose task ended but
+/// whose answer it hadn't kept, is kept as the responder that question asked, not the one the
+/// conversation's latest question asked. So a follow-up to another peer carries neither
+/// Microsoft 365's answer nor another peer's, and the peer that answered gets its turn back.
+#[tokio::test]
+async fn an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gave_it() {
+    use proofkin::chats::{Conversations, Message, With, Withheld};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "keeper").unwrap();
+    let store = Conversations::of(&profile);
+    let reader = SecretKey::generate().public().to_string();
+    let builder = SecretKey::generate().public().to_string();
+    let with = |target: &str| With::Ask {
+        target: target.to_owned(),
+        name: "a responder".to_owned(),
+    };
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    // Microsoft 365 was asked as task 7, the reader's agent as task 8, then the builder's as
+    // task 9: the agent stopped once tasks 7 and 8 were done, before it kept their answers.
+    let (conversation, _) = store.start(with("workiq"), now - 9_000, |_| false).unwrap();
+    let id = conversation.id;
+    for (target, question, task) in [
+        ("workiq", "Analyze the TruGreen mail", 7),
+        (reader.as_str(), "Draft a reply to Sunrise", 8),
+        (builder.as_str(), "Is the build green?", 9),
+    ] {
+        let question = Message::question(question, task, now - 9_000 + task);
+        store
+            .ask(&id, with(target), question, &[])
+            .unwrap()
+            .unwrap();
+    }
+    let done = |task: u64, target: &str, output: &str, more: Value| {
+        let mut done = json!({
+            "id": task, "provider": "copilot", "prompt": "asked", "target": "a responder",
+            "status": "done", "output": output, "started_ms": now - 8_000,
+            "finished_ms": now - 7_000, "chat": { "target": target },
+        });
+        done.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        done
+    };
+    let workiq = json!({ "workiq": true, "workiq_ask": { "sources": [], "withheld": 0 } });
+    let tasks = json!({
+        "tasks": [
+            done(7, "workiq", "TruGreen asks for a sync on Friday.", workiq),
+            done(8, &reader, "Dear Sunrise, Friday works.", json!({})),
+        ],
+        "next_id": 10,
+    });
+    std::fs::write(profile.tasks_path(), tasks.to_string()).unwrap();
+
+    let page = page_of(home.path(), "keeper").await;
+    let kept = conversation_when(&page, &id, |c| messages_of(c) == 6).await;
+    let by: Vec<_> = kept["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "answer")
+        .map(|m| (m["task"].as_u64().unwrap(), m["by"].as_str().unwrap()))
+        .collect();
+    let asked = [(7, "workiq"), (8, reader.as_str()), (9, builder.as_str())];
+    assert_eq!(by, asked, "{kept}");
+    let kept = store.get(&id).unwrap().unwrap();
+    let to_builder = kept.follow_up(&builder).prompt("Still green?");
+    for withheld in ["TruGreen", "Sunrise"] {
+        assert!(
+            !to_builder.contains(withheld),
+            "{withheld} went: {to_builder}"
+        );
+    }
+    assert!(to_builder.contains(Withheld::M365.said()), "{to_builder}");
+    let to_reader = kept.follow_up(&reader).prompt("And on Monday?");
+    assert!(
+        to_reader.contains("Dear Sunrise, Friday works."),
+        "{to_reader}"
+    );
+    assert!(!to_reader.contains("TruGreen"), "{to_reader}");
     page.agent.shutdown().await;
 }
 

@@ -1183,6 +1183,9 @@ impl Shared {
                     "other_person": allowlist.is_other_person(&t.id),
                     // Another person's peer the owner shares this machine's readings with.
                     "machine_readings": allowlist.machine_readings.contains(&t.id),
+                    // Whether the owner's chat follow-ups to it carry the turns of their
+                    // conversation it answered (#2061): on unless the owner turned it off.
+                    "follow_ups": allowlist.follow_ups_carry_turns(&t.id),
                     // When it is usually away, learned from when it connected and went away
                     // (#1943): each with its times in this machine's time zone (`start_minute`,
                     // `end_minute`), `text` ("away 00:20–06:00 daily"), on how many `days` `of`
