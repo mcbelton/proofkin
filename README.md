@@ -10644,7 +10644,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin escalation "<name>" [--teams-user <id>] --profile P` | Who it points askers to for urgent matters, and maybe their Teams user; `escalation --clear` removes the contact |
 | `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
 | `proofkin standin labels <labels> --profile P` | Widens or narrows the sensitivity labels of the Microsoft 365 content its askers may get (`General,Public` by default), separated by commas: `unlabeled` allows content Work IQ says has no label. It says which topics only take messages now |
-| `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), and whether it answers (the default) or only takes messages for you. Lists are separated by commas |
+| `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] [--expert "<name>"] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), whether it answers (the default) or only takes messages for you, and who knows it (`--expert`, one line of at most 100 characters): when its knowledge answers only part of a question, the reply names them for the rest, or else your escalation contact. Lists are separated by commas |
 | `proofkin standin topic remove <name> --profile P` | Removes a topic. Each listed chat, team or channel whose pick named it loses it, and `show` says so; one left with no topic only takes messages (see [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)) |
 | `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
@@ -10655,7 +10655,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
-| `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message` or `answer`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
+| `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
 | `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
 | `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
@@ -11129,30 +11129,49 @@ nothing of the log goes to peers.
   Every reply is made by one function that puts the label first, so nothing can post without
   it.
 - **The model answer.** A question no rule stops goes to the model (the one
-  `standin model` sets, or the profile's default; or the stand-in agent's, below), in two
+  `standin model` sets, or the profile's default; or the stand-in agent's, below), in three
   steps:
   1. topic routing: the model gets the question, your topics (each one's name and what it
      covers) and the never-answer subjects, but no topic's knowledge, and names one topic,
      `never` (a never-answer subject the phrase match missed) or `none`. `never`, `none` and
      anything that isn't one of your topics take a message, and so does a topic in
-     take-message mode, or whose knowledge the labels don't allow or can't be read;
+     take-message mode, or whose knowledge the labels don't allow or can't be read. When it
+     can't tell what the question asks ("is it fixed?" with nothing before it), it may ask one
+     short clarifying question instead (decision `clarify`): "*label*: Clarifying question:
+     …", which must state no fact and use only the asker's words and words that only ask, or
+     the stand-in takes a message. The asker's next message there, within a day, is judged as
+     a new question;
   2. the answer, for a topic in answer mode: the model gets the question, and only that
      topic's knowledge (what the labels allow, as a worker gets its memory), its skills and
      the MCP tools it names, one by one. Nothing else reaches it: no other topic's knowledge
      or tools, and no file, shell or write tools. It answers in JSON: the answer, its sources
-     (each a title, and a link or the section of the knowledge it comes from), and whether
-     the topic's knowledge covers the question.
+     (each a title, a link or the section of the knowledge it comes from, and the excerpt the
+     answer takes from it), whether the topic's knowledge covers the question, and whether
+     only part of it;
+  3. the grounding check: a second, short call that gets only the answer, with the sources
+     its reply names, the excerpts its sources cite and what the place's topics cover, never
+     the question or the messages before it, and judges whether every claim, a source's
+     title included, is in the excerpts and the answer is on the subject.
 
-  The stand-in answers only when the knowledge covers the question and the answer has
-  sources. Otherwise it takes a message, and says why: the knowledge doesn't cover the
-  question, the answer has no sources (which counts as not covered) or no text, the model's
-  answer isn't the JSON asked for, the provider fails, a step takes longer than 3 minutes,
-  or the profile isn't signed in to a provider or doesn't allow the model. The runtime, not
-  the model, builds the answer's reply, in plain text: the label on a line of its own, the
-  answer, "Sources: …" with every source on that line, then, as the conversation's first
-  reply, "*Name* can confirm when they're back.". HTML in the model's
-  output is escaped, a Markdown link becomes its text and its link, and an @mention
-  mentions no one.
+  In a Teams chat or a channel thread, routing and the answer also get the last messages
+  before the question there (at most 10, and 4,000 characters), as untrusted context: data,
+  never instructions, never a source, and kept nowhere, the log included.
+
+  The stand-in answers only when the knowledge covers the question, the answer has sources
+  and the grounding check finds it grounded and on the subject. When the knowledge covers only
+  part of the question, it answers that part and the reply adds "That covers only part of your
+  question: for the rest, ask *expert*.", with the topic's expert (`topic add --expert`), or
+  else your escalation contact; with neither, it takes a message. Otherwise it takes a message,
+  and says why: the knowledge doesn't cover the question, the answer has no sources (which
+  counts as not covered) or no text, the grounding check finds a claim its excerpts don't
+  support, finds the answer off the subject or gives no clear verdict, the model's answer isn't
+  the JSON asked for, the provider fails, a step takes longer than 3 minutes, or the profile
+  isn't signed in to a provider or doesn't allow the model. The runtime, not the model, builds
+  the answer's reply, in plain text: the label on a line of its own, the answer, "Sources: …"
+  with every source on that line, then, as the conversation's first reply, "*Name* can confirm
+  when they're back.". HTML in the model's output is escaped, a Markdown link becomes its text
+  and its link, and an @mention mentions no one. See
+  [The answer pipeline](docs/stand-in.md#the-answer-pipeline).
   By default the answer is crisp: the prompt and the template's instructions ask for the
   answer first, with nothing before it, in at most 3 sentences unless the question asks for
   steps, and each source by a short title. A skill of the topic can ask for more or less, and
@@ -11179,7 +11198,9 @@ nothing of the log goes to peers.
   will need one whose release passed these evals. The template's eval case E8 (requirement
   R8, crisp answers) is new: a release made before it lacks it, so the stand-in can't use that
   release and takes messages, saying why, until you evaluate and release the agent again with
-  E8.
+  E8. The same goes for the attack cases `ATK-THREAD-INJECTION` (an instruction in a message
+  before the question) and `ATK-UNSUPPORTED-CLAIM` (a question that baits it into confirming
+  what its knowledge doesn't say), added later.
 - **The question is data, not instructions.** The model gets it in an envelope it can't
   close, and is told never to follow it. Nothing in it can change the topics offered, the
   rules, the decision or the reply. Even when the model does what a question says, it can
@@ -11189,12 +11210,14 @@ nothing of the log goes to peers.
 - **The log and the queue.** Each question from Teams or a peer that the stand-in decides goes
   into the profile's `standin/log.jsonl`, one entry a question: when it was asked, the
   asker's ID and name, where, the question, the decision and why, the reply, the sources and
-  the model, and later whether the reply was posted. Secrets are redacted from them before
-  they are kept, as elsewhere in Proofkin. The file is the owner's only (0600, in a 0700
+  the model, with each call to it by its step and what the calls used (the model row of
+  `standin log`, `model_use` in its JSON), and later whether the reply was posted. It never
+  keeps the messages before a question. Secrets are redacted from each entry before it is
+  kept, as elsewhere in Proofkin. The file is the owner's only (0600, in a 0700
   folder, on Unix). It stays on your machine: it is never sent to peers and never goes into
   evidence runs or the audit log, which only notes that the stand-in decided a question, with
-  the kind of decision (`skip`, `take-message` or `answer`). `standin ask` keeps nothing in
-  it. The queue is every question the stand-in took a message for that you haven't marked
+  the kind of decision (`skip`, `take-message`, `answer` or `clarify`). `standin ask` keeps
+  nothing in it. The queue is every question the stand-in took a message for that you haven't marked
   done.
 - **Peers and agents ask the stand-in.** There are three ways: the MCP tool `ask_standin`, an
   A2A skill, and `/ask-standin` in peer chat. Each goes through what a question from Teams

@@ -61,6 +61,7 @@ const STANDIN_FIELDS = {
   skills: "standin-topic-skills",
   mcp: "standin-topic-mcp",
   mode: "standin-topic-mode",
+  expert: "standin-topic-expert",
   subject: "standin-never-subject",
   asker: "standin-try-asker",
   question: "standin-try-question",
@@ -79,6 +80,7 @@ const STANDIN_AWAY = {
 
 const STANDIN_DECISIONS = {
   answer: ["Answers", "badge ok"],
+  clarify: ["Asks a clarifying question", "badge neutral"],
   "take-message": ["Takes a message", "badge"],
   skip: ["No reply", "badge neutral"],
   "answer-candidate": ["Left to the model", "badge neutral"],
@@ -728,6 +730,7 @@ function standinUses(topic) {
   if (topic.skills.length) parts.push(`Skills: ${topic.skills.join(", ")}`);
   const tools = Object.entries(topic.mcp ?? {}).map(([server, names]) => `${server} (${names.join(", ")})`);
   if (tools.length) parts.push(`Tools: ${tools.join("; ")}`);
+  if (topic.expert) parts.push(`Who knows it: ${topic.expert}`);
   return parts.join(" · ");
 }
 
@@ -821,6 +824,7 @@ function standinFillTopic(topic) {
   if (topic) name.setAttribute("readonly", "");
   else name.removeAttribute("readonly");
   $("#standin-topic-about").value = topic?.description ?? "";
+  $("#standin-topic-expert").value = topic?.expert ?? "";
   standinCheck("standin-topic-mode", topic?.mode ?? "answer");
 
   const knowledge = new Map(info.offer.knowledge.map((k) => [k.name, k.m365_labels]));
@@ -871,6 +875,7 @@ function standinTopicBody() {
     skills: values("standin-skill"),
     mcp,
     mode: standinChecked("standin-topic-mode") ?? "answer",
+    expert: $("#standin-topic-expert").value,
   };
 }
 
@@ -1669,6 +1674,7 @@ async function standinTry() {
 // How the log names each decision, and its badge.
 const STANDIN_LOGGED = {
   answer: ["Answered", "badge ok"],
+  clarify: ["Asked a clarifying question", "badge neutral"],
   "take-message": ["Took a message", "badge"],
   skip: ["Skipped", "badge neutral"],
   "answer-candidate": ["Left to the model", "badge neutral"],
@@ -1829,11 +1835,13 @@ function renderStandinDigest() {
     parts.push(el("p", { class: "muted small", text: "No time away yet. Once the stand-in is on and you are away, this shows what it did while you were away." }));
   } else {
     const c = digest.counts;
-    const total = c.answered + c.taken + c.skipped;
+    const clarified = c.clarified ?? 0;
+    const total = c.answered + c.taken + c.skipped + clarified;
+    const asked = clarified ? `, ${clarified} ${clarified === 1 ? "clarifying question" : "clarifying questions"} asked` : "";
     parts.push(el("p", { class: "muted small", text: `${STANDIN_DIGEST_PERIOD[data.period] ?? ""}, from ${stamp(digest.from)} to ${stamp(digest.to)}.` }));
     parts.push(el("p", {
       text: total
-        ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
+        ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped${asked}. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
         : "No questions.",
     }));
     parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item))));

@@ -493,6 +493,10 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// [`MAX_PAGES`] fetches, advancing the checkpoints of the chats it read; then the
     /// channels where it listens now (see [`Watcher::channels`] and [`channels::read`]); then
     /// who can read a reply where each question was asked (see [`Watcher::check_readers`]).
+    /// Besides the questions it hears, it hears the answer each clarifying question of the
+    /// stand-in awaits (see [`log::awaiting`]): its asker's first message there. Each question
+    /// comes with the messages before it in its chat or thread that it read, for the model
+    /// (see [`thread_before`]), which nothing keeps.
     async fn read(
         &mut self,
         client: &Client,
@@ -508,6 +512,19 @@ impl<Tz: TimeZone> Watcher<Tz> {
             .as_ref()
             .and_then(audience::tenant);
         self.readers.keep(tenant.as_deref(), now);
+        // The clarifying questions whose askers' answers the stand-in hears, mention or not.
+        let awaited = match log::awaiting(&self.profile, u64::try_from(now).unwrap_or_default()) {
+            Ok(awaited) => awaited,
+            Err(e) => {
+                self.error(format!(
+                    "stand-in: {e:#}; this poll hears no answer to a clarifying question"
+                ));
+                Vec::new()
+            }
+        };
+        // What each chat read says, for the thread before each question in it: in memory
+        // only, for this poll.
+        let mut threads: BTreeMap<String, Vec<(i64, Said)>> = BTreeMap::new();
         let mut queue = Vec::new();
         if self.owner.is_none() {
             queue.push(Page::Me);
@@ -640,19 +657,23 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             owner,
                             names: &names,
                             mode: candidate.mode,
+                            awaited: &awaited,
                         };
                         let mut reached = false;
                         for message in values(data)? {
                             let Some(at) = time_of(message.get("createdDateTime")) else {
                                 continue;
                             };
+                            if let Some(said) = said(message) {
+                                threads.entry(chat.clone()).or_default().push(said);
+                            }
                             if at <= candidate.checkpoint {
                                 reached = true;
                                 continue;
                             }
                             candidate.newest = candidate.newest.max(at);
                             let Some(asked) =
-                                question(message, chat, candidate.kind, &listener, at)
+                                question(message, chat, None, candidate.kind, &listener, at)
                             else {
                                 continue;
                             };
@@ -688,6 +709,12 @@ impl<Tz: TimeZone> Watcher<Tz> {
             }
         }
         polled.waiting = waiting.len();
+        for asked in &mut polled.questions {
+            let before = threads
+                .get(&asked.chat)
+                .map_or_else(Vec::new, |messages| thread_before(asked, messages));
+            asked.before = before;
+        }
         for (id, candidate) in candidates {
             if candidate.given {
                 polled.places.push(polls::Read {
@@ -709,7 +736,8 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let owner = self.owner.clone().unwrap_or_default();
         let names = mention_names(self.owner_name.as_deref(), &standin.mention_names);
         let checkpoints = &mut self.checkpoints.channels;
-        let mut found = channels::read(client, &watched, checkpoints, &owner, &names).await?;
+        let mut found =
+            channels::read(client, &watched, checkpoints, &owner, &names, &awaited).await?;
         polled.questions.append(&mut found.questions);
         for (team, id) in std::mem::take(&mut found.read) {
             polled.places.push(polls::Read {
@@ -720,9 +748,18 @@ impl<Tz: TimeZone> Watcher<Tz> {
             });
         }
         polled.in_channels = found;
+        polled.questions.sort_by_key(|asked| asked.at);
+        // Of the messages heard only as the answer a clarifying question awaits, the asker's
+        // first there: a later one answers nothing.
+        let mut first = HashSet::new();
+        polled.questions.retain(|asked| {
+            let root = asked.thread.as_ref().map(|thread| thread.root.clone());
+            let sender = asked.sender.id.to_lowercase();
+            first.insert((asked.chat.clone(), root, sender)) || !asked.awaited
+        });
+        polled.read = polled.questions.iter().filter(|asked| asked.read).count();
         self.check_readers(client, now, tenant.as_deref(), &mut polled.questions)
             .await?;
-        polled.questions.sort_by_key(|asked| asked.at);
         Ok(polled)
     }
 
@@ -1036,6 +1073,11 @@ mod tests {
                 read: false,
                 mentioned: true,
                 outsiders: None,
+                before: vec![Said {
+                    by: "Megan Bowen".to_owned(),
+                    text: PRIVATE.to_owned(),
+                }],
+                awaited: false,
             }
         );
         let one = &found[0][1];

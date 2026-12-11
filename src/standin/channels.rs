@@ -20,7 +20,10 @@
 //! `@odata.deltaLink` as the channel's [`Checkpoint`]. The delta gives the threads' first
 //! messages that changed, a reply included; each one's [`replies`] are fetched in batches.
 //! A question is a new message or reply, from someone else, that the stand-in hears there
-//! (see [`Listener::hears`]), and its reply goes in its thread ([`reply_in_thread`]).
+//! (see [`Listener::hears`]), or the answer its clarifying question awaits in that thread, and
+//! its reply goes in its thread ([`reply_in_thread`]). A question in a reply comes with the
+//! messages before it in its thread that the poll read, its first message included, as
+//! context for the model, held in memory only.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -33,13 +36,14 @@ use serde_json::{Map, Value, json};
 
 use super::away::Failure;
 use super::chats::{
-    Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, str_of,
-    time_of, values,
+    Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, said,
+    str_of, thread_before, time_of, values,
 };
 use super::listening::{
     Listen, Mode, OffSubject, PlaceTopics, When, answers_shown, is_default, still_removed,
 };
-use super::{StandIn, cut, invisible, one_line};
+use super::log::Awaited;
+use super::{Said, StandIn, cut, invisible, one_line};
 use crate::profile::Profile;
 use crate::workiq::audit::{Audit, CallContext, Purpose};
 use crate::workiq::changes::{self, Change};
@@ -138,16 +142,19 @@ pub(super) struct Watched {
 
 /// Reads the channels `watched`, and no other, through `client` on the stand-in's own
 /// budget, for the questions to the owner, whose Teams user ID is `owner` and whom `names`
-/// name (see [`Listener`]), each since its `since`, from their `checkpoints`, which it
-/// advances, dropping those of channels not read now. A channel Work IQ doesn't give keeps
-/// its checkpoint, and doesn't stop the others; throttling, the budget and failures that stop
-/// every call skip the whole poll.
+/// name, and the answers the clarifying questions `awaited` await (see [`Listener`]), each
+/// since its `since`, from their `checkpoints`, which it advances, dropping those of channels
+/// not read now. Each question comes with the messages before it in its thread that it read
+/// (see [`thread_before`]). A channel Work IQ doesn't give keeps its checkpoint, and doesn't
+/// stop the others; throttling, the budget and failures that stop every call skip the whole
+/// poll.
 pub(super) async fn read(
     client: &Client,
     watched: &[Watched],
     checkpoints: &mut BTreeMap<String, Checkpoint>,
     owner: &str,
     names: &[String],
+    awaited: &[Awaited],
 ) -> Result<Found, Skip> {
     let mut found = Found::default();
     let mut kept = BTreeMap::new();
@@ -169,6 +176,7 @@ pub(super) async fn read(
             owner,
             names,
             mode: channel.mode,
+            awaited,
         };
         let read = one(client, team, id, &old, channel.since, &listener).await?;
         found.unreadable += usize::from(read.unreadable);
@@ -294,6 +302,9 @@ async fn one(
         .clone()
         .unwrap_or_else(|| first_delta(team, channel, from));
     let mut roots: Vec<String> = Vec::new();
+    // What each thread read says, its first message and its replies, for the thread before
+    // each question in it: in memory only, for this poll.
+    let mut threads: BTreeMap<String, Vec<(i64, Said)>> = BTreeMap::new();
     let mut newest = from;
     let mut calls = 0;
     let link = loop {
@@ -328,12 +339,16 @@ async fn one(
             }
             if let Some(at) = time_of(message.get("createdDateTime")).filter(|&at| at > from) {
                 newest = newest.max(at);
-                if let Some(asked) = question(message, channel, ChatKind::Channel, listener, at) {
+                let heard = question(message, channel, None, ChatKind::Channel, listener, at);
+                if let Some(asked) = heard {
                     read.questions.push(in_thread(asked, team, root));
                 }
             }
             if !roots.iter().any(|known| known == root) {
                 roots.push(root.to_owned());
+                if let Some(first) = said(message) {
+                    threads.entry(root.to_owned()).or_default().push(first);
+                }
             }
         }
         if let Some(next) = link_of(&data, "@odata.nextLink", &path) {
@@ -395,12 +410,16 @@ async fn one(
                 let Some(at) = time_of(reply.get("createdDateTime")) else {
                     continue;
                 };
+                if let Some(said) = said(reply) {
+                    threads.entry(root.clone()).or_default().push(said);
+                }
                 if at <= from {
                     reached = true;
                     continue;
                 }
                 newest = newest.max(at);
-                if let Some(asked) = question(reply, channel, ChatKind::Channel, listener, at) {
+                let heard = question(reply, channel, Some(root), ChatKind::Channel, listener, at);
+                if let Some(asked) = heard {
                     read.questions.push(in_thread(asked, team, root));
                 }
             }
@@ -409,6 +428,12 @@ async fn one(
                 queue.push((root.clone(), next));
             }
         }
+    }
+    for asked in &mut read.questions {
+        let root = asked.thread.as_ref().map(|thread| thread.root.as_str());
+        let messages = root.and_then(|root| threads.get(root));
+        let before = messages.map_or_else(Vec::new, |messages| thread_before(asked, messages));
+        asked.before = before;
     }
     if failed {
         // The same changes are read again at the next poll; the log decides each once.

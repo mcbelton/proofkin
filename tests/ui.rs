@@ -24843,8 +24843,9 @@ async fn the_factory_api_answers_as_its_contract_says() {
     agent.shutdown().await;
 }
 /// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
-/// and the answer comes from its knowledge, with a source. It keeps the prompts it gets.
-/// Copilot offers two models, standin-big and standin-small.
+/// the answer comes from its knowledge, with a source and the excerpt it cites, and the
+/// grounding check finds it grounded. It keeps the prompts it gets. Copilot offers two
+/// models, standin-big and standin-small.
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
@@ -24872,10 +24873,12 @@ impl Executor for StandinModel {
         self.prompts.lock().unwrap().push(task.prompt.clone());
         let output = if task.prompt.contains("You route a question") {
             "```json\n{\"topic\": \"payments-release\"}\n```"
+        } else if task.prompt.contains("You check an answer") {
+            "```json\n{\"supported\": true, \"on_subject\": true}\n```"
         } else {
             "```json\n{\"answer\": \"The payments release ships on Friday.\", \"sources\": \
-             [{\"title\": \"Payments release plan\", \"section\": \"Dates\"}], \"covered\": \
-             true}\n```"
+             [{\"title\": \"Payments release plan\", \"section\": \"Dates\", \"excerpt\": \
+             \"The payments release ships on Friday.\"}], \"covered\": true}\n```"
         };
         Ok(Ran::new(output.to_owned(), task.model.clone()))
     }
@@ -25239,8 +25242,9 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
 /// contact without a name, a stand-in agent the factory doesn't have, a value of the wrong
 /// kind, a setting it doesn't have, and a topic
 /// with knowledge the profile doesn't have, Work IQ or a tool its MCP server doesn't allow, a
-/// reserved name, nothing it covers, a skill the profile doesn't have or an unknown mode;
-/// removing a topic or a never-answer subject it doesn't have, and an empty subject.
+/// reserved name, nothing it covers, a skill the profile doesn't have, an unknown mode or an
+/// expert's name of two lines; removing a topic or a never-answer subject it doesn't have, and
+/// an empty subject.
 #[tokio::test]
 async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_the_file() {
     use proofkin::standin::{Audience, Limits, StandIn, Topic, TopicMode};
@@ -25447,6 +25451,30 @@ async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_th
             "a topic's mode is answer or take-message, not \"sometimes\"".to_owned(),
         ),
         (
+            "PUT",
+            pay,
+            json!({
+                "about": about,
+                "knowledge": ["payments-release"],
+                "expert": "Megan\nBowen"
+            }),
+            "expert",
+            error(
+                Topic::new(
+                    "payments-release",
+                    about,
+                    &["payments-release".to_owned()],
+                    &[],
+                    &[],
+                    TopicMode::Answer,
+                )
+                .unwrap()
+                .with_expert("Megan\nBowen")
+                .check(&profile)
+                .unwrap_err(),
+            ),
+        ),
+        (
             "DELETE",
             "/api/standin/topics/nope",
             Value::Null,
@@ -25479,9 +25507,9 @@ async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_th
 }
 
 /// The stand-in API adds a topic, picked from what the profile has (knowledge, skills and MCP
-/// tools, one by one) with its mode, as `proofkin standin topic add` does, replaces the topic
-/// of that name, and removes one whatever its case; it adds a never-answer subject once
-/// whatever its case, and removes one by its name in the path.
+/// tools, one by one) with its mode and who knows it, as `proofkin standin topic add` does,
+/// replaces the topic of that name, and removes one whatever its case; it adds a never-answer
+/// subject once whatever its case, and removes one by its name in the path.
 #[tokio::test]
 async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
     use proofkin::standin::{DEFAULT_NEVER, StandIn, Topic, TopicMode};
@@ -25516,6 +25544,7 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "skills": ["release-notes"],
         "mcp": { "tickets": ["get_ticket"] },
         "mode": "answer",
+        "expert": null,
         "warning": null,
         "shown": topic.describe()
     }]);
@@ -25526,16 +25555,21 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "about": "The payments release and its dates",
         "knowledge": ["payments-release"],
         "mcp": ["tickets=search_tickets,get_ticket"],
-        "mode": "take-message"
+        "mode": "take-message",
+        "expert": " Megan Bowen "
     });
     let state = standin_call(port, &token, "PUT", pay, replaced, 200).await;
     let topics = StandIn::load(&file).unwrap().topics;
     assert_eq!(topics.len(), 1, "{state}");
     assert_eq!(topics[0].mode, TopicMode::TakeMessage);
     assert_eq!(topics[0].skills, Vec::<String>::new());
+    assert_eq!(topics[0].expert.as_deref(), Some("Megan Bowen"));
     let tools = json!({ "tickets": ["search_tickets", "get_ticket"] });
     assert_eq!(state["topics"][0]["mcp"], tools);
     assert_eq!(state["topics"][0]["mode"], "take-message");
+    assert_eq!(state["topics"][0]["expert"], "Megan Bowen");
+    let listed = state["topics"][0]["shown"].as_str().unwrap();
+    assert!(listed.ends_with("\n  expert     Megan Bowen\n"), "{listed}");
 
     let onboarding = json!({
         "about": "Joining the team",
@@ -26829,6 +26863,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         away_line: None,
         sources: Vec::new(),
         model: None,
+        model_use: None,
         posting: None,
         done: None,
         answers: Vec::new(),

@@ -500,6 +500,8 @@ mod tests {
             chat: chat.to_owned(),
             at: NOW - 3600,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         };
         let reason = "no topic answers it".to_owned();
         let judged = Judgment {
@@ -514,7 +516,9 @@ mod tests {
                 "Alice Smith's stand-in (AI): Alice Smith is out.".into(),
             )),
             off_subject: None,
+            ask_for_rest: None,
             model: None,
+            model_use: Default::default(),
             away_line: None,
             lacking: None,
         };
@@ -724,6 +728,8 @@ mod tests {
             chat: "19:adele@unq.gbl.spaces".to_owned(),
             at: NOW + 60,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         };
         let judged = standin.judge(&owner, &question, &[], &profile.knowledge());
         let asking = Asking {
@@ -741,14 +747,19 @@ mod tests {
             .await;
 
         let prompts = model.prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 2, "routing, then the answer");
+        assert_eq!(
+            prompts.len(),
+            3,
+            "routing, the answer, then its grounding check"
+        );
         assert!(prompts[1].contains(faq.trim_end()), "{}", prompts[1]);
         assert_eq!(judged.decision, Decision::Answer, "{:?}", judged.reasons);
         assert_eq!(judged.answer.as_deref(), Some(ANSWER));
     }
 
     /// The stand-in's model in [`a_saved_answer_is_used_by_the_next_answer_from_its_topic`]:
-    /// routing picks payments-release, and the answer is the one saved, from its FAQ entry.
+    /// routing picks payments-release, the answer is the one saved, from its FAQ entry, which
+    /// it cites, and the grounding check finds it there.
     #[derive(Default)]
     struct FakeModel {
         prompts: Mutex<Vec<String>>,
@@ -764,10 +775,12 @@ mod tests {
             self.prompts.lock().unwrap().push(task.prompt.clone());
             let output = if task.prompt.contains("You route a question") {
                 json!({ "topic": "payments-release" })
+            } else if task.prompt.contains("You check an answer") {
+                json!({ "supported": true, "on_subject": true })
             } else {
                 json!({
                     "answer": ANSWER,
-                    "sources": [{ "title": "FAQ", "section": "payments-release" }],
+                    "sources": [{ "title": "FAQ", "section": "payments-release", "excerpt": ANSWER }],
                     "covered": true,
                 })
             };

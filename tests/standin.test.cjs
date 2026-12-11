@@ -288,16 +288,18 @@ async function cardCases() {
   tick('input.standin-mcp-tool[data-server="tickets"][value="get_ticket"]');
   await type('input.standin-mcp-tools[data-server="team-wiki"]', "search_pages, list_pages");
   await pick("standin-topic-mode", "take-message");
+  await type("#standin-topic-expert", "Megan Bowen");
   await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
   assert.equal(lastToast(), "Topic payments-release added");
   info = await saved();
-  assert.deepEqual(info.topics.map((t) => [t.name, t.description, t.knowledge, t.skills, t.mcp, t.mode]), [[
+  assert.deepEqual(info.topics.map((t) => [t.name, t.description, t.knowledge, t.skills, t.mcp, t.mode, t.expert]), [[
     "payments-release", "When the payments release ships", ["payments-release"], ["release-notes"],
-    { "team-wiki": ["search_pages", "list_pages"], tickets: ["get_ticket"] }, "take-message"]]);
+    { "team-wiki": ["search_pages", "list_pages"], tickets: ["get_ticket"] }, "take-message", "Megan Bowen"]]);
   assert.equal(textOf("#standin-topic-list"),
-    "payments-release Takes messages When the payments release ships Knowledge: payments-release · Skills: release-notes · Tools: team-wiki (search_pages, list_pages); tickets (get_ticket) Change Remove");
+    "payments-release Takes messages When the payments release ships Knowledge: payments-release · Skills: release-notes · Tools: team-wiki (search_pages, list_pages); tickets (get_ticket) · Who knows it: Megan Bowen Change Remove");
   assert.equal(textOf("#standin-topic-h"), "Add a topic", "the form is empty again");
   assert.equal($("#standin-topic-name").value, "");
+  assert.equal($("#standin-topic-expert").value, "");
   assert.equal(document.activeElement, $("#standin-topic-name"));
   assert.ok(shown().includes("Topics payments-release"), shown());
 
@@ -307,6 +309,7 @@ async function cardCases() {
   assert.equal($("#standin-topic-name").value, "payments-release");
   assert.ok($("#standin-topic-name").hasAttribute("readonly"));
   assert.equal($("#standin-topic-about").value, "When the payments release ships");
+  assert.equal($("#standin-topic-expert").value, "Megan Bowen");
   assert.equal(document.activeElement, $("#standin-topic-about"));
   assert.ok($('input.standin-knowledge[value="payments-release"]').checked);
   assert.ok($('input.standin-mcp-tool[value="get_ticket"]').checked && !$('input.standin-mcp-tool[value="search_tickets"]').checked);
@@ -319,8 +322,9 @@ async function cardCases() {
   await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
   assert.equal(lastToast(), "Topic payments-release saved");
   info = await saved();
-  assert.deepEqual(info.topics.map((t) => [t.name, t.skills, t.mcp, t.mode]),
-    [["payments-release", [], { tickets: ["get_ticket", "search_tickets"] }, "answer"]]);
+  assert.deepEqual(info.topics.map((t) => [t.name, t.skills, t.mcp, t.mode, t.expert]),
+    [["payments-release", [], { tickets: ["get_ticket", "search_tickets"] }, "answer", "Megan Bowen"]],
+    "changing a topic keeps its expert");
   assert.ok(textOf("#standin-topic-list").startsWith("payments-release Answers When the payments release ships"));
 
   await type("#standin-topic-name", "payments-release");

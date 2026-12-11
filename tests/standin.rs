@@ -227,6 +227,8 @@ fn logged(home: &Path, asker: &str, text: &str, age: u64) -> proofkin::standin::
         chat: "19:chat@thread.v2".to_owned(),
         at: proofkin::runs::unix_now() - age,
         outsiders: None,
+        before: Vec::new(),
+        clarifies: None,
     };
     let mut stand_in = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
     stand_in.enabled = true;
@@ -533,11 +535,11 @@ fn commands_refuse_values_that_cannot_work() {
 
 /// `topic add` adds a topic to standin.json and prints it, then whether the stand-in would be
 /// active now; its mode is answer unless it says take-message. Adding one with the name of a
-/// topic the stand-in has, in any case, replaces that topic in its place. `topic list` and
-/// `show` list the topics with their knowledge, skills, MCP tools and mode. `topic remove`
-/// removes one by its name in any case, and refuses one the stand-in doesn't have; once the
-/// last one is gone, standin.json has no topics and `topic list` and `show` say how to add
-/// one.
+/// topic the stand-in has, in any case, replaces that topic in its place, here with an expert
+/// (`--expert`), whom it prints and standin.json keeps. `topic list` and `show` list the
+/// topics with their knowledge, skills, MCP tools and mode. `topic remove` removes one by its
+/// name in any case, and refuses one the stand-in doesn't have; once the last one is gone,
+/// standin.json has no topics and `topic list` and `show` say how to add one.
 #[test]
 fn topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics() {
     let home = tempfile::tempdir().unwrap();
@@ -645,7 +647,12 @@ fn topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics() {
     let args = topic_add(
         "Budget",
         "Budget questions and approvals",
-        &["--knowledge", "team-practices,onboarding"],
+        &[
+            "--knowledge",
+            "team-practices,onboarding",
+            "--expert",
+            " Megan Bowen ",
+        ],
     );
     let budget = [
         "Budget: Budget questions and approvals\n",
@@ -653,6 +660,7 @@ fn topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics() {
         "  knowledge  team-practices, onboarding\n",
         "  skills     none\n",
         "  tools      none\n",
+        "  expert     Megan Bowen\n",
     ]
     .concat();
     assert_eq!(
@@ -675,7 +683,8 @@ fn topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics() {
             "knowledge": ["team-practices", "onboarding"],
             "skills": [],
             "mcp": {},
-            "mode": "answer"
+            "mode": "answer",
+            "expert": "Megan Bowen"
         })
     );
 

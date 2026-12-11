@@ -889,6 +889,8 @@ mod tests {
             chat: "chat".to_owned(),
             at: at as u64,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         }
     }
 

@@ -1731,6 +1731,12 @@
             <label class="check"><input type="radio" name="standin-topic-mode" value="take-message"><span>Only take a message for you</span></label>
             <p class="form-error field-error" id="standin-topic-mode-error" role="alert"></p>
           </fieldset>
+          <div class="field">
+            <label for="standin-topic-expert">Who knows it <span class="muted">(optional)</span></label>
+            <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
+            <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
+            <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
+          </div>
           <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>
