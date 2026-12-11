@@ -47,18 +47,44 @@ jobs:
           node-version: 22
       - name: Install Linux build dependencies
         run: |
-          # Proofkin's builds need only Ubuntu's own packages: drop the runner's sources for
-          # packages.microsoft.com, which sometimes answer 403, and try three times, as a mirror
-          # caught mid-sync can lack a package for a moment (#2007).
-          for source in /etc/apt/sources.list.d/*; do
-            if grep -qs 'packages.microsoft.com' "$source"; then sudo rm -f "$source"; fi
+          # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
+          # packages.microsoft.com, which sometimes answer 403: the `deb` lines that name it in
+          # .list files, and the stanzas whose URIs name it in deb822 .sources files, never a
+          # whole file, which can also hold Ubuntu's archive (#2007). Then try three times, as a
+          # mirror caught mid-sync can lack a package for a moment. If no source for Ubuntu's
+          # archive is left, or every try fails, print the runner's sources.
+          shopt -s nullglob
+          for source in /etc/apt/sources.list.d/*.list; do
+            sudo sed -i '/^[[:space:]]*deb.*packages\.microsoft\.com/d' "$source"
           done
+          for source in /etc/apt/sources.list.d/*.sources; do
+            sudo awk -v RS= -v ORS='\n\n' '{
+              n = split($0, lines, "\n"); drop = 0
+              for (i = 1; i <= n; i++)
+                if (lines[i] ~ /^URIs:/ && index(lines[i], "packages.microsoft.com")) drop = 1
+              if (!drop) print
+            }' "$source" \
+              | sudo tee "$source.kept" > /dev/null
+            sudo mv "$source.kept" "$source"
+          done
+          show_sources() {
+            echo "::group::apt sources"
+            ls -la /etc/apt/sources.list.d
+            sudo cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2> /dev/null || true
+            echo "::endgroup::"
+          }
+          if ! grep -rqsE '^[^#]*(ubuntu\.com|apt-mirrors)' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            echo "::error::no apt source for Ubuntu's archive is left"
+            show_sources
+            exit 1
+          fi
           for try in 1 2 3; do
             if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
               exit 0
             fi
             if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
           done
+          show_sources
           exit 1
       - name: Build the test agent
         run: cargo build --locked --features test-peers
