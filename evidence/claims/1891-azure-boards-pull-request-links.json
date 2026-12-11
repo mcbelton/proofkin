@@ -3,7 +3,7 @@
     {
       "id": "AZURE-BOARDS-PR-LINK-AZURE-REPOS",
       "area": "tracking",
-      "claim": "On Azure Repos, a plan's pull request step of a run tracked in Azure Boards links its pull request to its step's Task (the boss sends the Task its run's tracking made, else the run's work item) with the account its folder's owner connected the repository to, through az repos pr work-item add, as it opens it, through the fake az the Azure Repos tests use. Each poll checks the link with az repos pr work-item list, and links it again, saying so on the step's card, once a person removed it. A branch policy Check for linked work items then passes, and the boss completes the pull request without bypassing a policy, rather than the step waiting for a person. Linked already, it isn't linked again; it links only a work item it read in the project the run is tracked in, refusing one of another project or organization, and links no other work item.",
+      "claim": "On Azure Repos, a plan's pull request step of a run tracked in Azure Boards links its pull request to its step's Task (the boss sends the Task its run's tracking made, else the run's work item) with the account its folder's owner connected the repository to, through az repos pr work-item add, as it opens it, through the fake az the Azure Repos tests use. A poll whose policy evaluations show Check for linked work items rejecting the pull request checks the link with az repos pr work-item list, and links it again, saying so on the step's card, once a person removed it. A branch policy Check for linked work items then passes, and the boss completes the pull request without bypassing a policy, rather than the step waiting for a person. Linked already, it isn't linked again; it links only a work item it read in the project the run is tracked in, refusing one of another project or organization, and links no other work item.",
       "tests": [
         "azure_repos::on_azure_repos_a_pull_request_step_links_its_task_so_the_linked_work_items_policy_passes",
         "lib::tracker::boards::pull_links::a_pull_request_is_linked_once_and_only_to_a_work_item_of_its_runs_project"
@@ -12,7 +12,7 @@
     {
       "id": "AZURE-BOARDS-PR-LINK-CARD",
       "area": "tracking",
-      "claim": "On Azure Repos, a pull request step's card keeps saying what the step waits for as it links its pull request to its run's Azure Boards work item: it says it linked it before it says the pull request is open and waits for it to be merged, and once it links it again after a person removed the link from a pull request ready to merge, without a branch policy noticing, its card says again that the pull request is ready to merge, as the boss merges only a pull request its card says is ready. Through the fake az, its owner then merges it, and the work item was linked twice, as the step opened the pull request and again.",
+      "claim": "On Azure Repos, a pull request step's card keeps saying what the step waits for as it links its pull request to its run's Azure Boards work item: it says it linked it before it says the pull request is open and waits for it to be merged, and once it links it again after a person removed the link from a pull request ready to merge, without a branch policy noticing, at its next check of the link (every 10 minutes while no branch policy waits for it, shortened in the test), its card says again that the pull request is ready to merge, as the boss merges only a pull request its card says is ready. Through the fake az, its owner then merges it, and the work item was linked twice, as the step opened the pull request and again.",
       "tests": [
         "azure_repos::a_pull_request_step_that_links_its_task_again_still_says_its_pull_request_is_ready"
       ]
@@ -37,7 +37,7 @@
     {
       "id": "AZURE-BOARDS-PR-LINK-OLDER-PEER",
       "area": "tracking",
-      "claim": "For a peer from before release 0.56.11 (pulls::WORK_ITEM_SINCE), which ignores the work item a pull request step of a run tracked in Azure Boards asks it to link, the note the step's card gets says its pull request won't be linked to its Azure Boards work item, naming the peer and its release; a peer from that release on gets no note.",
+      "claim": "For a peer from before release 0.56.12 (pulls::WORK_ITEM_SINCE), which ignores the work item a pull request step of a run tracked in Azure Boards asks it to link, the note the step's card gets says its pull request won't be linked to its Azure Boards work item, naming the peer and its release; a peer from that release on gets no note.",
       "tests": [
         "lib::plan::checking::a_pull_request_steps_card_names_a_peer_before_work_item_links"
       ]

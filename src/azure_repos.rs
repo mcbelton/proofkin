@@ -74,6 +74,9 @@ pub(crate) const POLICY_REJECTED: &str = "AZURE_POLICY_REJECTED";
 /// The type of Azure DevOps' build validation policy.
 const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
 
+/// The type of Azure DevOps' work item linking policy (Check for linked work items).
+const WORK_ITEM_LINKING_POLICY: &str = "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e";
+
 /// A blocking build validation that applies to a pull request, as its policy evaluation
 /// reports it: one of the pull request's checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,7 +418,8 @@ impl AzureRepos {
         }
         let evaluations = self.evaluations(number).await?;
         let builds = builds_of(&evaluations)?;
-        let status = with_builds(status, &builds);
+        let mut status = with_builds(status, &builds);
+        status.work_item_linking_unapproved = linking_unapproved(&evaluations);
         if status.merge_state.as_deref() != Some("CLEAN") {
             return Ok(status);
         }
@@ -1402,6 +1406,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         checks_replaced: false,
         own_status: None,
         ci_started: false,
+        work_item_linking_unapproved: false,
     }
 }
 
@@ -1419,6 +1424,29 @@ pub(crate) fn is_build_policy(config: &Value) -> bool {
         .as_str()
         .is_some_and(|id| id.eq_ignore_ascii_case(BUILD_POLICY))
         || config["type"]["displayName"].as_str() == Some("Build")
+}
+
+/// Whether a blocking work item linking policy (Check for linked work items) in a pull request's
+/// policy `evaluations` (as `az repos pr policy list` lists them) applies to it and hasn't
+/// approved it (see [`Status::work_item_linking_unapproved`]).
+fn linking_unapproved(evaluations: &Value) -> bool {
+    evaluations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|evaluation| {
+            let config = &evaluation["configuration"];
+            let linking = config["type"]["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(WORK_ITEM_LINKING_POLICY))
+                || config["type"]["displayName"].as_str() == Some("Work item linking");
+            linking
+                && blocking(config)
+                && !matches!(
+                    evaluation["status"].as_str(),
+                    Some("approved" | "notApplicable")
+                )
+        })
 }
 
 /// How the blocking branch policies stand in their `evaluations` (as

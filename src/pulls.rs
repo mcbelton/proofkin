@@ -51,6 +51,10 @@ pub use reviews::ReviewThreads;
 /// How often an open pull request's state is asked of GitHub.
 pub const POLL: Duration = Duration::from_secs(60);
 
+/// How long a pull request step that links its run's Azure Boards work item (#1891) goes
+/// between checks of the link while no branch policy waits for it: each check is an az call.
+pub(crate) const WORK_ITEM_CHECK: Duration = Duration::from_secs(10 * 60);
+
 /// How long a pull request step, and the boss before it merges one, wait for GitHub to
 /// start a check on a head before leaving the merge to a person.
 pub const CHECKS_START_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -238,7 +242,7 @@ pub const LABELS_SINCE: &str = "0.56.6";
 
 /// The first release whose pull request steps link their run's Azure Boards work item
 /// ([`PullRequestAsk::work_item`]).
-pub const WORK_ITEM_SINCE: &str = "0.56.11";
+pub const WORK_ITEM_SINCE: &str = "0.56.12";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
@@ -863,6 +867,11 @@ pub struct Status {
     /// CI started. Without one, a head isn't ready to merge even when GitHub reports `CLEAN`
     /// (as it does for a head without checks in a repository without branch protection).
     pub ci_started: bool,
+    /// On Azure Repos, a blocking branch policy that checks for linked work items (Work item
+    /// linking) applies to the pull request and hasn't approved it (#1891): a step that links its
+    /// run's Azure Boards work item checks the link then, and otherwise only every
+    /// [`PullRequests::work_item_check`].
+    pub work_item_linking_unapproved: bool,
 }
 
 impl Status {
@@ -1504,6 +1513,14 @@ pub trait PullRequests: Send + Sync {
     #[doc(hidden)]
     fn ci_start_wait(&self) -> Duration {
         crate::github::CI_START_WAIT
+    }
+
+    /// How long a pull request step that links its run's Azure Boards work item (#1891) goes
+    /// between checks of the link while no branch policy waits for it (see
+    /// [`Status::work_item_linking_unapproved`]).
+    #[doc(hidden)]
+    fn work_item_check(&self) -> Duration {
+        WORK_ITEM_CHECK
     }
 
     #[doc(hidden)]

@@ -538,12 +538,14 @@ follows the pull request, does it in one of two ways, by the repository's host:
 
 - **On Azure Repos**, it links the pull request itself (`az repos pr work-item add`), with the
   account its owner connected the repository to, once the pull request is open: one it opened,
-  or one it follows that was open already (an earlier try's, or one it took over). Then, on each
-  poll, it lists the pull request's work items (`az repos pr work-item list`), and links the
-  work item again if the link went missing, saying so on the step's card (*pull request #7:
-  linked it to Azure Boards work item 413 again: the link was missing*). A branch policy that
-  checks for linked work items, **Check for linked work items**, then passes, rather than the
-  step waiting for a rejected Azure DevOps branch policy.
+  or one it follows that was open already (an earlier try's, or one it took over). Then it
+  lists the pull request's work items again (`az repos pr work-item list`), each an az call, on
+  a poll whose branch policies show a blocking **Check for linked work items** that hasn't
+  approved the pull request, and otherwise every 10 minutes. It links the work item again if
+  the link went missing, saying so on the step's card (*pull request #7: linked it to Azure
+  Boards work item 413 again: the link was missing*). A branch policy that checks for linked
+  work items, **Check for linked work items**, then passes, rather than the step waiting for a
+  rejected Azure DevOps branch policy.
 - **On GitHub**, it opens the pull request with a line in its description that names the work
   item in the `AB#N` syntax of the
   [Azure Boards app for GitHub](https://learn.microsoft.com/azure/devops/boards/github/):
@@ -565,11 +567,13 @@ On Azure Repos:
   request isn't linked, and the step's card says which permission the account lacks in which
   project (*couldn't link it to Azure Boards work item 413: az login account alice@example.com
   can't create or change work items in Azure DevOps project acme/shop: it lacks the Work Items
-  (Read & write) permission there …*). Once the account has them, the next poll links it.
+  (Read & write) permission there …*). Once the account has them, the step's next check of the
+  link links it: its next poll while **Check for linked work items** holds the pull request,
+  else within 10 minutes.
 
-An agent before release 0.56.11 neither links the work item nor names it, and the step's card
-says so (*its pull request won't be linked to its Azure Boards work item: alice runs v0.56.10
-(v0.56.11 links it)*).
+An agent before release 0.56.12 neither links the work item nor names it, and the step's card
+says so (*its pull request won't be linked to its Azure Boards work item: alice runs v0.56.11
+(v0.56.12 links it)*).
 
 ### The account and its permissions
 

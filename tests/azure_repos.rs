@@ -128,9 +128,10 @@ fn all_text(dir: &Path) -> String {
     text
 }
 
-/// [`ProfilePulls`], asking about its pull request at once rather than every minute. Everything
-/// else goes through it, as on a real agent.
-struct FastPulls(ProfilePulls);
+/// [`ProfilePulls`], asking about its pull request at once rather than every minute, and checking
+/// its link to its run's Azure Boards work item every `.1`, when it says, while no branch policy
+/// waits for the link. Everything else goes through it, as on a real agent.
+struct FastPulls(ProfilePulls, Option<Duration>);
 
 #[async_trait]
 impl PullRequests for FastPulls {
@@ -315,6 +316,10 @@ impl PullRequests for FastPulls {
     /// not 10 minutes.
     fn ci_start_wait(&self) -> Duration {
         Duration::from_secs(3)
+    }
+
+    fn work_item_check(&self) -> Duration {
+        self.1.unwrap_or_else(|| self.0.work_item_check())
     }
 
     fn rate_notice(&self) -> Option<String> {
@@ -637,9 +642,10 @@ impl World {
         .save(&self.worker_profile.repos_path())
         .unwrap();
         worker.repos_path = Some(self.worker_profile.repos_path());
-        worker.pulls = Some(Arc::new(FastPulls(ProfilePulls::new(
-            self.worker_profile.clone(),
-        ))));
+        worker.pulls = Some(Arc::new(FastPulls(
+            ProfilePulls::new(self.worker_profile.clone()),
+            None,
+        )));
         worker.shares.set_pull_requests("app", true, false).unwrap();
         worker.trust.allow(trusted(
             "boss",
@@ -1686,9 +1692,10 @@ async fn without_work_items_write_a_pull_request_steps_card_says_why_its_task_is
 /// Issue #1891: a pull request step's card keeps saying what the step waits for as it links its
 /// pull request to its Task. It says it linked it before it says the pull request is open and
 /// waits for it to be merged. When a person removes the link from a pull request ready to merge,
-/// and no branch policy notices, the step links it again, and its card then says again that the
-/// pull request is ready to merge: the boss merges only a pull request its card says is ready,
-/// and the owner's web UI shows it so.
+/// and no branch policy notices, the step links it again at its next check of the link (every 10
+/// minutes, here every 200 ms), and its card then says again that the pull request is ready to
+/// merge: the boss merges only a pull request its card says is ready, and the owner's web UI shows
+/// it so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pull_request_step_that_links_its_task_again_still_says_its_pull_request_is_ready() {
     let _az = FAKE_AZ.lock().await;
@@ -1711,7 +1718,14 @@ async fn a_pull_request_step_that_links_its_task_again_still_says_its_pull_reque
         }],
     }))
     .await;
-    let worker = world.worker(|worker| worker.serve_checks = true);
+    let profile = world.worker_profile.clone();
+    let worker = world.worker(|worker| {
+        worker.serve_checks = true;
+        worker.pulls = Some(Arc::new(FastPulls(
+            ProfilePulls::new(profile),
+            Some(Duration::from_millis(200)),
+        )));
+    });
     let (boss, worker) = world.start(worker).await;
 
     // The run's tracking made work item 1, and Task 2 for step ship. Its owner merges the pull
@@ -1794,6 +1808,128 @@ async fn a_pull_request_step_that_links_its_task_again_still_says_its_pull_reque
             json!({ "pullRequest": 7, "item": 2 }),
         ]
     );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1891: each check of a pull request's link to its Task is an az call, so a pull request
+/// step doesn't check it on each poll. It checks it as it opens the pull request, then only on a
+/// poll whose policy evaluations show a blocking Check for linked work items that hasn't
+/// approved the pull request, and otherwise every 10 minutes. Over many polls of a pull request
+/// waiting for its owner to merge it, it lists the pull request's work items twice: as it opened
+/// it, and once that policy rejected it after a person removed the link, which it links again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_request_step_checks_its_tasks_link_only_as_it_opens_it_and_while_a_policy_rejects_it()
+ {
+    let _az = FAKE_AZ.lock().await;
+    let item = |id: u64, kind: &str| {
+        json!({ "id": id, "type": kind, "title": format!("Item {id}"), "description": "",
+            "state": "New", "parent": null, "comments": [] })
+    };
+    let blocking = |kind: Value, settings: Value| {
+        json!({ "isBlocking": true, "isEnabled": true, "isDeleted": false, "type": kind,
+            "settings": settings })
+    };
+    let world = World::new(json!({
+        "prs": [],
+        "boards": { "items": [item(1, "User Story"), item(2, "Task")] },
+        // A build validation that passed on the head, and Check for linked work items, which
+        // approves the pull request while a work item is linked to it.
+        "policies": [
+            {
+                "configuration": blocking(json!({ "displayName": "Build" }),
+                    json!({ "displayName": "CI" })),
+                "status": "approved",
+                "context": { "buildId": 101, "isExpired": false },
+            },
+            {
+                "configuration": blocking(
+                    json!({ "id": "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e",
+                        "displayName": "Work item linking" }),
+                    json!({})),
+                "status": "rejected",
+            },
+        ],
+    }))
+    .await;
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    // The run's tracking made work item 1, and Task 2 for step ship. Its owner merges the pull
+    // request: once the step said it is ready and polled it 5 times more, a person removes its
+    // link, and once the step linked it again and polled it 5 times more, they complete it.
+    let issue = |id: u64| tracker::IssueRef {
+        number: id,
+        url: format!("https://dev.azure.com/acme/app/_workitems/edit/{id}"),
+    };
+    let tracked = tracker::TrackedRun {
+        repo: Some("ado:acme/app".into()),
+        issue: Some(issue(1)),
+        steps: [("ship".to_owned(), issue(2))].into(),
+        ..tracker::TrackedRun::default()
+    };
+    let text = "tracker: ado:acme/app\nmake @worker:app Signed work\n\
+                ship after make pr @worker:app reviewers=none";
+    let issues = tracker::IssueRefs::in_boards(&tracked);
+    // The step's polls so far: each lists the pull request's policies.
+    let polls = |state: &Value| state["policyLists"].as_u64().unwrap_or(0);
+    let person = async {
+        let said_ready = |state: &Value| {
+            state["threads"]["7"].as_array().is_some_and(|threads| {
+                threads.iter().any(|thread| {
+                    thread["comments"][0]["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Ready to merge at"))
+                })
+            })
+        };
+        let linked = |state: &Value| {
+            state["prs"][0]["workItemRefs"]
+                .as_array()
+                .is_some_and(|refs| !refs.is_empty())
+        };
+        let polled = std::cell::Cell::new(0);
+        world
+            .change_once(said_ready, |state| polled.set(polls(state)))
+            .await;
+        world
+            .change_once(
+                |state| polls(state) >= polled.get() + 5,
+                |state| state["prs"][0]["workItemRefs"] = json!([]),
+            )
+            .await;
+        world
+            .change_once(linked, |state| polled.set(polls(state)))
+            .await;
+        world
+            .change_once(
+                |state| polls(state) >= polled.get() + 5,
+                |state| {
+                    state["prs"][0]["status"] = json!("completed");
+                    state["prs"][0]["closedBy"] = json!({ "uniqueName": REVIEWER });
+                },
+            )
+            .await;
+    };
+    let ((states, said), ()) = tokio::join!(world.run_plan(&boss, text, issues, None), person);
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(output.starts_with("Pull request #7 was merged"), "{output}");
+    assert!(
+        said.iter().any(|text| {
+            text.contains("linked it to Azure Boards work item 2 again: the link was missing")
+        }),
+        "{said:#?}"
+    );
+
+    // Over at least 10 polls, it listed the pull request's work items twice, and linked the Task
+    // twice.
+    let commands = world.commands();
+    let count = |command: &str| commands.iter().filter(|c| *c == command).count();
+    assert!(count("repos pr policy list") >= 10, "{commands:?}");
+    assert_eq!(count("repos pr work-item list"), 2, "{commands:?}");
+    assert_eq!(count("repos pr work-item add"), 2, "{commands:?}");
     boss.shutdown().await;
     worker.shutdown().await;
 }

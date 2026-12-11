@@ -731,8 +731,9 @@ impl Inner {
             (opened.into(), Arc::clone(&retry_signal), Arc::clone(&asks)),
         );
         // Its run's work item in Azure Boards (#1891): linked now, before its card says what it
-        // waits for, and again on each poll if the link went missing; why it couldn't be, if it
-        // couldn't.
+        // waits for; why it couldn't be, if it couldn't. Each check of the link is an az call:
+        // a poll checks it again only while a branch policy that checks for linked work items
+        // hasn't approved the pull request, else once `work_item_check` went by.
         let mut unlinked = match &ask.work_item {
             Some(item) => self
                 .link_work_item(pulls, id, task_id, share, opened, item, false)
@@ -740,6 +741,7 @@ impl Inner {
                 .err(),
             None => None,
         };
+        let mut link_checked = tokio::time::Instant::now();
         self.send_progress(
             id,
             task_id,
@@ -893,11 +895,15 @@ impl Inner {
                 continue;
             }
             dropped = None;
-            if let Some(item) = &ask.work_item {
+            if let Some(item) = &ask.work_item
+                && (now.work_item_linking_unapproved
+                    || link_checked.elapsed() >= pulls.work_item_check())
+            {
                 let again = unlinked.is_none();
                 let linked = self
                     .link_work_item(pulls, id, task_id, share, opened, item, again)
                     .await;
+                link_checked = tokio::time::Instant::now();
                 // Its card said it linked it: it says again what the step waits for, or that the
                 // pull request is ready, as the boss merges only one its card says is ready.
                 if linked == Ok(true) {

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-BOARDS-PR-LINK-CHECKS",
+      "area": "tracking",
+      "claim": "On Azure Repos, a pull request step of a run tracked in Azure Boards doesn't check its pull request's link to its Task on each poll, as each check is an az call: it checks it (az repos pr work-item list) as it opens the pull request, then only on a poll whose policy evaluations show a blocking Check for linked work items (Work item linking) that hasn't approved the pull request, and otherwise at most every 10 minutes. Through the fake az, over at least 10 polls of a pull request waiting for its owner to merge it, it lists the pull request's work items twice and links its Task twice: as it opened it, and once that policy rejected the pull request after a person removed the link, saying on the step's card that it linked it again.",
+      "tests": [
+        "azure_repos::a_pull_request_step_checks_its_tasks_link_only_as_it_opens_it_and_while_a_policy_rejects_it"
+      ]
+    }
+  ]
+}
