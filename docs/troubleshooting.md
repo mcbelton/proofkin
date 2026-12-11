@@ -559,7 +559,9 @@ each job does to stay short (issue #1120):
   (`cargo nextest run --profile evidence`, set in `.config/nextest.toml`): each test runs in a
   process of its own, the test files in parallel, instead of one test file after another. The
   gate reads each result and time from nextest's JUnit file with the same test ids as
-  `cargo test` gives, so the claims don't change. Where nextest isn't installed, as on
+  `cargo test` gives, so the claims don't change. A test still running after 5 minutes is
+  ended and fails under its id (`slow-timeout` in that profile), so a test that hangs shows
+  instead of holding the run (#2048). Where nextest isn't installed, as on
   workers, it runs `cargo test` as before; `--cargo-test` does so anyway. Nextest doesn't run
   doctests, and Proofkin has none.
 - **The slowest tests show.** The evidence report (the run's summary from `summary.md`,
