@@ -26,14 +26,14 @@ use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
-use crate::standin::digest;
 use crate::standin::listening::{Listed, Place};
-use crate::standin::log::{self, Entry};
+use crate::standin::log::{self, Entry, Mark};
 use crate::standin::polls::{self, Polls};
 use crate::standin::{
     Away, Inactive, MAX_AWAY_MESSAGE_CHARS, StandIn, Topic, TopicMode, UNTIL_UNKNOWN,
     hosting_warning, owner_name, parse_asker, parse_cooldown, parse_mcp, parse_retention,
 };
+use crate::standin::{confidence, digest, drafts};
 
 /// Refuses a request because of its field `field`, in `error`'s words.
 pub(super) fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
@@ -81,6 +81,10 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
                 "mcp": topic.mcp,
                 "mode": topic.mode,
                 "expert": topic.expert,
+                "post_at": topic.post_at,
+                "draft_at": topic.draft_at,
+                "fresh_days": topic.fresh_days,
+                "confidence_shown": topic.thresholds().describe(),
                 "warning": topic.not_allowed(&kb, &labels).map(|why| why.describe()),
                 "shown": topic.describe(),
             })
@@ -159,6 +163,14 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
         "digest": {
             "daily": standin.digest_daily,
             "shown": digest::describe_setting(standin, profile),
+        },
+        "confidence": {
+            "label": standin.shows_confidence_label(),
+            "post_at": confidence::DEFAULT_POST_AT,
+            "draft_at": confidence::DEFAULT_DRAFT_AT,
+            "fresh_days": confidence::DEFAULT_FRESH_DAYS,
+            "max_fresh_days": confidence::MAX_FRESH_DAYS,
+            "shown": standin.describe_confidence(),
         },
         "topics": topics,
         "listening": super::standin_listening::view(profile, standin),
@@ -370,6 +382,7 @@ enum Change {
     Agent(String),
     Retention(u32),
     DigestDaily(bool),
+    ConfidenceLabel(bool),
 }
 
 impl Change {
@@ -397,6 +410,7 @@ impl Change {
             }
             Self::Retention(days) => standin.set_retention(days)?,
             Self::DigestDaily(on) => standin.digest_daily = on,
+            Self::ConfidenceLabel(on) => standin.confidence_label = Some(on),
         }
         Ok(())
     }
@@ -460,7 +474,7 @@ struct Changes {
 /// The changes `body` asks for (see [`Changes`]). Refused, naming the field, when a value
 /// isn't one the setting takes.
 fn changes_in(body: &Value) -> Result<Changes, ApiError> {
-    const SETTINGS: [&str; 14] = [
+    const SETTINGS: [&str; 15] = [
         "enabled",
         "away",
         "label",
@@ -474,6 +488,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "agent",
         "retention",
         "digest_daily",
+        "confidence_label",
         "never",
     ];
     let body = body
@@ -592,6 +607,12 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
             .ok_or_else(|| refused("digest_daily", "digest_daily is true or false"))?;
         add("digest_daily", Change::DigestDaily(on));
     }
+    if let Some(value) = body.get("confidence_label") {
+        let on = value
+            .as_bool()
+            .ok_or_else(|| refused("confidence_label", "confidence_label is true or false"))?;
+        add("confidence_label", Change::ConfidenceLabel(on));
+    }
     let name = body
         .get("name")
         .map(super::profile_name::checked)
@@ -669,9 +690,10 @@ pub(super) async fn change(
 }
 
 /// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
-/// does: `{"about", "knowledge", "skills", "mcp", "mode", "expert"}`, the MCP tools either as
-/// an object of each server's tools or as a list of `server=tool1,tool2`, and the expert a
-/// name, or null or empty for none.
+/// does: `{"about", "knowledge", "skills", "mcp", "mode", "expert", "post_at", "draft_at",
+/// "fresh_days"}`, the MCP tools either as an object of each server's tools or as a list of
+/// `server=tool1,tool2`, the expert a name, or null or empty for none, and the thresholds (0 to
+/// 100) and the freshness (in days) numbers, or null for the defaults.
 pub(super) async fn put_topic(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -681,7 +703,17 @@ pub(super) async fn put_topic(
     only(
         "topic",
         body,
-        &["about", "knowledge", "skills", "mcp", "mode", "expert"],
+        &[
+            "about",
+            "knowledge",
+            "skills",
+            "mcp",
+            "mode",
+            "expert",
+            "post_at",
+            "draft_at",
+            "fresh_days",
+        ],
     )?;
     let about = match body.get("about") {
         Some(about) => text("about", about)?,
@@ -734,7 +766,21 @@ pub(super) async fn put_topic(
         None | Some(Value::Null) => String::new(),
         Some(expert) => text("expert", expert)?,
     };
-    let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode).with_expert(&expert);
+    let thresholds = confidence::Thresholds {
+        post_at: score("post_at", body.get("post_at"))?,
+        draft_at: score("draft_at", body.get("draft_at"))?,
+    };
+    let fresh_days = match body.get("fresh_days") {
+        None | Some(Value::Null) => None,
+        Some(days) => Some(
+            days.as_u64()
+                .and_then(|days| u32::try_from(days).ok())
+                .ok_or_else(|| refused("fresh_days", "fresh_days is a whole number of days"))?,
+        ),
+    };
+    let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode)
+        .with_expert(&expert)
+        .with_confidence(thresholds, fresh_days);
     let profile = s.profile_now();
     topic
         .check_fields(&profile)
@@ -746,6 +792,19 @@ pub(super) async fn put_topic(
         standin.add_topic(&profile, topic)?;
         Ok(())
     })
+}
+
+/// `value`, the field `field`, as a confidence score threshold: a whole number from 0 to 100;
+/// left out or null, none.
+pub(super) fn score(field: &str, value: Option<&Value>) -> Result<Option<u8>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n <= 100)
+            .map(|n| Some(n as u8))
+            .ok_or_else(|| refused(field, format!("{field} is a score from 0 to 100"))),
+    }
 }
 
 /// Removes the topic `name`, as `proofkin standin topic remove` does.
@@ -1007,18 +1066,129 @@ pub(super) async fn queue_answer(
     let connect = || answers::connect(&profile);
     let entry = answers::answer(&profile, &id, &answer, connect, now)
         .await
-        .map_err(|e| match e.downcast_ref::<Refused>() {
-            Some(refusal) if refusal.sent => (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": refusal.reason, "field": refusal.field })),
-            ),
-            Some(refusal) => refused(refusal.field, &refusal.reason),
-            None => internal(format!("{e:#}")),
-        })?;
+        .map_err(refusal_of)?;
     Ok(Json(json!({
         "answered": entry_of(&entry, now),
         "queue": queue_of(&profile, now)?,
     })))
+}
+
+/// The refusal of a change to a held draft, or of an answer, as the API answers it: in its
+/// words, naming its field; a send that failed (and was logged) is answered 502.
+fn refusal_of(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<Refused>() {
+        Some(refusal) if refusal.sent => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": refusal.reason, "field": refusal.field })),
+        ),
+        Some(refusal) => refused(refusal.field, &refusal.reason),
+        None => internal(format!("{e:#}")),
+    }
+}
+
+/// The optional `text` of a request to change a held draft, `{"text"}`, refusing other keys.
+fn draft_text(field: &str, body: &Value) -> Result<Option<String>, ApiError> {
+    let body = object(field, body)?;
+    only(field, body, &["text"])?;
+    match body.get("text") {
+        None | Some(Value::Null) => Ok(None),
+        Some(given) => Ok(Some(self::text("text", given)?)),
+    }
+}
+
+/// Sends the stand-in's draft answer to the question `id` waiting in the queue, as `proofkin
+/// standin queue send <id>` does: posts it as the stand-in's answer where the question was
+/// asked (its entry's `send_to`), quoting it in a Teams chat, with `{"text"}` edited first,
+/// and marks the question done. Refuses what can't be done, in its words, naming the field
+/// (`id`, `text` or `send`), changing nothing; a send that fails is logged and answered 502,
+/// naming `send`. Answers the entry as changed (`draft`) and the queue now.
+pub(super) async fn draft_send(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let text = draft_text("send", &body)?;
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let connect = || answers::connect(&profile);
+    let entry = drafts::send(&profile, &id, text.as_deref(), connect, now)
+        .await
+        .map_err(refusal_of)?;
+    Ok(Json(json!({
+        "draft": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// Changes the stand-in's draft answer to the question `id` waiting in the queue to
+/// `{"text"}`, as `proofkin standin queue edit <id>` does, sending nothing. Refuses what can't
+/// be done, naming the field (`id` or `text`), changing nothing. Answers the entry as changed
+/// (`draft`) and the queue now.
+pub(super) async fn draft_edit(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let text = draft_text("edit", &body)?.unwrap_or_default();
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = drafts::edit(&profile, &id, &text, now).map_err(refusal_of)?;
+    Ok(Json(json!({
+        "draft": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// Discards the stand-in's draft answer to the question `id` waiting in the queue, as
+/// `proofkin standin queue discard <id>` does: the message stays taken, and the question still
+/// waits. Refuses a question without a draft that waits, naming the field `id`. Answers the
+/// entry as changed (`draft`) and the queue now.
+pub(super) async fn draft_discard(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = drafts::discard(&profile, &id, now).map_err(refusal_of)?;
+    Ok(Json(json!({
+        "draft": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// Marks the answer `id` in the log `{"mark": "right"}` or `"wrong"`, or clears its mark with
+/// `null`, as `proofkin standin mark <id>` does: the confidence score of its topic's next
+/// answers counts it. Refuses a question the stand-in didn't answer, naming the field `id`,
+/// and another mark, naming `mark`. Answers the entry as changed (`marked`).
+pub(super) async fn log_mark(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("mark", &body)?;
+    only("mark", body, &["mark"])?;
+    let mark = match body.get("mark") {
+        None => {
+            return Err(refused(
+                "mark",
+                "give the mark: right, wrong, or null to clear it",
+            ));
+        }
+        Some(Value::Null) => None,
+        Some(value) => {
+            let given = text("mark", value)?;
+            Some(Mark::from_str(given.trim(), true).map_err(|_| {
+                refused(
+                    "mark",
+                    format!("a mark is right or wrong, or null to clear it, not {given:?}"),
+                )
+            })?)
+        }
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = log::mark(&profile, &id, mark).map_err(|e| refused("id", format!("{e:#}")))?;
+    Ok(Json(json!({ "marked": entry_of(&entry, now) })))
 }
 
 /// The stand-in's log, as `proofkin standin log` gives it but newest first: with `?since=`

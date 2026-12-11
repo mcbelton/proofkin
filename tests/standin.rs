@@ -765,6 +765,125 @@ fn topic_add_refuses_what_the_profile_does_not_have() {
     assert_eq!(config(home), before);
 }
 
+/// `topic set` sets how sure the stand-in must be to answer from a topic, keeping the rest of
+/// it: `--post-at` and `--draft-at` in standin.json, which `topic set` and `topic list` print,
+/// then `--fresh-days` alone keeping both, and `--default` taking all three off. It refuses,
+/// changing nothing, a draft-at above the post-at, a score over 100, a freshness of 0 days, a
+/// topic the stand-in doesn't have, nothing to set, and `--default` with a value. `topic add`
+/// takes them too, refusing a post-at below the default draft-at. `confidence-label off` and
+/// `on` set whether answers tell askers how sure they are, as `show` says, and `mark` refuses
+/// a question the stand-in didn't answer.
+#[test]
+fn topic_set_and_add_set_a_topics_thresholds_and_refuse_crossed_ones() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let topic = |home: &Path| config(home)["topics"][0].clone();
+
+    let out = standin(
+        home,
+        &[
+            "topic",
+            "set",
+            "payments-release",
+            "--post-at",
+            "85",
+            "--draft-at",
+            "60",
+        ],
+    );
+    let head = "profile 'alice': set the stand-in topic\npayments-release: The payments release\n";
+    assert!(out.starts_with(head), "{out}");
+    assert!(
+        out.contains("\n  confidence post at 85, draft at 60\n"),
+        "{out}"
+    );
+    let set = topic(home);
+    assert_eq!(
+        (&set["post_at"], &set["draft_at"]),
+        (&json!(85), &json!(60))
+    );
+    assert_eq!(set.get("fresh_days"), None);
+    let out = standin(
+        home,
+        &["topic", "set", "PAYMENTS-RELEASE", "--fresh-days", "90"],
+    );
+    assert!(out.contains("\n  fresh      90 days\n"), "{out}");
+    let set = topic(home);
+    let kept = (&set["post_at"], &set["draft_at"], &set["fresh_days"]);
+    assert_eq!(kept, (&json!(85), &json!(60), &json!(90)));
+    let listed = standin(home, &["topic", "list"]);
+    assert!(
+        listed.contains("  confidence post at 85, draft at 60\n"),
+        "{listed}"
+    );
+
+    let before = config(home);
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["payments-release", "--draft-at", "90"],
+            "draft-at 90 is above post-at 85",
+        ),
+        (&["payments-release", "--post-at", "101"], "--post-at"),
+        (
+            &["payments-release", "--fresh-days", "0"],
+            "fresh from 1 to 3650 days, not 0",
+        ),
+        (&["budget", "--post-at", "90"], "has no topic 'budget'"),
+        (
+            &["payments-release"],
+            "give --post-at N, --draft-at N, --fresh-days DAYS or --default",
+        ),
+        (
+            &["payments-release", "--default", "--post-at", "90"],
+            "--default",
+        ),
+    ];
+    for (more, why) in cases {
+        let error = refused(home, &[&["topic", "set"][..], more].concat());
+        assert!(error.contains(why), "{more:?}: {error}");
+        assert_eq!(config(home), before, "{more:?} changed standin.json");
+    }
+
+    let out = standin(home, &["topic", "set", "payments-release", "--default"]);
+    assert!(!out.contains("confidence"), "{out}");
+    let set = topic(home);
+    for field in ["post_at", "draft_at", "fresh_days"] {
+        assert_eq!(set.get(field), None, "{field}: {set}");
+    }
+
+    let knowledge = ["--knowledge", "payments-release"];
+    let about = "The payments release";
+    let strict = [&knowledge[..], &["--post-at", "70", "--draft-at", "40"]].concat();
+    standin(home, &topic_add("payments-release", about, &strict));
+    let set = topic(home);
+    assert_eq!(
+        (&set["post_at"], &set["draft_at"]),
+        (&json!(70), &json!(40))
+    );
+    let before = config(home);
+    let low = [&knowledge[..], &["--post-at", "40"]].concat();
+    let error = refused(home, &topic_add("payments-release", about, &low));
+    assert!(
+        error.contains("draft-at 50 (the default) is above post-at 40"),
+        "{error}"
+    );
+    assert_eq!(config(home), before);
+
+    let out = standin(home, &["confidence-label", "off"]);
+    assert!(out.contains("label off"), "{out}");
+    assert_eq!(config(home)["confidence_label"], json!(false));
+    assert!(standin(home, &["show"]).contains(&row("confidence", "label off")));
+    standin(home, &["confidence-label", "on"]);
+    assert_eq!(config(home)["confidence_label"], json!(true));
+    assert!(standin(home, &["show"]).contains(&row("confidence", "label on")));
+
+    let sam = "Sam Smith <sam@fabrikam.com>";
+    let taken = logged(home, sam, "When is the offsite?", DAY);
+    let error = refused(home, &["mark", &taken.id, "right"]);
+    assert!(error.contains("wasn't answered"), "{error}");
+}
+
 /// `labels` sets the sensitivity labels of the Microsoft 365 content the stand-in's askers may
 /// get in standin.json, widening or narrowing them, and `show` lists them: General and Public
 /// until then. It refuses `unknown`, `off`, `*`, no label name and no labels at all, and

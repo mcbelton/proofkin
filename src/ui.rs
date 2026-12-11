@@ -2479,7 +2479,14 @@ async fn start_inner(
             "/api/standin/queue/{id}/answer",
             post(standin::queue_answer),
         )
+        .route("/api/standin/queue/{id}/send", post(standin::draft_send))
+        .route("/api/standin/queue/{id}/edit", post(standin::draft_edit))
+        .route(
+            "/api/standin/queue/{id}/discard",
+            post(standin::draft_discard),
+        )
         .route("/api/standin/log", get(standin::log_list))
+        .route("/api/standin/log/{id}/mark", post(standin::log_mark))
         .route("/api/standin/digest", get(standin::digest_view))
         .route(
             "/api/standin/listening",

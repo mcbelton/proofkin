@@ -1678,6 +1678,14 @@
             <span class="muted small" id="standin-digest-daily-hint">At the start of your working hours, through your sign-off notices. The digest of your whole time away goes when you are back either way.</span>
             <p class="form-error field-error" id="standin-digest-daily-error" role="alert"></p>
           </div>
+          <div class="field">
+            <label class="check">
+              <input id="standin-confidence-label" type="checkbox" aria-describedby="standin-confidence-label-hint standin-confidence-label-error">
+              <span>Tell askers how sure it is</span>
+            </label>
+            <span class="muted small" id="standin-confidence-label-hint">Each answer says it in a word, with its sources, like "High confidence · from 2 sources", never the score. On by default.</span>
+            <p class="form-error field-error" id="standin-confidence-label-error" role="alert"></p>
+          </div>
           <p class="form-error field-error" id="standin-general-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-general-cancel">Cancel</button>
@@ -1743,6 +1751,27 @@
             <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
             <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
             <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
+          </div>
+          <p class="muted small" id="standin-topic-thresholds-hint">Each answer scores 0 to 100 for how sure the stand-in is of it. Where a listed chat, team or channel sets its own thresholds too, the higher of each applies.</p>
+          <div class="standin-thresholds">
+            <div class="field">
+              <label for="standin-topic-post-at">Post at <span class="muted">(optional)</span></label>
+              <input id="standin-topic-post-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-post-at-hint standin-topic-post-at-error">
+              <span class="muted small" id="standin-topic-post-at-hint">From 0 to 100: an answer that scores this or more is posted. Empty: 80, the default.</span>
+              <p class="form-error field-error" id="standin-topic-post-at-error" role="alert"></p>
+            </div>
+            <div class="field">
+              <label for="standin-topic-draft-at">Draft at <span class="muted">(optional)</span></label>
+              <input id="standin-topic-draft-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-draft-at-hint standin-topic-draft-at-error">
+              <span class="muted small" id="standin-topic-draft-at-hint">From 0 to 100: an answer that scores this or more, but less than post at, waits for you as a draft under Waiting for you; below it, it takes a message. Empty: 50, the default.</span>
+              <p class="form-error field-error" id="standin-topic-draft-at-error" role="alert"></p>
+            </div>
+            <div class="field">
+              <label for="standin-topic-fresh-days">Fresh for, in days <span class="muted">(optional)</span></label>
+              <input id="standin-topic-fresh-days" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-fresh-days-hint standin-topic-fresh-days-error">
+              <span class="muted small" id="standin-topic-fresh-days-hint">Knowledge last changed longer ago than this counts against an answer's sources. Empty: 180 days, the default.</span>
+              <p class="form-error field-error" id="standin-topic-fresh-days-error" role="alert"></p>
+            </div>
           </div>
           <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
           <div class="dialog-actions">
@@ -1958,6 +1987,28 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="standin-answer-submit" data-icon="send">Send to asker</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="standin-draft-dialog" aria-labelledby="standin-draft-h" aria-describedby="standin-draft-intro">
+    <form id="standin-draft-form" class="tool-form standin-form" novalidate>
+      <h2 id="standin-draft-h">Edit the stand-in's answer</h2>
+      <p class="muted small" id="standin-draft-intro">Change its answer, then send it, or save your edit to send later. Sending marks the question done.</p>
+      <p class="muted small" id="standin-draft-asked"></p>
+      <blockquote class="standin-quote" id="standin-draft-question"></blockquote>
+      <div class="field">
+        <label for="standin-draft-text">Answer</label>
+        <textarea id="standin-draft-text" rows="6" maxlength="4000" aria-describedby="standin-draft-text-hint standin-draft-text-error"></textarea>
+        <span class="muted small" id="standin-draft-text-hint">At most 4000 characters.</span>
+        <p class="form-error field-error" id="standin-draft-text-error" role="alert"></p>
+      </div>
+      <p class="muted small" id="standin-draft-send-to"></p>
+      <p class="form-error field-error" id="standin-draft-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="standin-draft-cancel">Cancel</button>
+        <button type="button" class="btn" id="standin-draft-save" data-icon="save">Save draft</button>
+        <button type="submit" class="btn primary" id="standin-draft-submit" data-icon="send">Send</button>
       </div>
     </form>
   </dialog>

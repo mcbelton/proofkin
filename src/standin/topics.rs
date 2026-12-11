@@ -31,6 +31,18 @@ pub struct Topic {
     /// escalation contact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<String>,
+    /// The score from which an answer from the topic is posted (see
+    /// [`confidence::Applied`]); none: the default, unless the place sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_at: Option<u8>,
+    /// The score from which an answer from the topic waits as a draft for the owner, below
+    /// post-at; none: the default, unless the place sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_at: Option<u8>,
+    /// How long its knowledge counts as fresh, in days, for the confidence score's sources
+    /// signal; none: [`confidence::DEFAULT_FRESH_DAYS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_days: Option<u32>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -112,8 +124,39 @@ impl Topic {
             mcp: servers,
             mode,
             expert: None,
+            post_at: None,
+            draft_at: None,
+            fresh_days: None,
             other: Map::new(),
         }
+    }
+
+    /// The topic with the thresholds `thresholds` (see [`confidence::Applied`]) and its
+    /// knowledge fresh for `fresh_days` days (none: the default). [`Topic::check`] refuses
+    /// thresholds above 100 or crossed, and a freshness of 0 days or more than
+    /// [`confidence::MAX_FRESH_DAYS`].
+    pub fn with_confidence(
+        mut self,
+        thresholds: confidence::Thresholds,
+        fresh_days: Option<u32>,
+    ) -> Self {
+        self.post_at = thresholds.post_at;
+        self.draft_at = thresholds.draft_at;
+        self.fresh_days = fresh_days;
+        self
+    }
+
+    /// The thresholds the topic sets.
+    pub fn thresholds(&self) -> confidence::Thresholds {
+        confidence::Thresholds {
+            post_at: self.post_at,
+            draft_at: self.draft_at,
+        }
+    }
+
+    /// How long its knowledge counts as fresh, in days.
+    pub fn fresh_days(&self) -> u32 {
+        self.fresh_days.unwrap_or(confidence::DEFAULT_FRESH_DAYS)
     }
 
     /// The topic with `expert` as its expert, trimmed: the person an answer that covers only
@@ -138,7 +181,7 @@ impl Topic {
     }
 
     /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
-    /// `about`, `knowledge`, `skills`, `mcp` or `expert`.
+    /// `about`, `knowledge`, `skills`, `mcp`, `expert`, `post_at`, `draft_at` or `fresh_days`.
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -152,7 +195,33 @@ impl Topic {
             skills.text(skill).map_err(|e| ("skills", e))?;
         }
         self.check_mcp(profile).map_err(|e| ("mcp", e))?;
-        self.check_expert().map_err(|e| ("expert", e))
+        self.check_expert().map_err(|e| ("expert", e))?;
+        self.check_confidence()
+    }
+
+    /// Fails, naming the field, unless the topic's thresholds are scores up to 100 with
+    /// draft-at not above post-at, and its freshness is from 1 to
+    /// [`confidence::MAX_FRESH_DAYS`] days.
+    pub(super) fn check_confidence(
+        &self,
+    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+        if let Err(e) = self.thresholds().check() {
+            let field = match self.post_at {
+                Some(post_at) if post_at > 100 => "post_at",
+                _ => "draft_at",
+            };
+            return Err((field, e));
+        }
+        if let Some(days) = self.fresh_days
+            && !(1..=confidence::MAX_FRESH_DAYS).contains(&days)
+        {
+            let why = anyhow::anyhow!(
+                "a topic's knowledge stays fresh from 1 to {} days, not {days}",
+                confidence::MAX_FRESH_DAYS
+            );
+            return Err(("fresh_days", why));
+        }
+        Ok(())
     }
 
     /// Fails unless the topic's expert, if it has one, is a name on one line of at most
@@ -347,6 +416,12 @@ impl Topic {
         ];
         if let Some(expert) = &self.expert {
             rows.push(("expert", one_line(expert)));
+        }
+        if !self.thresholds().is_unset() {
+            rows.push(("confidence", self.thresholds().describe()));
+        }
+        if let Some(days) = self.fresh_days {
+            rows.push(("fresh", format!("{days} days")));
         }
         for (field, value) in rows {
             text.push_str(&format!("  {field:<10} {value}\n"));

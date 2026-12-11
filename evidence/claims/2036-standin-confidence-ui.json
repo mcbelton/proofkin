@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "STAND-CONFIDENCE-UI-SCORES",
+      "area": "stand-in",
+      "claim": "The web UI shows each stand-in answer's confidence score and how each signal counted, in the server's words (#2036): the owner's log and the digest fold it under the score, unfolding to routing with the runner-up topic, coverage, grounding as the share of the answer's claims in its excerpts, sources and history, and the log adds the thresholds that applied, each the topic's, the place's or the default; an unfolded score stays so when the log shows again. Try it shows the score, each signal and the thresholds of a trial, the draft it would hold, and What's missing names the question's subject, never the owner's name.",
+      "tests": [
+        "ui::the_standin_log_digest_and_try_it_show_each_answers_score_signals_and_thresholds",
+        "ui::the_standin_try_it_box_shows_the_decision_and_the_reply"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-UI-THRESHOLDS",
+      "area": "stand-in",
+      "claim": "Stand-in › Topics and Where it listens set post at and draft at per topic and per listed place, and a topic's freshness, showing the defaults (80, 50 and 180 days) in each field's place and hint (#2036). Crossed thresholds and one over 100 are refused next to their field in the server's words, saving nothing; emptied, the defaults apply again; and saving Where it listens keeps each place's thresholds.",
+      "tests": [
+        "ui::the_standin_topics_and_places_set_post_at_and_draft_at_showing_the_defaults",
+        "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-UI-LABEL",
+      "area": "stand-in",
+      "claim": "Settings › Stand-in's General tab turns the asker-facing confidence label off and on (#2036): it is on by default, saved alone when it changes, and shown as saved when the dialog opens again.",
+      "tests": [
+        "ui::the_standin_general_tab_turns_the_confidence_label_off_and_on"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-UI-DRAFTS",
+      "area": "stand-in",
+      "claim": "A draft the stand-in held shows in Waiting for you with its question, the stand-in's answer, its score and where Send posts it, with Send, Edit… and Discard (#2036). Send posts it as the answer, quoting the question in the asker's Teams chat; Edit… changes its text in a dialog, saving it unsent or sending it as edited, an empty answer refused next to it; Discard asks first and keeps the message taken, with Answer… and Done. A peer's draft can't be sent and says why; a stale Send shows the server's refusal.",
+      "tests": [
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-UI-MARKS",
+      "area": "stand-in",
+      "claim": "The digest's and the log's answers on the Stand-in card have Right and Wrong, which mark an answer for the history signal of its topic's next scores (#2036): the owner's mark shows pressed in both, pressing the other changes it, pressing it again takes it off, and a refusal shows under the buttons in the server's words, changing nothing. A taken message and a draft that waits have none.",
+      "tests": [
+        "ui::the_standin_digest_and_log_mark_an_answer_right_or_wrong"
+      ]
+    }
+  ]
+}

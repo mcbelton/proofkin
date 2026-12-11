@@ -1584,7 +1584,7 @@ impl Executor for StandInModel {
         let output = if task.prompt.contains("You route a question") {
             json!({ "topic": "payments-release" })
         } else if task.prompt.contains("You check an answer") {
-            json!({ "supported": true, "on_subject": true })
+            json!({ "claims": [{ "claim": "it ships on 4 June", "in_excerpts": true, "on_subject": true }] })
         } else {
             json!({
                 "answer": "The payments release ships on 4 June.",

@@ -32,15 +32,22 @@ const SUBJECT_CHARS: usize = 60;
 /// Words questions ask with, which say nothing of what they are about: in lowercase, without
 /// apostrophes.
 const ASKING: &[&str] = &[
-    "a", "about", "am", "an", "and", "any", "anybody", "anyone", "anything", "are", "aren", "at",
-    "be", "been", "can", "cant", "could", "d", "did", "do", "does", "doesnt", "dont", "for",
+    "a", "about", "also", "am", "an", "and", "any", "anybody", "anyone", "anything", "are", "aren",
+    "at", "be", "been", "can", "cant", "could", "d", "did", "do", "does", "doesnt", "dont", "for",
     "from", "get", "got", "had", "has", "have", "hello", "help", "hey", "hi", "how", "hows", "i",
     "id", "if", "im", "in", "is", "isnt", "it", "its", "know", "ll", "m", "me", "my", "need", "of",
-    "on", "or", "our", "please", "re", "s", "should", "so", "some", "someone", "t", "tell",
-    "thanks", "that", "the", "there", "theres", "this", "to", "us", "ve", "was", "we", "were",
-    "what", "whats", "when", "where", "wheres", "which", "who", "whos", "why", "will", "with",
-    "would", "you", "your",
+    "on", "or", "our", "please", "re", "right", "s", "should", "so", "some", "someone", "t",
+    "tell", "thank", "thanks", "that", "the", "there", "theres", "this", "to", "us", "ve", "was",
+    "we", "were", "what", "whats", "when", "where", "wheres", "which", "who", "whos", "why",
+    "will", "with", "would", "you", "your",
 ];
+
+/// Whether `word` is one questions ask with (see [`ASKING`]), whatever its case and
+/// apostrophes.
+pub(super) fn asking(word: &str) -> bool {
+    let bare: String = word.chars().filter(|c| !matches!(c, '\'' | '’')).collect();
+    ASKING.contains(&bare.to_lowercase().as_str())
+}
 
 /// A view of the web UI that Try it's words name, which the page can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -89,15 +96,17 @@ pub struct Missing {
 impl Missing {
     /// What is missing for the stand-in to answer `question`, asked in `place`, as `judgment`
     /// lacked it (see [`Judgment::lacking`]), with the topics of `kb` to answer from; none
-    /// when it lacked nothing the owner can add.
+    /// when it lacked nothing the owner can add. The question's subject is never one of the
+    /// owner's names (`owner`, see [`subject_of`]), and neither is the topic it offers.
     pub(super) fn of(
         judgment: &Judgment,
         question: &str,
         place: &Place,
         kb: &KnowledgeBase,
+        owner: &[String],
     ) -> Option<Self> {
         let what = judgment.lacking?;
-        let subject = subject_of(question);
+        let subject = subject_of(question, owner);
         let topics = TOPICS.label;
         let with_knowledge = format!("with knowledge about it ({})", IMPORT.label);
         let no_topic = || {
@@ -160,7 +169,7 @@ impl Missing {
             }
         };
         let adds_topic = matches!(what, Lacking::Topics | Lacking::Topic | Lacking::AnswerMode);
-        let add_topic = adds_topic.then(|| NewTopic::of(&subject, kb));
+        let add_topic = adds_topic.then(|| NewTopic::of(&subject, kb, owner));
         Some(Self {
             what,
             subject,
@@ -173,9 +182,11 @@ impl Missing {
 
 impl NewTopic {
     /// The topic to add for `subject`, answering from the topics of `kb` whose names have
-    /// every word of it.
-    fn of(subject: &str, kb: &KnowledgeBase) -> Self {
-        let words = words_of(subject);
+    /// every word of it, and named for it, but never for one of the owner's names (`owner`).
+    fn of(subject: &str, kb: &KnowledgeBase, owner: &[String]) -> Self {
+        let theirs = owner_words(owner);
+        let mut words = words_of(subject);
+        words.retain(|word| !theirs.contains(word));
         let knowledge = kb
             .names()
             .into_iter()
@@ -194,42 +205,72 @@ impl NewTopic {
 
 /// The subject of `question`, in a few of its own words, for Try it to name what is missing:
 /// its first run of names (words with a capital letter or a digit that questions don't ask
-/// with), like Plex in "Plex tsg?"; else its first words that questions don't ask with; at
-/// most [`SUBJECT_WORDS`] of them; else the question itself. On one line, at most
-/// [`SUBJECT_CHARS`] characters.
-pub(super) fn subject_of(question: &str) -> String {
+/// with), like Plex in "Plex tsg?", and for a run of acronyms, the words just before them that
+/// say which one, like "back up" in "the back up IC"; else its first words that questions
+/// don't ask with; at most [`SUBJECT_WORDS`] of them; else the question itself. Never one of
+/// the owner's names (`owner`: their name and the names that mention them), which a question
+/// to them often starts with, as in "Thanks Belton, who is the backup IC?": that is the
+/// question's addressee, not its subject. On one line, at most [`SUBJECT_CHARS`] characters.
+pub(super) fn subject_of(question: &str, owner: &[String]) -> String {
+    let theirs = owner_words(owner);
     let words: Vec<&str> = question
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '\'' | '’')))
         .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|word| !word.is_empty())
         .collect();
-    let asking = |word: &str| {
-        let bare: String = word.chars().filter(|c| !matches!(c, '\'' | '’')).collect();
-        ASKING.contains(&bare.to_lowercase().as_str())
-    };
+    let owners = |word: &str| words_of(word).iter().any(|part| theirs.contains(part));
+    let skipped = |word: &str| asking(word) || owners(word);
     let named =
-        |word: &str| !asking(word) && word.chars().any(|c| c.is_uppercase() || c.is_ascii_digit());
-    let mut picked: Vec<&str> = words
-        .iter()
-        .copied()
-        .skip_while(|word| !named(word))
-        .take_while(|word| named(word))
-        .take(SUBJECT_WORDS)
-        .collect();
+        |word: &str| !skipped(word) && word.chars().any(|c| c.is_uppercase() || c.is_ascii_digit());
+    let mut picked: Vec<&str> = Vec::new();
+    if let Some(start) = words.iter().position(|word| named(word)) {
+        let names: Vec<&str> = words[start..]
+            .iter()
+            .copied()
+            .take_while(|word| named(word))
+            .take(SUBJECT_WORDS)
+            .collect();
+        let room = SUBJECT_WORDS - names.len();
+        // An acronym alone, like IC, says little: the words just before it say which one.
+        let acronyms = names
+            .iter()
+            .all(|word| word.chars().count() <= 4 && word.chars().all(|c| c.is_ascii_uppercase()));
+        let mut before: Vec<&str> = words[..start]
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|word| acronyms && !skipped(word))
+            .take(room)
+            .collect();
+        before.reverse();
+        picked = before.into_iter().chain(names).collect();
+    }
     if picked.is_empty() {
         picked = words
             .iter()
             .copied()
-            .filter(|word| !asking(word))
+            .filter(|word| !skipped(word))
             .take(SUBJECT_WORDS)
             .collect();
     }
-    let subject = if picked.is_empty() {
-        one_line(question)
-    } else {
+    let subject = if !picked.is_empty() {
         picked.join(" ")
+    } else if words.iter().any(|word| owners(word)) {
+        let rest: Vec<&str> = words.iter().copied().filter(|word| !owners(word)).collect();
+        if rest.is_empty() {
+            "this question".to_owned()
+        } else {
+            rest.join(" ")
+        }
+    } else {
+        one_line(question)
     };
     cut(&subject, SUBJECT_CHARS)
+}
+
+/// The words of the owner's names `owner`, in lowercase.
+fn owner_words(owner: &[String]) -> Vec<String> {
+    owner.iter().flat_map(|name| words_of(name)).collect()
 }
 
 /// The words of `text`, in lowercase: its runs of letters and digits.

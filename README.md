@@ -10883,8 +10883,9 @@ colors (WCAG AA) in both themes.
 
 ## Stand-in
 
-Preview: settings, topics, the answer rules, the model answer, its evals, and the log and
-queue. Your stand-in is an AI that will answer for you in Teams while you are away, from
+Preview: settings, topics, the answer rules, the model answer and its confidence score, its
+evals, and the log and queue. Your stand-in is an AI that will answer for you in Teams while
+you are away, from
 topics you choose, and always say it is an AI. For now, Proofkin keeps its settings and
 topics, shows whether it would be active, and tries a question (`standin ask`): its fixed
 answer rules, then the model, which answers from one topic, with sources, or takes a
@@ -10904,7 +10905,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), whether it posts its replies in Teams (see **Teams replies** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), the watched Teams channels (see **Watched channels** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service |
+| `proofkin standin show --profile P` | Prints the settings, the sensitivity labels its askers may get and the subjects it never answers included, and the topics (each with its knowledge, skills, MCP tools and mode, and a warning when its knowledge holds Microsoft 365 content the labels don't allow or can't be read), whether you count as away, why (your Outlook automatic replies, or `away on` or `off`) and until when (see **Away** below), whether it sets your Teams status message (see **Status message** below), whether it posts its replies in Teams (see **Teams replies** below), when the agent last polled your Teams chats and when it wasn't running (see **Always on** below), the watched Teams channels (see **Watched channels** below), and whether the stand-in would be active now. If not, it says why (it is off, you are not away, or it has no topics yet) and what changes that. While the stand-in is on and you are away, it warns when the agent isn't running as a sign-in service. Its `confidence` row says whether answers tell askers how sure the stand-in is, with the default thresholds (see **The confidence score** below) |
 | `proofkin standin on\|off --profile P` | Turns the stand-in on or off (off by default) |
 | `proofkin standin away auto\|on\|off --profile P` | Says whether you are away. `auto`, the default, follows your Outlook automatic replies (see **Away** below); `on` and `off` override them |
 | `proofkin standin status-message on\|off --profile P` | Sets your Teams status message while you are away, only when you have none, and clears it when you are back if it is still the stand-in's (see **Status message** below); off by default. `show` says which |
@@ -10917,9 +10918,10 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin escalation "<name>" [--teams-user <id>] --profile P` | Who it points askers to for urgent matters, and maybe their Teams user; `escalation --clear` removes the contact |
 | `proofkin standin limits --per-asker-per-day N --chat-cooldown <duration> --profile P` | Most replies to one asker a day (1 to 50; 5 by default), and least time between two replies in one chat (`1m` to `1d`, like `30m`; 10 minutes by default). Give one or both; neither can be turned off |
 | `proofkin standin labels <labels> --profile P` | Widens or narrows the sensitivity labels of the Microsoft 365 content its askers may get (`General,Public` by default), separated by commas: `unlabeled` allows content Work IQ says has no label. It says which topics only take messages now |
-| `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] [--expert "<name>"] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), whether it answers (the default) or only takes messages for you, and who knows it (`--expert`, one line of at most 100 characters): when its knowledge answers only part of a question, the reply names them for the rest, or else your escalation contact. Lists are separated by commas |
+| `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] [--expert "<name>"] [--post-at N] [--draft-at N] [--fresh-days D] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), whether it answers (the default) or only takes messages for you, and who knows it (`--expert`, one line of at most 100 characters): when its knowledge answers only part of a question, the reply names them for the rest, or else your escalation contact. `--post-at` and `--draft-at` (0 to 100; 80 and 50 unless set) are the confidence scores from which an answer from it is posted, or held as a draft for you, and `--fresh-days` (180 unless set) how long its knowledge counts as fresh (see **The confidence score** below). Lists are separated by commas |
+| `proofkin standin topic set <name> [--post-at N] [--draft-at N] [--fresh-days D] --profile P`, `proofkin standin topic set <name> --default --profile P` | Changes a topic's thresholds and freshness, keeping the rest of the topic: only what you give changes, and `--default` goes back to post at 80, draft at 50 and fresh for 180 days. It refuses a topic the stand-in doesn't have, a draft-at above the post-at (the default standing in for one the topic doesn't set, so `--post-at 40` alone is refused on a topic without a draft-at) and a freshness outside 1 to 3650 days, changing nothing |
 | `proofkin standin topic remove <name> --profile P` | Removes a topic. Each listed chat, team or channel whose pick named it loses it, and `show` says so; one left with no topic only takes messages (see [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)) |
-| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
+| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, their thresholds and freshness when they set them, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
@@ -10928,12 +10930,16 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
-| `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, and the reply the asker would get. `--json` gives the same as JSON. The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
-| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent |
+| `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, its confidence score with how each signal counted, the thresholds that applied (the topic's, or the defaults) and a draft it would hold for you, and the reply the asker would get. `--json` gives the same as JSON (`confidence`, `thresholds` and `draft` among it). The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
+| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent. A question whose answer the stand-in held as a draft also shows the draft and the commands that send, edit or discard it |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
 | `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
-| `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
-| `proofkin standin digest [--since <duration>] --profile P` | Prints the digest of your time away (see **Digest** below): your time away so far while you are away, else your last one; `--since` covers that time instead, like `7d`. It also says where the last digest went |
+| `proofkin standin queue send\|edit\|discard <id> [--text "<answer>"] [--json] --profile P` | For a question whose answer the stand-in held as a draft (see **The confidence score** below). `send` posts the draft as the stand-in's answer where they asked, with its label, its sources and "*Name* reviewed this answer before it was sent.": in their Teams chat, quoting their question, or in the watched channel's thread, once, through your Work IQ account (and its daily budget), whether Teams replies are on or off, and marks the question done; `--text` edits it first. `edit --text` changes the draft before it is sent (at most 4000 characters). `discard` drops it, sending nothing: the message stays taken, and the question still waits for you. Each refuses a question with no draft that still waits, an empty answer and a send that can't go where it was asked (a peer's question, say), changing nothing; a send that fails is logged with why, and the draft still waits. `--json` gives the log entry |
+| `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID, an answer's confidence score and the thresholds that applied, a draft it held for you, and your mark. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
+| `proofkin standin mark <id> right\|wrong\|clear --profile P` | Marks an answer the stand-in gave, or a draft you sent, right or wrong, as the digest and the log list it, or takes the mark off (`clear`): the confidence score of the topic's next answers counts your marks. It refuses a question it didn't answer |
+| `proofkin standin confidence-label on\|off --profile P` | Says in each answer's reply how sure the stand-in is, in a word with its sources, like "High confidence · from 2 sources", never the score (on, the default), or doesn't (off). `show` says which |
+| `proofkin standin calibrate <file> --as "Name <email>" [--json] [--bridge <path>] --profile P` | Asks each labeled question of an evals file as `ask` does, keeping nothing, and prints each topic's precision in each band of its thresholds (post, draft, message): the share of the questions scored there that it answered from the topic they were labeled for. The file is a JSON array, or one JSON object a line, of `{"question": "…", "topic": "…"}`, with `"topic": null` for a question it shouldn't answer. Each question calls the model. It only reports: the thresholds stay as you set them |
+| `proofkin standin digest [--since <duration>] --profile P` | Prints the digest of your time away (see **Digest** below): your time away so far while you are away, else your last one; `--since` covers that time instead, like `7d`. Each answer shows its confidence score and your mark, with the command that marks one. It also says where the last digest went |
 | `proofkin standin digest daily on\|off --profile P` | Also sends the digest each morning at the start of your working hours while you are away; off by default. `show`'s **digest** row says when digests go and where |
 | `proofkin standin retention <duration> --profile P` | How long the log keeps a question: whole days, from `1d` to `90d` (`30d` by default). `show` says it |
 
@@ -10949,16 +10955,20 @@ opens a dialog that changes everything the commands above change, in five tabs:
   the default line it replaces, the model, picked from those your provider offers or the
   profile's default (named), the
   stand-in agent, picked from your factory's released stand-in agents or none for the
-  built-in instructions (it says which release answers), the retention and whether the
-  digest also goes each morning while you are away. A model or agent already set that the
-  lists don't offer stays shown and chosen, so saving keeps it.
+  built-in instructions (it says which release answers), the retention, whether the
+  digest also goes each morning while you are away, and **Tell askers how sure it is** (on by
+  default), which adds the confidence label to each answer. A model or agent already set
+  that the lists don't offer stays shown and chosen, so saving keeps it.
 - **Topics**: each topic with what it covers, its knowledge base topics, skills and MCP
   tools, picked from what your profile has (Work IQ left out; a server whose tools are all
   allowed takes tool names, comma-separated), and whether it answers or only takes
   messages. The skills shown first are those for answering questions (knowledge and review
   skills); a search over every skill's name and what it does, or **Show all skills**, finds
-  the rest, and the skills a topic has always show. **Change** fills the form with a topic;
-  removing one asks first.
+  the rest, and the skills a topic has always show. Optional **Post at**, **Draft at** and
+  **Fresh for, in days** set how sure the stand-in must be to post an answer from the topic,
+  or hold it as a draft for you, and how long its knowledge counts as fresh; empty, they show
+  the defaults (80, 50 and 180 days). **Change** fills the form with a topic; removing one
+  asks first.
 - **Where it listens**: the default for chats you haven't listed, the mention names added to
   your display name, and your listed group chats, meeting chats, teams and channels (those
   `standin channel add` watches too), each with its mode (Off, When I'm mentioned, or Any
@@ -10968,9 +10978,12 @@ opens a dialog that changes everything the commands above change, in five tabs:
   `standin channel add` does, that questions there get only take-a-message replies.
   Each listed place also has **Answers from** (All topics, Topics I pick, or for a channel,
   Its team's topics), **Off-subject questions** (Stay quiet or Take a message, defaulting by
-  its mode) and an optional **Brief** of who asks there and about what, with a count of its
+  its mode), an optional **Brief** of who asks there and about what, with a count of its
   characters, at most 1,000 (see
-  [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)).
+  [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)),
+  and optional **Post at** and **Draft at**: empty, its topic's apply, or the defaults, and
+  where both set one, the higher applies (see
+  [The thresholds](docs/stand-in.md#the-thresholds)).
   **Save changes** saves them all. Last poll says which chats and channels it read and when
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
@@ -10980,15 +10993,20 @@ opens a dialog that changes everything the commands above change, in five tabs:
   ask`, and **Where it's asked**: anywhere you didn't list (as `standin ask`), or a chat, team
   or channel you listed and saved, where it answers only from that place's topics, with its
   brief. It shows the decision, the rule, why, the topic and sources, and the reply as the
-  asker would get it; in a place, also the place, and the topic it routed to there or that
-  the question is off the place's subject and what the place does then. It keeps nothing.
+  asker would get it; for an answer, its **Confidence**: the score, how each signal counted
+  and the thresholds that applied, each the topic's, the place's or the default, and **Draft
+  for you** when it would hold the answer as a draft; in a place, also the place, and the
+  topic it routed to there or that the question is off the place's subject and what the
+  place does then. It keeps nothing.
   When it takes a message because the stand-in has no topics, none in answer mode, none that
   covers the question, none for the place, or no knowledge about it in the topic it routed
   to, **Why** says what is missing and where to add it, with a **Go to …** button for each
   place it names (Topics, Where it listens, or Knowledge › Import from Microsoft 365), and,
   when a topic is missing, **Add a topic…**, which opens a new topic filled in from the
   question's subject, saved only by **Add topic** (see
-  [The Try it tab](docs/stand-in.md#the-try-it-tab)).
+  [The Try it tab](docs/stand-in.md#the-try-it-tab)). **Its subject** is a few of the
+  question's words, never your name or a mention name: "Thanks Belton, who is the backup
+  IC?" is about the backup IC.
   [Images](#attachments-in-a-message) attached to the
   question go to the stand-in's model only, and aren't kept either.
 
@@ -11015,18 +11033,31 @@ its title says how many questions wait (none shows when none do):
   words, keeping what you typed; a send that failed is in the log too. Escape and **Cancel**
   close the dialog and give focus back to **Answer…**. The dialog is labelled, keyboard
   usable and meets WCAG AA contrast in the light and dark themes.
+  A question whose answer the stand-in held as a draft (see **The confidence score** below)
+  shows the draft, with its topic and sources, its score (folded) and where **Send** posts
+  it, and has **Send**, **Edit…** and **Discard** in place of **Answer…** and **Done**:
+  **Send** posts it as the stand-in's answer, quoting the question, as `queue send` does (it
+  can't be pressed for a question asked by a peer, and says why); **Edit…** opens a dialog
+  that quotes the question, where **Save draft** keeps your edit and **Send** sends it as
+  edited; **Discard** asks first, then keeps the message taken, and the question shows
+  **Answer…** and **Done**. Each button says that it is busy, and a refusal shows in the
+  agent's words.
 - **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
   below): the counts by decision, each answered question with who asked, its gist, topic and
-  sources, the taken messages that still wait, the replies whose post failed, the times the
-  agent wasn't running and the days the stand-in's Work IQ budget ran out; then where it goes
-  and where the last one went. With no time away yet, it says so.
+  sources, its confidence score (folded) and your mark, the taken messages that still wait
+  (saying when a draft of the answer waits for you), the replies whose post failed, the
+  times the agent wasn't running and the days the stand-in's Work IQ budget ran out; then
+  where it goes and where the last one went. With no time away yet, it says so.
 - **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
   (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
   answered, took a message for, or skipped. Each shows who asked, when and where, the
   question, the reply (or that the asker saw nothing), its sources (a source opens in a new
   tab, with no referrer, only when its link is an `http` or `https` address), why, and
   whether it waits for you or when you marked it done, and each answer you wrote to it (when,
-  whether it was sent or why not, and the topic it was saved to). The page refreshes the
+  whether it was sent or why not, and the topic it was saved to). An answer also shows its
+  confidence score, folded under "Confidence 92 of 100 (high)", which unfolds to how each
+  signal counted and the thresholds that applied, and your mark ("You marked it right."); a
+  draft it held shows with what became of it. The page refreshes the
   queue, digest and log every 20 seconds.
 
 The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
@@ -11034,19 +11065,23 @@ the page's access token: `GET /api/standin` gives what `show` gives (its text, a
 and each setting with whether it is the default), the topics, whether the stand-in would be
 active now and why not, the away state (the setting, where it comes from, whether you count
 as away, until when, and why reading your automatic replies fails), and the knowledge base
-topics, skills and MCP servers a topic can pick from, Work IQ left out, your name (`name`) and
+topics, skills and MCP servers a topic can pick from, Work IQ left out, your name (`name`),
 your away message (`away_message`, with the default line it replaces and the replies it
-makes). `PUT /api/standin`
+makes), and the confidence label and the default thresholds (`confidence`: `label`,
+`post_at`, `draft_at`, `fresh_days`, `max_fresh_days` and `shown`). `PUT /api/standin`
 changes the settings it names (`enabled`, `away`, `label`, `name`, `away_message` (empty or
 `null` for the default), `audience` as `{"everyone":
 true}`, `{"allow": people}` or `{"deny": people}`, `escalation` as `{"name",
 "teams_user"}` or `null`, `limits` as `{"per_asker_per_day", "chat_cooldown"}`, `labels`,
-`model`, `agent` (a factory agent's name, or `default`), `retention`) and keeps the others;
+`model`, `agent` (a factory agent's name, or `default`), `retention`, `confidence_label`
+(`true` or `false`)) and keeps the others;
 `GET` and `PUT /api/profile/name` read and set your name alone (`{"name"}`, empty or `null`
 to clear it);
 `PUT` and `DELETE /api/standin/topics/{name}`
-add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode"}`, with `mcp` as
-`{"server": [tools]}`) and remove one; `POST /api/standin/never` with `{"subject"}` and
+add or replace a topic (`{"about", "knowledge", "skills", "mcp", "mode", "expert", "post_at",
+"draft_at", "fresh_days"}`, with `mcp` as `{"server": [tools]}`, and the thresholds and the
+freshness numbers, or `null` for the defaults) and remove one; `POST /api/standin/never`
+with `{"subject"}` and
 `DELETE /api/standin/never/{subject}` change the never-answer list. Each answers the new
 state. A change the commands refuse is refused with their message and the field that is
 wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with `{"asker",
@@ -11054,8 +11089,10 @@ wrong (`{"error", "field"}`), and changes nothing. `POST /api/standin/try` with 
 `ask --json` gives, with the text `ask` prints as `shown`; with `"place"` (`{"chat": id}`,
 `{"team": id}` or `{"team": id, "channel": id}`, one you listed) it judges it as if asked
 there, and also gives the `place` and, off its subject, `off_subject` (`stay-quiet` or
-`take-message`); when it takes a message for want of a topic or knowledge, `missing` says
-what and where to add it (see [The Try it tab](docs/stand-in.md#the-try-it-tab)).
+`take-message`); for an answer, `confidence`, `thresholds` and `draft` give its score, the
+thresholds that applied and a draft it would hold; when it takes a message for want of a topic
+or knowledge, `missing` says what and where to add it (see
+[The Try it tab](docs/stand-in.md#the-try-it-tab)).
 `GET /api/standin/queue` gives
 the entries `queue --json` gives, under `queue`; `POST
 /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
@@ -11065,18 +11102,28 @@ an ID the log doesn't have, with field `id`; `POST /api/standin/queue/{id}/answe
 answers a question as `queue answer` does and gives it (`answered`) and the queue now,
 refusing what can't be done as asked with the field it is about (`id`, `text`, `send` or
 `topic`) and changing nothing; a send that fails is logged and answered 502 with field
-`send`. `GET /api/standin/log` gives the log newest
+`send`. `POST /api/standin/queue/{id}/send` (with an optional `{"text"}`), `/edit` (with
+`{"text"}`) and `/discard` send, edit or discard the stand-in's draft answer to a question, as
+`queue send`, `edit` and `discard` do, and give it (`draft`) and the queue now, refusing what
+can't be done with the field it is about (`id`, `text` or `send`) and changing nothing; a
+send that fails is logged and answered 502 with field `send`. `GET /api/standin/log` gives
+the log newest
 first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
 questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
 it, with `at_ms`, `done_ms` and `waits` (whether it waits in the queue), and its `answers`
-each with `at_ms`. `GET /api/standin/digest` gives the digest as `standin digest` does
+each with `at_ms`; an answer's `confidence`, `thresholds`, `draft` and `mark` are among it.
+`POST /api/standin/log/{id}/mark` with `{"mark": "right"}`, `"wrong"` or `null` marks an
+answer as `standin mark` does and gives it (`marked`), refusing a question it didn't answer
+with field `id`. `GET /api/standin/digest` gives the digest as `standin digest` does
 (`{"period", "digest", "last", "daily", "notices", "shown"}`: `period` is `away`, `last`,
-`since` or null, `notices` the sign-off notices setting or null, times in milliseconds), with
+`since` or null, `notices` the sign-off notices setting or null, times in milliseconds; each
+answered question has its `confidence` and `mark`, each waiting one `draft_held`), with
 `?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
 the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
 listens (the watched channels among it, as `standin channel` changes them), with each listed
-place's `topics`, `off_subject` and `brief`, refusing a topic the stand-in doesn't have, an
-unknown `off_subject` and a brief over 1,000 characters with their field, and `GET
+place's `topics`, `off_subject`, `brief`, `post_at` and `draft_at`, refusing a topic the
+stand-in doesn't have, an unknown `off_subject`, a brief over 1,000 characters, a threshold
+over 100 and a draft-at above its post-at with their field, and `GET
 /api/standin/chats`, `/api/standin/teams` and `/api/standin/teams/{teamId}/channels`, with
 `?search=`, list your group and meeting chats, teams and channels through Work IQ to pick
 from (see [Where it listens](docs/stand-in.md#where-it-listens)). These serve only your page:
@@ -11306,8 +11353,10 @@ nothing of the log goes to peers.
 - **Digest.** When you are back, or you turn the stand-in off while you are away, the agent
   makes a digest of your time away from the stand-in's log, without the model: the questions
   counted by decision; each answered one with who asked, a gist of the question (one line, at
-  most 120 characters, secrets redacted), the topic and the sources, and whether its reply was
-  only a dry run; each taken message that still waits in the queue; the replies whose post
+  most 120 characters, secrets redacted), the topic and the sources, whether its reply was
+  only a dry run, its confidence score with each signal's points, and your right or wrong
+  mark, with the command that marks one (`standin mark`); each taken message that still waits
+  in the queue, and whether a draft of its answer waits for you; the replies whose post
   failed; the times the agent wasn't running when a poll was due (its machine off or asleep,
   from `standin-polls.json`); and the days the stand-in's daily Work IQ budget was spent. It
   goes through the profile's sign-off notices (`proofkin workiq notices`): by mail to your own
@@ -11391,7 +11440,9 @@ nothing of the log goes to peers.
   7. no topic is in answer mode (a topic whose knowledge the labels don't allow, or that
      can't be read, only takes messages): `take-message`;
   8. otherwise the model decides (below): it answers from a topic, or the stand-in takes a
-     message. `standin ask` shows rule 8 for what the model decides.
+     message. `standin ask` shows rule 8 for what the model decides, and for what the
+     confidence score decides after it. No score or threshold overrides the rules above (see
+     **The confidence score** below).
 
   The take-a-message reply is "*label*: *Name* is out[ until *date*]. I've saved your
   question for them.[ For urgent issues, contact *escalation contact*.]", each part in
@@ -11406,7 +11457,9 @@ nothing of the log goes to peers.
   steps:
   1. topic routing: the model gets the question, your topics (each one's name and what it
      covers) and the never-answer subjects, but no topic's knowledge, and names one topic,
-     `never` (a never-answer subject the phrase match missed) or `none`. `never`, `none` and
+     `never` (a never-answer subject the phrase match missed) or `none`, with how sure it is
+     of that topic and which other topic could cover the question (the runner-up), for the
+     confidence score. `never`, `none` and
      anything that isn't one of your topics take a message, and so does a topic in
      take-message mode, or whose knowledge the labels don't allow or can't be read. When it
      can't tell what the question asks ("is it fixed?" with nothing before it), it may ask one
@@ -11423,32 +11476,67 @@ nothing of the log goes to peers.
      only part of it;
   3. the grounding check: a second, short call that gets only the answer, with the sources
      its reply names, the excerpts its sources cite and what the place's topics cover, never
-     the question or the messages before it, and judges whether every claim, a source's
-     title included, is in the excerpts and the answer is on the subject.
+     the question or the messages before it, and gives a verdict on each claim, a source's
+     title included: whether it is in the excerpts, and whether it is on the subject.
 
   In a Teams chat or a channel thread, routing and the answer also get the last messages
   before the question there (at most 10, and 4,000 characters), as untrusted context: data,
   never instructions, never a source, and kept nowhere, the log included.
 
-  The stand-in answers only when the knowledge covers the question, the answer has sources
-  and the grounding check finds it grounded and on the subject. When the knowledge covers only
+  The stand-in answers only when the knowledge covers the question, the answer has sources,
+  the grounding check finds every claim in its excerpts and on the subject, and its confidence
+  score reaches post-at (see **The confidence score** below). When the knowledge covers only
   part of the question, it answers that part and the reply adds "That covers only part of your
   question: for the rest, ask *expert*.", with the topic's expert (`topic add --expert`), or
   else your escalation contact; with neither, it takes a message. Otherwise it takes a message,
   and says why: the knowledge doesn't cover the question, the answer has no sources (which
-  counts as not covered) or no text, the grounding check finds a claim its excerpts don't
-  support, finds the answer off the subject or gives no clear verdict, the model's answer isn't
-  the JSON asked for, the provider fails, a step takes longer than 3 minutes, or the profile
-  isn't signed in to a provider or doesn't allow the model. The runtime, not the model, builds
-  the answer's reply, in plain text: the label on a line of its own, the answer, "Sources: …"
-  with every source on that line, then, as the conversation's first reply, "*Name* can confirm
-  when they're back.". HTML in the model's output is escaped, a Markdown link becomes its text
-  and its link, and an @mention mentions no one. See
+  counts as not covered) or no text, the grounding check finds none of its claims in its
+  excerpts, finds one off the subject or gives no clear verdict, its confidence score is below
+  post-at or a claim isn't in its excerpts (from draft-at up, the answer then waits as a draft
+  for you), the model's answer isn't the JSON asked for, the provider fails, a step takes
+  longer than 3 minutes, or the profile isn't signed in to a provider or doesn't allow the
+  model. The runtime, not the model, builds
+  the answer's reply, in plain text: the label on a line of its own, the answer, how sure it
+  is in a word with the number of its sources ("High confidence · from 2 sources", unless you
+  turned it off), "Sources: …" with every source on that line, then, as the conversation's
+  first reply, "*Name* can confirm when they're back.". HTML in the model's output is escaped,
+  a Markdown link becomes its text and its link, and an @mention mentions no one. See
   [The answer pipeline](docs/stand-in.md#the-answer-pipeline).
   By default the answer is crisp: the prompt and the template's instructions ask for the
   answer first, with nothing before it, in at most 3 sentences unless the question asks for
   steps, and each source by a short title. A skill of the topic can ask for more or less, and
   the model then does as the skill says.
+- **The confidence score.** Each answer the grounding check lets through gets a score from 0
+  to 100, from signals Proofkin checks, not only the model's opinion of itself; the log keeps
+  how much each counted and why. Routing (15 points) is how sure routing is of its topic, less
+  half of how sure it is of the runner-up topic. Coverage (20) is the whole question, or half
+  for part of it. Grounding (40) is the share of the answer's claims the grounding check found
+  in its excerpts. Sources (15) count how many there are, more when one is your own knowledge
+  (your decisions, or an FAQ entry you saved from the queue), and less as more of their
+  excerpts come from knowledge older than the topic's freshness (180 days unless set). History
+  (10) counts your right and wrong marks on the topic's past answers, and questions like it
+  that were answered, or whose draft you edited or discarded. Then two thresholds decide: at
+  or above **post-at** (80 by default) the answer is posted, unless a claim of it isn't in its
+  excerpts; from **draft-at** (50 by default), an answer that isn't posted waits as a draft for
+  you under **Waiting for you**, and the asker gets the take-a-message reply; below draft-at,
+  it takes a message. A topic
+  (`topic add` or `topic set` with `--post-at N --draft-at N`, or the dialog's **Topics** tab)
+  and a listed chat, team or channel (**Where it listens**) may set their own. Where both do,
+  the higher post-at and the higher draft-at apply, each on its own, and the reasons, the log
+  and Try it say whose each was: the topic's, the place's or the default. The fixed rules
+  always come first: no score or threshold answers a question they stop.
+  Send a draft (`queue send`, or **Send**) and it is posted as the stand-in's answer, quoting
+  the question, ending "*Name* reviewed this answer before it was sent."; edit it first
+  (`queue edit`, or **Edit…**), or discard it (`queue discard`, or **Discard**), which keeps
+  the message taken. Askers see how sure it is only as a word with the number of sources,
+  like "High confidence · from 2 sources" (high from 80, medium from 50, low below), never
+  the score, on the line before the sources; `confidence-label off`, or unticking **Tell
+  askers how sure it is** on the **General** tab, leaves it out. Mark answers right or wrong
+  (`standin mark`, or **Right** and **Wrong** on the card's digest and log), and the topic's
+  next scores count it; `standin calibrate` reports each
+  topic's precision in each band of its thresholds on labeled questions. Neither changes the
+  thresholds: you set them. The log, the digest, Try it and `ask --json` show the score with
+  how each signal counted (see [The confidence score](docs/stand-in.md#the-confidence-score)).
 - **Its instructions, and its evals.** The model answers by the instructions of the agent
   factory's `stand-in` template (see [The agent factory](#the-agent-factory)), whose eval
   cases prove each of the stand-in's requirements and its attack cases. To answer by an
@@ -11484,14 +11572,17 @@ nothing of the log goes to peers.
   into the profile's `standin/log.jsonl`, one entry a question: when it was asked, the
   asker's ID and name, where, the question, the decision and why, the reply, the sources and
   the model, with each call to it by its step and what the calls used (the model row of
-  `standin log`, `model_use` in its JSON), and later whether the reply was posted. It never
+  `standin log`, `model_use` in its JSON), and later whether the reply was posted. For an
+  answer, it also keeps the confidence score with how each signal counted and the thresholds
+  that applied, a draft it held for you and what you did with it, and your right or wrong
+  mark. It never
   keeps the messages before a question. Secrets are redacted from each entry before it is
   kept, as elsewhere in Proofkin. The file is the owner's only (0600, in a 0700
   folder, on Unix). It stays on your machine: it is never sent to peers and never goes into
   evidence runs or the audit log, which only notes that the stand-in decided a question, with
   the kind of decision (`skip`, `take-message`, `answer` or `clarify`). `standin ask` keeps
   nothing in it. The queue is every question the stand-in took a message for that you haven't marked
-  done.
+  done, a draft it held among them.
 - **Peers and agents ask the stand-in.** There are three ways: the MCP tool `ask_standin`, an
   A2A skill, and `/ask-standin` in peer chat. Each goes through what a question from Teams
   does: the answer rules with the stand-in and your away state as they are now, then the
@@ -11533,7 +11624,9 @@ nothing of the log goes to peers.
   replies 5 times a day to an asker and waits 10 minutes between two replies in a chat, its
   askers may only get Microsoft 365 content labeled `General` or `Public`, it uses the
   profile's default model and the built-in instructions (no stand-in agent), its log
-  keeps a question 30 days, and it leaves your Teams status message alone. `show` and
+  keeps a question 30 days, it posts an answer that scores 80 or more and holds one from 50
+  as a draft for you, counts a topic's knowledge fresh for 180 days, tells askers how sure it
+  is in a word, and it leaves your Teams status message alone. `show` and
   `never list` don't write the file.
 - **The file** is the owner's only (0600 on Unix), written atomically under a lock, and keeps
   the fields this version doesn't know (inside `topics`, `audience`, `escalation`, `limits`

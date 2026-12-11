@@ -210,8 +210,9 @@ impl StandIn {
                     let confirm = (!told.replied).then_some(confirm.as_str());
                     let sources = &judgment.sources;
                     let rest = judgment.ask_for_rest.as_deref();
-                    let reply =
-                        self.answer_reply_ending(name, topic, answer, sources, rest, confirm);
+                    let scored = judgment.confidence.as_ref();
+                    let reply = self
+                        .answer_reply_ending(name, topic, answer, sources, rest, confirm, scored);
                     judgment.reply = Some(reply);
                 }
                 judgment.away_line = Some(false);
@@ -259,6 +260,9 @@ mod tests {
             model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
+            confidence: None,
+            thresholds: None,
+            draft: None,
         }
     }
 

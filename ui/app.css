@@ -3069,6 +3069,18 @@ dialog .tool-form .field-inline select { width: auto; }
 }
 .standin-quote:empty { display: none; }
 .standin-answers { display: flex; flex-direction: column; gap: 4px; }
+/* An answer's confidence score, folded under its summary: how each signal counted, then the
+   thresholds that applied; and the stand-in's draft answer, with what became of it. */
+.standin-confidence summary { cursor: pointer; width: fit-content; }
+.standin-confidence .plain-list, .standin-result .standin-signals { margin: 4px 0; overflow-wrap: anywhere; }
+.standin-signal { font-weight: 600; }
+.standin-draft { display: flex; flex-direction: column; gap: 4px; }
+/* Your right or wrong mark on an answer, in the digest and the log, with Right and Wrong. */
+.standin-mark { display: flex; flex-direction: column; gap: 4px; }
+.standin-mark p { margin: 0; }
+/* Topics: post at, draft at and fresh for side by side, each with its hint under it. */
+.standin-thresholds { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
+.standin-thresholds .field { flex: 1 1 180px; min-width: 0; margin: 0; }
 
 /* Images with a message (#1401): a box's Attach image and the thumbnails to send, the images
    a message, task, step or idea was sent with, and one shown full size. */

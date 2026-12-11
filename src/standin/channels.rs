@@ -565,6 +565,14 @@ pub struct Channel {
     /// The topics its pick named that left it when they were removed from the stand-in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_topics: Vec<String>,
+    /// The score from which an answer there is posted (see [`super::confidence::Applied`]);
+    /// none: its team's, if its team is listed, else the topic's, or the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_at: Option<u8>,
+    /// The score from which an answer there waits as a draft for the owner, as for
+    /// `post_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_at: Option<u8>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
