@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PIN-AWAY-PULL-REQUEST-CHECK",
+      "area": "plans",
+      "claim": "A pull request step on a squad whose branch is made by a step pinned to a peer passes the plan check while that peer isn't connected (asleep, say): besides that peer, the members of the squad the step goes to while its peer is away can make the branch, its or #squad, else the squad it follows in its folder (#1943, the plan's squad there), in the pull request routes and in the check's refusal that names the members that can't. A plan like #2022's (review @peer:folder or #devboxes, then ship after review pr #devboxes:folder) gets only the warning that the step goes to #devboxes, or that it waits for its peer and then moves to a squad.       With pin=strict the check still refuses it, naming the peer, as it does when the squad the step would follow has no member of the pull request step's squad. While that peer is connected, the step runs there, so the check still refuses the step making the branch, naming the peer, when that peer can't open the pull request: it isn't in the pull request step's squad, or its folder takes no pull request steps (issue #2063).",
+      "tests": [
+        "lib::plan::checking::the_check_passes_a_pull_request_while_its_branch_steps_peer_is_away_with_or_squad",
+        "lib::plan::checking::the_check_passes_a_pull_request_while_its_branch_steps_peer_is_away_and_it_follows_its_squad",
+        "lib::plan::checking::the_check_refuses_a_pull_request_while_its_branch_steps_peer_is_away_with_pin_strict",
+              "lib::plan::checking::the_check_refuses_a_branch_step_whose_connected_peer_cant_open_its_pull_request",
+        "agents::a_branch_step_moved_off_its_away_peer_has_its_pull_request_opened_by_the_member_that_made_it"
+      ]
+    },
+    {
+      "id": "PIN-AWAY-PULL-REQUEST-RUN",
+      "area": "plans",
+      "claim": "Such a plan runs while the pinned peer stays away: the step making the branch moves to the squad, with or #squad at once, else after its grace, and makes the branch on a member, and the pull request step opens the pull request from that member's branch, never from another member (issue #2063).",
+      "tests": [
+        "agents::a_branch_step_moved_off_its_away_peer_has_its_pull_request_opened_by_the_member_that_made_it"
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 //! Pull request steps: the work each opens, where it runs, and who is asked to review and
 //! approve it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use iroh::EndpointId;
@@ -198,15 +198,20 @@ pub(crate) fn pr_branch_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> 
 }
 
 /// A squad's pull request needs the peer that made its signed branch. Route the
-/// step making the branch to a member that can also take the pull request.
+/// step making the branch to a member that can also take the pull request. One pinned to a
+/// peer makes it there, or on a member of the squad it goes to while that peer is away
+/// (#2063).
 pub(super) struct PullRequestRoutes<'a> {
     squads: &'a SquadStore,
     sources: Vec<(&'a Step, &'a Step)>,
+    /// The squad each step making a branch that is pinned to a peer goes to while its peer is
+    /// away, by step: its `or #squad`, else the one it follows (#1943).
+    away: HashMap<String, String>,
 }
 
 impl<'a> PullRequestRoutes<'a> {
     pub(super) fn new(plan: &'a Plan, squads: &'a SquadStore) -> Self {
-        let sources = plan
+        let sources: Vec<(&Step, &Step)> = plan
             .steps
             .iter()
             .filter(|step| step.pr && matches!(step.target, Target::Squad(_)))
@@ -215,19 +220,39 @@ impl<'a> PullRequestRoutes<'a> {
                 _ => None,
             })
             .collect();
-        Self { squads, sources }
+        // Where a run moves each (see [`super::away::fallbacks`]). Its pull request step runs on
+        // a squad in its folder, so the squad a step making a branch follows is one the plan's
+        // steps use there, never its folder's plan conventions' squad: those aren't needed.
+        let follows = super::away::fallbacks(plan, |_| None);
+        let away = sources
+            .iter()
+            .filter_map(|(_, source)| {
+                let fallback = source.fallback.as_ref().or(follows.get(&source.id))?;
+                Some((source.id.clone(), fallback.squad.clone()))
+            })
+            .collect();
+        Self {
+            squads,
+            sources,
+            away,
+        }
     }
 
-    pub(super) fn includes(&self, target: &Target, peer: &PeerInfo) -> bool {
-        match target {
-            Target::Peer(name) => *name == peer.name,
-            Target::Squad(name) => {
-                self.squads.is_any(name)
-                    || self
-                        .squads
-                        .get(name)
-                        .is_some_and(|squad| squad.members.contains(&peer.name))
+    /// Whether `peer` may run `step`: it is the peer the step is pinned to, or a member of its
+    /// squad, or of the squad a step making a branch goes to while its peer is away.
+    pub(super) fn includes(&self, step: &Step, peer: &PeerInfo) -> bool {
+        let member = |squad: &str| {
+            self.squads.is_any(squad)
+                || self
+                    .squads
+                    .get(squad)
+                    .is_some_and(|squad| squad.members.contains(&peer.name))
+        };
+        match &step.target {
+            Target::Peer(name) => {
+                *name == peer.name || self.away.get(&step.id).is_some_and(|squad| member(squad))
             }
+            Target::Squad(name) => member(name),
             Target::Workiq => false,
         }
     }
@@ -247,14 +272,21 @@ impl<'a> PullRequestRoutes<'a> {
                             peer.name, source.id
                         ));
                     }
-                } else if !self.includes(&source.target, peer) || unable(source, peer).is_some() {
+                } else if !self.includes(source, peer) || unable(source, peer).is_some() {
                     return Some(format!(
                         "{} can't make the branch in step {}",
                         peer.name, source.id
                     ));
                 }
-            } else if source.id == step.id && matches!(step.target, Target::Squad(_)) {
-                if !self.includes(&pr.target, peer) {
+            } else if source.id == step.id
+                && (matches!(step.target, Target::Squad(_))
+                    || (states.is_none() && self.away.contains_key(&source.id)))
+            {
+                // One pinned to a peer runs there while that peer is connected: as its pull
+                // request step counts the members of the squad it goes to while that peer is
+                // away (see [`Self::includes`]), the plan check refuses the peer itself when it
+                // can't take the pull request (#2063). A run sends it to its peer as before.
+                if !self.includes(pr, peer) {
                     return Some(format!(
                         "{} isn't in {} for pull request step {}",
                         peer.name, pr.target, pr.id
