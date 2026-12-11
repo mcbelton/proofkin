@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-STEP-RESULT-2135",
+      "area": "lead sessions",
+      "claim": "The lead's get_plan read tool gives each step that has ended (done, failed, skipped or cancelled) a short result, so the lead can say why a step failed while its run still goes on and its run's report isn't saved yet (issue #2135): its output, as its card in Tasks shows it, with its secrets redacted, cut at 2,000 characters on a character boundary, saying how many more characters there are and that get_step, which it names with the plan and the step, returns the whole output. A failed step's result starts with why it failed, so the cut keeps it: what its step card says (what stopped it, its pull request closed without being merged, the checks that failed), else that its model changed nothing, which its peer says after the model's reply,       else its Error's first line; an Error that is the reason says it once. A step running or waiting has neither a result nor checks, even one that runs again after it ended, whose task still has its earlier Error and whose card its earlier checks: get_plan gives it neither, and get_step no output, failure or checks, until it ends again, and then only what it ended with.",
+      "tests": [
+              "lib::ui::develop::reads::get_plan_puts_a_failed_steps_reason_ahead_of_its_output_and_cuts_a_long_one",
+              "lib::ui::develop::reads::a_step_running_again_has_no_result_or_checks_until_it_ends_again"
+      ]
+    },
+    {
+      "id": "LEAD-STEP-CHECKS-2135",
+      "area": "lead sessions",
+      "claim": "Each step get_plan gives that has ended has its checks as its signed record has them (issue #2135): each check's name, whether it passed or failed, and how long it took, in words (3.0 s, 2 min 5 s, 13 min); a step that ran no checks has none. get_step gives the same checks.",
+      "tests": [
+        "lib::ui::develop::reads::an_ended_steps_checks_come_back_with_pass_or_fail_and_their_time"
+      ]
+    },
+    {
+      "id": "LEAD-GET-STEP-2135",
+      "area": "lead sessions",
+      "claim": "The lead's get_step read tool gives one step of a plan, by the plan's id and the step's name, read from its task as get_plan reads it, so the lead can read a long error without loading every step (issue #2135): the plan, the step, its task and status, then, once it has ended, why it failed first (for a failed step, as get_plan's result starts with it),       its checks and its whole output, with its secrets redacted, cut only past 20,000 characters, on a character boundary, saying so: an output of characters of several bytes just as long comes back whole, and one longer is cut where a cut at 20,000 bytes would fall inside a character. A step that hasn't ended has no output yet. A plan no task has is answered that it isn't found, a step the plan doesn't have that the plan has no such step, naming its steps, and a call without the plan's id what to give.",
+      "tests": [
+              "lib::ui::develop::reads::get_step_returns_a_steps_whole_output",
+              "lib::ui::develop::reads::get_step_cuts_a_long_output_of_multibyte_characters_on_a_character_boundary"
+      ]
+    },
+    {
+      "id": "LEAD-STEP-REDACTED-2135",
+      "area": "lead sessions",
+      "claim": "No secret in a step's output or in why it failed comes back from get_plan or get_step (issue #2135): both are redacted before anything of them is cut, so neither the cut of get_plan's result nor the line a step card cuts from its Error leaves part of a token that redaction no longer recognizes;       the card's line is read again from the redacted Error when it is only the Error's first line, and what stopped the step the card redacts before it cuts it, so a token where the card cuts that line leaves no part of itself.",
+      "tests": [
+              "lib::ui::develop::reads::a_secret_in_a_steps_output_or_failure_never_comes_back_from_get_plan_or_get_step",
+              "lib::ui::develop::reads::a_token_where_the_step_card_cuts_what_stopped_a_step_never_comes_back"
+      ]
+    },
+    {
+      "id": "LEAD-STEP-INSTRUCTIONS-2135",
+      "area": "lead sessions",
+      "claim": "The lead's instructions (skills/lead.md) list get_step among its read tools, say that get_plan gives an ended step's result and checks, and tell it to read a failed step's result in get_plan, then its whole output with get_step when the result was cut, before it answers why the step failed (issue #2135).",
+      "tests": [
+        "lib::develop::the_lead_is_told_to_read_a_failed_steps_result_before_saying_why_it_failed"
+      ]
+    }
+  ]
+}

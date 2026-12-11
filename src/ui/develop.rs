@@ -106,7 +106,7 @@ use changes::{
 };
 use github::{LeadGithub, LiveGithub};
 pub(super) use kept::{list_archived, pin, rename, search, set_archived, undelete};
-use reads::{get_plan, get_run, lessons, state};
+use reads::{get_plan, get_run, get_step, lessons, state};
 pub(super) use routes::find as find_session;
 pub(super) use routes::{
     Answer, approve, cancel, create, decide, delete, get, list, send, set_mode, set_settings,
@@ -121,9 +121,10 @@ pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change (those of the
 /// owner's decisions last), then the release tools, then those that keep what the boss runs
 /// going (see [`upkeep`]).
-const TOOLS: [&str; 30] = [
+const TOOLS: [&str; 31] = [
     "state",
     "get_plan",
+    "get_step",
     "capacity",
     "board_items",
     "read_issue",

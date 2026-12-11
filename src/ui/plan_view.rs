@@ -571,7 +571,9 @@ fn failure(state: &StepState, pull_request: bool) -> Option<String> {
         return None;
     };
     if let Some(why) = machine_stop {
-        return Some(clip(&crate::runs::one_line(why)));
+        // Redacted before it is cut, so no part of a secret that redaction no longer
+        // recognizes is left: the lead's reads give this line (see `develop::reads`).
+        return Some(clip(&crate::runs::one_line(&crate::redact::redact(why).0)));
     }
     if pull_request
         && let Some(outcome) = crate::runs::step_outcome(state, true)

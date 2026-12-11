@@ -40,7 +40,11 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
   `run_plan_after` are among the plans waiting, with what each waits for and when it was
   kept.
 - `get_plan`: one plan by its id (as `state` shows it): the line `state` gives it, then each
-  of its steps in full, with where it runs, its live progress and its run.
+  of its steps in full, with where it runs, its live progress and its run. A step that has
+  ended also has its `result`, its output cut short (a failed step's starts with why it
+  failed), and its checks, each passed or failed, with how long it took.
+- `get_step`: one step of a plan, by the plan's id and the step's name (as `get_plan` shows
+  them): its status, why it failed, its checks and its whole output.
 - `capacity`: one peer's or squad's capacity in numbers: its load (running, queued, slots),
   its machine (the agents sharing it, memory, disk, processors), the last hour (waits for
   resources), its checks' typical times and costs per folder, and when it is expected to have
@@ -53,6 +57,11 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 - `get_run`: a saved evidence run's verdict and report.
 - `lessons`: the owner's decisions, pinned first, then what earlier runs taught about
   planning. Read them before you write a plan.
+
+**Before you answer why a step failed, read its result.** Read the step's `result` in
+`get_plan` first: a failed step's starts with why it failed. When the result was cut, read
+the step's whole output with `get_step`. Answer from what they say, not from when the step
+ended or what came after it: its run's report isn't saved until the whole run ends.
 
 ## 3. An issue per item
 
