@@ -655,8 +655,14 @@ impl AzureRepos {
     /// Adds `login` (an Azure DevOps user, as az names them: by email, see [`user_ok`]) to pull
     /// request `number`'s reviewers, an optional one (`az repos pr reviewer add`), then, when
     /// `required`, makes them a required one through the REST API: az adds only optional
-    /// reviewers.
-    pub async fn request_reviewer(&self, number: u64, login: &str, required: bool) -> Result<()> {
+    /// reviewers. Once az added them, they review it: why they couldn't be made required (none:
+    /// they are, or weren't to be) is the answer, not an error.
+    pub async fn request_reviewer(
+        &self,
+        number: u64,
+        login: &str,
+        required: bool,
+    ) -> Result<Option<String>> {
         let id = format!("--id={number}");
         let reviewer = format!("--reviewers={login}");
         let reviewers = self
@@ -673,8 +679,19 @@ impl AzureRepos {
             ])
             .await?;
         if !required {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(self
+            .make_required(number, login, &reviewers)
+            .await
+            .err()
+            .map(|e| format!("{e:#}")))
+    }
+
+    /// Makes `login`, one of pull request `number`'s `reviewers` as az listed them, a required
+    /// reviewer. az names a reviewer by their `uniqueName`, which for most users is their email,
+    /// but not for every guest.
+    async fn make_required(&self, number: u64, login: &str, reviewers: &Value) -> Result<()> {
         let added = reviewers
             .as_array()
             .and_then(|all| {
@@ -2168,22 +2185,35 @@ mod tests {
     /// Issue #1894: on Azure Repos, a reviewer a step names by email is added to its pull
     /// request as an optional reviewer with `az repos pr reviewer add`, and a required one is
     /// then made required through the REST API, as az can't; a user Azure DevOps can't find
-    /// isn't added, and says why. Its labels become the pull request's tags, each confirmed; one
-    /// Azure DevOps refuses stops the rest, and its error names the tags that went on before it.
+    /// isn't added, and says why. A guest whose uniqueName isn't their email is added, but can't
+    /// be made required: they review it as an optional reviewer, and the answer says why. Its
+    /// labels become the pull request's tags, each confirmed; one Azure DevOps refuses stops the
+    /// rest, and its error names the tags that went on before it.
     #[tokio::test]
     async fn azure_devops_users_become_optional_or_required_reviewers_and_labels_become_tags() {
+        const GUEST: &str = "guest_partner.example#EXT#@acme.onmicrosoft.com";
         let fake = FakeAz::new(json!({
             "user": USER,
-            "users": [REVIEWER, "lead@example.com"],
+            "users": [
+                REVIEWER,
+                "lead@example.com",
+                { "email": "guest@partner.example", "uniqueName": GUEST },
+            ],
             "refusedTags": ["blocked"],
             "prs": [active_pull_request(&"a".repeat(40))],
         }));
         let azure = fake.repos();
-        azure.request_reviewer(7, REVIEWER, false).await.unwrap();
-        azure
-            .request_reviewer(7, "LEAD@example.com", true)
-            .await
-            .unwrap();
+        assert_eq!(
+            azure.request_reviewer(7, REVIEWER, false).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            azure
+                .request_reviewer(7, "LEAD@example.com", true)
+                .await
+                .unwrap(),
+            None
+        );
         let error = azure
             .request_reviewer(7, "nobody@example.com", true)
             .await
@@ -2191,6 +2221,16 @@ mod tests {
         assert!(
             format!("{error:#}").contains("Could not resolve identity: nobody@example.com"),
             "{error:#}"
+        );
+        let why = azure
+            .request_reviewer(7, "guest@partner.example", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "Azure DevOps didn't list guest@partner.example among the pull request's reviewers"
+            )
         );
         let state = fake.state();
         let reviewers: Vec<(String, bool)> = state["prs"][0]["reviewers"]
@@ -2208,7 +2248,8 @@ mod tests {
             reviewers,
             [
                 (REVIEWER.to_owned(), false),
-                ("lead@example.com".to_owned(), true)
+                ("lead@example.com".to_owned(), true),
+                (GUEST.to_owned(), false),
             ]
         );
         let put: Vec<Value> = fake

@@ -22,7 +22,8 @@
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
 //
-// The Azure DevOps users az can find by email are `users`: `az repos pr reviewer add` adds them
+// The Azure DevOps users az can find by email are `users` (each an email, or `{ email,
+// uniqueName }` for one whose uniqueName isn't their email): `az repos pr reviewer add` adds them
 // to a pull request's `reviewers`, optional, adding a line to reviewers.jsonl, and a REST PUT of
 // one of them makes them required. A pull request's tags are its `labels`, added one at a time
 // through the (preview) pull request labels REST API.
@@ -655,11 +656,20 @@ if (command.startsWith("account show")) {
   inOrganization();
   const pr = pullRequest(flag("id"));
   pr.reviewers = pr.reviewers || [];
+  // A user is their email, or, like a guest whose uniqueName isn't their email, `{ email,
+  // uniqueName }`.
+  const users = (state.users || []).map((u) => (typeof u === "string" ? { email: u, uniqueName: u } : u));
   for (const name of String(flag("reviewers") || "").split(/\s+/).filter(Boolean)) {
-    const user = (state.users || []).find((u) => u.toLowerCase() === name.toLowerCase());
+    const user = users.find((u) => u.email.toLowerCase() === name.toLowerCase());
     if (!user) fail(`Could not resolve identity: ${name}`);
-    if (pr.reviewers.some((r) => r.uniqueName === user)) continue;
-    pr.reviewers.push({ id: `id-${user}`, uniqueName: user, displayName: user, vote: 0, isRequired: false });
+    if (pr.reviewers.some((r) => r.uniqueName === user.uniqueName)) continue;
+    pr.reviewers.push({
+      id: `id-${user.uniqueName}`,
+      uniqueName: user.uniqueName,
+      displayName: user.email,
+      vote: 0,
+      isRequired: false,
+    });
   }
   save();
   record("reviewers.jsonl", { id: pr.pullRequestId, reviewers: flag("reviewers") });

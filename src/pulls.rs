@@ -329,6 +329,9 @@ pub struct Review {
     /// It was asked as a required reviewer (an Azure DevOps user named so, see
     /// [`azure_reviewer`]).
     pub required: bool,
+    /// Why a reviewer asked as a required one was asked as an optional one only (Azure DevOps
+    /// added them, but didn't make them required).
+    pub not_required: Option<String>,
 }
 
 impl Review {
@@ -337,6 +340,7 @@ impl Review {
             login: login.to_owned(),
             not_asked: None,
             required: false,
+            not_required: None,
         }
     }
 
@@ -348,11 +352,20 @@ impl Review {
         }
     }
 
+    /// Asked as a required reviewer, but asked as an optional one only, for `why`.
+    pub fn asked_optional_only(login: &str, why: impl Into<String>) -> Self {
+        Self {
+            not_required: Some(why.into()),
+            ..Self::asked(login)
+        }
+    }
+
     pub fn not_asked(login: &str, why: impl Into<String>) -> Self {
         Self {
             login: login.to_owned(),
             not_asked: Some(why.into()),
             required: false,
+            not_required: None,
         }
     }
 }
@@ -425,12 +438,10 @@ pub fn reviews_text(reviews: &[Review]) -> String {
     let asked: Vec<String> = reviews
         .iter()
         .filter(|r| r.not_asked.is_none())
-        .map(|r| {
-            if r.required {
-                format!("{} (required)", r.login)
-            } else {
-                r.login.clone()
-            }
+        .map(|r| match (&r.not_required, r.required) {
+            (Some(why), _) => format!("{} (optional only, not made required: {why})", r.login),
+            (None, true) => format!("{} (required)", r.login),
+            (None, false) => r.login.clone(),
         })
         .collect();
     let not: Vec<String> = reviews
@@ -2332,8 +2343,9 @@ impl PullRequests for ProfilePulls {
             for login in logins {
                 let (who, required) = azure_reviewer(login).unwrap_or((login, false));
                 reviews.push(match azure.request_reviewer(number, who, required).await {
-                    Ok(()) if required => Review::asked_required(who),
-                    Ok(()) => Review::asked(who),
+                    Ok(None) if required => Review::asked_required(who),
+                    Ok(None) => Review::asked(who),
+                    Ok(Some(why)) => Review::asked_optional_only(who, why),
                     Err(e) => Review::not_asked(who, format!("{e:#}")),
                 });
             }
@@ -2776,8 +2788,10 @@ mod tests {
             reviews_text(&[
                 Review::asked("ada@example.com"),
                 Review::asked_required("bo@example.com"),
+                Review::asked_optional_only("guest@partner.example", "not listed"),
             ]),
-            " Asked to review: ada@example.com, bo@example.com (required)."
+            " Asked to review: ada@example.com, bo@example.com (required), \
+             guest@partner.example (optional only, not made required: not listed)."
         );
     }
 
