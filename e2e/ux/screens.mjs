@@ -11,6 +11,7 @@ import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
 import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
 import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
+import { boardItemsFlow } from "./board-items.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -296,11 +297,24 @@ export const SCREENS = [
   {
     name: "Board items",
     root: "#tracker-items-dialog",
+    // Its text flow (#2022): each item once, the run's progress saying what it counts, nothing
+    // cut, facts and notes where a title starts, and the run's sub-issues in order.
+    measure: boardItemsFlow,
     open: async (page) => {
       await openSettings(page, "github");
       await page.locator("#settings-github").getByRole("button", { name: "Board items" }).click();
       await expect(page.locator("#tracker-items-dialog")).toBeVisible();
       await expect(page.locator("#tracker-items > li").first()).toBeVisible();
+      // The running plan's run works on #101 (seed.mjs): its card says how far the run is, and
+      // its tree, opened, shows #102, #103 and the run's steps' sub-issues (a closed one hides),
+      // which come from the board as the run makes them.
+      const run = page.locator("#tracker-items li.tracker-item").filter({ has: page.locator(".tracker-item-title", { hasText: /^#101 / }) });
+      await expect(run.locator(".tracker-item-facts")).toContainText(/steps? done/, { timeout: 30000 });
+      const toggle = run.locator('button.tracker-toggle[aria-label="Sub-issues of #101"]');
+      if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+      const tree = run.locator('ul.tracker-tree[aria-label="Sub-issues of #101"]');
+      await expect(tree).toBeVisible();
+      await expect.poll(() => tree.locator(".tracker-node-line > a").count(), { timeout: 30000 }).toBeGreaterThanOrEqual(3);
     },
   },
   ...SETTINGS.map(([id, title]) => ({
