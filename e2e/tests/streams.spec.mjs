@@ -77,7 +77,10 @@ async function openSkill(page, name) {
   if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
   const skills = page.locator(".skills-box");
   if (!(await skills.evaluate((box) => box.open))) await skills.locator("summary").click();
-  await page.locator("#skill-list").getByRole("button", { name: `Open skill ${name},` }).click();
+  // Its button is named by what it shows, the skill's name first (#2083, WCAG 2.5.3).
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const title = new RegExp(`^${escaped}$`);
+  await page.locator("#skill-list .run-open").filter({ has: page.locator(".task-title", { hasText: title }) }).click();
   await expect(page.locator("#run-dialog")).toBeVisible();
   await expect(page.locator("#run-sharing-save")).toBeVisible();
 }
