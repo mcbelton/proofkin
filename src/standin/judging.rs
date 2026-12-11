@@ -258,16 +258,30 @@ impl Decision {
     }
 }
 
-/// A reply the stand-in may post, its label first. Only [`StandIn::reply`] makes one, so no
-/// reply goes without the label.
+/// A reply the stand-in may post, its label first, with what it may state (see
+/// [`writing::Facts`]): the writing step writes it from them (see [`StandIn::write`]). Only
+/// [`StandIn::reply`] and the writing step make one, so no reply goes without the label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Reply(pub(super) String);
+pub struct Reply(
+    pub(super) String,
+    #[serde(skip)] pub(super) Option<Box<writing::Facts>>,
+);
 
 impl Reply {
     /// Its text, the label first.
     pub fn text(&self) -> &str {
         &self.0
+    }
+
+    /// What it may state, when the template it is made from says (see [`writing::Facts`]).
+    pub fn facts(&self) -> Option<&writing::Facts> {
+        self.1.as_deref()
+    }
+
+    /// The reply with what it may state, `facts`.
+    pub(super) fn with(self, facts: writing::Facts) -> Self {
+        Self(self.0, Some(Box::new(facts)))
     }
 }
 
@@ -343,6 +357,11 @@ pub struct Judgment {
     /// draft waits in the owner's queue to send, edit or discard (see [`drafts`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<drafts::Draft>,
+    /// What the writing step did with the reply (see [`StandIn::write`]): the tone it wrote it
+    /// in, and the written reply in Teams HTML, or why the template reply goes instead. None
+    /// without a reply, and before the writing step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writing: Option<writing::Writing>,
 }
 
 /// What the stand-in lacked to answer a question it took a message for, when the owner can
@@ -509,11 +528,11 @@ impl StandIn {
         let label = self.label_for(owner).text;
         let body = body.trim();
         if body.is_empty() {
-            Reply(label)
+            Reply(label, None)
         } else if body.contains('\n') {
-            Reply(format!("{label}\n\n{body}"))
+            Reply(format!("{label}\n\n{body}"), None)
         } else {
-            Reply(format!("{label}: {body}"))
+            Reply(format!("{label}: {body}"), None)
         }
     }
 
@@ -526,16 +545,42 @@ impl StandIn {
     /// gets while the owner is away: later ones leave out the away line (see
     /// [`StandIn::saved_reply`]).
     pub fn take_message_reply(&self, owner: &str, until: Option<&str>) -> Reply {
-        let body = self.with_escalation(self.away_line(owner, until));
+        let line = self.away_line(owner, until);
+        let body = self.with_escalation(line.clone());
         self.reply(owner, &body)
+            .with(self.taken_facts(writing::Kind::TakeMessage, line))
     }
 
     /// The take-a-message reply in a conversation that heard the away line already while the
     /// owner is away: "*label*: I've saved your question for *owner*.[ For urgent issues,
     /// contact *escalation*.]". [`StandIn::reply`] makes it, so it carries the label.
     pub fn saved_reply(&self, owner: &str) -> Reply {
-        let body = self.with_escalation(format!("I've saved your question for {owner}."));
+        let line = format!("I've saved your question for {owner}.");
+        let body = self.with_escalation(line.clone());
         self.reply(owner, &body)
+            .with(self.taken_facts(writing::Kind::Saved, line))
+    }
+
+    /// The take-a-message reply while the owner isn't away, where they set the stand-in to
+    /// answer always: "*label*: *owner* hasn't seen your question yet. I've saved it for
+    /// them.[ For urgent issues, contact *escalation*.]". [`StandIn::reply`] makes it, so it
+    /// carries the label.
+    pub fn unseen_reply(&self, owner: &str) -> Reply {
+        let line = format!("{owner} hasn't seen your question yet. I've saved it for them.");
+        let body = self.with_escalation(line.clone());
+        self.reply(owner, &body)
+            .with(self.taken_facts(writing::Kind::Unseen, line))
+    }
+
+    /// What a take-a-message reply of kind `kind` may state: `line`, what it says about the
+    /// question, and the escalation contact, if any.
+    fn taken_facts(&self, kind: writing::Kind, line: String) -> writing::Facts {
+        writing::Facts {
+            kind,
+            saved: Some(line),
+            escalation: self.escalation_name(),
+            ..writing::Facts::default()
+        }
     }
 
     /// The reply that asks the asker one clarifying question, `question`, for an owner called
@@ -543,14 +588,26 @@ impl StandIn {
     /// the away line nor that the owner can confirm (see [`Decision::Clarify`]).
     /// [`StandIn::reply`] makes it, so it carries the label.
     pub fn clarifying_reply(&self, owner: &str, question: &str) -> Reply {
-        self.reply(owner, &format!("{CLARIFYING}: {}", question.trim()))
+        let question = question.trim();
+        let facts = writing::Facts {
+            kind: writing::Kind::Clarifying,
+            clarifying: Some(question.to_owned()),
+            ..writing::Facts::default()
+        };
+        self.reply(owner, &format!("{CLARIFYING}: {question}"))
+            .with(facts)
+    }
+
+    /// The escalation contact's name, when there is one with a name.
+    fn escalation_name(&self) -> Option<String> {
+        let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
+        contact.filter(|name| !name.is_empty()).map(str::to_owned)
     }
 
     /// `body`, then " For urgent issues, contact *escalation*." when there is an escalation
     /// contact with a name.
     fn with_escalation(&self, mut body: String) -> String {
-        let contact = self.escalation.as_ref().map(|contact| contact.name.trim());
-        if let Some(name) = contact.filter(|name| !name.is_empty()) {
+        if let Some(name) = self.escalation_name() {
             body.push_str(&format!(" For urgent issues, contact {name}."));
         }
         body
@@ -605,9 +662,12 @@ impl StandIn {
             .iter()
             .map(|source| source.describe(topic))
             .collect();
+        let label = confidence
+            .filter(|_| self.shows_confidence_label())
+            .map(|confidence| confidence.label(sources.len()));
         let mut body = format!("{}\n\n", answer.trim());
-        if let Some(confidence) = confidence.filter(|_| self.shows_confidence_label()) {
-            body.push_str(&confidence.label(sources.len()));
+        if let Some(label) = &label {
+            body.push_str(label);
             body.push('\n');
         }
         body.push_str(&format!("Sources: {}", sources_line.join("; ")));
@@ -619,23 +679,30 @@ impl StandIn {
         if let Some(confirm) = confirm {
             body.push_str(&format!("\n\n{confirm}"));
         }
-        self.reply(owner, &body)
+        let facts = writing::Facts {
+            kind: writing::Kind::Answer,
+            answer: Some(answer.trim().to_owned()),
+            topic: Some(topic.to_owned()),
+            sources: sources.to_vec(),
+            confidence: label,
+            rest: rest.map(str::to_owned),
+            closing: confirm.map(str::to_owned),
+            ..writing::Facts::default()
+        };
+        self.reply(owner, &body).with(facts)
     }
 
     /// `judgment`, for an owner `owner`, with the replies said while they aren't away, where
     /// they set the stand-in to answer always: the answer ends "*owner* can confirm.", and the
     /// take-a-message reply is "*label*: *owner* hasn't seen your question yet. I've saved it
-    /// for them.[ For urgent issues, contact *escalation*.]". [`StandIn::reply`] makes them,
-    /// so they carry the label; any other judgment stays as it is. None of them is a reply
-    /// while the owner is away (see [`Judgment::away_line`]).
+    /// for them.[ For urgent issues, contact *escalation*.]" (see [`StandIn::unseen_reply`]).
+    /// [`StandIn::reply`] makes them, so they carry the label; any other judgment stays as it
+    /// is. None of them is a reply while the owner is away (see [`Judgment::away_line`]).
     pub fn present(&self, owner: &Owner, mut judgment: Judgment) -> Judgment {
         let name = &owner.name;
         match judgment.decision {
             Decision::TakeMessage => {
-                let body = self.with_escalation(format!(
-                    "{name} hasn't seen your question yet. I've saved it for them."
-                ));
-                judgment.reply = Some(self.reply(name, &body));
+                judgment.reply = Some(self.unseen_reply(name));
             }
             Decision::Answer => {
                 if let (Some(topic), Some(answer)) = (&judgment.topic, &judgment.answer) {
@@ -735,6 +802,7 @@ impl StandIn {
             confidence: None,
             thresholds: None,
             draft: None,
+            writing: None,
         }
     }
 

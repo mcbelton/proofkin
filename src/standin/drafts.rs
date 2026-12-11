@@ -327,6 +327,7 @@ mod tests {
             sources: Vec::new(),
             reply: Some(Reply(
                 "Alice Smith's stand-in (AI): Alice Smith is out.".into(),
+                None,
             )),
             off_subject: None,
             ask_for_rest: None,
@@ -346,6 +347,7 @@ mod tests {
                 vec![source],
                 None,
             )),
+            writing: None,
         };
         log::record(profile, &question, None, &judged).unwrap()
     }

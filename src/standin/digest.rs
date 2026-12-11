@@ -38,6 +38,7 @@ use super::confidence::Confidence;
 use super::drafts::Draft;
 use super::log::{self, Entry, Mark, Posting, Who};
 use super::polls::{self, Gap, Polls, span};
+use super::reactions::Reaction;
 use super::{Away, Decision, Source, StandIn};
 use crate::plan::timeout_text;
 use crate::profile::{Profile, WorkIqNotices};
@@ -241,7 +242,8 @@ impl Counts {
 /// A question as the digest holds it: its ID in the log, when it was asked, who asked, a
 /// cleaned gist of it, and for an answer, the topic, the sources, whether the reply was only a
 /// dry run, its confidence score with how each signal counted, and the owner's mark on it;
-/// for a taken message, the draft held for the owner, if any.
+/// for a taken message, the draft held for the owner, if any; and for a question that
+/// mentions the owner, the reaction the stand-in suggested or added, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
@@ -255,6 +257,8 @@ pub struct Item {
     pub mark: Option<Mark>,
     /// Whether a draft of the answer waits for the owner.
     pub draft_held: bool,
+    /// The reaction the stand-in suggested or added (see [`super::reactions`]).
+    pub reaction: Option<Reaction>,
 }
 
 impl Item {
@@ -273,6 +277,7 @@ impl Item {
             confidence: entry.confidence.clone(),
             mark: entry.mark,
             draft_held: entry.draft.as_ref().is_some_and(Draft::held),
+            reaction: entry.reaction.clone(),
         }
     }
 
@@ -309,6 +314,12 @@ impl Item {
         if let Some(mark) = self.mark {
             text.push_str(&format!("    marked: {}\n", mark.name()));
         }
+        if let Some(reaction) = &self.reaction {
+            text.push_str(&format!(
+                "    reaction: {}\n",
+                notice::clean(&reaction.describe())
+            ));
+        }
         if self.dry_run {
             text.push_str("    not posted: a dry run, as Teams replies are off\n");
         }
@@ -316,7 +327,7 @@ impl Item {
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "at": ms(self.at),
             "asker": self.asker,
@@ -327,7 +338,12 @@ impl Item {
             "confidence": self.confidence,
             "mark": self.mark,
             "draft_held": self.draft_held,
-        })
+        });
+        if let Some(reaction) = &self.reaction {
+            value["reaction"] = json!(reaction);
+            value["reaction_shown"] = json!(reaction.describe());
+        }
+        value
     }
 }
 
@@ -358,6 +374,9 @@ pub struct Digest {
     pub not_running_since: Option<i64>,
     /// When the stand-in's daily Work IQ budget was spent, once a day it was.
     pub budget_spent: Vec<i64>,
+    /// The questions that mention the owner with a reaction the stand-in suggested or added,
+    /// oldest first.
+    pub reactions: Vec<Item>,
 }
 
 impl Digest {
@@ -384,10 +403,14 @@ impl Digest {
             not_running: Vec::new(),
             not_running_since: None,
             budget_spent: Vec::new(),
+            reactions: Vec::new(),
         };
         for entry in &entries {
             let at = secs(entry.at);
             if (from..=to).contains(&at) {
+                if entry.reaction.is_some() {
+                    digest.reactions.push(Item::of(entry));
+                }
                 match entry.decision {
                     Decision::Answer => {
                         digest.counts.answered += 1;
@@ -493,6 +516,12 @@ impl Digest {
                 ));
             }
         }
+        if !self.reactions.is_empty() {
+            text.push_str("\nreactions to questions that mention you (suggested or added):\n");
+            for item in &self.reactions {
+                text.push_str(&item.describe(tz));
+            }
+        }
         if !self.not_running.is_empty() || self.not_running_since.is_some() {
             text.push_str(
                 "\nthe agent wasn't running when polls were due (its machine off or asleep), so \
@@ -592,7 +621,7 @@ impl Digest {
         if self.counts.clarified > 0 {
             counts["clarified"] = json!(self.counts.clarified);
         }
-        json!({
+        let mut value = json!({
             "from": ms(self.from),
             "to": ms(self.to),
             "counts": counts,
@@ -602,7 +631,11 @@ impl Digest {
             "not_running": gaps,
             "not_running_since": self.not_running_since.map(ms),
             "budget_spent": self.budget_spent.iter().copied().map(ms).collect::<Vec<_>>(),
-        })
+        });
+        if !self.reactions.is_empty() {
+            value["reactions"] = json!(items(&self.reactions));
+        }
+        value
     }
 }
 
@@ -1337,7 +1370,7 @@ mod tests {
                 answer: answer.then(|| "On Dec 18.".to_owned()),
                 sources: if answer { sources } else { Vec::new() },
                 reply: (decision != Decision::Skip)
-                    .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned())),
+                    .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned(), None)),
                 off_subject: None,
                 ask_for_rest: None,
                 model: None,
@@ -1347,6 +1380,7 @@ mod tests {
                 confidence: None,
                 thresholds: None,
                 draft: None,
+                writing: None,
             };
             log::record(&self.profile, &question, None, &judged).unwrap()
         }

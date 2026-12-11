@@ -94,7 +94,7 @@ use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
 
-pub(super) use addressed::Listener;
+pub(super) use addressed::{Listener, is_question};
 pub(super) use deciding::post_owner_answer;
 pub use deciding::{Decide, Decider, NotPosted, Poster, post_reply};
 pub use watcher::Watcher;
@@ -638,7 +638,7 @@ pub fn spawn(profile: &Profile, log: Log, decide: Arc<dyn Decide>) {
 mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
     use chrono::FixedOffset;
     use serde_json::json;
@@ -939,11 +939,39 @@ mod tests {
     /// about lunch, which no topic covers, to none, and asks what "it" means of one that asks
     /// whether it is fixed, when routing may ask; answers from that topic, with a source and
     /// the excerpt it cites, and finds each answer grounded, counting the times it is asked
-    /// and keeping each prompt.
+    /// and keeping each prompt. It writes the stand-in's replies only once `writes` is set
+    /// (see [`written`]), and then passes each in the reply check; until then, the writing
+    /// step fails, and the template replies go.
     #[derive(Default)]
     struct Model {
         asked: AtomicUsize,
         prompts: Mutex<Vec<String>>,
+        writes: AtomicBool,
+    }
+
+    /// What Alice's model writes from the facts in the writing step's `prompt`: a greeting
+    /// by the first name it gives, the answer, what to say about the question or the
+    /// clarifying question in a paragraph, a date in bold, and the closing line it gives.
+    fn written(prompt: &str) -> Value {
+        let fact = |name: &str| {
+            prompt
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        let first = prompt
+            .split_once("greet the asker by their first name, ")
+            .and_then(|(_, rest)| rest.split_once(','))
+            .map_or("there", |(first, _)| first);
+        let said = fact("The answer: ")
+            .or_else(|| fact("What to say about the question: "))
+            .or_else(|| fact("The clarifying question: "))
+            .unwrap_or_default();
+        json!({
+            "greeting": format!("Hi {first},"),
+            "body": format!("<p>{}</p>", said.replace("4 June", "<b>4 June</b>")),
+            "closing": fact("The closing line: ").unwrap_or_default(),
+        })
     }
 
     /// The question in a prompt of the stand-in's model: the text of its envelope.
@@ -975,6 +1003,18 @@ mod tests {
                 }
             } else if task.prompt.contains("You check an answer") {
                 json!({ "claims": [{ "claim": "it ships on 4 June", "in_excerpts": true, "on_subject": true }] })
+            } else if task.prompt.contains("You write the reply") {
+                if !self.writes.load(Ordering::SeqCst) {
+                    anyhow::bail!("Alice's model writes no replies");
+                }
+                written(&task.prompt)
+            } else if task.prompt.contains("You check a reply") {
+                json!({
+                    "claims": [{ "claim": "it ships on 4 June", "in_facts": true, "on_subject": true }],
+                    "left_out": [],
+                    "as_owner": false,
+                    "why": "The reply says only what the facts do.",
+                })
             } else {
                 json!({
                     "answer": "The payments release ships on 4 June.",
@@ -1272,6 +1312,11 @@ mod tests {
         /// How many times the model was asked.
         pub(super) fn asked(&self) -> usize {
             self.model.asked.load(Ordering::SeqCst)
+        }
+
+        /// Alice's model writes the stand-in's replies from here on (see [`written`]).
+        pub(super) fn writes_replies(&self) {
+            self.model.writes.store(true, Ordering::SeqCst);
         }
 
         /// The prompts the model got since the last call, in order.

@@ -86,12 +86,15 @@ mod missing;
 pub mod peers;
 pub mod places;
 pub mod polls;
+pub mod reactions;
 mod responding;
 mod settings;
 pub mod sources;
 pub mod status;
+pub mod teams_html;
 mod text;
 mod topics;
+pub mod writing;
 
 pub use audience::{Outside, Outsiders};
 pub use conversations::{MAX_AWAY_MESSAGE_CHARS, Told, UNTIL_UNKNOWN};
@@ -102,6 +105,7 @@ pub use judging::{
     parse_asker, stand_in_label,
 };
 pub use missing::{Link, Missing, NewTopic};
+pub use reactions::{Emoji, Reactions};
 use responding::indented;
 pub use responding::{
     AgentRelease, Answerer, Asking, INSTRUCTIONS, MODEL_TIMEOUT, TEMPLATE, Trial, agent_release,
@@ -112,6 +116,7 @@ pub use text::plain_text;
 use text::{WEB_URL, cut, escape_text, invisible, one_line, plain_text_with_links, web_url};
 pub use topics::{MAX_EXPERT_CHARS, NotAllowed, Topic, TopicMode, hosting_warning, parse_mcp};
 use topics::{add_topic_command, describe_topic, or_none};
+pub use writing::{MAX_STYLE_CHARS, Tone, ToneSet};
 
 /// The configuration's file in the profile's folder.
 pub const FILE: &str = "standin.json";
@@ -275,6 +280,11 @@ pub struct StandIn {
     /// [`StandIn::shows_confidence_label`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_label: Option<bool>,
+    /// When the tenant's Work IQ refused a reaction (HTTP 403), in seconds since the Unix
+    /// epoch: until the owner sets a place to react again, the stand-in only suggests
+    /// reactions where a place reacts automatically (see [`reactions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions_refused: Option<i64>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -934,6 +944,7 @@ impl StandIn {
             ("digest", digest::describe_setting(self, profile)),
             ("label", self.label(profile).describe()),
             ("confidence", self.describe_confidence()),
+            ("reactions", self.describe_reactions(name)),
             (
                 "away line",
                 self.describe_away_message(&owner_name(profile)),
@@ -1105,6 +1116,36 @@ impl StandIn {
             changed.fresh_days = fresh_days.or(changed.fresh_days);
         }
         changed.check_confidence().map_err(|(_, e)| e)?;
+        *topic = changed;
+        Ok(topic)
+    }
+
+    /// Sets the tone of the replies from the topic called `name` (whatever its case) and its
+    /// style note, keeping the rest of the topic: `tone` when given (`Some(None)` goes back to
+    /// none: the place's, or professional), `style` when given (empty for none). Refused,
+    /// changing nothing, for a topic the stand-in doesn't have, and a style note of more than
+    /// one line or longer than [`MAX_STYLE_CHARS`] characters. Returns the topic as changed.
+    pub fn set_topic_tone(
+        &mut self,
+        name: &str,
+        tone: Option<Option<Tone>>,
+        style: Option<&str>,
+    ) -> Result<&Topic> {
+        let name = name.trim();
+        let topic = self
+            .topics
+            .iter_mut()
+            .find(|topic| topic.name.eq_ignore_ascii_case(name))
+            .with_context(|| {
+                format!("the stand-in has no topic '{name}' (see proofkin standin topic list)")
+            })?;
+        let tone = tone.unwrap_or(topic.tone);
+        let style = match style {
+            Some(style) => style.to_owned(),
+            None => topic.style.clone().unwrap_or_default(),
+        };
+        let changed = topic.clone().with_tone(tone, &style);
+        changed.check_style()?;
         *topic = changed;
         Ok(topic)
     }

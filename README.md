@@ -1122,7 +1122,14 @@ Microsoft Teams while you're away, from knowledge topics you choose, always labe
 acting for you, or tells people their question is saved for you. When you're back, a digest
 shows what it answered and what's waiting. It runs on your own agent, with your own Microsoft
 365 sign-in. See [docs/stand-in.md](docs/stand-in.md), tracked in
-[#824](https://github.com/mcbelton/proofkin/issues/824).
+[#824](https://github.com/mcbelton/proofkin/issues/824). A last model step writes each reply
+the asker sees from the checked answer and the facts it may state only, in the tone you set
+for a topic or a place (professional, friendly or brief, with a style note), structured and
+posted as Teams HTML through an allowlist sanitizer; a reply check refuses any claim, link,
+mention or subject beyond those facts, and the template reply goes instead. To a question that
+mentions you, it can suggest or add a reaction (👀 👍 ✅ 🙏 🎉, never a negative one), as each
+place says: see
+[Replies written for the asker, and reactions](docs/stand-in.md#replies-written-for-the-asker-and-reactions).
 
 ## Internet P2P
 

@@ -1,7 +1,10 @@
 //! Deciding on the questions the watcher finds, and posting the stand-in's replies: in
-//! the question's chat, quoting it, or in its thread in a watched channel.
+//! the question's chat, quoting it, or in its thread in a watched channel, written for Teams
+//! when the writing step wrote them; and adding the reaction a question that mentions the
+//! owner gets where its place reacts automatically.
 
 use super::*;
+use crate::standin::reactions::{self, Emoji, Reacted, Reaction, Reactions};
 
 /// What posts the stand-in's replies: the watcher's Work IQ connection, which records its
 /// calls on the stand-in's own budget, and its clock.
@@ -61,10 +64,13 @@ impl Decider {
     /// Decides on `asked`, unless the stand-in's log has it already, and logs it. The asker's
     /// answer to the stand-in's clarifying question there is judged as a new question (see
     /// [`Question::clarifies`]); a message heard only as that answer when none awaits it any
-    /// more isn't a question, and nothing is logged. While Teams replies are on, its reply is
-    /// logged first, so it counts toward the limits, then posted once with `poster` (see
-    /// [`post_reply`]), never retried, and the result logged: a reply that wasn't posted waits
-    /// in the queue. With replies off, it is logged as a dry run.
+    /// more isn't a question, and nothing is logged. The writing step then writes its reply,
+    /// from its facts only, falling back to the template reply (see [`StandIn::write`]).
+    /// While Teams replies are on, its reply is logged first, so it counts toward the limits,
+    /// then posted once with `poster` (see [`post_reply`]), as Teams HTML when the writing
+    /// step wrote it, never retried, and the result logged: a reply that wasn't posted waits
+    /// in the queue. With replies off, it is logged as a dry run. Last, for a question that
+    /// mentions the owner, the reaction its place asks for (see [`Decider::react`]).
     async fn one(
         &self,
         profile: &Profile,
@@ -108,12 +114,12 @@ impl Decider {
                 confidence: None,
                 thresholds: None,
                 draft: None,
+                writing: None,
             }
         } else {
             let standin = StandIn::load(&profile.standin_path())?;
             let posted = log::replies(profile)?;
             let running = self.running.as_deref();
-            let bridge = self.bridge.clone();
             // Where the owner set it to answer always, it answers while they aren't away too,
             // by the same rules, with replies that don't say they are out.
             let present = !absence.away && listening_of(&standin, asked).always();
@@ -125,10 +131,17 @@ impl Decider {
             let place = place_of(&standin, asked);
             let judged = standin
                 .decide_in(
-                    profile, owner, &question, &posted, &answering, &place, running, bridge,
+                    profile,
+                    owner,
+                    &question,
+                    &posted,
+                    &answering,
+                    &place,
+                    running,
+                    self.bridge.clone(),
                 )
                 .await;
-            if present {
+            let judged = if present {
                 standin.present(owner, judged)
             } else {
                 // The away line once in each conversation an absence: in the chat, or in the
@@ -136,18 +149,37 @@ impl Decider {
                 let now = poster.clock.now().timestamp();
                 let told = conversations::told(profile, standin.away, &asked.chat, thread, now)?;
                 standin.in_conversation(owner, judged, &answering, told)
-            }
+            };
+            // The last model step writes the reply the asker gets, from its facts only.
+            standin
+                .write_with_model(
+                    profile,
+                    owner,
+                    &question,
+                    judged,
+                    &place,
+                    running,
+                    self.bridge.clone(),
+                )
+                .await
         };
         // The settings as they are now, after the model: the owner may have changed them.
         let standin = StandIn::load(&profile.standin_path())?;
         let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
             let entry = log::record_dry_run(profile, &question, thread, &judged)?;
+            let entry = self
+                .react(profile, &standin, asked, &judged, entry, poster)
+                .await?;
             (self.log)(&decided(&entry, asked));
             return Ok(());
         };
         let entry = log::record(profile, &question, thread, &judged)?;
         let now = poster.clock.now().timestamp();
         let at = u64::try_from(now).unwrap_or_default();
+        let html = judged
+            .writing
+            .as_ref()
+            .and_then(|writing| writing.html.as_deref());
         let posting = match held(
             profile,
             &standin,
@@ -160,7 +192,7 @@ impl Decider {
                 at,
                 error: format!("not posted: {why}"),
             },
-            None => match post_reply(poster.client, asked, reply).await {
+            None => match post_reply(poster.client, asked, reply, html).await {
                 Ok(id) => Posting::Posted { at, id },
                 Err(not_posted) => {
                     if not_posted.refused() {
@@ -174,8 +206,109 @@ impl Decider {
             },
         };
         let entry = log::record_posting(profile, &entry.id, posting)?;
+        let entry = self
+            .react(profile, &standin, asked, &judged, entry, poster)
+            .await?;
         (self.log)(&decided(&entry, asked));
         Ok(())
+    }
+
+    /// The reaction to `asked`, a question that mentions the owner, logged as `entry` with its
+    /// reply's posting and decided `judged`, where `standin`, as it is now, says its place
+    /// suggests or adds reactions: one that fits (see [`reactions::pick`]), suggested to the
+    /// owner, or added to the message through Work IQ with `poster` once the reply was
+    /// posted. A reaction Work IQ refuses (HTTP 403) turns into a suggestion, and the stand-in
+    /// only suggests from then on, saying so once (see [`Decider::reactions_refused`]); one
+    /// that fails otherwise is a suggestion too, and isn't retried. Returns the entry with the
+    /// reaction, or as it is without one.
+    async fn react(
+        &self,
+        profile: &Profile,
+        standin: &StandIn,
+        asked: &Asked,
+        judged: &Judgment,
+        entry: Entry,
+        poster: &Poster<'_>,
+    ) -> Result<Entry> {
+        let set = place_of(standin, asked).reactions;
+        if !asked.mentioned || set == Reactions::Off {
+            return Ok(entry);
+        }
+        let Some((emoji, why)) = reactions::pick(&asked.text, judged.decision) else {
+            return Ok(entry);
+        };
+        let reacted = match (standin.reactions_now(set), standin.reactions_refused) {
+            (Reactions::Off, _) => return Ok(entry),
+            (Reactions::Suggest, Some(refused)) if set == Reactions::React => Reacted::NotAdded {
+                why: format!(
+                    "Work IQ refused a reaction {}, so the stand-in only suggests them until \
+                     you set a place to react again",
+                    log::time(u64::try_from(refused).unwrap_or_default())
+                ),
+            },
+            (Reactions::Suggest, _) => Reacted::Suggested,
+            (Reactions::React, _) => match &entry.posting {
+                Some(Posting::Posted { .. }) => {
+                    let now = poster.clock.now().timestamp();
+                    match post_reaction(poster.client, asked, emoji).await {
+                        Ok(()) => Reacted::Added {
+                            at: u64::try_from(now).unwrap_or_default(),
+                        },
+                        Err(not_posted) if not_posted.refused() => {
+                            self.reactions_refused(profile, now);
+                            Reacted::NotAdded {
+                                why: format!(
+                                    "Work IQ refused it ({}), so the stand-in only suggests \
+                                     reactions until you set a place to react again",
+                                    not_posted.failure.describe()
+                                ),
+                            }
+                        }
+                        Err(not_posted) => Reacted::NotAdded {
+                            why: not_posted.describe(),
+                        },
+                    }
+                }
+                Some(Posting::Failed { .. }) => Reacted::NotAdded {
+                    why: "its reply wasn't posted".to_owned(),
+                },
+                Some(Posting::DryRun) | None => Reacted::NotAdded {
+                    why: "Teams replies are off: a dry run adds no reaction".to_owned(),
+                },
+            },
+        };
+        let reaction = Reaction {
+            emoji,
+            why,
+            reacted,
+            dismissed: None,
+        };
+        log::record_reaction(profile, &entry.id, reaction)
+    }
+
+    /// Notes, at `now`, that the tenant's Work IQ refused a reaction (HTTP 403), so the
+    /// stand-in only suggests reactions from then on, and says so once, with what the admin
+    /// must allow and how to try again.
+    fn reactions_refused(&self, profile: &Profile, now: i64) {
+        let noted = StandIn::update(&profile.standin_path(), |standin| {
+            standin.reactions_refused = Some(now);
+            Ok(())
+        });
+        let line = match noted {
+            Ok(_) => format!(
+                "stand-in: the tenant's Work IQ refused a reaction (HTTP 403), so where a place \
+                 reacts automatically, the stand-in only suggests reactions, in Waiting for you \
+                 and the log. Your admin must allow Work IQ's do_action for setReaction; then \
+                 set a place to react again: proofkin standin place set <place> --reactions \
+                 react --profile {}",
+                profile.name
+            ),
+            Err(e) => format!(
+                "stand-in: the tenant's Work IQ refused a reaction (HTTP 403), and noting it \
+                 failed: {e:#}"
+            ),
+        };
+        (self.log)(&line);
     }
 
     /// Turns Teams replies off, noting when, after the tenant's Work IQ refused a reply at
@@ -314,19 +447,30 @@ impl NotPosted {
 /// `/chats/{chatId}/messages/replyWithQuote`; in a watched channel, in the question's thread,
 /// with `create_entity` `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`
 /// (see [`channels::reply_in_thread`]). The only code that posts the stand-in's replies in
-/// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), in plain
-/// text, where the question was asked. It is sent once and never retried. Returns the posted
-/// message's ID; Work IQ's answer is never kept otherwise.
+/// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), where the
+/// question was asked: as Teams HTML, `html`, when the writing step wrote it and the
+/// sanitizer let it through (see [`StandIn::write`]), else in plain text. It is sent once and
+/// never retried. Returns the posted message's ID; Work IQ's answer is never kept otherwise.
 pub async fn post_reply(
     client: Option<&Client>,
     asked: &Asked,
     reply: &Reply,
+    html: Option<&str>,
 ) -> Result<String, NotPosted> {
     let context = CallContext::local(Purpose::StandIn);
-    let Some(thread) = &asked.thread else {
-        return post_quoting(client, &context, &asked.chat, &asked.id, reply.text()).await;
+    let body = match html {
+        Some(html) => json!({ "contentType": "html", "content": html }),
+        None => plain(reply.text()),
     };
-    post_in_thread(client, &context, &asked.chat, thread, reply.text()).await
+    let Some(thread) = &asked.thread else {
+        return post_quoting(client, &context, &asked.chat, &asked.id, body).await;
+    };
+    post_in_thread(client, &context, &asked.chat, thread, body).await
+}
+
+/// A message's body of plain text `text`, as Teams gets it.
+fn plain(text: &str) -> Value {
+    json!({ "contentType": "text", "content": text })
 }
 
 /// Posts the owner's own answer `text` where `to` says, as [`post_reply`] posts a reply: in a
@@ -341,14 +485,32 @@ pub(in crate::standin) async fn post_owner_answer(
 ) -> Result<String, NotPosted> {
     let context = CallContext::command();
     match to {
-        SendTo::Chat { chat, message } => post_quoting(client, &context, chat, message, text).await,
+        SendTo::Chat { chat, message } => {
+            post_quoting(client, &context, chat, message, plain(text)).await
+        }
         SendTo::Thread { channel, thread } => {
-            post_in_thread(client, &context, channel, thread, text).await
+            post_in_thread(client, &context, channel, thread, plain(text)).await
         }
     }
 }
 
-/// Posts `text` in `thread` of the channel `channel`, with Work IQ's `create_entity`
+/// Adds `emoji` to the message of the question `asked`, through `client`, on the stand-in's
+/// own budget, with Graph's `setReaction` through Work IQ's `do_action` (see
+/// [`reactions::set_reaction`]): in its chat, or in its channel's thread. It is sent once and
+/// never retried.
+pub(super) async fn post_reaction(
+    client: Option<&Client>,
+    asked: &Asked,
+    emoji: Emoji,
+) -> Result<(), NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let context = CallContext::local(Purpose::StandIn);
+    let change = reactions::set_reaction(&asked.chat, asked.thread.as_ref(), &asked.id, emoji)
+        .ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, &context, &change).await.map(|_| ())
+}
+
+/// Posts `body` in `thread` of the channel `channel`, with Work IQ's `create_entity`
 /// `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies` through `client`, in
 /// `context` (see [`channels::reply_in_thread`]). It is sent once and never retried. Returns
 /// the posted message's ID.
@@ -357,15 +519,15 @@ async fn post_in_thread(
     context: &CallContext,
     channel: &str,
     thread: &Thread,
-    text: &str,
+    body: Value,
 ) -> Result<String, NotPosted> {
     let client = client.ok_or(NotPosted::of(Failure::Connect))?;
     let change =
-        channels::reply_in_thread(channel, thread, text).ok_or(NotPosted::of(Failure::Failed))?;
+        channels::reply_in_thread(channel, thread, body).ok_or(NotPosted::of(Failure::Failed))?;
     post_change(client, context, &change).await
 }
 
-/// Posts `text` in the chat `chat`, quoting its message `message`, with Work IQ's `do_action`
+/// Posts `body` in the chat `chat`, quoting its message `message`, with Work IQ's `do_action`
 /// `/chats/{chatId}/messages/replyWithQuote` through `client`, in `context`. It is sent once
 /// and never retried. Returns the posted message's ID.
 async fn post_quoting(
@@ -373,11 +535,11 @@ async fn post_quoting(
     context: &CallContext,
     chat: &str,
     message: &str,
-    text: &str,
+    body: Value,
 ) -> Result<String, NotPosted> {
     let client = client.ok_or(NotPosted::of(Failure::Connect))?;
     check_chat_id(chat).map_err(|_| NotPosted::of(Failure::Failed))?;
-    let change = reply_with_quote(chat, message, text);
+    let change = reply_with_quote(chat, message, body);
     post_change(client, context, &change).await
 }
 
@@ -416,15 +578,15 @@ async fn post_change(
     Ok(id.map_or_else(|| NO_ID.to_owned(), str::to_owned))
 }
 
-/// The `do_action` call that posts `text` in the chat `chat`, quoting its message `message`,
-/// in plain text.
-fn reply_with_quote(chat: &str, message: &str, text: &str) -> Change {
+/// The `do_action` call that posts `body` (its `contentType` and `content`) in the chat
+/// `chat`, quoting its message `message`.
+fn reply_with_quote(chat: &str, message: &str, body: Value) -> Change {
     Change {
         tool: changes::ACTION_TOOL.to_owned(),
         path: format!("/chats/{chat}/messages/replyWithQuote"),
         body: Some(json!({
             "messageIds": [message],
-            "replyMessage": { "body": { "contentType": "text", "content": text } },
+            "replyMessage": { "body": body },
         })),
         if_match: None,
     }
@@ -460,15 +622,23 @@ fn owner_in_teams(profile: &Profile, id: &str) -> Owner {
 
 /// What the agent logs about a decision logged as `entry` on the question `asked`: the kind of
 /// decision, its rule, whether it replied (posted, with the message's ID, failed and why, or a
-/// dry run), and the entry's ID, never the question, the reply, the asker or why.
+/// dry run), the reaction it added or suggested, if any, and the entry's ID, never the
+/// question, the reply, the asker or why.
 fn decided(entry: &Entry, asked: &Asked) -> String {
-    let reply = match &entry.posting {
+    let mut reply = match &entry.posting {
         Some(posting @ Posting::Failed { .. }) => {
             format!("{}; it waits in your queue", posting.describe())
         }
         Some(posting) => posting.describe(),
         None => "no reply".to_owned(),
     };
+    if let Some(reaction) = &entry.reaction {
+        let emoji = reaction.emoji.character();
+        match reaction.reacted {
+            Reacted::Added { .. } => reply.push_str(&format!("; reacted {emoji}")),
+            _ => reply.push_str(&format!("; suggests reacting {emoji}")),
+        }
+    }
     let place = match asked.thread {
         Some(_) => "a watched Teams channel",
         None => "a Teams chat",
@@ -492,7 +662,9 @@ mod tests {
         colleagues, iso, list, megan, message, ms, ok, refused, user, utc,
     };
     use super::*;
+    use crate::standin::Tone;
     use crate::standin::answers::{self, Answer};
+    use crate::standin::listening::ListenedChat;
     use crate::workiq::audit::Audit;
     use crate::workiq::changes::ACTION_TOOL as ACTION;
     use crate::workiq::client::FixedToken;
@@ -541,7 +713,9 @@ mod tests {
                 ("meeting-2", Decision::Answer, 8, true),
             ]
         );
-        assert_eq!(alice.asked(), 9);
+        // The model routes, answers and checks each, then the writing step writes each reply:
+        // Alice's model writes none, so the template replies go.
+        assert_eq!(alice.asked(), 12);
         let read = &entries[0];
         assert_eq!((read.reason.as_str(), read.reply.as_ref()), (READ, None));
         let answered = &entries[1];
@@ -565,13 +739,14 @@ mod tests {
             "{shown}"
         );
 
-        // A guest from another tenant gets the take-a-message reply from the rules alone.
+        // A guest from another tenant gets the take-a-message reply from the rules alone: the
+        // model only writes it.
         guest_asks(&alice, "guest-1", "2026-12-15 09:03");
         alice.at("2026-12-15 09:04").await;
         let entries = alice.entries();
         let taken = ("guest-1", Decision::TakeMessage, 6, true);
         assert_eq!(decisions(&entries)[4], taken);
-        assert_eq!(alice.asked(), 9);
+        assert_eq!(alice.asked(), 13);
         let now = utc("2026-12-15 09:04") as u64;
         let queue = log::queue(&alice.profile, now).unwrap();
         let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
@@ -619,7 +794,8 @@ mod tests {
         *alice.recorder.fails_after.lock().unwrap() = Some(2);
         alice.at("2026-12-15 09:02").await;
         assert_eq!(question_ids(&alice.entries()), ["one-1", "one-2"]);
-        assert_eq!(alice.asked(), 3);
+        // Routing, the answer, its check and the writing step of its reply.
+        assert_eq!(alice.asked(), 4);
         assert_eq!(alice.decided().len(), 2);
         let since = ms("2026-12-15 09:00");
         assert_eq!(alice.kept(), Some(json!({ "since": since })));
@@ -637,7 +813,7 @@ mod tests {
         assert_eq!(alice.found().concat().len(), 4);
         let all = ["one-1", "one-2", "group-1", "meeting-2"];
         assert_eq!(question_ids(&alice.entries()), all);
-        assert_eq!(alice.asked(), 9);
+        assert_eq!(alice.asked(), 12);
         assert_eq!(alice.decided().len(), 2);
         assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
 
@@ -647,7 +823,7 @@ mod tests {
         alice.at("2026-12-15 09:08").await;
         assert!(alice.found().is_empty());
         assert_eq!(question_ids(&alice.entries()), all);
-        assert_eq!(alice.asked(), 9);
+        assert_eq!(alice.asked(), 12);
         assert!(alice.decided().is_empty());
     }
 
@@ -853,7 +1029,8 @@ mod tests {
                 decisions(&entries),
                 [("guest-1", Decision::TakeMessage, 6, false)]
             );
-            assert_eq!(alice.asked(), 0);
+            // The rules decided: the model only wrote the reply.
+            assert_eq!(alice.asked(), 1);
             let entry = &entries[0];
             let reply = entry.reply.as_deref().unwrap();
             assert!(reply.contains("out until Dec 16"), "{reply}");
@@ -1752,12 +1929,13 @@ mod tests {
     /// A question in a Teams chat comes with the messages before it there, and one in a reply
     /// in a watched channel with those before it in its thread, the thread's first message
     /// included, as the poll read them: they reach topic routing and the answer as untrusted
-    /// context, never the grounding check, and no message after the question does. Neither
-    /// the stand-in's log, nor the watcher's checkpoints and poll times, nor the agent's log,
-    /// nor any other file of the profile keeps them.
+    /// context, never the grounding check, the writing step or the reply check, and no message
+    /// after the question does. Neither the stand-in's log, nor the watcher's checkpoints and
+    /// poll times, nor the agent's log, nor any other file of the profile keeps them.
     #[tokio::test]
     async fn the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it() {
         let mut alice = Alice::new();
+        alice.writes_replies();
         watch(&alice);
         alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
         alice.at("2026-12-15 09:00").await;
@@ -1838,10 +2016,10 @@ mod tests {
         let prompts = alice.prompts();
         assert_eq!(
             prompts.len(),
-            6,
-            "routing, the answer and its check, for each"
+            10,
+            "routing, the answer, its check, the writing step and the reply check, for each"
         );
-        for (prompts, before) in [(&prompts[..3], &in_chat), (&prompts[3..], &in_thread)] {
+        for (prompts, before) in [(&prompts[..5], &in_chat), (&prompts[5..], &in_thread)] {
             let lines: Vec<String> = before
                 .iter()
                 .map(|said| format!("{}: {}", said.by, said.text))
@@ -1850,7 +2028,13 @@ mod tests {
             for prompt in &prompts[..2] {
                 assert!(prompt.contains(&thread), "{prompt}");
             }
-            assert!(!prompts[2].contains("THREAD-"), "{}", prompts[2]);
+            for prompt in &prompts[2..] {
+                assert!(!prompt.contains("THREAD-"), "{prompt}");
+            }
+            // The writing step and the reply check get neither the thread nor the question.
+            for prompt in &prompts[3..] {
+                assert!(!prompt.contains(QUESTION), "{prompt}");
+            }
         }
         assert!(!prompts.concat().contains("THREAD-AFTER"));
 
@@ -1894,7 +2078,11 @@ mod tests {
         let first = &entries[0];
         assert_eq!(first.decision, Decision::Clarify);
         assert_eq!(first.reply.as_deref(), Some(clarifying));
-        assert_eq!(alice.prompts().len(), 1, "topic routing only");
+        assert_eq!(
+            alice.prompts().len(),
+            2,
+            "topic routing, and the writing step of the clarifying question"
+        );
         let found = alice.found().concat();
         assert_eq!((found.len(), found[0].awaited), (1, false));
 
@@ -1933,7 +2121,11 @@ mod tests {
         );
         assert_eq!(second.reasons[1], anew);
         let prompts = alice.prompts();
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(
+            prompts.len(),
+            4,
+            "routing, the answer, its check and the writing step"
+        );
         let thread = format!("Adele Vance: Alice is it fixed?\nAlice Smith: {clarifying}");
         let thread = crate::boundary::wrap("thread", &thread);
         assert!(prompts[0].contains(&thread), "{}", prompts[0]);
@@ -1962,5 +2154,118 @@ mod tests {
         assert!(alice.found().is_empty());
         assert_eq!(alice.entries().len(), 2);
         assert_eq!(alice.posts().len(), 2);
+    }
+
+    /// Megan asks Alice, as `id` at `at`, in the group chat Release, a question that mentions
+    /// her.
+    fn megan_asks<Tz: TimeZone>(alice: &Alice<Tz>, id: &str, at: &str) {
+        alice.serve(CHATS, list(vec![chat(GROUP, "group", at, None)], None));
+        let text = format!(
+            "<p><at id=\"0\">Alice</at> {QUESTION} When does the payments release ship?</p>"
+        );
+        let asked = message(id, megan(), at, &text, &[OWNER]);
+        alice.serve(&messages(GROUP), list(vec![asked], None));
+    }
+
+    /// Where Alice's model writes the replies, each is posted as the Teams HTML it wrote, the
+    /// label first, and the log keeps it with the tone that applied: the chat's. In the chat
+    /// she set to react automatically, a question that mentions her also gets a reaction that
+    /// fits, ✅ for one answered, added to it through Work IQ's do_action once its reply is
+    /// posted. When Work IQ refuses a reaction, the stand-in says so once, and from then on
+    /// only suggests them, in Waiting for you and the log, saying why.
+    #[tokio::test]
+    async fn written_replies_post_as_teams_html_and_refused_reactions_fall_back_to_suggest() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.writes_replies();
+        alice.change(|standin| {
+            standin.chats.push(ListenedChat {
+                id: GROUP.to_owned(),
+                name: "Release".to_owned(),
+                tone: Some(Tone::Friendly),
+                reactions: Some(Reactions::React),
+                ..ListenedChat::default()
+            });
+            Ok(())
+        });
+        alice.at("2026-12-15 09:00").await;
+        megan_asks(&alice, "group-1", "2026-12-15 09:01");
+        alice.at("2026-12-15 09:02").await;
+
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2, "the reply, then the reaction");
+        let body = &posts[0]["jsonBody"]["replyMessage"]["body"];
+        assert_eq!(body["contentType"], "html");
+        let html = body["content"].as_str().unwrap();
+        let start = "<p><b>Alice Smith's stand-in (AI)</b></p><p>Hi Megan,</p><p>The payments \
+                     release ships on <b>4 June</b>.</p>";
+        assert!(html.starts_with(start), "{html}");
+        assert!(!html.contains(QUESTION), "{html}");
+        let url = format!("/chats/{GROUP}/messages/group-1/setReaction");
+        assert_eq!(posts[1]["actionUrl"], json!(url));
+        assert_eq!(posts[1]["jsonBody"], json!({ "reactionType": "✅" }));
+        let entry = &alice.entries()[0];
+        let writing = entry.writing.as_ref().unwrap();
+        assert_eq!(writing.html.as_deref(), Some(html));
+        assert_eq!(writing.tone.describe(), "friendly (the place's)");
+        let reaction = entry.reaction.as_ref().unwrap();
+        let added = Reacted::Added {
+            at: utc("2026-12-15 09:02") as u64,
+        };
+        assert_eq!(
+            (reaction.emoji, &reaction.reacted),
+            (Emoji::CheckMark, &added)
+        );
+        let decided = alice.decided();
+        assert!(
+            decided[0].contains("; reacted ✅ (log entry"),
+            "{decided:?}"
+        );
+
+        // Work IQ refuses the next reaction: the stand-in says so once, and suggests it.
+        megan_asks(&alice, "group-2", "2026-12-15 09:20");
+        let posted = json!({ "results": [{ "statusCode": 201, "data": { "id": "reply-3" } }] });
+        alice.answers_post(Ok(posted));
+        alice.answers_post(Err(refused(PRIVATE)));
+        alice.at("2026-12-15 09:21").await;
+        assert_eq!(alice.posts().len(), 4);
+        let entries = alice.entries();
+        assert!(matches!(entries[1].posting, Some(Posting::Posted { .. })));
+        let reaction = entries[1].reaction.as_ref().unwrap();
+        let Reacted::NotAdded { why } = &reaction.reacted else {
+            panic!("expected a suggestion, got {reaction:?}");
+        };
+        assert_eq!(
+            why,
+            "Work IQ refused it (a policy denies the call), so the stand-in only suggests \
+             reactions until you set a place to react again"
+        );
+        let decided = alice.decided();
+        assert!(
+            decided[0].starts_with("stand-in: the tenant's Work IQ refused a reaction (HTTP 403)"),
+            "{decided:?}"
+        );
+        assert!(decided[1].contains("; suggests reacting ✅"), "{decided:?}");
+        assert!(decided.iter().all(|line| !line.contains(PRIVATE)));
+        let standin = StandIn::load(&alice.profile.standin_path()).unwrap();
+        assert_eq!(standin.reactions_refused, Some(utc("2026-12-15 09:21")));
+
+        // From then on, it only suggests: the reply is posted, and no reaction is tried.
+        megan_asks(&alice, "group-3", "2026-12-15 09:40");
+        alice.at("2026-12-15 09:41").await;
+        assert_eq!(alice.posts().len(), 5);
+        let entries = alice.entries();
+        let reaction = entries[2].reaction.as_ref().unwrap();
+        let Reacted::NotAdded { why } = &reaction.reacted else {
+            panic!("expected a suggestion, got {reaction:?}");
+        };
+        assert!(
+            why.starts_with("Work IQ refused a reaction 2026-12-15 09:21 UTC"),
+            "{why}"
+        );
+        assert_eq!(alice.decided().len(), 1, "it says so once");
+        let now = utc("2026-12-15 09:42") as u64;
+        let waiting = log::suggested(&alice.profile, now, standin.retention_secs()).unwrap();
+        assert_eq!(question_ids(&waiting), ["group-2", "group-3"]);
     }
 }

@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -16,7 +16,7 @@ const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
-  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources"];
+  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -537,11 +537,14 @@ async function tryCases() {
     ...tryScoreParts(trial),
     ["h4", "What the asker sees"], ["p", `${who} asked: ${trial.question}`],
     ["p", trial.reply ? clean(trial.reply) : "Nothing: the asker gets no reply."],
+    // What the writing step did with the reply: this model writes none, so the template goes.
+    ...(trial.reply && trial.writing?.shown ? [["p", clean(`Written: ${trial.writing.shown}.`)]] : []),
     note,
   ];
   assert.equal(asked.topic, "payments-release");
   assert.deepEqual(asked.sources, [{ title: "Payments release plan", section: "Dates" }]);
   assert.ok(asked.confidence && asked.thresholds, "an answer has a score");
+  assert.ok(asked.writing.template.startsWith("the writing step: "), JSON.stringify(asked.writing));
   assert.deepEqual(parts(), expected(asked, "Adele Vance <adele@contoso.com>", "Answers"));
   assert.ok(parts().some(([, t]) => t === "Post at 80 (the default), draft at 50 (the default)."), "the defaults applied");
   assert.ok(parts().some(([, t]) => t === "Topic: payments-release"));
@@ -1319,14 +1322,14 @@ async function listeningCases() {
 
   // Saved: each setting whole, the channel `channel add` set among the channels as the API gave
   // it, and what each place answers from there: its pick of topics, or none of its own (null),
-  // its Off-subject choice, or none (null: the default for its mode), its brief, and its
-  // thresholds, none of its own (null) here.
+  // its Off-subject choice, or none (null: the default for its mode), its brief, its
+  // thresholds, tone and reactions, none of its own (null) here, and no style note.
   await type("#standin-mention-names", "Belton, BA");
   sent = requests.length;
   await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
   assert.deepEqual(requests[sent], { method: "PUT", path: listeningPath });
   const longest = "é".repeat(1000);
-  const none = { post_at: null, draft_at: null };
+  const none = { post_at: null, draft_at: null, tone: null, style: "", reactions: null };
   assert.deepEqual(bodies[sent], {
     unlisted_chats: "one-on-one",
     mention_names: ["Belton", "BA"],
@@ -2623,6 +2626,7 @@ async function accessibilityCases() {
       ["What it answers from", ["#standin-topic-knowledge", "#standin-topic-skills", "#standin-topic-mcp"]],
       ["Its sources", ["#standin-sources-new", "#standin-source-list", "#standin-source-add"]],
       ["How it answers", ["#standin-topic-mode", "#standin-topic-expert"]],
+      ["How its replies read", ["#standin-topic-tone", "#standin-topic-style"]],
       ["Confidence", ["#standin-topic-post-at", "#standin-topic-draft-at", "#standin-topic-fresh-days"]],
     ],
     "#standin-panel-listening": [
@@ -2753,12 +2757,165 @@ async function accessibilityCases() {
   assert.equal(document.activeElement, $("#standin-try-open"));
 }
 
+// ---------- tone, reactions and the written reply (#2038) ----------
+// tests/ui.rs gives the stand-in the topics payments-release and onboarding, lists the group
+// chat Design review, and seeds two reactions the stand-in suggested for questions that mention
+// Alice: f6f6f6f6, 🎉 to Megan's congratulations, and a7a7a7a7, ✅ to Adele's question, not added
+// as Work IQ refused it. Its model writes the replies.
+async function writingCases() {
+  const { audit, inOrder } = auditing();
+  const pay = "/api/standin/topics/payments-release";
+  const listeningPath = "/api/standin/listening";
+  const topicOf = async () => (await saved()).topics.find((t) => t.name === "payments-release");
+  const tones = [
+    ["professional", "Professional: courteous and businesslike"],
+    ["friendly", "Friendly: warm and approachable, still professional"],
+    ["brief", "Brief: as short as it can be"],
+  ];
+
+  // Waiting for you: each reaction suggested, oldest first, with what it means and why it
+  // fits, or why it wasn't added; the log says it too.
+  await S.loadStandin();
+  const suggested = (await raw("GET", "/api/standin/queue")).body.reactions;
+  assert.deepEqual(suggested.map((entry) => entry.id), ["f6f6f6f6", "a7a7a7a7"]);
+  assert.ok(!$("#standin-reactions-h").hidden && !$("#standin-reactions").hidden);
+  assert.equal(textOf("#standin-reactions-h"), "Suggested reactions");
+  const item = (id) => $(`#standin-reactions li[data-id="${id}"]`);
+  const f6 = suggested[0];
+  assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.where} ${f6.question} `
+    + "Suggested reaction: 🎉 (congratulations): the message congratulates you or shares good news. Dismiss");
+  const a7 = words(item("a7a7a7a7"));
+  assert.ok(a7.includes("Suggested reaction: ✅ (answered or done): the stand-in answered it. Not added: Work IQ refused it "
+    + "(a policy denies the call), so the stand-in only suggests reactions until you set a place to react again."), a7);
+  const dismiss = item("f6f6f6f6").querySelector(".standin-reaction-dismiss");
+  assert.equal(dismiss.getAttribute("type"), "button");
+  assert.equal(dismiss.getAttribute("aria-label"), `Dismiss the reaction suggested for Megan Bowen's question, asked ${stamp(f6.at_ms)}`);
+  const logged = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  assert.ok(logged.includes("Reaction: 🎉 (congratulations), suggested to you; it fits as the message congratulates you or shares good news."), logged);
+  audit(card);
+
+  // Dismiss takes one off, the log keeping it, and focus goes to the next; the last, to the queue.
+  let sent = requests.length;
+  const done = fire(dismiss, "click");
+  assert.equal(dismiss.textContent, "Dismissing…");
+  assert.ok(dismiss.disabled, "Dismiss is disabled while it sends");
+  await done;
+  assert.deepEqual(requests[sent], { method: "POST", path: "/api/standin/log/f6f6f6f6/reaction/dismiss" });
+  assert.deepEqual($("#standin-reactions").children.map((li) => li.dataset.id), ["a7a7a7a7"]);
+  assert.equal(document.activeElement, item("a7a7a7a7").querySelector(".standin-reaction-dismiss"));
+  assert.equal(lastToast(), "Dismissed the reaction suggested for Megan Bowen's question");
+  const kept = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  assert.ok(kept.includes("you dismissed it"), kept);
+  await fire(item("a7a7a7a7").querySelector(".standin-reaction-dismiss"), "click");
+  assert.ok($("#standin-reactions").hidden && $("#standin-reactions-h").hidden, "nothing more waits");
+  assert.equal(document.activeElement, $("#standin-queue"));
+  const again = await raw("POST", "/api/standin/log/a7a7a7a7/reaction/dismiss");
+  assert.equal(again.status, 400, "a dismissed suggestion waits no more");
+
+  // Topics: a topic's tone, the default or one of three, and its style note.
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+  assert.equal(words(document.querySelector('label[for="standin-topic-tone"]')), "Tone");
+  assert.equal(words(document.querySelector('label[for="standin-topic-style"]')), "Style note (optional)");
+  assert.deepEqual(optionsOf("#standin-topic-tone"), [["", "Default"], ...tones]);
+  audit(dialog);
+  inOrder(dialog, "#standin-topic-expert", "#standin-topic-tone", "#standin-topic-style", "#standin-topic-post-at",
+    "#standin-topic-cancel", "#standin-topic-submit");
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.equal($("#standin-topic-tone").value, "");
+  await pickFrom("#standin-topic-tone", "friendly");
+  // A note over 300 characters is refused next to it, in the server's words, saving nothing.
+  const long = "x".repeat(301);
+  await type("#standin-topic-style", long);
+  const base = { about: "The payments release", knowledge: ["payments-release"], skills: [], mcp: {}, mode: "answer", expert: "" };
+  const why = await refusal("PUT", pay, { ...base, tone: "friendly", style: long }, "style");
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  shownAt("standin-topic-style", why);
+  assert.equal((await topicOf()).tone, null, "a refused change saves nothing");
+  await type("#standin-topic-style", "Use dates, not weekdays");
+  sent = requests.length;
+  await submit("#standin-topic-form");
+  assert.deepEqual([bodies[sent].tone, bodies[sent].style], ["friendly", "Use dates, not weekdays"]);
+  const topic = await topicOf();
+  assert.deepEqual([topic.tone, topic.style], ["friendly", "Use dates, not weekdays"]);
+  assert.ok(textOf("#standin-topic-list").includes("Tone friendly; style note: \"Use dates, not weekdays\""), textOf("#standin-topic-list"));
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.deepEqual([$("#standin-topic-tone").value, $("#standin-topic-style").value], ["friendly", "Use dates, not weekdays"]);
+  await fire($("#standin-topic-cancel"), "click");
+
+  // Where it listens: a chat's tone, style note and reactions, none of its own until picked.
+  if (!dialog.open) await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-listening"), "click");
+  const id = "standin-chats-0";
+  for (const [key, label] of [["tone", "Tone of replies"], ["style", "Style note (optional)"], ["reactions", "Reactions"]]) {
+    assert.equal(words(document.querySelector(`label[for="${id}-${key}"]`)), label);
+  }
+  assert.deepEqual(optionsOf(`#${id}-tone`), [["", "Default"], ...tones]);
+  assert.deepEqual(optionsOf(`#${id}-reactions`), [["off", "Off (default)"], ["suggest", "Suggest one to you"], ["react", "React automatically"]]);
+  assert.deepEqual([$(`#${id}-tone`).value, $(`#${id}-style`).value, $(`#${id}-reactions`).value], ["", "", "off"]);
+  assert.ok(textOf(`#${id}-reactions-hint`).includes("Only 👀 👍 ✅ 🙏 🎉, never a negative one."), textOf(`#${id}-reactions-hint`));
+  audit(dialog);
+  inOrder(dialog, `#${id}-draft-at`, `#${id}-tone`, `#${id}-style`, `#${id}-reactions`, "#standin-listening-submit");
+  await pickFrom(`#${id}-tone`, "brief");
+  await pickFrom(`#${id}-reactions`, "suggest");
+  // A note of two lines is refused next to it, in the server's words.
+  await type(`#${id}-style`, "Use first names\nand dates");
+  const twoLines = await refusal("PUT", listeningPath,
+    { chats: [{ id: "19:design@thread.v2", name: "Design review", kind: "group", style: "Use first names\nand dates" }] }, "chats[0].style");
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  shownAt(`${id}-style`, twoLines);
+  await type(`#${id}-style`, "Use first names");
+  sent = requests.length;
+  await submit("#standin-listening-form");
+  const chat = bodies[sent].chats[0];
+  assert.deepEqual([chat.tone, chat.style, chat.reactions], ["brief", "Use first names", "suggest"]);
+  const listed = (await raw("GET", listeningPath)).body.chats[0];
+  assert.deepEqual([listed.tone, listed.style, listed.reactions], ["brief", "Use first names", "suggest"]);
+  assert.equal(lastToast(), "Where it listens saved");
+  await fire($("#standin-listening-cancel"), "click");
+
+  // Try it shows the reply the model wrote as it would post: the label first, a greeting by
+  // first name, the answer with its key term in bold, and what the writing step did, in the
+  // topic's tone anywhere not listed.
+  const asker = "Adele Vance <adele@contoso.com>";
+  const question = "When does the payments release ship?";
+  await fire($("#standin-try-open"), "click");
+  await type("#standin-try-asker", asker);
+  await type("#standin-try-question", question);
+  const tried = (await raw("POST", "/api/standin/try", { asker, question })).body;
+  assert.equal(tried.writing.template, undefined, JSON.stringify(tried.writing));
+  assert.equal(tried.writing.shown, "by the model, in the tone friendly (the topic's), with a style note; the reply check passed it");
+  await submit("#standin-try-form", "#standin-try-submit", "Trying…");
+  const result = $("#standin-try-result");
+  const written = result.querySelector(".standin-written");
+  assert.ok(written, "the written reply shows as it would post");
+  const blocks = written.children.map((n) => [n.localName, words(n)]);
+  assert.deepEqual(blocks.slice(0, 3), [
+    ["p", "Alice Smith's stand-in (AI)"], ["p", "Hi Adele,"], ["p", "The payments release ships on Friday ."],
+  ]);
+  assert.equal(written.children[0].querySelector("b").textContent, "Alice Smith's stand-in (AI)", "the label first, in bold");
+  assert.ok(written.querySelectorAll("b").some((b) => b.textContent === "Friday"), "its key term in bold");
+  assert.ok(blocks.some(([tag, text]) => tag === "ul" && text.includes("Payments release plan")), JSON.stringify(blocks));
+  assert.deepEqual(blocks.at(-1), ["p", "Alice Smith can confirm when they're back."]);
+  assert.equal(words(result.querySelector(".standin-writing")), `Written: ${tried.writing.shown}.`);
+  // In Design review, the chat's tone wins.
+  const design = JSON.stringify({ chat: "19:design@thread.v2" });
+  await pickFrom("#standin-try-place", design);
+  await submit("#standin-try-form");
+  assert.ok(result.querySelector(".standin-written"), "the written reply shows");
+  assert.equal(words(result.querySelector(".standin-writing")),
+    "Written: by the model, in the tone brief (the place's), with a style note; the reply check passed it.");
+  audit(dialog);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+}
+
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
   "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
   confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
-  sources: sourcesCases,
+  sources: sourcesCases, writing: writingCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

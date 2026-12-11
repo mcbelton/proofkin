@@ -243,7 +243,8 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     /// as a draft for you (its confidence score was from the topic's draft-at up to its
     /// post-at), queue send <ID> posts it as the stand-in's answer, quoting the question (with
     /// --text, edited first), queue edit <ID> --text TEXT changes it, and queue discard <ID>
-    /// drops it, keeping the message taken.
+    /// drops it, keeping the message taken. After them, it lists the reactions the stand-in
+    /// suggested for questions that mention you; queue dismiss <ID> dismisses one.
     #[command(after_help = "\
 examples:
   proofkin standin queue --profile alice
@@ -253,6 +254,7 @@ examples:
   proofkin standin queue send 3f2a9c1e --profile alice
   proofkin standin queue edit 3f2a9c1e --text \"It ships on Friday.\" --profile alice
   proofkin standin queue discard 3f2a9c1e --profile alice
+  proofkin standin queue dismiss 7c1d2e3f --profile alice
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
 period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
@@ -261,7 +263,8 @@ channel's question logged before Proofkin kept its thread. A send that fails is 
 nothing and leaves the question in the queue.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
-        /// --save-to or both); send, edit or discard, for the stand-in's draft answer to it.
+        /// --save-to or both); send, edit or discard, for the stand-in's draft answer to it;
+        /// dismiss, for the reaction it suggested.
         #[arg(value_enum, requires = "id")]
         action: Option<QueueAction>,
         /// The question's ID, as the queue lists it.
@@ -424,6 +427,116 @@ examples:
     /// Add, remove or list the Teams channels the stand-in watches for @mentions of you.
     #[command(subcommand)]
     Channel(StandinChannelCommand),
+    /// List the chats, teams and channels you listed where the stand-in listens, or set how
+    /// it writes its replies in one of them and reacts there.
+    #[command(subcommand)]
+    Place(StandinPlaceCommand),
+}
+
+/// A tone for the stand-in's replies, or the default.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum ToneArg {
+    /// Courteous and businesslike.
+    Professional,
+    /// Warm and approachable, still professional.
+    Friendly,
+    /// As short as it can be.
+    Brief,
+    /// None of its own: for a topic, the place's or professional; for a place, the topic's or
+    /// professional (a channel: its team's), or professional with a style note of its own.
+    Default,
+}
+
+impl ToneArg {
+    /// The tone it sets: none for the default.
+    fn tone(self) -> Option<proofkin::standin::Tone> {
+        use proofkin::standin::Tone;
+        match self {
+            Self::Professional => Some(Tone::Professional),
+            Self::Friendly => Some(Tone::Friendly),
+            Self::Brief => Some(Tone::Brief),
+            Self::Default => None,
+        }
+    }
+}
+
+/// What the stand-in does in a place with the reaction it picks for a question that mentions
+/// you, or the default.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum ReactionsArg {
+    /// It reacts to nothing there.
+    Off,
+    /// It suggests the reaction to you, in Waiting for you and the log.
+    Suggest,
+    /// It adds the reaction to the message, through Work IQ.
+    React,
+    /// None of its own: off (a channel: its team's).
+    Default,
+}
+
+impl ReactionsArg {
+    /// The setting it sets: none for the default.
+    fn reactions(self) -> Option<proofkin::standin::Reactions> {
+        use proofkin::standin::Reactions;
+        match self {
+            Self::Off => Some(Reactions::Off),
+            Self::Suggest => Some(Reactions::Suggest),
+            Self::React => Some(Reactions::React),
+            Self::Default => None,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinPlaceCommand {
+    /// List the chats, teams and channels you listed where the stand-in listens, each with
+    /// how it listens there, what it answers from, its tone and its reactions, unless as by
+    /// default.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set how the stand-in writes its replies in a chat, team or channel you listed, and
+    /// what it does with the reaction it picks for a question there that mentions you: what
+    /// you give changes, the rest stays. Chats and teams are listed in the web UI (Stand-in,
+    /// Where it listens); channels with proofkin standin channel add.
+    #[command(after_help = r#"examples:
+  proofkin standin place set --chat "Design review" --tone friendly --profile alice
+  proofkin standin place set --team Payments --reactions suggest --profile alice
+  proofkin standin place set --team Payments --channel Releases --reactions react \
+      --style "Name the release by its date" --profile alice
+  proofkin standin place set --chat "Design review" --tone default --style "" --profile alice
+A place's tone wins over a topic's (proofkin standin topic set --tone); a channel without its own
+takes its team's. Reactions go only to questions that mention you, and are one of 👀 (seen and
+looking), 👍 (acknowledged), ✅ (answered or done), 🙏 (thanks) or 🎉 (congratulations), never a
+negative one. react adds it in Teams once the reply is posted (never in a dry run); if Work IQ
+refuses one, the stand-in says so and only suggests them until you set a place to react again."#)]
+    Set {
+        /// A group or meeting chat you listed, by its name (its case doesn't matter) or its
+        /// ID.
+        #[arg(long, value_name = "CHAT", conflicts_with_all = ["team", "channel"])]
+        chat: Option<String>,
+        /// A team you listed, by its name or its ID; with --channel, the channel's team.
+        #[arg(long, value_name = "TEAM", required_unless_present = "chat")]
+        team: Option<String>,
+        /// A channel the stand-in watches, by its name or its ID.
+        #[arg(long, value_name = "CHANNEL", requires = "team")]
+        channel: Option<String>,
+        /// The tone of the replies there: professional, friendly or brief, or default for none
+        /// of its own.
+        #[arg(long, value_enum)]
+        tone: Option<ToneArg>,
+        /// A style note for the replies there, one line of at most 300 characters; "" for
+        /// none.
+        #[arg(long, value_name = "NOTE")]
+        style: Option<String>,
+        /// What it does with the reaction to a question there that mentions you: off,
+        /// suggest, react, or default for none of its own.
+        #[arg(long, value_enum)]
+        reactions: Option<ReactionsArg>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// The stand-in's audience that is everyone.
@@ -447,6 +560,8 @@ pub(super) enum QueueAction {
     Edit,
     /// Discard the stand-in's draft answer: the message stays taken.
     Discard,
+    /// Dismiss the reaction the stand-in suggested for the question: it stays in the log.
+    Dismiss,
 }
 
 /// The setting `proofkin standin digest` changes.
@@ -506,6 +621,8 @@ pub(super) enum StandinTopicCommand {
       --knowledge onboarding,team-practices --mcp team-wiki=search_pages,get_page --profile alice
   proofkin standin topic add budget --about "Budget questions" --knowledge team-practices \
       --mode take-message --profile alice
+  proofkin standin topic add onboarding --about "How new people get started" \
+      --knowledge onboarding --tone friendly --style "Welcome them to the team" --profile alice
 The knowledge base topics (proofkin kb list), skills (proofkin skill list) and MCP servers
 (proofkin mcp list) must be the profile's. Name the tools of each MCP server one by one, and
 pick ones that only read: the topic offers nothing else from that server. Work IQ can't be a
@@ -552,22 +669,35 @@ neither, it takes a message."#)]
         /// older than that count less in the confidence score.
         #[arg(long, value_name = "DAYS")]
         fresh_days: Option<u32>,
+        /// The tone of the replies from the topic, where the place they are asked in sets
+        /// none: professional (the default), friendly or brief.
+        #[arg(long, value_enum)]
+        tone: Option<proofkin::standin::Tone>,
+        /// A style note for those replies, about how to write them only: one line of at
+        /// most 300 characters.
+        #[arg(long, value_name = "NOTE")]
+        style: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Set how sure the stand-in must be to answer from a topic, keeping the rest of it: the
-    /// confidence score from which an answer is posted (--post-at), and from which it waits as
-    /// a draft for you below that (--draft-at), and how long its knowledge counts as fresh.
-    /// Below --draft-at, it takes a message.
+    /// Set how sure the stand-in must be to answer from a topic, and the tone of its replies,
+    /// keeping the rest of it: the confidence score from which an answer is posted
+    /// (--post-at), and from which it waits as a draft for you below that (--draft-at), how
+    /// long its knowledge counts as fresh, and the tone and style note of the replies from it
+    /// where the place sets none. Below --draft-at, it takes a message.
     #[command(after_help = r#"examples:
   proofkin standin topic set payments-release --post-at 85 --draft-at 60 --profile alice
   proofkin standin topic set payments-release --fresh-days 90 --profile alice
   proofkin standin topic set payments-release --default --profile alice
+  proofkin standin topic set payments-release --tone brief --style "Use dates, not weekdays" \
+      --profile alice
+  proofkin standin topic set payments-release --tone default --style "" --profile alice
 An answer gets a score from 0 to 100 from its routing, how much of the question it covers, how
 many of its claims are in its sources, its sources (how many, how old, whether they are your
 own) and your right and wrong marks on the topic's past answers (proofkin standin mark). Where
 a place you listed sets them too, the higher post-at and the higher draft-at apply. The fixed
-rules always come first: no score answers a question they stop."#)]
+rules always come first: no score answers a question they stop. A place's tone wins over the
+topic's (proofkin standin place set)."#)]
     Set {
         /// The topic's name.
         name: String,
@@ -583,6 +713,13 @@ rules always come first: no score answers a question they stop."#)]
         /// Go back to the defaults: post at 80, draft at 50, fresh for 180 days.
         #[arg(long, conflicts_with_all = ["post_at", "draft_at", "fresh_days"])]
         default: bool,
+        /// The tone of its replies: professional, friendly or brief, or default for none of
+        /// its own.
+        #[arg(long, value_enum)]
+        tone: Option<ToneArg>,
+        /// A style note for its replies, one line of at most 300 characters; "" for none.
+        #[arg(long, value_name = "NOTE")]
+        style: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1107,6 +1244,51 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
         StandinCommand::Source(command) => run_standin_source(command).await?,
         StandinCommand::Never(command) => run_standin_never(command)?,
         StandinCommand::Channel(command) => run_standin_channel(command).await?,
+        StandinCommand::Place(command) => run_standin_place(command)?,
+    }
+    Ok(())
+}
+
+/// Lists the places the owner listed, or sets how the stand-in writes its replies in one and
+/// reacts there.
+fn run_standin_place(command: StandinPlaceCommand) -> Result<()> {
+    use proofkin::standin::listening::{Named, WritesChange};
+    match command {
+        StandinPlaceCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            print!("{}", standin.describe_places(&profile.name));
+        }
+        StandinPlaceCommand::Set {
+            chat,
+            team,
+            channel,
+            tone,
+            style,
+            reactions,
+            profile,
+        } => {
+            let named = match (chat, team, channel) {
+                (Some(chat), None, None) => Named::Chat(chat),
+                (None, Some(team), None) => Named::Team(team),
+                (None, Some(team), Some(channel)) => Named::Channel { team, channel },
+                _ => bail!("give --chat CHAT, --team TEAM, or --team TEAM --channel CHANNEL"),
+            };
+            let change = WritesChange {
+                tone: tone.map(ToneArg::tone),
+                style,
+                reactions: reactions.map(ReactionsArg::reactions),
+            };
+            if change.is_empty() {
+                bail!("give --tone TONE, --style NOTE, --reactions SETTING or more of them");
+            }
+            let mut shown = String::new();
+            let (profile, _) = change_standin(&profile, |standin| {
+                shown = standin.set_place_writes(&named, &change)?;
+                Ok(())
+            })?;
+            println!("profile '{}': {shown}", profile.name);
+        }
     }
     Ok(())
 }
@@ -1291,12 +1473,27 @@ async fn run_standin_queue(
             "give your answer with --text, and --send, --save-to TOPIC or both: proofkin standin \
              queue answer <id> --text TEXT --send"
         ),
+        (Some(QueueAction::Dismiss), Some(id), None) => {
+            let entry = log::dismiss_reaction(&profile, &id, now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!(
+                    "profile '{}': dismissed the reaction suggested for the question {} from {}: \
+                     it stays in the log",
+                    profile.name, entry.id, entry.asker.name
+                );
+            }
+        }
         (None, None, None) => {
             let queue = log::queue(&profile, now)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&queue)?);
             } else {
                 print!("{}", log::describe_queue(&profile.name, &queue));
+                let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+                let suggested = log::suggested(&profile, now, standin.retention_secs())?;
+                print!("{}", log::describe_suggested(&profile.name, &suggested));
             }
         }
         (Some(QueueAction::Done), Some(_), Some(_)) => bail!(
@@ -1347,8 +1544,8 @@ async fn run_standin_draft(
         (QueueAction::Discard, Some(_)) => {
             bail!("--text goes with send or edit, not discard: proofkin standin queue discard <id>")
         }
-        (QueueAction::Done | QueueAction::Answer, _) => {
-            bail!("done and answer don't change the stand-in's draft")
+        (QueueAction::Done | QueueAction::Answer | QueueAction::Dismiss, _) => {
+            bail!("done, answer and dismiss don't change the stand-in's draft")
         }
     };
     if json {
@@ -1458,12 +1655,15 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             post_at,
             draft_at,
             fresh_days,
+            tone,
+            style,
             profile,
         } => {
             let thresholds = proofkin::standin::confidence::Thresholds { post_at, draft_at };
             let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?
                 .with_expert(expert.as_deref().unwrap_or_default())
-                .with_confidence(thresholds, fresh_days);
+                .with_confidence(thresholds, fresh_days)
+                .with_tone(tone, style.as_deref().unwrap_or_default());
             let name = topic.name.clone();
             let shown = topic.describe();
             let profile = Profile::open(&profile.name)?;
@@ -1498,18 +1698,27 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             draft_at,
             fresh_days,
             default,
+            tone,
+            style,
             profile,
         } => {
-            if !default && post_at.is_none() && draft_at.is_none() && fresh_days.is_none() {
-                bail!("give --post-at N, --draft-at N, --fresh-days DAYS or --default");
+            let confidence = default || post_at.is_some() || draft_at.is_some();
+            let confidence = confidence || fresh_days.is_some();
+            if !confidence && tone.is_none() && style.is_none() {
+                bail!(
+                    "give --post-at N, --draft-at N, --fresh-days DAYS, --default, --tone TONE \
+                     or --style NOTE"
+                );
             }
             let mut shown = String::new();
             let (profile, _) = change_standin(&profile, |standin| {
-                let topic = if default {
-                    standin.set_topic_confidence(&name, None, None, None, true)?
-                } else {
-                    standin.set_topic_confidence(&name, post_at, draft_at, fresh_days, false)?
-                };
+                if default {
+                    standin.set_topic_confidence(&name, None, None, None, true)?;
+                } else if confidence {
+                    standin.set_topic_confidence(&name, post_at, draft_at, fresh_days, false)?;
+                }
+                let tone = tone.map(ToneArg::tone);
+                let topic = standin.set_topic_tone(&name, tone, style.as_deref())?;
                 shown = topic.describe();
                 Ok(())
             })?;

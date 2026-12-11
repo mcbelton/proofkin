@@ -1,0 +1,83 @@
+{
+  "claims": [
+    {
+      "id": "STAND-WRITING-STEP",
+      "area": "stand-in",
+      "claim": "A last model step writes every reply the stand-in's asker sees (#2038): an answer, with the label first in bold, a greeting by the asker's first name, the answer in the body, its confidence label and its sources as a list of links, and the closing line; a partial answer, with who to ask about the rest; a take-a-message reply from fixed facts only (who is away and until when, that the question is saved, the escalation contact and the topic's expert as a backup contact), a later saved reply, one while the owner hasn't seen the question yet, and a clarifying question, each from its own facts, the reply check told what each must say. It gets the facts as data and never the question or the thread before it, even a question that tells it what to say. The tone is the place's where it sets one, else the topic's, else professional, with the owner's style note; a style note is one line of at most 300 characters. Posted, the written reply goes as Teams HTML, and the log keeps it with the tone that applied.",
+      "tests": [
+        "lib::standin::writing::a_written_answer_has_the_label_a_greeting_its_sources_and_the_closing_line",
+        "lib::standin::writing::a_message_taken_is_written_from_fixed_facts_in_the_place_or_topic_tone",
+        "lib::standin::writing::each_kind_of_reply_is_written_from_its_own_facts",
+        "lib::standin::writing::the_greeting_names_the_askers_first_name_only",
+        "lib::standin::writing::a_style_note_is_one_line_of_at_most_300_characters",
+        "lib::standin::chats::deciding::written_replies_post_as_teams_html_and_refused_reactions_fall_back_to_suggest",
+        "lib::standin::chats::deciding::the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it"
+      ]
+    },
+    {
+      "id": "STAND-WRITING-CHECK",
+      "area": "stand-in",
+      "claim": "The reply check refuses a written reply that adds a fact, a link, an off-topic line or an @mention, a Teams mention, an emoji (one that shows as an emoji, like a black square, too), a script, a greeting without the asker's first name, a reply that leaves out what it must say or speaks as the owner, and a verdict without claims; it reads the whole reply as it reads, across its tags, so a web address split by an empty tag, or a link in the closing line or a mention in the greeting, is refused too, and so is a body of more than 16,000 characters of HTML. Refused, or when the writing step fails or answers otherwise than asked, the template reply goes instead and the log says why (fail closed, #2038). A written answer may link to its cited sources, an address with & in it included, and keep a link its grounded answer states, as the template reply would: the reply check gets them among the facts.",
+      "tests": [
+        "lib::standin::writing::the_reply_check_refuses_what_the_facts_dont_say_and_the_template_goes",
+        "lib::standin::writing::a_written_answer_may_link_to_its_sources_and_the_links_its_answer_states"
+      ]
+    },
+    {
+      "id": "STAND-WRITING-SANITIZER",
+      "area": "stand-in",
+      "claim": "Every written reply goes through an allowlist sanitizer before it is checked and posted (#2038): only p, br, ul, ol, li, b, i, code and a stay, strong and em become b and i, a heading or a div a paragraph; scripts, styles, images and frames go with all they hold, every attribute but an allowed link's href goes, links and web addresses not among the answer's sources are taken out, and so are Teams mentions and any @ that could start one; each is noted so the reply check refuses the reply. Broken HTML reads as text or is closed, tags nested far deeper than a reply needs keep only 16 levels, so nothing that walks the reply can overflow the stack, and a reply reads as plain text for the log and peers.",
+      "tests": [
+        "lib::standin::teams_html::the_allowed_tags_stay_and_plain_formatting_is_mapped_onto_them",
+        "lib::standin::teams_html::scripts_styles_images_and_frames_go_with_all_they_hold",
+        "lib::standin::teams_html::links_not_in_the_sources_are_taken_out",
+        "lib::standin::teams_html::mentions_are_taken_out_and_noted",
+        "lib::standin::teams_html::broken_html_is_read_as_text_or_closed",
+        "lib::standin::teams_html::a_deeply_nested_reply_keeps_only_a_few_levels",
+        "lib::standin::teams_html::a_reply_reads_as_plain_text"
+      ]
+    },
+    {
+      "id": "STAND-WRITING-FIXED-RULES",
+      "area": "stand-in",
+      "claim": "The fixed rules still win over the writing step (#2038): a question they skip (the owner's own, another stand-in's by its label, one past the asker's daily limit, or one while the owner isn't away) has no reply to write and the model isn't asked; a never-answer subject and an asker outside the organization keep their take-a-message decision, rule and reason, the writing step gets only the take-a-message facts, never an answer or the question, and a written reply that answers all the same is refused, so the template goes. A written reply posted as Teams HTML still starts with the label when Teams gives it back, so another stand-in never answers it. Questions the rules decide, off-subject ones included, keep their decisions in chats and channels, the model only writing their replies.",
+      "tests": [
+        "lib::standin::writing::the_fixed_rules_still_win_and_the_writing_step_only_words_their_reply",
+        "lib::standin::writing::a_written_answer_has_the_label_a_greeting_its_sources_and_the_closing_line",
+        "lib::standin::chats::addressed::an_off_subject_question_stays_quiet_in_an_any_question_chat_unless_it_mentions_you",
+        "lib::standin::chats::readers::chats_people_outside_the_organization_can_read_get_only_take_a_message_replies",
+        "lib::standin::chats::deciding::external_teams_replies_require_outlook_permission_and_a_known_tenant"
+      ]
+    },
+    {
+      "id": "STAND-REACTIONS",
+      "area": "stand-in",
+      "claim": "The stand-in picks a reaction to a question that mentions the owner only from a professional set, 👀 seen and looking, 👍 acknowledged, ✅ answered or done, 🙏 thanks and 🎉 congratulations, never a negative one, and none for a question it skips (#2038). Where a place reacts automatically, it adds it after the reply was posted with Graph's setReaction on the message through Work IQ's do_action, in a chat or a channel's thread; when Work IQ refuses one, it says so once, suggests it instead saying why, and only suggests from then on, in Waiting for you and the log.",
+      "tests": [
+        "lib::standin::reactions::the_reaction_fits_the_message_and_what_the_stand_in_did",
+        "lib::standin::reactions::the_set_is_professional_and_has_no_negative_reaction",
+        "lib::standin::reactions::set_reaction_names_the_message_in_its_chat_or_thread",
+        "lib::standin::chats::deciding::written_replies_post_as_teams_html_and_refused_reactions_fall_back_to_suggest"
+      ]
+    },
+    {
+      "id": "STAND-WRITING-CLI",
+      "area": "stand-in",
+      "claim": "proofkin standin topic set --tone/--style sets the tone of a topic's replies and its style note, and standin place set those of a listed chat, team or channel, by its name in any case, with what the place does with the reaction it picks: off, suggest or react (#2038). Each changes only what it is given, default and an empty note take them off, and topic list and place list show them. They refuse a style note of two lines or over 300 characters, a place not listed, a tone or a reaction setting they don't know, a negative reaction among them, and nothing to set, changing nothing. Without a model, standin ask says the template reply goes, and why.",
+      "tests": [
+        "standin::topic_and_place_set_the_tone_of_replies_and_reactions_and_list_them",
+        "standin::ask_shows_the_decision_its_reason_and_the_reply",
+        "standin::ask_json_gives_the_decision_as_json"
+      ]
+    },
+    {
+      "id": "STAND-WRITING-UI",
+      "area": "stand-in",
+      "claim": "Stand-in › Topics and each place in Where it listens set the tone of replies and a style note, and each place its reactions: off, suggest or react automatically (#2038). A style note the server refuses shows next to its field in the server's words. Waiting for you lists each reaction suggested for a question that mentions the owner, with what it means and why it fits, or why it wasn't added, and Dismiss takes it off, the log keeping it. Try it shows the reply the model wrote as it would post, built from the sanitized nodes, with the tone that applied.",
+      "tests": [
+        "ui::the_standin_sets_tones_and_reactions_and_shows_suggestions_and_written_replies",
+        "ui::the_standin_try_it_box_shows_the_decision_and_the_reply"
+      ]
+    }
+  ]
+}

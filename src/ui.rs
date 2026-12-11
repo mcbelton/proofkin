@@ -2509,6 +2509,10 @@ async fn start_inner(
         )
         .route("/api/standin/log", get(standin::log_list))
         .route("/api/standin/log/{id}/mark", post(standin::log_mark))
+        .route(
+            "/api/standin/log/{id}/reaction/dismiss",
+            post(standin::reaction_dismiss),
+        )
         .route("/api/standin/digest", get(standin::digest_view))
         .route(
             "/api/standin/listening",

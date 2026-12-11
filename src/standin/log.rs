@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use super::channels::Thread;
 use super::confidence::{Applied, Confidence};
 use super::drafts::Draft;
+use super::reactions::{Reacted, Reaction};
+use super::writing::Writing;
 use super::{
     DAY_SECS, Decision, Judgment, ModelUse, Posted, Question, Source, StandIn, answers,
     duration_secs, indented,
@@ -192,6 +194,16 @@ pub struct Entry {
     /// [`mark`]): the history signal of the topic's next answers counts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<Mark>,
+    /// What the writing step did with the reply: the tone it wrote it in, and the reply in
+    /// Teams HTML as it was posted, or why the template reply went instead (see
+    /// [`super::writing`]); none without a reply, and in entries logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing: Option<Writing>,
+    /// For a question that mentions the owner, in a place set to suggest or add reactions:
+    /// the reaction the stand-in picked, why, and whether it was suggested or added (see
+    /// [`super::reactions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<Reaction>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -304,6 +316,8 @@ impl Entry {
             thresholds: judged.thresholds,
             draft: judged.draft.clone().map(redacted_draft),
             mark: None,
+            writing: judged.writing.clone().map(redacted_writing),
+            reaction: None,
         }
     }
 
@@ -393,11 +407,17 @@ impl Entry {
             None => "none: the asker sees nothing".to_owned(),
         };
         rows.push(("reply", reply));
+        if let Some(writing) = &self.writing {
+            rows.push(("written", writing.describe()));
+        }
         if let Some(draft) = &self.draft {
             rows.push(("draft", draft.describe()));
         }
         if let Some(posting) = &self.posting {
             rows.push(("posting", posting.describe()));
+        }
+        if let Some(reaction) = &self.reaction {
+            rows.push(("reaction", reaction.describe()));
         }
         if let Some(mark) = self.mark {
             rows.push(("marked", mark.name().to_owned()));
@@ -445,6 +465,18 @@ fn redacted_draft(draft: Draft) -> Draft {
         ask_for_rest: draft.ask_for_rest.as_deref().map(redacted),
         sent: draft.sent.map(Posting::redacted),
         ..draft
+    }
+}
+
+/// `writing` with secrets redacted from the written reply, its style note and why the
+/// template went instead.
+fn redacted_writing(writing: Writing) -> Writing {
+    let mut tone = writing.tone;
+    tone.style = tone.style.as_deref().map(redacted);
+    Writing {
+        tone,
+        html: writing.html.as_deref().map(redacted),
+        template: writing.template.as_deref().map(redacted),
     }
 }
 
@@ -569,6 +601,54 @@ pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<E
         entry.posting = Some(posting.redacted());
         Ok(())
     })
+}
+
+/// Adds `reaction`, the one the stand-in picked for the question `id` and what became of it,
+/// to its entry in `profile`'s stand-in log, with secrets redacted from why. Returns the
+/// entry as changed.
+pub fn record_reaction(profile: &Profile, id: &str, reaction: Reaction) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let reacted = match reaction.reacted.clone() {
+            Reacted::NotAdded { why } => Reacted::NotAdded {
+                why: redacted(&why),
+            },
+            reacted => reacted,
+        };
+        entry.reaction = Some(Reaction {
+            why: redacted(&reaction.why),
+            reacted,
+            ..reaction
+        });
+        Ok(())
+    })
+}
+
+/// Dismisses the reaction the stand-in suggested for the question `id` in `profile`'s log at
+/// `now`: it no longer waits in the owner's Waiting for you, and stays in the log. Fails for
+/// a question without a suggestion that waits. Returns the entry as changed.
+pub fn dismiss_reaction(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let Some(reaction) = entry.reaction.as_mut().filter(|reaction| reaction.waits()) else {
+            bail!(
+                "the question {} has no suggested reaction waiting for you",
+                entry.id
+            );
+        };
+        reaction.dismissed = Some(now);
+        Ok(())
+    })
+}
+
+/// The questions in `profile`'s stand-in log whose suggested reaction waits for the owner
+/// (see [`Reaction::waits`]), within the log's retention period `retention_secs` at `now`,
+/// oldest first.
+pub fn suggested(profile: &Profile, now: u64, retention_secs: u64) -> Result<Vec<Entry>> {
+    let mut entries = read(&profile.standin_log_path())?;
+    entries.retain(|entry| {
+        entry.kept(now, retention_secs) && entry.reaction.as_ref().is_some_and(Reaction::waits)
+    });
+    entries.sort_by_key(|entry| entry.at);
+    Ok(entries)
 }
 
 /// Marks the question `id` waiting in `profile`'s queue (a taken message, or a reply whose
@@ -988,6 +1068,41 @@ pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
     text
 }
 
+/// What `proofkin standin queue` prints, after the questions that wait, for the profile
+/// `profile`: the reactions the stand-in suggested for questions that mention the owner, in
+/// `entries` (see [`suggested`]), each with the question it goes with, and how to dismiss
+/// one. Nothing when none waits.
+pub fn describe_suggested(profile: &str, entries: &[Entry]) -> String {
+    let mut text = match entries.len() {
+        0 => return String::new(),
+        1 => "\n1 suggested reaction waits for you\n".to_owned(),
+        n => format!("\n{n} suggested reactions wait for you\n"),
+    };
+    for entry in entries {
+        let Some(reaction) = &entry.reaction else {
+            continue;
+        };
+        text.push_str(&format!("\n{}  {}\n", entry.id, time(entry.at)));
+        let rows = [
+            (
+                "asker",
+                format!("{} ({})", entry.asker.name, entry.asker.id),
+            ),
+            ("where", entry.chat.clone()),
+            ("question", format!("{:?}", entry.question)),
+            ("reaction", reaction.describe()),
+        ];
+        for (field, value) in rows {
+            text.push_str(&format!("  {field:<9} {}\n", indented(&value)));
+        }
+    }
+    text.push_str(&format!(
+        "\nReact in Teams as it suggests, or not; then: proofkin standin queue dismiss <id> \
+         --profile {profile}\n"
+    ));
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,7 +1146,7 @@ mod tests {
         };
         let reason = format!("decided {}", decision.name());
         let reply = (decision != Decision::Skip)
-            .then(|| Reply(format!("Alice's stand-in (AI): {}", decision.name())));
+            .then(|| Reply(format!("Alice's stand-in (AI): {}", decision.name()), None));
         Judgment {
             decision,
             rule,
@@ -1050,6 +1165,7 @@ mod tests {
             confidence: None,
             thresholds: None,
             draft: None,
+            writing: None,
         }
     }
 
@@ -1099,7 +1215,10 @@ mod tests {
                 link: Some(link),
                 section: None,
             }],
-            reply: Some(Reply(format!("Alice's stand-in (AI): It is {token}."))),
+            reply: Some(Reply(
+                format!("Alice's stand-in (AI): It is {token}."),
+                None,
+            )),
             off_subject: None,
             ask_for_rest: None,
             model: Some("copilot claude-sonnet-5".to_owned()),
@@ -1109,6 +1228,7 @@ mod tests {
             confidence: None,
             thresholds: None,
             draft: None,
+            writing: None,
         };
 
         let entry = record(&profile, &question, None, &judgment).unwrap();

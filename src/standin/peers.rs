@@ -171,8 +171,9 @@ impl Asked {
 /// else started with the Node bridge `bridge` (see [`StandIn::respond_with_model`]). A
 /// take-a-message reply has the end of the absence when it is known, and the conversation of
 /// `chat` hears the away line once while the owner is away (see
-/// [`StandIn::in_conversation`]). The decision is logged (see [`log::record`]) and nothing is
-/// posted. Fails for an empty
+/// [`StandIn::in_conversation`]); then the writing step writes the reply from its facts only,
+/// or the template reply stays (see [`StandIn::write`]). The decision is logged (see
+/// [`log::record`]) and nothing is posted. Fails for an empty
 /// question or one longer than [`MAX_QUESTION_CHARS`], which isn't logged, or when the
 /// settings or the log can't be read or written.
 pub async fn ask(
@@ -210,13 +211,26 @@ pub async fn ask(
     let absence = away::Absence::now(standin.away, profile);
     let judged = standin
         .decide_when(
-            profile, &owner, &question, &posted, &absence, running, bridge,
+            profile,
+            &owner,
+            &question,
+            &posted,
+            &absence,
+            running,
+            bridge.clone(),
         )
         .await;
     // The away line once in the peer's or the agent's conversation an absence.
     let now = i64::try_from(question.at).unwrap_or(i64::MAX);
     let told = conversations::told(profile, standin.away, chat, None, now)?;
     let judged = standin.in_conversation(&owner, judged, &absence, told);
+    // The last model step writes the reply the asker gets, from its facts only.
+    let anywhere = super::listening::Place::default();
+    let judged = standin
+        .write_with_model(
+            profile, &owner, &question, judged, &anywhere, running, bridge,
+        )
+        .await;
     log::record(profile, &question, None, &judged)?;
     Ok(Asked::of(&judged))
 }

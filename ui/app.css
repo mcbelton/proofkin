@@ -3149,6 +3149,11 @@ details.form-section { display: block; }
   padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-2);
   border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm);
 }
+/* A written reply as Teams shows it (#2038): its paragraphs and lists, spaced as in a chat. */
+.standin-written { white-space: normal; }
+.standin-written p, .standin-written ul, .standin-written ol { margin: 0 0 6px; }
+.standin-written ul, .standin-written ol { padding-left: 20px; }
+.standin-written > :last-child { margin-bottom: 0; }
 #standin-dialog input::placeholder, #standin-dialog textarea::placeholder { color: var(--muted); opacity: 1; }
 /* The card's queue and log: a row per question, its decision and asker first, then what was
    asked, the reply as the asker got it, its sources and why. */

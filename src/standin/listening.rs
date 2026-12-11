@@ -31,6 +31,8 @@ use serde_json::{Map, Value};
 use super::channels::{self, Channel, same_id};
 use super::chats::ChatKind;
 use super::confidence::Thresholds;
+use super::reactions::Reactions;
+use super::writing::{Tone, ToneSet, checked_style};
 use super::{StandIn, Topic};
 
 /// The most mention names the owner may add.
@@ -300,10 +302,19 @@ pub struct Place {
     /// the topic sets them too, the higher of each applies.
     #[serde(skip_serializing_if = "Thresholds::is_unset")]
     pub thresholds: Thresholds,
+    /// The tone the owner set for the replies there, with their style note (a channel without
+    /// its own: its team's): it wins over the topic's (see [`super::writing::AppliedTone`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<ToneSet>,
+    /// What the stand-in does there with the reaction it picks for a question that mentions
+    /// the owner (a channel without its own setting: its team's); off anywhere not listed.
+    #[serde(skip_serializing_if = "is_default")]
+    pub reactions: Reactions,
 }
 
 impl Default for Place {
-    /// Anywhere the owner didn't list: every topic, taking a message off them, no brief.
+    /// Anywhere the owner didn't list: every topic, taking a message off them, no brief, no
+    /// tone of its own, and no reactions.
     fn default() -> Self {
         Self {
             name: None,
@@ -312,6 +323,8 @@ impl Default for Place {
             brief: String::new(),
             mentioned: false,
             thresholds: Thresholds::default(),
+            tone: None,
+            reactions: Reactions::Off,
         }
     }
 }
@@ -344,6 +357,12 @@ impl Place {
         if !self.thresholds.is_unset() {
             text.push_str(&format!("; {}", self.thresholds.describe()));
         }
+        if let Some(tone) = &self.tone {
+            text.push_str(&format!("; tone {}", tone.describe()));
+        }
+        if self.reactions != Reactions::Off {
+            text.push_str(&format!("; reactions: {}", self.reactions.describe()));
+        }
         text
     }
 }
@@ -357,6 +376,87 @@ pub enum Listed {
     Team(String),
     /// A channel of `channels`, by its team's ID and its own.
     Channel { team: String, channel: String },
+}
+
+/// A place the owner listed, each by its name (whatever its case) or its ID, as `proofkin
+/// standin place set` names one (see [`StandIn::set_place_writes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Named {
+    /// A group or meeting chat of `chats`.
+    Chat(String),
+    /// A team of `teams`.
+    Team(String),
+    /// A channel of `channels`, by its team and itself.
+    Channel { team: String, channel: String },
+}
+
+/// How `proofkin standin place set` changes the way the stand-in writes its replies in a
+/// place and reacts there (see [`StandIn::set_place_writes`]): each setting given changes,
+/// `Some(None)` going back to none of its own; the style note empty for none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WritesChange {
+    pub tone: Option<Option<Tone>>,
+    pub style: Option<String>,
+    pub reactions: Option<Option<Reactions>>,
+}
+
+impl WritesChange {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.tone.is_none() && self.style.is_none() && self.reactions.is_none()
+    }
+
+    /// Changes `tone`, `style` and `reactions`, a place's, as it says.
+    fn apply(
+        &self,
+        tone: &mut Option<Tone>,
+        style: &mut String,
+        reactions: &mut Option<Reactions>,
+    ) {
+        if let Some(changed) = self.tone {
+            *tone = changed;
+        }
+        if let Some(changed) = &self.style {
+            style.clone_from(changed);
+        }
+        if let Some(changed) = self.reactions {
+            *reactions = changed;
+        }
+    }
+}
+
+/// The one place of `places` that `given` names, by its name or its ID, as `names` says, of
+/// the kind `what` ("chat" or "team"). Refused when the owner listed none of that name, or
+/// more than one, listing their IDs.
+fn named_one<T>(
+    places: &[T],
+    given: &str,
+    what: &str,
+    names: impl Fn(&T, &str) -> bool,
+    id: impl Fn(&T) -> String,
+) -> Result<usize> {
+    let found: Vec<usize> = places
+        .iter()
+        .enumerate()
+        .filter(|(_, place)| names(place, given))
+        .map(|(index, _)| index)
+        .collect();
+    match found.as_slice() {
+        [index] => Ok(*index),
+        [] => bail!(
+            "you haven't listed a {what} {given:?} where the stand-in listens (see proofkin \
+             standin place list)"
+        ),
+        many => {
+            let ids: Vec<String> = many.iter().map(|&index| id(&places[index])).collect();
+            bail!(
+                "{} of the {what}s you listed are named {given:?}: give the ID of the one you \
+                 mean ({})",
+                many.len(),
+                ids.join(", ")
+            )
+        }
+    }
 }
 
 /// `text`, a place's brief, trimmed, with its line breaks as `\n`, once it has at most
@@ -427,6 +527,23 @@ fn and_list(names: &[String]) -> String {
     }
 }
 
+/// What `show` says of how the stand-in writes its replies in a place and reacts there:
+/// its tone and style note, and its reactions, unless they are the defaults.
+pub(super) fn writes_shown(
+    tone: Option<Tone>,
+    style: &str,
+    reactions: Option<Reactions>,
+) -> Vec<String> {
+    let mut shown = Vec::new();
+    if let Some(set) = ToneSet::of(tone, Some(style)) {
+        shown.push(format!("tone {}", set.describe()));
+    }
+    if let Some(reactions) = reactions.filter(|&reactions| reactions != Reactions::Off) {
+        shown.push(format!("reactions: {}", reactions.describe()));
+    }
+    shown
+}
+
 /// The topics a place's pick `topics` no longer names of those that left it when they were
 /// removed from the stand-in (`removed`): none once it answers from all topics again (or for
 /// a channel, its team's).
@@ -477,6 +594,18 @@ pub struct ListenedChat {
     /// topic's, or the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_at: Option<u8>,
+    /// The tone the stand-in writes its replies there in (see [`Tone`]); none: the topic's,
+    /// or professional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// The owner's style note for the replies there (see [`checked_style`]); empty without
+    /// one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub style: String,
+    /// What the stand-in does there with the reaction it picks for a question that mentions
+    /// the owner (see [`Reactions`]); none: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Reactions>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -491,16 +620,18 @@ impl ListenedChat {
         }
     }
 
-    /// The chat with its ID trimmed, its name kept on one line and its brief and thresholds
-    /// checked (see [`checked_brief`] and [`checked_thresholds`]), once its ID can be a Teams
-    /// chat's; else the field that is wrong (`id`, `brief`, `post_at` or `draft_at`) and why.
-    /// Its topics, if all of them, are left out, as by default.
+    /// The chat with its ID trimmed, its name kept on one line and its brief, thresholds and
+    /// style note checked (see [`checked_brief`], [`checked_thresholds`] and
+    /// [`checked_style`]), once its ID can be a Teams chat's; else the field that is wrong
+    /// (`id`, `brief`, `post_at`, `draft_at` or `style`) and why. Its topics, if all of them,
+    /// are left out, as by default.
     pub fn checked(mut self) -> Result<Self, (&'static str, anyhow::Error)> {
         self.id = self.id.trim().to_owned();
         chat_id(&self.id).map_err(|e| ("id", e))?;
         self.name = channels::clean(&self.name);
         self.brief = checked_brief(&self.brief).map_err(|e| ("brief", e))?;
         checked_thresholds(self.post_at, self.draft_at)?;
+        self.style = checked_style(&self.style).map_err(|e| ("style", e))?;
         if self.topics == Some(PlaceTopics::All) {
             self.topics = None;
         }
@@ -508,8 +639,8 @@ impl ListenedChat {
     }
 
     /// The chat as `show` gives it: "Design review (group chat): any question to the group,
-    /// always", then what it answers from there, unless it is the default (see
-    /// [`answers_shown`]).
+    /// always", then what it answers from there, its tone and its reactions, unless they are
+    /// the defaults (see [`answers_shown`] and [`writes_shown`]).
     pub fn describe(&self) -> String {
         let name = if self.name.is_empty() {
             &self.id
@@ -524,6 +655,7 @@ impl ListenedChat {
             &self.brief,
             &self.removed_topics,
         ));
+        shown.extend(writes_shown(self.tone, &self.style, self.reactions));
         format!("{} ({}): {}", name, self.kind.describe(), shown.join("; "))
     }
 
@@ -574,6 +706,18 @@ pub struct ListenedTeam {
     /// `post_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_at: Option<u8>,
+    /// The tone the stand-in writes its replies in, in the team's channels and in those
+    /// listed on their own without a tone of their own (see [`Tone`]); none: the topic's, or
+    /// professional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// The owner's style note for the replies there, as for `tone`; empty without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub style: String,
+    /// What the stand-in does there with the reaction it picks for a question that mentions
+    /// the owner, as for `tone` (see [`Reactions`]); none: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<Reactions>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -588,10 +732,11 @@ impl ListenedTeam {
         }
     }
 
-    /// The team with its ID trimmed, its name kept on one line and its brief and thresholds
-    /// checked (see [`checked_brief`] and [`checked_thresholds`]), once its ID can be a
-    /// team's; else the field that is wrong (`id`, `brief`, `post_at` or `draft_at`) and why.
-    /// Its topics, if all of them, are left out, as by default.
+    /// The team with its ID trimmed, its name kept on one line and its brief, thresholds and
+    /// style note checked (see [`checked_brief`], [`checked_thresholds`] and
+    /// [`checked_style`]), once its ID can be a team's; else the field that is wrong (`id`,
+    /// `brief`, `post_at`, `draft_at` or `style`) and why. Its topics, if all of them, are
+    /// left out, as by default.
     pub fn checked(mut self) -> Result<Self, (&'static str, anyhow::Error)> {
         self.id = self.id.trim().to_owned();
         if !channels::team_id_ok(&self.id) {
@@ -600,6 +745,7 @@ impl ListenedTeam {
         self.name = channels::clean(&self.name);
         self.brief = checked_brief(&self.brief).map_err(|e| ("brief", e))?;
         checked_thresholds(self.post_at, self.draft_at)?;
+        self.style = checked_style(&self.style).map_err(|e| ("style", e))?;
         if self.topics == Some(PlaceTopics::All) {
             self.topics = None;
         }
@@ -607,7 +753,8 @@ impl ListenedTeam {
     }
 
     /// The team as `show` gives it: "Payments: when you're mentioned, while you're away", then
-    /// what it answers from there, unless it is the default (see [`answers_shown`]).
+    /// what it answers from there, its tone and its reactions, unless they are the defaults
+    /// (see [`answers_shown`] and [`writes_shown`]).
     pub fn describe(&self) -> String {
         let name = if self.name.is_empty() {
             &self.id
@@ -622,6 +769,7 @@ impl ListenedTeam {
             &self.brief,
             &self.removed_topics,
         ));
+        shown.extend(writes_shown(self.tone, &self.style, self.reactions));
         format!("{name}: {}", shown.join("; "))
     }
 
@@ -648,6 +796,7 @@ pub fn checked_channel(mut channel: Channel) -> Result<Channel, (&'static str, a
     channel.team_id = trimmed(channel.team_id);
     channel.channel_id = trimmed(channel.channel_id);
     channel.brief = checked_brief(&channel.brief).map_err(|e| ("brief", e))?;
+    channel.style = checked_style(&channel.style).map_err(|e| ("style", e))?;
     if let Some(id) = &channel.team_id
         && !channels::team_id_ok(id)
     {
@@ -674,6 +823,13 @@ pub fn checked_channel(mut channel: Channel) -> Result<Channel, (&'static str, a
 /// Refuses a channel because of its field `field`, saying `why`.
 fn refuse(field: &'static str, why: &str) -> Result<Channel, (&'static str, anyhow::Error)> {
     Err((field, anyhow!("{why}")))
+}
+
+/// How the stand-in writes its replies in a listed place and reacts there: the place's tone
+/// with its style note, if it sets one, and its reactions.
+struct Writes {
+    tone: Option<ToneSet>,
+    reactions: Reactions,
 }
 
 /// Fails, naming the field (`post_at` or `draft_at`), unless a place's thresholds are scores
@@ -854,6 +1010,10 @@ impl StandIn {
             post_at: chat.post_at,
             draft_at: chat.draft_at,
         };
+        let writes = Writes {
+            tone: ToneSet::of(chat.tone, Some(&chat.style)),
+            reactions: chat.reactions.unwrap_or_default(),
+        };
         self.place(
             chat.named(),
             chat.mode,
@@ -861,6 +1021,7 @@ impl StandIn {
             chat.off_subject,
             &chat.brief,
             thresholds,
+            writes,
         )
     }
 
@@ -872,6 +1033,10 @@ impl StandIn {
             post_at: team.post_at,
             draft_at: team.draft_at,
         };
+        let writes = Writes {
+            tone: ToneSet::of(team.tone, Some(&team.style)),
+            reactions: team.reactions.unwrap_or_default(),
+        };
         self.place(
             team.named(),
             team.mode,
@@ -879,11 +1044,13 @@ impl StandIn {
             team.off_subject,
             &team.brief,
             thresholds,
+            writes,
         )
     }
 
     /// The listed channel `channel`, of the listed team `team` if its team is listed, as the
-    /// stand-in answers there: with its own topics, brief and thresholds, or else its team's.
+    /// stand-in answers there: with its own topics, brief, thresholds, tone and reactions, or
+    /// else its team's.
     fn place_of_channel(&self, channel: &Channel, team: Option<&ListenedTeam>) -> Place {
         let topics = channel
             .topics
@@ -897,15 +1064,23 @@ impl StandIn {
             post_at: channel.post_at.or(team.and_then(|team| team.post_at)),
             draft_at: channel.draft_at.or(team.and_then(|team| team.draft_at)),
         };
+        let tone = ToneSet::of(channel.tone, Some(&channel.style))
+            .or_else(|| team.and_then(|team| ToneSet::of(team.tone, Some(&team.style))));
+        let reactions = channel
+            .reactions
+            .or(team.and_then(|team| team.reactions))
+            .unwrap_or_default();
+        let writes = Writes { tone, reactions };
         let name = format!("the channel \"{}\"", channel.name());
         let (mode, off) = (channel.mode, channel.off_subject);
-        self.place(name, mode, topics, off, brief, thresholds)
+        self.place(name, mode, topics, off, brief, thresholds, writes)
     }
 
     /// The place called `name`, listening in `mode`, answering from `topics` (none: all of
-    /// them), with `off_subject` (none: the default for `mode`), the owner's `brief` and the
-    /// owner's `thresholds` for it. Its pick keeps only the topics the stand-in has, so one
-    /// removed by hand counts as left.
+    /// them), with `off_subject` (none: the default for `mode`), the owner's `brief`, the
+    /// owner's `thresholds` for it, and how it writes its replies and reacts there (`writes`).
+    /// Its pick keeps only the topics the stand-in has, so one removed by hand counts as left.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &self,
         name: String,
@@ -914,6 +1089,7 @@ impl StandIn {
         off_subject: Option<OffSubject>,
         brief: &str,
         thresholds: Thresholds,
+        writes: Writes,
     ) -> Place {
         let topics = match topics {
             None | Some(PlaceTopics::All) => PlaceTopics::All,
@@ -932,6 +1108,8 @@ impl StandIn {
             brief: brief.trim().to_owned(),
             mentioned: false,
             thresholds,
+            tone: writes.tone,
+            reactions: writes.reactions,
         }
     }
 
@@ -1002,6 +1180,99 @@ impl StandIn {
                 .channels
                 .iter()
                 .any(|channel| channel.resolved() && channel.listen().always())
+    }
+
+    /// Changes how the stand-in writes its replies in the place `named` and reacts there, as
+    /// `change` says, keeping the rest of its settings. Refused, changing nothing, for a
+    /// place the owner hasn't listed, a name two of the places they listed have, and a style
+    /// note of more than one line or longer than [`super::MAX_STYLE_CHARS`] characters.
+    /// Setting reactions to react automatically clears Work IQ's refusal of a reaction, so
+    /// the stand-in tries again. Returns the place as `show` gives it.
+    pub fn set_place_writes(&mut self, named: &Named, change: &WritesChange) -> Result<String> {
+        let mut change = change.clone();
+        if let Some(style) = &change.style {
+            change.style = Some(checked_style(style)?);
+        }
+        let shown = match named {
+            Named::Chat(given) => {
+                let names = |chat: &ListenedChat, given: &str| {
+                    same_id(&chat.id, given) || channels::same_name(&chat.name, given)
+                };
+                let id = |chat: &ListenedChat| chat.id.clone();
+                let index = named_one(&self.chats, given.trim(), "chat", names, id)?;
+                let chat = &mut self.chats[index];
+                change.apply(&mut chat.tone, &mut chat.style, &mut chat.reactions);
+                chat.describe()
+            }
+            Named::Team(given) => {
+                let names = |team: &ListenedTeam, given: &str| {
+                    same_id(&team.id, given) || channels::same_name(&team.name, given)
+                };
+                let id = |team: &ListenedTeam| team.id.clone();
+                let index = named_one(&self.teams, given.trim(), "team", names, id)?;
+                let team = &mut self.teams[index];
+                change.apply(&mut team.tone, &mut team.style, &mut team.reactions);
+                team.describe()
+            }
+            Named::Channel { team, channel } => {
+                let (team, channel) = (team.trim(), channel.trim());
+                let channel = self
+                    .channels
+                    .iter_mut()
+                    .find(|listed| listed.is(team, channel))
+                    .with_context(|| {
+                        format!(
+                            "the stand-in watches no channel \"{channel}\" of the team \
+                             \"{team}\" (see proofkin standin place list)"
+                        )
+                    })?;
+                change.apply(
+                    &mut channel.tone,
+                    &mut channel.style,
+                    &mut channel.reactions,
+                );
+                let shown = channel.listen_shown();
+                if shown.is_empty() {
+                    format!("{}: as by default", channel.name())
+                } else {
+                    format!("{}: {}", channel.name(), shown.join("; "))
+                }
+            }
+        };
+        if change.reactions == Some(Some(Reactions::React)) {
+            self.reactions_refused = None;
+        }
+        Ok(shown)
+    }
+
+    /// What `proofkin standin place list` prints for `profile`: each chat, team and channel
+    /// the owner listed, with how the stand-in listens there, what it answers from, how it
+    /// writes its replies and reacts there, unless as by default; then what reactions do.
+    pub fn describe_places(&self, profile: &str) -> String {
+        let count = self.chats.len() + self.teams.len() + self.channels.len();
+        if count == 0 {
+            return format!(
+                "profile '{profile}': you have listed no chat, team or channel where the \
+                 stand-in listens; list them in the web UI (Stand-in, Where it listens), or \
+                 watch a channel: proofkin standin channel add <team> <channel> --profile \
+                 {profile}\n"
+            );
+        }
+        let mut text = format!("profile '{profile}': you have listed {count} places\n");
+        for chat in &self.chats {
+            text.push_str(&format!("  chat     {}\n", chat.describe()));
+        }
+        for team in &self.teams {
+            text.push_str(&format!("  team     {}\n", team.describe()));
+        }
+        for channel in &self.channels {
+            text.push_str(&format!("  channel  {}\n", channel.describe(profile)));
+        }
+        text.push_str(&format!(
+            "reactions: {}\n",
+            self.describe_reactions(profile)
+        ));
+        text
     }
 
     /// Sets the names besides the owner's display name that count as mentioning them: each
@@ -1448,6 +1719,8 @@ mod tests {
             brief: String::new(),
             mentioned: false,
             thresholds: Default::default(),
+            tone: None,
+            reactions: Reactions::Off,
         };
         assert_eq!(place, before);
         assert_eq!(standin.topics_in(&place).len(), 2);
