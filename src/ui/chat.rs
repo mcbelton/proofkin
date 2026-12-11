@@ -907,8 +907,9 @@ mod tests {
         })
         .await;
 
-        // This is the version request that --upgrade writes after replacing the executable.
-        std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+        // This is the version request that --upgrade writes after replacing the executable,
+        // written whole as it writes it: a half-written one is dropped (#2087).
+        crate::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
         until("the status says the agent will restart", || {
             !app.me_json()["restart"].is_null()
         })

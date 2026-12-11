@@ -2157,6 +2157,13 @@ async fn service_boss(
     (boss, profile, events)
 }
 
+/// `proofkin --upgrade` asks `profile`'s agent, which its sign-in service runs, to restart to
+/// v999.0.0. The request is written whole, as `--upgrade` writes it: the agent drops one it
+/// reads half written, empty say, at once and without restarting (#2087).
+fn ask_restart(profile: &Profile) {
+    proofkin::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
+}
+
 /// A plan run of `boss`, kept for a restart with `journal`, whose one step is its owner's
 /// sign-off.
 fn sign_off_run(
@@ -2209,7 +2216,7 @@ async fn a_requested_restart_waits_while_a_run_saves_its_record_not_while_it_wai
     assert_eq!(step.as_deref(), Some("ok"));
 
     // `proofkin --upgrade` asks for a restart: it waits while the run saves its record...
-    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    ask_restart(&profile);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
         !boss.restarting(),
@@ -2243,7 +2250,7 @@ async fn a_sign_off_answered_while_a_restart_waits_is_taken_in_before_the_restar
     let question = boss
         .try_work(proofkin::agent::WorkKind::ChatQuestion)
         .unwrap();
-    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    ask_restart(&profile);
     tokio::time::timeout(PEER_WAIT, async {
         while !boss.restart_waits() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2280,7 +2287,7 @@ async fn an_answer_once_a_restart_holds_the_boss_idle_is_refused_and_the_sign_of
     let run = sign_off_run(&boss, Journal(Arc::new(|_: &str, _: &SentStep| {})));
     let id = asked_sign_off(&boss).await;
     // The run only waits for its sign-off: a requested restart goes ahead at once.
-    fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    ask_restart(&profile);
     tokio::time::timeout(PEER_WAIT, boss.wait_restarting())
         .await
         .expect("the boss restarts while its run waits");

@@ -848,7 +848,8 @@ async fn an_answer_that_comes_while_a_restart_waits_gets_no_next_steps_and_the_r
     assert_eq!(status, 200, "{asked}");
     let id = asked["conversation"].as_str().unwrap().to_owned();
     until("the model answers it", || !owner.prompts().is_empty()).await;
-    std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    // Written whole, as `proofkin --upgrade` writes it: a half-written one is dropped (#2087).
+    proofkin::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
     until("the restart waits for it", || owner.agent.restart_waits()).await;
 
     gate.add_permits(1);
