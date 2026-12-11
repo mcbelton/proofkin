@@ -1852,6 +1852,68 @@
               <p class="form-error field-error" id="standin-topic-mcp-error" role="alert"></p>
             </fieldset>
           </section>
+          <section class="form-section" id="standin-topic-sources" aria-labelledby="standin-topic-sources-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-sources-h">Its sources</h4>
+              <p class="form-section-about muted small">Files, links and Microsoft 365 searches it answers from, each kept as private knowledge. At most 20 a topic, each up to 64,000 characters: the rest is cut.</p>
+            </div>
+            <p class="muted small" id="standin-sources-new">Add the topic first, then press Change on it to add files, links and Microsoft 365 searches.</p>
+            <div class="standin-sources-body" id="standin-sources-body" hidden>
+              <ul class="standin-sources" id="standin-source-list" role="list" aria-labelledby="standin-topic-sources-h"></ul>
+              <p class="form-error field-error" id="standin-source-list-error" role="alert"></p>
+              <div class="standin-source-add">
+                <fieldset class="field">
+                  <legend>Add a source</legend>
+                  <div class="standin-source-kinds">
+                    <label class="check"><input type="radio" name="standin-source-kind" value="file" checked><span>A file</span></label>
+                    <label class="check"><input type="radio" name="standin-source-kind" value="link"><span>A link</span></label>
+                    <label class="check"><input type="radio" name="standin-source-kind" value="search"><span>A Microsoft 365 search</span></label>
+                  </div>
+                </fieldset>
+                <p class="muted small" id="standin-source-file-hint">PDF, Word (.docx), Markdown (.md) or text (.txt), up to 10 MB: choosing one adds it. It is read once: to refresh it, give it again.</p>
+                <input type="file" id="standin-source-file" accept=".pdf,.docx,.md,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain" hidden tabindex="-1">
+                <div class="form-grid">
+                  <div class="field form-grid-full" id="standin-source-link-field" hidden>
+                    <label for="standin-source-link">Link</label>
+                    <input id="standin-source-link" type="text" inputmode="url" spellcheck="false" autocomplete="off" aria-describedby="standin-source-link-hint standin-source-link-error">
+                    <span class="muted small" id="standin-source-link-hint">A web page or a GitHub file, like https://github.com/contoso/app/blob/main/docs/release.md. Read now, and again when you refresh it.</span>
+                    <p class="form-error field-error" id="standin-source-link-error" role="alert"></p>
+                  </div>
+                  <div class="field" id="standin-source-query-field" hidden>
+                    <label for="standin-source-query">What to look for</label>
+                    <input id="standin-source-query" type="text" maxlength="1000" autocomplete="off" aria-describedby="standin-source-query-hint standin-source-labels-hint standin-source-query-error">
+                    <span class="muted small" id="standin-source-query-hint">In your own words, as you would ask Microsoft 365 Copilot.</span>
+                    <p class="form-error field-error" id="standin-source-query-error" role="alert"></p>
+                  </div>
+                  <div class="field" id="standin-source-from-field" hidden>
+                    <label for="standin-source-from">Where to look</label>
+                    <select id="standin-source-from" aria-describedby="standin-source-from-error">
+                      <option value="all">All of your Microsoft 365</option>
+                      <option value="email">Your mail</option>
+                      <option value="meetings">Your meetings</option>
+                      <option value="files">Your files in OneDrive and SharePoint</option>
+                      <option value="teams">Your Teams chats and channel messages</option>
+                      <option value="people">People in your organization</option>
+                      <option value="connectors">What Microsoft Graph connectors bring in</option>
+                    </select>
+                    <p class="form-error field-error" id="standin-source-from-error" role="alert"></p>
+                  </div>
+                  <p class="muted small form-grid-full" id="standin-source-labels-hint" hidden></p>
+                  <div class="field form-grid-full" id="standin-source-weekly-field" hidden>
+                    <label class="check">
+                      <input id="standin-source-weekly" type="checkbox" aria-describedby="standin-source-weekly-hint standin-source-weekly-error">
+                      <span>Refresh it each week</span>
+                    </label>
+                    <span class="muted small" id="standin-source-weekly-hint">While the <span class="whole-word">stand-in</span> is on, the agent reads it again a week after it was last read. A search counts on the <span class="whole-word">stand-in's</span> Work IQ budget.</span>
+                    <p class="form-error field-error" id="standin-source-weekly-error" role="alert"></p>
+                  </div>
+                </div>
+                <p class="form-error field-error" id="standin-source-error" role="alert"></p>
+                <p class="muted small" id="standin-source-full" role="status"></p>
+                <button type="button" class="btn" id="standin-source-add" data-icon="add" aria-describedby="standin-source-file-hint standin-source-full standin-source-error">Choose a file…</button>
+              </div>
+            </div>
+          </section>
           <section class="form-section" aria-labelledby="standin-topic-how-h">
             <div class="form-section-head">
               <h4 id="standin-topic-how-h">How it answers</h4>

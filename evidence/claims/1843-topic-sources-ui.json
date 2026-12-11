@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TOPIC-SOURCES-UI",
+      "area": "stand-in",
+      "claim": "Stand-in > Topics lists, adds, refreshes and removes a topic's sources (ui/standin.js) through the sources routes. Changing a topic lists each source with its kind, size, labels, when it was read, when it is read again, what was cut and the knowledge that keeps it. Links and searches have a weekly refresh switch, and every source has Refresh and Remove. A new topic has no sources until it is added. Picking a file adds it, and a file over 10 MB is refused before it is sent. When the server refuses a link it can't fetch or a Microsoft 365 search, its words show next to that field, the typed text stays and nothing is kept. A topic that already has 20 sources refuses another in the server's words. A refresh that fails keeps the last copy's size and read time and says why. At 20 sources Add is off, with a note saying why. The sources section passes the dialog's labelling, error, keyboard and both-theme contrast checks, and the topic form's knowledge list leaves out the knowledge its own sources keep.",
+      "tests": [
+        "ui::the_standin_topics_tab_lists_adds_refreshes_and_removes_a_topics_sources"
+      ]
+    }
+  ]
+}

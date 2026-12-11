@@ -17,10 +17,12 @@
 // a draft waits under Waiting for you, where Send, Edit… and Discard act on it
 // (/api/standin/queue/{id}/send|edit|discard). Each tab is in sections (#1849,
 // docs/ux-guidelines.md), its short lists (never-answer subjects, mention names) as chips, and
-// each form's footer says when it has unsaved changes. It also sets your name in Settings ›
-// This agent › Your name, through /api/profile/name. Uses app.js helpers: $, el, api, toast,
-// stamp, confirmDialog, externalLink, providerLabel, wholeWords and
-// openKbImport.
+// each form's footer says when it has unsaved changes. A topic being changed lists its sources
+// (#1843: files, links and Microsoft 365 searches, /api/standin/topics/{name}/sources), adds
+// one, reads one again, turns its weekly refresh on or off and removes it. It also sets your
+// name in Settings › This agent › Your name, through /api/profile/name. Uses app.js helpers:
+// $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel, wholeWords,
+// attachLimits, imageBase64 and openKbImport.
 "use strict";
 
 const standinState = {
@@ -39,6 +41,8 @@ const standinState = {
   mentions: [],
   // The topic form as it was filled (see standinTopicNow), to tell when it has changed.
   topicFilled: null,
+  // What a topic's sources keep to (src/standin/sources.rs), as the sources routes last said.
+  sourceLimits: { sources: 20, chars: 64000 },
   // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
   // (null while it lists them), that request, and why it failed.
   choices: null, choosing: null, choicesError: null,
@@ -868,6 +872,7 @@ function standinTopicFacts(topic) {
   if (topic.expert) facts.push(["Who knows it", topic.expert]);
   if (topic.post_at != null || topic.draft_at != null) facts.push(["Thresholds", topic.confidence_shown]);
   if (topic.fresh_days != null) facts.push(["Fresh for", `${topic.fresh_days} days`]);
+  if (topic.sources?.length) facts.push(["Sources", topic.sources.map(standinSourceName).join("; ")]);
   return el("dl", { class: "facts standin-topic-facts" },
     ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value || "None"))]));
 }
@@ -967,8 +972,11 @@ function standinFillTopic(topic) {
   standinCheck("standin-topic-mode", topic?.mode ?? "answer");
   standinFillThresholds(topic);
 
-  const knowledge = new Map(info.offer.knowledge.map((k) => [k.name, k.m365_labels]));
-  for (const k of topic?.knowledge ?? []) if (!knowledge.has(k)) knowledge.set(k, null);
+  // The knowledge its own sources keep shows under Its sources: the topic answers from it
+  // while the source is there, ticked or not.
+  const own = new Set((topic?.sources ?? []).map((s) => s.knowledge));
+  const knowledge = new Map(info.offer.knowledge.filter((k) => !own.has(k.name)).map((k) => [k.name, k.m365_labels]));
+  for (const k of topic?.knowledge ?? []) if (!knowledge.has(k) && !own.has(k)) knowledge.set(k, null);
   $("#standin-topic-knowledge-list").replaceChildren(...(knowledge.size
     ? [...knowledge].map(([k, labels]) => standinPick("standin-knowledge", k, topic?.knowledge.includes(k), k,
       labels ? el("span", { class: "muted small" }, ...wholeWords(` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})`)) : null))
@@ -996,6 +1004,8 @@ function standinFillTopic(topic) {
           el("span", { text: "Tools to allow, separated by commas" }),
           el("input", { type: "text", class: "standin-mcp-tools", "data-server": server.name, spellcheck: "false", autocomplete: "off", value: (picked[server.name] ?? []).join(", ") }))))
     : [el("p", { class: "muted small", text: "This profile has no MCP servers a topic can use." })]));
+  standinResetSourceForm();
+  renderStandinSources();
   standinState.topicFilled = standinTopicNow();
   standinShowUnsaved();
 }
@@ -1104,6 +1114,298 @@ async function standinRemoveTopic(name) {
   renderStandinTopics();
   $("#standin-panel-topics").focus();
   toast(`Topic ${name} removed`);
+}
+
+// ---------- a topic's sources ----------
+
+// A source's kind, in words.
+const STANDIN_SOURCE_KINDS = { file: "File", link: "Link", search: "Microsoft 365 search" };
+
+// The add-source controls each field the server names in a refusal belongs to; the others
+// (the file, the topic, the limit) show under them.
+const STANDIN_SOURCE_FIELDS = {
+  link: "standin-source-link",
+  search: "standin-source-query",
+  "search.query": "standin-source-query",
+  "search.from": "standin-source-from",
+  weekly: "standin-source-weekly",
+};
+
+/// A number of characters in words: "64,000 characters".
+function standinChars(n) {
+  return `${Number(n).toLocaleString("en-US")} ${n === 1 ? "character" : "characters"}`;
+}
+
+/// Where `source` comes from, in a few words: its file's name, its link, or its search's
+/// query and where it looks.
+function standinSourceName(source) {
+  const origin = source.origin;
+  if (origin.kind === "file") return origin.name;
+  if (origin.kind === "link") return origin.url;
+  return origin.from ? `"${origin.query}" in ${origin.from}` : `"${origin.query}"`;
+}
+
+/// When `source` is read again, in words.
+function standinSourceRefresh(source) {
+  if (source.next_refresh_ms != null) return `Each week, next after ${stamp(source.next_refresh_ms)}`;
+  return source.reads_again ? "When you refresh it" : "When you give the file again";
+}
+
+/// The topic the form changes, as the stand-in has it; null while it adds one.
+function standinEditedTopic() {
+  const name = standinState.editing;
+  return name === null ? null : standinState.info.topics.find((t) => t.name === name) ?? null;
+}
+
+/// The path of the topic `topic`'s sources, or of its source `id` and what follows (`rest`).
+function standinSourcesPath(topic, id = null, rest = "") {
+  const base = `/api/standin/topics/${encodeURIComponent(topic)}/sources`;
+  return id === null ? base : `${base}/${id}${rest}`;
+}
+
+/// File `file`, picked for a source, as the sources routes take it: { name, data }, its content
+/// in base64. Refused past the 10 MB a document has; the agent refuses, in its words, one it
+/// can't read.
+async function standinSourceFile(file) {
+  const limits = attachLimits();
+  const tooBig = `${file.name || "The file"} is larger than 10 MB: a source file is PDF, Word (.docx), Markdown (.md) or text (.txt), up to 10 MB.`;
+  if (file.size > limits.bytes) throw new Error(tooBig);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length > limits.bytes) throw new Error(tooBig);
+  return { name: file.name ?? "", data: imageBase64(bytes) };
+}
+
+/// One of the topic `topic`'s sources as Its sources lists it: its kind and where it comes
+/// from; its size, labels, when it was read, when it is read again, what was cut and the
+/// knowledge that keeps it; why its last refresh failed, keeping the last copy; then the
+/// weekly refresh switch (a link's or a search's), Refresh and Remove.
+function standinSourceItem(topic, source) {
+  const id = `standin-source-${source.id}`;
+  const name = standinSourceName(source);
+  const search = source.origin.kind === "search";
+  const facts = [
+    ["Size", standinChars(source.chars)],
+    ["Labels", source.labels?.length ? source.labels.join(", ") : search ? "None" : "None: not from Microsoft 365"],
+    ["Read", stamp(source.read_ms)],
+    ["Refresh", standinSourceRefresh(source)],
+  ];
+  if (source.cut) facts.push(["Cut", source.cut]);
+  facts.push(["Kept as", source.knowledge]);
+  const failed = source.failed ? [
+    el("p", { class: "small warn-text", id: `${id}-failed` }, ...wholeWords(`Its last refresh failed ${stamp(source.failed.at_ms)}: ${source.failed.why}`)),
+    el("p", { class: "muted small" }, ...wholeWords(`It keeps the copy read ${stamp(source.read_ms)}, of ${standinChars(source.chars)}.`)),
+  ] : [];
+  const file = source.reads_again ? null : el("input", {
+    type: "file", id: `${id}-file`, accept: attachLimits().accept, hidden: true, tabindex: "-1",
+    onchange: async (e) => {
+      const [picked] = [...(e.target.files ?? [])];
+      e.target.value = "";
+      if (picked) await standinRefreshSource(topic.name, source, picked);
+    },
+  });
+  const refresh = el("button", {
+    type: "button", class: "btn small", id: `${id}-refresh`, "aria-label": `Refresh ${name}`,
+    "aria-describedby": source.failed ? `${id}-failed` : null,
+    onclick: () => (file ? file.click() : standinRefreshSource(topic.name, source, null)),
+  }, file ? "Refresh from a file…" : "Refresh");
+  return el("li", { class: "standin-source", "data-id": String(source.id) },
+    el("div", { class: "standin-source-head" },
+      el("span", { class: "badge neutral", text: STANDIN_SOURCE_KINDS[source.origin.kind] ?? source.origin.kind }),
+      el("span", { class: "standin-grow" }, ...wholeWords(name))),
+    el("dl", { class: "facts" },
+      ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", term === "Refresh" ? { id: `${id}-when` } : {}, ...wholeWords(value))])),
+    ...failed,
+    el("div", { class: "standin-source-actions" },
+      source.reads_again ? el("label", { class: "check" },
+        el("input", {
+          type: "checkbox", id: `${id}-weekly`, class: "standin-source-weekly", checked: source.weekly,
+          "aria-describedby": `${id}-when`,
+          onchange: (e) => standinSourceWeekly(topic.name, source, e.target),
+        }),
+        el("span", { text: "Refresh each week" })) : null,
+      refresh,
+      el("button", {
+        "data-icon": "trash", type: "button", class: "btn small danger", id: `${id}-remove`, "aria-label": `Remove ${name}`,
+        onclick: () => standinRemoveSource(topic.name, source),
+      }, "Remove"),
+      file));
+}
+
+/// Its sources, in the topic form: the topic's sources with how to add one while it changes a
+/// topic (none while it adds one: a source goes to a topic the stand-in has). At the most
+/// sources a topic has, Add is off, saying why.
+function renderStandinSources() {
+  const topic = standinEditedTopic();
+  $("#standin-sources-new").hidden = Boolean(topic);
+  $("#standin-sources-body").hidden = !topic;
+  if (!topic) return;
+  const sources = topic.sources ?? [];
+  $("#standin-source-list").replaceChildren(...(sources.length
+    ? sources.map((source) => standinSourceItem(topic, source))
+    : [el("li", { class: "empty", text: "No sources yet: add a file, a link or a Microsoft 365 search below." })]));
+  const most = standinState.sourceLimits.sources;
+  const full = sources.length >= most;
+  $("#standin-source-full").textContent = full ? `It has ${most} sources, the most a topic has: remove one to add another.` : "";
+  $("#standin-source-add").disabled = full;
+  const labels = standinState.info.labels?.labels ?? [];
+  standinWords($("#standin-source-labels-hint"), labels.length
+    ? `What it finds keeps its sensitivity labels. Its askers may get ${labels.join(", ")} (Who and limits, What it may share): a search that finds other labels, or content without label information, is refused.`
+    : "Its askers may get no Microsoft 365 content now, so a search is refused: allow labels under Who and limits, What it may share.");
+  standinShowSourceKind();
+}
+
+/// Shows the add-source fields of the kind picked, and names Add for it.
+function standinShowSourceKind() {
+  const kind = standinChecked("standin-source-kind") ?? "file";
+  $("#standin-source-file-hint").hidden = kind !== "file";
+  $("#standin-source-link-field").hidden = kind !== "link";
+  for (const id of ["#standin-source-query-field", "#standin-source-from-field", "#standin-source-labels-hint"]) {
+    $(id).hidden = kind !== "search";
+  }
+  $("#standin-source-weekly-field").hidden = kind === "file";
+  $("#standin-source-add").textContent = { file: "Choose a file…", link: "Add link", search: "Add search" }[kind];
+}
+
+/// The add-source fields as a topic form opens: a file, nothing typed, not weekly.
+function standinResetSourceForm() {
+  standinClearErrors($("#standin-topic-sources"));
+  $("#standin-source-list-error").textContent = "";
+  standinCheck("standin-source-kind", "file");
+  $("#standin-source-link").value = "";
+  $("#standin-source-query").value = "";
+  $("#standin-source-from").value = "all";
+  $("#standin-source-weekly").checked = false;
+}
+
+/// Shows a topic's sources as a sources route answered them (`answer`), then reads the
+/// stand-in again, for the knowledge its topics answer from and their cards. `focus` names
+/// what has the focus then.
+async function standinSourcesChanged(answer, focus) {
+  if (answer.max_sources) standinState.sourceLimits = { sources: answer.max_sources, chars: answer.max_chars };
+  const topic = standinState.info.topics.find((t) => t.name === answer.topic);
+  if (topic) topic.sources = answer.sources;
+  let reread = "";
+  try {
+    standinState.info = await api("/api/standin");
+  } catch (err) {
+    reread = `Couldn't read the stand-in again: ${err.message}`;
+  }
+  renderStandin();
+  renderStandinSources();
+  $("#standin-source-list-error").textContent = reread;
+  (document.querySelector(focus) ?? $("#standin-source-add")).focus();
+}
+
+/// Adds a source to the topic the form changes, as the kind picked says: `file` once it is
+/// picked ({ name, data }), else opens the file picker; a link; or a Microsoft 365 search, and
+/// whether each is read again each week. A refusal shows by the field it names, in the
+/// server's words, keeping what was typed.
+async function standinAddSource(file = null) {
+  const topic = standinEditedTopic();
+  if (!topic) return;
+  const part = $("#standin-topic-sources");
+  standinClearErrors(part);
+  const kind = standinChecked("standin-source-kind") ?? "file";
+  if (kind === "file" && !file) {
+    $("#standin-source-file").click();
+    return;
+  }
+  const weekly = $("#standin-source-weekly").checked;
+  const from = $("#standin-source-from").value;
+  const body = kind === "file" ? { file }
+    : kind === "link" ? { link: $("#standin-source-link").value, weekly }
+      : { search: { query: $("#standin-source-query").value, from: from === "all" ? null : from }, weekly };
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-source-add"), "Adding…", () =>
+      api(standinSourcesPath(topic.name), { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(part, err, "#standin-source-error", STANDIN_SOURCE_FIELDS);
+    if (!STANDIN_SOURCE_FIELDS[err.body?.field]) $("#standin-source-add").focus();
+    return;
+  }
+  standinResetSourceForm();
+  standinCheck("standin-source-kind", kind);
+  await standinSourcesChanged(answer, "#standin-source-add");
+  toast(`Source ${standinSourceName(answer.added)} added to ${topic.name}`);
+}
+
+/// Reads `source` of the topic `topic` again: a file from `file`, picked again, a link or a
+/// search as it was added. A failed refresh keeps the last copy: the list shows why, and its
+/// size and when it was read stay.
+async function standinRefreshSource(topic, source, file) {
+  const name = standinSourceName(source);
+  const button = $(`#standin-source-${source.id}-refresh`);
+  const after = `#standin-source-${source.id}-refresh`;
+  $("#standin-source-list-error").textContent = "";
+  let body = {};
+  try {
+    if (file) body = { file: await standinSourceFile(file) };
+  } catch (err) {
+    $("#standin-source-list-error").textContent = err.message;
+    button.focus();
+    return;
+  }
+  let answer;
+  try {
+    answer = await standinBusy(button, "Refreshing…", () =>
+      api(standinSourcesPath(topic, source.id, "/refresh"), { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    if (err.body?.field === "refresh" && Array.isArray(err.body.sources)) {
+      await standinSourcesChanged(err.body, after);
+      $("#standin-source-list-error").textContent = `Couldn't refresh ${name}: ${err.message}`;
+      return;
+    }
+    $("#standin-source-list-error").textContent = err.message;
+    button.focus();
+    return;
+  }
+  await standinSourcesChanged(answer, after);
+  toast(`Refreshed ${standinSourceName(answer.refreshed)}`);
+}
+
+/// Turns the weekly refresh of `source` of the topic `topic` on or off, as `box` is ticked;
+/// a refusal puts it back, saying why.
+async function standinSourceWeekly(topic, source, box) {
+  const on = box.checked;
+  const name = standinSourceName(source);
+  $("#standin-source-list-error").textContent = "";
+  box.disabled = true;
+  let answer;
+  try {
+    answer = await api(standinSourcesPath(topic, source.id), { method: "PUT", body: JSON.stringify({ weekly: on }) });
+  } catch (err) {
+    box.checked = !on;
+    box.disabled = false;
+    box.focus();
+    $("#standin-source-list-error").textContent = err.message;
+    return;
+  }
+  await standinSourcesChanged(answer, `#standin-source-${source.id}-weekly`);
+  toast(on ? `${name} is refreshed each week` : `${name} is refreshed only when you ask`);
+}
+
+/// Removes `source` of the topic `topic`, once confirmed, with the knowledge that keeps it.
+async function standinRemoveSource(topic, source) {
+  const name = standinSourceName(source);
+  const ok = await confirmDialog({
+    title: `Remove the source ${name}?`,
+    body: `The topic ${topic} no longer answers from it, and its knowledge ${source.knowledge} is removed unless another topic answers from it.`,
+    confirm: "Remove source",
+    danger: true,
+  });
+  if (!ok) return;
+  $("#standin-source-list-error").textContent = "";
+  let answer;
+  try {
+    answer = await api(standinSourcesPath(topic, source.id), { method: "DELETE" });
+  } catch (err) {
+    $("#standin-source-list-error").textContent = err.message;
+    $(`#standin-source-${source.id}-remove`)?.focus();
+    return;
+  }
+  await standinSourcesChanged(answer, "#standin-source-add");
+  toast(`Source ${name} removed`);
 }
 
 // ---------- Where it listens ----------
@@ -2707,6 +3009,38 @@ async function standinToggle() {
     if (all) skillSearch.value = "";
     standinShowSkills();
   });
+  // Its sources: the kind picked shows its fields; Add adds it, or opens the file picker, and
+  // picking a file adds it. Enter in a link or a search adds it: it doesn't save the topic.
+  for (const radio of document.querySelectorAll('input[name="standin-source-kind"]')) {
+    radio.addEventListener("change", () => {
+      standinClearErrors($("#standin-topic-sources"));
+      standinShowSourceKind();
+    });
+  }
+  $("#standin-source-add").addEventListener("click", () => standinAddSource());
+  $("#standin-source-file").addEventListener("change", async () => {
+    const input = $("#standin-source-file");
+    const [picked] = [...(input.files ?? [])];
+    input.value = "";
+    if (!picked) return;
+    standinClearErrors($("#standin-topic-sources"));
+    let file;
+    try {
+      file = await standinSourceFile(picked);
+    } catch (err) {
+      $("#standin-source-error").textContent = err.message;
+      $("#standin-source-add").focus();
+      return;
+    }
+    await standinAddSource(file);
+  });
+  for (const id of ["#standin-source-link", "#standin-source-query"]) {
+    $(id).addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return undefined;
+      e.preventDefault();
+      return standinAddSource();
+    });
+  }
   dialog.addEventListener("close", () => {
     document.getElementById(standinState.opener)?.focus();
   });

@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "KNOWLEDGE-LINK-SOURCE-FETCH",
+      "area": "knowledge",
+      "claim": "A link source (src/knowledge/link_source.rs) is fetched once and given back as text: a web page as its readable text, without tags, scripts, styles or comments, and a GitHub file link as the file's raw text from raw.githubusercontent.com, not GitHub's HTML page. Only http and https links are fetched, never from a loopback, link-local, private network (IPv4 private ranges and 100.64.0.0/10, IPv6 unique local) or unspecified address, however it is written (decimal, hex, octal or short IPv4, and IPv6 that carries an IPv4 address: IPv4-mapped, IPv4-compatible or NAT64's 64:ff9b::/96, checked as that IPv4 address): a literal address is checked before any call and a name in the client's own resolver, so the addresses connected to are the ones checked, and no proxy from the environment is used. Redirects are followed one by one, each checked the same way, up to MAX_REDIRECTS; the body is refused over MAX_BYTES by its Content-Length and while it is read; and the whole fetch stops at TIME_LIMIT. Each refusal or failure says why: the scheme, the address and its kind, too many redirects, too large, too slow, the HTTP status, or content that isn't text. A page's text is read in linear time, however many unended entities it holds. The tests reach only a local server, through a test-only network hook production code can't set.",
+      "tests": [
+        "lib::knowledge::link_source::another_scheme_or_a_non_public_address_is_refused_saying_why",
+        "lib::knowledge::link_source::a_name_that_resolves_to_a_non_public_address_is_refused_in_the_resolver",
+        "lib::knowledge::link_source::a_redirect_to_a_private_address_is_refused",
+        "lib::knowledge::link_source::redirects_are_followed_up_to_the_limit_and_no_further",
+        "lib::knowledge::link_source::a_body_over_the_size_limit_is_refused_while_it_is_read",
+        "lib::knowledge::link_source::a_fetch_longer_than_the_time_limit_is_refused_as_too_slow",
+        "lib::knowledge::link_source::an_error_status_or_content_that_isnt_text_is_refused",
+        "lib::knowledge::link_source::a_page_is_read_as_its_readable_text",
+        "lib::knowledge::link_source::a_github_file_link_is_read_as_the_files_raw_text",
+        "lib::knowledge::link_source::a_page_of_unended_entities_is_read_in_linear_time"
+      ]
+    }
+  ]
+}

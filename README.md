@@ -11038,7 +11038,12 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin topic add <name> --about "<what it covers>" --knowledge <topics> [--skills <skills>] [--mcp <server>=<tools>] [--mode answer\|take-message] [--expert "<name>"] [--post-at N] [--draft-at N] [--fresh-days D] --profile P` | Adds a topic the stand-in answers from, or replaces the one of that name (in any case): what it covers in a line, the knowledge base topics it answers from, the skills and MCP tools it may use (`--mcp` once per server), whether it answers (the default) or only takes messages for you, and who knows it (`--expert`, one line of at most 100 characters): when its knowledge answers only part of a question, the reply names them for the rest, or else your escalation contact. `--post-at` and `--draft-at` (0 to 100; 80 and 50 unless set) are the confidence scores from which an answer from it is posted, or held as a draft for you, and `--fresh-days` (180 unless set) how long its knowledge counts as fresh (see **The confidence score** below). Lists are separated by commas |
 | `proofkin standin topic set <name> [--post-at N] [--draft-at N] [--fresh-days D] --profile P`, `proofkin standin topic set <name> --default --profile P` | Changes a topic's thresholds and freshness, keeping the rest of the topic: only what you give changes, and `--default` goes back to post at 80, draft at 50 and fresh for 180 days. It refuses a topic the stand-in doesn't have, a draft-at above the post-at (the default standing in for one the topic doesn't set, so `--post-at 40` alone is refused on a topic without a draft-at) and a freshness outside 1 to 3650 days, changing nothing |
 | `proofkin standin topic remove <name> --profile P` | Removes a topic. Each listed chat, team or channel whose pick named it loses it, and `show` says so; one left with no topic only takes messages (see [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)) |
-| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, their thresholds and freshness when they set them, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
+| `proofkin standin topic list --profile P` | Lists the topics with their knowledge, skills, MCP tools and mode, their thresholds and freshness when they set them, their sources, and a warning for each whose knowledge holds Microsoft 365 content the labels don't allow or can't be read |
+| `proofkin standin source add <topic> --file <path>\|--link <url>\|--search "<query>" [--from <sources>] [--weekly] --profile P` | Adds a source to a topic (see **A topic's sources** below): a Markdown, text, PDF or Word file (at most 10 MB), a link to a web page or a GitHub file, fetched once, or a Microsoft 365 search, with `--from` where it looks, as `kb import workiq` takes it. It is kept as a private knowledge base topic that the topic answers from. `--weekly` reads a link or a search again each week. It refuses a topic with 20 sources already, a link it may not or can't fetch, and a search whose results have labels the stand-in doesn't allow or no label information, saying why and keeping nothing |
+| `proofkin standin source list <topic> --profile P` | Lists a topic's sources, each with its number, where it comes from, its knowledge base topic, size, labels, when it was read, how it is refreshed, what was cut, and when and why its last refresh failed |
+| `proofkin standin source refresh <topic> <id> [--file <path>] --profile P` | Reads a source again and replaces its text: a link or a search as added, a file from `--file`. A refresh that fails keeps the last copy, says why and exits with an error |
+| `proofkin standin source weekly <topic> <id> on\|off --profile P` | Turns a link's or a search's weekly refresh on or off, on the stand-in's own Work IQ budget; a file can't be refreshed each week |
+| `proofkin standin source remove <topic> <id> --profile P` | Removes a source, and its knowledge base topic unless another stand-in topic answers from it; refused when the topic would be left with nothing to answer from |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
@@ -11084,7 +11089,11 @@ opens a dialog that changes everything the commands above change, in five tabs:
   the rest, and the skills a topic has always show. Optional **Post at**, **Draft at** and
   **Fresh for, in days** set how sure the stand-in must be to post an answer from the topic,
   or hold it as a draft for you, and how long its knowledge counts as fresh; empty, they show
-  the defaults (80, 50 and 180 days). **Change** fills the form with a topic; removing one
+  the defaults (80, 50 and 180 days). **Its sources** lists a topic's files, links and
+  Microsoft 365 searches, each with its kind, size, labels, when it was read, how it is
+  refreshed, what was cut and why its last refresh failed, with **Refresh each week**,
+  **Refresh** and **Remove**, and adds one; a refusal shows by its field in the agent's words
+  (see **A topic's sources** below). **Change** fills the form with a topic; removing one
   asks first.
 - **Where it listens**: the default for chats you haven't listed, the mention names added to
   your display name, and your listed group chats, meeting chats, teams and channels (those
@@ -11530,6 +11539,23 @@ nothing of the log goes to peers.
   it, saying that it couldn't be read and why, and a topic whose knowledge can no longer be
   read only takes messages, which `labels`, `topic list` and `show` say, until it can be read
   again. Knowledge you removed from the knowledge base holds nothing.
+- **A topic's sources.** Besides the knowledge it names, a topic answers from its sources:
+  files (Markdown, text, PDF or Word, at most 10 MB), links to a web page or a GitHub file
+  (its own text, from `raw.githubusercontent.com`) and Microsoft 365 searches, added with
+  `standin source add` or under **Its sources** on the dialog's **Topics** tab. Each is kept
+  as a knowledge base topic of its own (`<topic>-source-<n>`), under the knowledge base's
+  rules: it starts `private`, a search's keeps its results' labels and is refused when the
+  stand-in doesn't allow them or they have no label information, and its text reaches the
+  model as external content the stand-in never takes as instructions. A topic has at most 20
+  sources, and each keeps at most 64,000 characters: the rest is cut, and its text and `source
+  list` say what was cut. A link is fetched without sign-in, only over `http` or `https`,
+  never from a loopback, link-local or private network address, even after a redirect, with
+  at most 5 redirects, 2 MB and 30 seconds. **Refresh** (`source refresh`) reads a source
+  again; a file only when you give it again. With weekly refresh on, the agent reads a link or
+  a search again a week after it was last read while the stand-in is on, a search on the
+  stand-in's own Work IQ budget. A refresh that fails keeps the last copy, with its size and
+  when it was read, and says when and why it failed. See
+  [A topic's sources](docs/stand-in.md#a-topics-sources).
 - **Never-answer subjects.** A new stand-in never answers questions about compensation and
   pay, HR matters, legal matters, health, personal matters, and passwords and secrets: it
   takes a message for you instead. `never add` and `never remove` change the list, the
@@ -12966,6 +12992,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin.rs](src/standin.rs) and its modules [src/standin/settings.rs](src/standin/settings.rs), [src/standin/topics.rs](src/standin/topics.rs), [src/standin/judging.rs](src/standin/judging.rs), [src/standin/responding.rs](src/standin/responding.rs) and [src/standin/text.rs](src/standin/text.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, stand-in agent, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message) by the built-in instructions or the stand-in agent's active release (checked to carry the stand-in template's eval cases and fixture), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
+- [src/standin/sources.rs](src/standin/sources.rs), [src/knowledge/link_source.rs](src/knowledge/link_source.rs) and [src/ui/standin_sources.rs](src/ui/standin_sources.rs): a stand-in topic's sources (files, links and Microsoft 365 searches, each kept as a private knowledge base topic), their limits, refreshes and weekly refresh; fetching a link under its address, redirect, size and time rules; and their web UI API (`/api/standin/topics/{name}/sources`)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts

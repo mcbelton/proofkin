@@ -84,6 +84,11 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
                 "post_at": topic.post_at,
                 "draft_at": topic.draft_at,
                 "fresh_days": topic.fresh_days,
+                "sources": topic
+                    .sources
+                    .iter()
+                    .map(super::standin_sources::source_view)
+                    .collect::<Vec<_>>(),
                 "confidence_shown": topic.thresholds().describe(),
                 "warning": topic.not_allowed(&kb, &labels).map(|why| why.describe()),
                 "shown": topic.describe(),

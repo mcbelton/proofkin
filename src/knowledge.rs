@@ -53,6 +53,7 @@ use serde::Serialize;
 use crate::profile::validate_name;
 
 pub mod decisions;
+pub mod link_source;
 pub mod scope;
 
 use scope::{Kind, Part, Record, Scope, ScopeStore, Sharing, Span};
