@@ -392,11 +392,24 @@ async function openSkill(name) {
     runDialogFor(`Skill: ${name}`);
     $("#run-report").replaceChildren(markdownShown.skill(res.text));
     showSharing("skill", name, res);
+    // Only your own skills have a sharing scope (or one that can't be read).
+    showSkillEditButton(name, Boolean(res.sharing || res.sharing_error));
     $("#run-dialog").showModal();
     $("#run-close").focus();
   } catch (err) {
     toast(err.message, "error");
   }
+}
+
+/** The run dialog's Edit (your own skill `name`, `own`) or Customize (a built-in or plugin
+ * skill): it loads the skill into the form of Plugins & tools › Skills (editSkill, tools.js). */
+function showSkillEditButton(name, own) {
+  const button = $("#run-edit-skill");
+  const verb = own ? "Edit" : "Customize";
+  button.textContent = verb;
+  button.setAttribute("aria-label", `${verb} skill ${name}`);
+  button.onclick = () => editSkill(name, own);
+  button.hidden = false;
 }
 
 /** The lessons of plan-lessons in the run dialog's `report`, newest first, as GET
@@ -758,8 +771,8 @@ async function openTopic(topic) {
 // The knowledge topic the run dialog shows, which its Delete topic deletes (null: none).
 let shownTopic = null;
 
-/** Hides Delete topic, its error and the Sharing box: the run dialog shows no knowledge topic
- * (or skill) now. */
+/** Hides Delete topic, its error, a skill's Edit and the Sharing box: the run dialog shows no
+ * knowledge topic (or skill) now. */
 function hideTopicDelete() {
   shownTopic = null;
   const remove = $("#run-delete-topic");
@@ -767,6 +780,9 @@ function hideTopicDelete() {
   remove.disabled = false;
   remove.textContent = "Delete topic";
   remove.onclick = null;
+  const edit = $("#run-edit-skill");
+  edit.hidden = true;
+  edit.onclick = null;
   $("#run-delete-error").textContent = "";
   hideSharing();
 }

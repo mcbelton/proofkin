@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SKILL-EDIT-WEB-UI",
+      "area": "skills",
+      "claim": "In Plugins & tools › Skills, each of your own skills has Edit beside Remove, and its dialog (Skill: name) has Edit: it loads the skill's name and instructions into the form in Write mode, says \"Editing name\", keeps the name as it is and focuses the instructions. Save changes replaces the skill through POST /api/skills and keeps its sharing scope; Cancel empties the form and leaves the skill unchanged, as removing the skill being edited empties it. Built-in and plugin skills have Customize, in the list and in their dialog, which loads their text under the same name and says before saving that saving makes your own copy, which replaces it for this profile.",
+      "tests": [
+        "ui::editing_a_skill_keeps_its_sharing_and_customize_copies_a_built_in_one"
+      ]
+    }
+  ]
+}

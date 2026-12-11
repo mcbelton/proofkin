@@ -1,0 +1,241 @@
+// Cases for editing skills in Plugins & tools › Skills (#2021), run by tests/ui.rs against the
+// owner's own web UI: the Plugins & tools dialog, the run dialog (Skill: name) and the
+// confirmation dialog of ui/index.html on a small fake page (tests/fake-page.cjs), with the
+// page's own scripts (ui/app.js, ui/markdown.js, ui/md-preview.js and ui/tools.js) calling the
+// real endpoints. tests/ui.rs gives the owner the skill house-style ("Use tabs.") of its own.
+//
+//   node tests/skill_edit.test.cjs http://127.0.0.1:PORT TOKEN
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { loadApp, statement } = require("./app-loader.cjs");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+
+const [base, token] = process.argv.slice(2);
+assert.ok(base && token, "usage: skill_edit.test.cjs BASE_URL TOKEN");
+
+const ui = path.join(__dirname, "..", "ui");
+const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
+const index = read("index.html");
+
+const toasts = [];
+const sandbox = Object.assign(loadApp({}), {
+  document,
+  Node,
+  HTMLElement: Element,
+  signIn: Promise.resolve(),
+  authLost: false,
+  token,
+  SESSION_ENDED: "The session ended",
+  UNREACHABLE: "The agent can't be reached",
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  fetch: (p, options) => fetch(base + p, options),
+  toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
+  state: { trusted: [], squads: [], skills: [] },
+  stamp: (ms) => new Date(ms).toISOString(),
+  console,
+  Intl,
+});
+for (const id of ["tools-dialog", "run-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
+// The summary under Manage, which loadTools updates.
+const summary = new Element("p");
+summary.setAttribute("id", "tools-summary");
+document.body.append(summary);
+vm.runInContext(`"use strict";\n${[statement("const ICONS ="), statement("const andList ="), statement("let shownTopic")].join("\n")}`, sandbox, { filename: "app.js" });
+for (const file of ["markdown.js", "md-preview.js", "tools.js"]) vm.runInContext(read(file), sandbox, { filename: file });
+for (const id of ["#tools-dialog", "#run-dialog", "#confirm-dialog"]) sandbox.guardDialog($(id));
+const page = vm.runInContext("({ openTools, loadTools, tools })", sandbox);
+
+/** What the endpoint answers for `method path` with the page's token, as JSON, with its status. */
+async function raw(method, p, body) {
+  const res = await fetch(base + p, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+const form = () => page.tools.skillForm;
+const skillText = async (name) => (await raw("GET", `/api/skills/${name}`)).body.text;
+/** Skill `name`'s button `words` (Edit, Customize, Remove) in its line of the list. */
+const lineButton = (name, words) => {
+  const line = $("#skill-groups").querySelectorAll("li").find((li) => li.querySelector(".mono")?.textContent === name);
+  assert.ok(line, `${name} is listed`);
+  return line.querySelectorAll("button").find((b) => b.textContent === words) ?? null;
+};
+const groupOf = (name) => {
+  for (const group of $("#skill-groups").querySelectorAll(".skill-group")) {
+    if (group.querySelectorAll(".mono").some((n) => n.textContent === name)) return group.querySelector("h4").textContent;
+  }
+  return null;
+};
+
+/** The form as it is when it adds a skill: empty, its name to type, Save skill alone. */
+function assertAdding(why) {
+  const f = form();
+  assert.equal(f.name.value, "", why);
+  assert.equal(f.text.value, "", why);
+  assert.ok(!f.name.readOnly, `${why}: the name can be typed`);
+  assert.ok(f.editing.hidden, `${why}: no Editing line`);
+  assert.ok(f.cancel.hidden, `${why}: no Cancel`);
+  assert.equal(f.save.textContent, "Save skill", why);
+  assert.equal($("#skill-form-h").textContent, "Add a skill", why);
+}
+
+/** The form as Edit or Customize leaves it for skill `name`, with `text`, in Write mode with
+ * the focus in the instructions. */
+function assertLoaded(name, text, { editing, save, heading }) {
+  const f = form();
+  assert.equal(f.name.value, name);
+  assert.ok(f.name.readOnly, "the name stays as it is");
+  assert.equal(f.text.value, text, "the form holds the skill's text");
+  assert.ok(!f.editing.hidden);
+  assert.equal(f.editing.textContent, editing);
+  assert.equal(f.editing.getAttribute("role"), "status");
+  assert.equal(f.save.textContent, save);
+  assert.equal($("#skill-form-h").textContent, heading);
+  assert.ok(!f.cancel.hidden, "Cancel shows");
+  assert.equal(f.cancel.textContent, "Cancel");
+  assert.equal(f.cancel.nextElementSibling, f.save, "Cancel is left of the save button");
+  assert.ok(!f.preview.previewing(), "in Write mode");
+  assert.ok(f.preview.preview.hidden && !f.text.hidden);
+  assert.equal(f.preview.writeOption.getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, f.text, "the focus is in the instructions");
+  assert.ok($("#tools-dialog").open, "Plugins & tools is open");
+  assert.ok(!$("#panel-skills").hidden, "on Skills");
+  assert.equal($("#tab-skills").getAttribute("aria-selected"), "true");
+}
+
+/** Saves the form from its button: while it saves, the button is disabled and says so. */
+async function saving(label) {
+  const f = form();
+  assert.equal(f.save.textContent, label);
+  f.save.focus();
+  const done = fire(f.save.closest("form"), "submit");
+  assert.ok(f.save.disabled, "the save button is disabled while it saves");
+  assert.equal(f.save.textContent, "Saving…");
+  assert.ok(f.cancel.disabled, "Cancel waits for the save");
+  await done;
+  assert.ok(!f.save.disabled);
+}
+
+async function run() {
+  assert.equal((await raw("PUT", "/api/scopes/skills/house-style", { scope: "own" })).status, 200);
+  const builtIn = await skillText("code-review");
+  assert.ok(builtIn.length > 100, "code-review is built in");
+
+  page.openTools("skills");
+  await page.loadTools();
+  assertAdding("at first");
+  // The textarea's selection, as a browser keeps it (Write / Preview gives it back).
+  form().text.setSelectionRange = () => {};
+
+  // Your own skills have Edit beside Remove; built-in ones have Customize, and no Remove.
+  assert.equal(groupOf("house-style"), "Yours (1)");
+  const edit = lineButton("house-style", "Edit");
+  assert.equal(edit.getAttribute("aria-label"), "Edit skill house-style");
+  assert.equal(edit.nextElementSibling, lineButton("house-style", "Remove"), "Edit is beside Remove");
+  assert.equal(groupOf("code-review"), `Built in (${page.tools.skills.filter((s) => s.source === "built-in").length})`);
+  assert.equal(lineButton("code-review", "Customize").getAttribute("aria-label"), "Customize skill code-review");
+  assert.equal(lineButton("code-review", "Remove"), null);
+  assert.equal(lineButton("code-review", "Edit"), null);
+
+  // Edit fills the form with the skill's text, back in Write mode from the preview.
+  await fire(form().preview.previewOption, "click");
+  assert.ok(form().preview.previewing());
+  await fire(edit, "click");
+  assertLoaded("house-style", "Use tabs.", {
+    editing: "Editing house-style. Save changes replaces its text; it keeps its sharing.",
+    save: "Save changes",
+    heading: "Edit a skill",
+  });
+
+  // Cancel empties the form and leaves the skill as it was; the focus goes back to its Edit.
+  form().text.value = "Use spaces.";
+  await fire(form().cancel, "click");
+  assertAdding("after Cancel");
+  assert.equal(await skillText("house-style"), "Use tabs.", "Cancel leaves the skill unchanged");
+  assert.equal(document.activeElement, lineButton("house-style", "Edit"));
+  assert.equal(toasts.length, 0, `${toasts}`);
+
+  // The skill's dialog has Edit too: it closes the dialog and fills the form.
+  await fire(lineButton("house-style", "house-style"), "click");
+  assert.ok($("#run-dialog").open);
+  assert.equal($("#run-h").textContent, "Skill: house-style");
+  const dialogEdit = $("#run-edit-skill");
+  assert.ok(!dialogEdit.hidden);
+  assert.equal(dialogEdit.textContent, "Edit");
+  assert.equal(dialogEdit.getAttribute("aria-label"), "Edit skill house-style");
+  // The page sets its onclick, as Delete topic's (the fake page fires listeners only).
+  await dialogEdit.onclick();
+  assert.ok(!$("#run-dialog").open, "the skill's dialog closes");
+  assertLoaded("house-style", "Use tabs.", {
+    editing: "Editing house-style. Save changes replaces its text; it keeps its sharing.",
+    save: "Save changes",
+    heading: "Edit a skill",
+  });
+
+  // Save changes replaces the text and keeps the sharing scope.
+  form().text.value = "Use spaces.";
+  await saving("Save changes");
+  assert.equal(form().error.textContent, "");
+  assert.equal(await skillText("house-style"), "Use spaces.");
+  assert.deepEqual((await raw("GET", "/api/scopes/skills/house-style")).body.sharing, { scope: "own", why: "chosen" });
+  assert.equal(toasts.at(-1), "Saved changes to skill house-style: it keeps its sharing");
+  assertAdding("after Save changes");
+  assert.equal(lineButton("house-style", "Edit").parentNode.querySelector(".sharing-badge").textContent, "Own peers");
+  assert.equal(document.activeElement, lineButton("house-style", "Edit"));
+
+  // Customize fills a built-in skill's text under its name, saying before saving that it makes
+  // your own copy which replaces it; Cancel leaves it built in.
+  await fire(lineButton("code-review", "Customize"), "click");
+  const customizing = "Customizing code-review. Saving makes your own copy, which replaces the built-in one for this profile.";
+  assertLoaded("code-review", builtIn, { editing: customizing, save: "Save your copy", heading: "Customize a skill" });
+  await fire(form().cancel, "click");
+  assertAdding("after cancelling Customize");
+  assert.ok(groupOf("code-review").startsWith("Built in"), "Cancel leaves it built in");
+
+  // A built-in skill's dialog has Customize; saving makes it yours, with Edit and Remove.
+  await fire(lineButton("code-review", "code-review"), "click");
+  assert.equal($("#run-edit-skill").textContent, "Customize");
+  assert.equal($("#run-edit-skill").getAttribute("aria-label"), "Customize skill code-review");
+  await $("#run-edit-skill").onclick();
+  assertLoaded("code-review", builtIn, { editing: customizing, save: "Save your copy", heading: "Customize a skill" });
+  form().text.value = `${builtIn}\nAlso check the changelog.\n`;
+  await saving("Save your copy");
+  assert.equal(toasts.at(-1), "Saved skill code-review (it replaces the built-in one). Use it with skill=code-review");
+  assert.equal(groupOf("code-review"), "Yours (2)");
+  assert.ok(lineButton("code-review", "Remove"));
+  assert.equal(await skillText("code-review"), `${builtIn}\nAlso check the changelog.\n`);
+
+  // Removing the skill being edited empties the form, so Save changes can't make it again.
+  await raw("POST", "/api/skills", { name: "scratch", text: "Delete me." });
+  await page.loadTools();
+  await fire(lineButton("scratch", "Edit"), "click");
+  assertLoaded("scratch", "Delete me.", {
+    editing: "Editing scratch. Save changes replaces its text; it keeps its sharing.",
+    save: "Save changes",
+    heading: "Edit a skill",
+  });
+  const removing = fire(lineButton("scratch", "Remove"), "click");
+  assert.ok($("#confirm-dialog").open, "Remove asks first");
+  $("#confirm-dialog").returnValue = "ok";
+  $("#confirm-dialog").close();
+  await removing;
+  assertAdding("after removing the skill being edited");
+  assert.equal((await raw("GET", "/api/skills/scratch")).status, 404);
+
+  // Opening another kind of content hides the dialog's Edit.
+  sandbox.runDialogFor("Knowledge: notes");
+  assert.ok($("#run-edit-skill").hidden);
+
+  assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
+  console.log("ok: Edit and Customize load a skill into the form; saving replaces it and keeps its sharing, Cancel changes nothing");
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
