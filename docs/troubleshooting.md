@@ -76,6 +76,7 @@ name or number that changes.
 | --- | --- | --- |
 | `<peer> stopped before it finished the task` | The peer's agent shut down or restarted in the middle of the task (Ctrl+C, an upgrade, a service restart). Every step running there fails at the same moment with this line. | Nothing at first: it is a machine stop, so the boss resumes the run on its own (see [Did it resume?](#did-it-resume)). |
 | `<peer> went offline before it finished the task` | The peer was taken offline (**Availability**) while it ran the task. | Also a machine stop: the boss resumes it. Bring the peer back online, or let a squad step move. |
+| `waiting for <peer>, which has the branch from step <step>, to come back` | A pull request step's turn came while the member that made its branch wasn't connected (it restarted, say): only that member can open the pull request, so the step waits for it as a running step waits for its peer, up to 15 minutes (900 s) of awake time. With `to finish its upgrade and come back`, the member installs or restarts onto an upgrade the boss asked for. | Wait: the step opens its pull request there once the member is back. If it isn't back in time, the step fails as it did at once before. On a squad, that is `no online member of squad #devboxes can run it: <other member> has no committed branch from step <step>`, which the boss doesn't resume: [resume the run](#resuming-by-hand) once the member is back. Pinned to the member, it is `<peer> is not connected`, a machine stop the boss resumes ([more](pull-request-branch-holder.md)). |
 | `stopped: <boss> was gone for 60 s` | The requester dropped for longer than the task grace, so the worker stopped an ordinary task. | Reconnect; run the task again. `PROOFKIN_TASK_GRACE_SECS` changes the grace. |
 | `stopped: <boss> no longer waits for it` | The requester came back but didn't ask for its running plan step again within two minutes (120 s), or within 30 minutes for a step it named as one its kept runs still wait for after a restart. Its card and result say `task stopped: <boss> no longer waits for it`. | Within 20 minutes of the boss's restart, nothing: the step goes again by itself. Otherwise resume the run ([more](#a-step-stopped-with-no-longer-waits-for-it)). |
 | `cancelled by <name>` | Someone cancelled it. | Nothing; cancelled runs are never resumed by the boss. |
@@ -1125,6 +1126,21 @@ The plan check runs as you type in the web UI and before a plan starts.
   seconds, up to 3 times (**retry 1 of 3**). If the feed says **Stopped asking**, ask again
   once the other install has finished
   ([more](../README.md#shared-install-upgrades)).
+- **A pull request step waits for the member that holds its branch.** Only the member that
+  made the branch can open its pull request. If that member isn't connected when the step's
+  turn comes, or installs or restarts onto an upgrade, the step waits for it as a running step
+  waits for its peer, up to 15 minutes (900 s), and its card says what it waits for:
+  `waiting for worker, which has the branch from step review, to finish its upgrade and come
+  back`. If the member stays away longer, the step fails with the message it failed with
+  before ([what the messages mean](#what-the-messages-mean)).
+- **The boss doesn't restart a member for an upgrade while a step is about to take its
+  branch.** While a pull request step of a running plan is about to take a branch a member
+  holds (the steps before it are done and it hasn't started), the boss doesn't ask that member
+  to upgrade when idle, by hand or automatically: idle, it would restart before the step took
+  the branch. The feed says **Will ask worker to upgrade to v0.40.0 once step ship has taken
+  the branch it holds from step review**, and the boss asks once the step has taken it. A
+  request the member already had isn't taken back, and **Upgrade now** isn't held back: the
+  step then waits for the member as above ([more](pull-request-branch-holder.md)).
 - **When a check fails, rule out the check itself first.** Run the same command by hand in
   the worker's clone. Look at its toolchain ([above](#a-worker-that-cant-build)), its time
   limit (`timed out after 1800s`) and whether the same commit passes CI, before you change

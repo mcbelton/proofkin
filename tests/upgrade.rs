@@ -1905,6 +1905,8 @@ async fn upgrade_now_needs_control_permission_and_installs_at_once() {
 
 /// A worker on the peer protocol that answers plan steps as its test says.
 struct StepPeer {
+    /// The name the boss knows it by.
+    name: String,
     endpoint: iroh::Endpoint,
     _connection: iroh::endpoint::Connection,
     writer: iroh::endpoint::SendStream,
@@ -1913,6 +1915,21 @@ struct StepPeer {
 
 impl StepPeer {
     async fn connect(boss: &Agent, key: &SecretKey, version: &str) -> Self {
+        // The plan's step runs in the worker's data folder, as a real worker shares it.
+        let shares = json!([{"name": "data", "access": "read-only"}]);
+        Self::connect_with(boss, key, "worker", version, shares, false).await
+    }
+
+    /// A worker the boss knows as `name`, on `version`, sharing `shares` with it, that lets it
+    /// ask it to upgrade if `can_upgrade`.
+    async fn connect_with(
+        boss: &Agent,
+        key: &SecretKey,
+        name: &str,
+        version: &str,
+        shares: serde_json::Value,
+        can_upgrade: bool,
+    ) -> Self {
         let endpoint = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(key.clone())
             .alpns(vec![ALPN.to_vec()])
@@ -1932,10 +1949,8 @@ impl StepPeer {
             let hello = reader.next_line().await.unwrap().expect("the boss's hello");
             assert!(hello.contains(r#""type":"hello""#), "{hello}");
             let hello = json!({
-                "type": "hello", "name": "worker", "addr": addr, "version": version,
-                "capabilities": ["copilot"],
-                // The plan's step runs in the worker's data folder, as a real worker shares it.
-                "shares": [{"name": "data", "access": "read-only"}],
+                "type": "hello", "name": name, "addr": addr, "version": version,
+                "capabilities": ["copilot"], "shares": shares, "can_upgrade": can_upgrade,
             });
             let hello: Message = serde_json::from_value(hello).unwrap();
             write_message(&mut writer, &hello).await.unwrap();
@@ -1943,8 +1958,9 @@ impl StepPeer {
         })
         .await
         .expect("the boss connected to the worker");
-        worker_listed(boss, Some(version)).await;
+        peer_listed(boss, name, Some(version)).await;
         Self {
+            name: name.to_owned(),
             endpoint,
             _connection: connection,
             writer,
@@ -1954,16 +1970,35 @@ impl StepPeer {
 
     /// The id of the next task the boss sends.
     async fn task(&mut self) -> u64 {
+        match self
+            .next(|message| matches!(message, Message::TaskRequest { .. }))
+            .await
+        {
+            Message::TaskRequest { task_id, .. } => task_id,
+            _ => unreachable!("a task"),
+        }
+    }
+
+    /// The next message the boss sends that `wanted` takes.
+    async fn next(&mut self, wanted: impl Fn(&Message) -> bool) -> Message {
         tokio::time::timeout(PEER_WAIT, async {
             loop {
                 let line = self.reader.next_line().await.unwrap().expect("boss left");
-                if let Ok(Message::TaskRequest { task_id, .. }) = serde_json::from_str(&line) {
-                    return task_id;
+                if let Ok(message) = serde_json::from_str::<Message>(&line)
+                    && wanted(&message)
+                {
+                    return message;
                 }
             }
         })
         .await
-        .expect("the boss sent the step")
+        .expect("the boss sent it")
+    }
+
+    /// Tells the boss `message`.
+    async fn say(&mut self, message: serde_json::Value) {
+        let message: Message = serde_json::from_value(message).unwrap();
+        write_message(&mut self.writer, &message).await.unwrap();
     }
 
     async fn answer(&mut self, task_id: u64, ok: bool, output: &str, stopped: Option<&str>) {
@@ -1983,19 +2018,37 @@ impl StepPeer {
         write_message(&mut self.writer, &result).await.unwrap();
     }
 
+    /// Answers task `task_id` as done, saying `output`, with its signed `record`.
+    async fn done(&mut self, task_id: u64, output: &str, record: proofkin::evidence::Evidence) {
+        let result = Message::TaskResult {
+            task_id,
+            ok: true,
+            output: output.into(),
+            evidence: Some(Box::new(record)),
+            patch: None,
+            refused: false,
+            stopped: None,
+            model: None,
+            usage: None,
+            round: None,
+            model_refused: None,
+        };
+        write_message(&mut self.writer, &result).await.unwrap();
+    }
+
     /// Goes away, as a worker does when it restarts on its new binary.
     async fn leave(self, boss: &Agent) {
         self.endpoint.close().await;
-        worker_listed(boss, None).await;
+        peer_listed(boss, &self.name, None).await;
     }
 }
 
-/// Waits until the boss lists the worker on `version`, or (None) doesn't list it.
-async fn worker_listed(boss: &Agent, version: Option<&str>) {
+/// Waits until the boss lists peer `name` on `version`, or (None) doesn't list it.
+async fn peer_listed(boss: &Agent, name: &str, version: Option<&str>) {
     tokio::time::timeout(PEER_WAIT, async {
         loop {
             let peers = boss.peers();
-            let worker = peers.iter().find(|peer| peer.name == "worker");
+            let worker = peers.iter().find(|peer| peer.name == name);
             match (worker, version) {
                 (None, None) => return,
                 (Some(worker), Some(version)) if worker.version.as_deref() == Some(version) => {
@@ -2134,6 +2187,417 @@ async fn a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].run, run.id);
     assert_eq!(pending[0].reason, format!("ship stopped on worker: {why}"));
+    boss.shutdown().await;
+}
+
+/// The step whose branch the pull request steps below open, made on worker.
+const REVIEW: &str = "review @worker:app Review the change";
+/// The pull request step on #devboxes that opens review's branch.
+const SHIP_ON_SQUAD: &str = "ship after review pr #devboxes:app";
+
+/// What the workers of these plans share with the boss: folder app, which takes pull request
+/// steps.
+fn app_share() -> serde_json::Value {
+    json!([{"name": "app", "access": "workspace-write", "pull_requests": true}])
+}
+
+/// A boss on the newer release that allows worker (`worker`) and other (`other`), the plan
+/// step's grace for its peer `grace` if given, with its events.
+async fn holder_boss(
+    worker: &SecretKey,
+    other: &SecretKey,
+    grace: Option<Duration>,
+) -> (
+    Agent,
+    tokio::sync::mpsc::UnboundedReceiver<proofkin::agent::Event>,
+) {
+    let mut config = peer_config("boss", PEER_UPGRADE);
+    config.trust.allow(allow("worker", worker.public(), false));
+    config.trust.allow(allow("other", other.public(), false));
+    if let Some(grace) = grace {
+        config.step_task_grace = grace;
+    }
+    Agent::bind(config).await.unwrap()
+}
+
+/// Runs step `REVIEW` and pull request step `ship` with #devboxes of worker and other, resumed
+/// with review done on worker (`key`): its work committed to branch p2p/boss/1-1, as its signed
+/// record says. Each card of ship's that waits for a peer goes to the receiver.
+fn run_holder_plan(
+    boss: &Agent,
+    key: &SecretKey,
+    ship: &str,
+) -> (
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let reviewed = StepState::Done {
+        peer: "worker".into(),
+        output: REVIEWED.into(),
+        evidence: Some(review_record(boss, key)),
+        verified: true,
+        patch: None,
+        model: None,
+        note: None,
+    };
+    run_holder_steps(boss, ship, Some(reviewed))
+}
+
+/// What worker says it did in step review.
+const REVIEWED: &str = "Reviewed the change and fixed what it found";
+
+/// Worker's (`key`) signed record of step review for `boss`: its work committed to branch
+/// p2p/boss/1-1 of folder app.
+fn review_record(boss: &Agent, key: &SecretKey) -> proofkin::evidence::Evidence {
+    use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
+    let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key.public(), boss.id(), 1);
+    evidence.share = Some("app".into());
+    evidence.git = Some(GitCommit {
+        branch: "p2p/boss/1-1".into(),
+        base: "base".into(),
+        commit: Some("c1".into()),
+        files: vec!["parser.rs".into()],
+        patch_sha256: None,
+        merged: None,
+        left_out: Vec::new(),
+    });
+    evidence.sign(REVIEWED, key)
+}
+
+/// Runs step `REVIEW` and pull request step `ship` with #devboxes of worker and other, resumed
+/// with review ended as `reviewed` says, else running review too. Each card of ship's that waits
+/// for a peer goes to the receiver.
+fn run_holder_steps(
+    boss: &Agent,
+    ship: &str,
+    reviewed: Option<StepState>,
+) -> (
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (cards, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let boss = boss.clone();
+    let plan = Plan::parse(&format!("{REVIEW}\n{ship}")).unwrap();
+    let run = tokio::spawn(async move {
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["worker".into(), "other".into()])
+            .unwrap();
+        let mut ctx = RunContext::default();
+        if let Some(reviewed) = reviewed {
+            ctx.resume.finished.insert("review".into(), reviewed);
+        }
+        run_plan_with(&boss, &squads, &plan, &ctx, move |id, state| {
+            if let StepState::WaitingForPeer { progress } = state
+                && id == "ship"
+            {
+                let _ = cards.send(progress.text.clone());
+            }
+        })
+        .await
+    });
+    (run, waiting)
+}
+
+/// The next card of a step that waits for a peer.
+async fn next_card(waiting: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+    tokio::time::timeout(PEER_WAIT, waiting.recv())
+        .await
+        .expect("the step waits")
+        .unwrap()
+}
+
+/// What a worker says of its upgrade `request_id`: that it is in `state`.
+fn upgrade_status(request_id: u64, state: &str) -> serde_json::Value {
+    json!({"type": "upgrade_status", "request_id": request_id, "status": {"state": state}})
+}
+
+/// What an idle worker says of its load, paused by its owner or not.
+fn idle_load(paused: bool) -> serde_json::Value {
+    json!({"type": "load", "running": 0, "queued": 0, "slots": 2, "paused": paused})
+}
+
+/// The pull request task the boss sends `worker`, by its id, once it asks it to open its pull
+/// request from the branch step review made.
+async fn pull_request_task(worker: &mut StepPeer) -> u64 {
+    let Message::TaskRequest { task_id, task, .. } = worker
+        .next(|message| matches!(message, Message::TaskRequest { .. }))
+        .await
+    else {
+        unreachable!("a task");
+    };
+    let branch = task.pull_request.as_ref().map(|ask| ask.branch.as_str());
+    assert_eq!(branch, Some("p2p/boss/1-1"), "{task:?}");
+    task_id
+}
+
+/// Waits for `ship` to end as the pull request the worker opened.
+async fn opened_by_worker(
+    run: tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+) {
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the plan finished")
+        .unwrap();
+    assert!(
+        matches!(&states["ship"], StepState::Done { peer, output, .. }
+            if peer == "worker" && output == "pull request #7 opened"),
+        "{states:?}"
+    );
+}
+
+/// Issue #2111: a pull request step whose branch's member isn't connected (it went away to
+/// restart, say) waits for it rather than fail at once, as a running step waits for its peer,
+/// its card saying what it waits for, though another member of its squad is connected. Once
+/// the member is back, the step opens its pull request there, from that branch.
+#[tokio::test]
+async fn a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_it_there_once_back()
+{
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let _other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
+    let worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), false).await;
+    worker.leave(&boss).await;
+    let (run, mut waiting) = run_holder_plan(&boss, &key, SHIP_ON_SQUAD);
+    assert_eq!(
+        next_card(&mut waiting).await,
+        "waiting for worker, which has the branch from step review, to come back"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !run.is_finished(),
+        "the step waits while the worker is away"
+    );
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), false).await;
+    let task = pull_request_task(&mut worker).await;
+    worker
+        .answer(task, true, "pull request #7 opened", None)
+        .await;
+    opened_by_worker(run).await;
+    boss.shutdown().await;
+}
+
+/// Issue #2111: a pull request step whose branch's member stays away past the grace a running
+/// step's peer has to come back (here 2 s) fails as it failed at once before. On a squad: no
+/// online member of it can run the step, as the other member doesn't hold the branch. Pinned
+/// to that member: it isn't connected, a machine stop, and the step doesn't wait on for good.
+#[tokio::test]
+async fn a_pull_request_step_whose_branchs_member_stays_away_fails_as_before() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let grace = Duration::from_secs(2);
+    let (boss, _events) = holder_boss(&key, &other_key, Some(grace)).await;
+    let _other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
+    let on_squad = "no online member of squad #devboxes can run it: other has no committed \
+                    branch from step review";
+    let pinned = "worker is not connected";
+    for (ship, failed, machine) in [
+        (SHIP_ON_SQUAD, on_squad, None),
+        ("ship after review pr @worker:app", pinned, Some(pinned)),
+    ] {
+        let started = std::time::Instant::now();
+        let (run, mut waiting) = run_holder_plan(&boss, &key, ship);
+        assert_eq!(
+            next_card(&mut waiting).await,
+            "waiting for worker, which has the branch from step review, to come back",
+            "{ship}"
+        );
+        let states = tokio::time::timeout(PEER_WAIT, run)
+            .await
+            .expect("the step gave up waiting")
+            .unwrap();
+        assert!(started.elapsed() >= grace, "{ship}: it waited its grace");
+        let StepState::Failed {
+            peer,
+            error,
+            machine_stop,
+            ..
+        } = &states["ship"]
+        else {
+            panic!("{ship}: {states:?}")
+        };
+        assert_eq!(peer, &None, "{ship}");
+        assert_eq!(error, failed, "{ship}");
+        assert_eq!(machine_stop.as_deref(), machine, "{ship}");
+    }
+    boss.shutdown().await;
+}
+
+/// Issue #2111: a pull request step whose branch's member installs an upgrade the boss asked
+/// for isn't sent to it meanwhile: it waits for the upgrade to end, its card saying so, as the
+/// member restarts onto it and goes away. Once the member is back on the new release, the step
+/// opens its pull request there.
+#[tokio::test]
+async fn a_pull_request_step_waits_for_the_member_holding_its_branch_to_restart_onto_its_upgrade() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let _other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), true).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    let Message::UpgradeRequest { request_id, .. } = worker
+        .next(|message| matches!(message, Message::UpgradeRequest { .. }))
+        .await
+    else {
+        unreachable!("an upgrade request");
+    };
+    worker.say(upgrade_status(request_id, "installing")).await;
+    peer_report(&boss, "worker is installing v0.40.0").await;
+    let (run, mut waiting) = run_holder_plan(&boss, &key, SHIP_ON_SQUAD);
+    let upgrading = "waiting for worker, which has the branch from step review, to finish its \
+                     upgrade and come back";
+    assert_eq!(next_card(&mut waiting).await, upgrading);
+    let task = worker.next(|message| matches!(message, Message::TaskRequest { .. }));
+    let sent = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(sent.is_err(), "sent to a member installing an upgrade");
+    worker.say(upgrade_status(request_id, "restarting")).await;
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    worker.leave(&boss).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !run.is_finished(),
+        "the step waits while the worker restarts"
+    );
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_UPGRADE, app_share(), true).await;
+    let task = pull_request_task(&mut worker).await;
+    worker
+        .answer(task, true, "pull request #7 opened", None)
+        .await;
+    opened_by_worker(run).await;
+    assert!(
+        waiting.try_recv().is_err(),
+        "its card said the same all along"
+    );
+    boss.shutdown().await;
+}
+
+/// Issue #2111, its race: the member that did the work before a pull request step restarts
+/// onto the upgrade the boss asked it for in the same second that work ends. The step, sent to
+/// it as it began to install, is refused, and the member goes away to restart: the step waits
+/// for it rather than fail as it goes, for want of a member with its branch, its card saying
+/// so, and opens its pull request there once the member is back.
+#[tokio::test]
+async fn a_pull_request_step_waits_for_the_member_that_restarts_onto_its_upgrade_as_its_review_ends()
+ {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let _other =
+        StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), true).await;
+    let (run, mut waiting) = run_holder_steps(&boss, SHIP_ON_SQUAD, None);
+    let review = worker.task().await;
+    // Asked to upgrade while it reviews, it waits to be idle.
+    boss.request_peer_upgrade("worker").unwrap();
+    let Message::UpgradeRequest { request_id, .. } = worker
+        .next(|message| matches!(message, Message::UpgradeRequest { .. }))
+        .await
+    else {
+        unreachable!("an upgrade request");
+    };
+    worker.say(upgrade_status(request_id, "waiting")).await;
+    // Its review done, it is idle: it installs the upgrade at once, refuses the pull request
+    // step the boss sends it meanwhile, and restarts.
+    worker
+        .done(review, REVIEWED, review_record(&boss, &key))
+        .await;
+    let ship = pull_request_task(&mut worker).await;
+    worker.say(upgrade_status(request_id, "installing")).await;
+    worker.answer(ship, false, UPGRADING, Some(UPGRADING)).await;
+    worker.say(upgrade_status(request_id, "restarting")).await;
+    assert_eq!(
+        next_card(&mut waiting).await,
+        format!(
+            "waiting for worker to finish installing a Proofkin upgrade; waiting up to {} s \
+             for it to come back",
+            boss.step_task_grace().as_secs()
+        )
+    );
+    worker.leave(&boss).await;
+    assert_eq!(
+        next_card(&mut waiting).await,
+        "waiting for worker, which has the branch from step review, to finish its upgrade and \
+         come back"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !run.is_finished(),
+        "the step waits while the worker restarts"
+    );
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_UPGRADE, app_share(), true).await;
+    let task = pull_request_task(&mut worker).await;
+    worker
+        .answer(task, true, "pull request #7 opened", None)
+        .await;
+    opened_by_worker(run).await;
+    boss.shutdown().await;
+}
+
+/// Issue #2111: the boss doesn't ask a member to upgrade when idle while a pull request step of
+/// a running plan is about to take the branch the member holds (here the step waits for the
+/// member, paused, to resume): idle, the member would restart before the step took it. Its feed
+/// says what the request waits for, and the member is asked once the step has taken the branch,
+/// after the step's task, which keeps it busy until it is done.
+#[tokio::test]
+async fn the_boss_asks_the_member_holding_a_branch_to_upgrade_once_its_step_has_taken_it() {
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), true).await;
+    worker.say(idle_load(true)).await;
+    let paused = |boss: &Agent| {
+        boss.peers()
+            .iter()
+            .any(|peer| peer.name == "worker" && peer.pause().is_some())
+    };
+    tokio::time::timeout(PEER_WAIT, async {
+        while !paused(&boss) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss sees the worker paused");
+    let (run, mut waiting) = run_holder_plan(&boss, &key, SHIP_ON_SQUAD);
+    let card = next_card(&mut waiting).await;
+    assert!(card.contains("worker is paused by its owner"), "{card}");
+    boss.request_peer_upgrade("worker").unwrap();
+    peer_report(
+        &boss,
+        "Will ask worker to upgrade to v0.40.0 once step ship has taken the branch it holds \
+         from step review",
+    )
+    .await;
+    assert_eq!(boss.peer_upgrade_status(key.public()), Some("waiting"));
+    worker.say(idle_load(false)).await;
+    let first = worker
+        .next(|message| {
+            matches!(
+                message,
+                Message::TaskRequest { .. } | Message::UpgradeRequest { .. }
+            )
+        })
+        .await;
+    let Message::TaskRequest { task_id, .. } = first else {
+        panic!("asked to upgrade before its step took its branch: {first:?}");
+    };
+    let asked = worker
+        .next(|message| matches!(message, Message::UpgradeRequest { .. }))
+        .await;
+    assert!(
+        matches!(&asked, Message::UpgradeRequest { version, .. } if version == PEER_UPGRADE),
+        "{asked:?}"
+    );
+    peer_report(&boss, "Asked worker to upgrade to v0.40.0").await;
+    worker
+        .answer(task_id, true, "pull request #7 opened", None)
+        .await;
+    opened_by_worker(run).await;
     boss.shutdown().await;
 }
 

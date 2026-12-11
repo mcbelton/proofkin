@@ -1318,6 +1318,14 @@ and `a_plan_step_whose_peer_stays_away_after_its_upgrade_fails_as_a_machine_stop
 `tests/upgrade.rs`, and `an_older_peers_upgrade_refusal_is_a_machine_stop` in
 `src/plan.rs` (claim UPG-1264).
 
+A pull request step whose branch's member isn't connected, or installs or restarts onto an
+upgrade, doesn't go elsewhere or fail at once either: only that member has the branch, so the
+step waits for it within the same grace, its card saying so (**waiting for worker, which has
+the branch from step review, to come back**), and opens its pull request there once it is
+back. Meanwhile the boss doesn't ask that member to upgrade when idle while such a step is
+about to take its branch: it asks once the step has taken it (#2111, [When the member holding
+a pull request's branch is away](docs/pull-request-branch-holder.md)).
+
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
 sleep doesn't use up a peer's grace. If the peer stays away, the ordinary tasks you gave
@@ -3238,7 +3246,9 @@ pinned to a peer that is offline, on standby or asleep, doesn't stop its plan: i
 grace period (`move-after=`, 10 minutes by default), then moves to a squad it can run in,
 its card saying where and why ([a pinned step follows its squad](#plan-move)). With
 `pin=strict`, or for a pinned step that doesn't move, such as a pull request or team step,
-it fails as before, and the named peer has up to an hour from the stop to reconnect.
+it fails as before, and the named peer has up to an hour from the stop to reconnect. A pull
+request step first waits up to 15 minutes for the member that holds its branch
+([more](docs/pull-request-branch-holder.md)).
 Time a step or a pull request round spends merging main into its work or resolving the
 conflicts that brings counts apart from its `timeout=`, as queue time does, up to as long as
 its timeout. If its timeout still cancels it while it merges (it merged longer than its
@@ -3465,7 +3475,9 @@ because another agent of its install was upgrading it
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
 fallback steps until it upgrades, though it still takes the pull request and its rounds for
-a branch it holds (see `proofkin plans upgrade-drain`).
+a branch it holds (see `proofkin plans upgrade-drain`). A peer holding a branch that a pull
+request step of a running plan is about to take is asked only once the step has taken it
+([more](docs/pull-request-branch-holder.md#the-boss-holds-back-the-upgrade)).
 
 #### Fix main first
 
@@ -13102,6 +13114,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
+- [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, and the boss holding back that member's upgrade until the step has taken the branch
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

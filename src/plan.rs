@@ -82,6 +82,7 @@ mod controls;
 pub mod conventions;
 mod finished_runs;
 mod forecast;
+mod holder_waits;
 mod live_squads;
 mod m365;
 pub mod merge_queue;

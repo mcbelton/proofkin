@@ -133,7 +133,10 @@ share the folder with the access the step needs. Its card says where it moved an
 of a pull request step on a squad, the plan check counts the members of the squad it would
 move to as able to make the branch, so the plan passes while its peer is asleep, and the
 pull request opens from the member that made the branch
-([#2063](https://github.com/mcbelton/proofkin/issues/2063)).
+([#2063](https://github.com/mcbelton/proofkin/issues/2063)). If that member isn't connected
+when the pull request step's turn comes, or restarts onto an upgrade, the step waits up to 15
+minutes for it to come back rather than fail at once
+([when the member holding a pull request's branch is away](pull-request-branch-holder.md)).
 
 For a step that truly needs its machine, such as one that uses hardware, a tool or files
 only that machine has, write `pin=strict`:

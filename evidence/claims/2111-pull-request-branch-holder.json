@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "PR-BRANCH-HOLDER-WAIT-2111",
+      "area": "plans",
+      "claim": "A pull request step whose branch is held by a member that isn't connected (it went away to restart, say) waits for it rather than failing at once, as a running step waits for its peer to reconnect, though another member of its squad is connected: its card says \"waiting for worker, which has the branch from step review, to come back\". The holder is the member that committed the work the step opens, when only it can take the step where it goes: a member of its squad (or #any), or the peer it is pinned to. Once the member is back, the step opens its pull request there, from that branch; a member that comes back ends the wait, and its next absence gets a grace of its own (issue #2111).",
+      "tests": [
+        "upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_it_there_once_back",
+        "lib::plan::holder_waits::a_pull_request_steps_branch_is_held_by_the_member_that_committed_it",
+        "lib::plan::holder_waits::a_pull_request_step_waits_for_the_member_holding_its_branch_up_to_its_grace"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-GIVE-UP-2111",
+      "area": "plans",
+      "claim": "A pull request step whose branch's member stays away past the grace a running step's peer has to come back (the plan step grace, 900 s of awake time by default) fails with what it failed with at once before: \"no online member of squad #devboxes can run it: other has no committed branch from step review\". A member no longer on the allowlist leaves nothing to wait for, and a step that waited for a member since removed from it gives up at once (issue #2111).",
+      "tests": [
+        "upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_as_before",
+        "lib::plan::holder_waits::a_pull_request_step_waits_for_the_member_holding_its_branch_up_to_its_grace"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-UPGRADE-2111",
+      "area": "plans",
+      "claim": "A pull request step whose branch's member installs an upgrade the boss asked for, stops its tasks to install one now, or says it restarts onto one is not sent to it meanwhile: it waits for the upgrade to end, within the same grace as the member goes away to restart, its card saying \"waiting for worker, which has the branch from step review, to finish its upgrade and come back\", and opens its pull request there once the member is back on the new release. In the issue's race, where the member restarts onto the upgrade in the same second its work before the step ends, and refuses the step it was sent as it began to install, the step waits for it the same way rather than fail as the member goes. The member's upgrade status says restarting from its report until its connection ends, and the boss knows it restarts until it connects again, not for a later absence (issue #2111).",
+      "tests": [
+        "upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_to_restart_onto_its_upgrade",
+        "upgrade::a_pull_request_step_waits_for_the_member_that_restarts_onto_its_upgrade_as_its_review_ends",
+        "lib::plan::holder_waits::a_pull_request_step_waits_for_the_member_holding_its_branch_to_finish_its_upgrade",
+        "lib::agent::upgrade_holds::the_boss_asks_a_peer_to_upgrade_only_once_the_branch_it_holds_is_taken"
+      ]
+    },
+    {
+      "id": "PR-BRANCH-HOLDER-UPGRADE-HOLD-2111",
+      "area": "peer upgrades",
+      "claim": "The boss doesn't ask a member to upgrade when idle (by hand, by command or automatically) while a pull request step of a running plan is about to take a branch that member holds: one that hasn't started, whose steps before it are done, that isn't paused or following an open pull request, and that only that member can take. Its feed says \"Will ask worker to upgrade to v0.40.0 once step ship has taken the branch it holds from step review\", the member's upgrade status says waiting, and asking again answers that it already has a request. Once the step has taken the branch, the boss asks the member, after the step's task. Upgrade now isn't held back (issue #2111).",
+      "tests": [
+        "upgrade::the_boss_asks_the_member_holding_a_branch_to_upgrade_once_its_step_has_taken_it",
+        "lib::plan::holder_waits::a_pull_request_step_about_to_take_its_branch_holds_its_members_upgrade",
+        "lib::agent::upgrade_holds::the_boss_asks_a_peer_to_upgrade_only_once_the_branch_it_holds_is_taken",
+        "lib::agent::upgrade_holds::upgrade_now_isnt_held_back_for_a_branch_the_peer_holds"
+      ]
+    }
+  ]
+}

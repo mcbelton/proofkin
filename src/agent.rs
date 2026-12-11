@@ -47,6 +47,7 @@ mod refusals;
 mod repo_links;
 mod slots;
 mod tasks;
+mod upgrade_holds;
 mod workspace;
 pub(crate) use approvals::ApprovalSteps;
 pub use approvals::{Answer, ApprovalAsk, ApprovalInfo, CHANGES_ASKED};
@@ -68,6 +69,7 @@ pub use peer_upgrade::{
 };
 pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
+pub use upgrade_holds::{BranchHold, BranchHolds};
 
 #[cfg(test)]
 use chat::ContextReleasePause;
