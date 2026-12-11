@@ -1,6 +1,6 @@
 // Proofkin web UI: Plugins & tools. Import plugins (reviewed before anything is
 // kept; importing runs nothing), offer MCP servers in shared folders, and add the
-// profile's own skills and agents. Uses app.js helpers: $, el, api, toast,
+// profile's own skills and agents. Uses app.js helpers: $, el, api, toast, state,
 // confirmDialog, radioGroup, openSkill, loadSkills, ACCESS_SHORT, sharingBadge, sharingSummary.
 // Plugin and server text is rendered with textContent only.
 "use strict";
@@ -906,9 +906,13 @@ function buildSkillsPanel() {
   });
   const error = el("p", { class: "form-error", role: "alert" });
   const save = el("button", { "data-icon": "save", type: "submit", class: "btn primary" }, "Save skill");
+  const cancel = el("button", { type: "button", class: "btn", hidden: true, onclick: () => endSkillEdit(true) }, "Cancel");
+  const heading = el("h3", { id: "skill-form-h", text: "Add a skill" });
+  const editing = el("p", { class: "small", id: "skill-editing", role: "status", hidden: true });
   // The label names the text box, so the field comes first; then Write / Preview wraps the box.
   const instructions = field("Instructions (Markdown)", text);
-  mdPreview.attach(text, { name: "the skill", shown: "skill" });
+  const preview = mdPreview.attach(text, { name: "the skill", shown: "skill" });
+  tools.skillForm = { name, text, file, error, save, cancel, heading, editing, preview };
   const form = el("form", {
     class: "tool-form", novalidate: true,
     onsubmit: async (e) => {
@@ -919,32 +923,44 @@ function buildSkillsPanel() {
         text.focus();
         return;
       }
+      const edited = tools.skillEdit;
       save.disabled = true;
+      cancel.disabled = true;
       save.textContent = "Saving…";
       try {
         const res = await api("/api/skills", { method: "POST", body: JSON.stringify({ name: name.value.trim(), text: text.value }) });
         const replaced = { "built-in": " (it replaces the built-in one)", profile: " (it replaces your earlier one)", plugin: " (used instead of the plugin's)" }[res.replaced] ?? "";
-        toast(`Saved skill ${res.name}${replaced}. Use it with skill=${res.name}`);
-        name.value = "";
-        text.value = "";
-        file.value = "";
-        await loadTools();
+        toast(edited?.own
+          ? `Saved changes to skill ${res.name}: it keeps its sharing`
+          : `Saved skill ${res.name}${replaced}. Use it with skill=${res.name}`);
+        if (edited) {
+          endSkillEdit(false);
+          await loadTools();
+          focusSkillLine(res.name);
+        } else {
+          name.value = "";
+          text.value = "";
+          file.value = "";
+          await loadTools();
+        }
       } catch (err) {
         error.textContent = err.message;
       } finally {
         save.disabled = false;
-        save.textContent = "Save skill";
+        cancel.disabled = false;
+        save.textContent = skillSaveLabel();
       }
     },
   },
+  editing,
   el("div", { class: "form-actions start" }, el("label", { class: "btn small file-btn" }, "Load a SKILL.md or Markdown file…", file)),
   field("Name", name, "Optional when its front matter has a name: line. The same name as a built-in skill replaces it for this profile."),
   instructions,
   error,
-  el("div", { class: "form-actions" }, save));
+  el("div", { class: "form-actions" }, cancel, save));
   $("#panel-skills").replaceChildren(
     el("section", { class: "tool-section" },
-      el("h3", { text: "Add a skill" }),
+      heading,
       el("p", { class: "muted small", text: "A skill is Markdown instructions agents follow in a plan step (skill=name), so every peer works the same way whichever provider runs it." }),
       form),
     el("section", { class: "tool-section" },
@@ -956,22 +972,106 @@ function renderSkillList() {
   const box = $("#skill-groups");
   if (!box) return;
   $("#skill-list-h").textContent = `Skills (${tools.skills.length})`;
-  const group = (title, skills, removable) => skills.length ? el("div", { class: "skill-group" },
+  const group = (title, skills, own) => skills.length ? el("div", { class: "skill-group" },
     el("h4", { text: `${title} (${skills.length})` }),
     el("ul", { class: "tool-list compact" }, ...skills.map((s) => el("li", { class: "tool-item" },
       el("div", { class: "task-top" },
-        el("button", { type: "button", class: "btn link", onclick: () => openSkill(s.name), "aria-label": `View skill ${s.name}${removable ? `, ${sharingSummary(s.sharing)}` : ""}` },
+        el("button", { type: "button", class: "btn link", onclick: () => openSkill(s.name), "aria-label": `View skill ${s.name}${own ? `, ${sharingSummary(s.sharing)}` : ""}` },
           el("span", { class: "mono", text: s.name })),
         s.plugin ? el("span", { class: "badge neutral", text: `plugin ${s.plugin}` }) : null,
         // Your own skills go only where their sharing scope says (#1551): change it in View.
-        removable ? sharingBadge(s.sharing, "skill") : null,
-        removable ? el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
+        own ? sharingBadge(s.sharing, "skill") : null,
+        el("button", {
+          "data-icon": "edit", type: "button", class: "btn small", "data-skill-edit": s.name,
+          "aria-label": `${own ? "Edit" : "Customize"} skill ${s.name}`, onclick: () => editSkill(s.name, own),
+        }, own ? "Edit" : "Customize"),
+        own ? el("button", { "data-icon": "trash", type: "button", class: "btn small danger", onclick: () => removeSkill(s.name) }, "Remove") : null),
       s.description ? el("div", { class: "task-meta", text: s.description }) : null)))) : null;
   box.replaceChildren(...[
     group("Yours", tools.skills.filter((s) => s.source === "profile"), true),
     group("From plugins", tools.skills.filter((s) => s.source === "plugin"), false),
     group("Built in", tools.skills.filter((s) => s.source === "built-in"), false),
   ].filter(Boolean));
+}
+
+/** The Skills form's save button's words: Save changes while editing your own skill, Save
+ * your copy while customizing a built-in or plugin one, else Save skill. */
+function skillSaveLabel() {
+  const edit = tools.skillEdit;
+  return !edit ? "Save skill" : edit.own ? "Save changes" : "Save your copy";
+}
+
+/** Shows in the Skills form what it does now (tools.skillEdit): adding a skill, editing your
+ * own (its name kept, Save changes and Cancel), or customizing a built-in or plugin one, which
+ * says before saving that it makes your own copy that replaces it for this profile. */
+function drawSkillEdit() {
+  const f = tools.skillForm;
+  const edit = tools.skillEdit;
+  f.name.readOnly = Boolean(edit);
+  f.cancel.hidden = !edit;
+  f.editing.hidden = !edit;
+  f.save.textContent = skillSaveLabel();
+  if (!edit) {
+    f.heading.textContent = "Add a skill";
+    f.editing.replaceChildren();
+    return;
+  }
+  const name = el("span", { class: "mono", text: edit.name });
+  if (edit.own) {
+    f.heading.textContent = "Edit a skill";
+    f.editing.replaceChildren("Editing ", name, ". Save changes replaces its text; it keeps its sharing.");
+  } else {
+    f.heading.textContent = "Customize a skill";
+    f.editing.replaceChildren("Customizing ", name,
+      `. Saving makes your own copy, which replaces ${edit.plugin ? `plugin ${edit.plugin}'s` : "the built-in one"} for this profile.`);
+  }
+}
+
+/** Loads skill `name` into the Skills form: your own (`own`) to edit, keeping its name and its
+ * sharing; else a built-in or plugin skill to customize under the same name. Plugins & tools
+ * opens on Skills (the skill's dialog closes), in Write mode, with the focus in the
+ * instructions. A skill that can't be read changes nothing and says why. */
+async function editSkill(name, own) {
+  let res;
+  try {
+    res = await api(`/api/skills/${encodeURIComponent(name)}`);
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  }
+  if ($("#run-dialog").open) $("#run-dialog").close();
+  if ($("#tools-dialog").open) selectTab("skills");
+  else openTools("skills");
+  const f = tools.skillForm;
+  const listed = [...tools.skills, ...(state.skills ?? [])].find((s) => s.name === name);
+  tools.skillEdit = { name, own, plugin: own ? null : listed?.plugin ?? null };
+  f.name.value = name;
+  f.text.value = res.text;
+  f.file.value = "";
+  f.error.textContent = "";
+  drawSkillEdit();
+  f.preview.show(false);
+  f.text.focus();
+}
+
+/** Stops editing or customizing a skill: the form is empty again, to add one, and the skill is
+ * as it was. Cancelled (`cancelled`), the focus goes back to the skill's button in the list. */
+function endSkillEdit(cancelled) {
+  const f = tools.skillForm;
+  const name = tools.skillEdit?.name;
+  tools.skillEdit = null;
+  f.name.value = "";
+  f.text.value = "";
+  f.file.value = "";
+  f.error.textContent = "";
+  drawSkillEdit();
+  if (cancelled) focusSkillLine(name);
+}
+
+/** Focuses skill `name`'s Edit or Customize in the list, else the form's Name field. */
+function focusSkillLine(name) {
+  const button = [...($("#skill-groups")?.querySelectorAll("button[data-skill-edit]") ?? [])].find((b) => b.dataset.skillEdit === name);
+  (button ?? tools.skillForm.name).focus();
 }
 
 async function removeSkill(name) {
@@ -985,6 +1085,8 @@ async function removeSkill(name) {
   try {
     await api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
     toast(`Removed skill ${name}`);
+    // The form no longer edits a skill that is gone: saving would make it again, unshared.
+    if (tools.skillEdit?.name === name) endSkillEdit(false);
     await loadTools();
   } catch (err) {
     toast(err.message, "error");

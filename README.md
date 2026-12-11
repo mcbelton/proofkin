@@ -5997,7 +5997,14 @@ proofkin skill import .\skills\changelog --profile boss                         
 ```
 
 In the web UI, **Plugins & tools › Skills** adds a skill (pasted, or loaded from a
-`SKILL.md`) and lists yours, those of your plugins and the built-in ones. Skills also come
+`SKILL.md`) and lists yours, those of your plugins and the built-in ones. Each of your own
+skills has **Edit**, beside **Remove** and in its dialog (**Skill: *name***): it loads the
+skill into the form, which says "Editing *name*" and keeps its name as it is, so you can
+change its instructions. **Save changes** replaces its text and keeps its sharing; **Cancel**
+empties the form and leaves the skill as it was. Built-in and plugin skills have
+**Customize** instead: it loads their text under the same name, and the form says before you
+save that saving makes your own copy, which replaces it for this profile (**Save your
+copy**). Skills also come
 in [plugins](#plugins-skills-agents-and-mcp-servers-packaged-together). A linked
 repository's folder can have a skill of its own, drafted from its docs and build files and
 reviewed by you, that its tasks follow unless their step names skills: see

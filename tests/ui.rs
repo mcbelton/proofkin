@@ -26233,6 +26233,53 @@ async fn the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_own
     agent.shutdown().await;
 }
 
+/// Plugins & tools › Skills edits your own skills and customizes built-in ones (#2021;
+/// tests/skill_edit.test.cjs, on the page's own scripts against the owner's web UI): Edit,
+/// beside Remove and in the skill's dialog, fills the form with the skill's text in Write mode,
+/// says "Editing name", keeps the name and focuses the instructions; Save changes replaces the
+/// text and keeps the sharing scope; Cancel empties the form and leaves the skill unchanged;
+/// removing the skill being edited empties the form too; Customize fills a built-in skill's
+/// text under its name, saying first that saving makes your own copy, which replaces it for
+/// this profile.
+#[tokio::test]
+async fn editing_a_skill_keeps_its_sharing_and_customize_copies_a_built_in_one() {
+    use proofkin::knowledge::scope::{Scope, Why};
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    profile.skills().add("house-style", "Use tabs.").unwrap();
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skill_edit.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the skill editing tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    let skills = profile.skills();
+    assert_eq!(skills.text("house-style").unwrap(), "Use spaces.");
+    let sharing = skills.sharing("house-style").unwrap().unwrap();
+    assert_eq!((sharing.scope, sharing.why), (Scope::Own, Why::Chosen));
+    let own: Vec<_> = skills
+        .list()
+        .into_iter()
+        .filter(|s| s.source == "profile")
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(own, ["code-review", "house-style"]);
+    assert!(
+        skills
+            .text("code-review")
+            .unwrap()
+            .ends_with("\nAlso check the changelog.\n")
+    );
+    agent.shutdown().await;
+}
+
 /// Runs one part of the knowledge sharing cases (tests/knowledge_shares.test.cjs) in node, on
 /// ui/index.html and ui/app.js's own functions.
 fn knowledge_share_ui_cases(part: &str) {
