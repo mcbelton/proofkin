@@ -28,6 +28,16 @@
 //! (`az repos pr policy queue`), as an empty commit starts GitHub Actions again (#1367). A pull
 //! request no build validation applies to has no CI, and the folder's checks decide (#1153).
 //! Connect a repository's CI stage names the pipelines that build it ([`pipelines`]).
+//!
+//! The boss's fallbacks go through it as on GitHub (#1894), with the account its owner
+//! connected the repository to. When the folder's agent doesn't bring a queued pull request up
+//! to date, Azure DevOps makes the merge commit of its head and its base branch's tip (its
+//! merges API, a preview) and the boss moves the branch to it, from the ready head only (its
+//! refs API). It follows and merges a pull request whose folder's agent is gone by its branch
+//! policies and build validations, as the step does, once its head still contains the signed
+//! work (as Azure DevOps' commit diff compares them). It reviews the threads a round declined
+//! with the pull request's diff, which Azure DevOps doesn't give whole: the files its commit
+//! diff names, each one's text before and after (its items API), compared by git.
 
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
@@ -40,12 +50,16 @@ use serde_json::{Value, json};
 
 use crate::Profile;
 use crate::github::{
-    CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck, Repo, TaskBase,
+    BranchUpdate, CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck,
+    Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::plan::NamedWorkItem;
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
-use crate::pulls::reviews::{HostComment, HostThread};
+use crate::pulls::retry::PullRef;
+use crate::pulls::reviews::{
+    DECLINED_STATUS, DeclineAnswer, DeclineDecision, HostComment, HostThread,
+};
 use crate::pulls::{
     Asked, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck, MergeHost, Opened, PullHead,
     PullRequestAsk, ReviewThreads, Status,
@@ -59,14 +73,23 @@ const API_VERSION: &str = "7.1";
 /// preview.
 const LABELS_API_VERSION: &str = "7.1-preview.1";
 
+/// The API version of a call through `az devops invoke` that Azure DevOps offers only as a
+/// preview: making a merge commit (its merges API).
+const PREVIEW_VERSION: &str = "7.1-preview";
+
 /// The most of a pull request's description Azure DevOps keeps.
 const MAX_DESCRIPTION: usize = 4000;
 
 /// How long one az call may take.
 const AZ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long the boss waits for Azure DevOps to complete a merge it asked for.
+/// How long the boss waits for Azure DevOps to complete a merge it asked for: a pull
+/// request's, or the merge of its base branch into its branch.
 const MERGE_WAIT: Duration = Duration::from_secs(60);
+
+/// The most changed files of a pull request whose text the boss reads for its diff (see
+/// [`AzureRepos::pull_request_diff`]): two az calls each.
+const DIFF_FILES: usize = 100;
 
 /// The merge state of an active pull request Azure DevOps could merge but whose blocking
 /// branch policies haven't all passed yet (see [`Status::merge_wait`]).
@@ -142,6 +165,22 @@ pub struct AzureRepos {
     account: RepoAccount,
     token: String,
     cli: Cli,
+}
+
+/// A call of Azure DevOps' REST API through `az devops invoke` (see [`AzureRepos::call`]).
+struct Rest<'a> {
+    area: &'a str,
+    resource: &'a str,
+    /// Its route's parameters but the project, which every call names.
+    route: Vec<(&'a str, String)>,
+    /// Its query's parameters, each `name=value`: az reads the value of `name=@<file>` from
+    /// the file, as Proofkin passes what it didn't write itself, such as a file's path.
+    query: Vec<String>,
+    method: &'a str,
+    body: Option<&'a Value>,
+    /// The API version: [`API_VERSION`], or [`PREVIEW_VERSION`] or [`LABELS_API_VERSION`]
+    /// for a call Azure DevOps offers only as a preview.
+    version: &'a str,
 }
 
 impl AzureRepos {
@@ -242,32 +281,32 @@ impl AzureRepos {
         method: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
-        self.devops_invoke_at(API_VERSION, area, resource, route, method, body)
-            .await
+        self.call(Rest {
+            area,
+            resource,
+            route: route.to_vec(),
+            query: Vec::new(),
+            method,
+            body,
+            version: API_VERSION,
+        })
+        .await
     }
 
-    /// [`Self::devops_invoke`], at API version `version`.
-    async fn devops_invoke_at(
-        &self,
-        version: &str,
-        area: &str,
-        resource: &str,
-        route: &[(&str, String)],
-        method: &str,
-        body: Option<&Value>,
-    ) -> Result<Value> {
+    /// Calls Azure DevOps' REST API as `rest` says (`az devops invoke`), its body in a file.
+    async fn call(&self, rest: Rest<'_>) -> Result<Value> {
         let files = AzFiles::new()?;
         let mut args: Vec<String> = [
             "devops",
             "invoke",
             "--area",
-            area,
+            rest.area,
             "--resource",
-            resource,
+            rest.resource,
             "--api-version",
-            version,
+            rest.version,
             "--http-method",
-            method,
+            rest.method,
             "--output",
             "json",
         ]
@@ -276,14 +315,44 @@ impl AzureRepos {
         args.push(self.organization());
         args.push("--route-parameters".to_owned());
         args.push(format!("project={}", self.azure.project));
-        args.extend(route.iter().map(|(name, value)| format!("{name}={value}")));
-        if let Some(body) = body {
+        args.extend(
+            rest.route
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        if !rest.query.is_empty() {
+            args.push("--query-parameters".to_owned());
+            args.extend(rest.query);
+        }
+        if let Some(body) = rest.body {
             let path = files.write("body.json", &body.to_string())?;
             args.push("--in-file".to_owned());
             args.push(path.display().to_string());
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.az(&args).await
+    }
+
+    /// Calls Azure DevOps' Git REST API on `resource` at `route` (the project and repository
+    /// are added), with `query` parameters.
+    async fn git_query(
+        &self,
+        resource: &str,
+        route: &[(&str, String)],
+        query: Vec<String>,
+    ) -> Result<Value> {
+        let mut route = route.to_vec();
+        route.insert(0, ("repositoryId", self.azure.repository.clone()));
+        self.call(Rest {
+            area: "git",
+            resource,
+            route,
+            query,
+            method: "GET",
+            body: None,
+            version: API_VERSION,
+        })
+        .await
     }
 
     /// Pull request `number` as Azure DevOps reports it.
@@ -734,15 +803,17 @@ impl AzureRepos {
         ];
         let mut added: Vec<&str> = Vec::new();
         for label in labels {
+            let body = json!({ "name": label });
             let tagged = self
-                .devops_invoke_at(
-                    LABELS_API_VERSION,
-                    "git",
-                    "pullRequestLabels",
-                    &route,
-                    "POST",
-                    Some(&json!({ "name": label })),
-                )
+                .call(Rest {
+                    area: "git",
+                    resource: "pullRequestLabels",
+                    route: route.to_vec(),
+                    query: Vec::new(),
+                    method: "POST",
+                    body: Some(&body),
+                    version: LABELS_API_VERSION,
+                })
                 .await
                 .and_then(|tag| {
                     if tag["name"]
@@ -883,13 +954,16 @@ impl AzureRepos {
         Ok(self.review_threads(number, false).await?.unresolved > 0)
     }
 
-    /// Replies to review thread `thread` (`<number>:<thread>`, see [`Self::review_threads`]).
+    /// Replies to review thread `thread` (`<number>:<thread>`, see [`Self::review_threads`]),
+    /// as Proofkin's own reply.
     pub async fn reply_to_review(&self, thread: &str, body: &str) -> Result<()> {
-        let body = json!({
-            "parentCommentId": 1,
-            "content": crate::pulls::reviews::reply_body(body),
-            "commentType": "text",
-        });
+        self.post_reply(thread, &crate::pulls::reviews::reply_body(body))
+            .await
+    }
+
+    /// Adds comment `content` to review thread `thread`, as it is.
+    async fn post_reply(&self, thread: &str, content: &str) -> Result<()> {
+        let body = json!({ "parentCommentId": 1, "content": content, "commentType": "text" });
         self.invoke(
             "pullRequestThreadComments",
             &thread_route(thread)?,
@@ -898,6 +972,21 @@ impl AzureRepos {
         )
         .await
         .map(drop)
+    }
+
+    /// Answers the declined review thread the boss's `answer` is for (#1894), as on GitHub
+    /// (see [`crate::pulls::reviews::reply_to_decline`]): a decline it upholds gets its reply
+    /// as Proofkin's own and is resolved; one to redo gets its reply as a reviewer's comment,
+    /// which the step's next round acts on, and stays active.
+    pub(crate) async fn reply_to_decline(&self, answer: &DeclineAnswer) -> Result<()> {
+        let body = crate::pulls::reviews::decline_reply(answer);
+        match answer.decision {
+            DeclineDecision::Uphold => {
+                self.reply_to_review(&answer.thread_id, &body).await?;
+                self.resolve_review(&answer.thread_id).await
+            }
+            DeclineDecision::Redo => self.post_reply(&answer.thread_id, &body).await,
+        }
     }
 
     /// Resolves review thread `thread` (`<number>:<thread>`).
@@ -988,6 +1077,434 @@ impl AzureRepos {
             .with_context(|| format!("Azure DevOps has no branch {branch} in {}", self.repo.slug))
     }
 
+    /// Fails unless `ready` names a pull request of this repository, at a full head commit ID.
+    fn ready_here(&self, ready: &ReadyPullRequest) -> Result<()> {
+        let url = self.azure.pull_request_url(ready.number);
+        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
+            bail!("the ready pull request isn't in the folder's linked repository");
+        }
+        if !full_commit(&ready.head) {
+            bail!("the folder's agent didn't report a full head commit ID");
+        }
+        Ok(())
+    }
+
+    /// Merges the base branch into the branch of the queued pull request `ready` names, as the
+    /// boss, with a merge commit as the step's agent would make, and only while its head is
+    /// still the ready head (#1164, #1894), as GitHub's update-branch API does: Azure DevOps
+    /// makes the merge commit of the head and the base branch's current commit (its merges
+    /// API, through `az devops invoke`), and the boss moves the branch to it from the ready
+    /// head (its refs API), which Azure DevOps refuses once the branch moved. Its build
+    /// validations then run on the merge, as after the step's own push. A merge that conflicts
+    /// is left to the step's conflict round; any other refusal fails with what Azure DevOps
+    /// said.
+    pub(crate) async fn update_pull_branch(
+        &self,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate> {
+        self.ready_here(ready)?;
+        let pr = self.show(ready.number).await?;
+        if state_of(&pr) != Some("OPEN") {
+            bail!("Azure DevOps didn't report the pull request as active");
+        }
+        if source_commit(&pr) != Some(ready.head.as_str()) {
+            return Ok(BranchUpdate::HeadMoved);
+        }
+        let branch = branch_of(&pr["sourceRefName"])
+            .filter(|_| pr["forkSource"].is_null())
+            .context("the pull request isn't from a branch of the repository")?;
+        let base = branch_of(&pr["targetRefName"])
+            .context("Azure DevOps didn't report the pull request's base branch")?;
+        let base_head = self.branch_head(base).await?;
+        let asked = json!({
+            "parents": [ready.head, base_head],
+            "comment": format!("Merge {base} into {branch}"),
+        });
+        let started = self
+            .call(self.merges(Vec::new(), "POST", Some(&asked)))
+            .await?;
+        let Some(merge) = self.merge_commit(started).await? else {
+            return Ok(BranchUpdate::Conflict);
+        };
+        let update = json!([{
+            "name": format!("refs/heads/{branch}"),
+            "oldObjectId": ready.head,
+            "newObjectId": merge,
+        }]);
+        let moved = self.invoke("refs", &[], "POST", Some(&update)).await?;
+        let result = &moved["value"][0];
+        match (result["success"].as_bool(), result["updateStatus"].as_str()) {
+            (Some(true), _) => Ok(BranchUpdate::Updated),
+            (_, Some("staleOldObjectId")) => Ok(BranchUpdate::HeadMoved),
+            (_, status) => {
+                let said = result["customMessage"]
+                    .as_str()
+                    .or(status)
+                    .unwrap_or("it didn't say why");
+                bail!(
+                    "Azure DevOps didn't move {branch} to the merge: {}",
+                    plain(said)
+                )
+            }
+        }
+    }
+
+    /// A call of Azure DevOps' merges API on this repository: at `route` past the repository's.
+    fn merges<'a>(
+        &self,
+        mut route: Vec<(&'a str, String)>,
+        method: &'a str,
+        body: Option<&'a Value>,
+    ) -> Rest<'a> {
+        route.insert(0, ("repositoryNameOrId", self.azure.repository.clone()));
+        Rest {
+            area: "git",
+            resource: "merges",
+            route,
+            query: Vec::new(),
+            method,
+            body,
+            version: PREVIEW_VERSION,
+        }
+    }
+
+    /// The commit the merge Azure DevOps `started` made, once it made it: none when the merge
+    /// conflicts. It asks again while the merge is queued or in progress, for up to
+    /// [`MERGE_WAIT`].
+    async fn merge_commit(&self, started: Value) -> Result<Option<String>> {
+        let id = started["mergeOperationId"]
+            .as_u64()
+            .context("Azure DevOps didn't number the merge it started")?;
+        let deadline = tokio::time::Instant::now() + MERGE_WAIT;
+        let mut merge = started;
+        loop {
+            match merge["status"].as_str() {
+                Some("completed") => {
+                    return merge["detailedStatus"]["mergeCommitId"]
+                        .as_str()
+                        .filter(|commit| full_commit(commit))
+                        .map(|commit| Some(commit.to_owned()))
+                        .context("Azure DevOps didn't name the merge commit it made");
+                }
+                Some("failed") => {
+                    let said = merge["detailedStatus"]["failureMessage"]
+                        .as_str()
+                        .unwrap_or("it didn't say why");
+                    if said.to_ascii_lowercase().contains("conflict") {
+                        return Ok(None);
+                    }
+                    bail!("Azure DevOps couldn't merge: {}", plain(said));
+                }
+                Some("abandoned") => bail!("Azure DevOps abandoned the merge"),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("Azure DevOps didn't make the merge commit in 60 seconds");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let route = vec![("mergeOperationId", id.to_string())];
+            merge = self.call(self.merges(route, "GET", None)).await?;
+        }
+    }
+
+    /// Reads pull request `pull`, from step branch `branch`, which the boss follows and merges
+    /// itself, its folder's agent gone (#1894), as
+    /// [`GithubCredentials::check_unattended_pull`] reads one on GitHub: ready to merge at its
+    /// head once Azure DevOps can merge it, its blocking branch policies passed, each blocking
+    /// build validation (its CI) passed on the head, no review thread is open, and the head
+    /// still contains the `signed` work. It sets how CI stands on the head in `seen`. A build
+    /// validation that didn't run on the head is said, as the step says it (#1367), but nothing
+    /// queues it again: no peer follows the pull request. Without a build validation it has no
+    /// CI, and no peer runs the folder's checks: it waits.
+    pub(crate) async fn check_unattended_pull(
+        &self,
+        pull: &PullRef,
+        branch: &str,
+        signed: &str,
+        seen: &mut UnattendedSeen,
+    ) -> Result<UnattendedPull> {
+        let url = self.azure.pull_request_url(pull.number);
+        if pull.number == 0 || !pull.url.eq_ignore_ascii_case(&url) {
+            bail!("the pull request isn't in the folder's linked repository");
+        }
+        let pr = self.show(pull.number).await?;
+        if branch_of(&pr["sourceRefName"]) != Some(branch) || !pr["forkSource"].is_null() {
+            bail!("the pull request isn't for this step's branch");
+        }
+        match state_of(&pr) {
+            Some("MERGED") => return Ok(UnattendedPull::Merged),
+            Some("CLOSED") => return Ok(UnattendedPull::Closed),
+            Some("OPEN") => {}
+            _ => bail!("Azure DevOps didn't report the pull request's state"),
+        }
+        let head = source_commit(&pr)
+            .filter(|head| full_commit(head))
+            .context("Azure DevOps didn't identify the pull request's head")?
+            .to_owned();
+        let evaluations = self.evaluations(pull.number).await?;
+        let builds = builds_of(&evaluations)?;
+        seen.ci = Some(with_builds(status_of(&pr, pull.number), &builds).ci());
+        if pr["mergeStatus"].as_str() == Some("conflicts") {
+            bail!("merge conflicts need to be resolved");
+        }
+        let failed: Vec<&str> = builds
+            .iter()
+            .filter(|build| build.state == BuildState::Failed)
+            .map(|build| build.name.as_str())
+            .collect();
+        if !failed.is_empty() {
+            bail!(
+                "failed build validations need to be fixed: {}",
+                failed.join(", ")
+            );
+        }
+        let policies = policies_of(&evaluations)?;
+        if let Policies::Rejected(names) = &policies {
+            bail!(
+                "Azure DevOps' branch policies rejected the pull request: {}",
+                names.join(", ")
+            );
+        }
+        // An open thread needs a person or worker even while a policy holds the pull request.
+        if self.has_open_thread(pull.number).await? {
+            bail!("an open review thread needs to be resolved");
+        }
+        if pr["isDraft"].as_bool() != Some(false) {
+            bail!("Azure DevOps reports the pull request as a draft");
+        }
+        if builds
+            .iter()
+            .any(|build| matches!(build.state, BuildState::NotStarted { .. }))
+        {
+            if seen.bare.as_ref().is_none_or(|(at, _)| *at != head) {
+                seen.bare = Some((head.clone(), std::time::Instant::now()));
+            }
+            let waited = seen
+                .bare
+                .as_ref()
+                .map_or(Duration::ZERO, |(_, since)| since.elapsed());
+            let stalled = stalled_builds(&builds, waited, crate::github::CI_START_WAIT);
+            if !stalled.is_empty() {
+                let found = crate::github::CiNotStarted {
+                    head: head.clone(),
+                    why: crate::github::NotStartedWhy::BuildValidation { builds: stalled },
+                };
+                return Ok(UnattendedPull::Waiting(format!(
+                    "{}; no peer follows the pull request to queue it again: queue it in Azure \
+                     DevOps",
+                    found.describe()
+                )));
+            }
+        }
+        // A build of an earlier merge passes its policy, but not as CI here.
+        let pending = match policies {
+            Policies::Pending(names) => names,
+            _ => builds
+                .iter()
+                .filter(|build| build.state != BuildState::Passed)
+                .map(|build| build.name.clone())
+                .collect(),
+        };
+        if !pending.is_empty() {
+            return Ok(UnattendedPull::Waiting(format!(
+                "waiting for {}: {}",
+                crate::pulls::POLICIES_PENDING_WAIT,
+                pending.join(", ")
+            )));
+        }
+        match pr["mergeStatus"].as_str() {
+            Some("succeeded") => {}
+            Some(other @ ("rejectedByPolicy" | "failure")) => {
+                bail!("Azure DevOps can't merge the pull request ({other})")
+            }
+            _ => {
+                return Ok(UnattendedPull::Waiting(
+                    "waiting for Azure DevOps to report mergeability".into(),
+                ));
+            }
+        }
+        if builds.is_empty() {
+            return Ok(UnattendedPull::Waiting(
+                "waiting for CI to start: no Azure Pipelines build validation applies to it".into(),
+            ));
+        }
+        self.require_ancestry(signed, &head).await?;
+        Ok(UnattendedPull::Ready {
+            id: pull.number.to_string(),
+            ready: ReadyPullRequest {
+                number: pull.number,
+                url,
+                head,
+                without_ci: None,
+            },
+        })
+    }
+
+    /// Fails unless `head` contains the `signed` work, as Azure DevOps compares the two: their
+    /// common commit is the signed one.
+    async fn require_ancestry(&self, signed: &str, head: &str) -> Result<()> {
+        if !full_commit(signed) || !full_commit(head) {
+            bail!("the signed work or the pull request's head isn't a full commit ID");
+        }
+        if head == signed {
+            return Ok(());
+        }
+        let compared = self
+            .commit_diffs(signed, head)
+            .await
+            .context("Azure DevOps couldn't compare the signed work to the pull request's head")?;
+        if compared["commonCommit"].as_str() != Some(signed) {
+            bail!("the branch no longer contains the signed work");
+        }
+        Ok(())
+    }
+
+    /// What commit `target` changes since its common commit with commit `base`, as Azure
+    /// DevOps' commit diff says it (`diffs/commits`): that common commit, and the changes.
+    async fn commit_diffs(&self, base: &str, target: &str) -> Result<Value> {
+        let query = vec![
+            format!("baseVersion={base}"),
+            "baseVersionType=commit".to_owned(),
+            format!("targetVersion={target}"),
+            "targetVersionType=commit".to_owned(),
+            "diffCommonCommit=true".to_owned(),
+        ];
+        self.git_query("diffs", &[], query).await
+    }
+
+    /// Pull request `number`, active, from step branch `branch`, as the boss reviews the
+    /// review threads a round declined on it (#1894), as
+    /// [`GithubCredentials::check_review_pull`] reads one on GitHub: its title, its head and
+    /// the base commit Azure DevOps merged it with, and whether the latest `proofkin` status
+    /// on its head is the failure a round with only declines sets.
+    pub(crate) async fn review_pull_request(
+        &self,
+        number: u64,
+        branch: &str,
+    ) -> Result<ReviewPull> {
+        let pr = self.show(number).await?;
+        if state_of(&pr) != Some("OPEN") {
+            bail!("Azure DevOps didn't report the pull request as active");
+        }
+        if branch_of(&pr["sourceRefName"]) != Some(branch) || !pr["forkSource"].is_null() {
+            bail!("the pull request isn't for this step's branch");
+        }
+        let commit = |field: &str, what: &str| {
+            pr[field]["commitId"]
+                .as_str()
+                .filter(|commit| full_commit(commit))
+                .map(str::to_owned)
+                .with_context(|| format!("Azure DevOps didn't report the pull request's {what}"))
+        };
+        let head = commit("lastMergeSourceCommit", "head")?;
+        let base = commit("lastMergeTargetCommit", "base")?;
+        let title = pr["title"]
+            .as_str()
+            .context("Azure DevOps didn't report the pull request's title")?
+            .to_owned();
+        let decline_status = self.decline_status(&head).await?;
+        Ok(ReviewPull {
+            id: number.to_string(),
+            title,
+            head,
+            base,
+            decline_status,
+        })
+    }
+
+    /// Whether the latest `proofkin` status on `commit` is the failure a review round with only
+    /// declines sets there (see [`crate::pulls::reviews::DECLINED_STATUS`]).
+    async fn decline_status(&self, commit: &str) -> Result<bool> {
+        let listed = self
+            .invoke("statuses", &[("commitId", commit.to_owned())], "GET", None)
+            .await?;
+        let statuses = listed["value"]
+            .as_array()
+            .context("Azure DevOps didn't list the commit's statuses")?;
+        let own = statuses
+            .iter()
+            .filter(|status| {
+                status["context"]["name"].as_str() == Some("proofkin")
+                    && status["context"]["genre"].as_str() == Some("proofkin")
+            })
+            .max_by_key(|status| status["id"].as_u64());
+        Ok(own.is_some_and(|status| {
+            status["state"].as_str() == Some("failed")
+                && status["description"]
+                    .as_str()
+                    .is_some_and(|said| said.starts_with(DECLINED_STATUS))
+        }))
+    }
+
+    /// The diff of pull request `pull`, as `git diff` writes it, for the boss's model: what its
+    /// head changes since its common commit with its base, as GitHub gives a pull request's
+    /// diff. Azure DevOps has no call for a diff: its commit diff (`diffs/commits`) names the
+    /// files the head changes, each one's text before and after is read (`items`), and git
+    /// compares the two (`git diff --no-index`). It reads up to [`DIFF_FILES`] files, until
+    /// the diff holds what the boss's model is shown of one, and says how many it left out.
+    pub(crate) async fn pull_request_diff(&self, pull: &ReviewPull) -> Result<String> {
+        let compared = self.commit_diffs(&pull.base, &pull.head).await?;
+        let common = compared["commonCommit"]
+            .as_str()
+            .filter(|commit| full_commit(commit))
+            .context("Azure DevOps didn't report the pull request's common commit with its base")?;
+        let files: Vec<ChangedFile> = compared["changes"]
+            .as_array()
+            .context("Azure DevOps didn't list the files the pull request changes")?
+            .iter()
+            .filter_map(ChangedFile::of)
+            .collect();
+        let mut diff = String::new();
+        let mut read = 0;
+        for file in &files {
+            if read == DIFF_FILES || diff.len() >= crate::signoff::PATCH_EXCERPT {
+                break;
+            }
+            let before = match &file.before {
+                Some(path) => Some(self.item_text(path, common).await?),
+                None => None,
+            };
+            let after = match &file.after {
+                Some(path) => Some(self.item_text(path, &pull.head).await?),
+                None => None,
+            };
+            diff.push_str(&file.diff(before, after).await?);
+            read += 1;
+        }
+        if read < files.len() {
+            let left = files.len() - read;
+            writeln!(diff, "[... {left} more changed files not shown]").expect("a String");
+        }
+        if compared["allChangesIncluded"].as_bool() == Some(false) {
+            diff.push_str("[... Azure DevOps didn't list every file it changes]\n");
+        }
+        Ok(diff)
+    }
+
+    /// The text of file `path` at `commit`, as Azure DevOps gives it (`items`), its path in a
+    /// file az reads.
+    async fn item_text(&self, path: &str, commit: &str) -> Result<FileText> {
+        let files = AzFiles::new()?;
+        let named = files.write("path.txt", &format!("/{path}"))?;
+        let query = vec![
+            format!("path=@{}", named.display()),
+            format!("versionDescriptor.version={commit}"),
+            "versionDescriptor.versionType=commit".to_owned(),
+            "includeContent=true".to_owned(),
+            "includeContentMetadata=true".to_owned(),
+        ];
+        let short: String = commit.chars().take(7).collect();
+        let item = self
+            .git_query("items", &[], query)
+            .await
+            .with_context(|| format!("reading {} at `{short}`", plain(path)))?;
+        let binary = item["contentMetadata"]["isBinary"].as_bool() == Some(true);
+        Ok(match item["content"].as_str() {
+            Some(text) if !binary && !text.contains('\0') => FileText::Text(text.to_owned()),
+            _ => FileText::Binary,
+        })
+    }
+
     fn number(id: &str) -> Result<u64> {
         id.parse()
             .with_context(|| format!("{id:?} isn't an Azure DevOps pull request's number"))
@@ -1033,15 +1550,7 @@ impl MergeHost for AzureRepos {
         _stuck: Option<&CheckLimits>,
         _labeled: &LabeledChecks,
     ) -> Result<PlanMergeCheck> {
-        let url = self.azure.pull_request_url(ready.number);
-        if ready.number == 0 || !ready.url.eq_ignore_ascii_case(&url) {
-            bail!("the ready pull request isn't in the folder's linked repository");
-        }
-        if !matches!(ready.head.len(), 40 | 64)
-            || !ready.head.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            bail!("the folder's agent didn't report a full head commit ID");
-        }
+        self.ready_here(ready)?;
         let checked_base = ready
             .without_ci
             .as_deref()
@@ -1210,6 +1719,55 @@ impl MergeHost for AzureRepos {
 
     async fn comment(&self, id: &str, body: &str) -> Result<()> {
         AzureRepos::comment(self, Self::number(id)?, body).await
+    }
+
+    async fn update_branch(
+        &self,
+        _host: &str,
+        _slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate> {
+        self.update_pull_branch(ready).await
+    }
+
+    async fn check_unattended(
+        &self,
+        _host: &str,
+        _slug: &str,
+        pull: &PullRef,
+        branch: &str,
+        signed: &str,
+        seen: &mut UnattendedSeen,
+    ) -> Result<UnattendedPull> {
+        self.check_unattended_pull(pull, branch, signed, seen).await
+    }
+
+    async fn review_pull(&self, _slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
+        self.review_pull_request(number, branch).await
+    }
+
+    async fn decline_threads(&self, _slug: &str, pull: &ReviewPull) -> Result<ReviewThreads> {
+        self.review_threads(Self::number(&pull.id)?, false).await
+    }
+
+    /// Azure DevOps lets an account resolve the review threads it may reply to (Contribute to
+    /// pull requests), so a reply it takes is one the boss may resolve: there is nothing to
+    /// check first.
+    async fn may_resolve(&self, _slug: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn pull_diff(&self, _slug: &str, _number: u64, pull: &ReviewPull) -> Result<String> {
+        self.pull_request_diff(pull).await
+    }
+
+    async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()> {
+        self.reply_to_decline(answer).await
+    }
+
+    async fn clear_decline_status(&self, _slug: &str, head: &str, description: &str) -> Result<()> {
+        self.set_commit_status(head, CommitStatus::Success, description)
+            .await
     }
 }
 
@@ -1494,6 +2052,127 @@ fn thread_route(thread: &str) -> Result<[(&'static str, String); 2]> {
         ("pullRequestId", number.to_string()),
         ("threadId", id.to_string()),
     ])
+}
+
+/// Whether `commit` is a full commit ID.
+fn full_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A file a pull request changes, as Azure DevOps' commit diff lists it: its path before the
+/// change (none when the change adds it) and after it (none when the change deletes it).
+#[derive(Debug, PartialEq, Eq)]
+struct ChangedFile {
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// A file's text as Azure DevOps gives it, or that it is binary.
+enum FileText {
+    Text(String),
+    Binary,
+}
+
+impl ChangedFile {
+    /// The file `change`, one of a commit diff's changes, is about; none for a folder.
+    fn of(change: &Value) -> Option<Self> {
+        let item = &change["item"];
+        if item["isFolder"].as_bool() == Some(true)
+            || item["gitObjectType"]
+                .as_str()
+                .is_some_and(|kind| kind != "blob")
+        {
+            return None;
+        }
+        let path = item["path"].as_str()?.trim_start_matches('/');
+        if path.is_empty() {
+            return None;
+        }
+        let kinds: Vec<&str> = change["changeType"]
+            .as_str()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let original = change["originalPath"]
+            .as_str()
+            .map(|original| original.trim_start_matches('/'))
+            .filter(|original| !original.is_empty());
+        // A file renamed from a path Azure DevOps doesn't give shows as added.
+        let before = match original {
+            Some(original) => Some(original),
+            None if kinds.contains(&"rename") => None,
+            None => Some(path),
+        };
+        Some(Self {
+            before: before
+                .filter(|_| !kinds.contains(&"add"))
+                .map(str::to_owned),
+            after: (!kinds.contains(&"delete")).then(|| path.to_owned()),
+        })
+    }
+
+    /// Its part of the pull request's diff, as `git diff` writes it: its header, and the hunks
+    /// git finds between its text `before` and `after` the change (`git diff --no-index`);
+    /// nothing when the two are the same.
+    async fn diff(&self, before: Option<FileText>, after: Option<FileText>) -> Result<String> {
+        let side = |path: &Option<String>, prefix: &str| {
+            path.as_deref()
+                .map_or_else(|| "/dev/null".to_owned(), |path| format!("{prefix}{path}"))
+        };
+        let (old, new) = (side(&self.before, "a/"), side(&self.after, "b/"));
+        // A file added or deleted is named on both sides of its header, as git names it.
+        let a_path = self.before.as_deref().or(self.after.as_deref());
+        let b_path = self.after.as_deref().or(self.before.as_deref());
+        let header = format!(
+            "diff --git a/{} b/{}\n",
+            a_path.unwrap_or_default(),
+            b_path.unwrap_or_default()
+        );
+        let text = |side: Option<FileText>| match side {
+            Some(FileText::Text(text)) => Some(text),
+            Some(FileText::Binary) => None,
+            None => Some(String::new()),
+        };
+        let binary = format!("{header}Binary files {old} and {new} differ\n");
+        let (Some(was), Some(is)) = (text(before), text(after)) else {
+            return Ok(binary);
+        };
+        if was == is {
+            return Ok(String::new());
+        }
+        let files = AzFiles::new()?;
+        let (was, is) = (files.write("before", &was)?, files.write("after", &is)?);
+        let out = tokio::process::Command::new("git")
+            .args([
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+            ])
+            .arg("--")
+            .arg(&was)
+            .arg(&is)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("running git diff")?;
+        // git diff --no-index exits with 1 when the files differ.
+        if out.status.code() != Some(1) {
+            bail!(
+                "git couldn't compare {}: {}",
+                plain(b_path.unwrap_or_default()),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let said = String::from_utf8_lossy(&out.stdout);
+        Ok(match said.find("\n@@") {
+            Some(at) => format!("{header}--- {old}\n+++ {new}\n{}", &said[at + 1..]),
+            None => binary,
+        })
+    }
 }
 
 /// The pull request's state as [`crate::pulls::PullRequests::status`] reports it.
@@ -2667,5 +3346,428 @@ mod tests {
             format!("{error:#}"),
             "Azure DevOps didn't say which build of `Build (CI)` failed"
         );
+    }
+
+    /// git in `dir`, as the tests' committer; what it wrote, trimmed.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@test"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Writes `files` and removes `deleted` in the repository in `dir`, and commits them on the
+    /// branch checked out: the commit.
+    fn commit(dir: &Path, files: &[(&str, &str)], deleted: &[&str], message: &str) -> String {
+        for (path, text) in files {
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        for path in deleted {
+            git(dir, &["rm", "-q", path]);
+        }
+        git(dir, &["commit", "-qm", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A local repository standing in for Azure Repos' acme/app/app: `main` at its base commit
+    /// of `base`, and the step's branch at the signed work on it, of `signed` and without
+    /// `deleted`. Its folder, the base commit and the signed one.
+    fn origin(
+        base: &[(&str, &str)],
+        signed: &[(&str, &str)],
+        deleted: &[&str],
+    ) -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "--initial-branch=main"]);
+        let main = commit(dir.path(), base, &[], "Base");
+        git(dir.path(), &["checkout", "-q", "-b", "p2p/boss/1"]);
+        let work = commit(dir.path(), signed, deleted, "Signed work");
+        (dir, main, work)
+    }
+
+    /// Pull request 7 of the step's branch at `head`, merged with `base`, as Azure DevOps shows
+    /// it.
+    fn pull_request_at(head: &str, base: &str) -> Value {
+        let mut pr = active_pull_request(head);
+        pr["lastMergeTargetCommit"] = json!({ "commitId": base });
+        pr["title"] = json!("Signed work");
+        pr
+    }
+
+    /// Issue #1894: when the folder's agent doesn't bring a queued pull request up to date, the
+    /// boss merges the base branch into its branch on Azure Repos as on GitHub: Azure DevOps
+    /// makes the merge commit of the ready head and the base branch's tip with the account
+    /// (its merges API, a preview), with the message the step's agent would give it, and the
+    /// boss moves the branch to it only from the ready head (its refs API). Once the branch
+    /// moved, it does nothing, and a merge that conflicts leaves the branch for the step's
+    /// conflict round.
+    #[tokio::test]
+    async fn the_boss_merges_the_base_into_an_azure_pull_requests_branch_only_at_its_ready_head() {
+        let (origin, main, signed) = origin(
+            &[("README.md", "base\n")],
+            &[("README.md", "valid signed work\n")],
+            &[],
+        );
+        git(origin.path(), &["checkout", "-q", "main"]);
+        let moved = commit(
+            origin.path(),
+            &[("from-main.txt", "main moved\n")],
+            &[],
+            "Main moved",
+        );
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": origin.path().join(".git"),
+            "prs": [pull_request_at(&signed, &main)],
+        }));
+        let azure = fake.repos();
+        let ready = ReadyPullRequest {
+            url: azure.azure.pull_request_url(7),
+            number: 7,
+            head: signed.clone(),
+            without_ci: None,
+        };
+
+        assert_eq!(
+            azure.update_pull_branch(&ready).await.unwrap(),
+            BranchUpdate::Updated
+        );
+        let head = git(origin.path(), &["rev-parse", "refs/heads/p2p/boss/1"]);
+        assert_eq!(
+            git(
+                origin.path(),
+                &["show", "-s", "--format=%P%n%s%n%an", &head]
+            ),
+            format!("{signed} {moved}\nMerge main into p2p/boss/1\n{USER}")
+        );
+        let updates = fake.lines("ref-updates.jsonl");
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0]["name"], "refs/heads/p2p/boss/1");
+        assert_eq!(updates[0]["oldObjectId"], signed.as_str());
+        assert_eq!(updates[0]["newObjectId"], head.as_str());
+        // Azure DevOps merges the pull request again: its head and base are the new ones.
+        let pr = azure.show(7).await.unwrap();
+        assert_eq!(source_commit(&pr), Some(head.as_str()));
+        assert_eq!(pr["lastMergeTargetCommit"]["commitId"], moved.as_str());
+
+        // The branch moved from the ready head: nothing is merged.
+        assert_eq!(
+            azure.update_pull_branch(&ready).await.unwrap(),
+            BranchUpdate::HeadMoved
+        );
+        assert_eq!(fake.lines("merge-commits.jsonl").len(), 1);
+
+        // Main changes the README too: the merge conflicts, and the branch stays where it is.
+        commit(
+            origin.path(),
+            &[("README.md", "main's own README\n")],
+            &[],
+            "Main's README",
+        );
+        let ready = ReadyPullRequest {
+            head: head.clone(),
+            ..ready
+        };
+        assert_eq!(
+            azure.update_pull_branch(&ready).await.unwrap(),
+            BranchUpdate::Conflict
+        );
+        assert_eq!(fake.lines("merge-commits.jsonl").len(), 2);
+        assert_eq!(fake.lines("ref-updates.jsonl").len(), 1);
+        assert_eq!(
+            git(origin.path(), &["rev-parse", "refs/heads/p2p/boss/1"]),
+            head
+        );
+    }
+
+    /// Issue #1894: the boss follows and merges a pull request whose folder's agent is gone on
+    /// Azure Repos as on GitHub: it waits while a blocking branch policy (its build validation)
+    /// still evaluates it, naming it, and says how its CI stands; it leaves a failed build, an
+    /// open review thread or a head without the signed work to a person; it says which build
+    /// validation didn't run on the head, as no peer queues it again; and the pull request is
+    /// ready to merge once its policies pass on a head that contains the signed work, as Azure
+    /// DevOps compares them.
+    #[tokio::test]
+    async fn the_boss_follows_an_azure_pull_request_whose_agent_is_gone_until_it_can_merge_it() {
+        use crate::protocol::Ci;
+        async fn check(
+            azure: &AzureRepos,
+            signed: &str,
+            seen: &mut UnattendedSeen,
+        ) -> Result<UnattendedPull> {
+            let pull = PullRef {
+                number: 7,
+                url: azure.azure.pull_request_url(7),
+            };
+            azure
+                .check_unattended_pull(&pull, "p2p/boss/1", signed, seen)
+                .await
+        }
+        let (origin, main, signed) = origin(
+            &[("README.md", "base\n")],
+            &[("README.md", "valid signed work\n")],
+            &[],
+        );
+        let head = commit(
+            origin.path(),
+            &[("README.md", "valid reviewed work\n")],
+            &[],
+            "Review fix",
+        );
+        git(origin.path(), &["checkout", "-q", "main"]);
+        let elsewhere = commit(
+            origin.path(),
+            &[("other.txt", "other\n")],
+            &[],
+            "Other work",
+        );
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": origin.path().join(".git"),
+            "prs": [pull_request_at(&head, &main)],
+            "policies": [build("CI", "e-ci", "running", json!({ "buildId": 1 }))],
+        }));
+        let azure = fake.repos();
+        let mut seen = UnattendedSeen::default();
+
+        let waiting = match check(&azure, &signed, &mut seen).await.unwrap() {
+            UnattendedPull::Waiting(why) => why,
+            _ => panic!("the boss merges while the build runs"),
+        };
+        assert_eq!(
+            waiting,
+            "waiting for Azure DevOps' branch policies to pass: Build (CI)"
+        );
+        assert_eq!(seen.ci, Some(Ci::Pending));
+        fake.change(|state| state["policies"][0]["status"] = json!("approved"));
+        match check(&azure, &signed, &mut seen).await.unwrap() {
+            UnattendedPull::Ready { id, ready } => {
+                assert_eq!(id, "7");
+                assert_eq!((ready.number, ready.head.as_str()), (7, head.as_str()));
+                assert_eq!(ready.url, azure.azure.pull_request_url(7));
+            }
+            _ => panic!("the boss doesn't merge once the build passed"),
+        }
+        assert_eq!(seen.ci, Some(Ci::Passing));
+        // Azure DevOps compared the signed work with the head.
+        let compared: Vec<Value> = fake
+            .lines("invoked.jsonl")
+            .into_iter()
+            .filter(|call| call["resource"] == "diffs")
+            .map(|call| call["query"].clone())
+            .collect();
+        assert_eq!(compared.len(), 1, "{compared:?}");
+        assert_eq!(compared[0]["baseVersion"], signed.as_str());
+        assert_eq!(compared[0]["targetVersion"], head.as_str());
+        // A head that doesn't contain the signed work isn't merged.
+        let error = check(&azure, &elsewhere, &mut seen)
+            .await
+            .err()
+            .expect("merged without the signed work");
+        assert_eq!(
+            format!("{error:#}"),
+            "the branch no longer contains the signed work"
+        );
+
+        // A failed build, or an open review thread, needs a person.
+        fake.change(|state| state["policies"][0]["status"] = json!("rejected"));
+        let error = check(&azure, &signed, &mut seen)
+            .await
+            .err()
+            .expect("merged on a failed build");
+        assert_eq!(
+            format!("{error:#}"),
+            "failed build validations need to be fixed: Build (CI)"
+        );
+        assert_eq!(seen.ci, Some(Ci::Failing));
+        // So does a branch policy that rejected it, such as a required reviewer's.
+        fake.change(|state| {
+            state["policies"][0]["status"] = json!("approved");
+            let rejected = policy("Required reviewers", None, true, "rejected");
+            state["policies"].as_array_mut().unwrap().push(rejected);
+        });
+        let error = check(&azure, &signed, &mut seen)
+            .await
+            .err()
+            .expect("merged on a rejected policy");
+        assert_eq!(
+            format!("{error:#}"),
+            "Azure DevOps' branch policies rejected the pull request: Required reviewers"
+        );
+        fake.change(|state| {
+            state["policies"].as_array_mut().unwrap().pop();
+            state["threads"] = json!({ "7": [thread(2, "README.md", 1, REVIEWER, "Say more.")] });
+        });
+        let error = check(&azure, &signed, &mut seen)
+            .await
+            .err()
+            .expect("merged with an open thread");
+        assert_eq!(
+            format!("{error:#}"),
+            "an open review thread needs to be resolved"
+        );
+
+        // A build whose result expired didn't run on the head: no peer queues it again.
+        fake.change(|state| {
+            state["threads"] = json!({});
+            state["policies"][0]["context"]["isExpired"] = json!(true);
+        });
+        let waiting = match check(&azure, &signed, &mut seen).await.unwrap() {
+            UnattendedPull::Waiting(why) => why,
+            _ => panic!("the boss merges on an expired build"),
+        };
+        let short = &head[..7];
+        assert_eq!(
+            waiting,
+            format!(
+                "CI didn't start on `{short}`: Azure Pipelines didn't run its build validation \
+                 `Build (CI)` (its last build's result expired); no peer follows the pull \
+                 request to queue it again: queue it in Azure DevOps"
+            )
+        );
+        assert_eq!(seen.ci, Some(Ci::NotStarted));
+
+        fake.change(|state| state["prs"][0]["status"] = json!("completed"));
+        let merged = check(&azure, &signed, &mut seen).await.unwrap();
+        assert!(matches!(merged, UnattendedPull::Merged));
+        assert!(fake.lines("merges.jsonl").is_empty());
+    }
+
+    /// Issue #1894: the boss reviews the threads a round declined on Azure Repos as on GitHub,
+    /// with the repository's account: it reads the pull request, whether the round's failed
+    /// `proofkin` status is the latest on its head, the declined threads, and its diff, which
+    /// Azure DevOps doesn't give: the files its commit diff names, each one's text before and
+    /// after (its items API), compared by git as `git diff` writes a diff. A decline it upholds
+    /// gets its reply as Proofkin's own and is resolved; one to redo gets its reply as a
+    /// reviewer's comment, and stays active. Once all are upheld, it sets the status to success.
+    #[tokio::test]
+    async fn the_boss_reviews_declined_threads_on_azure_repos_with_the_pull_requests_diff() {
+        use crate::pulls::reviews::reply_body;
+        let (origin, main, signed) = origin(
+            &[("README.md", "base\n"), ("old.txt", "old\n")],
+            &[("README.md", "valid signed work\n"), ("new.txt", "new\n")],
+            &["old.txt"],
+        );
+        let declined = |id: u64| {
+            let mut declined = thread(id, "README.md", 1, REVIEWER, "Review this line.");
+            declined["comments"].as_array_mut().unwrap().push(json!({
+                "id": 2,
+                "parentCommentId": 1,
+                "commentType": "text",
+                "content": reply_body("Not changed: Reviewed."),
+                "author": { "uniqueName": USER },
+            }));
+            declined
+        };
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": origin.path().join(".git"),
+            "prs": [pull_request_at(&signed, &main)],
+            "threads": { "7": [declined(2), declined(3)] },
+        }));
+        let azure = fake.repos();
+        let host: &dyn MergeHost = &azure;
+        let failed = format!("{DECLINED_STATUS}\n\nThe round declined both threads.");
+        azure
+            .set_commit_status(&signed, CommitStatus::Failure, &failed)
+            .await
+            .unwrap();
+
+        let pull = host
+            .review_pull("acme/app/app", 7, "p2p/boss/1")
+            .await
+            .unwrap();
+        assert_eq!(
+            [
+                pull.id.as_str(),
+                pull.title.as_str(),
+                pull.head.as_str(),
+                pull.base.as_str()
+            ],
+            ["7", "Signed work", signed.as_str(), main.as_str()]
+        );
+        assert!(pull.decline_status);
+        let threads = host.decline_threads("acme/app/app", &pull).await.unwrap();
+        let replied: Vec<&str> = threads.replied.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(replied, ["7:2", "7:3"]);
+        assert!(threads.replied[0].matches_decline("2/2"));
+        assert!(threads.replied[1].matches_decline("3/2"));
+        host.may_resolve("acme/app/app").await.unwrap();
+
+        let diff = host.pull_diff("acme/app/app", 7, &pull).await.unwrap();
+        for part in [
+            "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n\
+             @@ -1 +1 @@\n-base\n+valid signed work\n",
+            "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n",
+            "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+        ] {
+            assert!(diff.contains(part), "{diff}");
+        }
+        // Each file's text was read where it is: before the change, at the common commit.
+        let read: Vec<Value> = fake
+            .lines("invoked.jsonl")
+            .into_iter()
+            .filter(|call| call["resource"] == "items")
+            .map(|call| {
+                json!([
+                    call["query"]["path"],
+                    call["query"]["versionDescriptor.version"]
+                ])
+            })
+            .collect();
+        assert_eq!(read.len(), 4, "{read:?}");
+        for (path, at) in [
+            ("/README.md", &main),
+            ("/README.md", &signed),
+            ("/new.txt", &signed),
+            ("/old.txt", &main),
+        ] {
+            assert!(read.contains(&json!([path, at])), "{read:?}");
+        }
+
+        for (thread, decision) in [
+            ("7:2", DeclineDecision::Uphold),
+            ("7:3", DeclineDecision::Redo),
+        ] {
+            let answer = DeclineAnswer {
+                thread_id: thread.to_owned(),
+                decision,
+                reason: "The signed work handles it.".to_owned(),
+            };
+            host.answer_decline(&answer).await.unwrap();
+        }
+        let state = fake.state();
+        let upheld = &state["threads"]["7"][0];
+        assert_eq!(upheld["status"], "fixed");
+        assert_eq!(
+            upheld["comments"][2]["content"],
+            reply_body("The boss agrees: The signed work handles it.")
+        );
+        let redone = &state["threads"]["7"][1];
+        assert_eq!(redone["status"], "active");
+        assert_eq!(
+            redone["comments"][2]["content"],
+            "The boss disagrees: The signed work handles it."
+        );
+
+        let cleared = "The boss reviewed and resolved the declined comments";
+        host.clear_decline_status("acme/app/app", &signed, cleared)
+            .await
+            .unwrap();
+        let statuses = &fake.state()["statuses"][signed.as_str()];
+        assert_eq!(statuses[1]["state"], "succeeded");
+        assert_eq!(statuses[1]["description"], cleared);
+        assert!(!azure.decline_status(&signed).await.unwrap());
     }
 }

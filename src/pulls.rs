@@ -28,11 +28,14 @@ use crate::azure_repos::AzureRepos;
 use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::jobs::{Call, HeadJobs, Job};
 use crate::github::{
-    CloneUpdate, GithubCredentials, JobRerun, LabeledChecks, PlanMergeCheck, Repo, TaskBase,
+    BranchUpdate, CloneUpdate, GithubCredentials, JobRerun, LabeledChecks, PlanMergeCheck, Repo,
+    ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::RepoHost;
 use crate::tracker::Api;
+use retry::PullRef;
+use reviews::DeclineAnswer;
 
 pub mod approvals;
 pub(crate) mod ci;
@@ -2499,7 +2502,9 @@ impl PullRequests for ProfilePulls {
 
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the owner's GitHub account, or Azure Repos through
-/// az with the account the owner connected the repository to.
+/// az with the account the owner connected the repository to. Its fallbacks go through it too
+/// (#1894): bringing a queued pull request up to date when the folder's agent doesn't,
+/// following one whose folder's agent is gone, and reviewing the threads a round declined.
 #[async_trait]
 pub(crate) trait MergeHost: Send + Sync {
     /// The host's name, as the boss's words about the merge give it.
@@ -2545,6 +2550,52 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Comments on the pull request with ID `id`.
     async fn comment(&self, id: &str, body: &str) -> Result<()>;
+
+    /// Merges the base branch into the branch of the queued pull request `ready` of repository
+    /// `slug` on `host`, as the boss, with a merge commit as the step's agent would make, and
+    /// only while its head is still the ready head (#1164): what the host did.
+    async fn update_branch(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate>;
+
+    /// Reads pull request `pull` of repository `slug` on `host`, from step branch `branch`,
+    /// which the boss follows and merges itself, its folder's agent gone: ready to merge at
+    /// its head once its CI passed there and the head still contains the `signed` work.
+    /// `seen` is what the boss saw of it last, and gets how CI stands on its head.
+    async fn check_unattended(
+        &self,
+        host: &str,
+        slug: &str,
+        pull: &PullRef,
+        branch: &str,
+        signed: &str,
+        seen: &mut UnattendedSeen,
+    ) -> Result<UnattendedPull>;
+
+    /// Pull request `number` of repository `slug`, open from step branch `branch`, as the boss
+    /// reviews the review threads a round declined on it.
+    async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull>;
+
+    /// The open review threads of `pull`, of repository `slug`, as the boss's account reads
+    /// them.
+    async fn decline_threads(&self, slug: &str, pull: &ReviewPull) -> Result<ReviewThreads>;
+
+    /// Fails unless the boss's account may resolve the review threads of repository `slug`.
+    async fn may_resolve(&self, slug: &str) -> Result<()>;
+
+    /// The diff of `pull`, pull request `number` of repository `slug`, for the boss's model.
+    async fn pull_diff(&self, slug: &str, number: u64, pull: &ReviewPull) -> Result<String>;
+
+    /// Answers the declined review thread the boss's `answer` is for: upheld, it replies and
+    /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
+    async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
+
+    /// Sets Proofkin's own `proofkin` status on commit `head` of repository `slug` to success,
+    /// saying `description`.
+    async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()>;
 }
 
 #[async_trait]
@@ -2598,6 +2649,56 @@ impl MergeHost for GithubCredentials {
 
     async fn comment(&self, id: &str, body: &str) -> Result<()> {
         self.comment_on_pull_request(id, body).await
+    }
+
+    async fn update_branch(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<BranchUpdate> {
+        self.update_plan_pull_branch(host, slug, ready).await
+    }
+
+    async fn check_unattended(
+        &self,
+        host: &str,
+        slug: &str,
+        pull: &PullRef,
+        branch: &str,
+        signed: &str,
+        seen: &mut UnattendedSeen,
+    ) -> Result<UnattendedPull> {
+        self.check_unattended_pull(host, slug, pull, branch, signed, seen)
+            .await
+    }
+
+    async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
+        self.check_review_pull(slug, number, branch).await
+    }
+
+    async fn decline_threads(&self, slug: &str, pull: &ReviewPull) -> Result<ReviewThreads> {
+        reviews::read(slug, self, &pull.id, false).await
+    }
+
+    async fn may_resolve(&self, slug: &str) -> Result<()> {
+        if !self.collaborator_can_write(slug, &self.user).await? {
+            bail!("the boss's GitHub account doesn't have write access to the repository");
+        }
+        Ok(())
+    }
+
+    async fn pull_diff(&self, slug: &str, number: u64, _pull: &ReviewPull) -> Result<String> {
+        self.pull_request_diff(slug, number).await
+    }
+
+    async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()> {
+        reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
+    }
+
+    async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()> {
+        let api = crate::tracker::GhApi::new(self.clone());
+        set_maintenance_status(&api, slug, head, CommitStatus::Success, description).await
     }
 }
 

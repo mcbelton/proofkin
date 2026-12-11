@@ -20,7 +20,18 @@
 // a line to calls.jsonl (its arguments, with the
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
-// body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
+// body az read from its `--in-file`, and its `--query-parameters`); each pull request
+// completed, one to merges.jsonl.
+//
+// The boss's fallbacks (#1894) go through `az devops invoke` too. Git's merges API (a preview)
+// merges two commits of the local repository into a merge commit of no branch with git's own
+// merge, as the account, and reports it queued, then completed, or failed for a conflict; each
+// one adds a line to merge-commits.jsonl. Git's refs API moves a branch only from its old commit,
+// saying `staleOldObjectId` of one that moved; each update adds a line to ref-updates.jsonl. An
+// active pull request whose source branch moved is merged again with its target branch's tip.
+// Git's diffs API lists what a commit changes since its common commit with another, and its items
+// API gives a file's text at a commit. The statuses set on a commit are kept (`statuses`, by
+// commit), each with an ID, and listed newest first.
 //
 // The Azure DevOps users az can find by email are `users` (each an email, or `{ email,
 // uniqueName }` for one whose uniqueName isn't their email): `az repos pr reviewer add` adds them
@@ -177,13 +188,15 @@ function tipOf(branch) {
   }).trim();
 }
 
-// An active pull request follows its source branch, as Azure DevOps does after a push; with
-// `policiesPassOnPush`, its build validations then build the new head, and pass.
+// An active pull request follows its source branch, as Azure DevOps does after a push: it merges
+// it again with its target branch's tip then. With `policiesPassOnPush`, its build validations
+// then build the new head, and pass.
 function follow(pr) {
   if (state.origin && pr.status === "active") {
     const head = tipOf(pr.sourceRefName.slice("refs/heads/".length));
     if (head !== pr.lastMergeSourceCommit.commitId) {
       pr.lastMergeSourceCommit = { commitId: head };
+      pr.lastMergeTargetCommit = { commitId: tipOf(pr.targetRefName.slice("refs/heads/".length)) };
       if (state.policiesPassOnPush) {
         for (const p of state.policies || []) {
           state.builds = (state.builds || 0) + 1;
@@ -205,15 +218,138 @@ function pullRequest(id) {
 
 // `--route-parameters name=value ...`, up to the next option.
 function routeParameters() {
-  const route = {};
-  const at = args.indexOf("--route-parameters");
-  if (at < 0) return route;
+  return parameters("--route-parameters");
+}
+
+// `--query-parameters name=value ...`, up to the next option.
+function queryParameters() {
+  return parameters("--query-parameters");
+}
+
+function parameters(option) {
+  const found = {};
+  const at = args.indexOf(option);
+  if (at < 0) return found;
   for (const pair of args.slice(at + 1)) {
     if (pair.startsWith("--")) break;
     const eq = pair.indexOf("=");
-    route[pair.slice(0, eq)] = pair.slice(eq + 1);
+    found[pair.slice(0, eq)] = pair.slice(eq + 1);
   }
-  return route;
+  return found;
+}
+
+// git in the local repository standing in for Azure Repos, as the account; its output, trimmed.
+function originGit(gitArgs) {
+  return execFileSync("git", ["--git-dir", state.origin, ...gitArgs], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: state.user,
+      GIT_AUTHOR_EMAIL: state.user,
+      GIT_COMMITTER_NAME: state.user,
+      GIT_COMMITTER_EMAIL: state.user,
+    },
+  }).trim();
+}
+
+// A REST call of Git's merges API (a preview): it merges two commits into a merge commit of no
+// branch, with git's own merge, as Azure DevOps does, and reports it queued; asked about again,
+// it reports it completed with the commit, or failed for a conflict.
+function invokeMerges(method, route, body) {
+  if (route.repositoryNameOrId !== "app") fail("TF401019: no such repository");
+  state.mergeOperations = state.mergeOperations || [];
+  if (method === "POST") {
+    const [first, second] = body.parents || [];
+    const operation = { mergeOperationId: state.mergeOperations.length + 1, parents: body.parents, comment: body.comment };
+    try {
+      const tree = originGit(["merge-tree", "--write-tree", first, second]).split("\n")[0];
+      operation.commit = originGit(["commit-tree", tree, "-p", first, "-p", second, "-m", body.comment]);
+    } catch (error) {
+      if (error.status !== 1) throw error;
+      operation.conflict = true;
+    }
+    state.mergeOperations.push(operation);
+    save();
+    record("merge-commits.jsonl", operation);
+    return { mergeOperationId: operation.mergeOperationId, status: "queued", parents: body.parents, comment: body.comment };
+  }
+  const operation = state.mergeOperations.find((o) => String(o.mergeOperationId) === route.mergeOperationId);
+  if (!operation) fail("The merge operation was not found.");
+  if (operation.conflict) {
+    return { ...operation, status: "failed", detailedStatus: { failureMessage: "The merge has conflicts." } };
+  }
+  return { ...operation, status: "completed", detailedStatus: { mergeCommitId: operation.commit } };
+}
+
+// A REST call of Git's refs API: each update moves its branch only from its old commit, as
+// Azure DevOps does, which says `staleOldObjectId` of one that moved meanwhile.
+function invokeRefs(body) {
+  const value = body.map((update) => {
+    let updateStatus = "succeeded";
+    try {
+      originGit(["update-ref", update.name, update.newObjectId, update.oldObjectId]);
+    } catch {
+      updateStatus = "staleOldObjectId";
+    }
+    record("ref-updates.jsonl", { ...update, updateStatus });
+    return { ...update, repositoryId: "app-id", success: updateStatus === "succeeded", updateStatus };
+  });
+  return { count: value.length, value };
+}
+
+// A REST call of Git's diffs API: what `targetVersion` changes since its common commit with
+// `baseVersion`, by path, as Azure DevOps' commit diff lists it.
+function invokeDiffs(query) {
+  if (query.baseVersionType !== "commit" || query.targetVersionType !== "commit") fail("unexpected version types");
+  if (query.diffCommonCommit !== "true") fail("unexpected diff of the base itself");
+  const base = query.baseVersion;
+  const target = query.targetVersion;
+  const common = originGit(["merge-base", base, target]);
+  const listed = originGit(["diff", "--name-status", "-z", "-M", common, target]).split("\0").filter(Boolean);
+  const changes = [];
+  while (listed.length) {
+    const kind = listed.shift();
+    if (kind.startsWith("R")) {
+      const [from, to] = [listed.shift(), listed.shift()];
+      changes.push({ item: { gitObjectType: "blob", path: `/${to}` }, changeType: "rename", originalPath: `/${from}` });
+    } else {
+      const changeType = { A: "add", D: "delete" }[kind] || "edit";
+      changes.push({ item: { gitObjectType: "blob", path: `/${listed.shift()}` }, changeType });
+    }
+  }
+  const count = (range) => Number(originGit(["rev-list", "--count", range]));
+  return {
+    allChangesIncluded: true,
+    baseCommit: base,
+    targetCommit: target,
+    commonCommit: common,
+    aheadCount: count(`${common}..${target}`),
+    behindCount: count(`${common}..${base}`),
+    changes,
+  };
+}
+
+// A REST call of Git's items API: a file's text at a commit, with its metadata.
+function invokeItems(query) {
+  if (query["versionDescriptor.versionType"] !== "commit" || query.includeContent !== "true") {
+    fail("unexpected item request");
+  }
+  const commit = query["versionDescriptor.version"];
+  const file = (query.path || "").replace(/^\//, "");
+  let content;
+  try {
+    content = execFileSync("git", ["--git-dir", state.origin, "show", `${commit}:${file}`]);
+  } catch {
+    fail(`TF401174: The item '${query.path}' could not be found in the repository 'app' at the version specified by '<Commit: ${commit}>'.`);
+  }
+  const isBinary = content.includes(0);
+  return {
+    path: query.path,
+    commitId: commit,
+    gitObjectType: "blob",
+    content: isBinary ? null : content.toString("utf8"),
+    contentMetadata: { isBinary },
+  };
 }
 
 // Whether every blocking, enabled branch policy approved the pull request or doesn't apply.
@@ -445,23 +581,46 @@ function invokeWit(route) {
   fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
 }
 
+// A REST call of Git's statuses API on a commit: a status set on it is kept with an ID of its
+// own, and its statuses are listed, newest first.
+function invokeStatuses(method, route, body) {
+  state.statuses = state.statuses || {};
+  const statuses = (state.statuses[route.commitId] = state.statuses[route.commitId] || []);
+  if (method === "POST") {
+    const status = { ...body, id: statuses.length + 1, createdBy: { uniqueName: state.user } };
+    statuses.push(status);
+    save();
+    return status;
+  }
+  if (method === "GET") return { count: statuses.length, value: [...statuses].reverse() };
+  fail(`unexpected REST call: ${method} statuses`, 2);
+}
+
 // A REST call of Azure DevOps' Git API through `az devops invoke`.
 function invoke() {
   inOrganization();
   if (flag("area") === "wit") return invokeWit(routeParameters());
-  // Pull request labels (tags) are still a preview API.
-  const version = flag("resource") === "pullRequestLabels" ? "7.1-preview.1" : "7.1";
+  // Pull request labels (tags) and Git's merges API are offered only as previews.
+  const merges = flag("area") === "git" && flag("resource") === "merges";
+  const labels = flag("resource") === "pullRequestLabels";
+  const version = labels ? "7.1-preview.1" : merges ? "7.1-preview" : "7.1";
   if (flag("api-version") !== version) fail("unexpected API version");
   if (flag("area") === "build") return invokeBuild(routeParameters());
   if (flag("area") !== "git") fail("unexpected API area");
   const route = routeParameters();
-  if (route.project !== "app" || route.repositoryId !== "app") fail("TF401019: no such repository");
+  const query = queryParameters();
   const resource = flag("resource");
   const method = flag("http-method");
   const file = flag("in-file");
   const body = file ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
-  record("invoked.jsonl", { resource, method, route, body });
-  if (resource === "statuses" && method === "POST") return body;
+  record("invoked.jsonl", { resource, method, route, query, body });
+  if (route.project !== "app") fail("TF200016: The following project does not exist: x");
+  if (merges) return invokeMerges(method, route, body);
+  if (route.repositoryId !== "app") fail("TF401019: no such repository");
+  if (resource === "refs" && method === "POST") return invokeRefs(body);
+  if (resource === "diffs" && method === "GET") return invokeDiffs(query);
+  if (resource === "items" && method === "GET") return invokeItems(query);
+  if (resource === "statuses") return invokeStatuses(method, route, body);
   const pr = pullRequest(route.pullRequestId);
   const threads = threadsOf(pr);
   const thread = () => {
