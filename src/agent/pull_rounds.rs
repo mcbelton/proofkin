@@ -31,10 +31,11 @@ use crate::worktree::{PendingMerge, Worktree, conflicts_named, markers_named};
 
 #[derive(Clone, Copy)]
 pub(super) enum PullTask<'a> {
-    /// The failed check it fixes, its job's log as the round read it, why its failing tests
-    /// plainly fail because of the pull request's change, if they do (see
-    /// [`plainly_caused`]), and the pull request's head that CI ran on.
-    Ci(&'a FailedCheck, &'a CiLog, Option<&'a str>, &'a str),
+    /// The failed checks it fixes, each with its job's log as the round read it of the check's
+    /// latest attempt (#2086), the one to look at first first; why their failing tests plainly
+    /// fail because of the pull request's change, if they do (see [`plainly_caused`]); and the
+    /// pull request's head that CI ran on.
+    Ci(&'a [(FailedCheck, CiLog)], Option<&'a str>, &'a str),
     Conflicts(&'a PendingMerge),
     /// A fix commit after the merge of the named base, whose resolution failed its checks.
     Fix(&'a str, &'a UnverifiedMerge),
@@ -50,17 +51,24 @@ pub(super) struct UnverifiedMerge {
 
 /// What a CI-fix round did.
 pub(super) enum CiRound {
-    /// The model's round ran, and pushed its fix if it has one.
-    Fixed(Option<String>),
-    /// The job failed for GitHub's reasons, so its run's failed jobs run again instead.
-    Reran(CiRerun),
+    /// The model's round ran on the failed checks named, and pushed its fix if it has one.
+    Fixed(Option<String>, Vec<String>),
+    /// The named check's job failed for GitHub's reasons, so its run's failed jobs run again
+    /// instead.
+    Reran(String, CiRerun),
+    /// Once it had its slot, its head had moved or no check failed there any more (#2086): it
+    /// didn't run, and used none of the step's rounds.
+    Dropped,
 }
 
 /// What a CI-fix round's work ended with, before its report.
 enum CiWork {
     /// The pushed fix, the round's summary and its development fact for the boss (#1550).
     Fixed(String, String, Option<crate::repo_lessons::Observed>),
-    Reran(CiRerun),
+    Reran(String, CiRerun),
+    /// What the step waits for now that the round didn't run (#2086), and whether its head is
+    /// still the one it was queued on.
+    Dropped(String, bool),
 }
 
 /// What a pull request task's model changed, staged for its commit.
@@ -421,21 +429,21 @@ fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
 }
 
 /// The checks a round runs: the signed work's checks plus the folder's pull request
-/// checks, each once. Without pull request checks, a CI fix also runs the folder's check
-/// named like the failed CI check, when the requester may run it. A CI fix leaves the checks
-/// in `ci` to the pull request's CI, which runs them on its push: they come second in the
-/// answer. It runs the tests its log names instead (see [`failing_tests_check`]).
+/// checks, each once. Without pull request checks, a CI fix also runs the folder's checks
+/// named like its `failed` CI checks, when the requester may run them. A CI fix leaves the
+/// checks in `ci` to the pull request's CI, which runs them on its push: they come second in
+/// the answer. It runs the tests its logs name instead (see [`failing_tests_check`]).
 fn pull_round_checks(
     signed: &Evidence,
     share: &Share,
     access: Access,
-    failed: Option<&str>,
+    failed: &[&str],
     ci: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let mut names: Vec<String> = Vec::new();
     let mut left: Vec<String> = Vec::new();
     let mut add = |name: &str| {
-        if failed.is_some() && ci.iter().any(|c| c == name) {
+        if !failed.is_empty() && ci.iter().any(|c| c == name) {
             if !left.iter().any(|n| n == name) {
                 left.push(name.to_owned());
             }
@@ -447,11 +455,13 @@ fn pull_round_checks(
         add(&check.name);
     }
     if share.pull_request_checks.is_empty() {
-        if let Some(name) = failed
-            .and_then(|name| folder_check_for(share, name))
-            .filter(|_| access >= Access::Full)
-        {
-            add(name);
+        if access >= Access::Full {
+            for name in failed
+                .iter()
+                .filter_map(|name| folder_check_for(share, name))
+            {
+                add(name);
+            }
         }
     } else {
         for name in &share.pull_request_checks {
@@ -472,30 +482,32 @@ fn folder_check_for<'s>(share: &'s Share, failed: &str) -> Option<&'s str> {
 }
 
 /// The checks a CI fix's round leaves to the pull request's CI, and why: the folder's CI
-/// checks, and the folder's check named like the failed one when CI ran it in less time than
-/// this worker's recorded time for it (`worker_millis`, by check name and command, see
-/// [`worker_check_millis`]). CI's run on the round's push then verifies the fix.
+/// checks, and each folder's check named like one of the failed `checks` when CI ran it in
+/// less time than this worker's recorded time for it (`worker_millis`, by check name and
+/// command, see [`worker_check_millis`]). CI's run on the round's push then verifies the fix.
 fn round_ci_checks(
     share: &Share,
-    check: &FailedCheck,
+    checks: &[&FailedCheck],
     worker_millis: impl Fn(&str, &str) -> Option<u64>,
 ) -> (Vec<String>, Option<String>) {
     let mut ci = share.ci_checks.clone();
-    let mut why = None;
-    if let Some(name) = folder_check_for(share, &check.name)
-        && !ci.iter().any(|c| c == name)
-        && let Some(ci_millis) = check.millis
-        && let Some(worker) = worker_millis(name, &share.checks[name])
-        && ci_millis < worker
-    {
-        ci.push(name.to_owned());
-        why = Some(format!(
-            "CI ran `{name}` in {}; this worker usually takes {}",
-            crate::check_history::span(ci_millis),
-            crate::check_history::span(worker),
-        ));
+    let mut why = Vec::new();
+    for check in checks {
+        if let Some(name) = folder_check_for(share, &check.name)
+            && !ci.iter().any(|c| c == name)
+            && let Some(ci_millis) = check.millis
+            && let Some(worker) = worker_millis(name, &share.checks[name])
+            && ci_millis < worker
+        {
+            ci.push(name.to_owned());
+            why.push(format!(
+                "CI ran `{name}` in {}; this worker usually takes {}",
+                crate::check_history::span(ci_millis),
+                crate::check_history::span(worker),
+            ));
+        }
     }
-    (ci, why)
+    (ci, (!why.is_empty()).then(|| why.join("; ")))
 }
 
 /// This machine's recorded time for check `name` running `command` (see
@@ -998,6 +1010,120 @@ pub(super) fn merged_base_note(base: Option<&str>, merge: &str) -> String {
     format!(" Merged {base} first in `{short}`, as CI builds the pull request merged with it.")
 }
 
+/// What a CI-fix round that waited for its slot finds once it has it (#2086).
+enum AtSlot {
+    /// The checks failing on its head now, the one to look at first first.
+    Failing(Vec<FailedCheck>),
+    /// It doesn't run: what the step waits for instead, and whether its head is still the one
+    /// it was queued on.
+    Dropped(String, bool),
+}
+
+/// What CI reports on `tip`, the head of pull request `number` of folder `share` that a CI-fix
+/// round (`round`, as its card names it) was queued on, once the round has its slot (#2086):
+/// CI may have changed while it waited, as when someone ran a failed check again or another
+/// check failed. The round fixes the checks failing there now, as the step's `labels` count
+/// them, each as the latest attempt of its check run failed: a check whose latest attempt
+/// hasn't finished isn't failing, nor is one whose job the step re-ran for GitHub's reasons
+/// (`reruns`, by check name) while GitHub doesn't report its re-run yet. It doesn't run when
+/// the pull request's head moved, or when no check fails there now: the step then waits for
+/// GitHub's checks, as after a push.
+async fn ci_at_slot(
+    pulls: &dyn PullRequests,
+    share: &str,
+    number: u64,
+    tip: &PullHead,
+    labels: &[String],
+    reruns: &[(String, CiRerun)],
+    round: &str,
+) -> Result<AtSlot> {
+    let moved = |now: Option<&str>| {
+        let short: String = tip.commit.chars().take(7).collect();
+        let why = format!(
+            "{round} didn't run: the pull request's head moved from `{short}` while it waited \
+             for a slot"
+        );
+        let wait = match now {
+            Some(head) => pushed_wait(head, &why),
+            None => format!("waiting for GitHub to report the pull request's head ({why})"),
+        };
+        AtSlot::Dropped(wait, false)
+    };
+    let current = retry_transient(Repeat::Safe, || pulls.status(share, number)).await?;
+    if matches!(current.state.as_str(), "MERGED" | "CLOSED") {
+        let state = current.state.to_ascii_lowercase();
+        let why = format!("{round} didn't run: the pull request was {state} while it waited");
+        return Ok(AtSlot::Dropped(why, false));
+    }
+    if current.head.as_ref() != Some(tip) {
+        return Ok(moved(
+            current.head.as_ref().map(|head| head.commit.as_str()),
+        ));
+    }
+    let failing = retry_transient(Repeat::Safe, || {
+        pulls.failed_checks(share, number, &tip.commit, labels)
+    })
+    .await?;
+    let Some(mut failing) = failing else {
+        return Ok(moved(None));
+    };
+    failing.retain(|failed| {
+        !reruns
+            .iter()
+            .any(|(name, rerun)| *name == failed.name && failed.rerun_pending(rerun))
+    });
+    if failing.is_empty() {
+        let why = format!("{round} didn't run: no check fails there now");
+        return Ok(AtSlot::Dropped(pushed_wait(&tip.commit, &why), true));
+    }
+    Ok(AtSlot::Failing(failing))
+}
+
+/// The failed checks `names`, as a CI fix's card names them: "failed check `ux`", or "failed
+/// checks `ux`, `test`".
+fn failed_words(names: &[String]) -> String {
+    let checks = if names.len() == 1 { "check" } else { "checks" };
+    format!("failed {checks} {}", conflicts_named(names))
+}
+
+/// What a CI fix does, as its card says: "fixing failed check `ux`".
+fn fixing_words(names: &[String]) -> String {
+    format!("fixing {}", failed_words(names))
+}
+
+/// The logs of a CI fix's failed checks as one text, for what the round reads in all of them:
+/// the tests they name, and whether CI ran every test.
+fn logs_text(failures: &[(FailedCheck, CiLog)]) -> String {
+    let logs: Vec<&str> = failures.iter().map(|(_, log)| log.text.as_str()).collect();
+    logs.join("\n")
+}
+
+/// What a CI fix's report says it read of its failed checks, as a sentence without its stop:
+/// "Read the failed job's log", or with several checks, what it read of each.
+fn read_words(failures: &[(FailedCheck, CiLog)]) -> String {
+    let mut words = match failures {
+        [(_, log)] => log.source.clone(),
+        _ => {
+            let read: Vec<String> = failures
+                .iter()
+                .map(|(check, log)| format!("{} for `{}`", log.source, check.name))
+                .collect();
+            read.join("; ")
+        }
+    };
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+
+/// What a CI fix's report says of the jobs re-run for GitHub's reasons, `reran` with the
+/// checks it says it of, in their order.
+fn reran_words(reran: &[(String, String)]) -> String {
+    let notes: Vec<&str> = reran.iter().map(|(_, note)| note.as_str()).collect();
+    notes.join(" ")
+}
+
 pub(super) struct FetchedPullBranch {
     repo: Repo,
     creds: GithubCredentials,
@@ -1096,6 +1222,14 @@ impl PullStatuses<'_> {
 }
 
 impl Inner {
+    /// Runs a CI-fix round (`round`, as the step's card names it) on `tip`, the pull request's
+    /// head, for failed checks `queued`, the one to look at first first, which GitHub reported
+    /// failing there with the step's `labels`. `reruns` are the jobs re-run on `tip` because
+    /// they failed for GitHub's reasons, by their checks' names. It reads the first check's log
+    /// before it waits for a slot, then CI again once it has one (#2086): the checks failing on
+    /// its head then, each as the latest attempt of its check run failed, are what it fixes,
+    /// with their logs. It doesn't run, and uses none of the step's rounds, once its head moved
+    /// or no check fails there.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fix_pull_ci(
         &self,
@@ -1108,8 +1242,9 @@ impl Inner {
         base: Option<&str>,
         original: &str,
         signed: &Evidence,
-        check: &FailedCheck,
-        rerun: Option<&CiRerun>,
+        queued: &[FailedCheck],
+        labels: &[String],
+        reruns: &[(String, CiRerun)],
         round: &str,
         merger: Option<&str>,
         retry: &mut RetryRound,
@@ -1117,53 +1252,71 @@ impl Inner {
     ) -> CiRound {
         let report = |note: &str| self.pull_progress(id, task_id, opened, note);
         let redact = |text: &str| crate::redact::redact(text).0;
+        let rerun_of = |name: &str| {
+            reruns
+                .iter()
+                .find(|(check, _)| check == name)
+                .map(|(_, rerun)| rerun)
+        };
+        let check = queued
+            .first()
+            .expect("a CI fix is queued for a failed check");
         let job = &check.name;
-        report(&format!("{round}: fixing failed check `{job}`"));
+        // The checks the round fixes: those it was queued for, until it has its slot.
+        let mut fixing: Vec<String> = queued.iter().map(|check| check.name.clone()).collect();
+        report(&format!("{round}: {}", fixing_words(&fixing)));
         statuses
             .set(
                 &tip.commit,
                 CommitStatus::Pending,
-                &format!("Fixing CI: {job}"),
+                &format!("Fixing CI: {}", fixing.join(", ")),
             )
             .await;
-        // What the round's report says of a re-run, when the job failed for GitHub's reasons.
-        let mut reran = rerun.map(|rerun| rerun.tried(job));
+        // What the round's report says of re-runs, when jobs failed for GitHub's reasons, each
+        // with the check it says it of.
+        let mut reran: Vec<(String, String)> = fixing
+            .iter()
+            .filter_map(|name| Some((name.clone(), rerun_of(name)?.tried(name))))
+            .collect();
+        let leftovers = statuses.leftovers;
         let result = async {
             self.pull_update_access(id, share)?;
             let (repo, creds) = pulls.merge_repository(&share.name).await?;
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
-            // A try that a failure stopped after the model's checked fix of this check goes on
-            // with that fix, without reading the job's log or running the model again (#1588).
-            if retry
+            // A try that a failure stopped after the model's checked fix of these checks goes
+            // on with that fix, without reading the job's log or running the model again
+            // (#1588).
+            let queued_log = if retry
                 .kept
                 .as_mut()
-                .is_some_and(|kept| !kept.fixes(job, &tip.commit))
+                .is_some_and(|kept| kept.fixes(&fixing.join(", "), &tip.commit))
             {
-                retry.kept = None;
-            }
-            let log = if retry.kept.is_some() {
-                report(&format!(
-                    "{round}: going on with its last try's checked fix of failed check `{job}`, \
-                     without running the model again"
-                ));
                 None
             } else {
                 // Read the log before taking a model slot: it can wait up to 10 minutes for it.
                 let mut log = pulls.ci_log(&share.name, check).await?;
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
                 // No change fixes a failure of GitHub's: its jobs run again once instead.
-                if rerun.is_none()
+                if rerun_of(job).is_none()
                     && check.on_actions()
                     && let Some(why) = crate::pulls::ci::github_failure(&log.text)
                 {
                     match check.rerun(&repo, &creds, why.clone()).await? {
-                        Some(rerun) => return Ok(CiWork::Reran(rerun)),
+                        Some(rerun) => return Ok(CiWork::Reran(job.clone(), rerun)),
                         None => {
-                            reran = Some(format!(
-                                "It failed for GitHub's reasons ({why}), but its run was re-run \
-                                 before, so it wasn't re-run again."
+                            let it = if fixing.len() == 1 {
+                                "It".to_owned()
+                            } else {
+                                format!("`{job}`")
+                            };
+                            reran.push((
+                                job.clone(),
+                                format!(
+                                    "{it} failed for GitHub's reasons ({why}), but its run was \
+                                     re-run before, so it wasn't re-run again."
+                                ),
                             ));
                         }
                     }
@@ -1174,6 +1327,127 @@ impl Inner {
                 Some(log)
             };
             let _slot = self.take_round_slot(id, task_id, &share.name, round).await;
+            // CI may have changed while the round waited for its slot (#2086).
+            let at_slot = ci_at_slot(
+                pulls,
+                &share.name,
+                opened.number,
+                tip,
+                labels,
+                reruns,
+                round,
+            );
+            let failing = match at_slot.await? {
+                AtSlot::Failing(failing) => failing,
+                AtSlot::Dropped(note, same_head) => {
+                    return Ok(CiWork::Dropped(note, same_head));
+                }
+            };
+            let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
+            // The round's work, kept for its next try and handed on when its step moves, is
+            // that of these checks.
+            let checks = names.join(", ");
+            let sorted = |names: &[String]| {
+                let mut names = names.to_vec();
+                names.sort();
+                names
+            };
+            if sorted(&names) != sorted(&fixing) {
+                report(&format!(
+                    "{round}: CI changed while the round waited for its slot: {}",
+                    fixing_words(&names)
+                ));
+                statuses
+                    .set(
+                        &tip.commit,
+                        CommitStatus::Pending,
+                        &format!("Fixing CI: {checks}"),
+                    )
+                    .await;
+            }
+            // What it says of re-runs is of the checks it fixes now.
+            reran.retain(|(name, _)| names.contains(name));
+            for name in &names {
+                if let Some(rerun) = rerun_of(name)
+                    && !reran.iter().any(|(of, _)| of == name)
+                {
+                    reran.push((name.clone(), rerun.tried(name)));
+                }
+            }
+            fixing.clone_from(&names);
+            if retry
+                .kept
+                .as_mut()
+                .is_some_and(|kept| !kept.fixes(&checks, &tip.commit))
+            {
+                retry.kept = None;
+            }
+            let failures = if retry.kept.is_some() {
+                report(&format!(
+                    "{round}: going on with its last try's checked fix of {}, without running \
+                     the model again",
+                    failed_words(&names)
+                ));
+                None
+            } else {
+                let mut failures = Vec::new();
+                // Whether the round read each one's log now, not before it waited.
+                let mut read_now = Vec::new();
+                let mut queued_log = queued_log;
+                for failed in failing {
+                    // The log read before the slot is of the check's latest attempt still.
+                    let log = match queued_log.take_if(|_| failed.same_attempt(check)) {
+                        Some(log) => log,
+                        None => {
+                            let log = pulls.ci_log(&share.name, &failed).await?;
+                            report(&format!(
+                                "{round}: {} for failed check `{}`",
+                                log.source, failed.name
+                            ));
+                            read_now.push(failures.len());
+                            log
+                        }
+                    };
+                    failures.push((failed, log));
+                }
+                // Each check it read now that failed for GitHub's reasons, and why: when every
+                // check that fails did, the first one's jobs run again once instead.
+                let github: Vec<String> = failures
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, (failed, _))| {
+                        read_now.contains(at)
+                            && failed.on_actions()
+                            && rerun_of(&failed.name).is_none()
+                    })
+                    .filter_map(|(_, (_, log))| crate::pulls::ci::github_failure(&log.text))
+                    .collect();
+                if github.len() == failures.len() {
+                    let (first, _) = &failures[0];
+                    let why = github[0].clone();
+                    match first.rerun(&repo, &creds, why.clone()).await? {
+                        Some(rerun) => return Ok(CiWork::Reran(first.name.clone(), rerun)),
+                        None => reran.push((
+                            first.name.clone(),
+                            format!(
+                                "`{}` failed for GitHub's reasons ({why}), but its run was \
+                                 re-run before, so it wasn't re-run again.",
+                                first.name
+                            ),
+                        )),
+                    }
+                }
+                // Its model gets the first check's run's small artifacts (#1657); of the
+                // others, their logs.
+                for (at, (failed, log)) in failures.iter_mut().enumerate() {
+                    if at > 0 {
+                        log.drop_artifacts();
+                    } else if read_now.contains(&at) {
+                        log.read_artifacts(failed, &repo, &creds).await;
+                    }
+                }
+                Some(failures)
+            };
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,
@@ -1183,12 +1457,13 @@ impl Inner {
             )
             .await?;
             wt.commit_as_owner(self.commit_author.as_deref()).await;
-            let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-            if let Some(log) = log {
+            let _workspace = self.workspaces.worktree(&wt.path, leftovers);
+            if let Some(failures) = failures {
                 let (merged, base_commit) =
                     Self::merge_pull_base_at(&repo, &creds, &mut wt, base).await?;
+                let logs = logs_text(&failures);
                 let caused = match &base_commit {
-                    Some(commit) => Self::ci_failure_caused(&wt, commit, &log.text).await,
+                    Some(commit) => Self::ci_failure_caused(&wt, commit, &logs).await,
                     None => None,
                 };
                 // It hands on its work if the step moves while it runs, and goes on with the
@@ -1201,7 +1476,7 @@ impl Inner {
                         round,
                         &mut wt,
                         &tip.commit,
-                        Some(job.as_str()),
+                        Some(checks.as_str()),
                         Vec::new(),
                     )
                     .await;
@@ -1212,7 +1487,7 @@ impl Inner {
                         access,
                         &active,
                         &wt,
-                        PullTask::Ci(check, &log, caused.as_deref(), &tip.commit),
+                        PullTask::Ci(&failures, caused.as_deref(), &tip.commit),
                         round,
                         signed,
                         retry,
@@ -1221,7 +1496,7 @@ impl Inner {
                     )
                     .await
                     .map_err(WorkFailed::hold)?;
-                let message = authorship::with_trailers(&format!("Fix CI: {job}"), &fixed.ai);
+                let message = authorship::with_trailers(&format!("Fix CI: {checks}"), &fixed.ai);
                 let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
                 let paths = wt
                     .pull_changed_files(&commit)
@@ -1237,11 +1512,9 @@ impl Inner {
                     || "The model gave no reason.".to_owned(),
                     |reason| format!("Reason: {reason}"),
                 );
-                let mut source = log.source;
-                source[..1].make_ascii_uppercase();
-                let mut details = format!("{source}. ");
-                if let Some(reran) = &reran {
-                    details += &format!("{reran} ");
+                let mut details = format!("{}. ", read_words(&failures));
+                if !reran.is_empty() {
+                    details += &format!("{} ", reran_words(&reran));
                 }
                 details += &fixed.details;
                 if let Some(merge) = &merged {
@@ -1253,19 +1526,22 @@ impl Inner {
 {reason}
 
 {}",
-                    redact(&format!("Fixed CI: `{job}`. Changed files: {files}.")),
+                    redact(&format!(
+                        "Fixed CI: {}. Changed files: {files}.",
+                        conflicts_named(&names)
+                    )),
                     redact(&details),
                 );
-                // What failed, as its job's log says, and what fixed it.
-                let fact = crate::repo_lessons::Observed::ci_fix(job, &log.text, &commit, &paths);
+                // What failed, as its jobs' logs say, and what fixed it.
+                let fact = crate::repo_lessons::Observed::ci_fix(&checks, &logs, &commit, &paths);
                 retry.kept = Some(KeptRound {
                     head: tip.commit.clone(),
-                    check: Some(job.clone()),
+                    check: Some(checks.clone()),
                     merged,
                     commit: Some(commit),
                     pushed: false,
                     access,
-                    status: format!("Fixed CI: {job}"),
+                    status: format!("Fixed CI: {checks}"),
                     report: summary,
                     replies: Vec::new(),
                     fact: Some(fact),
@@ -1300,17 +1576,31 @@ impl Inner {
         }
         .await;
         let result = match result {
-            Ok(CiWork::Reran(rerun)) => {
-                let note = rerun.note(job);
+            Ok(CiWork::Reran(name, rerun)) => {
+                let note = rerun.note(&name);
                 statuses
                     .set(
                         &tip.commit,
                         CommitStatus::Success,
-                        &format!("Re-ran CI: {job}"),
+                        &format!("Re-ran CI: {name}"),
                     )
                     .await;
                 self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
-                return CiRound::Reran(rerun);
+                return CiRound::Reran(name, rerun);
+            }
+            // It ran nothing: the step waits for the checks, as after a push (#2086).
+            Ok(CiWork::Dropped(note, same_head)) => {
+                if same_head {
+                    statuses
+                        .set(
+                            &tip.commit,
+                            CommitStatus::Success,
+                            "CI fix didn't run: no check fails now",
+                        )
+                        .await;
+                }
+                self.pull_wait(id, task_id, opened, &redact(&note), Waiting::Github);
+                return CiRound::Dropped;
             }
             Ok(CiWork::Fixed(commit, summary, fact)) => Ok((commit, summary, fact)),
             Err(error) => Err(error),
@@ -1321,7 +1611,7 @@ impl Inner {
             .as_ref()
             .is_err_and(|error| retry.defer_transient(error, pulls))
         {
-            return CiRound::Fixed(None);
+            return CiRound::Fixed(None, fixing);
         }
         retry.done = true;
         retry.kept = None;
@@ -1331,20 +1621,20 @@ impl Inner {
             .err()
             .and_then(Stop::of)
             .and_then(Stop::gave_up);
+        let named = conflicts_named(&fixing);
         let (head, summary, fact) = match result {
             Ok((commit, summary, fact)) => {
-                statuses
-                    .set(&commit, CommitStatus::Success, &format!("Fixed CI: {job}"))
-                    .await;
+                let fixed = format!("Fixed CI: {}", fixing.join(", "));
+                statuses.set(&commit, CommitStatus::Success, &fixed).await;
                 (Some(commit), summary, fact)
             }
             Err(error) => {
                 let mut summary = redact(&format!(
-                    "CI needs a person: `{job}`. {}",
+                    "CI needs a person: {named}. {}",
                     why_failed(&error)
                 ));
-                if let Some(reran) = &reran {
-                    summary += &format!("\n\n{}", redact(reran));
+                if !reran.is_empty() {
+                    summary += &format!("\n\n{}", redact(&reran_words(&reran)));
                 }
                 // Keep the baseline note in the round report, not the commit status.
                 let description = summary.lines().next().unwrap_or(&summary);
@@ -1378,20 +1668,20 @@ impl Inner {
         // The round's report goes with the step's wait: for the pushed fix's checks, or a person.
         let (note, waiting) = match &head {
             Some(commit) => (
-                pushed_wait(commit, &format!("Fix CI: `{job}`")),
+                pushed_wait(commit, &format!("Fix CI: {named}")),
                 Waiting::Github,
             ),
             None => {
-                let mut note = format!("CI needs a person: `{job}`");
+                let mut note = format!("CI needs a person: {named}");
                 if let Some(gave_up) = &gave_up {
                     note += &format!(": {gave_up}");
                 }
                 (note, Waiting::Person)
             }
         };
-        let round = crate::retro::PullRound::ci(job, head.is_some());
+        let round = crate::retro::PullRound::ci(fixing.clone(), head.is_some());
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round, fact);
-        CiRound::Fixed(head)
+        CiRound::Fixed(head, fixing)
     }
 
     pub(super) async fn record_pull_update(
@@ -1649,7 +1939,7 @@ impl Inner {
             let moved_note = moved.as_ref().map(|moved| moved.summary(base));
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
-            let round_checks = pull_round_checks(signed, &active, access, None, &[]).0;
+            let round_checks = pull_round_checks(signed, &active, access, &[], &[]).0;
             let checks = merge_round_checks(round_checks, &active).0.join(", ");
             // The merge commit a fix commit was made on, when the merge needed one.
             let mut fixed_merge = None;
@@ -2056,7 +2346,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         retry: &mut RetryRound,
         timeout: Duration,
     ) -> Result<Option<UnverifiedMerge>> {
-        let names: Vec<String> = pull_round_checks(signed, share, access, None, &[])
+        let names: Vec<String> = pull_round_checks(signed, share, access, &[], &[])
             .0
             .into_iter()
             .filter(|name| name != crate::spec::DEPS && name != crate::spec::CHANGED)
@@ -2122,7 +2412,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let base = base.context("GitHub didn't report the pull request's base branch")?;
         let _slot = self.take_slot(id, task_id, Some(&share.name)).await;
         let (access, active) = self.pull_update_access(id, share)?;
-        let names = pull_round_checks(signed, &active, access, None, &[]).0;
+        let names = pull_round_checks(signed, &active, access, &[], &[]).0;
         let mut checks = Vec::new();
         // A merge's changes are its base's, so the merged head runs no `changed` check.
         let runs_here = |name: &&String| {
@@ -2257,8 +2547,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// run on that model's answer first, without running the model, or, when that model hadn't
     /// finished, this round's model goes on from what it changed. The round records its own
     /// model's answer while its checks run, for a move meanwhile. A CI-fix round saves CI's
-    /// whole log, and the text files of its run's small artifacts, in `wt` before its model
-    /// starts (#1657, see [`CiLog::save`]).
+    /// whole log of each of its failed checks, and the text files of the first one's run's
+    /// small artifacts, in `wt` before its model starts (#1657, see
+    /// [`crate::pulls::ci::save_logs`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_pull_task(
         &self,
@@ -2292,19 +2583,23 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
-        let failed = match work {
-            PullTask::Ci(check, ..) => Some(check.name.as_str()),
-            _ => None,
+        let (failed, ci_logs): (Vec<&FailedCheck>, String) = match work {
+            PullTask::Ci(failures, ..) => (
+                failures.iter().map(|(check, _)| check).collect(),
+                logs_text(failures),
+            ),
+            _ => (Vec::new(), String::new()),
         };
+        let failed_names: Vec<&str> = failed.iter().map(|check| check.name.as_str()).collect();
         // A CI fix leaves to CI the checks it runs whole, and those it ran faster than this
         // worker does.
         let (ci, faster) = match work {
-            PullTask::Ci(check, ..) if access >= Access::Full => {
-                round_ci_checks(share, check, worker_check_millis)
+            PullTask::Ci(..) if access >= Access::Full => {
+                round_ci_checks(share, &failed, worker_check_millis)
             }
             _ => (share.ci_checks.clone(), None),
         };
-        let (names, left_to_ci) = pull_round_checks(signed, share, access, failed, &ci);
+        let (names, left_to_ci) = pull_round_checks(signed, share, access, &failed_names, &ci);
         // A merge round pushes once the folder's lint checks accept the merge (#1319).
         let merging = matches!(work, PullTask::Conflicts(_) | PullTask::Fix(..));
         let (names, left_to_ci) = if merging {
@@ -2320,14 +2615,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
             PullTask::Reviews(_) => None,
         };
-        // The folder's check named like the failed CI check, which the round runs whole.
-        let broad = failed
-            .and_then(|name| folder_check_for(share, name))
-            .filter(|name| names.iter().any(|n| n == name));
-        // A CI fix runs the tests CI's log names first, before any check that runs them too.
+        // The folder's checks named like the failed CI checks, which the round runs whole.
+        let mut broad: Vec<&str> = Vec::new();
+        for name in failed_names
+            .iter()
+            .filter_map(|name| folder_check_for(share, name))
+        {
+            if names.iter().any(|n| n == name) && !broad.contains(&name) {
+                broad.push(name);
+            }
+        }
+        // A CI fix runs the tests CI's logs name first, before any check that runs them too.
         let failing_command = match work {
-            PullTask::Ci(_, log, ..) if access >= Access::Full => {
-                failing_tests_check(&log.text, share, !left_to_ci.is_empty() || broad.is_some())
+            PullTask::Ci(..) if access >= Access::Full => {
+                failing_tests_check(&ci_logs, share, !left_to_ci.is_empty() || !broad.is_empty())
             }
             _ => None,
         };
@@ -2356,9 +2657,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // The round doesn't check whether the tests CI names fail without its fix when they
         // plainly fail because of the pull request's change.
         let caused = match work {
-            PullTask::Ci(_, _, Some(why), _) => {
+            PullTask::Ci(_, Some(why), _) => {
                 let mut names = vec![failing_name.clone()];
-                names.extend(broad.map(str::to_owned));
+                names.extend(broad.iter().map(|name| (*name).to_owned()));
                 Some((names, why.to_owned()))
             }
             _ => None,
@@ -2440,19 +2741,27 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 (prompt, "fixing what the merge broke", "merge fix")
             }
-            PullTask::Ci(check, log, ..) => {
-                failed_check = format!("fixing failed check `{}`", check.name);
-                // Its model can search CI's whole log, and its run's artifacts' text files,
-                // saved in its checkout first (#1657).
-                let saved = log
-                    .save(&wt.path, &check.name)
+            PullTask::Ci(failures, ..) => {
+                let names: Vec<String> = failed_names.iter().map(|&name| name.to_owned()).collect();
+                failed_check = fixing_words(&names);
+                // Its model can search CI's whole logs, and the first one's run's artifacts' text
+                // files, saved in its checkout first (#1657).
+                let logs: Vec<(&str, &CiLog)> = failures
+                    .iter()
+                    .map(|(check, log)| (check.name.as_str(), log))
+                    .collect();
+                let saved = crate::pulls::ci::save_logs(&wt.path, &logs)
                     .await
                     .context("saving CI's log and artifacts for the model")?;
+                let shown: Vec<_> = failures
+                    .iter()
+                    .zip(&saved)
+                    .map(|((check, log), saved)| (check, log, saved.as_slice()))
+                    .collect();
                 (
-                    check.prompt(
-                        log,
-                        &saved,
-                        &ci_fix_guidance(&guidance, &log.text, &wt.path, &offers),
+                    crate::pulls::ci::fix_prompt(
+                        &shown,
+                        &ci_fix_guidance(&guidance, &ci_logs, &wt.path, &offers),
                     ),
                     failed_check.as_str(),
                     "CI fix",
@@ -2801,7 +3110,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 results.extend(checked);
                 let rest: Vec<_> = rest
                     .iter()
-                    .filter(|(name, _)| !(failing_failed && Some(name.as_str()) == broad))
+                    .filter(|(name, _)| !(failing_failed && broad.contains(&name.as_str())))
                     .copied()
                     .collect();
                 if !stopped {
@@ -2837,9 +3146,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
                 let waived = match work {
-                    PullTask::Ci(_, log, _, head) => {
-                        passed_in_ci(wt, head, &log.text, &results).await
-                    }
+                    PullTask::Ci(_, _, head) => passed_in_ci(wt, head, &ci_logs, &results).await,
                     _ => Vec::new(),
                 };
                 let blocks = |r: &CheckResult| {
@@ -3083,8 +3390,15 @@ mod tests {
             })
             .collect();
         let share = ci_share(&["claims", "test"]);
-        let round = |share: &Share, failed| {
-            pull_round_checks(&signed, share, Access::Full, failed, &share.ci_checks).0
+        let round = |share: &Share, failed: Option<&str>| {
+            pull_round_checks(
+                &signed,
+                share,
+                Access::Full,
+                failed.as_slice(),
+                &share.ci_checks,
+            )
+            .0
         };
         assert_eq!(round(&share, Some("CI / test")), ["fmt", "clippy"]);
         assert_eq!(round(&share, None), ["fmt", "clippy", "claims"]);
@@ -3317,13 +3631,14 @@ mod tests {
             assert_eq!((name, command), ("test", "cargo test --locked"));
             Some(30 * 60_000)
         };
-        let (ci, faster) = round_ci_checks(&share, &check, worker);
+        let (ci, faster) = round_ci_checks(&share, &[&check], worker);
         assert_eq!(ci, ["test"]);
         assert_eq!(
             faster.as_deref(),
             Some("CI ran `test` in 9 min; this worker usually takes 30 min")
         );
-        let (run, left) = pull_round_checks(&signed, &share, Access::Full, Some(&check.name), &ci);
+        let failed = [check.name.as_str()];
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, &failed, &ci);
         assert_eq!(run, ["fmt", "clippy"]);
         assert_eq!(left, ["test"]);
         assert_eq!(
@@ -3341,12 +3656,12 @@ mod tests {
 
         let runs_here = (Vec::<String>::new(), None);
         check.millis = Some(30 * 60_000);
-        assert_eq!(round_ci_checks(&share, &check, worker), runs_here);
+        assert_eq!(round_ci_checks(&share, &[&check], worker), runs_here);
         check.millis = None;
-        assert_eq!(round_ci_checks(&share, &check, worker), runs_here);
+        assert_eq!(round_ci_checks(&share, &[&check], worker), runs_here);
         check.millis = Some(1);
-        assert_eq!(round_ci_checks(&share, &check, |_, _| None), runs_here);
-        let (run, left) = pull_round_checks(&signed, &share, Access::Full, Some("CI / test"), &[]);
+        assert_eq!(round_ci_checks(&share, &[&check], |_, _| None), runs_here);
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, &["CI / test"], &[]);
         assert_eq!(run, ["fmt", "clippy", "test"]);
         assert!(left.is_empty());
         assert_eq!(ci_verifies_note(&left, None), None);
@@ -3624,8 +3939,10 @@ mod tests {
             output: String::new(),
             cost: None,
         }];
-        let failed = FailedCheck::named("CI / build");
-        let log = CiLog::read("fake CI failure", "the failed job's log", 1);
+        let failures = [(
+            FailedCheck::named("CI / build"),
+            CiLog::read("fake CI failure", "the failed job's log", 1),
+        )];
         let round = "CI fix 1 of 2";
         let build = Some("CI / build");
 
@@ -3646,7 +3963,7 @@ mod tests {
         let carried = inner
             .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
             .await;
-        let work = PullTask::Ci(&failed, &log, None, &head);
+        let work = PullTask::Ci(&failures, None, &head);
         let mut retry = RetryRound::default();
         let fixed = inner
             .run_pull_task(
@@ -3704,7 +4021,7 @@ mod tests {
         let carried = inner
             .carry_round(&requester, 7, &opened, round, &mut wt, &head, build, vec![])
             .await;
-        let work = PullTask::Ci(&failed, &log, None, &head);
+        let work = PullTask::Ci(&failures, None, &head);
         let mut retry = RetryRound::default();
         let fixed = inner
             .run_pull_task(
@@ -3813,7 +4130,7 @@ mod tests {
             output: String::new(),
             cost: None,
         }];
-        let failed = FailedCheck::named("CI / build");
+        let failures = [(FailedCheck::named("CI / build"), log)];
         let fixed = agent
             .inner
             .run_pull_task(
@@ -3822,7 +4139,7 @@ mod tests {
                 Access::Full,
                 &share,
                 &wt,
-                PullTask::Ci(&failed, &log, None, &head),
+                PullTask::Ci(&failures, None, &head),
                 "CI fix 1 of 2",
                 &signed,
                 &mut RetryRound::default(),
@@ -4183,8 +4500,7 @@ mod tests {
         opened: Opened,
         share: Share,
         signed: Evidence,
-        failed: FailedCheck,
-        log: CiLog,
+        failures: [(FailedCheck, CiLog); 1],
     }
 
     const TIMING_OUT_ROUND: &str = "CI fix 1 of 2";
@@ -4256,8 +4572,10 @@ mod tests {
                 opened,
                 share,
                 signed,
-                failed: FailedCheck::named("CI / build"),
-                log: CiLog::read("fake CI failure", "the failed job's log", 1),
+                failures: [(
+                    FailedCheck::named("CI / build"),
+                    CiLog::read("fake CI failure", "the failed job's log", 1),
+                )],
             }
         }
 
@@ -4299,7 +4617,7 @@ mod tests {
                     Access::Full,
                     &self.share,
                     wt,
-                    PullTask::Ci(&self.failed, &self.log, None, &self.head),
+                    PullTask::Ci(&self.failures, None, &self.head),
                     TIMING_OUT_ROUND,
                     &self.signed,
                     retry,

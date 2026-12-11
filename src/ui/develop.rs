@@ -1429,7 +1429,7 @@ pub(in crate::ui) mod tests {
             "run-1",
             5,
             "build",
-            &round(PullRound::ci("tests", true)),
+            &round(PullRound::ci(vec!["tests".to_owned()], true)),
         );
         follow::step_changed(&s, "run-1", 5, "build", &round(PullRound::review(false)));
         let ready = running(Progress {

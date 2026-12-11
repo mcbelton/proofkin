@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "QUEUED-CI-FIX-READS-CI-AGAIN",
+      "area": "pull-requests",
+      "claim": "A CI-fix round keeps the head it was queued on, with the check it was queued for, and once it has its slot it reads the pull request's head and its checks again, taking the latest attempt of each check run: a re-run is a newer attempt of the same check run on the same head. When everything it was queued for has passed since and nothing else fails, it doesn't run and uses none of the step's rounds: the step waits for its checks as after a push, and a check that fails later still gets the first CI fix. A CI fix a person's Retry started stays asked for on its head when it doesn't run: once a check fails there again it runs without another Retry, and it is still the head's one once the rounds are used up. A check whose latest attempt is still running doesn't fail: with no other failure the round doesn't run, and once that attempt fails it gets a round as any failed check does. When the head moved while the round waited, the round is dropped without running and the step waits for the new head's checks (issue #2086).",
+      "tests": [
+        "pull_reviews::a_re_run_that_passes_while_a_ci_fix_waits_for_a_slot_runs_no_round_and_uses_no_attempt",
+        "pull_reviews::an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_heads_one",
+        "pull_reviews::a_check_still_running_when_a_ci_fix_gets_its_slot_runs_no_round_until_it_fails",
+        "pull_reviews::a_new_head_while_a_ci_fix_waits_for_a_slot_drops_the_round",
+        "lib::pulls::ci::only_the_latest_attempt_of_a_check_run_counts"
+      ]
+    },
+    {
+      "id": "QUEUED-CI-FIX-BRIEF-OF-LATEST-ATTEMPTS",
+      "area": "pull-requests",
+      "claim": "When a CI-fix round that waited for its slot runs, its brief names the checks failing then, each with the log of its latest attempt: a check that failed while it waited is in it, with its log, beside the check it was queued for when that one still fails, and one that passed since is left out. The log it read before it waited is used only while it is still of the check's latest attempt. Several failed checks come in one brief, numbered, each with its log and its own saved file, and one commit and one comment fix them in one round, which counts once. Whether CI reached the tests is read from the latest attempt's log, not the first: when a check's first attempt failed before any test ran and its latest attempt failed in the tests, the round runs on the latest attempt's log, and nothing of the first attempt's reaches the model (issue #2086).",
+      "tests": [
+        "pull_reviews::a_check_that_fails_while_a_ci_fix_waits_for_a_slot_is_in_its_brief_and_one_that_passed_is_not",
+        "pull_reviews::a_check_that_fails_while_a_ci_fix_waits_for_a_slot_joins_the_queued_check_in_one_round",
+        "pull_reviews::a_ci_fix_that_waited_for_a_slot_runs_on_the_latest_attempt_not_one_that_never_reached_the_tests",
+        "lib::pulls::ci::a_ci_fix_of_several_failed_checks_shows_and_saves_each_ones_log"
+      ]
+    }
+  ]
+}

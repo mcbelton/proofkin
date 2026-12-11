@@ -1294,6 +1294,22 @@ pub trait PullRequests: Send + Sync {
         Ok(None)
     }
 
+    /// Every failed check that counts on the pull request's specified head, as
+    /// [`Self::failed_check`] counts them, each as the latest attempt of its check run failed
+    /// (#2086): the one it gives first. None when GitHub reports another head. A pull request
+    /// step queues a CI-fix round with them, and the round reads them again once it has its
+    /// slot.
+    async fn failed_checks(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+        labels: &[String],
+    ) -> Result<Option<Vec<FailedCheck>>> {
+        let failed = self.failed_check(share, number, head, labels).await?;
+        Ok(Some(failed.into_iter().collect()))
+    }
+
     /// The log a CI-fix round reads of failed check `check` of folder `share`'s repository:
     /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]); on Azure Repos, the
     /// failed tasks of its Azure Pipelines build.
@@ -2042,6 +2058,22 @@ impl PullRequests for ProfilePulls {
         }
         let (repo, creds) = self.linked(share)?;
         ci::failed_check(&repo, creds, number, head, labels).await
+    }
+
+    async fn failed_checks(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+        labels: &[String],
+    ) -> Result<Option<Vec<FailedCheck>>> {
+        if let Some(azure) = self.azure(share).await? {
+            return Ok(Some(
+                azure.failed_build(number).await?.into_iter().collect(),
+            ));
+        }
+        let (repo, creds) = self.linked(share)?;
+        ci::failed_checks(&repo, creds, number, head, labels).await
     }
 
     /// On Azure Repos, the logs of the failed build's failed tasks.

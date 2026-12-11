@@ -36,6 +36,43 @@ has no `gh` and no GitHub credentials (on Azure Repos, no `az` and no Azure DevO
 credentials), so it gets nothing of CI but what the round read
 ([what the model is told](#what-the-model-is-told-about-ci)).
 
+## The checks failing once it has its slot
+
+A CI-fix round reads the failed check's log, then waits for a free slot on its peer. CI can
+change meanwhile: someone runs the failed check again and it passes, or another check fails.
+So once the round has its slot, it reads the pull request's head and its checks again (issue
+#2086):
+
+- **Only the latest attempt of each check run counts.** A check run someone ran again is a
+  newer attempt of the same check on the same head (of GitHub Actions, a job of the same
+  workflow run). Whether the latest attempt passed, failed or still runs, an earlier one that
+  failed no longer counts. An attempt that still runs (queued or in progress) isn't a failure.
+- **The head moved.** If the pull request has another head, as when someone pushed to its
+  branch, the round doesn't run, and the step waits for the new head's checks:
+  ``waiting for GitHub checks on `def5678` (CI fix 1 of 2 didn't run: the pull request's head moved from `abc1234` while it waited for a slot)``.
+- **Nothing fails now.** If what it was queued for has passed since, or still runs, and no
+  other check fails, the round doesn't run. The step waits for its checks as after a push:
+  ``waiting for GitHub checks on `abc1234` (CI fix 1 of 2 didn't run: no check fails there now)``.
+  A check that fails later gets a CI fix as any failed check does.
+- **Checks fail.** The round fixes the checks failing then, each with the log of its latest
+  attempt: a check that failed while it waited is in its brief, and one that passed since is
+  left out. When they aren't the checks it was queued for, its card says so:
+  `` CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed check `ux` ``.
+
+A round that doesn't run uses none of the pull request's rounds: the next CI fix is still
+`CI fix 1 of 2`. A CI fix a person's **Retry** started stays asked for on its head when it
+doesn't run: it runs, without another Retry, once a check fails on that head again, and it is
+still the one fix Retry starts on that head once the rounds are used up. What the round's model
+reads of CI, such as which tests failed, or whether CI reached the tests at all, comes from the
+latest attempt's log, never from an earlier attempt's.
+
+When several checks fail, one round fixes them all. Its prompt numbers them
+(`### Failed check 1 of 2`), the one to look at first first: a GitHub Actions job before a check
+of another CI app. It gives each one's log and says what Proofkin read of each. It saves
+each one's whole log in a file of its own; a check whose file would have the same name as an
+earlier one's gets a number (`.proofkin-tmp/ci/CI-test-2.log`). It saves the artifacts of the
+first check's run only. Its commit is `Fix CI: ux, test`, and its comment names each check.
+
 ## A short log
 
 A log of up to 400 lines is shown whole. The prompt says so before it:
