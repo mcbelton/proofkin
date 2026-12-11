@@ -4,10 +4,11 @@ import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { uxFailures } from "../ux/run.mjs";
 import { machineReadings } from "../ux/readings.mjs";
-import { sessionRow } from "../ux/develop.mjs";
+import { aboutLayout, sessionRow } from "../ux/develop.mjs";
 import { branchRow, tableHeaders } from "../ux/documents.mjs";
 import { graphFit } from "../ux/plan-graph.mjs";
 import { tableFit } from "../ux/plan-table.mjs";
+import { standinLayout } from "../ux/standin.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
 
@@ -234,6 +235,109 @@ test.describe("New session's row (Develop)", () => {
   test("fails when Develop shows no New session", async ({ page }) => {
     const failures = only(await develop(page, "<p>No sessions</p>"), "session-row");
     expect(failures).toEqual([{ check: "session-row", element: "#main #develop-new", measurement: "shows no New session button" }]);
+  });
+});
+
+test.describe("About's sections (Develop)", () => {
+  /** The failures of an open About 640 px wide whose four section cards `grid` (CSS) lays out. */
+  async function about(page, grid) {
+    const card = (name) => `<section class="form-section" style="border: 1px solid; padding: 8px"><h3>${name}</h3><ul><li>A short bullet.</li></ul></section>`;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }</style></head><body><main id="main">
+      <details id="develop-about" open style="width: 640px"><summary>About</summary>
+        <p class="develop-about-summary">What a lead does, in a line.</p>
+        <div class="develop-about-sections" style="${grid}">
+          ${["What a lead does", "Where it runs", "Changes", "Follow-through"].map(card).join("")}</div>
+      </details></main></body></html>`);
+    const { failures } = await uxFailures(page, { root: "#main", measure: aboutLayout });
+    return only(failures, "about-layout");
+  }
+
+  test("catches About's sections one under another where About is wide", async ({ page }) => {
+    const failures = await about(page, "display: grid; grid-template-columns: 1fr; gap: 12px");
+    expect(failures.map((f) => f.element)).toEqual([
+      "#develop-about .develop-about-sections", 'section "Where it runs"', 'section "Follow-through"',
+    ]);
+    expect(failures[0].measurement).toBe("640 px wide in 1 column(s), not 2");
+    expect(failures[1].measurement).toMatch(/^isn't beside section "What a lead does": it starts at [\d.]+ px/);
+  });
+
+  test("leaves About alone with its sections two by two where it is wide", async ({ page }) => {
+    expect(await about(page, "display: grid; grid-template-columns: 1fr 1fr; gap: 12px")).toEqual([]);
+  });
+});
+
+test.describe("The Stand-in dialog's layout", () => {
+  /** The failures of a Stand-in dialog `width` px wide whose open tab, 300 px tall, holds `tab`. */
+  async function standin(page, width, tab) {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; } select { width: 150px; }</style></head><body>
+      <div id="standin-dialog" style="width: ${width}px"><section role="tabpanel" id="standin-panel-x" aria-label="Tab"
+        tabindex="0" style="height: 300px; overflow-y: auto">${tab}</section></div></body></html>`);
+    const { failures } = await uxFailures(page, { root: "#standin-dialog", measure: standinLayout });
+    return only(failures, "standin-layout");
+  }
+  /** A tab with a form taller than the tab, its footer `footer` (CSS). */
+  const form = (footer) => `<form><div style="height: 500px">Fields</div>
+    <div class="form-footer" style="${footer}; background: #fff"><button class="btn primary" id="standin-x-submit">Save changes</button></div></form>`;
+  /** A listed place whose row `row` (CSS) lays out its name, mode, when it answers and Remove. */
+  const place = (row) => `<ul id="standin-listened-list"><li class="standin-entry">
+    <div class="standin-place-row" style="${row}">
+      <div class="standin-place-what" style="flex: 1 1 140px"><div class="standin-entry-head">Design review</div></div>
+      <label><span>Mode</span> <select class="standin-listen-mode"><option>When I'm mentioned</option></select></label>
+      <label><span>When it answers</span> <select class="standin-listen-when"><option>While I'm away</option></select></label>
+      <button type="button">Remove</button></div></li></ul>`;
+  /** Try it's question and result, laid out by `grid` (CSS). */
+  const trial = (grid) => `<div class="standin-try" style="${grid}">
+    <section class="form-section" style="height: 120px"><h3>Try a question</h3><form id="standin-try-form"></form></section>
+    <section class="form-section"><h3>Result</h3><div id="standin-try-result">Take a message</div></section></div>`;
+  const wraps = "display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px";
+  const fits = "display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px";
+
+  test("catches Save changes out of view as the tab scrolls, and leaves its footer alone once it sticks", async ({ page }) => {
+    const failures = await standin(page, 800, form("position: static"));
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe('#standin-x-submit "Save changes"');
+    expect(failures[0].measurement).toMatch(/^out of view in #standin-panel-x: the button runs from [\d.]+ to [\d.]+ px, the tab from [\d.]+ to [\d.]+ px$/);
+    expect(await standin(page, 800, form("position: sticky; bottom: 0"))).toEqual([]);
+  });
+
+  test("catches a place's mode, when and Remove under its name where its row has room", async ({ page }) => {
+    const failures = await standin(page, 800, place("display: flex; flex-direction: column; align-items: flex-start"));
+    expect(failures.map((f) => f.element)).toEqual([
+      "select.standin-listen-mode of the place Design review", "select.standin-listen-when of the place Design review",
+      ".standin-place-row > button of the place Design review",
+    ]);
+    expect(failures[0].measurement).toMatch(/^not beside the place's name, though its [\d.]+ px row has room \([\d.]+ px\): /);
+  });
+
+  test("leaves a place's row alone beside its name where it has room, and wrapped under it on a phone", async ({ page }) => {
+    expect(await standin(page, 800, place(wraps))).toEqual([]);
+    expect(await standin(page, 300, place(wraps))).toEqual([]);
+  });
+
+  test("catches a place's control over its name on a phone", async ({ page }) => {
+    const failures = await standin(page, 300, place(`${wraps}; flex-direction: column-reverse`));
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures[0].measurement).toMatch(/^over the place's name: /);
+  });
+
+  test("catches Try it's result under the question where the tab has room for both", async ({ page }) => {
+    const failures = await standin(page, 800, trial("display: grid; grid-template-columns: 1fr; gap: 12px"));
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe("#standin-try-result");
+    expect(failures[0].measurement).toMatch(/^its result isn't beside the question: /);
+  });
+
+  test("leaves Try it alone side by side where it is wide, and the result under the question on a phone", async ({ page }) => {
+    expect(await standin(page, 800, trial(fits))).toEqual([]);
+    expect(await standin(page, 340, trial(fits))).toEqual([]);
+  });
+
+  test("catches Try it's result beside the question on a phone, over its room", async ({ page }) => {
+    const failures = await standin(page, 340, trial("display: grid; grid-template-columns: 1fr 1fr; gap: 12px"));
+    expect(failures).toHaveLength(1);
+    expect(failures[0].measurement).toMatch(/^its result isn't under the question: /);
   });
 });
 

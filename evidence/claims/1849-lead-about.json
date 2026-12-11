@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-ABOUT-SECTIONS",
+      "area": "lead sessions",
+      "claim": "The Lead pane's About (#1849) is a short summary, then a section card on the section pattern for each of What a lead does, Where it runs, Changes and Follow-through, in that order, each named by its h3 heading and holding its help as short bullets, never a paragraph: Where it runs has the folder, where the lead runs and what it reads, for this agent or for the peer chosen under Runs on, whose name a line never breaks inside, and With a project once the profile has one; Follow-through has Keeping watch. Every hint keeps its id in its section, so Folder, Project, Changes, Wakes on, Pause follow-through and the keeping watch buttons still name their help with aria-describedby; the pane's headings never skip a level, and About's summary is still the one thing in it to tab to.",
+      "tests": [
+        "ui::develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_opens_them",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

@@ -5,11 +5,12 @@
 // the private one and the archived one.
 import { expect } from "@playwright/test";
 import { machineReadings } from "./readings.mjs";
-import { sessionRow } from "./develop.mjs";
+import { aboutLayout, sessionRow } from "./develop.mjs";
 import { branchRow, tableHeaders } from "./documents.mjs";
 import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
 import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
+import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -26,6 +27,17 @@ async function openSettings(page, id) {
   await goTo(page, `#settings/${id}`);
   await expect(page.locator(`#settings-${id}`)).toBeVisible();
   await expect(page.locator(`#settings-${id}-h`)).toBeVisible();
+}
+
+/** Opens the Stand-in dialog from Settings › Stand-in on its tab `tab` (#1849), once its pickers
+ * say what they offer, or why they can't, so nothing moves while the check measures. */
+async function openStandin(page, tab = "general") {
+  await openSettings(page, "standin");
+  await page.locator("#standin-open").click();
+  await expect(page.locator("#standin-dialog")).toBeVisible();
+  if (tab !== "general") await page.locator(`#standin-tab-${tab}`).click();
+  await expect(page.locator(`#standin-panel-${tab}`)).toBeVisible();
+  await expect(page.locator("#standin-model-hint")).not.toContainText("Listing", { timeout: 30000 });
 }
 
 async function openTasks(page, plans) {
@@ -59,8 +71,10 @@ const SETTINGS = [
 const SET_UP_MORE = [
   { id: "workiq", name: "Work IQ and Microsoft 365", page: "#settings-workiq" },
   {
+    // The test agent's stand-in has its topic (seed.mjs), so Set it up is done: Try a question…
+    // opens the dialog.
     id: "standin", name: "Stand-in", page: "#settings-standin",
-    step: { n: 2, opens: "#standin-dialog" },
+    step: { n: 4, opens: "#standin-dialog" },
   },
   { id: "workers", name: "Digital workers", page: "#settings-workers", step: { n: 2, focus: "#worker-list" } },
   { id: "mcp", name: "MCP servers", page: "#settings-tools", step: { n: 2, focus: "#facts-shares" } },
@@ -217,6 +231,24 @@ export const SCREENS = [
     },
   },
   {
+    name: "Lead: About",
+    root: "#main",
+    measure: aboutLayout,
+    open: async (page) => {
+      // Lead's help under About, open (#1849): its summary, then a section card each for what a
+      // lead does, where it runs, its changes and its follow-through, in short bullets.
+      await page.getByRole("radio", { name: /^Lead( \(needs you\))?$/ }).click();
+      await page.locator("#develop-sessions .develop-item-open").first().click();
+      await expect(page.locator("#develop-summary-text")).toBeVisible();
+      const about = page.locator("#develop-about");
+      await about.locator("summary").click();
+      await expect(about.locator(".develop-about-summary")).toBeVisible();
+      await expect(about.locator("section.form-section")).toHaveCount(4);
+      // Shown from its top: the message box scrolls in itself.
+      await page.locator("#composer").evaluate((composer) => { composer.scrollTop = 0; });
+    },
+  },
+  {
     name: "Tasks",
     root: "#tasks-pane",
     open: async (page, { plans }) => {
@@ -279,10 +311,63 @@ export const SCREENS = [
   {
     name: "Stand-in dialog",
     root: "#standin-dialog",
+    measure: standinLayout,
+    open: (page) => openStandin(page),
+  },
+  {
+    name: "Stand-in dialog: Topics",
+    root: "#standin-dialog",
+    measure: standinLayout,
     open: async (page) => {
-      await openSettings(page, "standin");
-      await page.locator("#standin-open").click();
-      await expect(page.locator("#standin-dialog")).toBeVisible();
+      // The stand-in's topic as a card, then the form that adds one, in its sections.
+      await openStandin(page, "topics");
+      await expect(page.locator("#standin-topic-list li.standin-topic")).toHaveCount(1);
+      await expect(page.locator("#standin-topic-skills-list label.check").first()).toBeVisible();
+    },
+  },
+  {
+    name: "Stand-in dialog: Where it listens",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    open: async (page) => {
+      // Its mention names as chips and its places, each a compact row; adding a place, folded
+      // while places are listed, opened.
+      await openStandin(page, "listening");
+      await expect(page.locator("#standin-mention-list li.form-chip")).toHaveCount(2);
+      await expect(page.locator("#standin-listened-list li.standin-entry")).toHaveCount(3);
+      const adding = page.locator("#standin-find-section");
+      await expect(adding).not.toHaveAttribute("open");
+      await adding.locator("summary").click();
+      await expect(page.locator("#standin-find-form")).toBeVisible();
+      // Measured whole, and shown from its top: the click scrolled the tab down to the section.
+      await page.locator("#standin-panel-listening").evaluate((panel) => { panel.scrollTop = 0; });
+    },
+  },
+  {
+    name: "Stand-in dialog: Who and limits",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    open: async (page) => {
+      // The subjects it never answers, as chips, then who it answers, what it may share,
+      // urgent issues and its limits.
+      await openStandin(page, "rules");
+      await expect(page.locator("#standin-never-list li.form-chip").first()).toBeVisible();
+    },
+  },
+  {
+    name: "Stand-in dialog: Try it",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    open: async (page) => {
+      // A question tried, its result beside it (e2e/ux/standin.mjs): a message taken, with what
+      // is missing for an answer and the buttons to add it.
+      await page.route((url) => url.pathname === "/api/standin/try", (route) => route.fulfill({ json: STANDIN_TRIAL }));
+      await openStandin(page, "try");
+      const { name, email } = STANDIN_TRIAL.asker;
+      await page.locator("#standin-try-asker").fill(`${name} <${email}>`);
+      await page.locator("#standin-try-question").fill(STANDIN_TRIAL.question);
+      await page.locator("#standin-try-submit").click();
+      await expect(page.locator("#standin-try-result .standin-missing button")).toHaveCount(3);
     },
   },
   {

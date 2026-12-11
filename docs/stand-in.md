@@ -601,7 +601,7 @@ is refused, none; a name alone leaves `standin.json` as it is.
 
 `away_message` (see the table above) is set with `proofkin standin away-message "<text>"`
 (`""` goes back to the default), or with **Your away message (optional)** on the Stand-in
-dialog's **General** tab, under the label. Below the field, a count says how many of the 300
+dialog's **General** tab, in its **Status** section. Below the field, a count says how many of the 300
 characters it has, counted as the server counts them, and how many too many past 300; the
 server refuses that message when it is saved. A note says what `{name}` becomes (the owner's
 name now) and what `{until}` becomes (the end of the absence now, when it is known, else as
@@ -644,7 +644,7 @@ owner sets it where topics are set:
 It is a person's name as askers see it, trimmed, on one line of at most 100 characters.
 Anything else is refused, naming the field `expert` (`{"error", "field": "expert"}` in the
 API), and nothing changes. `topic list` and `show` print it on the topic's `expert` row, the
-Topics tab lists it as "Who knows it: …", `GET /api/standin` gives it as each topic's
+Topics tab's card for the topic lists it under **Who knows it**, `GET /api/standin` gives it as each topic's
 `expert`, and `standin.json` keeps it only when one is set. It is only a name in the reply:
 the stand-in never contacts the expert, and the model never sees or picks who it is.
 
@@ -942,7 +942,35 @@ filterable by kind
 ### The Stand-in dialog
 
 The card's dialog has five tabs: **General**, **Topics**, **Where it listens**, **Who and
-limits** and **Try it**.
+limits** and **Try it**. Each tab is in sections
+([#1849](https://github.com/mcbelton/proofkin/issues/1849); the pattern is in
+[the UX guidelines](ux-guidelines.md#sections)), each a heading, a line saying what it holds,
+and its fields, two to a row where the dialog is wide:
+
+- **General**: **Status** (Stand-in on, When you count as away, Your away message: the line
+  askers get in Teams while you are away); **Replies** (Your name, Label on every reply, Model,
+  Stand-in agent, Tell askers how sure it is); **Digest and retention** (the daily digest, Keep
+  its log for).
+- **Topics**: each topic a card, its name and mode (*Answers* or *Takes messages*), what it
+  covers, its knowledge, skills and tools and who knows it, and its own thresholds and
+  freshness when it has them, with **Change** and **Remove**; then the form that adds or
+  changes one, in sections: **The topic** (Name, What it covers), **What it answers from** (its
+  knowledge, skills and MCP tools), **How it answers** (what it does with a question, Who knows
+  it) and **Confidence** (Post at, Draft at, Fresh for; see
+  [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
+- **Where it listens**: **Chats you haven't listed**, **Mention names** (as chips), **Places**
+  (each a compact row) and **Add a chat, team or channel**, a section of its own that folds
+  (see [The Where it listens tab](#the-where-it-listens-tab)); then **Last poll**.
+- **Who and limits**: **Never answers** (the subjects as chips, each with a button that removes
+  it, after asking, and the field that adds one); **Who it answers** (with the people it answers
+  or never replies to); **What it may share** (the sensitivity labels); **Urgent issues** (the
+  contact and their Teams user ID); **Limits**.
+- **Try it**: the question and its result side by side where the dialog is wide.
+
+Each tab still saves on its own, what it saved before. The footer of General, Where it listens
+and Who and limits, with **Cancel** and **Save changes**, stays in view as the tab scrolls, and
+says *Unsaved changes on this tab* while the tab has changes it hasn't saved; the topic form's
+footer says *Unsaved changes to this topic*.
 
 #### The General tab's pickers
 
@@ -983,15 +1011,15 @@ through the search or **Show all skills**.
 
 #### The Topics tab's thresholds
 
-Under **Who knows it**, a topic has three optional fields
-([#2036](https://github.com/mcbelton/proofkin/issues/2036); see
+In the topic form's **Confidence** section, after **Who knows it**, a topic has three optional
+fields ([#2036](https://github.com/mcbelton/proofkin/issues/2036); see
 [The thresholds](#the-thresholds)): **Post at** and **Draft at**, from 0 to 100, and **Fresh
 for, in days**. Empty, each shows its default in its place, 80, 50 and 180 days, and its hint
-says so; a hint above them says that where a listed chat, team or channel sets its own too,
-the higher of each applies. A refused value shows next to its field, in the server's words,
-keeping what was typed and saving nothing; a field emptied goes back to the default. The list
-of topics shows a topic's own as "Thresholds: post at 85, draft at 50 (the default)" and
-"Fresh for 90 days". `GET /api/standin` gives each topic's `post_at`, `draft_at` and
+says so; the section's line above them says that where a listed chat, team or channel sets its
+own too, the higher of each applies. A refused value shows next to its field, in the server's
+words, keeping what was typed and saving nothing; a field emptied goes back to the default. A
+topic's card lists its own under **Thresholds** ("post at 85, draft at 50 (the default)") and
+**Fresh for** ("90 days"). `GET /api/standin` gives each topic's `post_at`, `draft_at` and
 `fresh_days` (`null` when not set) and `confidence_shown`, and the defaults as `confidence`
 (`post_at`, `draft_at`, `fresh_days` and `max_fresh_days`, with `label` and `shown`).
 
@@ -1005,13 +1033,16 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   settings), *Answer 1:1 chats only*, or *Off: answer only in the chats I list*. These chats
   are read only while the owner is away.
 - **Mention names** (`mention_names`): names besides the owner's Teams display name, which the
-  hint names, separated by commas, like `Belton, BA`. In a chat set to *When I'm mentioned*, a
+  hint names, like `Belton` and `BA`. Each shows as a chip with a button that takes it off;
+  the field under them adds names, separated by commas, with **Add names** (each once whatever
+  its case, as the server keeps them). Names typed and not added yet are saved with the chips:
+  Enter in the field saves the tab, as it did. In a chat set to *When I'm mentioned*, a
   message that names one of them, or the display name, as whole words in any case, counts as
   an @mention ("Belton" is in "belton, can you check?" but not in "Beltonville"). Without
   mention names, only Teams @mentions count. Each is one line of 2 to 64 characters, at most
   20.
-- **Chats, teams and channels you listed**: each group chat, meeting chat, team and channel,
-  with what it is and two pickers:
+- **Places**: each group chat, meeting chat, team and channel listed, as a compact row: its
+  name and what it is beside two pickers and **Remove**:
   - **Mode**: *Off*; *When I'm mentioned* (a Teams @mention of the owner, or a message naming
     them); or *Any question to the group (labeled AI)*: also a question that @mentions no one
     else, a message with a question mark or one that starts like a question ("how", "can",
@@ -1040,14 +1071,16 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
 
   A listed team stands for its channels not listed on their own. **Remove** takes one out.
   See [What it answers from in each place](#what-it-answers-from-in-each-place). Topic names
-  and briefs are shown as text.
+  and briefs are shown as text, and a name never breaks at its hyphen.
 - **Save changes** sends every setting whole in one `PUT /api/standin/listening`, each place
   with its mode, when, topics, off-subject setting, brief and thresholds, or nothing when
   nothing changed. A refused setting shows next to its field in the server's words (a place's
   topics, off-subject setting, brief or thresholds next to that field; another error in a
   listed chat, team or channel under the form), keeping what was typed and saving nothing.
   **Cancel** drops what wasn't saved.
-- **Add a chat, team or channel** searches the owner's group and meeting chats, or their teams
+- **Add a chat, team or channel**, a section of its own that folds (open when the dialog opens
+  with no place listed, folded otherwise), searches the owner's group and meeting chats, or
+  their teams
   and, with **Show channels**, a team's channels, through Work IQ on the stand-in's own budget,
   narrowed by part of a name (empty lists them all, the first pages of them). **Add** puts one
   in the list, listening *When I'm mentioned*, *While I'm away*, from all topics (a channel,
@@ -2480,6 +2513,16 @@ What the unit tests prove:
     and Show all skills are labelled and in keyboard order. The claim STAND-TOPIC-SKILLS names
     `the_standin_topics_tab_offers_the_answering_skills_first_and_finds_the_rest_by_search`
     and `the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes`;
+  - the dialog's sections ([#1849](https://github.com/mcbelton/proofkin/issues/1849)): each
+    tab's sections in order, the controls each holds, headings that never skip a level and
+    each footer with Cancel and Save changes (the `accessibility` cases); the footers saying
+    when a tab or the topic form has unsaved changes, until it is saved, each topic as a card,
+    and the never-answer subjects as chips whose buttons remove them as the rows' Remove did
+    (the `card` cases); and the mention names as chips, taken off and added without saving
+    until Save changes, which sends them with what is typed and not added yet, each place a
+    compact row, and adding a place folded while places are listed (the `listening` cases).
+    The claims in `evidence/claims/1849-standin-sections.json` name these tests. The UX check
+    (`e2e/`, see the README) opens each tab in a browser;
 - the digest built from the log without the model, with only the counts in a Teams chat
   ([#840](https://github.com/mcbelton/proofkin/issues/840); the claim STAND-DIGEST in
   `evidence/claims.json` names these tests:

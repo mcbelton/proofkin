@@ -957,9 +957,18 @@ async function peerCases() {
     "GET /api/develop/settings": () => ({ body: settings }),
   });
   const leadPeer = { name: "worker", providers: ["claude"], folders: [{ name: "docs", repo: "acme/docs" }, { name: "api", repo: "acme/api" }] };
+  // About's Where it runs (#1849): short bullets on the folder, where the lead runs and what it
+  // reads, for this agent or the peer chosen.
+  const whereItRuns = () => $("#develop-lead-hint").querySelectorAll("li").map((li) => li.textContent);
+  const here = [
+    "A folder this agent shares that is linked to a repository.",
+    "The lead reads a fresh checkout of its default branch.",
+    "It can't edit files, run commands, merge or release.",
+  ];
   routes = listed([leadPeer]);
   await D.loadDevelop();
   assert.ok(!$("#develop-lead").hidden);
+  assert.deepEqual(whereItRuns(), here);
   const where = $("#develop-where");
   const provider = $("#develop-provider");
   const choices = (select) => select.querySelectorAll("option").map((o) => [o.value, o.textContent]);
@@ -979,7 +988,11 @@ async function peerCases() {
   assert.deepEqual(json(renders.at(-1)), json(["develop-", [worker], "claude", false, false]));
   assert.deepEqual(choices($("#develop-folder")), [["docs", "docs (acme/docs)"], ["api", "api (acme/api)"]]);
   assert.equal($("#develop-folder").value, "api");
-  assert.match($("#develop-lead-hint").textContent, /linked to a repository\. The lead runs on worker and reads its clone of the folder, read-only.* tool calls run on this agent/);
+  assert.deepEqual(whereItRuns(), [
+    "A folder worker shares with this agent that is linked to a repository.",
+    "The lead runs on worker and reads its clone of the folder, read-only, as a task there does.",
+    "Its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.",
+  ]);
   assert.equal(D.developComposer(true), "");
 
   // Its session is created there, and its line says where it runs.
@@ -999,7 +1012,7 @@ async function peerCases() {
   assert.equal(D.developComposer(true), "");
   assert.deepEqual(choices(where), [["local", "This agent"], ["worker", "worker (offline)"]]);
   assert.equal(where.value, "local");
-  assert.match($("#develop-lead-hint").textContent, /^A folder this agent shares/);
+  assert.deepEqual(whereItRuns(), here);
   worker.availability = {};
 
   // A change in the page's peers lists again those a lead may run on: one that connects is
@@ -1024,7 +1037,7 @@ async function peerCases() {
   await D.loadDevelop();
   assert.deepEqual(choices(where), [["local", "This agent"]], "no peers listed: this agent only");
   assert.deepEqual(provider.querySelectorAll("option").map((o) => o.value), ["copilot", "claude", "codex"]);
-  assert.match($("#develop-lead-hint").textContent, /^A folder this agent shares/);
+  assert.deepEqual(whereItRuns(), here);
 }
 (async () => {
   helperCases();

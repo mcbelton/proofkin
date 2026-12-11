@@ -1,9 +1,9 @@
 // What the UX check's test agent shows, put there through its own API once it runs: a running
 // plan with hyphenated step names and an issue link per step (from the fake GitHub's
-// tracker), a one-row plan, a Develop session on a stand-in peer, and the chat's kept
-// conversations, one of them archived. The stand-in peers (peers.json) bring the machine
-// readings, the folders with checks, the offline peer and the Microsoft 365 digital workers;
-// the fake GitHub (gh.cjs) brings the board's items.
+// tracker), a one-row plan, a Develop session on a stand-in peer, the chat's kept
+// conversations, one of them archived, and the stand-in's topic, mention names and places. The
+// stand-in peers (peers.json) bring the machine readings, the folders with checks, the offline
+// peer and the Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items.
 
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
  * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
@@ -80,6 +80,32 @@ async function seedConversations(agent) {
   return { ask: asked.conversation, private: talk.item.conversation, archived: old.item.conversation };
 }
 
+/** The stand-in's settings its dialog shows (#1849): a topic, answering from the knowledge
+ * start.mjs added, two mention names, and a group chat, a team and a channel it listens in, as
+ * Work IQ would have found them. The stand-in stays off, so nothing polls. Their words have no
+ * hyphen, so none can break at one. */
+const STANDIN_TOPIC = {
+  about: "How new joiners get set up in their first weeks", knowledge: ["onboarding"], skills: [], mcp: {},
+  mode: "answer", expert: "Megan Bowen",
+};
+const STANDIN_LISTENING = {
+  mention_names: ["Ada", "AL"],
+  chats: [{ id: "19:design@thread.v2", name: "Design review", kind: "group", mode: "mentioned", when: "away" }],
+  teams: [{
+    id: "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f", name: "Payments", mode: "any-question", when: "always",
+    topics: ["onboarding"], brief: "Payment engineers ask here about joining the team",
+  }],
+  channels: [{
+    team: "Platform", team_id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", channel: "General",
+    channel_id: "19:platgeneral@thread.tacv2", mode: "mentioned", when: "away",
+  }],
+};
+
+async function seedStandin(agent) {
+  await call(agent, "PUT", "/api/standin/topics/onboarding", STANDIN_TOPIC);
+  await call(agent, "PUT", "/api/standin/listening", STANDIN_LISTENING);
+}
+
 /** Fills the running agent with the content its screens show. What a screen can do without
  * (a step's issue link, the lead's first turn) is waited for a while and said in the agent's
  * log when it doesn't come; `verify` (start.mjs --check) insists on all of it. */
@@ -123,6 +149,11 @@ export async function seed(agent) {
   }
   Object.assign(agent, { conversations: await seedConversations(agent) });
   try {
+    await seedStandin(agent);
+  } catch (err) {
+    notes.push(`the stand-in has no topic or places: ${err.message}`);
+  }
+  try {
     await until("its running plan's first step done and each step's issue on the board", 30000, async () => {
       const steps = stepsOf(await call(agent, "GET", "/api/state"), running.plan);
       return steps.some((t) => t.step === "draft-login-form" && t.status === "done") && steps.every((t) => t.issue?.url);
@@ -165,5 +196,10 @@ export async function verify(agent) {
   need((items.items ?? []).length >= 5, `the board's ${(items.items ?? []).length} items`);
   const start = await call(agent, "GET", "/api/start");
   need(start.steps.length >= 4, `Get started's ${start.steps.length} steps`);
+  const standin = await call(agent, "GET", "/api/standin");
+  need(standin.topics.some((t) => t.name === "onboarding"), "the stand-in's topic");
+  const listening = standin.listening;
+  need(listening.mention_names.length === 2 && listening.chats.length + listening.teams.length + listening.channels.length === 3,
+    "the stand-in's mention names and the places it listens in");
   return lines;
 }

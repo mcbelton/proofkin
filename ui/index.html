@@ -315,12 +315,83 @@
             </div>
             <details class="develop-about" id="develop-about">
               <summary>About</summary>
-              <p class="muted small" id="develop-session-hint">A lead reads a repository's code and your board, answers, files issues, runs and resumes plans, and reviews pull requests for you. Its sessions are listed beside the conversation.</p>
-              <p class="muted small" id="develop-lead-hint">A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.</p>
-              <p class="muted small" id="develop-project-hint" hidden>With a project, the lead learns its repositories in the order their changes land and the folders linked to each, and drafts plans for it: each step goes to the right repository, and their pull requests merge in that order.</p>
-              <p class="muted small" id="develop-mode-hint">Changes: filing issues, running, resuming and keeping plans, cancelling tasks and automatic resumes, reviewing pull requests (a comment or a request for changes: never an approval or a merge), moving a step that hasn't started, pausing and resuming a step, re-running a failed or cancelled check once, and closing an issue whose work merged. Ask me first: each change waits for your approval in the conversation. Act on its own: the lead makes it at once, except a plan that runs on another person's peer, or a step moved to or from one, which still waits for you; each change is in the activity and the audit log.</p>
-              <p class="muted small" id="develop-follow-hint">Follow-through: the lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes: what happens is gathered for 2 minutes, and it wakes at most 12 times an hour.</p>
-              <p class="muted small" id="develop-watch-hint">Keeping watch: one session may wake on everything the boss runs, whoever started it, instead of only what it made: steps that fail, stop, wait for a person or a sign-off, checks cancelled, conflicts, and every 30 minutes a sweep for what makes no event. It never approves or merges a pull request, answers a sign-off, changes the repository's .proofkin folder or acts on a peer you don't own. Its turns run on this agent with the profile's own sign-in unless you choose its executor, and it takes its own turns a day, a share of the lead's.</p>
+              <div class="develop-about-body">
+                <p class="develop-about-summary">A lead reads a repository and your board, answers you and makes changes for you, asking you first unless you let it act on its own.</p>
+                <div class="form-grid develop-about-sections">
+                  <section class="form-section" aria-labelledby="develop-about-does-h">
+                    <div class="form-section-head">
+                      <h3 id="develop-about-does-h">What a lead does</h3>
+                    </div>
+                    <ul class="develop-about-list" id="develop-session-hint">
+                      <li>Reads a repository's code and your board.</li>
+                      <li>Answers your questions.</li>
+                      <li>Files issues, runs and resumes plans, and reviews pull requests for you.</li>
+                      <li>Its sessions are listed beside the conversation.</li>
+                    </ul>
+                  </section>
+                  <section class="form-section" aria-labelledby="develop-about-where-h">
+                    <div class="form-section-head">
+                      <h3 id="develop-about-where-h">Where it runs</h3>
+                    </div>
+                    <ul class="develop-about-list" id="develop-lead-hint">
+                      <li>A folder this agent shares that is linked to a repository.</li>
+                      <li>The lead reads a fresh checkout of its default branch.</li>
+                      <li>It can't edit files, run commands, merge or release.</li>
+                    </ul>
+                    <div class="develop-about-part" id="develop-project-hint" hidden>
+                      <h4>With a project</h4>
+                      <ul class="develop-about-list">
+                        <li>The lead learns its repositories in the order their changes land, and the folders linked to each.</li>
+                        <li>It drafts plans for it: each step goes to the right repository.</li>
+                        <li>Their pull requests merge in that order.</li>
+                      </ul>
+                    </div>
+                  </section>
+                  <section class="form-section" aria-labelledby="develop-about-changes-h">
+                    <div class="form-section-head">
+                      <h3 id="develop-about-changes-h">Changes</h3>
+                    </div>
+                    <div class="develop-about-part" id="develop-mode-hint">
+                      <ul class="develop-about-list">
+                        <li>Filing issues, and closing an issue whose work merged.</li>
+                        <li>Running, resuming and keeping plans.</li>
+                        <li>Cancelling tasks and automatic resumes.</li>
+                        <li>Reviewing pull requests: a comment or a request for changes, never an approval or a merge.</li>
+                        <li>Moving a step that hasn't started, and pausing and resuming a step.</li>
+                        <li><span class="whole-word">Re-running</span> a failed or cancelled check, once.</li>
+                      </ul>
+                      <ul class="develop-about-list">
+                        <li>Ask me first: each change waits for your approval in the conversation.</li>
+                        <li>Act on its own: the lead makes it at once.</li>
+                        <li>Even then, a plan that runs on another person's peer, or a step moved to or from one, waits for you.</li>
+                        <li>Each change is in the activity and the audit log.</li>
+                      </ul>
+                    </div>
+                  </section>
+                  <section class="form-section" aria-labelledby="develop-about-follow-h">
+                    <div class="form-section-head">
+                      <h3 id="develop-about-follow-h"><span class="whole-word">Follow-through</span></h3>
+                    </div>
+                    <ul class="develop-about-list" id="develop-follow-hint">
+                      <li>The lead gets a turn of its own when a plan it ran, its pull requests or an issue it filed changes.</li>
+                      <li>What happens is gathered for 2 minutes.</li>
+                      <li>It wakes at most 12 times an hour.</li>
+                    </ul>
+                    <div class="develop-about-part" id="develop-watch-hint">
+                      <h4>Keeping watch</h4>
+                      <ul class="develop-about-list">
+                        <li>One session may wake on everything the boss runs, whoever started it, instead of only what it made.</li>
+                        <li>It wakes on steps that fail, stop, or wait for a person or a <span class="whole-word">sign-off</span>, on checks cancelled and on conflicts.</li>
+                        <li>Every 30 minutes, it sweeps for what makes no event.</li>
+                        <li>It never approves or merges a pull request, or answers a <span class="whole-word">sign-off</span>.</li>
+                        <li>It never changes the repository's .proofkin folder, or acts on a peer you don't own.</li>
+                        <li>Its turns run on this agent with the profile's own <span class="whole-word">sign-in</span>, unless you choose its executor.</li>
+                        <li>It takes its own turns a day, a share of the lead's.</li>
+                      </ul>
+                    </div>
+                  </section>
+                </div>
+              </div>
             </details>
           </div>
           <div class="develop-settings" id="develop-settings">
@@ -1604,7 +1675,7 @@
         <h2 id="standin-dialog-h">Stand-in</h2>
         <button type="button" class="btn small" id="standin-close" data-icon="close">Close</button>
       </div>
-      <p class="muted small">Your stand-in answers questions people ask you while you're away, only on the topics you give it, and every reply says it is an AI. Otherwise it takes a message for you.</p>
+      <p class="muted small">Your <span class="whole-word">stand-in</span> answers questions people ask you while you're away, only on the topics you give it, and every reply says it is an AI. Otherwise it takes a message for you.</p>
       <div class="tabs" role="tablist" aria-label="Stand-in settings" id="standin-tabs">
         <button type="button" role="tab" id="standin-tab-general" data-tab="general" aria-controls="standin-panel-general" aria-selected="true">General</button>
         <button type="button" role="tab" id="standin-tab-topics" data-tab="topics" aria-controls="standin-panel-topics" aria-selected="false" tabindex="-1">Topics</button>
@@ -1615,81 +1686,108 @@
 
       <section role="tabpanel" id="standin-panel-general" aria-labelledby="standin-tab-general" class="tab-panel" tabindex="0">
         <form id="standin-general-form" class="tool-form standin-form" novalidate>
-          <div class="field">
-            <label class="check">
-              <input id="standin-enabled" type="checkbox" aria-describedby="standin-enabled-hint standin-enabled-error">
-              <span>Stand-in on</span>
-            </label>
-            <span class="muted small" id="standin-enabled-hint">While it is on and you count as away, it answers questions on its topics.</span>
-            <p class="form-error field-error" id="standin-enabled-error" role="alert"></p>
-          </div>
-          <fieldset class="field" id="standin-away" aria-describedby="standin-away-error">
-            <legend>When you count as away</legend>
-            <label class="check"><input type="radio" name="standin-away" value="auto"><span>While your Outlook automatic replies are on</span></label>
-            <label class="check"><input type="radio" name="standin-away" value="on"><span>Always: you are away</span></label>
-            <label class="check"><input type="radio" name="standin-away" value="off"><span>Never: you are not away</span></label>
-            <p class="form-error field-error" id="standin-away-error" role="alert"></p>
-          </fieldset>
-          <div class="field">
-            <label for="standin-owner-name">Your name</label>
-            <input id="standin-owner-name" type="text" autocomplete="name" spellcheck="false" aria-describedby="standin-owner-name-hint standin-owner-name-error">
-            <span class="muted small" id="standin-owner-name-hint"></span>
-            <p class="form-error field-error" id="standin-owner-name-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-label">Label on every reply</label>
-            <input id="standin-label" type="text" autocomplete="off" aria-describedby="standin-label-preview standin-label-error">
-            <span class="muted small" id="standin-label-preview"></span>
-            <p class="form-error field-error" id="standin-label-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-away-message">Your away message <span class="muted">(optional)</span></label>
-            <input id="standin-away-message" type="text" autocomplete="off" aria-describedby="standin-away-message-hint standin-away-message-count standin-away-message-note standin-away-message-error">
-            <span class="muted small" id="standin-away-message-hint"></span>
-            <span class="muted small" id="standin-away-message-count"></span>
-            <span class="muted small" id="standin-away-message-note"></span>
-            <p class="form-error field-error" id="standin-away-message-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-model">Model</label>
-            <select id="standin-model" aria-describedby="standin-model-hint standin-model-error"></select>
-            <span class="muted small" id="standin-model-hint">The model that picks the topic and answers: the profile's default, or one its provider offers.</span>
-            <span class="small warn-text" id="standin-model-problem" hidden></span>
-            <p class="form-error field-error" id="standin-model-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-agent">Stand-in agent</label>
-            <select id="standin-agent" aria-describedby="standin-agent-hint standin-agent-now standin-agent-error"></select>
-            <span class="muted small" id="standin-agent-hint">A factory agent made from the stand-in template and released: it answers by its active release's instructions, on that release's model. None: the built-in instructions, on the model above.</span>
-            <span class="muted small" id="standin-agent-now"></span>
-            <p class="form-error field-error" id="standin-agent-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-retention">Keep its log for</label>
-            <input id="standin-retention" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-retention-hint standin-retention-error">
-            <span class="muted small" id="standin-retention-hint">Whole days, like 30d (the default). A taken message stays in the queue until you mark it done.</span>
-            <p class="form-error field-error" id="standin-retention-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label class="check">
-              <input id="standin-digest-daily" type="checkbox" aria-describedby="standin-digest-daily-hint standin-digest-daily-error">
-              <span>Also send the digest each morning while you are away</span>
-            </label>
-            <span class="muted small" id="standin-digest-daily-hint">At the start of your working hours, through your sign-off notices. The digest of your whole time away goes when you are back either way.</span>
-            <p class="form-error field-error" id="standin-digest-daily-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label class="check">
-              <input id="standin-confidence-label" type="checkbox" aria-describedby="standin-confidence-label-hint standin-confidence-label-error">
-              <span>Tell askers how sure it is</span>
-            </label>
-            <span class="muted small" id="standin-confidence-label-hint">Each answer says it in a word, with its sources, like "High confidence · from 2 sources", never the score. On by default.</span>
-            <p class="form-error field-error" id="standin-confidence-label-error" role="alert"></p>
-          </div>
-          <p class="form-error field-error" id="standin-general-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="standin-general-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-general-submit" data-icon="save">Save changes</button>
+          <section class="form-section" aria-labelledby="standin-status-h">
+            <div class="form-section-head">
+              <h3 id="standin-status-h">Status</h3>
+              <p class="form-section-about muted small">Whether it answers, when you count as away, and what it tells askers then.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field form-grid-full">
+                <label class="check">
+                  <input id="standin-enabled" type="checkbox" aria-describedby="standin-enabled-hint standin-enabled-error">
+                  <span><span class="whole-word">Stand-in</span> on</span>
+                </label>
+                <span class="muted small" id="standin-enabled-hint">While it is on and you count as away, it answers questions on its topics.</span>
+                <p class="form-error field-error" id="standin-enabled-error" role="alert"></p>
+              </div>
+              <fieldset class="field form-grid-full" id="standin-away" aria-describedby="standin-away-error">
+                <legend>When you count as away</legend>
+                <label class="check"><input type="radio" name="standin-away" value="auto"><span>While your Outlook automatic replies are on</span></label>
+                <label class="check"><input type="radio" name="standin-away" value="on"><span>Always: you are away</span></label>
+                <label class="check"><input type="radio" name="standin-away" value="off"><span>Never: you are not away</span></label>
+                <p class="form-error field-error" id="standin-away-error" role="alert"></p>
+              </fieldset>
+              <div class="field form-grid-full">
+                <label for="standin-away-message">Your away message <span class="muted">(optional)</span></label>
+                <input id="standin-away-message" type="text" autocomplete="off" aria-describedby="standin-away-message-hint standin-away-message-count standin-away-message-note standin-away-message-error">
+                <span class="muted small" id="standin-away-message-hint"></span>
+                <span class="muted small" id="standin-away-message-count"></span>
+                <span class="muted small" id="standin-away-message-note"></span>
+                <p class="form-error field-error" id="standin-away-message-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-replies-h">
+            <div class="form-section-head">
+              <h3 id="standin-replies-h">Replies</h3>
+              <p class="form-section-about muted small">What its replies call you, the label they start with, what writes them, and whether they say how sure it is.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-owner-name">Your name</label>
+                <input id="standin-owner-name" type="text" autocomplete="name" spellcheck="false" aria-describedby="standin-owner-name-hint standin-owner-name-error">
+                <span class="muted small" id="standin-owner-name-hint"></span>
+                <p class="form-error field-error" id="standin-owner-name-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-label">Label on every reply</label>
+                <input id="standin-label" type="text" autocomplete="off" aria-describedby="standin-label-preview standin-label-error">
+                <span class="muted small" id="standin-label-preview"></span>
+                <p class="form-error field-error" id="standin-label-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-model">Model</label>
+                <select id="standin-model" aria-describedby="standin-model-hint standin-model-error"></select>
+                <span class="muted small" id="standin-model-hint">The model that picks the topic and answers: the profile's default, or one its provider offers.</span>
+                <span class="small warn-text" id="standin-model-problem" hidden></span>
+                <p class="form-error field-error" id="standin-model-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-agent"><span class="whole-word">Stand-in</span> agent</label>
+                <select id="standin-agent" aria-describedby="standin-agent-hint standin-agent-now standin-agent-error"></select>
+                <span class="muted small" id="standin-agent-hint">A factory agent made from the <span class="whole-word">stand-in</span> template and released: it answers by its active release's instructions, on that release's model. None: the <span class="whole-word">built-in</span> instructions, on the model above.</span>
+                <span class="muted small" id="standin-agent-now"></span>
+                <p class="form-error field-error" id="standin-agent-error" role="alert"></p>
+              </div>
+              <div class="field form-grid-full">
+                <label class="check">
+                  <input id="standin-confidence-label" type="checkbox" aria-describedby="standin-confidence-label-hint standin-confidence-label-error">
+                  <span>Tell askers how sure it is</span>
+                </label>
+                <span class="muted small" id="standin-confidence-label-hint">Each answer says it in a word, with its sources, like "High confidence · from 2 sources", never the score. On by default.</span>
+                <p class="form-error field-error" id="standin-confidence-label-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-keeping-h">
+            <div class="form-section-head">
+              <h3 id="standin-keeping-h">Digest and retention</h3>
+              <p class="form-section-about muted small">What it tells you about your time away, and how long it keeps its log.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field form-grid-full">
+                <label class="check">
+                  <input id="standin-digest-daily" type="checkbox" aria-describedby="standin-digest-daily-hint standin-digest-daily-error">
+                  <span>Also send the digest each morning while you are away</span>
+                </label>
+                <span class="muted small" id="standin-digest-daily-hint">At the start of your working hours, through your <span class="whole-word">sign-off</span> notices. The digest of your whole time away goes when you are back either way.</span>
+                <p class="form-error field-error" id="standin-digest-daily-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-retention">Keep its log for</label>
+                <input id="standin-retention" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-retention-hint standin-retention-error">
+                <span class="muted small" id="standin-retention-hint">Whole days, like 30d (the default). A taken message stays in the queue until you mark it done.</span>
+                <p class="form-error field-error" id="standin-retention-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <div class="form-footer">
+            <p class="form-error field-error" id="standin-general-error" role="alert"></p>
+            <p class="form-footer-note" id="standin-general-unsaved" role="status"></p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="standin-general-cancel">Cancel</button>
+              <button type="submit" class="btn primary" id="standin-general-submit" data-icon="save">Save changes</button>
+            </div>
           </div>
         </form>
       </section>
@@ -1698,255 +1796,348 @@
         <div class="tool-section">
           <h3 id="standin-topics-h">Its topics</h3>
           <p class="muted small">It answers only questions on one of its topics, from what you pick for the topic. A topic can also only take messages.</p>
-          <ul class="list standin-topics" id="standin-topic-list" role="list" aria-labelledby="standin-topics-h"></ul>
+          <ul class="standin-topics" id="standin-topic-list" role="list" aria-labelledby="standin-topics-h"></ul>
           <p class="form-error field-error" id="standin-topic-list-error" role="alert"></p>
         </div>
         <form id="standin-topic-form" class="tool-form tool-section standin-form" novalidate aria-labelledby="standin-topic-h">
           <h3 id="standin-topic-h">Add a topic</h3>
-          <div class="field">
-            <label for="standin-topic-name">Name</label>
-            <input id="standin-topic-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="standin-topic-name-hint standin-topic-name-error">
-            <span class="muted small" id="standin-topic-name-hint">Letters, digits, '-', '_' and '.', like payments-release.</span>
-            <p class="form-error field-error" id="standin-topic-name-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-topic-about">What it covers</label>
-            <input id="standin-topic-about" type="text" autocomplete="off" aria-describedby="standin-topic-about-hint standin-topic-about-error">
-            <span class="muted small" id="standin-topic-about-hint">One line the model reads to pick the topic for a question, like: When the payments release ships and what is in it.</span>
-            <p class="form-error field-error" id="standin-topic-about-error" role="alert"></p>
-          </div>
-          <fieldset class="field" id="standin-topic-knowledge" aria-describedby="standin-topic-knowledge-hint standin-topic-knowledge-error">
-            <legend>Knowledge it answers from</legend>
-            <div class="share-checks" id="standin-topic-knowledge-list"></div>
-            <span class="muted small" id="standin-topic-knowledge-hint">Topics of your knowledge base: pick at least one.</span>
-            <p class="form-error field-error" id="standin-topic-knowledge-error" role="alert"></p>
-          </fieldset>
-          <fieldset class="field" id="standin-topic-skills" aria-describedby="standin-topic-skills-hint standin-topic-skills-error">
-            <legend>Skills it may use <span class="muted">(optional)</span></legend>
-            <div class="field standin-skill-find" id="standin-skill-find">
-              <label for="standin-skill-search">Search all skills</label>
-              <input type="search" id="standin-skill-search" autocomplete="off" spellcheck="false" aria-controls="standin-topic-skills-list" aria-describedby="standin-skill-search-hint">
-              <span class="muted small" id="standin-skill-search-hint">Finds any skill of this profile by its name or what it does.</span>
+          <section class="form-section" aria-labelledby="standin-topic-what-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-what-h">The topic</h4>
+              <p class="form-section-about muted small">Its name, and what it covers, which the model reads to pick it.</p>
             </div>
-            <div class="share-checks" id="standin-topic-skills-list"></div>
-            <p class="small standin-skill-status" id="standin-skill-status" role="status"></p>
-            <button type="button" class="btn small" id="standin-skill-all" aria-controls="standin-topic-skills-list" aria-expanded="false">Show all skills</button>
-            <span class="muted small" id="standin-topic-skills-hint">First the skills for answering questions: those that know a codebase or a system, and those that review. Skills the topic has stay shown.</span>
-            <p class="form-error field-error" id="standin-topic-skills-error" role="alert"></p>
-          </fieldset>
-          <fieldset class="field" id="standin-topic-mcp" aria-describedby="standin-topic-mcp-hint standin-topic-mcp-error">
-            <legend>MCP tools it may call <span class="muted">(optional)</span></legend>
-            <div class="standin-mcp" id="standin-topic-mcp-list"></div>
-            <span class="muted small" id="standin-topic-mcp-hint">Read-only tools, picked one by one. Name the tools of a server that doesn't list them, separated by commas.</span>
-            <p class="form-error field-error" id="standin-topic-mcp-error" role="alert"></p>
-          </fieldset>
-          <fieldset class="field" id="standin-topic-mode" aria-describedby="standin-topic-mode-error">
-            <legend>What it does with a question on this topic</legend>
-            <label class="check"><input type="radio" name="standin-topic-mode" value="answer" checked><span>Answer it, from what the topic has</span></label>
-            <label class="check"><input type="radio" name="standin-topic-mode" value="take-message"><span>Only take a message for you</span></label>
-            <p class="form-error field-error" id="standin-topic-mode-error" role="alert"></p>
-          </fieldset>
-          <div class="field">
-            <label for="standin-topic-expert">Who knows it <span class="muted">(optional)</span></label>
-            <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
-            <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
-            <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
-          </div>
-          <p class="muted small" id="standin-topic-thresholds-hint">Each answer scores 0 to 100 for how sure the stand-in is of it. Where a listed chat, team or channel sets its own thresholds too, the higher of each applies.</p>
-          <div class="standin-thresholds">
-            <div class="field">
-              <label for="standin-topic-post-at">Post at <span class="muted">(optional)</span></label>
-              <input id="standin-topic-post-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-post-at-hint standin-topic-post-at-error">
-              <span class="muted small" id="standin-topic-post-at-hint">From 0 to 100: an answer that scores this or more is posted. Empty: 80, the default.</span>
-              <p class="form-error field-error" id="standin-topic-post-at-error" role="alert"></p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-topic-name">Name</label>
+                <input id="standin-topic-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="standin-topic-name-hint standin-topic-name-error">
+                <span class="muted small" id="standin-topic-name-hint">Letters, digits, '-', '_' and '.', like <span class="whole-word">payments-release</span>.</span>
+                <p class="form-error field-error" id="standin-topic-name-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-topic-about">What it covers</label>
+                <input id="standin-topic-about" type="text" autocomplete="off" aria-describedby="standin-topic-about-hint standin-topic-about-error">
+                <span class="muted small" id="standin-topic-about-hint">One line the model reads to pick the topic for a question, like: When the payments release ships and what is in it.</span>
+                <p class="form-error field-error" id="standin-topic-about-error" role="alert"></p>
+              </div>
             </div>
-            <div class="field">
-              <label for="standin-topic-draft-at">Draft at <span class="muted">(optional)</span></label>
-              <input id="standin-topic-draft-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-draft-at-hint standin-topic-draft-at-error">
-              <span class="muted small" id="standin-topic-draft-at-hint">From 0 to 100: an answer that scores this or more, but less than post at, waits for you as a draft under Waiting for you; below it, it takes a message. Empty: 50, the default.</span>
-              <p class="form-error field-error" id="standin-topic-draft-at-error" role="alert"></p>
+          </section>
+          <section class="form-section" aria-labelledby="standin-topic-from-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-from-h">What it answers from</h4>
+              <p class="form-section-about muted small">The knowledge it answers from, and the skills and tools it may use.</p>
             </div>
-            <div class="field">
-              <label for="standin-topic-fresh-days">Fresh for, in days <span class="muted">(optional)</span></label>
-              <input id="standin-topic-fresh-days" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-fresh-days-hint standin-topic-fresh-days-error">
-              <span class="muted small" id="standin-topic-fresh-days-hint">Knowledge last changed longer ago than this counts against an answer's sources. Empty: 180 days, the default.</span>
-              <p class="form-error field-error" id="standin-topic-fresh-days-error" role="alert"></p>
+            <fieldset class="field" id="standin-topic-knowledge" aria-describedby="standin-topic-knowledge-hint standin-topic-knowledge-error">
+              <legend>Knowledge it answers from</legend>
+              <div class="share-checks" id="standin-topic-knowledge-list"></div>
+              <span class="muted small" id="standin-topic-knowledge-hint">Topics of your knowledge base: pick at least one.</span>
+              <p class="form-error field-error" id="standin-topic-knowledge-error" role="alert"></p>
+            </fieldset>
+            <fieldset class="field" id="standin-topic-skills" aria-describedby="standin-topic-skills-hint standin-topic-skills-error">
+              <legend>Skills it may use <span class="muted">(optional)</span></legend>
+              <div class="field standin-skill-find" id="standin-skill-find">
+                <label for="standin-skill-search">Search all skills</label>
+                <input type="search" id="standin-skill-search" autocomplete="off" spellcheck="false" aria-controls="standin-topic-skills-list" aria-describedby="standin-skill-search-hint">
+                <span class="muted small" id="standin-skill-search-hint">Finds any skill of this profile by its name or what it does.</span>
+              </div>
+              <div class="share-checks" id="standin-topic-skills-list"></div>
+              <p class="small standin-skill-status" id="standin-skill-status" role="status"></p>
+              <button type="button" class="btn small" id="standin-skill-all" aria-controls="standin-topic-skills-list" aria-expanded="false">Show all skills</button>
+              <span class="muted small" id="standin-topic-skills-hint">First the skills for answering questions: those that know a codebase or a system, and those that review. Skills the topic has stay shown.</span>
+              <p class="form-error field-error" id="standin-topic-skills-error" role="alert"></p>
+            </fieldset>
+            <fieldset class="field" id="standin-topic-mcp" aria-describedby="standin-topic-mcp-hint standin-topic-mcp-error">
+              <legend>MCP tools it may call <span class="muted">(optional)</span></legend>
+              <div class="standin-mcp" id="standin-topic-mcp-list"></div>
+              <span class="muted small" id="standin-topic-mcp-hint"><span class="whole-word">Read-only</span> tools, picked one by one. Name the tools of a server that doesn't list them, separated by commas.</span>
+              <p class="form-error field-error" id="standin-topic-mcp-error" role="alert"></p>
+            </fieldset>
+          </section>
+          <section class="form-section" aria-labelledby="standin-topic-how-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-how-h">How it answers</h4>
+              <p class="form-section-about muted small">Whether it answers or only takes a message, and who to name for the rest.</p>
             </div>
-          </div>
-          <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-topic-submit" data-icon="add">Add topic</button>
+            <div class="form-grid">
+              <fieldset class="field form-grid-full" id="standin-topic-mode" aria-describedby="standin-topic-mode-error">
+                <legend>What it does with a question on this topic</legend>
+                <label class="check"><input type="radio" name="standin-topic-mode" value="answer" checked><span>Answer it, from what the topic has</span></label>
+                <label class="check"><input type="radio" name="standin-topic-mode" value="take-message"><span>Only take a message for you</span></label>
+                <p class="form-error field-error" id="standin-topic-mode-error" role="alert"></p>
+              </fieldset>
+              <div class="field">
+                <label for="standin-topic-expert">Who knows it <span class="muted">(optional)</span></label>
+                <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
+                <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
+                <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-topic-sure-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-sure-h">Confidence</h4>
+              <p class="form-section-about muted small" id="standin-topic-thresholds-hint">Each answer scores 0 to 100 for how sure the <span class="whole-word">stand-in</span> is of it. Where a listed chat, team or channel sets its own thresholds too, the higher of each applies.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-topic-post-at">Post at <span class="muted">(optional)</span></label>
+                <input id="standin-topic-post-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-post-at-hint standin-topic-post-at-error">
+                <span class="muted small" id="standin-topic-post-at-hint">From 0 to 100: an answer that scores this or more is posted. Empty: 80, the default.</span>
+                <p class="form-error field-error" id="standin-topic-post-at-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-topic-draft-at">Draft at <span class="muted">(optional)</span></label>
+                <input id="standin-topic-draft-at" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-draft-at-hint standin-topic-draft-at-error">
+                <span class="muted small" id="standin-topic-draft-at-hint">From 0 to 100: an answer that scores this or more, but less than post at, waits for you as a draft under Waiting for you; below it, it takes a message. Empty: 50, the default.</span>
+                <p class="form-error field-error" id="standin-topic-draft-at-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-topic-fresh-days">Fresh for, in days <span class="muted">(optional)</span></label>
+                <input id="standin-topic-fresh-days" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="standin-topic-fresh-days-hint standin-topic-fresh-days-error">
+                <span class="muted small" id="standin-topic-fresh-days-hint">Knowledge last changed longer ago than this counts against an answer's sources. Empty: 180 days, the default.</span>
+                <p class="form-error field-error" id="standin-topic-fresh-days-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <div class="form-footer">
+            <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
+            <p class="form-footer-note" id="standin-topic-unsaved" role="status"></p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>
+              <button type="submit" class="btn primary" id="standin-topic-submit" data-icon="add">Add topic</button>
+            </div>
           </div>
         </form>
       </section>
 
       <section role="tabpanel" id="standin-panel-listening" aria-labelledby="standin-tab-listening" class="tab-panel" tabindex="0" hidden>
-        <form id="standin-listening-form" class="tool-form tool-section standin-form" novalidate aria-labelledby="standin-listening-h">
-          <h3 id="standin-listening-h">Where it listens</h3>
-          <p class="muted small">It answers in your 1:1 chats, and in the group chats, meeting chats, teams and channels you list here, each as you set it. Every reply says it is an AI.</p>
-          <fieldset class="field" id="standin-unlisted" aria-describedby="standin-unlisted-hint standin-unlisted-error">
-            <legend>Chats you haven't listed</legend>
-            <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one-and-mentions"><span>Answer 1:1 chats, and group and meeting chats when I'm mentioned</span></label>
-            <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one"><span>Answer 1:1 chats only</span></label>
-            <label class="check"><input type="radio" name="standin-unlisted" value="off"><span>Off: answer only in the chats I list</span></label>
-            <span class="muted small" id="standin-unlisted-hint">While you're away. The first is the default.</span>
-            <p class="form-error field-error" id="standin-unlisted-error" role="alert"></p>
-          </fieldset>
-          <div class="field">
-            <label for="standin-mention-names">Mention names <span class="muted">(optional)</span></label>
-            <input id="standin-mention-names" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Belton, BA…" aria-describedby="standin-mention-names-hint standin-mention-names-error">
-            <span class="muted small" id="standin-mention-names-hint">Names besides your display name, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.</span>
-            <p class="form-error field-error" id="standin-mention-names-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <h4 id="standin-listened-h">Chats, teams and channels you listed</h4>
-            <ul class="list standin-entries" id="standin-listened-list" role="list" tabindex="-1" aria-labelledby="standin-listened-h" aria-describedby="standin-listened-hint"></ul>
+        <p class="muted small standin-tab-about">It answers in your 1:1 chats, and in the group chats, meeting chats, teams and channels you list here, each as you set it. Every reply says it is an AI.</p>
+        <form id="standin-listening-form" class="tool-form standin-form" novalidate aria-labelledby="standin-tab-listening">
+          <section class="form-section" aria-labelledby="standin-unlisted-h">
+            <fieldset class="field" id="standin-unlisted" aria-describedby="standin-unlisted-hint standin-unlisted-error">
+              <legend><h3 id="standin-unlisted-h">Chats you haven't listed</h3></legend>
+              <p class="form-section-about muted small">Your chats that aren't among the places below.</p>
+              <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one-and-mentions"><span>Answer 1:1 chats, and group and meeting chats when I'm mentioned</span></label>
+              <label class="check"><input type="radio" name="standin-unlisted" value="one-on-one"><span>Answer 1:1 chats only</span></label>
+              <label class="check"><input type="radio" name="standin-unlisted" value="off"><span>Off: answer only in the chats I list</span></label>
+              <span class="muted small" id="standin-unlisted-hint">While you're away. The first is the default.</span>
+              <p class="form-error field-error" id="standin-unlisted-error" role="alert"></p>
+            </fieldset>
+          </section>
+          <section class="form-section" aria-labelledby="standin-mention-h">
+            <div class="form-section-head">
+              <h3 id="standin-mention-h"><label for="standin-mention-names">Mention names <span class="muted">(optional)</span></label></h3>
+              <p class="form-section-about muted small">What counts as mentioning you, besides a Teams @mention.</p>
+            </div>
+            <ul class="form-chips" id="standin-mention-list" role="list" aria-labelledby="standin-mention-h"></ul>
+            <div class="field">
+              <div class="form-chip-add">
+                <input id="standin-mention-names" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Belton, BA…" aria-describedby="standin-mention-names-hint standin-mention-names-error">
+                <button type="button" class="btn" id="standin-mention-add" data-icon="add">Add names</button>
+              </div>
+              <span class="muted small" id="standin-mention-names-hint">Names besides your display name, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.</span>
+              <p class="form-error field-error" id="standin-mention-names-error" role="alert"></p>
+              <p class="muted small" id="standin-mention-status" role="status"></p>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-listened-h">
+            <div class="form-section-head">
+              <h3 id="standin-listened-h">Places</h3>
+              <p class="form-section-about muted small">Each group chat, meeting chat, team and channel you listed, with how it listens there.</p>
+            </div>
+            <ul class="list standin-entries standin-places" id="standin-listened-list" role="list" tabindex="-1" aria-labelledby="standin-listened-h" aria-describedby="standin-listened-hint"></ul>
             <span class="muted small" id="standin-listened-hint">When I'm mentioned: it answers a Teams @mention of you, or a message that names you. Any question to the group: it also answers a question that mentions no one, as an AI assistant labeled as one. Always: it answers while you aren't away too, still labeled AI. A team's channels you don't list on their own listen as the team does.</span>
             <p class="muted small" id="standin-listened-status" role="status" aria-live="polite"></p>
-          </div>
-          <p class="form-error field-error" id="standin-listening-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="standin-listening-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-listening-submit" data-icon="save">Save changes</button>
+          </section>
+          <div class="form-footer">
+            <p class="form-error field-error" id="standin-listening-error" role="alert"></p>
+            <p class="form-footer-note" id="standin-listening-unsaved" role="status"></p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="standin-listening-cancel">Cancel</button>
+              <button type="submit" class="btn primary" id="standin-listening-submit" data-icon="save">Save changes</button>
+            </div>
           </div>
         </form>
-        <div class="tool-section">
-          <h3 id="standin-find-h">Add a chat, team or channel</h3>
-          <p class="muted small">Searches your Teams through Work IQ, on the stand-in's own daily budget. What you add joins the list above, listening when you're mentioned while you're away: save changes to keep it.</p>
-          <form id="standin-find-form" class="tool-form standin-form" novalidate aria-labelledby="standin-find-h">
-            <fieldset class="field">
-              <legend>What to find</legend>
-              <label class="check"><input type="radio" name="standin-find-what" value="chats" checked><span>Your group and meeting chats</span></label>
-              <label class="check"><input type="radio" name="standin-find-what" value="teams"><span>Your teams and their channels</span></label>
-            </fieldset>
-            <div class="field">
-              <label for="standin-find-text">Search <span class="muted">(optional)</span></label>
-              <input id="standin-find-text" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. design…" aria-describedby="standin-find-text-hint standin-find-text-error">
-              <span class="muted small" id="standin-find-text-hint">Part of a name, whatever its case. Leave it empty to list them all.</span>
-              <p class="form-error field-error" id="standin-find-text-error" role="alert"></p>
-            </div>
-            <p class="form-error field-error" id="standin-find-error" role="alert"></p>
-            <div class="dialog-actions">
-              <button type="submit" class="btn primary" id="standin-find-submit" data-icon="search">Search</button>
-            </div>
-          </form>
-          <p class="muted small" id="standin-find-status" role="status" aria-live="polite"></p>
-          <ul class="list standin-entries" id="standin-find-list" role="list" aria-labelledby="standin-find-h"></ul>
-        </div>
-        <div class="tool-section">
-          <h3 id="standin-read-h">Last poll</h3>
-          <p class="muted small" id="standin-read-when"></p>
+        <details class="form-section" id="standin-find-section">
+          <summary><h3 id="standin-find-h">Add a chat, team or channel</h3></summary>
+          <div class="form-section-body">
+            <p class="form-section-about muted small">Searches your Teams through Work IQ, on the <span class="whole-word">stand-in's</span> own daily budget. What you add joins Places, listening when you're mentioned while you're away: save changes to keep it.</p>
+            <form id="standin-find-form" class="tool-form standin-form" novalidate aria-labelledby="standin-find-h">
+              <fieldset class="field">
+                <legend>What to find</legend>
+                <label class="check"><input type="radio" name="standin-find-what" value="chats" checked><span>Your group and meeting chats</span></label>
+                <label class="check"><input type="radio" name="standin-find-what" value="teams"><span>Your teams and their channels</span></label>
+              </fieldset>
+              <div class="field">
+                <label for="standin-find-text">Search <span class="muted">(optional)</span></label>
+                <input id="standin-find-text" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. design…" aria-describedby="standin-find-text-hint standin-find-text-error">
+                <span class="muted small" id="standin-find-text-hint">Part of a name, whatever its case. Leave it empty to list them all.</span>
+                <p class="form-error field-error" id="standin-find-text-error" role="alert"></p>
+              </div>
+              <p class="form-error field-error" id="standin-find-error" role="alert"></p>
+              <div class="dialog-actions">
+                <button type="submit" class="btn primary" id="standin-find-submit" data-icon="search">Search</button>
+              </div>
+            </form>
+            <p class="muted small" id="standin-find-status" role="status" aria-live="polite"></p>
+            <ul class="list standin-entries" id="standin-find-list" role="list" aria-labelledby="standin-find-h"></ul>
+          </div>
+        </details>
+        <section class="form-section" aria-labelledby="standin-read-h">
+          <div class="form-section-head">
+            <h3 id="standin-read-h">Last poll</h3>
+            <p class="form-section-about muted small" id="standin-read-when"></p>
+          </div>
           <ul class="list standin-entries" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
-        </div>
+        </section>
       </section>
 
       <section role="tabpanel" id="standin-panel-rules" aria-labelledby="standin-tab-rules" class="tab-panel" tabindex="0" hidden>
-        <div class="tool-section">
-          <h3 id="standin-never-h">Subjects it never answers</h3>
-          <p class="muted small">A question on one of these always gets a message taken for you, before the model sees it.</p>
-          <ul class="list standin-never" id="standin-never-list" role="list" aria-labelledby="standin-never-h"></ul>
+        <section class="form-section" aria-labelledby="standin-never-h">
+          <div class="form-section-head">
+            <h3 id="standin-never-h">Never answers</h3>
+            <p class="form-section-about muted small">A question on one of these subjects always gets a message taken for you, before the model sees it.</p>
+          </div>
+          <ul class="form-chips standin-never" id="standin-never-list" role="list" aria-labelledby="standin-never-h"></ul>
           <p class="form-error field-error" id="standin-never-list-error" role="alert"></p>
           <form id="standin-never-form" class="tool-form standin-form" novalidate aria-labelledby="standin-never-h">
             <div class="field">
               <label for="standin-never-subject">Subject to add</label>
-              <input id="standin-never-subject" type="text" autocomplete="off" aria-describedby="standin-never-subject-hint standin-never-subject-error">
+              <div class="form-chip-add">
+                <input id="standin-never-subject" type="text" autocomplete="off" aria-describedby="standin-never-subject-hint standin-never-subject-error">
+                <button type="submit" class="btn primary" id="standin-never-submit" data-icon="add">Add subject</button>
+              </div>
               <span class="muted small" id="standin-never-subject-hint">One line, like parental leave. Its words, in order, are matched as whole words, whatever their case.</span>
               <p class="form-error field-error" id="standin-never-subject-error" role="alert"></p>
             </div>
-            <div class="dialog-actions">
-              <button type="submit" class="btn primary" id="standin-never-submit" data-icon="add">Add subject</button>
-            </div>
           </form>
-        </div>
-        <form id="standin-rules-form" class="tool-form tool-section standin-form" novalidate aria-labelledby="standin-rules-h">
-          <h3 id="standin-rules-h">Who it answers, and its limits</h3>
-          <fieldset class="field" id="standin-audience" aria-describedby="standin-audience-hint standin-audience-error">
-            <legend>Who it answers</legend>
-            <label class="check"><input type="radio" name="standin-audience" value="everyone"><span>Everyone in your organization</span></label>
-            <label class="check"><input type="radio" name="standin-audience" value="allow"><span>Only the people I list</span></label>
-            <label class="check"><input type="radio" name="standin-audience" value="deny"><span>Everyone in your organization but the people I list</span></label>
-            <span class="muted small" id="standin-audience-hint">Only people in your organization get answers: anyone else gets a message taken for you.</span>
-            <p class="form-error field-error" id="standin-audience-error" role="alert"></p>
-          </fieldset>
-          <div class="field" id="standin-allow-field">
-            <label for="standin-allow">People it answers</label>
-            <textarea id="standin-allow" rows="2" spellcheck="false" aria-describedby="standin-allow-hint standin-allow-error"></textarea>
-            <span class="muted small" id="standin-allow-hint">Email addresses or Teams user IDs, separated by commas. Anyone else gets a message taken.</span>
-            <p class="form-error field-error" id="standin-allow-error" role="alert"></p>
-          </div>
-          <div class="field" id="standin-deny-field">
-            <label for="standin-deny">People it never replies to</label>
-            <textarea id="standin-deny" rows="2" spellcheck="false" aria-describedby="standin-deny-hint standin-deny-error"></textarea>
-            <span class="muted small" id="standin-deny-hint">Email addresses or Teams user IDs, separated by commas. They get no reply at all.</span>
-            <p class="form-error field-error" id="standin-deny-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-labels">Sensitivity labels askers may get</label>
-            <input id="standin-labels" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-labels-hint standin-labels-error">
-            <span class="muted small" id="standin-labels-hint">Label names of Microsoft 365 content, separated by commas, like General, Public (the default). Unlabeled allows content Work IQ says has no label.</span>
-            <p class="form-error field-error" id="standin-labels-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-esc-name">Who to contact for urgent issues <span class="muted">(optional)</span></label>
-            <input id="standin-esc-name" type="text" autocomplete="off" aria-describedby="standin-esc-name-hint standin-esc-name-error">
-            <span class="muted small" id="standin-esc-name-hint">The take-a-message reply names them. Leave it empty for no one.</span>
-            <p class="form-error field-error" id="standin-esc-name-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-esc-user">Their Teams user ID <span class="muted">(optional)</span></label>
-            <input id="standin-esc-user" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-esc-user-error">
-            <p class="form-error field-error" id="standin-esc-user-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-per-day">Replies per asker per day</label>
-            <input id="standin-per-day" type="number" min="1" step="1" aria-describedby="standin-per-day-hint standin-per-day-error">
-            <span class="muted small" id="standin-per-day-hint">Peers count too. 5 by default; it can't be turned off.</span>
-            <p class="form-error field-error" id="standin-per-day-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-cooldown">Wait between replies in one chat</label>
-            <input id="standin-cooldown" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-cooldown-hint standin-cooldown-error">
-            <span class="muted small" id="standin-cooldown-hint">A number and a unit (s, m, h or d) from 1m to 1d, like 10m (the default).</span>
-            <p class="form-error field-error" id="standin-cooldown-error" role="alert"></p>
-          </div>
-          <p class="form-error field-error" id="standin-rules-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="standin-rules-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-rules-submit" data-icon="save">Save changes</button>
+        </section>
+        <form id="standin-rules-form" class="tool-form standin-form" novalidate aria-labelledby="standin-tab-rules">
+          <section class="form-section" aria-labelledby="standin-audience-h">
+            <fieldset class="field" id="standin-audience" aria-describedby="standin-audience-hint standin-audience-error">
+              <legend><h3 id="standin-audience-h">Who it answers</h3></legend>
+              <p class="form-section-about muted small">Who gets answers from it, and who gets no reply at all.</p>
+              <label class="check"><input type="radio" name="standin-audience" value="everyone"><span>Everyone in your organization</span></label>
+              <label class="check"><input type="radio" name="standin-audience" value="allow"><span>Only the people I list</span></label>
+              <label class="check"><input type="radio" name="standin-audience" value="deny"><span>Everyone in your organization but the people I list</span></label>
+              <span class="muted small" id="standin-audience-hint">Only people in your organization get answers: anyone else gets a message taken for you.</span>
+              <p class="form-error field-error" id="standin-audience-error" role="alert"></p>
+            </fieldset>
+            <div class="field" id="standin-allow-field">
+              <label for="standin-allow">People it answers</label>
+              <textarea id="standin-allow" rows="2" spellcheck="false" aria-describedby="standin-allow-hint standin-allow-error"></textarea>
+              <span class="muted small" id="standin-allow-hint">Email addresses or Teams user IDs, separated by commas. Anyone else gets a message taken.</span>
+              <p class="form-error field-error" id="standin-allow-error" role="alert"></p>
+            </div>
+            <div class="field" id="standin-deny-field">
+              <label for="standin-deny">People it never replies to</label>
+              <textarea id="standin-deny" rows="2" spellcheck="false" aria-describedby="standin-deny-hint standin-deny-error"></textarea>
+              <span class="muted small" id="standin-deny-hint">Email addresses or Teams user IDs, separated by commas. They get no reply at all.</span>
+              <p class="form-error field-error" id="standin-deny-error" role="alert"></p>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-share-h">
+            <div class="form-section-head">
+              <h3 id="standin-share-h">What it may share</h3>
+              <p class="form-section-about muted small">The Microsoft 365 content askers may get, by its sensitivity labels.</p>
+            </div>
+            <div class="field">
+              <label for="standin-labels">Sensitivity labels askers may get</label>
+              <input id="standin-labels" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-labels-hint standin-labels-error">
+              <span class="muted small" id="standin-labels-hint">Label names of Microsoft 365 content, separated by commas, like General, Public (the default). Unlabeled allows content Work IQ says has no label.</span>
+              <p class="form-error field-error" id="standin-labels-error" role="alert"></p>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-urgent-h">
+            <div class="form-section-head">
+              <h3 id="standin-urgent-h">Urgent issues</h3>
+              <p class="form-section-about muted small">Who the <span class="whole-word">take-a-message</span> reply names for anything urgent.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-esc-name">Who to contact for urgent issues <span class="muted">(optional)</span></label>
+                <input id="standin-esc-name" type="text" autocomplete="off" aria-describedby="standin-esc-name-hint standin-esc-name-error">
+                <span class="muted small" id="standin-esc-name-hint">The <span class="whole-word">take-a-message</span> reply names them. Leave it empty for no one.</span>
+                <p class="form-error field-error" id="standin-esc-name-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-esc-user">Their Teams user ID <span class="muted">(optional)</span></label>
+                <input id="standin-esc-user" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-esc-user-error">
+                <p class="form-error field-error" id="standin-esc-user-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-limits-h">
+            <div class="form-section-head">
+              <h3 id="standin-limits-h">Limits</h3>
+              <p class="form-section-about muted small">How often it replies to each asker and in each chat.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-per-day">Replies per asker per day</label>
+                <input id="standin-per-day" type="number" min="1" step="1" aria-describedby="standin-per-day-hint standin-per-day-error">
+                <span class="muted small" id="standin-per-day-hint">Peers count too. 5 by default; it can't be turned off.</span>
+                <p class="form-error field-error" id="standin-per-day-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-cooldown">Wait between replies in one chat</label>
+                <input id="standin-cooldown" type="text" spellcheck="false" autocomplete="off" aria-describedby="standin-cooldown-hint standin-cooldown-error">
+                <span class="muted small" id="standin-cooldown-hint">A number and a unit (s, m, h or d) from 1m to 1d, like 10m (the default).</span>
+                <p class="form-error field-error" id="standin-cooldown-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <div class="form-footer">
+            <p class="form-error field-error" id="standin-rules-error" role="alert"></p>
+            <p class="form-footer-note" id="standin-rules-unsaved" role="status"></p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="standin-rules-cancel">Cancel</button>
+              <button type="submit" class="btn primary" id="standin-rules-submit" data-icon="save">Save changes</button>
+            </div>
           </div>
         </form>
       </section>
 
       <section role="tabpanel" id="standin-panel-try" aria-labelledby="standin-tab-try" class="tab-panel" tabindex="0" hidden>
-        <form id="standin-try-form" class="tool-form standin-form" novalidate aria-labelledby="standin-try-h">
-          <h3 id="standin-try-h">Try a question</h3>
-          <p class="muted small">It judges the question as if it were on and you were away, and shows what the asker would see. Nothing is kept or sent, and it counts toward no limit.</p>
-          <div class="field">
-            <label for="standin-try-asker">Who asks</label>
-            <input id="standin-try-asker" type="text" autocomplete="off" aria-describedby="standin-try-asker-hint standin-try-asker-error">
-            <span class="muted small" id="standin-try-asker-hint">A name and an address, like Bob Jones &lt;bob@contoso.com&gt;. Someone outside your organization gets a message taken.</span>
-            <p class="form-error field-error" id="standin-try-asker-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-try-place">Where it's asked</label>
-            <select id="standin-try-place" aria-describedby="standin-try-place-hint standin-try-place-error"></select>
-            <span class="muted small" id="standin-try-place-hint">A chat, team or channel you listed and saved: it answers only from that place's topics, with its brief, and does what the place says with a question off them. Anywhere you didn't list, it answers from every topic.</span>
-            <p class="form-error field-error" id="standin-try-place-error" role="alert"></p>
-          </div>
-          <div class="field">
-            <label for="standin-try-question">Question</label>
-            <textarea id="standin-try-question" rows="3" aria-describedby="standin-try-question-error"></textarea>
-            <p class="form-error field-error" id="standin-try-question-error" role="alert"></p>
-          </div>
-          <div id="standin-try-images" hidden></div>
-          <p class="form-error field-error" id="standin-try-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="standin-try-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="standin-try-submit" data-icon="run">Try question</button>
-          </div>
-        </form>
-        <div class="standin-result" id="standin-try-result" role="status" aria-live="polite"></div>
+        <div class="standin-try">
+          <section class="form-section" aria-labelledby="standin-try-h">
+            <div class="form-section-head">
+              <h3 id="standin-try-h">Try a question</h3>
+              <p class="form-section-about muted small">It judges the question as if it were on and you were away, and shows what the asker would see. Nothing is kept or sent, and it counts toward no limit.</p>
+            </div>
+            <form id="standin-try-form" class="tool-form standin-form" novalidate aria-labelledby="standin-try-h">
+              <div class="field">
+                <label for="standin-try-asker">Who asks</label>
+                <input id="standin-try-asker" type="text" autocomplete="off" aria-describedby="standin-try-asker-hint standin-try-asker-error">
+                <span class="muted small" id="standin-try-asker-hint">A name and an address, like Bob Jones &lt;bob@contoso.com&gt;. Someone outside your organization gets a message taken.</span>
+                <p class="form-error field-error" id="standin-try-asker-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-try-place">Where it's asked</label>
+                <select id="standin-try-place" aria-describedby="standin-try-place-hint standin-try-place-error"></select>
+                <span class="muted small" id="standin-try-place-hint">A chat, team or channel you listed and saved: it answers only from that place's topics, with its brief, and does what the place says with a question off them. Anywhere you didn't list, it answers from every topic.</span>
+                <p class="form-error field-error" id="standin-try-place-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-try-question">Question</label>
+                <textarea id="standin-try-question" rows="3" aria-describedby="standin-try-question-error"></textarea>
+                <p class="form-error field-error" id="standin-try-question-error" role="alert"></p>
+              </div>
+              <div id="standin-try-images" hidden></div>
+              <p class="form-error field-error" id="standin-try-error" role="alert"></p>
+              <div class="dialog-actions">
+                <button type="button" class="btn" id="standin-try-cancel">Cancel</button>
+                <button type="submit" class="btn primary" id="standin-try-submit" data-icon="run">Try question</button>
+              </div>
+            </form>
+          </section>
+          <section class="form-section" aria-labelledby="standin-try-result-h">
+            <div class="form-section-head">
+              <h3 id="standin-try-result-h">Result</h3>
+              <p class="form-section-about muted small">The decision, why, and what the asker would see.</p>
+            </div>
+            <div class="standin-result" id="standin-try-result" role="status" aria-live="polite"></div>
+          </section>
+        </div>
       </section>
     </div>
   </dialog>

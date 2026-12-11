@@ -194,6 +194,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   **Messages** and **Activity** choose what it shows.
 - **Tabs** (`role="tablist"`): for sibling sections of one dialog; arrow keys move
   between tabs.
+- **Sections** (#1849): a long dialog, a dialog's tab or long help is a column of section
+  cards, with one set of classes for all of them; see [Sections](#sections).
 - **Switches of radios** (`role="radiogroup"`: the message box's Chat, Run task, Plan and
   Lead, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
   `aria-checked` and the one tab stop on the group's own radios only, never on whatever else
@@ -392,6 +394,67 @@ status), not every update.
   `.mention[data-hue]` rule in `ui/app.css` for each avatar hue, AA in both themes), so
   color never carries the meaning alone; `#N` links only to the linked tracker's issues.
   What a message links never changes who gets it.
+
+## Sections
+
+One pattern, in `ui/app.css`, for long dialogs, a dialog's tabs and long help (#1849): a column
+of section cards, each its heading, a line saying what it holds, then its fields. Every dialog
+uses the same classes.
+
+Its parts, and when to use each:
+
+- **Section card** (`.form-section`, a `<section>` named by its heading with
+  `aria-labelledby`): `.form-section-head` holds its heading and a one-line description
+  (`.form-section-about`, muted, small); its fields come after them. Use one for each group of
+  settings in a dialog or a tab, once there is more than one group. The heading is an `h3` on a
+  dialog's tab, and an `h4` under a heading of the tab (a form with a heading of its own). A
+  section that is one group or one field has its heading in that group's `<legend>` or that
+  field's `<label>`, so its name shows once and stays the control's name. A section that
+  people open only when they need it (the Stand-in dialog's Add a chat, team or channel) is a
+  `<details class="form-section">` whose `<summary>` holds its heading.
+- **Field grid** (`.form-grid`): a section's fields, in two columns where the section is about
+  500 px wide or more, and one where it is narrower (a phone). Use it for short fields: a
+  text field, a select, a number. A field that needs the row (radios, checkboxes, a long hint,
+  a list, a text area) is `.form-grid-full`. Fields side by side have labels of one line, so
+  their controls share a top (the UX check measures it).
+- **Chips** (`.form-chips`, each a `.form-chip` with its value in `.form-chip-text`): for a
+  list of short values that people add and remove one at a time (mention names, subjects the
+  stand-in never answers). An item with settings of its own is a row or a card instead (a
+  stand-in's places and topics). Each chip has a remove button (`.btn.form-chip-remove`, the
+  `trash` icon, named "Remove *value*"). The field that adds one comes after the chips, with
+  its button beside it (`.form-chip-add`). Removing a chip moves focus to the next chip's
+  button, or to the field once none is left; a removal that asks first (a subject the
+  stand-in never answers) gives focus to the field, as the list's Remove did before chips.
+- **Footer** (`.form-footer`): ends a form in a dialog whose fields save together. It holds
+  the form's error, Cancel and its primary button (**Save changes**), and stays in view at the
+  bottom of what scrolls (`position: sticky`; in a tab's panel it covers the panel's bottom
+  padding). Its `.form-footer-note`, a `role="status"` line, says in words when the form has
+  unsaved changes ("Unsaved changes on this tab"), and is empty otherwise. A form that acts at
+  once, such as a search or adding a chip, keeps its own button instead.
+- **Help in sections**: help longer than a paragraph or two, such as the Lead pane's
+  **About**, is a short summary, then a section card for each topic: its heading, then short
+  bullets (`<ul>`) where a form has fields, with no description line. Its cards sit in a
+  `.form-grid`, two side by side where there is room. A part of a section that shows on its
+  own (a project's help, once the profile has a project) has an `h4`. Where a control's
+  `aria-describedby` names the help, its id moves to the list, or the part, that holds it.
+
+The care it asks, when a screen moves onto it:
+
+- Every control keeps its id, its label and its `aria-describedby`. The keyboard order stays
+  the reading order, section by section. The only new tab stops are the pattern's own
+  controls: a chip's remove button, the button that adds one, and the summary of a section
+  that folds, whose fields can't be reached until it is opened. Help in sections adds none.
+- Headings go in order and never skip a level: the dialog's or pane's `h2`, then each
+  section's `h3`, then each part's `h4`.
+- A group of radios or checkboxes is a `<fieldset>` with a `<legend>`.
+- Check it in the light and dark themes and in forced colors, where cards keep their borders
+  and color says nothing on its own. Check it at 1024, 1440 and 1920 px wide (the UX check's
+  widths, with its axe pass) and on a phone (390 px wide): two columns where there is room,
+  one on a phone, nothing cut off or overlapping, and no word broken across lines.
+
+The Stand-in dialog is on it, every tab ([docs/stand-in.md](stand-in.md#the-stand-in-dialog)),
+and so is the Lead pane's **About**. Not yet on it: Settings' sections, Plugins & tools,
+Digital workers and the peers' Machine limits dialog. A follow-up moves them onto it.
 
 ## Microcopy
 
