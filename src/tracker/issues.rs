@@ -154,7 +154,7 @@ impl Tracker {
 
     fn issue_fields(&self) -> String {
         let mut fields =
-            "id number title url state body parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
+            "id number title url state body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
                           subIssues(first: 100) { nodes { id number title url state body repository { nameWithOwner } } }"
                 .to_owned();
         if let Some(board) = &self.board {
@@ -226,6 +226,13 @@ impl Tracker {
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
             ),
+            labels: v
+                .pointer("/labels/nodes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label.get("name")?.as_str().map(str::to_owned))
+                .collect(),
         })
     }
 
@@ -348,6 +355,7 @@ impl Tracker {
         Ok(IssueForDraft {
             text: issue_text(&self.config.repo, &issue),
             parent,
+            labels: issue.labels,
         })
     }
 

@@ -232,6 +232,7 @@ pub(super) fn start_resumed(
     // It waits for nothing: the run it resumes did.
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
+        p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
         ..PlanRunView::starting(now_ms(), &[])
     };
     for step in &resumed.plan.steps {

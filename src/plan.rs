@@ -116,6 +116,7 @@ pub(crate) use placement::pause_wait;
 pub use placement::{Choice, choose_peer, model_wait};
 pub use priority::{
     Line, Move, Order, Place, Priority, RunOrder, move_queued_step, move_waiting_plan,
+    with_priority,
 };
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, issue_section, step_prompt, step_prompt_with};

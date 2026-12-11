@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
 use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
+use proofkin::fix_main;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
@@ -4956,6 +4957,141 @@ fn a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds() {
             f.shutdown().await;
         },
     );
+}
+
+/// What Fix main first keeps (#1879): issue #3 of acme/app, a real break of main, open (main is
+/// failing) or closed, as the boss's last look at GitHub found it.
+fn main_failing(profile: &Profile, open: bool) {
+    let state = json!({ "repos": { "acme/app": { "issues": { "3": {
+        "title": "CI is failing on main",
+        "url": "https://github.com/acme/app/issues/3",
+        "taken_ms": 1,
+        "source": { "by": "workflow", "run": 100 },
+        "open": open,
+        "verdict": "real",
+    } } } } });
+    fs::write(fix_main::State::path(profile), state.to_string()).unwrap();
+}
+
+/// Issue #1879: while main is really failing (#3), the boss doesn't merge the ready pull request
+/// #7: its card says "held: main is failing (#3)", and it keeps its place in the merge queue
+/// while the fix (#9), ready after it, takes its turn first. Once the issue closes, #7 goes on
+/// in its turn and merges.
+#[test]
+fn during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the_issue_closes() {
+    with_fake_gh(
+        "during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the_issue_closes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            main_failing(&profile, true);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("held: main is failing (#3)").await;
+            let held = run
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .rfind(|p| p.merge_queue.as_deref() == Some("held: main is failing (#3)"))
+                .cloned()
+                .unwrap();
+            assert_eq!(held.main_failing.as_deref(), Some(&3));
+            // The fix became ready after it: it goes first, #7 keeping its place.
+            queue_other(&profile, 9, "fix");
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "a held pull request isn't merged"
+            );
+            assert_eq!(queued(&profile), [7, 9]);
+            let path = profile.merge_queue_path();
+            let (queues, turn) = merge_queue::turn(&path, OTHER_RUN, "fix", 1).unwrap();
+            assert_eq!(turn, merge_queue::Turn::Alone);
+            assert_eq!(
+                merge_queue::place(&queues.entries, OTHER_RUN, "fix").as_deref(),
+                Some("1st in the merge queue for acme/app")
+            );
+            unqueue_others(&profile, &["fix"]);
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(!run.task.is_finished());
+            // The fix closed the issue.
+            main_failing(&profile, false);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1879: a pull request whose Closes names main's failing issue (#3) fixes main: the
+/// boss merges it through the hold.
+#[test]
+fn a_pull_request_that_closes_mains_failing_issue_merges_through_the_hold() {
+    with_fake_gh(
+        "a_pull_request_that_closes_mains_failing_issue_merges_through_the_hold",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            main_failing(&profile, true);
+            let ctx = RunContext {
+                owner_profile: Some(profile.clone()),
+                run_id: Some("boss-merge-test".into()),
+                merge_checks: f.merge_checks,
+                ..RunContext::default()
+            };
+            ctx.issues.set(std::collections::HashMap::from([(
+                "ship".to_owned(),
+                vec!["acme/app#3".to_owned()],
+            )]));
+            let ship = "ship after impl pr @worker:app comments=off update=off ci=off";
+            let run = f.run_merge_plan(&["track: off", "impl @worker:app Signed work", ship], ctx);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #1879: Merge anyway releases one pull request from the hold of a failing main: the
+/// boss merges #7, while #9, held too, keeps waiting in its place.
+#[test]
+fn merge_anyway_releases_one_held_pull_request() {
+    with_fake_gh("merge_anyway_releases_one_held_pull_request", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        let profile = f.queue_profile(PlanMergeQueue::Strict);
+        main_failing(&profile, true);
+        let pauses = RunPauses::default();
+        let (journal, _) = decline_journal();
+        let run = f.held_plan(&profile, "update=off ci=off", pauses.clone(), journal, None);
+        run.queue_says("held: main is failing (#3)").await;
+        // Another plan's pull request, held too.
+        let url = "https://github.com/acme/app/pull/9";
+        let other = merge_queue::Entry::new("github.com", "acme/app", 9, url, OTHER_RUN, "x")
+            .with_held(true);
+        merge_queue::join(&profile.merge_queue_path(), other).unwrap();
+        f.wait_polls(2).await;
+        assert!(f.calls("MergeAttempt").is_empty());
+
+        assert!(pauses.merge_anyway("ship", 3));
+        assert!(!pauses.merge_anyway("ship", 3), "released once");
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        let left = merge_queue::read(&profile.merge_queue_path());
+        assert_eq!(
+            left.iter().map(|e| (e.number, e.held)).collect::<Vec<_>>(),
+            [(9, true)],
+            "#9 is still held"
+        );
+        f.shutdown().await;
+    });
 }
 
 #[test]

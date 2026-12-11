@@ -595,6 +595,9 @@ pub(super) struct PlanRunView {
     /// here is normal.
     #[serde(default, skip_serializing_if = "crate::plan::Priority::is_normal")]
     pub(super) priority: crate::plan::Priority,
+    /// The `P0` issue it was drafted from, which the boss took (#1879, Fix main first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) p0_issue: Option<crate::fix_main::hold::PlanIssue>,
 }
 
 impl PlanRunView {
@@ -611,6 +614,7 @@ impl PlanRunView {
             ended_ms: None,
             waits: wait_lines(waits, &paused, |_| None, |_| None),
             priority: crate::plan::Priority::default(),
+            p0_issue: None,
         }
     }
 

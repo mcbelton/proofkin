@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-HOLD",
+      "area": "fix main first",
+      "claim": "Issue #1879: while a real break's P0 issue is open in a repository, the boss merges no other pull request there: a ready pull request's card says \"held: main is failing (#N)\", and with the strict merge queue it keeps its place while the pull requests after it take their turns. A pull request whose Closes names the issue fixes main and merges through the hold, as does one its owner released with Merge anyway, and only that one. Once the issue closes, the boss's next look releases the hold and the held pull requests go on in their order. A flaky issue holds nothing, and with Fix main first off nothing is held. The Health card's data says \"main is failing (#N): plan P, K pull requests held\" or \"flaky: #N\".",
+      "tests": [
+        "fix_main::a_rerun_that_passes_holds_nothing",
+        "fix_main::a_real_break_holds_other_pull_requests_but_its_fix_until_the_issue_closes",
+        "pull_reviews::during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the_issue_closes",
+        "pull_reviews::a_pull_request_that_closes_mains_failing_issue_merges_through_the_hold",
+        "pull_reviews::merge_anyway_releases_one_held_pull_request",
+        "lib::fix_main::hold::a_real_break_holds_every_pull_request_but_one_that_closes_its_issue",
+        "lib::fix_main::hold::a_flaky_issue_holds_nothing_and_shows_while_its_plan_runs"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-REVERT",
+      "area": "fix main first",
+      "claim": "Issue #1879: when no fix of a real break merged within the profile's limit (2 hours by default), the boss proposes reverting the pull request its plan found broke main (the plan's `Broke main: #N` line, among the pull requests merged since the last pass, else the only one merged), comments so on the issue and asks the owner first, even with Fix main first on: nothing is reverted before they answer, and they are asked once. Approved, it drafts and starts one urgent plan that reverts that pull request, whose pull request closes the issue; the audit log keeps the proposal, the approval and the revert's plan.",
+      "tests": [
+        "fix_main::a_revert_asks_the_owner_first",
+        "lib::fix_main::revert::the_pull_request_to_revert_is_the_one_the_plan_found_among_those_merged"
+      ]
+    }
+  ]
+}

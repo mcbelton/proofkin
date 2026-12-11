@@ -1,0 +1,250 @@
+//! The merge hold of Fix main first (#1879): while a real `P0` issue is open in a repository the
+//! boss links, it merges no other pull request there ([`State::holds`]). A pull request whose
+//! Closes names one of those issues fixes main, and merges; one its owner released with Merge
+//! anyway merges too (kept with its plan run, see [`crate::plan::RunPauses::merge_anyway`]). The
+//! held ones keep their place in their merge queue, and go on in their order once the issue
+//! closes. A flaky issue holds nothing: the triage removed its `P0`. Nor does an urgent one, a
+//! person's that names no failed run on the default branch.
+//!
+//! What the Health card and a plan's card show of it comes from here too ([`health`],
+//! [`issue_of_plan`]).
+
+use serde::{Deserialize, Serialize};
+
+use super::{State, Verdict, key};
+use crate::plan::Plan;
+use crate::profile::Profile;
+
+/// What the card of a held pull request says, and its merge's reason: "held: main is failing
+/// (#7)".
+pub fn held_words(issue: u64) -> String {
+    format!("held: main is failing (#{issue})")
+}
+
+/// Whether issue reference `reference` (`owner/repo#N`) names issue `number` of `slug`.
+fn names(reference: &str, slug: &str, number: u64) -> bool {
+    reference
+        .rsplit_once('#')
+        .is_some_and(|(repo, n)| repo.eq_ignore_ascii_case(slug) && n.parse() == Ok(number))
+}
+
+impl State {
+    /// The open real issue of `slug` that holds the merge of a pull request whose Closes lines
+    /// name `closes` (`owner/repo#N`): the first, by number. None when main isn't really failing
+    /// there, or when the pull request closes one of its open real issues: it fixes main.
+    pub fn holds(&self, slug: &str, closes: &[String]) -> Option<u64> {
+        let real: Vec<u64> = self
+            .open_issues(slug)
+            .into_iter()
+            .filter(|(_, taken)| taken.verdict == Some(Verdict::Real))
+            .map(|(number, _)| number)
+            .collect();
+        let first = *real.first()?;
+        let fixes = real
+            .iter()
+            .any(|number| closes.iter().any(|r| names(r, slug, *number)));
+        (!fixes).then_some(first)
+    }
+}
+
+/// [`State::holds`] for `profile`'s boss: none while Fix main first is off. An unreadable
+/// `fix-main.json` holds nothing: the boss's looks, which read it too, say why.
+pub fn holding(profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
+    if profile.config.fix_main_first_off {
+        return None;
+    }
+    State::load(profile).ok()?.holds(slug, closes)
+}
+
+/// A line of the Health card about a repository's main (see [`health`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Health {
+    /// The repository (`owner/name`, in lower case) and its issue.
+    pub repo: String,
+    pub issue: u64,
+    pub url: String,
+    pub verdict: Verdict,
+    /// The plan that fixes it, if it started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    /// For a real break: how many pull requests it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<usize>,
+    /// "main is failing (#7): plan 41, 2 pull requests held", or "flaky: #8".
+    pub text: String,
+}
+
+/// What the Health card says of the mains of the repositories the boss took `P0` issues of: for
+/// each repository whose main is really failing, the issue that holds its merges, the plan that
+/// fixes it and how many pull requests `held(repo, issue)` counts; then each flaky issue whose
+/// plan hasn't started yet, or waits or runs (its run among `live`).
+pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize) -> Vec<Health> {
+    let mut lines = Vec::new();
+    for (repo, issues) in &state.repos {
+        let Some(issue) = state.holds(repo, &[]) else {
+            continue;
+        };
+        let taken = &issues.issues[&issue];
+        let joined = taken.joined.and_then(|other| issues.issues.get(&other));
+        let plan = taken
+            .plan
+            .as_ref()
+            .or_else(|| joined.and_then(|t| t.plan.as_ref()))
+            .map(|p| p.plan);
+        let count = held(repo, issue);
+        let planned = plan.map_or_else(|| "no plan yet".to_owned(), |p| format!("plan {p}"));
+        let pulls = if count == 1 {
+            "pull request"
+        } else {
+            "pull requests"
+        };
+        lines.push(Health {
+            repo: repo.clone(),
+            issue,
+            url: taken.url.clone(),
+            verdict: Verdict::Real,
+            plan,
+            held: Some(count),
+            text: format!("main is failing (#{issue}): {planned}, {count} {pulls} held"),
+        });
+    }
+    for (repo, issues) in &state.repos {
+        for (issue, taken) in &issues.issues {
+            let running = taken.plan.as_ref().is_none_or(|p| live.contains(&p.run));
+            if taken.verdict == Some(Verdict::Flaky) && running {
+                lines.push(Health {
+                    repo: repo.clone(),
+                    issue: *issue,
+                    url: taken.url.clone(),
+                    verdict: Verdict::Flaky,
+                    plan: taken.plan.as_ref().map(|p| p.plan),
+                    held: None,
+                    text: format!("flaky: #{issue}"),
+                });
+            }
+        }
+    }
+    lines
+}
+
+/// The `P0` issue a plan was drafted from, as the plan's card shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanIssue {
+    /// Its repository (`owner/name`) and number, and its page.
+    pub repo: String,
+    pub issue: u64,
+    pub url: String,
+    /// What the triage found, once it found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+}
+
+/// The `P0` issue the boss took that plan `plan` works on (see [`super::plan_issue`]), if it
+/// works on one.
+pub fn issue_of_plan(profile: &Profile, plan: &Plan) -> Option<PlanIssue> {
+    let tracker = crate::tracker::plans_repository(profile, plan)
+        .ok()
+        .flatten();
+    let (repo, number) = super::plan_issue(plan, tracker.as_deref())?;
+    let state = State::load(profile).ok()?;
+    let taken = state.repos.get(&key(&repo))?.issues.get(&number)?;
+    Some(PlanIssue {
+        repo,
+        issue: number,
+        url: taken.url.clone(),
+        verdict: taken.verdict,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fix_main::{Issues, PlanRef, Source, Taken};
+    use crate::plan::Priority;
+
+    fn taken(verdict: Verdict, open: bool, plan: Option<(u64, &str)>) -> Taken {
+        Taken {
+            title: "CI is failing on main".into(),
+            url: "https://github.com/acme/app/issues/7".into(),
+            taken_ms: 1,
+            source: Source::Workflow { run: 100 },
+            open,
+            labels: Vec::new(),
+            commented: true,
+            verdict: Some(verdict),
+            answer: None,
+            told: true,
+            labeled: false,
+            rerun: None,
+            facts: None,
+            joined: None,
+            plan: plan.map(|(plan, run)| PlanRef {
+                plan,
+                run: run.into(),
+                priority: Priority::Urgent,
+            }),
+            problem: None,
+            real_ms: None,
+            revert: None,
+            overdue_told: false,
+        }
+    }
+
+    fn state(issues: Vec<(u64, Taken)>) -> State {
+        let mut state = State::default();
+        state.repos.insert(
+            "acme/app".into(),
+            Issues {
+                issues: issues.into_iter().collect(),
+            },
+        );
+        state
+    }
+
+    /// A real break's first open issue holds every pull request of its repository but one whose
+    /// Closes names one of its open real issues; a closed one, or another repository's, holds
+    /// nothing.
+    #[test]
+    fn a_real_break_holds_every_pull_request_but_one_that_closes_its_issue() {
+        let mut joined = taken(Verdict::Real, true, None);
+        joined.joined = Some(7);
+        let now = state(vec![
+            (7, taken(Verdict::Real, true, Some((41, "run-41")))),
+            (8, joined),
+        ]);
+        assert_eq!(now.holds("acme/app", &[]), Some(7));
+        assert_eq!(now.holds("Acme/App", &["acme/lib#7".into()]), Some(7));
+        assert_eq!(now.holds("acme/app", &["Acme/App#7".into()]), None);
+        assert_eq!(now.holds("acme/app", &["acme/app#8".into()]), None);
+        assert_eq!(now.holds("acme/lib", &[]), None);
+        let closed = state(vec![(7, taken(Verdict::Real, false, None))]);
+        assert_eq!(closed.holds("acme/app", &[]), None);
+
+        let lines = health(&now, &[], |repo, issue| {
+            assert_eq!((repo, issue), ("acme/app", 7));
+            2
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0].text,
+            "main is failing (#7): plan 41, 2 pull requests held"
+        );
+    }
+
+    /// A flaky issue holds nothing, and the Health card says "flaky: #N" while its plan waits
+    /// or runs, not once it ended.
+    #[test]
+    fn a_flaky_issue_holds_nothing_and_shows_while_its_plan_runs() {
+        let now = state(vec![(
+            9,
+            taken(Verdict::Flaky, false, Some((42, "run-42"))),
+        )]);
+        assert_eq!(now.holds("acme/app", &[]), None);
+        let lines = health(&now, &["run-42".into()], |_, _| 0);
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["flaky: #9"]
+        );
+        assert!(health(&now, &[], |_, _| 0).is_empty());
+    }
+}

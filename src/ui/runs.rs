@@ -571,6 +571,7 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::PeerName(name) => {
                     Some(("peer_name_text", name.describe()))
                 }
+                crate::audit::AuditRecord::FixMain(fix) => Some(("fix_main_text", fix.describe())),
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

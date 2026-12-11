@@ -344,14 +344,19 @@ struct Issue {
     subs: Vec<Issue>,
     /// Closed and all sub-issues.
     summary: (u64, u64),
+    /// Its labels' names (the sub-issues of an issue are read without them).
+    labels: Vec<String>,
 }
 
 /// What a plan draft reads from GitHub about its issue.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IssueForDraft {
     pub text: String,
     /// The parent, relative to the issue's repository.
     pub parent: Option<NamedIssue>,
+    /// Its labels' names: its priority label gives the plan's priority, its severity label
+    /// goes to the drafter as context (#1879).
+    pub labels: Vec<String>,
 }
 
 /// An issue's number and URL.
@@ -1104,6 +1109,7 @@ mod tests {
             status: None,
             subs: Vec::new(),
             summary: (0, 0),
+            labels: Vec::new(),
         };
         // A detailed spec of several thousand characters comes whole.
         let spec = "x".repeat(15_000);
@@ -1137,6 +1143,7 @@ mod tests {
             status: None,
             subs: Vec::new(),
             summary: (0, 0),
+            labels: Vec::new(),
         };
         assert_eq!(
             issue_title(&issue_text("acme/app", &issue)),

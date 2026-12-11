@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-UI",
+      "area": "fix main first",
+      "claim": "Issue #1879: the web UI shows Fix main first. The Health card says \"main is failing (#N): plan P, K pull requests held\" for each repository whose main is failing and \"flaky: #N\" for each flaky issue, each with a link to its issue. A held pull request's card says \"held: main is failing (#N)\" and offers its owner Merge anyway…, which asks first and releases only that pull request. A plan drafted from a P0 issue links that issue on its card. Settings › GitHub and the tracker has Fix main first, on by default, which turns off and on through its own API.",
+      "tests": [
+        "ui::the_health_card_says_which_main_is_failing_and_which_issue_is_flaky",
+        "ui::a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway",
+        "ui::a_plan_drafted_from_a_p0_issue_links_it_on_its_card",
+        "ui::the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on"
+      ]
+    }
+  ]
+}

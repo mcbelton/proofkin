@@ -1,0 +1,1219 @@
+//! Fix main first (#1879): the boss takes the open issues labeled `P0` of the repositories it
+//! links as urgent work, tells a flaky test from a real break, and drafts and starts the plan
+//! that fixes it. The workflows open those issues when main fails (#1877: "CI is failing on
+//! main", "Windows CI is failing on main", "UX check is failing on main"), comment on them when
+//! it fails again, and close them once main passes.
+//!
+//! - **Intake.** About a minute after the boss starts ([`FIRST_LOOK`]) and every [`TICK`] (every
+//!   [`SOON`] while a re-run's result or the owner's answer to a revert is awaited), it looks for
+//!   the open issues labeled `P0` of each repository it links ([`look`]). It takes each once,
+//!   across a restart too: the profile's `fix-main.json` keeps what it took ([`State`]). It
+//!   comments on the issue that it took it and what it will do, and the feed and the audit log
+//!   say so. It takes a person's issue only when its author can push to the repository.
+//! - **Triage.** An issue a workflow opened about a failed run (its author is a bot and its text
+//!   names the run) is triaged, and so is a person's issue that names a run of the repository
+//!   that failed on its default branch: a newer run of that workflow on the same branch that
+//!   passed answers it; else the boss re-runs the run's failed jobs once
+//!   (`gh run rerun RUN --failed`) and waits for the result. Passed, the issue is **flaky**: the
+//!   boss says so on it with the run, labels it `flaky`, removes `P0`, and drafts a plan at
+//!   priority high that makes each failing test deterministic, finding why it fails without a
+//!   change, never raising a timeout or adding a retry. Failed again, it is a **real** break:
+//!   the boss drafts an urgent plan that names the failing tests, the failing commit, the last
+//!   commit main passed on and the pull requests merged between; its first step finds the merge
+//!   that broke main by testing the merges in that range, then it fixes the break forward. A
+//!   person's issue that names no failed run on the default branch skips the triage: it is
+//!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
+//!   or the boss is blocked.
+//! - **One plan per break.** Each plan works on its issue (`issue=` on the step that fixes it),
+//!   so its card links the issue and its pull request closes it. A new failure of a workflow
+//!   comments on its open issue, which is taken once; the plan's steps read the issue's comments
+//!   first. A real issue of a repository whose break another plan already fixes starts no plan:
+//!   the boss notes it on that plan's issue, and gives it a plan of its own only once that plan
+//!   has ended while the issue is still open.
+//! - **Priority from labels.** A plan drafted for an issue takes its priority from the issue's
+//!   priority label (see [`crate::plan_draft`]). In the same looks, the boss reads the priority
+//!   labels of the issues whose plans wait or run: when one changes, its plan's priority does,
+//!   and the feed says so. The triage's own priorities stand: a flaky issue's plan stays high,
+//!   though the boss removed its `P0` label.
+//! - **Merge hold.** While a real issue is open in a repository, the boss merges no other pull
+//!   request there: only one whose Closes names the issue, or one its owner released with
+//!   Merge anyway. The held ones keep their place in the merge queue, and go on in their order
+//!   once the issue closes (see [`hold`]). A flaky issue holds nothing, nor does an urgent one.
+//! - **Revert.** If no fix merged within the profile's limit (2 hours by default), the boss
+//!   proposes reverting the pull request the plan found broke main, and asks its owner first,
+//!   always (see [`revert`]).
+//!
+//! The profile setting Fix main first (on by default, `proofkin plans fix-main-first on|off`,
+//! `PUT /api/plans/fix-main-first`) lets the boss act on its own for the triage and the plan;
+//! off, it takes no issue and does none of it.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::audit::{AuditLog, FixMainEvent, FixMainRecord};
+use crate::plan::{NamedIssue, Plan, Priority, Track};
+use crate::profile::Profile;
+
+mod github;
+pub mod hold;
+pub mod revert;
+
+use github::{Github, OpenIssue, Run};
+
+/// The label of the issues the boss takes.
+pub const P0: &str = "P0";
+/// The label of an issue the triage found flaky.
+pub const FLAKY: &str = "flaky";
+/// How long after the boss starts it first looks: its peers connect again meanwhile.
+pub const FIRST_LOOK: Duration = Duration::from_secs(60);
+/// How often it looks.
+pub const TICK: Duration = Duration::from_secs(5 * 60);
+/// How often it looks while a re-run's result, or the owner's answer to a revert, is awaited.
+pub const SOON: Duration = Duration::from_secs(60);
+/// How long a plan that couldn't be drafted or started waits before the boss tries again.
+const RETRY_MS: u64 = 30 * 60 * 1000;
+/// Who drafts and starts the plans, as the activity and the audit say.
+pub const BY: &str = "the boss (Fix main first)";
+/// How the plans it starts say they came.
+pub const VIA: &str = "Fix main first";
+/// The most failing tests and merged pull requests a plan's goal names, and the most characters
+/// of failing tests, which keeps the goal within [`crate::plan_draft::MAX_GOAL`].
+const MAX_TESTS: usize = 20;
+const MAX_PULLS: usize = 30;
+const MAX_TESTS_CHARS: usize = 1_500;
+
+/// A plan that waits or runs on the boss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePlan {
+    /// Its id on this agent, and its run's.
+    pub plan: u64,
+    pub run: String,
+    pub priority: Priority,
+    /// The issue it works on, as `(owner/name, number)` (see [`plan_issue`]).
+    pub issue: Option<(String, u64)>,
+}
+
+/// What Fix main first needs of the boss that runs it.
+#[async_trait]
+pub trait Boss: Send + Sync {
+    /// The plan `ask` asks for, which the profile's model drafts (see [`crate::plan_draft`]);
+    /// refused when it doesn't check out.
+    async fn draft(&self, ask: crate::plan_draft::Ask) -> Result<String>;
+    /// Starts plan `text`: its id and its run's.
+    async fn start(&self, text: String) -> Result<(u64, String)>;
+    /// The plans that wait or run.
+    fn plans(&self) -> Vec<LivePlan>;
+    /// Sets plan `plan`'s priority to `to` for `by`, which the audit log keeps: what it was,
+    /// or none when it was that already or the plan doesn't run.
+    fn set_priority(&self, plan: u64, to: Priority, by: &str) -> Option<Priority>;
+    /// Says `text` in the feed, at `level` (`info` or `warn`).
+    fn tell(&self, level: &str, text: &str);
+    /// A record was added to the audit log.
+    fn audited(&self) {}
+    /// What the steps of plan `plan` that ended said, in their order (see [`revert`]).
+    fn results(&self, plan: u64) -> Vec<String>;
+    /// Asks the owner to approve `text`, titled `title`, as request `key`, unless that request
+    /// was asked already: their answer once they gave it (true: approved), none while it waits.
+    /// The boss never acts on a revert without it.
+    fn approval(&self, key: &str, title: &str, text: &str) -> Option<bool>;
+}
+
+/// Where a `P0` issue came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Source {
+    /// A workflow opened it about its failed run `run`.
+    Workflow { run: u64 },
+    /// A person who can push to the repository opened it. `run`: the run of the repository that
+    /// failed on its default branch that its text names, which the triage answers as a
+    /// workflow's; none when it names no such run.
+    Person {
+        login: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<u64>,
+    },
+}
+
+/// What the triage found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Main is broken: the run on the default branch that a workflow's issue, or a person's,
+    /// names failed, and the triage found it no flake. Its merges are held while it is open.
+    Real,
+    /// The tests failed without a change.
+    Flaky,
+    /// A person's issue that names no failed run on the default branch: urgent work without a
+    /// triage, which holds no merge, since `P0` also means a release or the boss is blocked.
+    Urgent,
+}
+
+/// What a plan for a broken main names (all checked as they come from GitHub: test ids, commit
+/// hashes and numbers only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Break {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    /// The run that failed, and the commit it failed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The last commit the workflow passed on before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<String>,
+    /// The pull requests merged between, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<u64>,
+}
+
+/// The plan the boss started for an issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRef {
+    pub plan: u64,
+    pub run: String,
+    pub priority: Priority,
+}
+
+/// What the boss couldn't do for an issue, and when: it tries again [`RETRY_MS`] later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    pub text: String,
+    pub at_ms: u64,
+}
+
+/// A `P0` issue the boss took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub title: String,
+    pub url: String,
+    pub taken_ms: u64,
+    pub source: Source,
+    /// Open and labeled `P0` at the last look.
+    #[serde(default)]
+    pub open: bool,
+    /// Its labels at the last look, and as the boss changed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// The comment that the boss took it is posted.
+    #[serde(default)]
+    pub commented: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    /// What answered the triage, in words, with its run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The verdict is commented on the issue and said in the feed.
+    #[serde(default)]
+    pub told: bool,
+    /// A flaky issue is labeled `flaky`, without `P0`.
+    #[serde(default)]
+    pub labeled: bool,
+    /// The attempt of its run whose failed jobs the boss re-ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Break>,
+    /// The issue whose plan takes this failure into account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
+    /// When it was found a real break (Unix milliseconds): the revert limit counts from then
+    /// (see [`revert`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_ms: Option<u64>,
+    /// The revert the boss proposed once no fix merged within the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<revert::Revert>,
+    /// The feed heard that no fix merged within the limit while the plan hadn't found the pull
+    /// request that broke main.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overdue_told: bool,
+}
+
+/// The `P0` issues the boss took in a repository, by number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issues {
+    #[serde(default)]
+    pub issues: BTreeMap<u64, Taken>,
+}
+
+/// The priority label a waiting or running plan's issue had at the last look.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Labeled {
+    pub repo: String,
+    pub issue: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+}
+
+/// What Fix main first keeps in the profile (`fix-main.json`): the `P0` issues it took, by
+/// repository (`owner/name`, in lower case), and the priority label of each waiting or running
+/// plan's issue, by the plan's run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, Issues>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labeled: BTreeMap<String, Labeled>,
+}
+
+impl State {
+    pub fn path(profile: &Profile) -> PathBuf {
+        profile.dir.join("fix-main.json")
+    }
+
+    pub fn load(profile: &Profile) -> Result<Self> {
+        let path = Self::path(profile);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn save(&self, profile: &Profile) -> Result<()> {
+        crate::store::write_atomic(&Self::path(profile), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// The open `P0` issues of `repo` the boss took, by number.
+    pub fn open_issues(&self, repo: &str) -> Vec<(u64, &Taken)> {
+        self.repos
+            .get(&key(repo))
+            .into_iter()
+            .flat_map(|issues| issues.issues.iter())
+            .filter(|(_, taken)| taken.open)
+            .map(|(number, taken)| (*number, taken))
+            .collect()
+    }
+
+    /// The open `P0` issue of `repo` that says main is really failing, if any: the first.
+    pub fn failing(&self, repo: &str) -> Option<u64> {
+        self.open_issues(repo)
+            .into_iter()
+            .find(|(_, taken)| taken.verdict == Some(Verdict::Real))
+            .map(|(number, _)| number)
+    }
+}
+
+/// How a repository is keyed.
+fn key(repo: &str) -> String {
+    repo.to_ascii_lowercase()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn has_label(labels: &[String], name: &str) -> bool {
+    labels.iter().any(|l| l.trim().eq_ignore_ascii_case(name))
+}
+
+/// The issue plan `plan` works on, as `(owner/name, number)`: the issue it tracks the run on
+/// (`track: #N`), else the first its steps name (`issue=`); a bare number is of `default_repo`
+/// (the plans' tracker repository, see [`crate::tracker::plans_repository`]).
+pub fn plan_issue(plan: &Plan, default_repo: Option<&str>) -> Option<(String, u64)> {
+    let issue = match &plan.track {
+        Some(Track::Issue(issue)) => Some(issue),
+        _ => plan.steps.iter().find_map(|step| step.issue.as_ref()),
+    }?;
+    let repo = issue.repo().or(default_repo)?;
+    Some((repo.to_owned(), issue.number()))
+}
+
+/// The workflow run an issue's text names (`…/actions/runs/123…`): the first.
+fn run_named(body: &str) -> Option<u64> {
+    let (_, rest) = body.split_once("/actions/runs/")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// The run of `repo` an issue's text names (`…/owner/name/actions/runs/123…`): the first.
+fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
+    let body = body.to_ascii_lowercase();
+    let at = body.find(&format!("/{}/actions/runs/", key(repo)))?;
+    run_named(&body[at..])
+}
+
+/// The failing tests an issue's text lists (`` - `id` `` lines, as #1877's workflows write
+/// them), those that are test ids only.
+fn failing_tests(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| {
+            let id = line.trim().strip_prefix("- `")?.strip_suffix('`')?;
+            let plain = !id.is_empty()
+                && id.len() <= 200
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-'));
+            plain.then(|| id.to_owned())
+        })
+        .take(MAX_TESTS)
+        .collect()
+}
+
+/// A commit hash as GitHub gives it, if it is one.
+fn commit(sha: &str) -> Option<String> {
+    (sha.len() >= 7 && sha.len() <= 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| sha.to_ascii_lowercase())
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// The repositories the boss links, each once, with its default branch: `(owner/name, branch)`.
+fn linked(profile: &Profile) -> Result<Vec<(String, String)>> {
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    let mut linked: Vec<(String, String)> = Vec::new();
+    for repo in repos.repos {
+        if !linked
+            .iter()
+            .any(|(s, _)| s.eq_ignore_ascii_case(&repo.slug))
+        {
+            linked.push((repo.slug, repo.branch));
+        }
+    }
+    Ok(linked)
+}
+
+/// What a look did: whether to look again [`SOON`], and what it couldn't do.
+#[derive(Debug, Default)]
+pub struct Looked {
+    pub soon: bool,
+    pub problems: Vec<String>,
+}
+
+/// One look (see the module's docs): the open `P0` issues of the repositories `profile` links
+/// when Fix main first is on, each taken once, triaged and given its plan as far as it can go
+/// now; then the priority labels of the issues of the plans that wait or run.
+pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
+    let state = State::load(profile)?;
+    let repos = if profile.config.fix_main_first_off {
+        Vec::new()
+    } else {
+        linked(profile)?
+    };
+    let live = boss.plans();
+    let mut looked = Looked::default();
+    if repos.is_empty() && !live.iter().any(|p| p.issue.is_some()) {
+        let mut state = state;
+        if !state.labeled.is_empty() {
+            state.labeled.clear();
+            state.save(profile)?;
+        }
+        return Ok(looked);
+    }
+    let gh = Github::new(profile.github()?);
+    let mut intake = Intake {
+        profile,
+        gh: &gh,
+        boss,
+        state,
+        live,
+    };
+    for (repo, branch) in &repos {
+        if let Err(e) = intake.repo(repo, branch, &mut looked.problems).await {
+            looked.problems.push(format!("{repo}: {e:#}"));
+        }
+    }
+    if let Err(e) = intake.relabel(&mut looked.problems).await {
+        looked.problems.push(format!("{e:#}"));
+    }
+    intake.save()?;
+    looked.soon = intake.state.repos.values().any(|issues| {
+        issues.issues.values().any(|t| {
+            let rerun = t.verdict.is_none() && t.rerun.is_some();
+            // A revert waits for the owner's answer, or for its plan to start.
+            let revert = t
+                .revert
+                .as_ref()
+                .is_some_and(|r| r.approved != Some(false) && r.plan.is_none());
+            t.open && (rerun || revert)
+        })
+    });
+    Ok(looked)
+}
+
+struct Intake<'a> {
+    profile: &'a Profile,
+    gh: &'a Github,
+    boss: &'a dyn Boss,
+    state: State,
+    live: Vec<LivePlan>,
+}
+
+impl Intake<'_> {
+    fn save(&self) -> Result<()> {
+        self.state.save(self.profile)
+    }
+
+    fn taken(&self, repo: &str, number: u64) -> Option<Taken> {
+        self.state
+            .repos
+            .get(&key(repo))?
+            .issues
+            .get(&number)
+            .cloned()
+    }
+
+    /// Changes taken issue `number` of `repo` and saves it.
+    fn change(&mut self, repo: &str, number: u64, change: impl FnOnce(&mut Taken)) -> Result<()> {
+        if let Some(taken) = self
+            .state
+            .repos
+            .get_mut(&key(repo))
+            .and_then(|issues| issues.issues.get_mut(&number))
+        {
+            change(taken);
+        }
+        self.save()
+    }
+
+    fn audit(&self, event: FixMainEvent, repo: &str, number: u64, plan: Option<&PlanRef>) {
+        self.audit_pull(event, repo, number, plan, None);
+    }
+
+    /// [`Intake::audit`], naming pull request `pull` of `repo` too.
+    fn audit_pull(
+        &self,
+        event: FixMainEvent,
+        repo: &str,
+        number: u64,
+        plan: Option<&PlanRef>,
+        pull: Option<u64>,
+    ) {
+        AuditLog::new(self.profile.audit_path()).record_fix_main(FixMainRecord {
+            ts_ms: 0,
+            fix_main: event,
+            repo: repo.to_owned(),
+            issue: number,
+            plan: plan.map(|p| p.plan),
+            priority: plan.map(|p| p.priority),
+            pull,
+        });
+        self.boss.audited();
+    }
+
+    fn live(&self, run: &str) -> bool {
+        self.live.iter().any(|plan| plan.run == run)
+    }
+
+    /// The open `P0` issues of `repo`, whose default branch is `branch`: the new ones taken, each
+    /// taken one as far as it can go.
+    async fn repo(&mut self, repo: &str, branch: &str, problems: &mut Vec<String>) -> Result<()> {
+        let open = self.gh.open_p0(repo).await?;
+        let issues = &mut self.state.repos.entry(key(repo)).or_default().issues;
+        for (number, taken) in issues.iter_mut() {
+            match open.iter().find(|issue| issue.number == *number) {
+                Some(issue) => {
+                    taken.open = true;
+                    taken.labels.clone_from(&issue.labels);
+                }
+                None => taken.open = false,
+            }
+        }
+        let new: Vec<OpenIssue> = open
+            .into_iter()
+            .filter(|issue| !issues.contains_key(&issue.number))
+            .collect();
+        self.save()?;
+        for issue in &new {
+            self.take(repo, branch, issue).await?;
+        }
+        let numbers: Vec<u64> = self
+            .state
+            .repos
+            .get(&key(repo))
+            .map(|issues| issues.issues.keys().copied().collect())
+            .unwrap_or_default();
+        for number in numbers {
+            if let Err(e) = self.advance(repo, number).await {
+                problems.push(format!("{repo}#{number}: {e:#}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes `issue` of `repo`, once: kept before anything else, then commented on, said in
+    /// the feed and kept in the audit log. A person's issue is taken only when its author can
+    /// push to `repo` (else it is left alone, and looked at again next time); it is triaged when
+    /// it names a run of `repo` that failed on `branch`, the default branch, else it is urgent.
+    async fn take(&mut self, repo: &str, branch: &str, issue: &OpenIssue) -> Result<()> {
+        let source = match run_named(&issue.body) {
+            Some(run) if issue.bot => Source::Workflow { run },
+            _ => {
+                if !self.gh.can_push(repo, &issue.author).await? {
+                    return Ok(());
+                }
+                Source::Person {
+                    login: issue.author.clone(),
+                    run: self.failed_run(repo, branch, &issue.body).await?,
+                }
+            }
+        };
+        let urgent = matches!(source, Source::Person { run: None, .. });
+        let taken = Taken {
+            title: issue.title.clone(),
+            url: issue.url.clone(),
+            taken_ms: now_ms(),
+            source,
+            open: true,
+            labels: issue.labels.clone(),
+            commented: false,
+            verdict: urgent.then_some(Verdict::Urgent),
+            answer: urgent
+                .then(|| "a person opened it, labeled P0, naming no failed run on main".to_owned()),
+            told: urgent,
+            labeled: false,
+            rerun: None,
+            facts: Some(Break {
+                tests: failing_tests(&issue.body),
+                ..Break::default()
+            }),
+            joined: None,
+            plan: None,
+            problem: None,
+            real_ms: None,
+            revert: None,
+            overdue_told: false,
+        };
+        let will = will_do(&taken);
+        self.state
+            .repos
+            .entry(key(repo))
+            .or_default()
+            .issues
+            .insert(issue.number, taken);
+        self.save()?;
+        self.boss.tell(
+            "info",
+            &format!(
+                "Fix main first: took P0 issue {repo}#{} ({}): {will}",
+                issue.number,
+                crate::runs::one_line(&issue.title)
+            ),
+        );
+        self.audit(FixMainEvent::Taken, repo, issue.number, None);
+        self.comment_taken(repo, issue.number).await
+    }
+
+    /// Comments on issue `number` that the boss took it and what it will do.
+    async fn comment_taken(&mut self, repo: &str, number: u64) -> Result<()> {
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        let body = format!(
+            "Proofkin's boss took this issue (Fix main first): {}",
+            will_do(&taken)
+        );
+        self.gh.comment(repo, number, &body).await?;
+        self.change(repo, number, |t| t.commented = true)
+    }
+
+    /// The run of `repo` that a person's issue text `body` names, if it failed on `branch`, the
+    /// default branch: the break the issue shows. None when it names none, or one GitHub
+    /// doesn't have or that didn't fail there.
+    async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<u64>> {
+        let Some(id) = run_of_repo_named(body, repo) else {
+            return Ok(None);
+        };
+        let run = self.gh.run_if_any(repo, id).await?;
+        Ok(run
+            .filter(|run| run.branch == branch && run.failed())
+            .map(|run| run.id))
+    }
+
+    /// Takes taken issue `number` of `repo` as far as it can go now: its triage, its verdict
+    /// told, and its plan drafted and started.
+    async fn advance(&mut self, repo: &str, number: u64) -> Result<()> {
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        if !taken.commented {
+            self.comment_taken(repo, number).await?;
+        }
+        if taken.plan.is_some() {
+            // No fix merged within the limit: the boss proposes a revert, once its owner
+            // approves it.
+            if taken.open && taken.verdict == Some(Verdict::Real) {
+                return self.revert(repo, number).await;
+            }
+            return Ok(());
+        }
+        if taken.verdict.is_none() {
+            if !taken.open {
+                // Closed, or no longer P0, before its triage ended: nothing is left to do.
+                return Ok(());
+            }
+            self.triage(repo, number).await?;
+        }
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        let Some(verdict) = taken.verdict else {
+            return Ok(());
+        };
+        if !taken.told {
+            self.tell_verdict(repo, number, verdict).await?;
+        }
+        match verdict {
+            Verdict::Flaky => {
+                if !taken.labeled {
+                    self.label_flaky(repo, number).await?;
+                }
+                self.plan(repo, number).await
+            }
+            Verdict::Real | Verdict::Urgent if !taken.open => Ok(()),
+            // Urgent work, not a break of main: a plan of its own.
+            Verdict::Urgent => self.plan(repo, number).await,
+            Verdict::Real => {
+                if self.join(repo, number, &taken).await? {
+                    return Ok(());
+                }
+                self.plan(repo, number).await
+            }
+        }
+    }
+
+    /// Triages issue `number`, a workflow's or a person's about a run that failed on the
+    /// default branch: a newer run of its workflow that passed answers it; else its run's failed
+    /// jobs are re-run once, and the re-run answers it once it ends.
+    async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        let (Source::Workflow { run: id } | Source::Person { run: Some(id), .. }) = taken.source
+        else {
+            return Ok(());
+        };
+        let run = self.gh.run(repo, id).await?;
+        let found = match taken.rerun {
+            None => {
+                let runs = self.gh.runs_like(repo, &run).await?;
+                if let Some(newer) = runs.iter().find(|r| r.id > run.id && r.passed()) {
+                    Some((
+                        Verdict::Flaky,
+                        format!(
+                            "a newer run of the {} workflow on {}, [run {}]({}), passed",
+                            run.workflow, run.branch, newer.id, newer.url
+                        ),
+                    ))
+                } else if !run.completed() {
+                    None
+                } else {
+                    match self.gh.rerun_failed(repo, id).await {
+                        Ok(()) => {
+                            self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
+                            self.boss.tell(
+                                "info",
+                                &format!(
+                                    "Fix main first: re-running the failed jobs of run {id} of \
+                                     {repo} once, to tell a flaky test from a real break \
+                                     ({repo}#{number}): {}",
+                                    run.url
+                                ),
+                            );
+                            None
+                        }
+                        Err(e) => Some((
+                            Verdict::Real,
+                            format!(
+                                "GitHub didn't re-run the failed jobs of [run {id}]({}) ({}), \
+                                 so the boss takes it as a real break",
+                                run.url,
+                                crate::runs::one_line(&format!("{e:#}"))
+                            ),
+                        )),
+                    }
+                }
+            }
+            Some(attempt) if run.attempt > attempt && run.completed() => {
+                let how = if run.passed() {
+                    "passed"
+                } else {
+                    "failed again"
+                };
+                let verdict = if run.passed() {
+                    Verdict::Flaky
+                } else {
+                    Verdict::Real
+                };
+                Some((
+                    verdict,
+                    format!(
+                        "the re-run of the failed jobs of [run {id}]({}) {how} (attempt {})",
+                        run.url, run.attempt
+                    ),
+                ))
+            }
+            Some(_) => None,
+        };
+        let Some((verdict, answer)) = found else {
+            return Ok(());
+        };
+        let mut facts = taken.facts.clone().unwrap_or_default();
+        facts.run = Some(run.id);
+        facts.run_url = Some(run.url.clone());
+        facts.commit = commit(&run.head_sha);
+        if verdict == Verdict::Real {
+            self.read_break(repo, &run, &mut facts).await;
+        }
+        self.change(repo, number, |t| {
+            t.verdict = Some(verdict);
+            t.answer = Some(answer);
+            t.facts = Some(facts);
+            if verdict == Verdict::Real {
+                t.real_ms = Some(now_ms());
+            }
+        })
+    }
+
+    /// The last commit `run`'s workflow passed on before it, and the pull requests merged
+    /// between, into `facts`; what couldn't be read is said in the feed.
+    async fn read_break(&mut self, repo: &str, run: &Run, facts: &mut Break) {
+        let runs = match self.gh.runs_like(repo, run).await {
+            Ok(runs) => runs,
+            Err(e) => {
+                self.boss.tell(
+                    "warn",
+                    &format!(
+                        "Fix main first: couldn't read the runs of {repo}'s {}: {e:#}",
+                        run.workflow
+                    ),
+                );
+                return;
+            }
+        };
+        let Some(passed) = runs
+            .iter()
+            .find(|r| r.id < run.id && r.passed())
+            .and_then(|r| commit(&r.head_sha))
+        else {
+            return;
+        };
+        if let Some(failed) = &facts.commit {
+            match self.gh.merged_between(repo, &passed, failed).await {
+                Ok(pulls) => facts.pulls = pulls.into_iter().take(MAX_PULLS).collect(),
+                Err(e) => self.boss.tell(
+                    "warn",
+                    &format!(
+                        "Fix main first: couldn't read the pull requests merged into {repo} \
+                         between {} and {}: {e:#}",
+                        short(&passed),
+                        short(failed)
+                    ),
+                ),
+            }
+        }
+        facts.passed = Some(passed);
+    }
+
+    /// Says what the triage of issue `number` found: on the issue, in the feed and in the
+    /// audit log.
+    async fn tell_verdict(&mut self, repo: &str, number: u64, verdict: Verdict) -> Result<()> {
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        let answer = taken.answer.clone().unwrap_or_default();
+        let (body, said, event) = match verdict {
+            Verdict::Flaky => (
+                format!(
+                    "**Flaky**: {answer}, with no change, so main isn't broken. The boss labels \
+                     this issue `{FLAKY}`, removes `{P0}`, and drafts a plan at priority high \
+                     that makes each failing test deterministic."
+                ),
+                format!("Fix main first: {repo}#{number} is flaky: {answer}"),
+                FixMainEvent::Flaky,
+            ),
+            Verdict::Real => (
+                format!(
+                    "**Real**: {answer}. Main is broken. The boss drafts an urgent plan: its first \
+                     step finds which merge broke main{}, then it fixes the break forward.",
+                    taken.facts.as_ref().map(range_words).unwrap_or_default()
+                ),
+                format!("Fix main first: {repo}#{number} is a real break of main: {answer}"),
+                FixMainEvent::Real,
+            ),
+            // Said as it was taken (see [`will_do`]).
+            Verdict::Urgent => return self.change(repo, number, |t| t.told = true),
+        };
+        self.gh.comment(repo, number, &body).await?;
+        self.change(repo, number, |t| t.told = true)?;
+        self.boss.tell("info", &said);
+        self.audit(event, repo, number, None);
+        Ok(())
+    }
+
+    /// Labels flaky issue `number` `flaky` and removes its `P0` (gone already is as good).
+    async fn label_flaky(&mut self, repo: &str, number: u64) -> Result<()> {
+        self.gh.add_label(repo, number, FLAKY).await?;
+        if let Err(e) = self.gh.remove_label(repo, number, P0).await
+            && !format!("{e:#}").contains("Label does not exist")
+        {
+            return Err(e);
+        }
+        self.change(repo, number, |t| {
+            t.labeled = true;
+            t.open = false;
+            t.labels.retain(|l| !l.eq_ignore_ascii_case(P0));
+            if !has_label(&t.labels, FLAKY) {
+                t.labels.push(FLAKY.to_owned());
+            }
+        })
+    }
+
+    /// Whether real issue `number` waits for the plan of another real issue of `repo`, which
+    /// fixes main's break and takes this failure into account (one plan per break): said on
+    /// both issues once. False once that plan has ended: this issue gets a plan of its own.
+    async fn join(&mut self, repo: &str, number: u64, taken: &Taken) -> Result<bool> {
+        let fixing = self.state.repos.get(&key(repo)).and_then(|issues| {
+            issues.issues.iter().find_map(|(other, t)| {
+                let plan = t.plan.as_ref()?;
+                (*other != number && t.verdict == Some(Verdict::Real) && self.live(&plan.run))
+                    .then_some((*other, plan.plan))
+            })
+        });
+        let Some((other, plan)) = fixing else {
+            if taken.joined.is_some() {
+                self.change(repo, number, |t| t.joined = None)?;
+            }
+            return Ok(false);
+        };
+        if taken.joined == Some(other) {
+            return Ok(true);
+        }
+        let run = match &taken.source {
+            Source::Workflow { run } | Source::Person { run: Some(run), .. } => {
+                format!(", run {run}")
+            }
+            Source::Person { run: None, .. } => String::new(),
+        };
+        self.gh
+            .comment(
+                repo,
+                other,
+                &format!(
+                    "Main failed again: #{number}{run}. The plan for this issue (plan {plan}) \
+                     takes it into account: read #{number} too."
+                ),
+            )
+            .await?;
+        self.gh
+            .comment(
+                repo,
+                number,
+                &format!(
+                    "Main is already failing (#{other}): the boss's plan {plan} fixes that break \
+                     and takes this failure into account, so it starts no other plan. This issue \
+                     gets a plan of its own only if it is still open once that plan ends."
+                ),
+            )
+            .await?;
+        self.change(repo, number, |t| t.joined = Some(other))?;
+        self.boss.tell(
+            "info",
+            &format!(
+                "Fix main first: {repo}#{number} starts no other plan: plan {plan}, for \
+                 {repo}#{other}, fixes main's break and takes it into account"
+            ),
+        );
+        self.audit(FixMainEvent::Joined, repo, number, None);
+        Ok(true)
+    }
+
+    /// Drafts and starts the plan of issue `number`, at its verdict's priority; a draft or
+    /// start that fails is said once, and tried again [`RETRY_MS`] later.
+    async fn plan(&mut self, repo: &str, number: u64) -> Result<()> {
+        let Some(taken) = self.taken(repo, number) else {
+            return Ok(());
+        };
+        if taken
+            .problem
+            .as_ref()
+            .is_some_and(|p| now_ms().saturating_sub(p.at_ms) < RETRY_MS)
+        {
+            return Ok(());
+        }
+        let Some((goal, priority)) = goal(repo, number, &taken) else {
+            return Ok(());
+        };
+        let ask = crate::plan_draft::Ask {
+            goal: Some(goal),
+            issue: Some(crate::plan_draft::Subject::Issue(NamedIssue::Qualified {
+                repo: repo.to_owned(),
+                number,
+            })),
+            ..crate::plan_draft::Ask::default()
+        };
+        let text = match self.boss.draft(ask).await {
+            Ok(text) => crate::plan::with_priority(&text, priority),
+            Err(e) => return self.failed(repo, number, "draft its plan", &e),
+        };
+        let (plan, run) = match self.boss.start(text).await {
+            Ok(started) => started,
+            Err(e) => return self.failed(repo, number, "start its plan", &e),
+        };
+        let started = PlanRef {
+            plan,
+            run: run.clone(),
+            priority,
+        };
+        let label = Priority::of_labels(&taken.labels).map(|(_, p)| p);
+        self.state.labeled.insert(
+            run.clone(),
+            Labeled {
+                repo: repo.to_owned(),
+                issue: number,
+                priority: label,
+            },
+        );
+        self.live.push(LivePlan {
+            plan,
+            run: run.clone(),
+            priority,
+            issue: Some((repo.to_owned(), number)),
+        });
+        self.change(repo, number, |t| {
+            t.plan = Some(started.clone());
+            t.problem = None;
+        })?;
+        self.boss.tell(
+            "info",
+            &format!(
+                "Fix main first: started plan {plan} at priority {priority} for {repo}#{number}"
+            ),
+        );
+        self.audit(FixMainEvent::Planned, repo, number, Some(&started));
+        self.gh
+            .comment(
+                repo,
+                number,
+                &format!(
+                    "The boss started plan {plan} (run {run}) at priority {priority} for this \
+                     issue: its pull request closes it."
+                ),
+            )
+            .await
+    }
+
+    /// Keeps why the boss couldn't `what` for issue `number`, and says it in the feed unless it
+    /// said the same last time; it tries again [`RETRY_MS`] later.
+    fn failed(&mut self, repo: &str, number: u64, what: &str, e: &anyhow::Error) -> Result<()> {
+        let text = format!(
+            "couldn't {what}: {}",
+            crate::runs::one_line(&format!("{e:#}"))
+        );
+        let again = self
+            .taken(repo, number)
+            .and_then(|t| t.problem)
+            .is_some_and(|p| p.text == text);
+        if !again {
+            self.boss.tell(
+                "warn",
+                &format!(
+                    "Fix main first: {repo}#{number}: {text}. The boss tries again in {} minutes.",
+                    RETRY_MS / 60_000
+                ),
+            );
+        }
+        let at_ms = now_ms();
+        self.change(repo, number, |t| t.problem = Some(Problem { text, at_ms }))
+    }
+
+    /// The priority labels of the issues of the plans that wait or run: a plan whose issue's
+    /// priority label changed since the last look takes its priority, which the feed says.
+    async fn relabel(&mut self, problems: &mut Vec<String>) -> Result<()> {
+        let live: Vec<LivePlan> = self.live.clone();
+        self.state
+            .labeled
+            .retain(|run, _| live.iter().any(|plan| &plan.run == run));
+        for plan in &live {
+            let Some((repo, number)) = plan.issue.clone() else {
+                continue;
+            };
+            let issue = match self.gh.issue(&repo, number).await {
+                Ok(issue) => issue,
+                Err(e) => {
+                    problems.push(format!("{repo}#{number}: {e:#}"));
+                    continue;
+                }
+            };
+            let labeled = Priority::of_labels(&issue.labels);
+            let now = labeled.map(|(_, priority)| priority);
+            let was = self.state.labeled.insert(
+                plan.run.clone(),
+                Labeled {
+                    repo: repo.clone(),
+                    issue: number,
+                    priority: now,
+                },
+            );
+            let Some(was) = was else {
+                continue;
+            };
+            let (Some((label, to)), true) = (labeled, was.priority != now) else {
+                continue;
+            };
+            let label = label.to_ascii_uppercase();
+            let by = format!("the label {label} of issue {repo}#{number}");
+            if let Some(before) = self.boss.set_priority(plan.plan, to, &by) {
+                self.boss.tell(
+                    "info",
+                    &format!(
+                        "Plan {}'s priority is now {to} (was {before}): issue {repo}#{number} \
+                         is labeled {label} now",
+                        plan.plan
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the boss says it will do with `taken`, as it takes it.
+fn will_do(taken: &Taken) -> String {
+    let triage = |run: u64| {
+        format!(
+            "it re-runs the failed jobs of run {run} once, unless a newer run of that workflow \
+             already passed, to tell a flaky test from a real break. Flaky, it labels this issue \
+             `{FLAKY}` and drafts a plan at priority high to make the failing tests \
+             deterministic. Real, it drafts an urgent plan that finds the merge that broke main \
+             and fixes it forward."
+        )
+    };
+    match &taken.source {
+        Source::Workflow { run } => triage(*run),
+        Source::Person { run: Some(run), .. } => format!(
+            "a person opened it with P0 about run {run}, which failed on main, so {}",
+            triage(*run)
+        ),
+        Source::Person { run: None, .. } => "a person opened it with P0, naming no failed run on \
+             main, so it skips the triage and drafts an urgent plan to fix it. Main isn't shown \
+             failing, so it holds no merge."
+            .to_owned(),
+    }
+}
+
+/// The range a real break's first step searches, in words: " among the 2 pull requests merged
+/// between abc and def".
+fn range_words(facts: &Break) -> String {
+    match (&facts.passed, &facts.commit) {
+        (Some(passed), Some(failed)) => format!(
+            " among the {} pull request{} merged between {} (the last pass) and {}",
+            facts.pulls.len(),
+            if facts.pulls.len() == 1 { "" } else { "s" },
+            short(passed),
+            short(failed)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The goal of the plan for `taken`, issue `number` of `repo`, and its priority; none before
+/// its triage ends. Its words are the boss's and what it checked of GitHub's: test ids, commit
+/// hashes and numbers, never the issue's text, which the drafter reads as external content.
+fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
+    let issue = format!("{repo}#{number}");
+    let facts = taken.facts.clone().unwrap_or_default();
+    let tests = if facts.tests.is_empty() {
+        "the issue and its run name them".to_owned()
+    } else {
+        let mut named = String::new();
+        for (at, test) in facts.tests.iter().enumerate() {
+            if named.len() + test.len() > MAX_TESTS_CHARS {
+                named += &format!(" and {} more (see the issue)", facts.tests.len() - at);
+                break;
+            }
+            if at > 0 {
+                named += ", ";
+            }
+            named += &format!("`{test}`");
+        }
+        named
+    };
+    let closes = format!(
+        "Put issue={issue} on the step that makes the fix, so its pull request's Closes names \
+         {issue}."
+    );
+    let comments = format!(
+        "Every step reads the comments of {issue} first: the workflows comment each new failure \
+         on main there, and the plan takes it into account."
+    );
+    let failed = match (&facts.commit, facts.run) {
+        (Some(sha), Some(run)) => format!("at commit {sha} (run {run})"),
+        (Some(sha), None) => format!("at commit {sha}"),
+        (None, Some(run)) => format!("in run {run}"),
+        (None, None) => "on main".to_owned(),
+    };
+    match taken.verdict? {
+        Verdict::Flaky => Some((
+            format!(
+                "Make the failing tests of issue {issue} deterministic. They failed on main \
+                 {failed} and passed when run again with no change: they are flaky.\n\
+                 - Failing tests: {tests}.\n\
+                 For each test, find why it fails without a change: a race, a lost wake-up, a \
+                 hang, an order between tests or state they share. Reproduce it (run it many \
+                 times, under load) and fix that cause, in the test or in the code it tests. \
+                 Never raise a timeout or add a retry to make it pass. {closes}"
+            ),
+            Priority::High,
+        )),
+        Verdict::Urgent => Some((
+            format!(
+                "Fix issue {issue} first: a person labeled it P0 (fix it first: main failing, a \
+                 release or the boss blocked). Do its work directly. {closes} {comments}"
+            ),
+            Priority::Urgent,
+        )),
+        Verdict::Real => {
+            let passed = facts
+                .passed
+                .as_deref()
+                .map_or_else(|| "not found".to_owned(), str::to_owned);
+            let pulls = if facts.pulls.is_empty() {
+                "none found".to_owned()
+            } else {
+                facts
+                    .pulls
+                    .iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            Some((
+                format!(
+                    "Fix main of {repo} first: issue {issue} says main is failing, and \
+                     re-running its failed jobs failed again, so it is a real break.\n\
+                     - Failing tests: {tests}.\n\
+                     - The failing commit: {}.\n\
+                     - The last commit main passed on: {passed}.\n\
+                     - The pull requests merged between: {pulls}.\n\
+                     The plan's first step finds which merge broke main: it tests the merges in \
+                     that range, running the failing tests at each (halving the range when there \
+                     are many), and says which pull request broke it and why, ending its result \
+                     with the line `{}#N`, N that pull request's number. Then the plan \
+                     fixes the break forward, on main, in a pull request. Don't revert a pull \
+                     request: a revert is the owner's to decide. {closes} {comments}",
+                    facts.commit.as_deref().unwrap_or("not known"),
+                    revert::BROKE_MAIN,
+                ),
+                Priority::Urgent,
+            ))
+        }
+    }
+}

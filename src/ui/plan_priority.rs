@@ -68,6 +68,23 @@ pub(super) async fn change_priority_route(
 /// whose priority it already is. Its steps that wait for room take their places in line at it;
 /// none that runs stops.
 fn change_priority(shared: &Shared, plan: u64, to: Priority, by: &str) -> Result<String, ApiError> {
+    let (was, record) = set_priority(shared, plan, to, by)?;
+    shared.system("info", record.describe());
+    Ok(format!(
+        "Plan {plan}'s priority is now {to} (was {was}): its work that waits for room starts in \
+         that order; its steps that run go on."
+    ))
+}
+
+/// Sets plan `plan`'s priority to `to` for `by`, kept in the audit log, as
+/// [`change_priority`] does without saying it in the feed: what it was, and the audit's
+/// record. Also how an issue's relabeling changes its plan's priority (#1879).
+pub(super) fn set_priority(
+    shared: &Shared,
+    plan: u64,
+    to: Priority,
+    by: &str,
+) -> Result<(Priority, crate::audit::PlanPriorityRecord), ApiError> {
     let control = plan_control(shared, plan)?;
     let was = control
         .order
@@ -83,13 +100,9 @@ fn change_priority(shared: &Shared, plan: u64, to: Priority, by: &str) -> Result
         run: Some(control.run.clone()),
         by: by.to_owned(),
     };
-    shared.system("info", record.describe());
-    AuditLog::new(shared.info.profile.audit_path()).record_plan_priority(record);
+    AuditLog::new(shared.info.profile.audit_path()).record_plan_priority(record.clone());
     shared.send(json!({ "type": "audit" }));
-    Ok(format!(
-        "Plan {plan}'s priority is now {to} (was {was}): its work that waits for room starts in \
-         that order; its steps that run go on."
-    ))
+    Ok((was, record))
 }
 
 /// Shows priority `priority` on the cards of a plan's steps (`steps`: their task ids, by step).

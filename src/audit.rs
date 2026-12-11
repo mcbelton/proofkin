@@ -565,6 +565,7 @@ pub enum AuditRecord {
     PlanPriority(PlanPriorityRecord),
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
+    FixMain(FixMainRecord),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -610,6 +611,97 @@ impl PeerNameRecord {
             .as_ref()
             .map_or_else(String::new, |was| format!(" (was {was:?})"));
         format!("{} {shown}{was} by {}", self.peer, self.by)
+    }
+}
+
+/// What the boss did of its own with a `P0` issue of a repository it links (#1879, Fix main
+/// first, see [`crate::fix_main`]): it took the issue, found it flaky or a real break, started
+/// no other plan for it, or started its plan; it proposed reverting the pull request that broke
+/// main, and the owner approved or declined it; or the owner had a held pull request merge
+/// anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixMainRecord {
+    pub ts_ms: u64,
+    pub fix_main: FixMainEvent,
+    /// The issue's repository (`owner/name`) and number.
+    pub repo: String,
+    pub issue: u64,
+    /// The plan it started, by its id on this agent, and its priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<crate::plan::Priority>,
+    /// The pull request of the repository it is about: the one to revert, or the one released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
+}
+
+/// What the boss did with a `P0` issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixMainEvent {
+    Taken,
+    Flaky,
+    Real,
+    /// A plan already fixing main takes it into account: no other plan starts.
+    Joined,
+    Planned,
+    /// No fix merged within the limit: the boss proposed reverting the pull request that broke
+    /// main, and asked the owner.
+    RevertProposed,
+    RevertApproved,
+    RevertDeclined,
+    /// The boss started the plan that reverts it.
+    Reverting,
+    /// The owner had a pull request the issue held merge anyway.
+    MergeAnyway,
+}
+
+impl FixMainRecord {
+    /// In words: "The boss took P0 issue acme/app#7 (Fix main first)".
+    pub fn describe(&self) -> String {
+        let issue = format!("{}#{}", self.repo, self.issue);
+        let pull = self
+            .pull
+            .map_or_else(|| "a pull request".to_owned(), |pull| format!("#{pull}"));
+        let plan = self
+            .plan
+            .map_or_else(|| "a plan".to_owned(), |plan| format!("plan {plan}"));
+        match self.fix_main {
+            FixMainEvent::Taken => format!("The boss took P0 issue {issue} (Fix main first)"),
+            FixMainEvent::Flaky => {
+                format!("The boss found {issue} flaky: labeled it flaky and removed P0")
+            }
+            FixMainEvent::Real => format!("The boss found {issue} a real break of main"),
+            FixMainEvent::Joined => format!(
+                "The boss started no other plan for {issue}: the plan already fixing main takes \
+                 it into account"
+            ),
+            FixMainEvent::Planned => {
+                let priority = self
+                    .priority
+                    .map(|p| format!(" at priority {p}"))
+                    .unwrap_or_default();
+                format!("The boss started {plan}{priority} for {issue}")
+            }
+            FixMainEvent::RevertProposed => format!(
+                "No fix of {issue} merged in time: the boss proposed reverting {pull} and asked \
+                 the owner"
+            ),
+            FixMainEvent::RevertApproved => {
+                format!("The owner approved reverting {pull}, which broke main ({issue})")
+            }
+            FixMainEvent::RevertDeclined => {
+                format!("The owner declined reverting {pull}, which broke main ({issue})")
+            }
+            FixMainEvent::Reverting => {
+                format!("The boss started {plan} to revert {pull} for {issue}")
+            }
+            FixMainEvent::MergeAnyway => format!(
+                "The owner released {pull} from the merge hold of {issue}: merge anyway, though \
+                 main is failing"
+            ),
+        }
     }
 }
 
@@ -1165,6 +1257,14 @@ impl AuditLog {
 
     /// Notes a change to the name the web UI shows a peer by (see [`PeerNameRecord`]).
     pub fn record_peer_name(&self, mut record: PeerNameRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes what the boss did of its own with a `P0` issue (see [`FixMainRecord`]).
+    pub fn record_fix_main(&self, mut record: FixMainRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

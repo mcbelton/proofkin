@@ -342,6 +342,66 @@ async function releaseMergeHold(t, { inline = false } = {}) {
   }
 }
 
+/** Merge anyway (#1879), by `plan:step:issue`: the releases under way, whose buttons stay
+ * disabled and say so while the cards are drawn again, and those done, until the boss's next
+ * word on the pull request. */
+const mergeAnyways = { going: new Set(), done: new Set() };
+
+/** A ready pull request held while its repository's main is failing (`progress.main_failing`,
+ * the issue that says so): Merge anyway… for its owner while its plan runs, or that it was
+ * released; none for another pull request. */
+function mergeAnywayNode(t, planGoing) {
+  const issue = t.progress?.main_failing;
+  const pr = t.progress?.pull?.url ?? t.pull?.url;
+  if (!issue || !t.pull_request || t.plan == null || t.for_peer || !planGoing || !pr) return null;
+  const key = `${t.plan}:${t.step}:${issue}`;
+  if (mergeAnyways.done.has(key)) {
+    return el("span", { class: "muted small merge-anyway-done", text: "Released: it merges once it's ready" });
+  }
+  const going = mergeAnyways.going.has(key);
+  return el("button", {
+    type: "button", class: "btn small", "data-merge-anyway": key,
+    title: "Asks first: the boss then merges it once it's ready, though main is failing",
+    "aria-label": going ? `Releasing ${mergeHoldName(t)} to merge anyway` : `Merge ${mergeHoldName(t)} anyway`,
+    disabled: going || undefined,
+    onclick: () => mergeAnyway(t),
+  }, going ? "Releasing…" : "Merge anyway…");
+}
+
+/** Releases plan step `t`'s pull request from the hold of its repository's failing main, after
+ * asking (#1879): the boss merges it once it's ready. A refusal shows in a toast, in the
+ * agent's words. */
+async function mergeAnyway(t) {
+  const issue = t.progress?.main_failing;
+  const key = `${t.plan}:${t.step}:${issue}`;
+  if (mergeAnyways.going.has(key)) return;
+  const button = () => document.querySelector(`[data-merge-anyway="${CSS.escape(key)}"]`);
+  const name = mergeHoldName(t);
+  if (!(await confirmDialog({
+    title: `Merge ${name} anyway?`,
+    body: `Main is failing (#${issue}): the boss holds the other pull requests until it passes. Released, ${name} merges as soon as it's ready, before main is fixed, and may make main harder to fix. Only this pull request goes on.`,
+    confirm: "Merge anyway",
+    danger: true,
+    focusFallback: () => button(),
+  }))) return;
+  if (mergeAnyways.going.has(key)) return;
+  mergeAnyways.going.add(key);
+  renderTasks();
+  try {
+    const result = await api("/api/pr/merge-anyway", {
+      method: "POST", body: JSON.stringify({ pr: t.progress?.pull?.url ?? t.pull?.url }),
+    });
+    mergeAnyways.done.add(key);
+    if (result.message) toast(result.message);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    mergeAnyways.going.delete(key);
+    renderTasks();
+    (button() ?? document.querySelector(`[data-task="${t.id}"]`))?.focus();
+  }
+}
+
 // Whether pull request steps cancel CI on a head that conflicts with its base (#1145).
 let cancelCiEnabled;
 let savingCancelCi = false;
@@ -491,10 +551,14 @@ const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
 // you, only a topic without labels that isn't marked personal.
 const delegateKnowledgeSetting = upgradeToggle("delegate-knowledge", (enabled) =>
   `Turn ${enabled ? "off" : "on"} delegated knowledge approvals`);
+// Fix main first (#1879), on by default: the boss takes P0 issues as urgent work and holds other
+// merges while main is failing.
+const fixMainFirstSetting = upgradeToggle("fix-main-first", (enabled) =>
+  `Turn ${enabled ? "off" : "on"} Fix main first`);
 
 function loadUpgradeSettings() {
   return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
-    autoLimitsSetting.load(), delegateKnowledgeSetting.load()]);
+    autoLimitsSetting.load(), delegateKnowledgeSetting.load(), fixMainFirstSetting.load()]);
 }
 
 let keepAwake;

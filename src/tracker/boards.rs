@@ -788,6 +788,7 @@ impl Boards {
         Ok(IssueForDraft {
             text: text::for_draft(&self.project, id, &shown, &comments, total),
             parent: None,
+            labels: Vec::new(),
         })
     }
 }

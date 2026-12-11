@@ -438,6 +438,52 @@ pub(super) async fn change_auto_resume_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
+/// Whether the boss takes the open `P0` issues of its linked repositories as urgent work,
+/// triages them and starts their plans on its own (#1879, Fix main first), on by default; and
+/// how long after main really broke, with no fix merged, it proposes a revert (`revert_after_mins`).
+pub(super) async fn fix_main_first_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(fix_main_first_json(&profile)))
+}
+
+fn fix_main_first_json(profile: &Profile) -> Value {
+    json!({
+        "enabled": !profile.config.fix_main_first_off,
+        "revert_after_mins": profile.config.fix_main_revert_after().as_secs() / 60,
+    })
+}
+
+/// A change to Fix main first: on or off, and the revert's limit in minutes if it changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FixMainSetting {
+    enabled: bool,
+    #[serde(default)]
+    revert_after_mins: Option<u32>,
+}
+
+pub(super) async fn change_fix_main_first_setting(
+    State(s): State<AppState>,
+    body: Result<Json<FixMainSetting>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
+    if let Some(mins) = setting.revert_after_mins {
+        s.info
+            .profile
+            .set_fix_main_revert_after(mins)
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    }
+    s.info
+        .profile
+        .set_fix_main_first(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(Json(fix_main_first_json(&profile)))
+}
+
 /// Whether no squad, `#any` or fallback step of this boss's plans goes to an agent on its
 /// own machine (`proofkin machine work off`, #1050).
 pub(super) async fn work_off_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {

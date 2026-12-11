@@ -46,6 +46,9 @@
 //   through /api/profile/name only once changed, saying "Saving…", shows a refusal inline keeping
 //   what was typed, Cancel puts the name back, clearing it goes back to the fallback, and the
 //   stand-in's General tab shows and changes the same name.
+// fix-main: GitHub and the tracker › Fix main first (#1879), after Cancel CI on conflicts: on by
+//   default, it says a revert asks first and how to change its limit, and turns off and on
+//   through its own API, saying "Saving…" and showing a refusal inline.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -54,7 +57,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -206,6 +209,9 @@ answer("GET /api/plans/merge-freeze", { freeze: null });
 answer("PUT /api/plans/merge-freeze", (body) => ({ freeze: body.frozen ? { by: "you", at_ms: Date.UTC(2026, 11, 6, 9) } : null }));
 answer("GET /api/plans/cancel-ci-on-conflict", { enabled: true });
 answer("PUT /api/plans/cancel-ci-on-conflict", (body) => body);
+// Fix main first (#1879): on by default.
+answer("GET /api/plans/fix-main-first", { enabled: true, revert_after_mins: 120 });
+answer("PUT /api/plans/fix-main-first", (body) => ({ revert_after_mins: 120, ...body }));
 answer("GET /api/plans/checks", { mode: "local" });
 answer("PUT /api/plans/checks", (body) => body);
 answer("GET /api/plans/upgrade-peers", { enabled: true });
@@ -328,7 +334,7 @@ run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"
 // Data and retention's chat conversations (#1744): the setting's state, from the chat's part.
 run(statement("const chatList ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
-  "plan-work-off", "plan-auto-limits", "agent-limits-",
+  "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
@@ -430,6 +436,7 @@ async function sectionsCases() {
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
     "without-ci": "No shared repository without CI", models: "Copilot",
     github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
+    "fix-main-first": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
   };
@@ -739,7 +746,7 @@ async function mainCases() {
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
-    "plan-auto-limits", "plan-delegate-knowledge",
+    "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
     "plan-checks-control"];
   for (const id of moved) {
     const node = document.getElementById(id);
@@ -1634,10 +1641,54 @@ async function nameCases() {
   assert.equal(nowValue("your-name"), "Belton A.");
 }
 
+// ---------- Fix main first ----------
+async function fixMainCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  // In GitHub and the tracker, after Cancel CI on conflicts: on by default, and it says what it
+  // does, that a revert asks first, and how to change the revert's limit.
+  const box = $('[data-setting="fix-main-first"]');
+  assert.ok($("#settings-github").contains(box));
+  assert.equal(box.previousElementSibling, $('[data-setting="cancel-ci"]'), "after Cancel CI on conflicts");
+  assert.equal(words($("#setting-fix-main-first-h")), "Fix main first");
+  const button = $("#plan-fix-main-first");
+  const hint = words($("#plan-fix-main-first-hint"));
+  assert.ok(hint.startsWith("On by default."), hint);
+  assert.ok(hint.includes("you can still choose Merge anyway on a held pull request's card"), hint);
+  assert.ok(hint.includes("it asks you before reverting the pull request that broke main"), hint);
+  assert.ok(hint.includes("proofkin plans fix-main-first on --revert-after MINUTES --profile"), hint);
+  assert.equal(button.getAttribute("aria-describedby"), "plan-fix-main-first-hint");
+  assert.equal($("#plan-fix-main-first-error").getAttribute("role"), "alert");
+  assert.equal(nowValue("fix-main-first"), "On");
+  assert.equal(button.textContent, "Turn off Fix main first");
+  assert.deepEqual(plain(S.settingsFind("p0 merge anyway")), ["fix-main-first"]);
+
+  // It turns off and on through its own API, saying so while it saves; a refusal shows inline.
+  const off = writes(() => fire(button, "click"));
+  assert.ok(button.disabled && button.textContent === "Saving…", "it says so while it saves");
+  assert.deepEqual(await off, [{ method: "PUT", path: "/api/plans/fix-main-first", body: { enabled: false } }]);
+  assert.equal(button.textContent, "Turn on Fix main first");
+  S.settingsRefresh();
+  assert.equal(nowValue("fix-main-first"), "Off");
+  answer("PUT /api/plans/fix-main-first", () => {
+    throw new Error("profile.json can't be written");
+  });
+  await fire(button, "click");
+  assert.equal(words($("#plan-fix-main-first-error")), "profile.json can't be written");
+  assert.equal(button.textContent, "Turn on Fix main first", "still off");
+  answer("PUT /api/plans/fix-main-first", (body) => ({ revert_after_mins: 120, ...body }));
+  assert.deepEqual(await writes(() => fire(button, "click")),
+    [{ method: "PUT", path: "/api/plans/fix-main-first", body: { enabled: true } }]);
+  assert.equal(words($("#plan-fix-main-first-error")), "");
+  S.settingsRefresh();
+  assert.equal(nowValue("fix-main-first"), "On");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases, name: nameCases,
+  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
