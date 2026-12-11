@@ -48,7 +48,7 @@ use super::routing::{
     routed, shift_left_out, shift_reason, step_move, unless_moved, within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
-use super::step_clock::{MergeResumes, StepClock};
+use super::step_clock::{StepClock, TimeoutResumes};
 use super::{
     AvailabilityStep, DEFAULT_CHANGE_ROUNDS, Fallback, KeptWork, Plan, Recipients, RunContext,
     SentStep, SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog, ancestors,
@@ -616,7 +616,8 @@ pub struct ReviewRound {
 /// member when theirs refuses or drops them. When a member stops after starting,
 /// another member can take over once with its kept work. `timeout=` cancels a step
 /// (on every level below it too) that runs too long: only the time its task runs counts,
-/// not the time it waits at its member before it starts (#1629).
+/// not the time it waits at its member before it starts (#1629), nor the time its checks run
+/// after its model (#2004).
 pub async fn run_plan_with(
     agent: &Agent,
     squads: &SquadStore,
@@ -1103,9 +1104,9 @@ pub(crate) async fn run_plan_reporting(
     // The timeout clock of each step's work (#1629): its card says how much of its timeout it
     // has used.
     let mut clocks: Box<HashMap<String, StepClock>> = Box::default();
-    // Steps its timeout cancelled while they merged their base branch in, run again once with
-    // more time (#1943).
-    let mut merge_resumes: Box<MergeResumes> = Box::default();
+    // Steps its timeout cancelled while they merged their base branch in (#1943) or ran their
+    // checks (#2004), run again once with more time.
+    let mut timeout_resumes: Box<TimeoutResumes> = Box::default();
     // How to stop each running step to move it (#1309), and the open pull request each pull
     // request step follows, as its peer last said.
     let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<String>>> = Box::default();
@@ -1316,8 +1317,9 @@ pub(crate) async fn run_plan_reporting(
                 // On the heap, as its pull request and peer below: each is kept while the
                 // step's Work IQ search runs.
                 let mut routed_step = Box::new(routed(plan, original, &targets, &states));
-                // Run again with more time after its timeout cancelled it merging (#1943).
-                if let Some(secs) = merge_resumes.timeout(&original.id) {
+                // Run again with more time after its timeout cancelled it merging (#1943) or
+                // running its checks (#2004).
+                if let Some(secs) = timeout_resumes.timeout(&original.id) {
                     routed_step.to_mut().timeout = Some(secs);
                 }
                 let step = &**routed_step;
@@ -2601,7 +2603,7 @@ pub(crate) async fn run_plan_reporting(
                     .and_then(|route| route.moved.take())
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
-                let more_time = merge_resumes.note(&step.id);
+                let more_time = timeout_resumes.note(&step.id);
                 // Sent again after this agent restarted, its peer having stopped it (#1991).
                 let restarted = restarts.note(&step.id);
                 let parts: Vec<String> = [
@@ -3105,16 +3107,16 @@ pub(crate) async fn run_plan_reporting(
                     states.insert(id, StepState::Waiting);
                     continue;
                 }
-                // Its timeout cancelled it while it merged its base branch in: it runs again
-                // once with more time, a pull request step on the pull request it followed
-                // (#1943).
-                if merge_resumes
+                // Its timeout cancelled it while it merged its base branch in (#1943) or ran its
+                // checks (#2004): it runs again once with more time, a pull request step on the
+                // pull request it followed.
+                if timeout_resumes
                     .resume(&id, clock.as_ref(), result.as_ref().err())
                     .is_some()
                 {
                     ctx.retro.moved(&id);
                     if let Some(mut handover) = handover {
-                        handover.request.why = merge_resumes.note(&id).unwrap_or_default();
+                        handover.request.why = timeout_resumes.note(&id).unwrap_or_default();
                         routes.entry(id.clone()).or_default().pull = Some(handover);
                     }
                     on_update(&id, &StepState::Waiting, None);
@@ -3458,8 +3460,8 @@ pub(crate) async fn run_plan_reporting(
                     (Some(moved), Some(note)) => Some(format!("{moved}; {note}")),
                     (moved, note) => moved.or(note),
                 };
-                // And that it ran again with more time (#1943).
-                let note = match (merge_resumes.note(&id), note) {
+                // And that it ran again with more time (#1943, #2004).
+                let note = match (timeout_resumes.note(&id), note) {
                     (Some(more), Some(note)) => Some(format!("{more}; {note}")),
                     (more, note) => more.or(note),
                 };

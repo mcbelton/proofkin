@@ -359,7 +359,8 @@ pub struct Step {
     pub team: Option<u32>,
     /// The longest the step's task may run, in seconds (`timeout=30m`); then it is
     /// cancelled, on every level below too. Only the time its task runs counts, not the time
-    /// it waits at its member before it starts (#1629).
+    /// it waits at its member before it starts (#1629), nor the time its checks run after its
+    /// model (#2004).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     /// The existing issue the step works on (`issue=#15` or `issue=owner/repo#15`).

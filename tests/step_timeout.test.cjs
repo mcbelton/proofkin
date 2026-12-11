@@ -60,7 +60,7 @@ const used = { ran_secs: 960, timeout_secs: 3600, text: "ran 16 min of its 1 h" 
 const running = card({ status: "running", progress: { phase: "running", text: "the model is working", timeout: used } });
 assert.equal(timeoutLine(running).textContent, "Timeout: ran 16 min of its 1 h");
 assert.equal(timeoutLine(running).getAttribute("title"),
-  "Only the time its task runs counts toward its timeout, not the time it waits on its peer, nor the time it merges its base branch in, up to as long as its timeout");
+  "Only the time its task runs counts toward its timeout, not the time it waits on its peer, nor the time its checks run after its model, nor the time it merges its base branch in, up to as long as its timeout");
 // Queued again, it still says what it used; queued before its task ran, the boss says nothing.
 const requeued = { phase: "queued", text: "waiting for a free slot on w1 (next in line)", timeout: used };
 assert.equal(timeoutLine(card({ status: "running", progress: requeued })).textContent, "Timeout: ran 16 min of its 1 h");

@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "CHECK-TIME-2004-1",
+      "area": "plans",
+      "claim": "A step's timeout= leaves out the time its member says it runs the step's checks after its model (issue #2004), as it leaves out queue time and merge time: the verify= checks after each attempt, with a failed check run again on the commit the step started from and the waits for a check slot. Each check keeps its own limit on the member, so a step whose model finishes in time isn't cancelled while its checks run. A step with timeout=1h whose model finishes its first attempt in 45 minutes and whose checks then run 20 is done 65 minutes after it started (ran 45 min of its 1 h; checks 20 min, counted apart; that time is neither time it ran nor time it waited). Through a run, a step with timeout=35s whose check runs 40 s on its worker is done, not cancelled, and its card says its checks' time apart.",
+      "tests": [
+        "lib::plan::step_clock::a_step_whose_model_finishes_in_time_passes_though_its_checks_run_past_its_timeout",
+        "agents::a_steps_timeout_leaves_out_the_time_the_runtime_runs_its_checks"
+      ]
+    },
+    {
+      "id": "CHECK-TIME-2004-2",
+      "area": "plans",
+      "claim": "A model that itself runs past its step's timeout= is still cancelled, as before (issue #2004): a step with timeout=1h whose model works 30 minutes, whose checks then run 20 and fail, and whose next attempt's model works 40 more is cancelled once its models have worked an hour, 80 minutes after it started (it ran 1 h and had waited 0 s; ran 1 h of its 1 h; checks 20 min, counted apart). Its timeout cancelled it while its model worked, so it doesn't run again.",
+      "tests": [
+        "lib::plan::step_clock::a_model_that_itself_runs_past_its_steps_timeout_is_still_cancelled"
+      ]
+    },
+    {
+      "id": "CHECK-TIME-2004-3",
+      "area": "plans",
+      "claim": "A step its timeout still cancels while what its member said last shows it runs its checks (a member that doesn't say so has that time counted; its words show it: running check, checking whether a check fails without the change, waiting for a check slot) runs again by itself once, with twice the timeout it ran with, at most 7 days, as one cancelled while it merges does; its card and result say so (run again with timeout=2h: its timeout=1h cancelled it while it ran its checks). A step runs again so once in all, whether its timeout cancelled it while it merged or while it ran its checks (issue #2004).",
+      "tests": [
+        "lib::plan::step_clock::a_timeout_while_a_step_runs_its_checks_resumes_it_once_with_twice_its_timeout"
+      ]
+    },
+    {
+      "id": "CHECK-TIME-2004-4",
+      "area": "plans",
+      "claim": "A step's card says the time its checks ran after its model apart from what it used of its timeout (issue #2004): ran 52 min of its 1 h; checks 14 min, counted apart, and after the time it merged its base branch in when it did (ran 52 min of its 1 h, not counting 25 min merging its base branch; checks 14 min, counted apart). A wait for a check slot is time its checks take, a dropped connection changes nothing, and its clock runs again once its next attempt's model works. A pull request round merging its base branch in counts its checks as merging, as before.",
+      "tests": [
+        "lib::plan::step_clock::a_steps_card_says_the_time_its_checks_ran_apart_from_its_timeout"
+      ]
+    }
+  ]
+}

@@ -830,7 +830,8 @@ step's `issue=` can't be the run's own `track: #N` or `track: owner/repo#N`: nam
 issue one way, not both.
 - `timeout=30m` (s, m, h or d; at most 7d): the longest its task may run; then it is \
 cancelled. Only the time its task runs counts: not the time it waits at its peer before it \
-starts (for a free slot, its machine, a folder or the peer to come back), nor paused time.
+starts (for a free slot, its machine, a folder or the peer to come back), nor paused time, \
+nor the time its checks run after its model.
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \

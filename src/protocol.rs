@@ -1533,7 +1533,8 @@ pub enum Phase {
     /// The model is working.
     #[default]
     Running,
-    /// The runtime is running the task's checks.
+    /// The runtime is running the task's checks. A plan step's `timeout=` doesn't count this
+    /// time (#2004): the boss stops its clock on this phase.
     Checking,
     /// The runtime is committing the work.
     Committing,
@@ -1688,7 +1689,9 @@ pub struct Progress {
     pub peer_approvals: Vec<crate::pulls::peer_approve::PeerApprovalLine>,
     /// For a step with a `timeout=`, once its task runs: how much of its timeout it has used
     /// (#1629). Only the time its task runs counts, not the time it waited at its member before
-    /// it started. Set by the boss. Boxed, as `usual`, to keep [`Message`] small.
+    /// it started, nor the time its member ran its checks after its model ([`Phase::Checking`],
+    /// #2004), which its text says apart. Set by the boss. Boxed, as `usual`, to keep
+    /// [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Box<TimeoutUse>>,
 }
@@ -1699,7 +1702,8 @@ pub struct TimeoutUse {
     /// The awake time that counted toward its timeout, and its timeout, in seconds.
     pub ran_secs: u64,
     pub timeout_secs: u64,
-    /// What its card says: "ran 16 min of its 1 h".
+    /// What its card says: "ran 16 min of its 1 h", with the time its checks ran apart: "ran
+    /// 52 min of its 1 h; checks 14 min, counted apart".
     pub text: String,
     /// It has merged its base branch in as long as its timeout, the most its timeout leaves
     /// out (#1943): the time it merges counts from now on.
