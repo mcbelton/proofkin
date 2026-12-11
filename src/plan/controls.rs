@@ -352,15 +352,32 @@ impl RunPauses {
     }
 
     /// Holds the plan until `wait` is met as well, and drops the overlaps it settles; false
-    /// if the plan waits for it already.
-    pub fn wait_for(&self, wait: Wait) -> bool {
+    /// if the plan waits for it already. `files` are those that make it wait (#2034); without
+    /// them, those of the overlaps it settles.
+    pub fn wait_for(&self, wait: Wait, files: Vec<String>) -> bool {
         self.change(|p| {
             if p.waits.iter().any(|w| w.wait == wait) {
                 return false;
             }
+            let mut named = files.clone();
+            if named.is_empty() {
+                for file in p
+                    .overlaps
+                    .iter()
+                    .filter(|o| o.waited_by(&wait))
+                    .flat_map(|o| &o.files)
+                {
+                    if !named.contains(file) {
+                        named.push(file.clone());
+                    }
+                }
+            }
             p.overlaps.retain(|o| !o.waited_by(&wait));
             p.met.retain(|met| *met != wait);
-            p.waits.push(WaitOn::new(wait));
+            p.waits.push(WaitOn {
+                files: named,
+                ..WaitOn::new(wait.clone())
+            });
             true
         })
     }

@@ -400,6 +400,7 @@ pub fn warnings(
         claim: None,
         code: None,
         error: false,
+        info: false,
         message,
         fixes: Vec::new(),
     };

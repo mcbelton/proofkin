@@ -237,6 +237,7 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
                 claim: None,
                 code: Some("plan_wait"),
                 error: true,
+                info: false,
                 message,
                 fixes: Vec::new(),
             }),
@@ -252,6 +253,8 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
     // Each clone it reads as it is: once, however many of its steps use it.
     problems.extend(clones.problems());
+    // Its info notes come at the end, after what it may want to change (#2034).
+    problems.sort_by_key(|p| p.info);
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,

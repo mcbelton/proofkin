@@ -1427,7 +1427,7 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     if let Some(error) = errors.into_iter().next() {
         return Err(bad_request(error));
     }
-    if !control.pauses.wait_for(wait.clone()) {
+    if !control.pauses.wait_for(wait.clone(), Vec::new()) {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("plan {plan} already waits for {wait}") })),

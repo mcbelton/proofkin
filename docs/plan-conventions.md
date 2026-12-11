@@ -147,7 +147,7 @@ and the model follows it.
 ## Overlaps that make no plan wait
 
 With `wait: overlapping`, two kinds of overlap add no `wait:` line. The plan check still
-lists each one, as a note that says why, with no fix to wait for it.
+lists them, as notes that say why, with no fix to wait for them.
 
 **Only in the shared docs.** Most plans change README.md with their docs, so waiting for
 every overlap there would run a repository's plans one at a time. When the only files a plan
@@ -155,10 +155,15 @@ shares with a running plan or an open pull request are shared docs, it doesn't w
 If their pull requests then conflict there, the later one's
 [pull request step](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)
 updates its branch and resolves the conflict. An overlap in any other file still adds its
-wait, even with shared docs beside it. The plan check's note says so, for example: *This
-plan changes README.md, like plan 659 (Plan graph): the plan conventions of proofkin
-(mcbelton/proofkin) count README.md as shared docs, which make no plan wait: updating a pull
-request's branch resolves conflicts there (shared: README.md, CHANGELOG.md)*.
+wait, even with shared docs beside it: its warning names only the files that make the plan
+wait, and the shared docs after them, apart, for example *This plan changes ui/app/70-live.js
+(README.md too, which makes no wait), like plan 1381 (Track runs in Azure Boards): ...*. The
+overlaps only in shared docs fold into one info note at the end of the check, which names
+each of their plans and shared docs once, for example: *Like plans 1396, 1406 and 1411, it
+changes README.md, which is shared docs and makes no plan wait: updating a pull request's
+branch resolves conflicts there, as the plan conventions of proofkin (mcbelton/proofkin) say
+(shared: README.md, CHANGELOG.md)*. In the web UI it is an info line after the warnings,
+collapsed to what it says until you open it.
 
 The shared docs are README.md and CHANGELOG.md, unless a `shared:` line names others, as
 patterns in a `CODEOWNERS` file: for example `shared: README.md, docs/**`. A pattern without
@@ -167,6 +172,9 @@ the top, and `docs/**` every file under `docs/`. The line replaces the default: 
 line above, an overlap in CHANGELOG.md makes a plan wait again, so name CHANGELOG.md too if
 it should stay shared. `shared: []` names none, so every overlap waits. A pattern can't
 contain a space.
+
+A file a step names by its name alone, such as `70-live.js`, counts as the path the plan
+names that ends with it, such as `ui/app/70-live.js`: an overlap names it once.
 
 **With a plan that hasn't started.** A plan running here none of whose steps has started,
 because its `wait:` lines still hold it, makes no plan wait: a plan that waited for it would
@@ -177,7 +185,11 @@ overlaps. Plans that reach their start at once go in order: the higher
 [priority](../README.md#plan-priority) first, then the order their owner set by hand in the
 Plans view, then the one run first; the check makes the plan wait as well for each
 overlapping plan ahead of it. Those waits hold it as its `wait:` lines do: its card says what
-it waits for, and **Start without waiting** starts it anyway. So whichever of two overlapping
+it waits for and the files that make it wait (*Waiting for plan 1381 (Track runs in Azure
+Boards) to finish and merge its pull requests: both change ui/app/70-live.js*), as does the
+tooltip of its `wait:` line in the plan view, and **Start without waiting** starts it anyway.
+A `wait: plan N` line and a wait added with **Run after it** name their files the same way,
+without the shared docs. So whichever of two overlapping
 plans starts first goes first, and the other waits for it: they never run at once. The plan
 check's note says so, for example: *This plan changes ui/app.js, like plan 668 (Attach
 images): plan 668 hasn't started, so it makes no plan wait: whichever of the two starts first
@@ -225,13 +237,14 @@ editor), and in the console's `/plan`.
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
-| With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
+| With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which names the files that make the plan wait and the shared docs apart | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't
 started, shows as a note with no fix
-([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)). It ends with the
-`shared:` line, `(shared: README.md, CHANGELOG.md)` for a file without one, or, for a plan
-that hasn't started, with `(wait: overlapping)`.
+([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)). Those only in the
+shared docs fold into one info note at the end of the check, which ends with the `shared:`
+line, `(shared: README.md, CHANGELOG.md)` for a file without one. One with a plan that
+hasn't started ends with `(wait: overlapping)`.
 
 ## This repository's conventions
 
