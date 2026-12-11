@@ -9,9 +9,9 @@ use super::priority::parse_line as parse_priority;
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
     ANY_SQUAD, AvailabilityStep, ClaimDef, Fallback, Kind, MAX_CHANGE_ROUNDS, MAX_LABEL_CHARS,
-    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, Plan, SquadStore,
-    Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, label_ok, valid_workiq_agent_id,
-    waits,
+    MAX_LABELS, MAX_MOVE_AFTER, MAX_REVIEWERS, MAX_WORKIQ_AGENT_ID, NamedIssue, NamedWorkItem,
+    Plan, SquadStore, Step, Target, Track, WORKIQ_SOURCES, WORKIQ_TARGET, ancestors, label_ok,
+    valid_workiq_agent_id, waits,
 };
 use crate::llm::Provider;
 use crate::profile::validate_name;
@@ -33,10 +33,18 @@ pub fn issue_number(text: &str) -> Option<u64> {
 fn parse_track(rest: &str) -> Result<Track> {
     let rest = rest.trim();
     if rest.is_empty() {
-        bail!("track: needs #<issue number>, owner/repo#N, a title for a new issue, or off");
+        bail!(
+            "track: needs #<issue number>, owner/repo#N, a work item as \
+             ado:<organization>/<project>#N, a title for a new issue, or off"
+        );
     }
     if rest.eq_ignore_ascii_case("off") {
         return Ok(Track::Off);
+    }
+    if let Some(item) = NamedWorkItem::parse(rest) {
+        return item
+            .map(Track::WorkItem)
+            .map_err(|e| anyhow!("track: {e:#}"));
     }
     if let Some(issue) = NamedIssue::parse(rest) {
         return Ok(Track::Issue(issue));
@@ -294,6 +302,15 @@ impl Plan {
         }
     }
 
+    /// The work item in Azure Boards the run works on (`track: ado:<organization>/<project>#N`,
+    /// #1891), if the plan names one.
+    pub fn run_work_item(&self) -> Option<&NamedWorkItem> {
+        match &self.track {
+            Some(Track::WorkItem(item)) => Some(item),
+            _ => None,
+        }
+    }
+
     /// The GitHub repository a plan names for the run, before linked tracker defaults: none
     /// when `tracker:` names an Azure Boards project (see [`Plan::boards_tracker`]).
     pub fn tracking_repo(&self) -> Option<&str> {
@@ -303,12 +320,13 @@ impl Plan {
             .or_else(|| self.run_issue()?.repo())
     }
 
-    /// The Azure DevOps project whose Azure Boards `tracker:` names for the run
-    /// (`ado:<organization>/<project>`), if it names one.
+    /// The Azure DevOps project whose Azure Boards track the run (`ado:<organization>/<project>`),
+    /// if the plan names one: in `tracker:`, or with the work item `track:` names.
     pub fn boards_tracker(&self) -> Option<&str> {
         self.tracker
             .as_deref()
             .filter(|tracker| crate::tracker::names_boards(tracker))
+            .or_else(|| Some(self.run_work_item()?.project.as_str()))
     }
 
     /// Whether the plan names existing issues in `track:` or `issue=`.
@@ -318,15 +336,32 @@ impl Plan {
 
     /// With a profile's default repository, also catches bare and qualified references
     /// to the same issue when the plan itself doesn't name their repository. A run tracked in
-    /// Azure Boards names no GitHub issue.
+    /// Azure Boards names no GitHub issue, and the work item `track:` names is in the project
+    /// `tracker:` names, if it names one.
     pub(crate) fn check_issues(&self, default_repo: Option<&str>) -> Result<()> {
+        if let (Some(tracker), Some(item)) = (&self.tracker, self.run_work_item()) {
+            let parsed = |text: &str| crate::tracker::BoardsProject::parse(text).ok();
+            if !parsed(tracker)
+                .zip(parsed(&item.project))
+                .is_some_and(|(tracker, item)| tracker.same(&item))
+            {
+                bail!(
+                    "tracker: {tracker} conflicts with track: {item}; they must name the same \
+                     Azure DevOps project"
+                );
+            }
+        }
         if let Some(project) = self.boards_tracker()
             && self.names_issues()
         {
+            let named = match self.run_work_item() {
+                Some(item) if self.tracker.is_none() => format!("track: {item}"),
+                _ => format!("tracker: {project}"),
+            };
             bail!(
-                "tracker: {project} tracks the run in Azure Boards, where track: #N and issue= \
-                 can't name GitHub issues: leave them out, or track the run on GitHub with \
-                 tracker: owner/repo"
+                "{named} tracks the run in Azure Boards, where track: #N and issue= can't name \
+                 GitHub issues: leave them out, or track the run on GitHub with tracker: \
+                 owner/repo"
             );
         }
         let run = self.run_issue();
@@ -703,15 +738,18 @@ Boards instead: the run gets a work item of the project's backlog type and each 
 under it, with the account of a repository connected in that project; such a plan names no \
 GitHub issue (no `track: #N`, `track: owner/repo#N` or `issue=`).
 - `track: #N` (the run works on issue N), `track: owner/repo#N` (also chooses the run's \
-repository, which must match `tracker:` if given), `track: a title` (a new issue with that \
+repository, which must match `tracker:` if given), `track: ado:organization/project#N` (the \
+run works on work item N of that Azure DevOps project's Azure Boards: its Tasks go under that \
+work item and its comments go there, and the work item keeps its state; it tracks the run in \
+that project, which must match `tracker:` if given), `track: a title` (a new issue with that \
 title), or `track: off` (don't track the run): at most one. Without it, a run with a \
 tracking repository gets a new issue. A step's `issue=` can't be the run's own `track: #N` \
 or `track: owner/repo#N`: name the same issue one way, not both.
 - `project: name`: the project of several repositories (`proofkin project create`) the \
 plan's work is in, at most one. Its run is tracked in the project's tracker unless \
-`tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the \
-project's order: one in a repository that lands later waits until the plan's pull requests \
-in those that land before it merge.
+`tracker:`, `track: owner/repo#N` or `track: ado:organization/project#N` names another, and \
+its pull requests merge in the project's order: one in a repository that lands later waits \
+until the plan's pull requests in those that land before it merge.
 - `delegate: off`: keep this plan's sign-offs and declined pull request comments for people, even if the profile delegates \
 its own sign-offs to the boss's model.
 - `checks: local|ci|auto`: where steps whose work goes to a `pr` step run the checks their \

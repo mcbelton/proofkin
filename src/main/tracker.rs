@@ -41,7 +41,8 @@ on issue 15. The board needs the account's project scope:
   proofkin tracker link ado:acme/shop --profile boss
 Then every plan run gets a work item of the project's backlog type (or --work-item-type)
 and each step a Task under it, with the account of a repository of acme/shop that
-proofkin repo connect connected; it needs Work Items (Read & write) there.")]
+proofkin repo connect connected; it needs Work Items (Read & write) there. In plan text,
+track: ado:acme/shop#42 puts the Tasks under work item 42 instead.")]
     Link {
         /// owner/repo (or its URL) the issues go to, or ado:<organization>/<project> for an
         /// Azure DevOps project's Azure Boards.

@@ -293,7 +293,8 @@ pub(super) fn tools_list() -> Vec<Value> {
                     "issue": {
                         "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }],
                         "description": "The issue the plan is for (#N in the tracker or \
-                                        owner/repo#N).",
+                                        owner/repo#N), or a work item in an Azure DevOps \
+                                        project's Azure Boards (ado:organization/project#N).",
                     },
                     "plan": text("A plan to change; give note too."),
                     "note": text("What should change in plan."),

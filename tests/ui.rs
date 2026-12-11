@@ -7397,11 +7397,31 @@ fn the_plans_view_names_a_work_item_and_never_takes_it_for_a_waited_github_issue
 }
 
 /// Issue #1891: a plan's tracking choice says what running it makes in Azure Boards, looks
-/// nothing up on GitHub, and says such a run works on no GitHub issue; the Kind note, about
-/// GitHub's labels and issue types, isn't shown for it.
+/// nothing up on GitHub, and says such a run works on no GitHub issue but on a work item of the
+/// project, by its number; the Kind note, about GitHub's labels and issue types, isn't shown for
+/// it.
 #[test]
 fn the_plans_tracking_choice_says_what_a_run_tracked_in_azure_boards_gets() {
     tracker_boards_case("composer");
+}
+
+/// Issue #1891: Plan › Draft with a model… takes an existing work item in Azure Boards
+/// (`ado:<organization>/<project>#N`) where it takes a GitHub issue, without a GitHub sign-in:
+/// its hint says what the model gets of it and what reading it needs, what isn't one is refused
+/// on the field before anything is sent, and one the agent can't read is said by the field, why
+/// in the agent's words, keeping what was typed.
+#[test]
+fn plan_draft_takes_a_work_item_and_says_by_its_field_why_it_cant_be_read() {
+    tracker_boards_case("draft");
+}
+
+/// Issue #1891: the tracking choice of a plan that works on a work item, as Plan › Draft writes
+/// it, shows the work item as it shows an issue, linked, in its project's Azure Boards even
+/// without a GitHub sign-in or a tracker link, and keeps the run in that project when another
+/// choice is made.
+#[test]
+fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
+    tracker_boards_case("workitem");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
@@ -20653,6 +20673,50 @@ async fn plan_draft_refuses_disallowed_models_and_efforts_before_reading_an_issu
             response.json()["error"].as_str().unwrap().contains(message),
             "{}",
             response.body
+        );
+    }
+    assert!(planner.prompts.lock().unwrap().is_empty());
+    agent.shutdown().await;
+}
+
+/// Issue #1891: Plan › Draft takes an existing work item in Azure Boards
+/// (`ado:<organization>/<project>#N`) where it takes an issue. One it can't read is refused
+/// before a model is asked, by its field (`"field": "issue"`, for the page to say it there),
+/// saying plainly why: here no repository of its Azure DevOps project is connected, so no
+/// account reaches its Azure Boards. An issue it can't read is refused by the same field.
+#[tokio::test]
+async fn plan_draft_refuses_a_work_item_it_cant_read_by_its_field_saying_why() {
+    let home = tempfile::tempdir().unwrap();
+    let planner = Arc::new(Planner::default());
+    let (_, agent, port, token) = plan_draft_ui(home.path(), planner.clone()).await;
+    let host = format!("127.0.0.1:{port}");
+    for (issue, why) in [
+        (
+            serde_json::json!("ado:acme/app#4"),
+            "no repository of Azure DevOps project acme/app is connected on profile 'owner', so \
+             no account can reach its Azure Boards: connect one of its repositories",
+        ),
+        (
+            serde_json::json!(42),
+            "profile 'owner' has no tracker; give the issue as owner/repo#N",
+        ),
+    ] {
+        let body = serde_json::json!({ "goal": "Export", "issue": issue, "model": "planner-1" });
+        let response = request(
+            port,
+            "POST",
+            "/api/plans/draft",
+            &host,
+            Some(&token),
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{}", response.body);
+        let refused = response.json();
+        assert_eq!(refused["field"], "issue", "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(why),
+            "{refused}"
         );
     }
     assert!(planner.prompts.lock().unwrap().is_empty());

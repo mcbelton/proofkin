@@ -1,5 +1,6 @@
 //! Plans a model drafts (README, "Drafting a plan with a model"): from a goal in the
-//! owner's words, an issue of the tracker's repository, or a plan and a note that says what
+//! owner's words, an issue of the tracker's repository, a work item in an Azure DevOps project's
+//! Azure Boards (`ado:<organization>/<project>#N`, #1891), or a plan and a note that says what
 //! should change, the profile's own model writes a plan, knowing what this agent may use as
 //! the plan check sees it ([`Available`]) and how a plan is written ([`crate::plan::FORMAT`]).
 //! The plan is checked with the check Run plan makes ([`crate::plan::preflight`]); while it
@@ -7,12 +8,12 @@
 //! the factory's drafting loop ([`crate::factory::draft`]): read-only, in an empty folder,
 //! with no tools. It sees no file, token, Microsoft 365 content or past step result but the
 //! documents, topics and links the owner attaches to the request (#1840, see
-//! [`Request::attached`]); secrets are redacted from the goal, and the issue's text, the
-//! attachments, the owner's decisions (pinned first, see [`crate::knowledge::decisions`]; none
-//! for a plan that goes back to a model on a peer, see [`Request::for_peer`]) and earlier runs'
-//! planning lessons come as external content. No step gets an attachment but through the
-//! knowledge topic the drafter offers to save it as (see [`Offer`]). A draft runs, grants,
-//! sends and changes nothing.
+//! [`Request::attached`]); secrets are redacted from the goal, and the issue's or work item's
+//! text, the attachments, the owner's decisions (pinned first, see
+//! [`crate::knowledge::decisions`]; none for a plan that goes back to a model on a peer, see
+//! [`Request::for_peer`]) and earlier runs' planning lessons come as external content. No step
+//! gets an attachment but through the knowledge topic the drafter offers to save it as (see
+//! [`Offer`]). A draft runs, grants, sends and changes nothing.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,7 +32,7 @@ use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
 use crate::plan::conventions::Linked;
 use crate::plan::waits::Running;
 use crate::plan::{
-    ANY_SQUAD, FORMAT, NamedIssue, Plan, Problem, Recipients, SquadStore, preflight,
+    ANY_SQUAD, FORMAT, NamedIssue, NamedWorkItem, Plan, Problem, Recipients, SquadStore, preflight,
 };
 use crate::profile::Profile;
 use crate::project::{Project, ProjectStore};
@@ -63,9 +64,10 @@ pub struct Ask {
     /// What the plan should do, in the owner's words.
     #[serde(default)]
     pub goal: Option<String>,
-    /// The issue it is for: a number in the tracker or `owner/repo#N`.
+    /// The issue it is for: a number in the tracker or `owner/repo#N`, or a work item in Azure
+    /// Boards, `ado:<organization>/<project>#N` (#1891).
     #[serde(default, deserialize_with = "issue_of")]
-    pub issue: Option<NamedIssue>,
+    pub issue: Option<Subject>,
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
@@ -101,9 +103,39 @@ pub struct Ask {
     pub attachments: crate::attachments::Attachments,
 }
 
+/// What a plan is drafted for: an issue on GitHub (`#N`, `owner/repo#N`), or a work item in an
+/// Azure DevOps project's Azure Boards (`ado:<organization>/<project>#N`, #1891).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    Issue(NamedIssue),
+    WorkItem(NamedWorkItem),
+}
+
+impl Subject {
+    /// The issue or work item `text` names (`#N`, `N`, `owner/repo#N` or
+    /// `ado:<organization>/<project>#N`); none when it is empty.
+    pub fn parse(text: &str) -> Result<Option<Self>> {
+        let text = text.trim();
+        if let Some(item) = NamedWorkItem::parse(text) {
+            return item.map(|item| Some(Self::WorkItem(item)));
+        }
+        let value = text.strip_prefix('#').unwrap_or(text).trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        match NamedIssue::parse(value) {
+            Some(issue) => Ok(Some(Self::Issue(issue))),
+            None => bail!(
+                "{text:?} isn't an issue: write #N or owner/repo#N, or a work item as \
+                 ado:<organization>/<project>#N"
+            ),
+        }
+    }
+}
+
 fn issue_of<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> std::result::Result<Option<NamedIssue>, D::Error> {
+) -> std::result::Result<Option<Subject>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Issue {
@@ -112,18 +144,10 @@ fn issue_of<'de, D: serde::Deserializer<'de>>(
     }
     match Option::<Issue>::deserialize(d)? {
         None => Ok(None),
-        Some(Issue::Number(n)) if n > 0 => Ok(Some(NamedIssue::Local(n))),
+        Some(Issue::Number(n)) if n > 0 => Ok(Some(Subject::Issue(NamedIssue::Local(n)))),
         Some(Issue::Number(_)) => Err(serde::de::Error::custom("an issue number must be positive")),
         Some(Issue::Text(text)) => {
-            let value = text.trim().strip_prefix('#').unwrap_or(text.trim()).trim();
-            if value.is_empty() {
-                return Ok(None);
-            }
-            NamedIssue::parse(value).map(Some).ok_or_else(|| {
-                serde::de::Error::custom(format!(
-                    "{text:?} isn't an issue: write #N or owner/repo#N"
-                ))
-            })
+            Subject::parse(&text).map_err(|e| serde::de::Error::custom(format!("{e:#}")))
         }
     }
 }
@@ -164,8 +188,9 @@ impl Ask {
         }
         if self.goal().is_empty() && self.issue.is_none() && self.plan().is_empty() {
             bail!(
-                "say what the plan should do (the goal), name an issue (#N or owner/repo#N), or give a plan \
-                 and what should change in it"
+                "say what the plan should do (the goal), name an issue (#N or owner/repo#N) or a \
+                 work item (ado:<organization>/<project>#N), or give a plan and what should \
+                 change in it"
             );
         }
         Ok(())
@@ -195,16 +220,22 @@ impl Ask {
         Ok(Some(projects.find(name)?.clone()))
     }
 
-    /// The request this asks for, with the issue read by [`read_issue`] and the project
-    /// found by [`Ask::project`].
+    /// The request this asks for, with the issue or work item read by [`read_issue`] and the
+    /// project found by [`Ask::project`]. Only an issue's sub-issues come with it (`tree`).
     pub fn request(&self, issue: Option<IssueForDraft>) -> Request {
-        let tree = match (&self.issue, &issue) {
-            (Some(_), Some(_)) => redacted(text_of(&self.tree)),
-            _ => String::new(),
+        let (issue, work_item) = match (self.issue.clone(), issue) {
+            (Some(Subject::Issue(named)), Some(read)) => (Some((named, read)), None),
+            (Some(Subject::WorkItem(named)), Some(read)) => (None, Some((named, read))),
+            _ => (None, None),
+        };
+        let tree = match &issue {
+            Some(_) => redacted(text_of(&self.tree)),
+            None => String::new(),
         };
         Request {
             goal: self.goal().to_owned(),
-            issue: self.issue.clone().zip(issue),
+            issue,
+            work_item,
             tree,
             change: (!self.plan().is_empty()).then(|| Change {
                 plan: self.plan().to_owned(),
@@ -225,6 +256,9 @@ pub struct Request {
     pub goal: String,
     /// The issue it is for: its reference, text and optional parent.
     pub issue: Option<(NamedIssue, IssueForDraft)>,
+    /// The work item in Azure Boards it is for (#1891): its reference, and its title,
+    /// description, acceptance criteria and discussion (see [`tracker::work_item_for_draft`]).
+    pub work_item: Option<(NamedWorkItem, IssueForDraft)>,
     /// The issue's sub-issues and what its issues need, as the board shows them (empty:
     /// not given).
     pub tree: String,
@@ -760,6 +794,16 @@ const DECISIONS: &str = "The owner decided these, each on its date and where it 
     unless the owner's goal or note says otherwise. Don't copy them into the plan: they are \
     private to the owner, and a plan's steps go to peers.";
 
+/// What the drafter is told of a Cargo dependency the issue or work item (`what`) calls for.
+fn deps_hint(what: &str) -> String {
+    format!(
+        "If the {what} calls for adding a Rust crate or changing a Cargo dependency, put `deps` \
+         first in `verify=` on the step that edits Cargo.toml, e.g. `verify=deps,fmt,clippy` if \
+         the folder offers those checks. Let the runtime update Cargo.lock; don't make a \
+         separate step asking the model to run Cargo.\n\n"
+    )
+}
+
 /// The prompt that asks the model for the plan `request` asks for, knowing what
 /// `available` holds.
 pub fn prompt(request: &Request, available: &Available) -> String {
@@ -808,12 +852,9 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                 reference.number()
             );
         }
+        text += &deps_hint("issue");
         text += &format!(
-            "If the issue calls for adding a Rust crate or changing a Cargo dependency, put \
-             `deps` first in `verify=` on the step that edits Cargo.toml, e.g. \
-             `verify=deps,fmt,clippy` if the folder offers those checks. Let the runtime \
-             update Cargo.lock; don't make a separate step asking the model to run Cargo.\n\n\
-             The issue's text, as GitHub has it:\n\n{}\n\n",
+            "The issue's text, as GitHub has it:\n\n{}\n\n",
             wrap(&source, &issue.text)
         );
         if !request.tree.is_empty() {
@@ -829,6 +870,24 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                 wrap_limited(&format!("{source} sub-issues"), &request.tree, MAX_TREE)
             );
         }
+    }
+    if let Some((item, read)) = &request.work_item {
+        let project = tracker::BoardsProject::parse(&item.project)
+            .map_or_else(|_| item.project.clone(), |project| project.name());
+        text += &format!(
+            "## The work item it is for\n\nThe plan works on work item {item} in the Azure \
+             Boards of Azure DevOps project {project}. Write `track: {item}`: the run's Tasks \
+             go under that work item and its comments go there, and the work item keeps its \
+             state. The run is tracked in that project, so the plan names no GitHub issue (no \
+             `track: #N`, `track: owner/repo#N` or `issue=`), and no step gets the work item's \
+             text: say in each step's own words what it needs of it.\n\n"
+        );
+        text += &deps_hint("work item");
+        text += &format!(
+            "The work item's title, description, acceptance criteria and discussion, as Azure \
+             Boards has them:\n\n{}\n\n",
+            wrap(&format!("work item:{item}"), &read.text)
+        );
     }
     if let Some(project) = &request.project {
         let name = &project.name;
@@ -908,15 +967,18 @@ pub fn prompt(request: &Request, available: &Available) -> String {
              request or the linked tracker says, write `tracker: ado:organization/project` (for \
              example `tracker: ado:acme/shop`): the run gets a work item there and each step a \
              Task under it, and the plan names no GitHub issue (no `track: #N`, \
-             `track: owner/repo#N` or `issue=`). What stays off GitHub stays off Azure Boards \
-             too.\n\n\
+             `track: owner/repo#N` or `issue=`). To work on an existing work item there instead, \
+             write `track: ado:organization/project#N` (for example `track: ado:acme/shop#42`): \
+             the run's Tasks go under that work item. What stays off GitHub stays off Azure \
+             Boards too.\n\n\
              Without a `track:` line, the run is tracked as a new issue, with a sub-issue per \
              step and each result commented on its issue, if there is a tracking repository. \
              Results that may hold Microsoft 365 content stay off GitHub anyway. Never put \
              private source text in plan descriptions, claims or steps that will be posted there.\n\n\
-             Name an existing run issue or give a new issue a title with `track:` only if the \
-             owner asks for it, or as the issue section above says. Otherwise leave `track:` out, \
-             except that you may write `track: off` if the owner asks for an untracked run or \
+             Name an existing run issue or work item, or give a new issue a title, with `track:` \
+             only if the owner asks for it, or as the issue or work item section above says. \
+             Otherwise leave `track:` out, except that you may write `track: off` if the owner \
+             asks for an untracked run or \
              the work draws on private content, such as Microsoft 365 (`workiq=`, `@workiq` steps) \
              or personal data, and would otherwise be tracked in a repository that shouldn't \
              hold it. If you write `track: off`, start the plan with a comment that says why.";
@@ -1103,6 +1165,12 @@ fn header(provider: Provider, model: Option<&str>, request: &Request) -> String 
                 .as_ref()
                 .map(|(reference, _)| format!("issue {reference}"))
         })
+        .or_else(|| {
+            request
+                .work_item
+                .as_ref()
+                .map(|(reference, _)| format!("work item {reference}"))
+        })
         .or_else(|| request.change.as_ref().and_then(|c| subject_of(&c.plan)))
         .or_else(|| request.change.as_ref().and_then(|c| line(&c.note)))
         .unwrap_or_default();
@@ -1245,8 +1313,13 @@ pub fn provider_for(profile: &Profile, asked: Option<Provider>) -> Result<Provid
     }
 }
 
-/// Reads the issue and its parent from the named repository or the main tracker.
-pub async fn read_issue(profile: &Profile, issue: &NamedIssue) -> Result<IssueForDraft> {
+/// Reads the issue and its parent from the named repository or the main tracker, or the work
+/// item from its project's Azure Boards (see [`tracker::work_item_for_draft`]).
+pub async fn read_issue(profile: &Profile, issue: &Subject) -> Result<IssueForDraft> {
+    let issue = match issue {
+        Subject::Issue(issue) => issue,
+        Subject::WorkItem(item) => return tracker::work_item_for_draft(profile, item).await,
+    };
     let tracker = match issue.repo() {
         Some(repo) => tracker::open_repo(profile, repo, Slot::Main).await?,
         None => match tracker::open(profile, Slot::Main).await? {
@@ -2461,7 +2534,7 @@ mod tests {
     fn a_request_needs_a_goal_an_issue_or_a_plan_and_a_note() {
         let ask = |goal: &str, issue: Option<u64>, plan: &str, note: &str| Ask {
             goal: Some(goal.into()),
-            issue: issue.map(NamedIssue::Local),
+            issue: issue.map(|number| Subject::Issue(NamedIssue::Local(number))),
             plan: Some(plan.into()),
             note: Some(note.into()),
             ..Ask::default()
@@ -2479,6 +2552,6 @@ mod tests {
             assert!(err.contains(says), "{err}");
         }
         let issue: Ask = serde_json::from_value(serde_json::json!({ "issue": "#12" })).unwrap();
-        assert_eq!(issue.issue, Some(NamedIssue::Local(12)));
+        assert_eq!(issue.issue, Some(Subject::Issue(NamedIssue::Local(12))));
     }
 }

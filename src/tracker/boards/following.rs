@@ -36,7 +36,9 @@ struct BoardsRun {
     info: PlanInfo,
     /// Whether the steps' instructions stay off Azure Boards.
     hide: bool,
-    run_states: States,
+    /// The states of the run's work item's type; none for a work item the plan names
+    /// (`track: ado:…#N`), whose state the run never changes: it may hold other work.
+    run_states: Option<States>,
     task_states: States,
     /// The run's work item.
     item: WorkItem,
@@ -51,7 +53,9 @@ impl BoardsRun {
     /// Makes the run's work item, of the link's type or the process's backlog type, then a
     /// Task for each step under it. The account must read work items to learn their types'
     /// states, and write them to make the run's: without either, it fails saying so, and
-    /// nothing is made. A Task it can't make is a problem of the run's, which goes on.
+    /// nothing is made. A Task it can't make is a problem of the run's, which goes on. A plan
+    /// that names a work item (`track: ado:…#N`) gets no work item of its own: its Tasks go
+    /// under that one, which first says which run works on it.
     async fn begin(
         boards: Boards,
         link: &BoardsLink,
@@ -60,28 +64,47 @@ impl BoardsRun {
         agent: &str,
         info: &PlanInfo,
     ) -> Result<Self> {
-        let run_type = match &link.work_item_type {
-            Some(kind) => kind.clone(),
-            None => boards.backlog_type().await?,
-        };
-        let run_states = boards.states(&run_type).await?;
-        let task_states = boards.states(TASK).await?;
         let hide = link.hide_plan_details;
-        let title = match &plan.track {
-            Some(Track::New(title)) => title.clone(),
-            _ => default_title(plan, hide),
-        };
-        let made = boards
-            .create(
-                &run_type,
-                &clip(&title, MAX_TITLE),
-                &text::run_description(plan, run_id, agent, info.plan, hide),
-            )
-            .await?;
-        let item = WorkItem {
-            id: made.id,
-            url: boards.project.item_url(made.id),
-            state: made.state,
+        let (item, run_states, task_states) = match plan.run_work_item() {
+            Some(named) => {
+                let (_, state) = boards.show(named.id).await?;
+                let task_states = boards.states(TASK).await?;
+                // Its comment comes before any Task: an account that can't write work items
+                // there changes nothing.
+                let comment = text::works_on(plan, run_id, agent, info.plan, hide);
+                boards.update(named.id, None, Some(&comment)).await?;
+                let item = WorkItem {
+                    id: named.id,
+                    url: boards.project.item_url(named.id),
+                    state,
+                };
+                (item, None, task_states)
+            }
+            None => {
+                let run_type = match &link.work_item_type {
+                    Some(kind) => kind.clone(),
+                    None => boards.backlog_type().await?,
+                };
+                let run_states = boards.states(&run_type).await?;
+                let task_states = boards.states(TASK).await?;
+                let title = match &plan.track {
+                    Some(Track::New(title)) => title.clone(),
+                    _ => default_title(plan, hide),
+                };
+                let made = boards
+                    .create(
+                        &run_type,
+                        &clip(&title, MAX_TITLE),
+                        &text::run_description(plan, run_id, agent, info.plan, hide),
+                    )
+                    .await?;
+                let item = WorkItem {
+                    id: made.id,
+                    url: boards.project.item_url(made.id),
+                    state: made.state,
+                };
+                (item, Some(run_states), task_states)
+            }
         };
         let mut run = Self {
             boards,
@@ -127,7 +150,7 @@ impl BoardsRun {
     }
 
     /// The run of `plan` on the work item and Tasks `tracked` names, which a run made, as they
-    /// are now: nothing is made again.
+    /// are now: nothing is made again. A work item the plan names keeps its state.
     async fn taken_up(
         boards: Boards,
         link: &BoardsLink,
@@ -139,7 +162,15 @@ impl BoardsRun {
     ) -> Result<Self> {
         let issue = tracked.issue.as_ref().context("the run wasn't tracked")?;
         let (run_type, state) = boards.show(issue.number).await?;
-        let run_states = boards.states(&run_type).await?;
+        let named = plan.run_work_item().is_some_and(|named| {
+            named.id == issue.number
+                && BoardsProject::parse(&named.project).is_ok_and(|p| p.same(&boards.project))
+        });
+        let run_states = if named {
+            None
+        } else {
+            Some(boards.states(&run_type).await?)
+        };
         let task_states = boards.states(TASK).await?;
         let mut problems = tracked.problems.clone();
         let mut tasks = BTreeMap::new();
@@ -210,25 +241,27 @@ impl BoardsRun {
         }
     }
 
-    /// Sets work item `item` (the run's, or step `step`'s Task) to `state` with `comment`;
-    /// nothing when it is in that state already and there is nothing to say.
-    async fn set(&mut self, step: Option<&str>, item: &WorkItem, state: &str, comment: &str) {
-        let moves = !item.is(state);
-        if !moves && comment.is_empty() {
+    /// Sets work item `item` (the run's, or step `step`'s Task) to `state`, if it has one, with
+    /// `comment`; nothing when it is in that state already and there is nothing to say.
+    async fn set(
+        &mut self,
+        step: Option<&str>,
+        item: &WorkItem,
+        state: Option<&str>,
+        comment: &str,
+    ) {
+        let moves = state.filter(|state| !item.is(state));
+        if moves.is_none() && comment.is_empty() {
             return;
         }
         let comment = (!comment.is_empty()).then_some(comment);
-        match self
-            .boards
-            .update(item.id, moves.then_some(state), comment)
-            .await
-        {
+        match self.boards.update(item.id, moves, comment).await {
             Ok(()) => {
                 let changed = match step {
                     Some(step) => self.tasks.get_mut(step),
                     None => Some(&mut self.item),
                 };
-                if let Some(changed) = changed {
+                if let (Some(changed), Some(state)) = (changed, moves) {
                     changed.state = Some(state.to_owned());
                 }
             }
@@ -268,9 +301,11 @@ impl BoardsRun {
                 } else {
                     String::new()
                 };
-                if !self.item.is(&self.run_states.in_progress) {
-                    let (item, state) = (self.item.clone(), self.run_states.in_progress.clone());
-                    self.set(None, &item, &state, "").await;
+                // The run's own work item goes in progress: one the plan names keeps its state.
+                let started = self.run_states.as_ref().map(|s| s.in_progress.clone());
+                if let Some(state) = started.filter(|state| !self.item.is(state)) {
+                    let item = self.item.clone();
+                    self.set(None, &item, Some(&state), "").await;
                 }
                 (active, comment)
             }
@@ -348,7 +383,8 @@ impl BoardsRun {
                 (back, comment)
             }
         };
-        self.set(Some(&step.id), &task, &target, &comment).await;
+        self.set(Some(&step.id), &task, Some(&target), &comment)
+            .await;
         if let Some((number, url)) = merged {
             self.close_carried(step, number, &url).await;
         }
@@ -367,7 +403,7 @@ impl BoardsRun {
                 continue;
             };
             let comment = text::merged(&step, number, url, &closed);
-            self.set(Some(&step), &task, &closed, &comment).await;
+            self.set(Some(&step), &task, Some(&closed), &comment).await;
         }
     }
 
@@ -396,13 +432,14 @@ impl BoardsRun {
                 None => &pulls[0],
             };
             let comment = text::merged(&step.id, pull.number, &pull.url, &closed);
-            self.set(Some(&step.id), &task, &closed, &comment).await;
+            self.set(Some(&step.id), &task, Some(&closed), &comment)
+                .await;
         }
     }
 
     /// Ends the run on its work item: a comment with its summary and links, and resolved once
     /// it passed and every Task is closed, in progress while some wait for pull requests, or
-    /// back to its Proposed state once it failed.
+    /// back to its Proposed state once it failed. A work item the plan names keeps its state.
     async fn finish(&mut self, run: &RunRecord) {
         let succeeded = run.passed()
             || (run.claims.is_empty()
@@ -420,22 +457,22 @@ impl BoardsRun {
             .filter(|(_, task)| !task.is(closed))
             .map(|(step, task)| (step.clone(), task.id))
             .collect();
-        let ending = if !succeeded {
-            Ending::Back(self.run_states.proposed.clone())
-        } else if open.is_empty() {
-            Ending::Resolved(self.run_states.resolved().to_owned())
-        } else {
-            Ending::Waiting(self.run_states.in_progress.clone(), open)
+        let ending = match &self.run_states {
+            None => Ending::Kept(format!("{}#{}", self.boards.project, self.item.id)),
+            Some(states) if !succeeded => Ending::Back(states.proposed.clone()),
+            Some(states) if open.is_empty() => Ending::Resolved(states.resolved().to_owned()),
+            Some(states) => Ending::Waiting(states.in_progress.clone(), open),
         };
         let tasks = self.tracked().steps;
         let comment = text::summary(run, &tasks, &self.boards.owner(), &ending);
         let state = match &ending {
             Ending::Resolved(state) | Ending::Waiting(state, _) | Ending::Back(state) => {
-                state.clone()
+                Some(state.clone())
             }
+            Ending::Kept(_) => None,
         };
         let item = self.item.clone();
-        self.set(None, &item, &state, &comment).await;
+        self.set(None, &item, state.as_deref(), &comment).await;
     }
 }
 
@@ -468,7 +505,8 @@ pub(super) async fn start_with(
 
 /// Takes the tracking of `plan`'s run up again on the work item and Tasks `tracked` names:
 /// after its agent restarted, or for run `run_id`, which resumes the stopped run that made them
-/// (`resumes`), saying so on the work item, which goes in progress again. Nothing is made again.
+/// (`resumes`), saying so on the work item, which goes in progress again (but for one the plan
+/// names, which keeps its state). Nothing is made again.
 pub(in crate::tracker) async fn resume(
     profile: &Profile,
     plan: &Plan,
@@ -507,8 +545,9 @@ pub(super) async fn resume_with(
             agent,
             &run_name(earlier.plan, &earlier.run),
         );
-        let (item, state) = (run.item.clone(), run.run_states.in_progress.clone());
-        run.set(None, &item, &state, &comment).await;
+        let item = run.item.clone();
+        let state = run.run_states.as_ref().map(|s| s.in_progress.clone());
+        run.set(None, &item, state.as_deref(), &comment).await;
     }
     Ok(follow(run, plan))
 }

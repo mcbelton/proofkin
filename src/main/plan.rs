@@ -186,7 +186,8 @@ examples:
 pub(super) struct PlanDraftArgs {
     /// What the plan should do, in your words (at most 4000 characters).
     goal: Option<String>,
-    /// The issue the plan is for (#N in the tracker, or owner/repo#N).
+    /// The issue the plan is for (#N in the tracker, or owner/repo#N), or a work item in an
+    /// Azure DevOps project's Azure Boards (ado:<organization>/<project>#N).
     #[arg(long, value_name = "ISSUE")]
     issue: Option<String>,
     /// The provider whose model writes it (default: the first the profile is signed
@@ -551,12 +552,9 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
             };
             let issue = issue
                 .as_deref()
-                .map(|raw| {
-                    proofkin::plan::NamedIssue::parse(raw).with_context(|| {
-                        format!("{raw:?} isn't an issue: write #N or owner/repo#N")
-                    })
-                })
-                .transpose()?;
+                .map(proofkin::plan_draft::Subject::parse)
+                .transpose()?
+                .flatten();
             let ask = proofkin::plan_draft::Ask {
                 goal,
                 issue,

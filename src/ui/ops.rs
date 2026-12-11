@@ -332,12 +332,14 @@ async fn draft_plan_attached(
             .map_err(|e| super::images::refused(format!("{e:#}")))?;
     }
     let model = model.with_images(crate::images::as_told(&ask.images, &told));
+    // An issue or work item it can't read is refused by its field, so the page says why there.
     let issue = match &ask.issue {
-        Some(n) => Some(
-            plan_draft::read_issue(&profile, n)
-                .await
-                .map_err(|e| bad_request(format!("{e:#}")))?,
-        ),
+        Some(n) => Some(plan_draft::read_issue(&profile, n).await.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("{e:#}"), "field": "issue" })),
+            )
+        })?),
         None => None,
     };
     s.agent.settle_peers().await;

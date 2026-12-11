@@ -3422,10 +3422,12 @@ them.
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
   - Say *What should the plan do?*, name an issue if you like (`#42` in the main
-    [tracker's repository](#tracked-work), or `acme/reports#42`), and pick **Provider**, **Model** and **Reasoning** as
-    in **Run task** on **This agent**. Choose a provider your profile is signed in to,
-    then keep its defaults or pick an allowed model and reasoning level. Then press
-    **Draft plan**.
+    [tracker's repository](#tracked-work), or `acme/reports#42`) or a work item in Azure
+    Boards (`ado:acme/shop#42`, no GitHub sign-in needed:
+    [Drafting a plan for a work item](docs/azure-devops.md#drafting-a-plan-for-a-work-item)),
+    and pick **Provider**, **Model** and **Reasoning** as in **Run task** on **This agent**.
+    Choose a provider your profile is signed in to, then keep its defaults or pick an
+    allowed model and reasoning level. Then press **Draft plan**.
   - The **+** under the text box attaches images, documents, knowledge topics and links for
     the model to read ([Attachments in a message](#attachments-in-a-message)).
   - **Model** lists what your profile's accounts offer. On an agent that only delegates,
@@ -3442,6 +3444,9 @@ them.
   - **Run plan** stays your click, with the editor's check and tracking choice.
     The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
     you.
+  - An issue or work item the agent can't read is refused before any model is asked:
+    **Describe** says why next to its field (*Couldn't read work item 42 of acme/shop: …*)
+    and keeps what you typed.
 - **From the command line:** `plan draft` prints the plan, or writes it to `--out`, then
   its problems. It exits 1 while errors remain. Choose a provider with `--using`, or
   override its defaults with `--model <name>` and `--effort <level>`. With
@@ -3451,6 +3456,7 @@ them.
   ```powershell
   proofkin plan draft "Add CSV export to the reports page, with tests" --using copilot --model claude-sonnet-5.5 --effort low --profile boss > csv.plan
   proofkin plan draft --issue acme/reports#42 --using claude --profile boss --out issue-42.plan
+  proofkin plan draft --issue ado:acme/shop#42 --profile boss --out work-item-42.plan   # an Azure Boards work item
   proofkin plan draft --from csv.plan --note "add a review by #qa before the sign-off" --profile boss --out csv.plan
   proofkin plan draft "Let customers see their orders" --project shop --profile boss --out orders.plan
   ```
@@ -3464,9 +3470,11 @@ them.
   answers `{plan, problems, provider, model, effort, tries, untracked?, offers?}`. With no provider
   named, the first signed-in provider writes it. Omit model or effort to use the profile's
   default.
-  Issue references can be a number or an `owner/repo#N` string.
+  Issue references can be a number or an `owner/repo#N` string, and an Azure Boards work
+  item an `ado:organization/project#N` string.
   Invalid or disallowed model and reasoning choices are refused with HTTP 400 before
-  looking up an issue or asking a model. Progress goes out as events.
+  looking up an issue or asking a model. An issue or work item it can't read is refused with
+  HTTP 400 and `"field": "issue"`, its `error` saying why. Progress goes out as events.
 
 **What the model gets:**
 - The goal, at most 4,000 characters, with secrets redacted. With an issue, the issue's
@@ -3475,7 +3483,11 @@ them.
   to put `issue=#N` on the step that does the work, so its pull request closes the issue
   on merge, and to use `track:` for a known parent. It uses `track: #N` for work split
   into sub-issues, leaving #N open. Both forms take `#N` or `owner/repo#N`, but don't
-  name the same issue both ways. To change a plan, the model gets the plan and your note.
+  name the same issue both ways. With a work item in Azure Boards
+  (`ado:organization/project#N`), its title, description, acceptance criteria and
+  discussion, as external content, and the model is told to name it with `track:`
+  ([Drafting a plan for a work item](docs/azure-devops.md#drafting-a-plan-for-a-work-item)).
+  To change a plan, the model gets the plan and your note.
 - A reference of the plan format: every step kind and option the parser takes. It is kept
   next to the parser, and a test fails when the parser takes something it doesn't name.
 - What to start the plan with: a `kind:` line, from what the plan should do (and the
@@ -5176,8 +5188,8 @@ web after ship-api @bob:web Show the orders from the new endpoint
 ship-web after web pr @bob:web
 ```
 
-- Its run is tracked in the project's tracker, unless `tracker:` or `track: owner/repo#N`
-  names another. Its `wait: #N` lines name issues there.
+- Its run is tracked in the project's tracker, unless `tracker:`, `track: owner/repo#N` or
+  `track: ado:organization/project#N` names another. Its `wait: #N` lines name issues there.
 - With [automatic merges](#what-the-boss-does-by-itself) on, its pull requests merge in the
   project's order. A ready pull request in a repository that lands later waits, out of its
   [merge queue](#the-merge-queue), until the plan's pull requests in the repositories that
@@ -5290,8 +5302,8 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
 | `tracker: owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. |
-| `track: #N`, `track: owner/repo#N`, `track: title` or `track: off` | Works on an existing issue, creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
-| `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:` or `track: owner/repo#N` names another, and its pull requests merge in the project's order. |
+| `track: #N`, `track: owner/repo#N`, `track: ado:organization/project#N`, `track: title` or `track: off` | Works on an existing issue, or an existing [Azure Boards work item](docs/azure-devops.md#a-work-item-you-name) (its Tasks go under it), creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
+| `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:`, `track: owner/repo#N` or `track: ado:organization/project#N` names another, and its pull requests merge in the project's order. |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
 | `delegate: off` | Keeps this plan's sign-offs and declined pull request comments for people, even if delegated sign-offs are on. |
 | `checks: local`, `ci` or `auto` | Says where steps whose work goes to a `pr` step run the checks their folder's pull request CI also runs: on the worker, [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster. Overrides the profile's `plan checks`. |
@@ -6664,7 +6676,8 @@ tracker repository or a tracker link. Link a tracker if you want its repository 
 used by default. With no link and no repository named for the run, it stays untracked.
 
 **Tracked work in Azure Boards.** A run can be tracked in an Azure DevOps project's Azure
-Boards instead (#1891): set `tracker: ado:organization/project` in the plan, or link the
+Boards instead (#1891): set `tracker: ado:organization/project` in the plan, or use
+`track: ado:organization/project#N` to work on an existing work item there, or link the
 project as a tracker (`proofkin tracker link ado:acme/shop`, with `--for tasks` for task
 plans, or **Link** on the **Tracker** card). The run gets a work item of the project's
 backlog type (User Story, Product Backlog Item, Issue or Requirement), or of the type the
@@ -6676,6 +6689,17 @@ every Task closed. Proofkin makes them with the account of a repository you conn
 that project, which needs Work Items (Read & write) there; without it, the run goes on
 untracked. Such a run works on no GitHub issue (`track: #N`, `issue=`), and has no plan
 record, labels or GitHub Project board. See [Azure Boards](docs/azure-devops.md#azure-boards).
+
+With `track: ado:organization/project#N`, the run works on that work item as
+`track: owner/repo#N` works on an issue, and makes none of its own: it comments on work item N
+as the run starts, resumes and ends, puts its Tasks under it, and leaves its state as it is,
+since it may hold other work
+([A work item you name](docs/azure-devops.md#a-work-item-you-name)).
+[Drafting a plan with a model](#drafting-a-plan-with-a-model) takes such a work item where it
+takes an issue: Proofkin reads its title, description, acceptance criteria and discussion with
+the same account, which needs only Work Items (Read) for that, and the model gets them as
+external content
+([Drafting a plan for a work item](docs/azure-devops.md#drafting-a-plan-for-a-work-item)).
 
 If all work folders that report a repository name the same one on your GitHub host and
 it's different from the tracking repository, the plan check warns and offers to add
@@ -8614,10 +8638,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     the step your cursor is on, in the place the plan syntax expects (skills you click
     add up, who runs it is replaced), or starts a new step on an empty line, then
     selects what to type next.
-  - **Describe**: say what the plan should do (or name an issue), and your profile's model
-    writes it into the other two views, checked; with a plan in the editor, say what
-    should change. **Draft with a model…**, beside **Start from a playbook…**, opens the
-    editor here. See [Drafting a plan with a model](#drafting-a-plan-with-a-model).
+  - **Describe**: say what the plan should do (or name an issue, or a work item in Azure
+    Boards), and your profile's model writes it into the other two views, checked; with a
+    plan in the editor, say what should change. **Draft with a model…**, beside **Start
+    from a playbook…**, opens the editor here. See
+    [Drafting a plan with a model](#drafting-a-plan-with-a-model).
   - **Graph**: the plan's steps drawn from its text and drawn again as it changes, with the
     plan check's problems marked on their steps (red for an error, amber for a warning).
     See [The plan graph](#the-plan-graph).
@@ -8677,7 +8702,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the plan on its own at set times ([scheduled plans](#scheduled-plans)). When you're
   signed in to GitHub, **Track on GitHub** lets you pick a **New issue** (with a sub-issue
   per step), an **Existing issue…** (`#N` in **Repository**, or `owner/repo#N`), or
-  **Don't track**. **Repository** shows the plan's tracking destination. Type another
+  **Don't track**. For a run tracked in Azure Boards it is **Track in Azure Boards**, with
+  **New work item** and **Existing work item…** (`#N` in the project, or
+  `ado:organization/project#N`, as a draft for a work item writes it), and needs no GitHub
+  sign-in ([A work item you name](docs/azure-devops.md#a-work-item-you-name)).
+  **Repository** shows the plan's tracking destination. Type another
   `owner/repo` to set `tracker:`; clear it or enter the linked default to remove that
   line. With no link or repository named, the note says the run won't be tracked.
   Otherwise it names the repository, who can read its issues, the board and the assignee.
@@ -9654,8 +9683,8 @@ checks, squads with the built-in `#any`, and each peer's [capacity](#capacity)),
 (one peer's or squad's load, machine, last hour, checks' typical costs and when it is
 expected to have room), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
 the result, up to `wait_seconds`), `cancel_task`, `check_plan`, `draft_plan` (the
-profile's model writes a plan from a goal, an issue, or a plan and a note, and answers it
-with its problems; it runs nothing: see [Drafting a plan with a
+profile's model writes a plan from a goal, an issue or an Azure Boards work item, or a plan
+and a note, and answers it with its problems; it runs nothing: see [Drafting a plan with a
 model](#drafting-a-plan-with-a-model)), `run_plan` (an evidence
 plan), `get_run` (its evidence report) and `import_spec` ([Spec Kit and
 OpenSpec](#spec-kit-and-openspec)). For the [agent factory](#the-agent-factory):
@@ -10207,7 +10236,7 @@ kept plans change.
     the plan, then each of its steps with its task, status, where it runs, its live
     progress and its run. For an id no plan has, it says the plan isn't found.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
-  - `read_issue`: an issue with its sub-issues and needs.
+  - `read_issue`: an issue on GitHub with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log as a
     CI-fix round shows it: whole, or an excerpt of its first failures and its last lines),
     review threads and diff, cut to a size.
@@ -10219,10 +10248,12 @@ kept plans change.
     as it was then): only this session's, and for a turn on a peer only what that peer may
     have now ([Attachments in a message](#attachments-in-a-message)).
   - `check_plan`: the plan check **Run plan** uses, on a plan text.
-  - `draft_plan`: a plan drafted from a goal or an issue (or a plan changed by a note),
-    as the plan editor's drafting does, with the session's provider and model. For a turn
-    that runs on a peer, the drafter reads none of your decisions: the plan goes back to the
-    peer's model.
+  - `draft_plan`: a plan drafted from a goal, an issue or a work item in Azure Boards
+    (`ado:organization/project#N`, see
+    [Drafting a plan for a work item](docs/azure-devops.md#drafting-a-plan-for-a-work-item)),
+    or a plan changed by a note, as the plan editor's drafting does, with the session's
+    provider and model. For a turn that runs on a peer, the drafter reads none of your
+    decisions: the plan goes back to the peer's model.
   - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
