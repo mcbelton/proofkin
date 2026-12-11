@@ -210,10 +210,11 @@ pub struct PullRound {
 }
 
 impl PullRound {
-    pub(crate) fn ci(check: &str, pushed: bool) -> Self {
+    /// A CI round about failed checks `checks`, which pushed a fix or not.
+    pub(crate) fn ci(checks: Vec<String>, pushed: bool) -> Self {
         Self {
             kind: RoundKind::Ci,
-            failing_checks: vec![check.to_owned()],
+            failing_checks: checks,
             pushed,
         }
     }
@@ -1862,7 +1863,7 @@ mod tests {
         trace.started(&ship.id, "bob");
         trace.resumed(&ship.id);
         for round in [
-            PullRound::ci("lint", true),
+            PullRound::ci(vec!["lint".to_owned()], true),
             PullRound::conflict(true),
             PullRound::review(false),
         ] {

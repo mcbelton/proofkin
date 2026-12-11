@@ -742,10 +742,10 @@ impl MaintenanceRounds {
         retry
     }
 
-    /// What failed check `check` on `head` waits for, when it waits for a person. Once the
+    /// What failed checks `checks` on `head` wait for, when they wait for a person. Once the
     /// rounds are used up, it says how they were used and what Retry does, or that a person
     /// pushes a fix once the head's Retry is used (#1680).
-    pub(crate) fn ci_person_wait(&self, head: &str, check: &str) -> String {
+    pub(crate) fn ci_person_wait(&self, head: &str, checks: &[String]) -> String {
         if !self.exhausted() {
             return "a person to fix CI".to_owned();
         }
@@ -755,13 +755,16 @@ impl MaintenanceRounds {
             "its {} rounds are used up (review rounds {reviews}, CI fixes {fixes})",
             reviews + fixes
         );
+        let named = crate::worktree::conflicts_named(checks);
         if self.can_ask_ci(head) {
+            let failed = if checks.len() == 1 { "failed" } else { "fail" };
             format!(
-                "a person: {used} and `{check}` failed on `{short}`; Retry starts one more CI fix"
+                "a person: {used} and {named} {failed} on `{short}`; Retry starts one more CI fix"
             )
         } else {
+            let fails = if checks.len() == 1 { "fails" } else { "fail" };
             format!(
-                "a person to push a fix: {used}, and `{check}` still fails on `{short}` after \
+                "a person to push a fix: {used}, and {named} still {fails} on `{short}` after \
                  the CI fix Retry started"
             )
         }
@@ -785,6 +788,16 @@ impl MaintenanceRounds {
     /// The re-run of failed job `job` on `head`, if there was one.
     pub(crate) fn ci_rerun(&self, head: &str, job: &str) -> Option<&super::ci::CiRerun> {
         self.ci_reruns.get(&(head.to_owned(), job.to_owned()))
+    }
+
+    /// The failed jobs re-run on `head` because they failed for GitHub's reasons, each with
+    /// its check's name.
+    pub(crate) fn ci_reruns_on(&self, head: &str) -> Vec<(String, super::ci::CiRerun)> {
+        self.ci_reruns
+            .iter()
+            .filter(|((at, _), _)| at == head)
+            .map(|((_, job), rerun)| (job.clone(), rerun.clone()))
+            .collect()
     }
 
     pub(crate) fn record_ci_rerun(&mut self, head: &str, job: &str, rerun: super::ci::CiRerun) {
@@ -1248,6 +1261,7 @@ mod tests {
     #[test]
     fn once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head() {
         let (earlier, head) = ("a".repeat(40), "b".repeat(40));
+        let test = ["test".to_owned()];
         let fail = |rounds: &mut MaintenanceRounds, head: &str| {
             let retry = rounds.ci_retries.get_mut(head).unwrap();
             retry.done = true;
@@ -1260,7 +1274,7 @@ mod tests {
         left.ci_retries.insert(head.clone(), RetryRound::default());
         fail(&mut left, &head);
         assert!(!left.exhausted() && left.ci_needs_person(&head));
-        assert_eq!(left.ci_person_wait(&head, "test"), "a person to fix CI");
+        assert_eq!(left.ci_person_wait(&head, &test), "a person to fix CI");
         for _ in 0..2 {
             assert!(left.can_ask_ci(&head));
             left.ask_ci(&head);
@@ -1282,7 +1296,7 @@ mod tests {
         assert!(rounds.exhausted() && !rounds.can_fix_ci(&head));
         assert!(rounds.ci_needs_person(&head));
         assert_eq!(
-            rounds.ci_person_wait(&head, "test"),
+            rounds.ci_person_wait(&head, &test),
             "a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` \
              failed on `bbbbbbb`; Retry starts one more CI fix"
         );
@@ -1295,7 +1309,7 @@ mod tests {
         assert!(!rounds.can_fix_ci(&head) && rounds.ci_needs_person(&head));
         assert!(!rounds.can_ask_ci(&head));
         assert_eq!(
-            rounds.ci_person_wait(&head, "test"),
+            rounds.ci_person_wait(&head, &test),
             "a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), \
              and `test` still fails on `bbbbbbb` after the CI fix Retry started"
         );
@@ -1318,14 +1332,15 @@ mod tests {
             ci_heads: vec!["a".repeat(40)],
             ..ReviewThreads::default()
         });
-        let wait = rounds.ci_person_wait(&head, "test");
+        let test = ["test".to_owned()];
+        let wait = rounds.ci_person_wait(&head, &test);
         let retry = rounds.ask_ci(&head);
         retry.done = true;
         retry.needs_person = true;
         rounds.end_ci(&head, true);
 
         assert!(rounds.ci_needs_person(&head) && rounds.can_ask_ci(&head));
-        assert_eq!(rounds.ci_person_wait(&head, "test"), wait);
+        assert_eq!(rounds.ci_person_wait(&head, &test), wait);
         assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
         rounds.ask_ci(&head);
         assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));

@@ -5101,7 +5101,8 @@ ship after ok pr @alice:shop
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
-  Proofkin commits `Fix CI: <job>` and pushes only if the remote head is unchanged. The
+  Proofkin commits `Fix CI: <job>` (with several failed checks, each one's name) and pushes
+  only if the remote head is unchanged. The
   comment and progress note name the files the fix changed (up to 30, then how many
   more) and give the model's one-sentence reason (with secrets redacted and cut to 300
   characters). If the model gave no reason, they say so. They also name the job, model
@@ -5131,7 +5132,11 @@ ship after ok pr @alice:shop
   any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
   once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
   re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
-  say the re-run was tried. It tries a failed head only once automatically
+  say the re-run was tried. A CI fix that waited for a free slot reads the head's checks again
+  once it has one, by the latest attempt of each check run, and fixes the checks failing then.
+  It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
+  ([the checks failing once it has its slot](docs/ci-fix-logs.md#the-checks-failing-once-it-has-its-slot)).
+  It tries a failed head only once automatically
   and uses at most two of the three shared rounds for CI. You can ask for another round on the
   failed head. Once the three rounds are used up (#1680), failed checks on the head wait for a
   person, whatever made the head, a review round's commit included: no CI fix starts by
