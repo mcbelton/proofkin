@@ -43,6 +43,14 @@ pub struct Topic {
     /// signal; none: [`confidence::DEFAULT_FRESH_DAYS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_days: Option<u32>,
+    /// The tone the writing step writes its replies in, where the place sets none (see
+    /// [`writing::AppliedTone`]); none: professional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<writing::Tone>,
+    /// The owner's style note for its replies, one line of at most
+    /// [`writing::MAX_STYLE_CHARS`] characters; none without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// Its sources (see [`sources`]): files, links and Microsoft 365 searches the owner
     /// added to it, each kept as a knowledge base topic it answers from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,9 +139,26 @@ impl Topic {
             post_at: None,
             draft_at: None,
             fresh_days: None,
+            tone: None,
+            style: None,
             sources: Vec::new(),
             other: Map::new(),
         }
+    }
+
+    /// The topic with `tone` and the style note `style`, trimmed, for its replies: none, or
+    /// an empty note, for none. [`Topic::check`] refuses a note of more than one line or
+    /// longer than [`writing::MAX_STYLE_CHARS`] characters.
+    pub fn with_tone(mut self, tone: Option<writing::Tone>, style: &str) -> Self {
+        self.tone = tone;
+        let style = style.trim();
+        self.style = (!style.is_empty()).then(|| style.to_owned());
+        self
+    }
+
+    /// The tone the topic sets, with its style note, if it sets either.
+    pub fn tone_set(&self) -> Option<writing::ToneSet> {
+        writing::ToneSet::of(self.tone, self.style.as_deref())
     }
 
     /// The topic with the thresholds `thresholds` (see [`confidence::Applied`]) and its
@@ -186,7 +211,8 @@ impl Topic {
     }
 
     /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
-    /// `about`, `knowledge`, `skills`, `mcp`, `expert`, `post_at`, `draft_at` or `fresh_days`.
+    /// `about`, `knowledge`, `skills`, `mcp`, `expert`, `post_at`, `draft_at`, `fresh_days`
+    /// or `style`.
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -201,7 +227,17 @@ impl Topic {
         }
         self.check_mcp(profile).map_err(|e| ("mcp", e))?;
         self.check_expert().map_err(|e| ("expert", e))?;
-        self.check_confidence()
+        self.check_confidence()?;
+        self.check_style().map_err(|e| ("style", e))
+    }
+
+    /// Fails unless the topic's style note, if it has one, is one line of at most
+    /// [`writing::MAX_STYLE_CHARS`] characters.
+    pub(super) fn check_style(&self) -> Result<()> {
+        if let Some(style) = &self.style {
+            writing::checked_style(style)?;
+        }
+        Ok(())
     }
 
     /// Fails, naming the field, unless the topic's thresholds are scores up to 100 with
@@ -427,6 +463,9 @@ impl Topic {
         }
         if let Some(days) = self.fresh_days {
             rows.push(("fresh", format!("{days} days")));
+        }
+        if let Some(tone) = self.tone_set() {
+            rows.push(("tone", tone.describe()));
         }
         if !self.sources.is_empty() {
             let origins: Vec<String> = self.sources.iter().map(|s| s.origin.short()).collect();

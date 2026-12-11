@@ -1162,6 +1162,9 @@
                 <li class="empty muted small">Loading…</li>
               </ul>
               <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
+              <h4 id="standin-reactions-h" hidden>Suggested reactions</h4>
+              <ul class="list standin-entries" id="standin-reactions" role="list" aria-labelledby="standin-reactions-h" hidden></ul>
+              <p class="form-error field-error" id="standin-reactions-error" role="alert"></p>
             </div>
             <div class="standin-part">
               <h3 id="standin-digest-h">Digest of your time away</h3>
@@ -1938,6 +1941,26 @@
                 <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
                 <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
                 <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-topic-tone-h">
+            <div class="form-section-head">
+              <h4 id="standin-topic-tone-h">How its replies read</h4>
+              <p class="form-section-about muted small">The model writes each reply from this topic in this tone, from the checked answer and the facts it may state only. Where a listed chat, team or channel sets a tone, that one wins.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-topic-tone">Tone</label>
+                <select id="standin-topic-tone" aria-describedby="standin-topic-tone-hint standin-topic-tone-error"></select>
+                <span class="muted small" id="standin-topic-tone-hint">Default: professional, unless the place sets one.</span>
+                <p class="form-error field-error" id="standin-topic-tone-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-topic-style">Style note <span class="muted">(optional)</span></label>
+                <input id="standin-topic-style" type="text" maxlength="300" autocomplete="off" aria-describedby="standin-topic-style-hint standin-topic-style-error">
+                <span class="muted small" id="standin-topic-style-hint">One line on how to write, like Use dates, not weekdays. It never changes what a reply says.</span>
+                <p class="form-error field-error" id="standin-topic-style-error" role="alert"></p>
               </div>
             </div>
           </section>

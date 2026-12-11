@@ -166,7 +166,8 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
     );
     let taken = |id: &str| (id.to_owned(), Decision::TakeMessage, 6);
     assert_eq!(decided(&alice), [taken("group-1"), taken("meeting-1")]);
-    assert_eq!(alice.asked(), 0);
+    // The rules decided: the model only wrote each reply.
+    assert_eq!(alice.asked(), 2);
     assert!(alice.posts().is_empty());
     let can = "people outside your organization can read this chat";
     let other = format!("{can} (people from another organization are among its members)");
@@ -225,7 +226,7 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
     let entries = alice.entries();
     let posted = |entry: &Entry| matches!(entry.posting, Some(Posting::Posted { .. }));
     assert!(entries[2..].iter().all(posted), "{entries:?}");
-    assert_eq!(alice.asked(), 0);
+    assert_eq!(alice.asked(), 4);
 
     // Only the result is kept, in memory: no file or log keeps a member.
     let log = std::fs::read_to_string(alice.profile.standin_log_path()).unwrap();
@@ -288,7 +289,8 @@ async fn a_shared_channel_and_one_whose_team_has_a_guest_get_only_take_a_message
     );
     let taken = |id: &str| (id.to_owned(), Decision::TakeMessage, 6);
     assert_eq!(decided(&alice), [taken("1001"), taken("2001")]);
-    assert_eq!(alice.asked(), 0);
+    // The rules decided: the model only wrote each reply.
+    assert_eq!(alice.asked(), 2);
     assert!(alice.posts().is_empty());
     let can = "people outside your organization can read this channel";
     let guests = format!("{can} (guests are among its members)");

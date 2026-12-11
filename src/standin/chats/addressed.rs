@@ -115,7 +115,7 @@ fn mentions_someone_else(message: &Value, owner: &str) -> bool {
 
 /// Whether `text` asks something: it has a question mark, or starts with a word questions
 /// start with, like "how" or "can" (see [`ASKING`]).
-fn is_question(text: &str) -> bool {
+pub(in crate::standin) fn is_question(text: &str) -> bool {
     if text.contains(['?', '？', '¿', '؟']) {
         return true;
     }
@@ -520,7 +520,11 @@ mod tests {
         alice.at("2026-12-15 09:02").await;
 
         assert_eq!(found(&alice), ["group-1", "group-2", "meeting-1"]);
-        assert_eq!(alice.asked(), 3, "the model is asked only to route");
+        assert_eq!(
+            alice.asked(),
+            5,
+            "the model routes each, and writes each reply"
+        );
         let taken =
             "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for them.";
         let entries = alice.entries();

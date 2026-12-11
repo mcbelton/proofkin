@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::standin::{list, object, only, refused, score, text};
+use super::standin::{list, object, only, refused, score, text, tone_of};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::profile::Profile;
 use crate::standin::channels::{self, Channel};
@@ -21,7 +21,7 @@ use crate::standin::listening::{
     ChatType, ListenedChat, ListenedTeam, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceTopics,
     UnlistedChats, When, checked_channel,
 };
-use crate::standin::{StandIn, places};
+use crate::standin::{MAX_STYLE_CHARS, Reactions, StandIn, Tone, places};
 use crate::workiq::client::Client;
 
 /// The fields of `standin.json` saving writes, as the request names them.
@@ -130,10 +130,21 @@ fn entry_off_subject(
     }
 }
 
+/// `entry`'s field `reactions` (the request's field `field`): `off`, `suggest` or `react`;
+/// left out or null, none of its own: off, or for a channel, its team's.
+fn entry_reactions(entry: &Map<String, Value>, field: &str) -> Result<Option<Reactions>, ApiError> {
+    match entry.get("reactions") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => choice(&format!("{field}.reactions"), value).map(Some),
+    }
+}
+
 /// What a listed place answers from, as [`view`] gives it: its `topics` (null: none of its
 /// own), `off_subject` (null: the default for its mode, `off_subject_default`), `brief`, the
-/// topics removed from the stand-in that left its pick (`removed_topics`), and its thresholds
-/// `post_at` and `draft_at` (null: none of its own).
+/// topics removed from the stand-in that left its pick (`removed_topics`), its thresholds
+/// `post_at` and `draft_at` (null: none of its own), and how it writes and reacts there:
+/// `tone` (null: none of its own), `style` (empty: none) and `reactions` (null: none of its
+/// own, which is off, or for a channel, its team's).
 fn answers_of(
     topics: Option<&PlaceTopics>,
     off_subject: Option<OffSubject>,
@@ -141,6 +152,7 @@ fn answers_of(
     brief: &str,
     removed: &[String],
     (post_at, draft_at): (Option<u8>, Option<u8>),
+    (tone, style, reactions): (Option<Tone>, &str, Option<Reactions>),
 ) -> Value {
     json!({
         "topics": topics,
@@ -150,6 +162,9 @@ fn answers_of(
         "removed_topics": removed,
         "post_at": post_at,
         "draft_at": draft_at,
+        "tone": tone,
+        "style": style,
+        "reactions": reactions,
     })
 }
 
@@ -187,6 +202,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 &chat.brief,
                 &chat.removed_topics,
                 (chat.post_at, chat.draft_at),
+                (chat.tone, &chat.style, chat.reactions),
             );
             with_answers(place, answers)
         })
@@ -209,6 +225,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 &team.brief,
                 &team.removed_topics,
                 (team.post_at, team.draft_at),
+                (team.tone, &team.style, team.reactions),
             );
             with_answers(place, answers)
         })
@@ -234,6 +251,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 &channel.brief,
                 &channel.removed_topics,
                 (channel.post_at, channel.draft_at),
+                (channel.tone, &channel.style, channel.reactions),
             );
             with_answers(place, answers)
         })
@@ -255,9 +273,13 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
             "unlisted_chats": options::<UnlistedChats>(|unlisted| unlisted.describe()),
             "kind": options::<ChatType>(|kind| kind.describe()),
             "off_subject": options::<OffSubject>(|off| off.describe()),
+            "tone": options::<Tone>(|tone| tone.describe()),
+            "reactions": options::<Reactions>(|reactions| reactions.describe()),
             "topics": topics,
             "max_brief_chars": MAX_BRIEF_CHARS,
+            "max_style_chars": MAX_STYLE_CHARS,
         },
+        "reactions_refused_ms": standin.reactions_refused.map(|at| at.saturating_mul(1000)),
     })
 }
 
@@ -336,6 +358,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "brief",
         "post_at",
         "draft_at",
+        "tone",
+        "style",
+        "reactions",
     ];
     if let Some(found) = entries(body, "chats", &known)? {
         let mut chats = Vec::new();
@@ -351,6 +376,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 post_at: entry_score(entry, "post_at", &field)?,
                 draft_at: entry_score(entry, "draft_at", &field)?,
+                tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
+                style: entry_text(entry, "style", &field)?.unwrap_or_default(),
+                reactions: entry_reactions(entry, &field)?,
                 ..ListenedChat::default()
             };
             chats.push(chat.checked().map_err(|e| refused_in(&field, e))?);
@@ -367,6 +395,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "brief",
         "post_at",
         "draft_at",
+        "tone",
+        "style",
+        "reactions",
     ];
     if let Some(found) = entries(body, "teams", &known)? {
         let mut teams = Vec::new();
@@ -381,6 +412,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 post_at: entry_score(entry, "post_at", &field)?,
                 draft_at: entry_score(entry, "draft_at", &field)?,
+                tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
+                style: entry_text(entry, "style", &field)?.unwrap_or_default(),
+                reactions: entry_reactions(entry, &field)?,
                 ..ListenedTeam::default()
             };
             teams.push(team.checked().map_err(|e| refused_in(&field, e))?);
@@ -399,6 +433,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "brief",
         "post_at",
         "draft_at",
+        "tone",
+        "style",
+        "reactions",
     ];
     if let Some(found) = entries(body, "channels", &known)? {
         let mut list = Vec::new();
@@ -415,6 +452,9 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
                 post_at: entry_score(entry, "post_at", &field)?,
                 draft_at: entry_score(entry, "draft_at", &field)?,
+                tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
+                style: entry_text(entry, "style", &field)?.unwrap_or_default(),
+                reactions: entry_reactions(entry, &field)?,
                 ..Channel::default()
             };
             let checked = checked_channel(channel);
@@ -423,6 +463,35 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         changes.channels = Some(list);
     }
     Ok(changes)
+}
+
+/// Whether `changes` set a listed chat, team or channel to react automatically that
+/// `standin` doesn't set to: the owner tries reactions again after Work IQ refused one.
+fn reacts_anew(standin: &StandIn, changes: &Changes) -> bool {
+    let reacts = |reactions: Option<Reactions>| reactions == Some(Reactions::React);
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let chats = changes.chats.iter().flatten().any(|chat| {
+        reacts(chat.reactions)
+            && !standin
+                .chats
+                .iter()
+                .any(|old| same(&old.id, &chat.id) && reacts(old.reactions))
+    });
+    let teams = changes.teams.iter().flatten().any(|team| {
+        reacts(team.reactions)
+            && !standin
+                .teams
+                .iter()
+                .any(|old| same(&old.id, &team.id) && reacts(old.reactions))
+    });
+    let channels = changes.channels.iter().flatten().any(|channel| {
+        reacts(channel.reactions)
+            && !standin
+                .channels
+                .iter()
+                .any(|old| old.same(channel) && reacts(old.reactions))
+    });
+    chats || teams || channels
 }
 
 /// Checks the topics of each place of the list `list` (`picks`, in its order) against
@@ -454,7 +523,9 @@ fn check_topics<'a>(
 /// `name`, `kind`, `mode`, `when`), `teams` (`id`, `name`, `mode`, `when`) and `channels`
 /// (`team`, `team_id`, `channel`, `channel_id`, `mode`, `when`), each also with what it
 /// answers from there: `topics` (`"all"` or a list of the stand-in's topics), `off_subject`
-/// and `brief` (at most [`MAX_BRIEF_CHARS`] characters). A setting left out has its default:
+/// and `brief` (at most [`MAX_BRIEF_CHARS`] characters), and how it writes its replies and
+/// reacts there: `tone`, `style` (at most [`MAX_STYLE_CHARS`] characters, one line) and
+/// `reactions` (`off`, `suggest` or `react`). A setting left out has its default:
 /// a place's topics none of its own (all of them, or for a channel, its team's), and what it
 /// does off them the default for its mode. All of them or, when one is refused (naming its
 /// field, like `chats[0].topics`), none. Answers where the stand-in listens now (see
@@ -466,7 +537,14 @@ pub(super) async fn put(
     let mut changes = changes_in(&body)?;
     let profile = s.profile_now();
     let mut field = String::new();
-    let saved = StandIn::update_keys(&profile.standin_path(), &KEYS, |standin| {
+    // The settings saving writes: the listening settings, and Work IQ's refusal of a
+    // reaction, which a place set to react anew clears.
+    let mut keys = KEYS.to_vec();
+    keys.push("reactions_refused");
+    let saved = StandIn::update_keys(&profile.standin_path(), &keys, |standin| {
+        if reacts_anew(standin, &changes) {
+            standin.reactions_refused = None;
+        }
         if let Some(unlisted) = changes.unlisted_chats {
             standin.unlisted_chats = unlisted;
         }

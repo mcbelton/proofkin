@@ -19,7 +19,11 @@
 // docs/ux-guidelines.md), its short lists (never-answer subjects, mention names) as chips, and
 // each form's footer says when it has unsaved changes. A topic being changed lists its sources
 // (#1843: files, links and Microsoft 365 searches, /api/standin/topics/{name}/sources), adds
-// one, reads one again, turns its weekly refresh on or off and removes it. It also sets your
+// one, reads one again, turns its weekly refresh on or off and removes it. Topics and each
+// place set the tone the model writes replies in, with a style note, and each place what the
+// stand-in does with the reaction it picks for a question that mentions you (#2038); Try it
+// and the log show the written reply as it posts, and Waiting for you the suggested reactions,
+// each dismissed through /api/standin/log/{id}/reaction/dismiss. It also sets your
 // name in Settings › This agent › Your name, through /api/profile/name. Uses app.js helpers:
 // $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel, wholeWords,
 // attachLimits, imageBase64 and openKbImport.
@@ -32,6 +36,9 @@ const standinState = {
   // last answered; and which confidence scores are unfolded, by where they show and the
   // question's ID, so showing the lists again keeps them so.
   queue: null, log: null, logShown: 20, digest: null, scoresOpen: new Set(),
+  // The reactions the stand-in suggested for questions that mention you, which wait under
+  // Waiting for you until you dismiss them, as /api/standin/queue last answered.
+  reactions: null,
   // Where it listens: the listed chats, teams and channels as the tab edits them until they
   // are saved, and what the last search found ({ what, items, channels: team ID → channels });
   // and why questions get only take-a-message replies in each channel listed since the dialog
@@ -83,6 +90,8 @@ const STANDIN_FIELDS = {
   post_at: "standin-topic-post-at",
   draft_at: "standin-topic-draft-at",
   fresh_days: "standin-topic-fresh-days",
+  tone: "standin-topic-tone",
+  style: "standin-topic-style",
   subject: "standin-never-subject",
   asker: "standin-try-asker",
   question: "standin-try-question",
@@ -872,6 +881,7 @@ function standinTopicFacts(topic) {
   if (topic.expert) facts.push(["Who knows it", topic.expert]);
   if (topic.post_at != null || topic.draft_at != null) facts.push(["Thresholds", topic.confidence_shown]);
   if (topic.fresh_days != null) facts.push(["Fresh for", `${topic.fresh_days} days`]);
+  if (topic.tone_shown) facts.push(["Tone", topic.tone_shown]);
   if (topic.sources?.length) facts.push(["Sources", topic.sources.map(standinSourceName).join("; ")]);
   return el("dl", { class: "facts standin-topic-facts" },
     ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value || "None"))]));
@@ -971,6 +981,8 @@ function standinFillTopic(topic) {
   $("#standin-topic-expert").value = topic?.expert ?? "";
   standinCheck("standin-topic-mode", topic?.mode ?? "answer");
   standinFillThresholds(topic);
+  standinToneOptions($("#standin-topic-tone"), "Default", topic?.tone);
+  $("#standin-topic-style").value = topic?.style ?? "";
 
   // The knowledge its own sources keep shows under Its sources: the topic answers from it
   // while the source is there, ticked or not.
@@ -1031,7 +1043,23 @@ function standinTopicBody() {
     post_at: standinNumber($("#standin-topic-post-at").value),
     draft_at: standinNumber($("#standin-topic-draft-at").value),
     fresh_days: standinNumber($("#standin-topic-fresh-days").value),
+    tone: $("#standin-topic-tone").value || null,
+    style: $("#standin-topic-style").value,
   };
+}
+
+/// A word or a phrase with its first letter in capitals: "Friendly: warm…".
+function standinCap(text) {
+  return text ? `${text.charAt(0).toUpperCase()}${text.slice(1)}` : text;
+}
+
+/// Fills `select` with the tones a reply may be written in, as the server lists them, after
+/// `none`, the option for none of its own (""), and picks `value` (null: that one).
+function standinToneOptions(select, none, value) {
+  const tones = standinState.info.writing?.tones ?? [];
+  select.replaceChildren(el("option", { value: "", text: none }),
+    ...tones.map((tone) => el("option", { value: tone.id, text: standinCap(tone.shown) })));
+  select.value = value ?? "";
 }
 
 /// The topic form's thresholds and freshness: `topic`'s own, empty where it has none, each
@@ -1444,12 +1472,13 @@ function standinTopicsOf(topics) {
 }
 
 /// The listed chats, teams and channels of `listening` (as /api/standin/listening answers it),
-/// each with only the fields saving sends, in the order it sends them: its thresholds too, so
-/// saving keeps those `proofkin standin` set.
+/// each with only the fields saving sends, in the order it sends them: its thresholds, tone,
+/// style note and reactions too, so saving keeps those `proofkin standin` set.
 function standinListenedOf(listening) {
-  const answers = ({ topics, off_subject, brief, post_at, draft_at }) => ({
+  const answers = ({ topics, off_subject, brief, post_at, draft_at, tone, style, reactions }) => ({
     topics: standinTopicsOf(topics), off_subject: off_subject ?? null, brief: brief ?? "",
     post_at: post_at ?? null, draft_at: draft_at ?? null,
+    tone: tone ?? null, style: style ?? "", reactions: reactions ?? null,
   });
   return {
     chats: listening.chats.map((c) => ({ id: c.id, name: c.name, kind: c.kind, mode: c.mode, when: c.when, ...answers(c) })),
@@ -1478,6 +1507,9 @@ function standinListeningFields() {
       fields[`${kind}[${i}].brief`] = `${id}-brief`;
       fields[`${kind}[${i}].post_at`] = `${id}-post-at`;
       fields[`${kind}[${i}].draft_at`] = `${id}-draft-at`;
+      fields[`${kind}[${i}].tone`] = `${id}-tone`;
+      fields[`${kind}[${i}].style`] = `${id}-style`;
+      fields[`${kind}[${i}].reactions`] = `${id}-reactions`;
     });
   }
   return fields;
@@ -1796,6 +1828,42 @@ function standinPlaceAnswers(kind, place, index, name) {
       el("span", { class: "muted small", id: `${id}-${key}-hint`, text: hint }));
   };
 
+  // How it writes its replies there, and what it does with the reaction it picks for a
+  // question that mentions you: none of its own (null) until picked; a channel's is its
+  // team's then.
+  const channel = kind === "channels";
+  const tone = el("select", {
+    id: `${id}-tone`, class: "standin-place-tone", "aria-describedby": `${id}-tone-hint ${id}-tone-error`,
+  });
+  standinToneOptions(tone, channel ? "Its team's" : "Default", place.tone);
+  tone.addEventListener("change", () => {
+    place.tone = tone.value || null;
+  });
+  const style = el("input", {
+    id: `${id}-style`, type: "text", maxlength: String(options.max_style_chars), autocomplete: "off",
+    class: "standin-place-style", "aria-describedby": `${id}-style-hint ${id}-style-error`,
+  });
+  style.value = place.style ?? "";
+  style.addEventListener("input", () => {
+    place.style = style.value;
+  });
+  const reactions = el("select", {
+    id: `${id}-reactions`, class: "standin-place-reactions",
+    "aria-describedby": `${id}-reactions-hint ${id}-reactions-error`,
+  },
+  channel ? el("option", { value: "", text: "Its team's" }) : null,
+  ...options.reactions.map((o) => el("option", {
+    value: o.id, text: o.id === "off" && !channel ? "Off (default)" : standinCap(o.shown),
+  })));
+  reactions.value = place.reactions ?? (channel ? "" : "off");
+  reactions.addEventListener("change", () => {
+    place.reactions = reactions.value || null;
+  });
+  const refused = standinState.info.listening.reactions_refused_ms;
+  const reactionsHint = `For a question that mentions you: suggested to you in Waiting for you and the log, or added to the message through Work IQ. Only 👀 👍 ✅ 🙏 🎉, never a negative one.${refused
+    ? ` Work IQ refused a reaction ${stamp(refused)}, so it only suggests them until you set a place to react automatically again.`
+    : ""}`;
+
   return {
     syncDefault,
     nodes: [
@@ -1810,6 +1878,15 @@ function standinPlaceAnswers(kind, place, index, name) {
         `From 0 to 100: an answer here that scores this or more is posted. Empty: its topic's, or ${defaults.post_at}, the default. Where both set one, the higher applies.`),
       threshold("draft-at", "Draft at", defaults.draft_at,
         `From 0 to 100: one that scores this or more, but less than post at, waits for you as a draft; below it, it takes a message. Empty: its topic's, or ${defaults.draft_at}, the default.`),
+      standinPlaceField(tone, "Tone of replies", el("span", {
+        class: "muted small", id: `${id}-tone-hint`,
+        text: `It wins over the topic's.${channel ? " Its team's: as its team says, else the topic's or professional." : " Default: the topic's, or professional."} With a style note here, professional.`,
+      })),
+      standinPlaceField(style, ["Style note ", el("span", { class: "muted", text: "(optional)" })], el("span", {
+        class: "muted small", id: `${id}-style-hint`,
+        text: "One line on how to write here, like Use first names. It never changes what a reply says.",
+      })),
+      standinPlaceField(reactions, "Reactions", el("span", { class: "muted small", id: `${id}-reactions-hint`, text: reactionsHint })),
     ],
   };
 }
@@ -1916,8 +1993,10 @@ function standinAddButton(kind, place, name, text = "Add") {
 
 /// What a place added from a search answers from until it is set: none of its own topics (all
 /// of them, or for a channel, its team's), the default for its mode off them, no brief, and no
-/// thresholds of its own.
-const STANDIN_NEW_ANSWERS = Object.freeze({ topics: null, off_subject: null, brief: "", post_at: null, draft_at: null });
+/// thresholds, tone, style note or reactions of its own.
+const STANDIN_NEW_ANSWERS = Object.freeze({
+  topics: null, off_subject: null, brief: "", post_at: null, draft_at: null, tone: null, style: "", reactions: null,
+});
 
 /// A chat the search found, with Add.
 function standinFoundChat(chat) {
@@ -2170,8 +2249,9 @@ function renderStandinTry(trial) {
       text: `With ${trial.images.length === 1 ? "1 image" : `${trial.images.length} images`}, which only the model saw and nothing keeps: ${trial.images.map((i) => `${imageName(i)} (${imageSize(i.size)})`).join(", ")}.`,
     }) : null,
     trial.reply
-      ? el("p", { class: "standin-reply" }, ...wholeWords(trial.reply))
+      ? standinReplyShown(trial)
       : el("p", { class: "muted", text: "Nothing: the asker gets no reply." }),
+    trial.reply ? standinWriting(trial.writing) : null,
     el("p", { class: "muted small" }, ...wholeWords(`${trial.note.charAt(0).toUpperCase()}${trial.note.slice(1)}.`)),
   ].filter(Boolean));
 }
@@ -2294,6 +2374,12 @@ async function loadStandinLog() {
     renderStandinQueue();
     if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] ${which}`)?.focus();
   }
+  if (queue && JSON.stringify(queue.reactions ?? []) !== JSON.stringify(standinState.reactions)) {
+    const focused = document.activeElement?.closest?.("#standin-reactions li")?.dataset.id;
+    standinState.reactions = queue.reactions ?? [];
+    renderStandinReactions();
+    if (focused) document.querySelector(`#standin-reactions li[data-id="${CSS.escape(focused)}"] .standin-reaction-dismiss`)?.focus();
+  }
   if (digest && JSON.stringify(digest) !== JSON.stringify(standinState.digest)) {
     standinState.digest = digest;
     renderStandinDigest();
@@ -2366,6 +2452,127 @@ function standinQueueActions(entry, who, asked) {
   });
   done.addEventListener("click", () => standinDone(entry, done));
   return [answer, done];
+}
+
+// The reactions the stand-in may pick (src/standin/reactions.rs), by their IDs: the emoji and
+// what each means. The set is fixed and has no negative reaction.
+const STANDIN_EMOJI = {
+  eyes: ["👀", "seen and looking"],
+  "thumbs-up": ["👍", "acknowledged"],
+  "check-mark": ["✅", "answered or done"],
+  "folded-hands": ["🙏", "thanks"],
+  "party-popper": ["🎉", "congratulations"],
+};
+
+/// A reaction the stand-in may pick, by its ID: the emoji and what it means.
+function standinEmoji(id) {
+  const [emoji, means] = STANDIN_EMOJI[id] ?? [id, id];
+  return { emoji, means };
+}
+
+/// The reaction the stand-in picked for a question that mentions you, in words: the emoji and
+/// what it means, what became of it, why it fits and when you dismissed it.
+function standinReactionWords(reaction) {
+  const { emoji, means } = standinEmoji(reaction.emoji);
+  const reacted = reaction.reacted ?? {};
+  const what = reacted.state === "added" ? `added ${stamp(reacted.at * 1000)}`
+    : reacted.state === "not-added" ? `suggested to you, not added: ${reacted.why}` : "suggested to you";
+  const dismissed = reaction.dismissed ? `; you dismissed it ${stamp(reaction.dismissed * 1000)}` : "";
+  return `${emoji} (${means}), ${what}; it fits as ${reaction.why}${dismissed}.`;
+}
+
+/// The reactions the stand-in suggested for questions that mention you, under Waiting for
+/// you until you dismiss them: who asked, when and where, the question, and the reaction with
+/// what it means and why it fits, or why it wasn't added. Nothing shows while none waits.
+function renderStandinReactions() {
+  const suggested = standinState.reactions ?? [];
+  const list = $("#standin-reactions");
+  $("#standin-reactions-h").hidden = !suggested.length;
+  list.hidden = !suggested.length;
+  list.replaceChildren(...suggested.map((entry) => {
+    const asked = stamp(entry.at_ms);
+    const who = entry.asker.name || entry.asker.id;
+    const { emoji, means } = standinEmoji(entry.reaction.emoji);
+    const reacted = entry.reaction.reacted ?? {};
+    const dismiss = el("button", {
+      type: "button", class: "btn small standin-reaction-dismiss",
+      "aria-label": `Dismiss the reaction suggested for ${who}'s question, asked ${asked}`,
+      text: "Dismiss",
+    });
+    dismiss.addEventListener("click", () => standinDismissReaction(entry, dismiss));
+    return el("li", { class: "standin-entry", "data-id": entry.id },
+      el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
+      el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
+      el("p", { text: entry.question }),
+      el("p", { class: "standin-reaction", text: `Suggested reaction: ${emoji} (${means}): ${entry.reaction.why}.` }),
+      reacted.state === "not-added" ? el("p", { class: "muted small", text: `Not added: ${reacted.why}.` }) : null,
+      el("div", { class: "standin-entry-actions" }, dismiss));
+  }));
+}
+
+/// Dismisses the reaction suggested for `entry`: it leaves Waiting for you and stays in the
+/// log. Focus goes to the next suggestion's Dismiss, or to the queue once none is left.
+async function standinDismissReaction(entry, button) {
+  $("#standin-reactions-error").textContent = "";
+  const at = [...document.querySelectorAll("#standin-reactions .standin-reaction-dismiss")].indexOf(button);
+  let answer;
+  try {
+    answer = await standinBusy(button, "Dismissing…", () =>
+      api(`/api/standin/log/${encodeURIComponent(entry.id)}/reaction/dismiss`, { method: "POST" }));
+  } catch (err) {
+    $("#standin-reactions-error").textContent = err.message;
+    button.focus();
+    return;
+  }
+  standinState.reactions = answer.reactions;
+  standinLogReplace(answer.dismissed);
+  renderStandinReactions();
+  renderStandinLog();
+  const left = [...document.querySelectorAll("#standin-reactions .standin-reaction-dismiss")];
+  (left[Math.min(at, left.length - 1)] ?? $("#standin-queue")).focus();
+  toast(`Dismissed the reaction suggested for ${entry.asker.name || entry.asker.id}'s question`);
+}
+
+// The tags a written reply may hold (src/standin/teams_html.rs) but links, which the page
+// builds it with.
+const STANDIN_REPLY_TAGS = new Set(["p", "br", "ul", "ol", "li", "b", "i", "code"]);
+
+/// The text of a written reply's `nodes`.
+function standinNodeText(nodes) {
+  return (nodes ?? []).map((node) => (node.text !== undefined ? node.text : standinNodeText(node.children))).join("");
+}
+
+/// A written reply's `nodes` (its `writing.parts`, as the server's sanitizer kept them) as
+/// the page's own elements, as Teams shows the reply: text, the tags it may hold, and links
+/// only over http or https, opening with no referrer. Anything else shows as its text.
+function standinReplyNodes(nodes) {
+  return (nodes ?? []).map((node) => {
+    if (node.text !== undefined) return document.createTextNode(node.text);
+    const children = standinReplyNodes(node.children);
+    const href = node.href ?? "";
+    if (node.tag === "a" && /^https?:[/][/]/i.test(href)) {
+      const link = externalLink(href, null, standinNodeText(node.children) || href,
+        { rel: "noopener noreferrer", referrerpolicy: "no-referrer" });
+      link.append(...children);
+      return link;
+    }
+    return el(STANDIN_REPLY_TAGS.has(node.tag) ? node.tag : "span", {}, ...children);
+  });
+}
+
+/// The reply `item` (a trial or a log entry) holds, as it posts: the written reply as Teams
+/// shows it, where the writing step wrote it; else the template reply, in plain text.
+function standinReplyShown(item) {
+  const parts = item.writing?.parts;
+  if (parts?.length) return el("div", { class: "standin-reply standin-written" }, ...standinReplyNodes(parts));
+  return el("p", { class: "standin-reply" }, ...wholeWords(item.reply));
+}
+
+/// What the writing step did with a reply, in words: the tone the model wrote it in, or why
+/// the template reply went instead. Nothing for a reply logged before it wrote replies.
+function standinWriting(writing) {
+  if (!writing?.shown) return null;
+  return el("p", { class: "muted small standin-writing" }, ...wholeWords(`Written: ${writing.shown}.`));
 }
 
 /// Whether the stand-in's draft of an answer to `entry` waits for the owner: neither sent
@@ -2492,6 +2699,8 @@ function renderStandinDigest() {
     parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
     parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
       standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
+    parts.push(...standinDigestList("Reactions to questions that mention you", (digest.reactions ?? []).map((item) =>
+      standinDigestItem(item, `Reaction: ${standinReactionWords(item.reaction)}`))));
     const stops = digest.not_running.map((gap) => el("li", { text: `${stamp(gap.from)} to ${stamp(gap.to)}` }));
     if (digest.not_running_since) stops.push(el("li", { text: `Since ${stamp(digest.not_running_since)}: no poll has come since` }));
     parts.push(...standinDigestList("The agent wasn't running when polls were due (its machine off or asleep), so nothing was answered", stops));
@@ -2546,9 +2755,13 @@ function standinLogItem(entry, data) {
     el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), standinAsker(entry)),
     el("p", { class: "muted small", text: meta.join(" · ") }),
     el("p", {}, el("span", { class: "muted", text: "Question: " }), entry.question),
-    entry.reply
-      ? el("p", { class: "standin-reply" }, el("span", { class: "muted", text: "Reply: " }), entry.reply)
-      : el("p", { class: "muted small", text: "No reply: the asker saw nothing from the stand-in." }),
+    entry.reply && entry.writing?.parts?.length
+      ? el("div", {}, el("p", { class: "muted small", text: "Reply:" }), standinReplyShown(entry))
+      : entry.reply
+        ? el("p", { class: "standin-reply" }, el("span", { class: "muted", text: "Reply: " }), entry.reply)
+        : el("p", { class: "muted small", text: "No reply: the asker saw nothing from the stand-in." }),
+    entry.reply ? standinWriting(entry.writing) : null,
+    entry.reaction ? el("p", { class: "muted small standin-reaction", text: `Reaction: ${standinReactionWords(entry.reaction)}` }) : null,
     sources.length ? el("p", { class: "muted small", text: "Sources:" }) : null,
     sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
     standinDraft(entry),

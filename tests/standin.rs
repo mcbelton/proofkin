@@ -160,12 +160,14 @@ fn ask(home: &Path, asker: &str, question: &str, more: &[&str]) -> String {
 
 /// What `proofkin standin ask` prints for a question to alice's stand-in: that it was judged
 /// as if the stand-in were on and alice away, then a row each for who asked, the question, the
-/// decision and its rule, why, and the reply the asker would get.
+/// decision and its rule, why, what the writing step did with a reply (see [`written`]), and
+/// the reply the asker would get.
 fn trial(asker: &str, question: &str, decision: &str, reason: &str, reply: &str) -> String {
+    let written = written(reply);
     format!(
         "profile 'alice': judged as if the stand-in were on and you away: nothing is kept, and \
          it counts toward no limit\n  asker     {asker}\n  question  {question:?}\n  decision  \
-         {decision}\n  reason    {reason}\n  reply     {reply}\n"
+         {decision}\n  reason    {reason}\n{written}  reply     {reply}\n"
     )
 }
 
@@ -179,17 +181,33 @@ fn trial_with_reasons(
     reply: &str,
 ) -> String {
     let reasons = reasons.join("\n            ");
+    let written = written(reply);
     format!(
         "profile 'alice': judged as if the stand-in were on and you away: nothing is kept, and \
          it counts toward no limit\n  asker     {asker}\n  question  {question:?}\n  decision  \
-         {decision}\n  reasons   {reasons}\n  reply     {reply}\n"
+         {decision}\n  reasons   {reasons}\n{written}  reply     {reply}\n"
     )
+}
+
+/// The `written` row `proofkin standin ask` prints before `reply`, a reply the asker would
+/// get: with alice's profile signed in to no provider, the writing step has no model, so the
+/// template reply goes (see [`NOT_WRITTEN`]). None without a reply.
+fn written(reply: &str) -> String {
+    if reply.starts_with("none") {
+        return String::new();
+    }
+    format!("  written   the template reply goes instead: {NOT_WRITTEN}\n")
 }
 
 /// Why a question the rules leave to the model takes a message when alice's profile is
 /// signed in to no provider.
 const NO_MODEL: &str = "no model: the profile isn't signed in to a provider: proofkin auth login \
                         copilot --profile alice";
+
+/// Why the writing step leaves each reply's template when alice's profile is signed in to no
+/// provider.
+const NOT_WRITTEN: &str = "the writing step: no model: the profile isn't signed in to a \
+                           provider: proofkin auth login copilot --profile alice";
 
 /// Every file and folder under `dir`, each file with what it holds.
 fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -832,7 +850,8 @@ fn topic_set_and_add_set_a_topics_thresholds_and_refuse_crossed_ones() {
         (&["budget", "--post-at", "90"], "has no topic 'budget'"),
         (
             &["payments-release"],
-            "give --post-at N, --draft-at N, --fresh-days DAYS or --default",
+            "give --post-at N, --draft-at N, --fresh-days DAYS, --default, --tone TONE or \
+             --style NOTE",
         ),
         (
             &["payments-release", "--default", "--post-at", "90"],
@@ -1334,6 +1353,11 @@ fn ask_json_gives_the_decision_as_json() {
     let never = "the question mentions \"health\", a subject the stand-in never answers";
     let message = "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for \
                    them. For urgent issues, contact Megan Bowen.";
+    // Without a model, the writing step leaves the template reply, saying why.
+    let writing = json!({
+        "tone": { "tone": "professional", "from": "default" },
+        "template": NOT_WRITTEN,
+    });
     assert_eq!(
         judged,
         json!({
@@ -1345,7 +1369,8 @@ fn ask_json_gives_the_decision_as_json() {
             "rule": 5,
             "reason": never,
             "reasons": [never],
-            "reply": message
+            "reply": message,
+            "writing": writing
         })
     );
 
@@ -1364,7 +1389,8 @@ fn ask_json_gives_the_decision_as_json() {
             "rule": 8,
             "reason": NO_MODEL,
             "reasons": [candidate, NO_MODEL],
-            "reply": message
+            "reply": message,
+            "writing": writing
         })
     );
 
@@ -2159,6 +2185,146 @@ fn show_says_which_places_a_removed_topic_left() {
     assert_eq!(saved["chats"][0]["topics"], json!([]));
     assert_eq!(saved["chats"][0]["removed_topics"], json!(["budget"]));
     assert_eq!(saved["channels"][1].get("removed_topics"), None, "{saved}");
+}
+
+/// `topic set --tone/--style` sets the tone the stand-in writes a topic's replies in, with a
+/// style note, and `place set` those of a listed chat, team or channel, by its name in any
+/// case, with what the place does with the reaction it picks for a question that mentions
+/// alice: each changes only what it is given, `default` and "" take them off, and `topic
+/// list` and `place list` show them. They refuse a style note of two lines or over 300
+/// characters, a place alice hasn't listed, a tone or a reaction setting they don't know (a
+/// negative reaction among them) and nothing to set, changing nothing.
+#[test]
+fn topic_and_place_set_the_tone_of_replies_and_reactions_and_list_them() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let team = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    let mut file = config(home);
+    file["chats"] = json!([{ "id": "19:design@thread.v2", "name": "Design review" }]);
+    file["teams"] = json!([{ "id": team, "name": "Payments" }]);
+    file["channels"] = json!([{
+        "team": "Payments", "team_id": team, "channel": "Releases",
+        "channel_id": "19:releases@thread.tacv2",
+    }]);
+    let path = profile_dir(home).join("standin.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+
+    let note = "Use dates, not weekdays";
+    let topic = ["topic", "set", "payments-release"];
+    standin(
+        home,
+        &[&topic[..], &["--tone", "brief", "--style", note]].concat(),
+    );
+    let saved = config(home);
+    assert_eq!(saved["topics"][0]["tone"], "brief");
+    assert_eq!(saved["topics"][0]["style"], note);
+    let listed = standin(home, &["topic", "list"]);
+    assert!(
+        listed.contains(&format!("brief; style note: {note:?}")),
+        "{listed}"
+    );
+
+    standin(
+        home,
+        &[
+            "place",
+            "set",
+            "--chat",
+            "design review",
+            "--tone",
+            "friendly",
+        ],
+    );
+    standin(
+        home,
+        &[
+            "place",
+            "set",
+            "--team",
+            "Payments",
+            "--reactions",
+            "suggest",
+        ],
+    );
+    let releases = [
+        "place",
+        "set",
+        "--team",
+        "payments",
+        "--channel",
+        "Releases",
+    ];
+    let dated = "Name the release by its date";
+    standin(
+        home,
+        &[&releases[..], &["--reactions", "react", "--style", dated]].concat(),
+    );
+    let saved = config(home);
+    assert_eq!(saved["chats"][0]["tone"], "friendly");
+    assert_eq!(
+        saved["chats"][0].get("reactions"),
+        None,
+        "only what it is given"
+    );
+    assert_eq!(saved["teams"][0]["reactions"], "suggest");
+    assert_eq!(saved["channels"][0]["reactions"], "react");
+    assert_eq!(saved["channels"][0]["style"], dated);
+    let places = standin(home, &["place", "list"]);
+    for shown in [
+        "Design review (group chat): when you're mentioned, while you're away; tone friendly",
+        "Payments: when you're mentioned, while you're away; reactions: suggest one to you",
+        &format!("tone professional; style note: {dated:?}; reactions: react automatically"),
+        "never a negative one",
+    ] {
+        assert!(places.contains(shown), "{shown:?} isn't in:\n{places}");
+    }
+
+    let off = ["--tone", "default", "--style", ""];
+    standin(
+        home,
+        &[&["place", "set", "--chat", "Design review"][..], &off].concat(),
+    );
+    standin(home, &[&topic[..], &off].concat());
+    let saved = config(home);
+    assert_eq!(saved["chats"][0].get("tone"), None, "{saved}");
+    assert_eq!(saved["topics"][0].get("tone"), None, "{saved}");
+    assert_eq!(saved["topics"][0].get("style"), None, "{saved}");
+
+    let before = config(home);
+    let long = "x".repeat(301);
+    let chat = ["place", "set", "--chat", "Design review"];
+    let cases: [(Vec<&str>, &str); 6] = [
+        (
+            vec!["place", "set", "--chat", "Lunch", "--tone", "brief"],
+            "\"Lunch\" where the stand-in listens",
+        ),
+        (
+            [&chat[..], &["--style", "one\ntwo"]].concat(),
+            "a style note is one line of text",
+        ),
+        (
+            [&topic[..], &["--style", long.as_str()]].concat(),
+            "a style note has at most 300 characters, not 301",
+        ),
+        (
+            [&chat[..], &["--reactions", "thumbs-down"]].concat(),
+            "invalid value 'thumbs-down'",
+        ),
+        (
+            [&chat[..], &["--tone", "sarcastic"]].concat(),
+            "invalid value 'sarcastic'",
+        ),
+        (
+            chat.to_vec(),
+            "give --tone TONE, --style NOTE, --reactions SETTING",
+        ),
+    ];
+    for (args, why) in cases {
+        let error = refused(home, &args);
+        assert!(error.contains(why), "{args:?}: {error}");
+        assert_eq!(config(home), before, "{args:?} changed standin.json");
+    }
 }
 
 /// `digest` prints the digest of alice's time away: with none yet, that there is none and how

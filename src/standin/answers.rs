@@ -514,6 +514,7 @@ pub(super) mod tests {
             sources: Vec::new(),
             reply: Some(Reply(
                 "Alice Smith's stand-in (AI): Alice Smith is out.".into(),
+                None,
             )),
             off_subject: None,
             ask_for_rest: None,
@@ -524,6 +525,7 @@ pub(super) mod tests {
             confidence: None,
             thresholds: None,
             draft: None,
+            writing: None,
         };
         log::record(profile, &question, None, &judged).unwrap()
     }

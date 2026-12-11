@@ -30,10 +30,11 @@ use crate::standin::listening::{Listed, Place};
 use crate::standin::log::{self, Entry, Mark};
 use crate::standin::polls::{self, Polls};
 use crate::standin::{
-    Away, Inactive, MAX_AWAY_MESSAGE_CHARS, StandIn, Topic, TopicMode, UNTIL_UNKNOWN,
-    hosting_warning, owner_name, parse_asker, parse_cooldown, parse_mcp, parse_retention,
+    Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, Reactions, StandIn, Tone,
+    Topic, TopicMode, UNTIL_UNKNOWN, hosting_warning, owner_name, parse_asker, parse_cooldown,
+    parse_mcp, parse_retention,
 };
-use crate::standin::{confidence, digest, drafts};
+use crate::standin::{confidence, digest, drafts, teams_html};
 
 /// Refuses a request because of its field `field`, in `error`'s words.
 pub(super) fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
@@ -84,6 +85,9 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
                 "post_at": topic.post_at,
                 "draft_at": topic.draft_at,
                 "fresh_days": topic.fresh_days,
+                "tone": topic.tone,
+                "style": topic.style,
+                "tone_shown": topic.tone_set().map(|tone| tone.describe()),
                 "sources": topic
                     .sources
                     .iter()
@@ -177,6 +181,20 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "max_fresh_days": confidence::MAX_FRESH_DAYS,
             "shown": standin.describe_confidence(),
         },
+        "writing": {
+            "tones": tones(),
+            "max_style_chars": MAX_STYLE_CHARS,
+        },
+        "reactions": {
+            "options": reactions(),
+            "emoji": Emoji::ALL.iter().map(|emoji| json!({
+                "id": emoji,
+                "emoji": emoji.character(),
+                "means": emoji.means(),
+            })).collect::<Vec<_>>(),
+            "refused_ms": standin.reactions_refused.map(ms),
+            "shown": standin.describe_reactions(&profile.name),
+        },
         "topics": topics,
         "listening": super::standin_listening::view(profile, standin),
         "offer": offer(profile),
@@ -187,6 +205,39 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
 /// Seconds since the Unix epoch in milliseconds, as the page shows times.
 fn ms(secs: i64) -> i64 {
     secs.saturating_mul(1000)
+}
+
+/// Each tone a reply may be written in, with its ID and its words.
+pub(super) fn tones() -> Vec<Value> {
+    Tone::value_variants()
+        .iter()
+        .map(|tone| json!({ "id": tone, "shown": tone.describe() }))
+        .collect()
+}
+
+/// Each reaction setting a place may have, with its ID and its words.
+pub(super) fn reactions() -> Vec<Value> {
+    Reactions::value_variants()
+        .iter()
+        .map(|setting| json!({ "id": setting, "shown": setting.describe() }))
+        .collect()
+}
+
+/// `value`, the field `field`, as a tone, by its ID whatever its case; null, none: the
+/// default.
+pub(super) fn tone_of(field: &str, value: Option<&Value>) -> Result<Option<Tone>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let given = text(field, value)?;
+            Tone::from_str(given.trim(), true).map(Some).map_err(|_| {
+                refused(
+                    field,
+                    format!("{field} is professional, friendly or brief, not {given:?}"),
+                )
+            })
+        }
+    }
 }
 
 /// The owner's away message in `standin`, `profile`'s stand-in, with the owner away or not as
@@ -696,9 +747,11 @@ pub(super) async fn change(
 
 /// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
 /// does: `{"about", "knowledge", "skills", "mcp", "mode", "expert", "post_at", "draft_at",
-/// "fresh_days"}`, the MCP tools either as an object of each server's tools or as a list of
-/// `server=tool1,tool2`, the expert a name, or null or empty for none, and the thresholds (0 to
-/// 100) and the freshness (in days) numbers, or null for the defaults.
+/// "fresh_days", "tone", "style"}`, the MCP tools either as an object of each server's tools
+/// or as a list of `server=tool1,tool2`, the expert a name, or null or empty for none, the
+/// thresholds (0 to 100) and the freshness (in days) numbers, or null for the defaults, and
+/// the tone of its replies (`professional`, `friendly` or `brief`, or null for the place's or
+/// the default) with a style note (null or empty for none).
 pub(super) async fn put_topic(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -718,6 +771,8 @@ pub(super) async fn put_topic(
             "post_at",
             "draft_at",
             "fresh_days",
+            "tone",
+            "style",
         ],
     )?;
     let about = match body.get("about") {
@@ -783,9 +838,15 @@ pub(super) async fn put_topic(
                 .ok_or_else(|| refused("fresh_days", "fresh_days is a whole number of days"))?,
         ),
     };
+    let tone = tone_of("tone", body.get("tone"))?;
+    let style = match body.get("style") {
+        None | Some(Value::Null) => String::new(),
+        Some(style) => text("style", style)?,
+    };
     let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode)
         .with_expert(&expert)
-        .with_confidence(thresholds, fresh_days);
+        .with_confidence(thresholds, fresh_days)
+        .with_tone(tone, &style);
     let profile = s.profile_now();
     topic
         .check_fields(&profile)
@@ -957,7 +1018,7 @@ pub(super) async fn try_question(
             let mut asking = answerer.asking(executor.as_ref());
             asking.images = &images;
             standin
-                .ask_in(&profile, asker, &question, &place, &asking)
+                .try_in(&profile, asker, &question, &place, &asking)
                 .await
         }
         None => {
@@ -971,10 +1032,36 @@ pub(super) async fn try_question(
     };
     let mut answer = serde_json::to_value(&trial).map_err(internal)?;
     answer["shown"] = json!(trial.describe());
+    with_writing(&mut answer);
     if !told.is_empty() {
         answer["images"] = json!(told);
     }
     Ok(Json(answer))
+}
+
+/// `value`, a trial or a log entry as the API gives it, with what the writing step did in
+/// words (`writing.shown`) and the written reply's nodes (`writing.parts`, see
+/// [`teams_html::parts`]), which the page builds the reply from as it would post.
+fn with_writing(value: &mut Value) {
+    let Some(writing) = value
+        .get_mut("writing")
+        .filter(|writing| writing.is_object())
+    else {
+        return;
+    };
+    let parts = writing
+        .get("html")
+        .and_then(Value::as_str)
+        .map(teams_html::parts);
+    writing["parts"] = json!(parts);
+    let shown = serde_json::from_value::<crate::standin::writing::Writing>(writing.clone())
+        .map(|writing| writing.describe())
+        .ok();
+    writing["shown"] = json!(shown);
+    if let Some(tone) = writing.get("tone").cloned() {
+        let tone = serde_json::from_value::<crate::standin::writing::AppliedTone>(tone);
+        writing["tone_shown"] = json!(tone.map(|tone| tone.describe()).ok());
+    }
 }
 
 /// `entry` as the page shows it: as `proofkin standin log --json` gives it, with when it was
@@ -996,7 +1083,23 @@ fn entry_of(entry: &Entry, now: u64) -> Value {
             shown["at_ms"] = json!(answer.at.saturating_mul(1000));
         }
     }
+    with_writing(&mut value);
+    if let Some(reaction) = &entry.reaction {
+        value["reaction"]["shown"] = json!(reaction.describe());
+        value["reaction"]["emoji_shown"] = json!(reaction.emoji.character());
+        value["reaction"]["means"] = json!(reaction.emoji.means());
+        value["reaction"]["waits"] = json!(reaction.waits());
+    }
     value
+}
+
+/// The questions in `profile`'s log whose suggested reaction waits for the owner at `now`
+/// (see [`log::suggested`]), oldest first.
+fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let suggested = log::suggested(profile, now, standin.retention_secs())
+        .map_err(|e| internal(format!("{e:#}")))?;
+    Ok(suggested.iter().map(|entry| entry_of(entry, now)).collect())
 }
 
 /// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]).
@@ -1006,11 +1109,34 @@ fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
 }
 
 /// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
-/// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first.
+/// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first; and the
+/// reactions the stand-in suggested for questions that mention the owner, which wait until
+/// the owner dismisses them (`reactions`).
 pub(super) async fn queue_list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
-    Ok(Json(json!({ "queue": queue_of(&profile, now)? })))
+    Ok(Json(json!({
+        "queue": queue_of(&profile, now)?,
+        "reactions": suggested_of(&profile, now)?,
+    })))
+}
+
+/// Dismisses the reaction the stand-in suggested for the question `id`, as `proofkin standin
+/// queue dismiss <id>` does: it no longer waits in Waiting for you, and stays in the log.
+/// Refuses a question without a suggested reaction that waits, naming the field `id`.
+/// Answers the entry as changed (`dismissed`) and the suggestions that still wait.
+pub(super) async fn reaction_dismiss(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry =
+        log::dismiss_reaction(&profile, &id, now).map_err(|e| refused("id", format!("{e:#}")))?;
+    Ok(Json(json!({
+        "dismissed": entry_of(&entry, now),
+        "reactions": suggested_of(&profile, now)?,
+    })))
 }
 
 /// Marks the taken message `id` done, as `proofkin standin queue done <id>` does: it leaves

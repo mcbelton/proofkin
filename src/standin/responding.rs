@@ -312,25 +312,9 @@ impl StandIn {
         if judged.decision != Decision::AnswerCandidate {
             return judged;
         }
-        let answerer = match self.answerer(profile) {
-            Ok(answerer) => answerer,
-            Err(e) => {
-                let why = format!("no model: {}", brief_error(&e));
-                return self.taking_message(owner, judged, why);
-            }
-        };
-        let provider = answerer.provider;
-        let config = ExecutorConfig {
-            providers: vec![provider],
-            bridge_script: bridge,
-            profile: profile.clone(),
-        };
-        let executor = match SdkExecutor::start(config).await {
-            Ok(executor) => executor,
-            Err(e) => {
-                let why = format!("no model: {provider} couldn't start: {}", brief_error(&e));
-                return self.taking_message(owner, judged, why);
-            }
+        let (answerer, executor) = match self.started(profile, bridge).await {
+            Ok(started) => started,
+            Err(why) => return self.taking_message(owner, judged, why),
         };
         let mut asking = answerer.asking(executor.as_ref());
         asking.images = images;
@@ -339,6 +323,30 @@ impl StandIn {
             .await;
         executor.stop().await;
         judged
+    }
+
+    /// What answers for the stand-in (see [`StandIn::answerer`]), its provider started with
+    /// the Node bridge `bridge` for Claude and Codex: stop it after. Or why there is none, as
+    /// a reason: a profile that isn't signed in to the provider or doesn't allow the model, a
+    /// stand-in agent it can't use, or a provider that doesn't start.
+    pub(super) async fn started(
+        &self,
+        profile: &Profile,
+        bridge: PathBuf,
+    ) -> std::result::Result<(Answerer, std::sync::Arc<SdkExecutor>), String> {
+        let answerer = self
+            .answerer(profile)
+            .map_err(|e| format!("no model: {}", brief_error(&e)))?;
+        let provider = answerer.provider;
+        let config = ExecutorConfig {
+            providers: vec![provider],
+            bridge_script: bridge,
+            profile: profile.clone(),
+        };
+        let executor = SdkExecutor::start(config)
+            .await
+            .map_err(|e| format!("no model: {provider} couldn't start: {}", brief_error(&e)))?;
+        Ok((answerer, executor))
     }
 
     /// `judged`, an answer candidate, taking a message after all because of `why`, with the
@@ -1013,7 +1021,8 @@ impl StandIn {
 
     /// [`StandIn::ask`] with `profile`'s model, started for an answer candidate only, with the
     /// Node bridge `bridge` for Claude and Codex (see [`StandIn::respond_with_model`]), given
-    /// the `images` sent with the question.
+    /// the `images` sent with the question, and its reply written as it would post (see
+    /// [`StandIn::try_in`]).
     pub async fn ask_with_model(
         &self,
         profile: &Profile,
@@ -1027,8 +1036,34 @@ impl StandIn {
             .await
     }
 
-    /// [`StandIn::ask_in`], Try it in a place, with `profile`'s model, as
-    /// [`StandIn::ask_with_model`] asks it.
+    /// Try it as it would post: [`StandIn::ask_in`], then the writing step writes the reply
+    /// the asker would get (see [`StandIn::write`]), with `asking`, from its facts only, never
+    /// the question or the images. Like `ask`, it keeps nothing.
+    pub async fn try_in(
+        &self,
+        profile: &Profile,
+        asker: Asker,
+        text: &str,
+        place: &Place,
+        asking: &Asking<'_>,
+    ) -> Trial {
+        let (standin, owner, question, judged) = self.trying(profile, asker, text, place);
+        let judgment = standin
+            .respond_in(profile, &owner, &question, judged, place, asking)
+            .await;
+        let absence = away::Absence::now(self.away, profile);
+        let judgment = standin.dated(&owner, judgment, &absence);
+        let judgment = standin
+            .write(&owner, &question, judgment, place, asking)
+            .await;
+        Trial::of(profile, &standin, question, judgment, place)
+    }
+
+    /// [`StandIn::try_in`], Try it in a place as it would post, with `profile`'s model,
+    /// started once for every step, the writing step's included, with the Node bridge
+    /// `bridge` for Claude and Codex, the model of each step but the writing step's given the
+    /// `images` sent with the question. Without a model, an answer candidate takes a message
+    /// and the template reply stays, each saying why.
     pub async fn ask_in_with_model(
         &self,
         profile: &Profile,
@@ -1039,11 +1074,33 @@ impl StandIn {
         images: &[crate::images::NewImage],
     ) -> Trial {
         let (standin, owner, question, judged) = self.trying(profile, asker, text, place);
-        let judgment = standin
-            .respond_with_model_given(profile, &owner, &question, judged, place, bridge, images)
-            .await;
         let absence = away::Absence::now(self.away, profile);
-        let judgment = standin.dated(&owner, judgment, &absence);
+        let judgment = match standin.started(profile, bridge).await {
+            Ok((answerer, executor)) => {
+                let mut asking = answerer.asking(executor.as_ref());
+                asking.images = images;
+                let judgment = standin
+                    .respond_in(profile, &owner, &question, judged, place, &asking)
+                    .await;
+                let judgment = standin.dated(&owner, judgment, &absence);
+                let judgment = standin
+                    .write(&owner, &question, judgment, place, &asking)
+                    .await;
+                executor.stop().await;
+                judgment
+            }
+            Err(why) => {
+                let judgment = match judged.decision {
+                    Decision::AnswerCandidate => {
+                        standin.taking_message(&owner, judged, why.clone())
+                    }
+                    _ => judged,
+                };
+                let judgment = standin.dated(&owner, judgment, &absence);
+                let why = format!("{}: {why}", super::writing::WRITING);
+                standin.not_written(judgment, place, why)
+            }
+        };
         Trial::of(profile, &standin, question, judgment, place)
     }
 
@@ -1215,6 +1272,7 @@ impl Trial {
             confidence,
             thresholds,
             draft,
+            writing,
         } = &self.judgment;
         let asker = match &self.asker.email {
             Some(email) if *email != self.asker.name => format!("{} <{email}>", self.asker.name),
@@ -1264,6 +1322,9 @@ impl Trial {
         if let Some(draft) = draft {
             let held = format!("held for you, not posted: {}", draft.describe());
             rows.push(("draft", held));
+        }
+        if let Some(writing) = writing {
+            rows.push(("written", writing.describe()));
         }
         let reply = match (reply, decision) {
             (Some(reply), _) => reply.text().to_owned(),
@@ -1519,7 +1580,7 @@ impl Asking<'_> {
     /// built-in tools (no file, shell or write tools), in an empty folder of its own,
     /// read-only. Each call counts in `used`, with what it used as the provider reported it,
     /// whether the model answered or not. A failure or a time-out is why, in words.
-    async fn run(
+    pub(super) async fn run(
         &self,
         step: &str,
         prompt: String,

@@ -263,6 +263,7 @@ mod tests {
             confidence: None,
             thresholds: None,
             draft: None,
+            writing: None,
         }
     }
 

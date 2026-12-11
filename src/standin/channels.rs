@@ -492,14 +492,15 @@ fn link_of(data: &Value, key: &str, path: &str) -> Option<String> {
     })
 }
 
-/// The `create_entity` call that posts `text` in plain text in `thread` of the channel
-/// `channel`, as a reply to its first message; none when an ID isn't one Teams gives.
-pub(super) fn reply_in_thread(channel: &str, thread: &Thread, text: &str) -> Option<Change> {
+/// The `create_entity` call that posts `body` (its `contentType` and `content`) in `thread`
+/// of the channel `channel`, as a reply to its first message; none when an ID isn't one Teams
+/// gives.
+pub(super) fn reply_in_thread(channel: &str, thread: &Thread, body: Value) -> Option<Change> {
     thread_ok(channel, thread)
         .then(|| Change {
             tool: CREATE_TOOL.to_owned(),
             path: replies(&thread.team, channel, &thread.root),
-            body: Some(json!({ "body": { "contentType": "text", "content": text } })),
+            body: Some(json!({ "body": body })),
             if_match: None,
         })
         .filter(|change| changes::check(change).is_ok())
@@ -573,6 +574,19 @@ pub struct Channel {
     /// `post_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_at: Option<u8>,
+    /// The tone the stand-in writes its replies there in (see [`super::writing::Tone`]);
+    /// none: its team's, if its team is listed, else the topic's, or professional, unless the
+    /// channel has a style note of its own, which keeps professional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<super::writing::Tone>,
+    /// The owner's style note for the replies there; empty, its team's, as for `tone`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub style: String,
+    /// What the stand-in does there with the reaction it picks for a question that mentions
+    /// the owner (see [`super::reactions::Reactions`]); none: its team's, if its team is
+    /// listed, else off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<super::reactions::Reactions>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -593,9 +607,9 @@ impl Channel {
     }
 
     /// How the stand-in listens in the channel, in words, unless it is the default (when the
-    /// owner is mentioned, while they are away), then what it answers from there, unless that
-    /// is the default too.
-    fn listen_shown(&self) -> Vec<String> {
+    /// owner is mentioned, while they are away), then what it answers from there, how it
+    /// writes its replies and reacts there, unless those are the defaults too.
+    pub(super) fn listen_shown(&self) -> Vec<String> {
         let listen = self.listen();
         let mut shown: Vec<String> = (listen != Listen::default())
             .then(|| listen.describe())
@@ -607,6 +621,11 @@ impl Channel {
             self.mode,
             &self.brief,
             &self.removed_topics,
+        ));
+        shown.extend(super::listening::writes_shown(
+            self.tone,
+            &self.style,
+            self.reactions,
         ));
         shown
     }
@@ -645,7 +664,7 @@ impl Channel {
 
     /// Whether the owner's `team` and `channel`, each a name (whatever its case) or an ID,
     /// name this channel.
-    fn is(&self, team: &str, channel: &str) -> bool {
+    pub(super) fn is(&self, team: &str, channel: &str) -> bool {
         let named = |name: &str, id: &Option<String>, given: &str| {
             same_name(name, given) || id.as_deref().is_some_and(|id| same_id(id, given))
         };
@@ -681,9 +700,10 @@ impl StandIn {
 
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
     /// case), keeping its place, the fields this version doesn't know, how the stand-in
-    /// listens there (when the owner is mentioned, if it was off), and, unless `channel` gives
-    /// its own, its topics, what it does off them and its brief, with which of the topics
-    /// removed from the stand-in left it. Returns whether it replaced one.
+    /// listens there (when the owner is mentioned, if it was off), how it writes its replies
+    /// and reacts there, and, unless `channel` gives its own, its topics, what it does off
+    /// them and its brief, with which of the topics removed from the stand-in left it.
+    /// Returns whether it replaced one.
     pub fn add_channel(&mut self, mut channel: Channel) -> bool {
         let same: Vec<usize> = self
             .channels
@@ -713,6 +733,11 @@ impl StandIn {
         if channel.brief.is_empty() {
             channel.brief = std::mem::take(&mut old.brief);
         }
+        channel.tone = channel.tone.or(old.tone);
+        if channel.style.is_empty() {
+            channel.style = std::mem::take(&mut old.style);
+        }
+        channel.reactions = channel.reactions.or(old.reactions);
         channel.removed_topics = still_removed(&old.removed_topics, channel.topics.as_ref());
         *old = channel;
         true
@@ -960,7 +985,7 @@ pub(super) fn same_id(a: &str, b: &str) -> bool {
 }
 
 /// Whether two team or channel names are the same: on one line, compared without case.
-fn same_name(a: &str, b: &str) -> bool {
+pub(super) fn same_name(a: &str, b: &str) -> bool {
     clean(a).to_lowercase() == clean(b).to_lowercase()
 }
 

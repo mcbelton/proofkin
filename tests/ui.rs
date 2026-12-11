@@ -25522,11 +25522,14 @@ async fn the_factory_api_answers_as_its_contract_says() {
 }
 /// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
 /// the answer comes from its knowledge, with a source and the excerpt it cites, and the
-/// grounding check finds it grounded. It keeps the prompts it gets. Copilot offers two
-/// models, standin-big and standin-small.
+/// grounding check finds it grounded. With `writes`, it also writes each reply, greeting the
+/// asker by the first name it is given and putting the day in bold, and the reply check
+/// passes it; without, the writing step gets no reply it can use, and the template replies
+/// go. It keeps the prompts it gets. Copilot offers two models, standin-big and standin-small.
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
+    writes: bool,
 }
 
 #[async_trait]
@@ -25549,11 +25552,41 @@ impl Executor for StandinModel {
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.prompts.lock().unwrap().push(task.prompt.clone());
+        if self.writes && task.prompt.contains("You write the reply") {
+            let fact = |name: &str| {
+                task.prompt
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .unwrap_or_default()
+            };
+            let first = task
+                .prompt
+                .split_once("greet the asker by their first name, ")
+                .and_then(|(_, rest)| rest.split_once(','))
+                .map_or("there", |(first, _)| first);
+            let said = match fact("The answer: ") {
+                "" => fact("What to say about the question: "),
+                answer => answer,
+            };
+            let written = json!({
+                "greeting": format!("Hi {first},"),
+                "body": format!("<p>{}</p>", said.replace("Friday", "<b>Friday</b>")),
+                "closing": fact("The closing line: "),
+            });
+            return Ok(Ran::new(
+                format!("```json\n{written}\n```"),
+                task.model.clone(),
+            ));
+        }
         let output = if task.prompt.contains("You route a question") {
             "```json\n{\"topic\": \"payments-release\"}\n```"
         } else if task.prompt.contains("You check an answer") {
             "```json\n{\"claims\": [{\"claim\": \"it ships on Friday\", \"in_excerpts\": true, \
              \"on_subject\": true}]}\n```"
+        } else if task.prompt.contains("You check a reply") {
+            "```json\n{\"claims\": [{\"claim\": \"it ships on Friday\", \"in_facts\": true, \
+             \"on_subject\": true}], \"left_out\": [], \"as_owner\": false, \"why\": \"It says \
+             only what the facts do.\"}\n```"
         } else {
             "```json\n{\"answer\": \"The payments release ships on Friday.\", \"sources\": \
              [{\"title\": \"Payments release plan\", \"section\": \"Dates\", \"excerpt\": \
@@ -26227,6 +26260,9 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "post_at": null,
         "draft_at": null,
         "fresh_days": null,
+        "tone": null,
+        "style": null,
+        "tone_shown": null,
         "sources": [],
         "confidence_shown": "post at 80 (the default), draft at 50 (the default)",
         "warning": null,
@@ -26254,6 +26290,31 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
     assert_eq!(state["topics"][0]["expert"], "Megan Bowen");
     let listed = state["topics"][0]["shown"].as_str().unwrap();
     assert!(listed.ends_with("\n  expert     Megan Bowen\n"), "{listed}");
+
+    // The tone of its replies and a style note, trimmed; a tone it doesn't know is refused,
+    // naming the field and changing nothing.
+    let toned = json!({
+        "about": "The payments release and its dates",
+        "knowledge": ["payments-release"],
+        "tone": "Friendly",
+        "style": " Use dates, not weekdays ",
+    });
+    let state = standin_call(port, &token, "PUT", pay, toned, 200).await;
+    assert_eq!(state["topics"][0]["tone"], "friendly");
+    assert_eq!(state["topics"][0]["style"], "Use dates, not weekdays");
+    let tone = "friendly; style note: \"Use dates, not weekdays\"";
+    assert_eq!(state["topics"][0]["tone_shown"], tone);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let sarcastic = json!({
+        "about": "The payments release",
+        "knowledge": ["payments-release"],
+        "tone": "sarcastic",
+    });
+    let refused = standin_call(port, &token, "PUT", pay, sarcastic, 400).await;
+    assert_eq!(refused["field"], "tone", "{refused}");
+    let why = "tone is professional, friendly or brief, not \"sarcastic\"";
+    assert_eq!(refused["error"], why);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
     let onboarding = json!({
         "about": "Joining the team",
@@ -27938,6 +27999,8 @@ fn standin_logged(profile: &Profile) -> u64 {
         thresholds: None,
         draft: None,
         mark: None,
+        writing: None,
+        reaction: None,
     };
     let entries = [
         Entry {
@@ -28020,6 +28083,165 @@ fn standin_logged(profile: &Profile) -> u64 {
         .collect();
     std::fs::write(&path, lines).unwrap();
     now
+}
+
+/// Writes alice's stand-in log with two reactions the stand-in suggested for questions that
+/// mention her: f6f6f6f6, 🎉 to Megan Bowen's congratulations in Design review two hours ago,
+/// its message taken; and a7a7a7a7, ✅ to Adele Vance's question an hour ago, which it
+/// answered, not added as Work IQ refused it.
+fn standin_suggested(profile: &Profile) {
+    use proofkin::standin::Decision;
+    use proofkin::standin::log::{Entry, Who};
+    use proofkin::standin::reactions::{Emoji, Reacted, Reaction};
+
+    let now = u64::try_from(Utc::now().timestamp()).unwrap();
+    let congratulated = Entry {
+        id: "f6f6f6f6".into(),
+        at: now - 2 * 3600,
+        asker: Who {
+            id: "megan@contoso.com".into(),
+            name: "Megan Bowen".into(),
+        },
+        chat: "19:design@thread.v2".into(),
+        question_id: Some("1700000000006".into()),
+        team_id: None,
+        root_id: None,
+        question: "Alice, congrats on the launch, well done!".into(),
+        decision: Decision::TakeMessage,
+        rule: 8,
+        reason: "no topic answers it".into(),
+        reasons: Vec::new(),
+        topic: None,
+        reply: Some("Alice's stand-in (AI): Alice is away. I've taken a message for her.".into()),
+        away_line: None,
+        sources: Vec::new(),
+        model: None,
+        model_use: None,
+        posting: None,
+        done: None,
+        answers: Vec::new(),
+        confidence: None,
+        thresholds: None,
+        draft: None,
+        mark: None,
+        writing: None,
+        reaction: Some(Reaction {
+            emoji: Emoji::PartyPopper,
+            why: "the message congratulates you or shares good news".into(),
+            reacted: Reacted::Suggested,
+            dismissed: None,
+        }),
+    };
+    let answered = Entry {
+        id: "a7a7a7a7".into(),
+        at: now - 3600,
+        asker: Who {
+            id: "adele@contoso.com".into(),
+            name: "Adele Vance".into(),
+        },
+        question_id: Some("1700000000007".into()),
+        question: "Alice, when does the payments release ship?".into(),
+        decision: Decision::Answer,
+        reason: "the topic payments-release answers it".into(),
+        topic: Some("payments-release".into()),
+        reply: Some("Alice's stand-in (AI): The payments release ships on Friday.".into()),
+        reaction: Some(Reaction {
+            emoji: Emoji::CheckMark,
+            why: "the stand-in answered it".into(),
+            reacted: Reacted::NotAdded {
+                why: "Work IQ refused it (a policy denies the call), so the stand-in only \
+                      suggests reactions until you set a place to react again"
+                    .into(),
+            },
+            dismissed: None,
+        }),
+        ..congratulated.clone()
+    };
+    let path = profile.standin_log_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines: String = [congratulated, answered]
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+}
+
+/// Stand-in › Topics and each place set the tone the model writes replies in, with a style
+/// note, and each place what the stand-in does with the reaction it picks for a question that
+/// mentions Alice (tests/standin.test.cjs `writing`). Waiting for you lists each reaction
+/// suggested, with what it means and why it fits, or why it wasn't added, and Dismiss takes it
+/// off, the log keeping it. Topics offers the default and the three tones, refuses a style
+/// note over 300 characters next to it in the server's words, and saves a topic's tone and
+/// note, listed on its card. A listed chat's tone, note and reactions save with Where it
+/// listens, and a note of two lines is refused next to it. Try it shows the reply the model
+/// wrote as it would post, the label first, its key term in bold, in the tone of the topic
+/// anywhere not listed and of the chat there, and the writing step never got the question.
+#[tokio::test]
+async fn the_standin_sets_tones_and_reactions_and_shows_suggestions_and_written_replies() {
+    use proofkin::standin::{Reactions, Tone};
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel {
+        writes: true,
+        ..StandinModel::default()
+    });
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    standin_two_topics(port, &token).await;
+    let design = json!({ "chats": [{
+        "id": "19:design@thread.v2", "name": "Design review", "kind": "group",
+    }]});
+    standin_call(port, &token, "PUT", "/api/standin/listening", design, 200).await;
+    standin_suggested(&profile);
+
+    standin_page("writing", port, &token).await;
+
+    let standin = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
+    let topic = standin
+        .topics
+        .iter()
+        .find(|t| t.name == "payments-release")
+        .unwrap();
+    assert_eq!(
+        (topic.tone, topic.style.as_deref()),
+        (Some(Tone::Friendly), Some("Use dates, not weekdays"))
+    );
+    let chat = &standin.chats[0];
+    assert_eq!(
+        (chat.tone, chat.style.as_str(), chat.reactions),
+        (
+            Some(Tone::Brief),
+            "Use first names",
+            Some(Reactions::Suggest)
+        )
+    );
+    let entries = proofkin::standin::log::entries(&profile, 0, u64::MAX, None).unwrap();
+    assert_eq!(entries.len(), 2, "Try it keeps nothing");
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.reaction.as_ref().is_some_and(|r| r.dismissed.is_some())),
+        "dismissed, the suggestions stay in the log"
+    );
+    let written: Vec<String> = model
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|prompt| prompt.contains("You write the reply"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        written.len(),
+        3,
+        "Try it through the API and on the page anywhere, then in Design review"
+    );
+    for prompt in written {
+        assert!(
+            !prompt.contains("When does the payments release ship"),
+            "{prompt}"
+        );
+    }
+    agent.shutdown().await;
 }
 
 /// The ids of the log entries in `list`, in order.
@@ -28200,10 +28422,17 @@ async fn the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_mess
         ("GET", "/api/standin/queue"),
         ("GET", "/api/standin/log"),
         ("POST", "/api/standin/queue/b2b2b2b2/done"),
+        ("POST", "/api/standin/log/b2b2b2b2/reaction/dismiss"),
     ] {
         let response = call_ui(port, None, method, path, Value::Null).await;
         assert_eq!(response.status, 401, "{method} {path}: {}", response.body);
     }
+    // A question without a suggested reaction has none to dismiss: refused, naming the field.
+    let dismiss = "/api/standin/log/b2b2b2b2/reaction/dismiss";
+    let refused = standin_call(port, &token, "POST", dismiss, Value::Null, 400).await;
+    assert_eq!(refused["field"], "id", "{refused}");
+    let why = "the question b2b2b2b2 has no suggested reaction waiting for you";
+    assert_eq!(refused["error"], why);
     let get = |path: &'static str| {
         let token = token.clone();
         async move { standin_call(port, &token, "GET", path, Value::Null, 200).await }
