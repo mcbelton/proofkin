@@ -402,6 +402,7 @@ pub(super) async fn open_run_pull_request(
         attachments: Vec::new(),
         chat: None,
         asked_again: None,
+        restart: None,
     };
     s.add_task(&view);
     s.system(

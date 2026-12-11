@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RESTART-UI-1991-1",
+      "area": "ui",
+      "claim": "A plan step's card in Tasks and on the plan graph says what became of it when the boss restarted while its run waited for it at a peer (its task's restart, issue #1991): 'Sent again to w2 after the restart'; a 'Resumed automatically' badge with that w2 had stopped it with “no longer waits for it” before the restarted run sent it again, so it is sent again as new work, for machine reasons, not as a failure; or, as a warning, that it was not sent again and why, in the boss's words. Neither card says what its progress (while shown) or its note says already, the graph card's accessible name says it as drawn, and a step with no restart, or an older boss's card, says nothing of it.",
+      "tests": [
+        "ui::a_steps_card_says_what_became_of_it_when_the_boss_restarted"
+      ]
+    }
+  ]
+}

@@ -2646,6 +2646,205 @@ async fn reconnecting_stops_only_the_plan_steps_the_requester_does_not_send_agai
     assert_eq!(completed, cancelled(wanted_id, "cancelled by boss"));
 }
 
+/// Issue #1991: a boss that restarts names to the worker, as it connects, the step its kept run
+/// still waits for there (from its journal): the worker keeps that step past its replay grace,
+/// however late the run sends it again, and stops only the one no kept run names.
+#[tokio::test]
+async fn a_restarted_boss_keeps_the_steps_it_names_past_the_replay_grace() {
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let identity = SecretKey::generate();
+    let mut boss = Node {
+        key: identity.clone(),
+        ..Node::new("boss")
+    };
+    let mut restart = Node {
+        key: identity,
+        ..Node::new("boss")
+    };
+    mutual(&mut worker, &mut boss);
+    restart.trusts(&worker, None);
+    let replay_grace = Duration::from_secs(2);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.step_replay_grace = replay_grace)
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let task = LlmTask::new(Provider::Copilot, "hang");
+    let named = boss
+        .send_task(worker.id(), task.clone(), step_origin("named"))
+        .unwrap();
+    let unnamed = boss
+        .send_task(worker.id(), task.clone(), step_origin("unnamed"))
+        .unwrap();
+    let (named_id, unnamed_id) = (named.task_id(), unnamed.task_id());
+    boss.keep_on_exit(named_id);
+    boss.keep_on_exit(unnamed_id);
+    for _ in 0..2 {
+        next_matching(&mut worker_events, |e| {
+            matches!(e, Event::TaskReceived { .. })
+        })
+        .await;
+    }
+    boss.shutdown().await;
+    drop((named, unnamed));
+    next_matching(
+        &mut worker_events,
+        |e| matches!(e, Event::PeerDisconnected { id, .. } if *id == boss.id()),
+    )
+    .await;
+
+    // Restarted, its kept run's journal names one of the two.
+    let (boss, _be) = restart
+        .start_with(|config| config.kept_steps = vec![(worker.id(), named_id)])
+        .await;
+    let connected = std::time::Instant::now();
+    boss.connect(worker.addr()).await.unwrap();
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        Event::TaskCompleted {
+            from: "boss".into(),
+            task_id: unnamed_id,
+            outcome: Outcome::Cancelled,
+            stop: Some("stopped: boss no longer waits for it".into()),
+        }
+    );
+    assert!(connected.elapsed() >= replay_grace);
+
+    // Its run sends the named one again well after the grace: it is still running there.
+    tokio::time::sleep(replay_grace * 2).await;
+    let (reports, mut progress) = mpsc::unbounded_channel();
+    let named = boss.rejoin_task(worker.id(), named_id, task, step_origin("named"));
+    let named = tokio::spawn(named.finish(move |p| {
+        let _ = reports.send(p.phase);
+    }));
+    timeout(wait(), async {
+        while progress.recv().await.unwrap() != Phase::Running {}
+    })
+    .await
+    .expect("the named step's progress is replayed");
+    assert!(connected.elapsed() >= replay_grace * 2);
+    named.abort();
+    assert!(named.await.unwrap_err().is_cancelled());
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        Event::TaskCompleted {
+            from: "boss".into(),
+            task_id: named_id,
+            outcome: Outcome::Cancelled,
+            stop: Some("cancelled by boss".into()),
+        }
+    );
+}
+
+/// Issue #1991: a step a run waited for at its peer when the boss restarted, which the peer
+/// stopped before the run sent it again ("no longer waits for it"), comes back so soon after
+/// the restart: it is sent again as new work, for machine reasons, rather than failing. The
+/// step after it runs, with no one asked, and its card and the feed say what became of it.
+#[tokio::test]
+async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
+    use proofkin::plan::{RestartNotes, SentStep, SentWork, StepRestart};
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker
+        .start_with(|config| config.step_replay_grace = Duration::from_secs(2))
+        .await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    // The step's task, sent before the boss went away.
+    let task = LlmTask::new(Provider::Copilot, "hang");
+    let origin = step_origin("ui");
+    let sent = boss
+        .send_task(worker.id(), task.clone(), origin.clone())
+        .unwrap();
+    let task_id = sent.task_id();
+    next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskReceived { .. })
+    })
+    .await;
+    assert!(boss.disconnect(worker.id()));
+    next_matching(&mut boss_events, |e| {
+        matches!(e, Event::PeerDisconnected { .. })
+    })
+    .await;
+    drop(sent); // No connection on which to send TaskCancel.
+    // Back before its run goes on: the worker stops the step once its grace runs out.
+    boss.connect(worker.addr()).await.unwrap();
+    let completed = next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskCompleted { .. })
+    })
+    .await;
+    assert_eq!(
+        completed,
+        Event::TaskCompleted {
+            from: "boss".into(),
+            task_id,
+            outcome: Outcome::Cancelled,
+            stop: Some("stopped: boss no longer waits for it".into()),
+        }
+    );
+
+    // Its run goes on, taking up the step it waited for.
+    let plan =
+        Plan::parse("ui @worker Build the ui\ndocs after ui @worker Write the docs").unwrap();
+    let told: Arc<Mutex<Vec<(String, StepRestart)>>> = Arc::default();
+    let mut ctx = RunContext::default();
+    ctx.resume.sent.insert(
+        "ui".into(),
+        SentStep {
+            peer: "worker".into(),
+            peer_id: Some(worker.id().to_string()),
+            task_id,
+            pr_note: None,
+            merge_attempts: Default::default(),
+            reviewed_declines: Default::default(),
+            work: SentWork::Task {
+                task: Box::new(task),
+                origin,
+                handoff: None,
+            },
+        },
+    );
+    ctx.restarts = Some(RestartNotes({
+        let told = told.clone();
+        Arc::new(move |step: &str, restart: &StepRestart| {
+            told.lock()
+                .unwrap()
+                .push((step.to_owned(), restart.clone()));
+        })
+    }));
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
+    )
+    .await
+    .unwrap();
+
+    assert!(done_output(&states, "ui").contains("Build the ui"));
+    assert!(done_output(&states, "docs").contains("Write the docs"));
+    let resent = StepRestart::resent("worker");
+    let note = states["ui"].note().unwrap_or_default();
+    assert!(note.contains(&resent.text), "{note}");
+    assert_eq!(
+        *told.lock().unwrap(),
+        [
+            ("ui".to_owned(), StepRestart::rejoined("worker")),
+            ("ui".to_owned(), resent),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_plan_step_stops_when_its_requester_does_not_come_back() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);

@@ -105,7 +105,11 @@ pub const TASK_GRACE: Duration = Duration::from_secs(60);
 /// How long a plan step waits for its requester, and how long its result is kept.
 const STEP_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// How long a requester has to re-send its plan steps after reconnecting.
-const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
+pub const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
+/// How long a worker keeps a plan step its requester named as one its kept runs still wait
+/// for (#1991), past [`STEP_REPLAY_GRACE`], for the requester to send it again: well beyond any
+/// slow restart, so a named step that is never sent again doesn't run forever.
+pub const STEP_NAMED_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long a requester waits for a peer running its plan step, in awake time.
 const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
 
@@ -212,6 +216,14 @@ pub struct AgentConfig {
     pub step_retention: Duration,
     /// How long a reconnected requester has to ask again for its running plan steps.
     pub step_replay_grace: Duration,
+    /// How long a reconnected requester has to ask again for the running plan steps it named
+    /// as ones its kept runs wait for (see [`STEP_NAMED_WAIT`]).
+    pub step_named_wait: Duration,
+    /// The plan steps this agent's kept runs still wait for, by the peer each runs on, read
+    /// from the runs' journals before it starts (#1991): it names them to each peer as it
+    /// connects, so the peer keeps them until the runs send them again, however slow the
+    /// restart.
+    pub kept_steps: Vec<(EndpointId, u64)>,
     /// How much awake time to wait for a peer running a plan step to come back.
     pub step_task_grace: Duration,
     /// How long its plans' placement skips a peer for a model the peer's provider refused
@@ -325,6 +337,8 @@ impl AgentConfig {
             task_grace: TASK_GRACE,
             step_retention: STEP_RETENTION,
             step_replay_grace: STEP_REPLAY_GRACE,
+            step_named_wait: STEP_NAMED_WAIT,
+            kept_steps: Vec::new(),
             step_task_grace: STEP_TASK_GRACE,
             model_refusal_wait: crate::model_refusals::DEFAULT_WAIT,
             task_ids: None,
@@ -702,6 +716,17 @@ pub(crate) fn installing_upgrade(output: &str) -> bool {
     output.trim() == peer_upgrade::UPGRADING
 }
 
+/// Whether `output`, a peer's answer to a plan step, says the peer stopped the step because its
+/// requester didn't send it again in time after reconnecting (#1991): "task stopped: {name} no
+/// longer waits for it".
+pub(crate) fn not_replayed(output: &str) -> bool {
+    output
+        .trim()
+        .strip_prefix("task stopped: ")
+        .and_then(|rest| rest.strip_suffix(" no longer waits for it"))
+        .is_some_and(|name| !name.is_empty())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     /// Local alias from the allowlist.
@@ -912,6 +937,9 @@ struct ServedTask {
     label: Option<String>,
     /// The reconnect that started the wait for the requester to ask again.
     awaiting_replay: Option<u64>,
+    /// The reconnect on which the requester named it as a step its kept runs still wait for
+    /// (#1991): it waits for it past the grace, up to [`STEP_NAMED_WAIT`].
+    named: Option<u64>,
     /// The branch it follows a pull request from, for a pull request step.
     branch: Option<String>,
     /// The model sessions its runs start (see [`crate::housekeeping`]).
@@ -1120,6 +1148,14 @@ struct Inner {
     task_grace: Duration,
     step_retention: Duration,
     step_replay_grace: Duration,
+    step_named_wait: Duration,
+    /// The plan steps its kept runs still wait for at each peer, named to the peer as it
+    /// connects until a run sends the step again or lets it go (see
+    /// [`AgentConfig::kept_steps`]).
+    named_steps: Mutex<HashMap<u64, EndpointId>>,
+    /// When this agent started: a step a kept run sent again that its peer stopped soon after
+    /// is sent again (see [`Agent::restarted_within`]).
+    started: tokio::time::Instant,
     step_task_grace: Duration,
     /// The connection whose loss started each peer's grace. Updated with `peers` locked
     /// first. Grace timers hold this lock through their effects so a reconnect cannot
@@ -1377,6 +1413,15 @@ impl Agent {
             task_grace: config.task_grace,
             step_retention: config.step_retention,
             step_replay_grace: config.step_replay_grace,
+            step_named_wait: config.step_named_wait,
+            named_steps: Mutex::new(
+                config
+                    .kept_steps
+                    .iter()
+                    .map(|(peer, task_id)| (*task_id, *peer))
+                    .collect(),
+            ),
+            started: tokio::time::Instant::now(),
             step_task_grace: config.step_task_grace,
             left: Mutex::new(HashMap::new()),
             departed: Mutex::new(HashMap::new()),
@@ -2117,6 +2162,42 @@ impl Agent {
             .get_mut(&task_id)
             .and_then(|task| task.work.take());
         drop(work);
+    }
+
+    /// Whether this agent started less than `window` ago: a plan step its kept run sent again
+    /// that its peer stopped meanwhile is sent again within it (#1991).
+    pub fn restarted_within(&self, window: Duration) -> bool {
+        self.inner.started.elapsed() < window
+    }
+
+    /// Lets go of plan steps this agent named to their peers as its kept runs' (see
+    /// [`AgentConfig::kept_steps`]) that no run will send again (#1991), such as the steps of
+    /// a run that doesn't go on after the restart: each one's peer, if connected, is told to
+    /// stop it, rather than keep it until its wait runs out. Returns the ones it let go of.
+    pub fn release_kept_steps(&self, task_ids: &[u64]) -> Vec<u64> {
+        let released: Vec<(u64, EndpointId)> = {
+            let mut named = self.inner.named_steps.lock().unwrap();
+            task_ids
+                .iter()
+                .filter_map(|id| named.remove(id).map(|peer| (*id, peer)))
+                .collect()
+        };
+        if released.is_empty() {
+            return Vec::new();
+        }
+        {
+            let mut kept = self.inner.kept.lock().unwrap();
+            for (task_id, _) in &released {
+                kept.remove(task_id);
+            }
+        }
+        let peers = self.inner.peers.lock().unwrap();
+        for (task_id, peer) in &released {
+            if let Some(handle) = peers.get(peer) {
+                let _ = handle.tx.send(Message::TaskCancel { task_id: *task_id });
+            }
+        }
+        released.into_iter().map(|(task_id, _)| task_id).collect()
     }
 
     pub(crate) fn report_automatic_merge(&self, text: String) {

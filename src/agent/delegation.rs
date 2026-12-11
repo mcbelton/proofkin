@@ -557,6 +557,8 @@ impl Agent {
     ) -> Delegation {
         self.name_pull_retry_profile(&mut task);
         self.inner.reserve_task_id(task_id);
+        // Its run takes it up: it no longer needs naming to its peer (#1991).
+        self.inner.named_steps.lock().unwrap().remove(&task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
         let mut delegation = Delegation {

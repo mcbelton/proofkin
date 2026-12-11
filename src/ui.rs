@@ -399,6 +399,10 @@ struct TaskView {
     /// The task that asked this question again (#1808).
     #[serde(skip_serializing_if = "Option::is_none")]
     asked_again: Option<u64>,
+    /// For a plan step its run waited for at a peer when this agent restarted: whether the run
+    /// sent it again, to which peer, and what became of it (#1991).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<crate::plan::StepRestart>,
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -3096,9 +3100,37 @@ pub fn running_steps(
         })
 }
 
+/// The plan steps the runs kept in `dir` for a restart still wait for at peers (see
+/// [`crate::profile::Profile::runs_in_progress_dir`]), each with its peer and task id: read
+/// from the runs' journals as this agent starts, before any run goes on, for its agent to name
+/// to each peer as it connects (see [`crate::agent::AgentConfig::kept_steps`], #1991).
+pub fn kept_plan_steps(dir: &std::path::Path) -> Vec<(iroh::EndpointId, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .flat_map(|kept| kept.kept_steps())
+        .map(|(_, _, peer, task_id)| (peer, task_id))
+        .collect()
+}
+
 impl PlanProgress {
     fn path(dir: &std::path::Path, plan: u64) -> PathBuf {
         dir.join(format!("{plan}.json"))
+    }
+
+    /// The steps it waits for at peers as tasks and that hadn't ended: each with its peer's
+    /// name, endpoint and task id (#1991).
+    fn kept_steps(&self) -> Vec<(String, String, iroh::EndpointId, u64)> {
+        crate::plan::tasks_at_peers(&self.sent)
+            .into_iter()
+            .filter(|(step, ..)| !self.finished.contains_key(step))
+            .collect()
     }
 
     fn keep(&self, dir: &std::path::Path) -> Result<()> {
@@ -3333,6 +3365,7 @@ mod tests {
             attachments: Vec::new(),
             chat: None,
             asked_again: None,
+            restart: None,
         }
     }
 }

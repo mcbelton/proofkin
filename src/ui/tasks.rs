@@ -642,6 +642,7 @@ pub(super) fn standalone_task(
         attachments: Vec::new(),
         chat: None,
         asked_again: None,
+        restart: None,
     }
 }
 

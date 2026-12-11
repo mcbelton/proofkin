@@ -1163,6 +1163,20 @@ async fn run_plan_here(
             kept.save(&dir);
         }))
     };
+    // What became of each step it waited for at a peer when this agent restarted (#1991): on
+    // its card and in the feed.
+    let restarts = restarted.then(|| {
+        let (shared, run_id, step_ids) = (shared.clone(), run_id.clone(), step_ids.clone());
+        crate::plan::RestartNotes(Arc::new(
+            move |step: &str, restart: &crate::plan::StepRestart| {
+                if let Some(id) = step_ids.get(step) {
+                    shared.update_task(*id, |t| t.restart = Some(restart.clone()));
+                }
+                let level = if restart.sent_again { "info" } else { "warn" };
+                shared.system(level, restart_line(&run_id, step, restart));
+            },
+        ))
+    });
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
         plan: Some(plan_id),
@@ -1208,6 +1222,7 @@ async fn run_plan_here(
         // Its steps wait for room in the boss's line, with the other plans' (#1839).
         line: shared.line.clone(),
         order: order.clone(),
+        restarts,
     };
     let agent = shared.agent.clone();
     // Steps sent since the run (re)started: one its owner stops waits again, and isn't
@@ -1521,6 +1536,7 @@ pub(super) fn resume_plans(shared: &AppState) -> usize {
             continue;
         };
         let run_id = progress.run_id.clone();
+        let (kept, steps) = (progress.kept_steps(), progress.steps.clone());
         match resume_plan(shared, progress) {
             Ok(n) => taken += n,
             Err(e) => {
@@ -1528,11 +1544,42 @@ pub(super) fn resume_plans(shared: &AppState) -> usize {
                     "warn",
                     format!("Plan run {run_id} doesn't go on after the restart: {e}"),
                 );
+                let_go_of_kept_steps(shared, &run_id, &kept, &steps);
                 let _ = std::fs::remove_file(&path);
             }
         }
     }
     taken
+}
+
+/// The steps `kept` that run `run_id`, which doesn't go on after the restart, waited for at
+/// peers: this agent named them to their peers as its kept runs' (#1991), so it lets go of them
+/// and each peer is told to stop its own. Each one's card (`steps` has their tasks) and the feed
+/// say so.
+fn let_go_of_kept_steps(
+    shared: &AppState,
+    run_id: &str,
+    kept: &[(String, String, iroh::EndpointId, u64)],
+    steps: &HashMap<String, u64>,
+) {
+    let ids: Vec<u64> = kept.iter().map(|(.., task_id)| *task_id).collect();
+    let released = shared.agent.release_kept_steps(&ids);
+    for (step, peer, _, task_id) in kept {
+        if !released.contains(task_id) {
+            continue;
+        }
+        let why = format!("its run doesn't go on after the restart, and {peer} is told to stop it");
+        let restart = crate::plan::StepRestart::not_sent(peer, &why);
+        if let Some(id) = steps.get(step) {
+            shared.update_task(*id, |t| t.restart = Some(restart.clone()));
+        }
+        shared.system("warn", restart_line(run_id, step, &restart));
+    }
+}
+
+/// The feed's line for what became of step `step` of run `run_id` after the restart (#1991).
+fn restart_line(run_id: &str, step: &str, restart: &crate::plan::StepRestart) -> String {
+    format!("Plan run {run_id}: step {step} {}", restart.text)
 }
 
 /// Goes on with one plan run (see [`resume_plans`]); how many tasks it took up.
@@ -1798,6 +1845,99 @@ mod tests {
         let never = "wait: there is no plan 999999: name a plan that is running or ran here";
         let error = refused["error"].as_str().unwrap();
         assert!(error.contains(never), "{error}");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #1991: as the boss starts, the steps its kept runs wait for at peers are read from
+    /// their journals, all but those that had ended, for its agent to name to each peer. A kept
+    /// run that doesn't go on after the restart lets go of its own: its peer is told to stop
+    /// it, no peer hears it named again, and its card and the feed say why it wasn't sent
+    /// again.
+    #[tokio::test]
+    async fn a_kept_run_that_does_not_go_on_lets_go_of_its_named_steps_and_says_so() {
+        use crate::plan::{SentStep, SentWork, StepRestart};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let worker = iroh::SecretKey::generate().public();
+        let sent = |task_id| SentStep {
+            peer: "worker".into(),
+            peer_id: Some(worker.to_string()),
+            task_id,
+            pr_note: None,
+            merge_attempts: Default::default(),
+            reviewed_declines: Default::default(),
+            work: SentWork::Task {
+                task: Box::new(LlmTask::new(Provider::Copilot, "Build the ui")),
+                origin: None,
+                handoff: None,
+            },
+        };
+        // Its plan doesn't read any more: it can't go on.
+        let text = "ui after missing @worker Build the ui";
+        assert!(Plan::parse(text).is_err());
+        let ended = StepState::Cancelled {
+            peer: None,
+            by: "you".into(),
+        };
+        PlanProgress {
+            run_id: "run-kept".into(),
+            text: text.into(),
+            plan: 4,
+            steps: HashMap::from([("ui".to_owned(), 5), ("docs".to_owned(), 6)]),
+            sent: BTreeMap::from([("ui".to_owned(), sent(7)), ("docs".to_owned(), sent(8))]),
+            finished: BTreeMap::from([("docs".to_owned(), ended)]),
+            ..PlanProgress::default()
+        }
+        .keep(&profile.runs_in_progress_dir())
+        .unwrap();
+        let kept_task = json!({
+            "id": 5, "provider": Provider::Copilot, "prompt": "Build the ui", "target": "worker",
+            "status": "running", "started_ms": 1, "plan": 4, "step": "ui",
+        });
+        let tasks = json!({ "tasks": [kept_task], "next_id": 10 });
+        std::fs::write(profile.tasks_path(), tasks.to_string()).unwrap();
+
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.kept_steps = kept_plan_steps(&profile.runs_in_progress_dir());
+        assert_eq!(config.kept_steps, [(worker, 7)]);
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+
+        let why = "its run doesn't go on after the restart, and worker is told to stop it";
+        let restart = StepRestart::not_sent("worker", why);
+        let card = s.tasks.lock().unwrap().iter().find(|t| t.id == 5).cloned();
+        assert_eq!(card.and_then(|t| t.restart), Some(restart.clone()));
+        let line = format!("Plan run run-kept: step ui {}", restart.text);
+        let feed = s.feed.lock().unwrap().clone();
+        assert!(
+            feed.iter()
+                .any(|item| item["text"] == line.as_str() && item["level"] == "warn"),
+            "{feed:?}"
+        );
+        // Let go of: none of them is named to a peer any more.
+        assert!(agent.release_kept_steps(&[7, 8]).is_empty());
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

@@ -94,6 +94,7 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+mod restarts;
 mod rework;
 mod round_moves;
 mod routing;
@@ -124,6 +125,8 @@ pub use priority::{
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub(crate) use restarts::tasks_at_peers;
+pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
 pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
@@ -1599,6 +1602,9 @@ pub struct RunContext {
     /// Told each step's work as it is sent, so the run can go on after a restart (see
     /// [`SentStep`]); with one, that work is also left running when the agent stops.
     pub journal: Option<Journal>,
+    /// Told what became of each step the run waited for at a peer when this agent restarted
+    /// (#1991): sent again, or why not.
+    pub restarts: Option<RestartNotes>,
     /// Explicit cancellation (as opposed to a restart, which leaves journaled work running).
     pub cancellation: RunCancellation,
     /// What its owner paused of it (see [`Paused`]).

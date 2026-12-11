@@ -77,7 +77,7 @@ name or number that changes.
 | `<peer> stopped before it finished the task` | The peer's agent shut down or restarted in the middle of the task (Ctrl+C, an upgrade, a service restart). Every step running there fails at the same moment with this line. | Nothing at first: it is a machine stop, so the boss resumes the run on its own (see [Did it resume?](#did-it-resume)). |
 | `<peer> went offline before it finished the task` | The peer was taken offline (**Availability**) while it ran the task. | Also a machine stop: the boss resumes it. Bring the peer back online, or let a squad step move. |
 | `stopped: <boss> was gone for 60 s` | The requester dropped for longer than the task grace, so the worker stopped an ordinary task. | Reconnect; run the task again. `PROOFKIN_TASK_GRACE_SECS` changes the grace. |
-| `stopped: <boss> no longer waits for it` | The requester came back but didn't ask for its running plan step again within two minutes. | Resume the run. |
+| `stopped: <boss> no longer waits for it` | The requester came back but didn't ask for its running plan step again within two minutes (120 s), or within 30 minutes for a step it named as one its kept runs still wait for after a restart. Its card and result say `task stopped: <boss> no longer waits for it`. | Within 20 minutes of the boss's restart, nothing: the step goes again by itself. Otherwise resume the run ([more](#a-step-stopped-with-no-longer-waits-for-it)). |
 | `cancelled by <name>` | Someone cancelled it. | Nothing; cancelled runs are never resumed by the boss. |
 | `cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 50 min` | The step's task ran longer than its `timeout=`. Only the time its task ran counts: not the time it waited at its peer before it started (for a free slot, its machine, a folder or its peer), nor paused time, nor the time it merged its base branch in or resolved the conflicts that brought, up to as long as its timeout ([merge time and timeouts](merge-time.md)). The steps after it are skipped. | The boss doesn't resume it, unless the timeout came while the step merged (its member said so, or an older member's words show it): then it runs it again once with twice the timeout. If it needs more time, resume it with a new timeout: **New timeout** in **Resume…**, or `{"how": "again", "timeout": "2h"}` ([Resuming by hand](#resuming-by-hand)). Or split the step. |
 | `the model ran out of time` | The model's run hit its time limit (for Copilot, an hour of awake time) before it finished. Its next attempt goes on from its work. | If it happens on every attempt, split the step, give it more `attempts=`, or resume it on a faster peer (`--on STEP=@peer:folder`). |
@@ -200,6 +200,57 @@ A run is resumed once. A second resume is refused:
 If the pull request merged, or closed, before its peer stopped, there is nothing left to
 follow. The resume doesn't take it over: it sees the pull request merged and only closes
 the step (`Pull request #12 was merged: <url>`).
+
+### A step stopped with "no longer waits for it"
+
+A worker stops a plan step with `task stopped: boss no longer waits for it` when the boss
+reconnected and didn't send the step again in time. After a restart of the boss, this is
+what happens:
+
+- As the boss starts, it reads the steps its kept runs still wait for at peers from
+  `runs-in-progress\`. As it connects to each peer, it names the ones that run there, before
+  any run goes on.
+- The worker keeps each named step past its 120 s grace until the run sends it again, up to
+  30 minutes from that connection. A named step that isn't sent again by then is stopped.
+- A step no kept run names is still stopped after the 120 s grace.
+- A kept run that doesn't go on, or ends before it sent a step again, lets go of its
+  named steps: each worker is told to stop its own.
+
+A kept step can still come back `no longer waits for it`: its worker is on an older release
+and ignores the names, or its 30 minutes ran out. If that happens within 20 minutes of the
+boss's start, the step is resumed automatically. It is a machine reason, not the step's own
+failure: the run sends the step again as new work, and a pull request step goes on with its
+pull request. Neither its plan nor the plans waiting for it wait for a person, and this is no
+[automatic resume](#when-the-boss-resumes-on-its-own) of the run: it goes on as the same
+run. The step's card and the feed then say:
+
+- Card, in **Tasks** and on the plan graph: a **Resumed automatically** badge, then `w2 had
+  stopped it with “no longer waits for it” before the restarted run sent it again, so it is
+  sent again as new work, for machine reasons, not as a failure`. The step's note says the
+  same.
+- Feed: `Plan run <run>: step <step> w2 had stopped it before the restarted run sent it
+  again: it is sent again as new work, for machine reasons`.
+
+The other cases:
+
+| Card | What happened |
+| --- | --- |
+| `Sent again to w2 after the restart` | The run sent the step again, and w2 went on with it or sent the result it kept. The feed says `Plan run <run>: step <step> sent again to w2 after the restart`. |
+| `Not sent again to w2 after the restart: its run had ended first, and w2 is told to stop it` (a warning) | The run ended before it sent the step again. The feed says the same as a warning. |
+| `Not sent again to w2 after the restart: its run doesn't go on after the restart, and w2 is told to stop it` (a warning) | The kept run couldn't go on. The feed first says `Plan run <run> doesn't go on after the restart: <why>`. |
+
+If a step still stops this way:
+
+- **More than 20 minutes after the boss started**, or **without a restart** (the boss's
+  connection dropped and came back), the step fails as before. Resume the run
+  ([Resuming by hand](#resuming-by-hand)).
+- **Upgrade the worker.** A worker on an older release keeps only the 120 s grace. The
+  **Peers** list marks it **older than this boss**; upgrade it with **Upgrade to vVERSION**
+  or `proofkin peers upgrade <name> --profile boss`.
+- **Check what held the boss's runs back.** A run goes on once its peers have connected
+  again, or after 30 seconds. If the run sent the step more than 30 minutes after the
+  boss connected to its worker, the worker had stopped it. Read the feed from the boss's
+  start for what it waited for.
 
 ## A worker that can't build
 
@@ -1055,7 +1106,9 @@ The plan check runs as you type in the web UI and before a plan starts.
   signed in. Scripts that use the link's token get `missing or wrong access token`: print
   the new one with `proofkin open --print --profile boss`.
 - **Plan runs go on after a restart.** Running steps are asked for again once their peers
-  connect; a peer keeps a step's result for 24 hours. A tracked run goes on on the issues it
+  connect; a peer keeps a step's result for 24 hours. The boss names to each peer the steps
+  its kept runs wait for there, so the peer keeps them up to 30 minutes rather than 120 s
+  ([more](#a-step-stopped-with-no-longer-waits-for-it)). A tracked run goes on on the issues it
   had, and makes the step issues GitHub's limit still held back
   ([more](#a-tracked-runs-step-issues)). Don't resume a run that is still going.
 - **Check each agent's version.** `proofkin --version` on each machine; the **Peers** list,

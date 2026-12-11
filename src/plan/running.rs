@@ -34,6 +34,7 @@ use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
     pr_branch_sources, pr_sources, reviewers_for, signoff_steps,
 };
+use super::restarts::Restarts;
 use super::rework::{
     Rework, changes_asked, choose_approver, redoable, review_note, rework_progress, rework_targets,
     rework_text,
@@ -1081,6 +1082,8 @@ pub(crate) async fn run_plan_reporting(
     }
     // The work it was waiting for before the restart, waited for again (once).
     let mut sent_before = Box::new(ctx.resume.sent.clone());
+    // What became of that work at its peers (#1991).
+    let mut restarts: Box<Restarts> = Box::default();
     let mut merges = Box::<merges::Merges>::default();
     // Peers that review pull requests for this agent review the plan's (#1127).
     let mut peer_reviewing = Box::<peer_reviews::PeerReviews>::default();
@@ -1509,6 +1512,7 @@ pub(crate) async fn run_plan_reporting(
                     // waits at now (#1839).
                     let rejoined =
                         matches!(sent.work, SentWork::Task { .. }).then_some(sent.task_id);
+                    let at_peer = rejoined.is_some() && sent.peer_id.is_some();
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -1522,6 +1526,9 @@ pub(crate) async fn run_plan_reporting(
                     );
                     if let Some(task_id) = rejoined {
                         line.sent(&step.id, task_id, Rank::default());
+                    }
+                    if at_peer {
+                        restarts.rejoined(ctx, &step.id, &peer_name);
                     }
                     if let Some(ask) = pull_ask {
                         let handover = moved_takeover(
@@ -2595,10 +2602,20 @@ pub(crate) async fn run_plan_reporting(
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
                 let more_time = merge_resumes.note(&step.id);
-                let parts: Vec<String> = [moved_by, handed, more_time, said, reason, note.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                // Sent again after this agent restarted, its peer having stopped it (#1991).
+                let restarted = restarts.note(&step.id);
+                let parts: Vec<String> = [
+                    moved_by,
+                    handed,
+                    more_time,
+                    restarted,
+                    said,
+                    reason,
+                    note.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 let text = (!parts.is_empty()).then(|| parts.join("; "));
                 match note {
                     Some(note) => notes.insert(step.id.clone(), note),
@@ -3025,6 +3042,8 @@ pub(crate) async fn run_plan_reporting(
                 };
                 machine_waits.remove(&id);
                 line.ended(&id);
+                // Its task taken up again after this agent restarted (#1991).
+                let rejoined = restarts.ended(&id);
                 // What its peer said of it before its task ended, still on its way, comes after
                 // this: none of it is what the step's next task says (#1670).
                 round_waits.ended(&id, progress_rx.len());
@@ -3096,6 +3115,20 @@ pub(crate) async fn run_plan_reporting(
                     ctx.retro.moved(&id);
                     if let Some(mut handover) = handover {
                         handover.request.why = merge_resumes.note(&id).unwrap_or_default();
+                        routes.entry(id.clone()).or_default().pull = Some(handover);
+                    }
+                    on_update(&id, &StepState::Waiting, None);
+                    states.insert(id, StepState::Waiting);
+                    continue;
+                }
+                // Its peer stopped it as one this agent no longer waited for, before its run
+                // sent it again after a slow restart (#1991): a machine reason, not the step's
+                // own failure. It goes again as new work, a pull request step on the pull
+                // request it followed.
+                if restarts.send_again(agent, ctx, &id, &peer, rejoined, &result) {
+                    ctx.retro.moved(&id);
+                    if let Some(mut handover) = handover {
+                        handover.request.why = restarts.note(&id).unwrap_or_default();
                         routes.entry(id.clone()).or_default().pull = Some(handover);
                     }
                     on_update(&id, &StepState::Waiting, None);
@@ -3430,6 +3463,11 @@ pub(crate) async fn run_plan_reporting(
                     (Some(more), Some(note)) => Some(format!("{more}; {note}")),
                     (more, note) => more.or(note),
                 };
+                // And that it was sent again after this agent restarted (#1991).
+                let note = match (restarts.note(&id), note) {
+                    (Some(again), Some(note)) => Some(format!("{again}; {note}")),
+                    (again, note) => again.or(note),
+                };
                 let state = state.noted(note);
                 on_update(&id, &state, None);
                 states.insert(id, state);
@@ -3577,6 +3615,8 @@ pub(crate) async fn run_plan_reporting(
         }
     }
     let cancelled_by = ctx.cancellation.0.borrow().clone();
+    // Stopped with this agent, it goes on after its next start with the work it waits for.
+    let stops_with_agent = cancelled_by.is_none() && (interruption.stopped() || agent.standby());
     if let Some(by) = cancelled_by {
         // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
         // Results not yet taken by the runner cannot change the run after this point.
@@ -3594,7 +3634,7 @@ pub(crate) async fn run_plan_reporting(
                 on_update(id, state, None);
             }
         }
-    } else if interruption.stopped() || agent.standby() {
+    } else if stops_with_agent {
         running.shutdown().await;
         let stopped = agent.work_stopped();
         for (id, state) in states.iter_mut() {
@@ -3604,6 +3644,10 @@ pub(crate) async fn run_plan_reporting(
                 on_update(id, state, None);
             }
         }
+    }
+    // The work it waited for before the restart and never took up again goes (#1991).
+    if !stops_with_agent {
+        Restarts::let_go(agent, ctx, &sent_before);
     }
     merges.finish(agent, ctx).await;
     peer_reviewing.finish().await;
