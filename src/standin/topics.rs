@@ -1,13 +1,13 @@
 //! The topics the stand-in answers from: what each covers, its knowledge, skills and MCP
-//! tools, how they are checked against the profile, and whether the sensitivity labels
-//! allow their knowledge.
+//! tools, who knows it, how they are checked against the profile, and whether the sensitivity
+//! labels allow their knowledge.
 
 use super::*;
 
 /// A topic the stand-in answers from: what it covers, the topics of the profile's knowledge
-/// base it answers from, the skills and the MCP tools it may use, and whether it answers or
-/// only takes messages. [`StandIn::add_topic`] adds one after checking it against the profile
-/// (see [`Topic::check`]).
+/// base it answers from, the skills and the MCP tools it may use, whether it answers or only
+/// takes messages, and who knows it. [`StandIn::add_topic`] adds one after checking it
+/// against the profile (see [`Topic::check`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topic {
     /// Its name.
@@ -26,10 +26,18 @@ pub struct Topic {
     /// Whether it answers or only takes messages.
     #[serde(default)]
     pub mode: TopicMode,
+    /// Who knows the topic: the person an answer that covers only part of a question names
+    /// for the rest, as askers see their name (see [`Topic::with_expert`]); none: the
+    /// escalation contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<String>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
+
+/// The most characters a topic's expert's name has.
+pub const MAX_EXPERT_CHARS: usize = 100;
 
 /// Whether a topic answers or only takes messages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -103,22 +111,34 @@ impl Topic {
             skills: names(skills),
             mcp: servers,
             mode,
+            expert: None,
             other: Map::new(),
         }
+    }
+
+    /// The topic with `expert` as its expert, trimmed: the person an answer that covers only
+    /// part of a question names for the rest. Empty: none, and the escalation contact is
+    /// named instead. [`Topic::check`] refuses a name of more than one line or longer than
+    /// [`MAX_EXPERT_CHARS`] characters.
+    pub fn with_expert(mut self, expert: &str) -> Self {
+        let expert = expert.trim();
+        self.expert = (!expert.is_empty()).then(|| expert.to_owned());
+        self
     }
 
     /// Fails, saying what is wrong, unless the topic can work with `profile`: its name is one
     /// a profile could have, but not `never` or `none` (see [`RESERVED_TOPIC_NAMES`]); it
     /// says what it covers in a line; it answers from topics of the profile's knowledge base,
-    /// named one by one; its skills exist; and each of its MCP servers is one the profile
+    /// named one by one; its skills exist; each of its MCP servers is one the profile
     /// configured, but not `workiq` (which reads the owner's Microsoft 365), with the tools
-    /// named one by one, each one the server lets tasks call.
+    /// named one by one, each one the server lets tasks call; and its expert, if it has one,
+    /// is a name on one line of at most [`MAX_EXPERT_CHARS`] characters.
     pub fn check(&self, profile: &Profile) -> Result<()> {
         self.check_fields(profile).map_err(|(_, e)| e)
     }
 
     /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
-    /// `about`, `knowledge`, `skills` or `mcp`.
+    /// `about`, `knowledge`, `skills`, `mcp` or `expert`.
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -131,7 +151,30 @@ impl Topic {
         for skill in &self.skills {
             skills.text(skill).map_err(|e| ("skills", e))?;
         }
-        self.check_mcp(profile).map_err(|e| ("mcp", e))
+        self.check_mcp(profile).map_err(|e| ("mcp", e))?;
+        self.check_expert().map_err(|e| ("expert", e))
+    }
+
+    /// Fails unless the topic's expert, if it has one, is a name on one line of at most
+    /// [`MAX_EXPERT_CHARS`] characters.
+    fn check_expert(&self) -> Result<()> {
+        let Some(expert) = &self.expert else {
+            return Ok(());
+        };
+        ensure!(
+            !expert.trim().is_empty(),
+            "give the expert's name, or leave it out for your escalation contact"
+        );
+        ensure!(
+            !expert.chars().any(char::is_control),
+            "an expert's name is one line of text"
+        );
+        let chars = expert.chars().count();
+        ensure!(
+            chars <= MAX_EXPERT_CHARS,
+            "an expert's name has at most {MAX_EXPERT_CHARS} characters, not {chars}"
+        );
+        Ok(())
     }
 
     /// Fails unless the topic's name can be a file's and isn't one topic routing keeps.
@@ -283,7 +326,7 @@ impl Topic {
     }
 
     /// The topic as `proofkin standin topic list` prints it: its name and what it covers,
-    /// then its mode, knowledge, skills and MCP tools.
+    /// then its mode, knowledge, skills and MCP tools, and its expert, when it has one.
     pub fn describe(&self) -> String {
         let tools = if self.mcp.is_empty() {
             "none".to_owned()
@@ -296,12 +339,16 @@ impl Topic {
             servers.join("; ")
         };
         let mut text = format!("{}: {}\n", self.name, self.description);
-        for (field, value) in [
+        let mut rows = vec![
             ("mode", self.mode.describe().to_owned()),
             ("knowledge", or_none(&self.knowledge)),
             ("skills", or_none(&self.skills)),
             ("tools", tools),
-        ] {
+        ];
+        if let Some(expert) = &self.expert {
+            rows.push(("expert", one_line(expert)));
+        }
+        for (field, value) in rows {
             text.push_str(&format!("  {field:<10} {value}\n"));
         }
         text
@@ -607,6 +654,56 @@ mod tests {
             "what a topic covers (--about) is one line of text"
         );
         assert_eq!(standin.topics, [topic("questions")]);
+    }
+
+    /// A topic's expert is a person's name, trimmed, as askers see it: `topic list` shows it,
+    /// and standin.json keeps it only when one is set; empty is none. A name of more than one
+    /// line, or longer than 100 characters, is refused, naming the field, and changes nothing.
+    #[test]
+    fn a_topic_names_its_expert_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let mut standin = StandIn::default();
+        let megan = topic("payments").with_expert("  Megan Bowen ");
+        assert_eq!(megan.expert.as_deref(), Some("Megan Bowen"));
+        standin.add_topic(&profile, megan).unwrap();
+        let shown = standin.topics[0].describe();
+        assert!(
+            shown.ends_with("  tools      none\n  expert     Megan Bowen\n"),
+            "{shown}"
+        );
+        let json = serde_json::to_value(&standin.topics[0]).unwrap();
+        assert_eq!(json["expert"], json!("Megan Bowen"));
+        let read: Topic = serde_json::from_value(json).unwrap();
+        assert_eq!(read, standin.topics[0]);
+
+        let no_one = topic("payments").with_expert(" ");
+        assert_eq!(no_one.expert, None);
+        assert_eq!(serde_json::to_value(&no_one).unwrap().get("expert"), None);
+        assert!(
+            !no_one.describe().contains("expert"),
+            "{}",
+            no_one.describe()
+        );
+
+        let long = "M".repeat(101);
+        for (name, why) in [
+            (
+                "Megan\nBowen",
+                "an expert's name is one line of text".to_owned(),
+            ),
+            (
+                long.as_str(),
+                "an expert's name has at most 100 characters, not 101".to_owned(),
+            ),
+        ] {
+            let wrong = topic("payments").with_expert(name);
+            let (field, error) = wrong.check_fields(&profile).unwrap_err();
+            assert_eq!((field, error.to_string()), ("expert", why));
+            let mut changed = standin.clone();
+            assert!(changed.add_topic(&profile, wrong).is_err());
+            assert_eq!(changed, standin, "{name:?}");
+        }
     }
 
     /// A topic offers each MCP server it names with only the tools it names that the server

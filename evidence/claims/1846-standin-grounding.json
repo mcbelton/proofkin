@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "STAND-GROUNDING",
+      "area": "stand-in",
+      "claim": "A grounding check before an answer is posted (#1846): a second, short call to the stand-in's model gets only the answer, with the sources its reply names (their titles and links or sections), the excerpts its sources cite and the subject of the place where it was asked (what the topics it answers from there cover), never the question, the rest of the knowledge, the place's brief or name, the skills or any tool. Each excerpt is the source's quote found in the topic's recalled knowledge, whatever its case and punctuation, as the knowledge has it, or, for a topic with MCP tools, a tool's result as the answer quotes it. The check judges whether every claim of the answer, a source's title included, is in the excerpts and whether the answer is on the subject: an answer with a claim they don't support, in its text or in a source's title, an answer off the subject, one whose sources quote nothing found, and a check without a clear verdict (not the JSON asked for, a provider failure, a time-out) take a message, with why in the reasons.",
+      "tests": [
+        "lib::standin::responding::an_answer_whose_claim_is_not_in_its_excerpts_takes_a_message",
+        "lib::standin::responding::an_off_subject_answer_takes_a_message",
+        "lib::standin::responding::a_grounding_check_without_a_clear_verdict_takes_a_message",
+        "lib::standin::responding::only_the_chosen_topics_knowledge_and_named_tools_reach_the_model",
+        "lib::standin::responding::a_topic_using_only_mcp_tools_replies_without_links",
+        "lib::standin::responding::the_brief_reaches_routing_and_the_answer_apart_from_the_question_under_the_rules"
+      ]
+    },
+    {
+      "id": "STAND-MODEL-USE",
+      "area": "stand-in",
+      "claim": "The stand-in's log shows the model's use for each question it decided (#1846): each call by its step (topic routing, the answer, the grounding check), a call counting whether the model answered or not, and what the calls used together as the provider reported it, in the model row of proofkin standin log and the entry's model_use.",
+      "tests": [
+        "lib::standin::responding::the_grounding_check_counts_in_the_model_use_the_log_shows"
+      ]
+    },
+    {
+      "id": "STAND-PARTIAL",
+      "area": "stand-in",
+      "claim": "What I know, and who to ask (#1846): when a topic's knowledge covers only part of a question, the answer covers that part with its sources, and the reply adds \"That covers only part of your question: for the rest, ask Name.\", Name being the topic's expert, or the escalation contact when the topic has none, from the settings and never from the model; the grounding check doesn't read it. The line stays in the reply while the owner is back, where it answers always, and in later answers of a conversation. With neither an expert nor an escalation contact, the question takes a message.",
+      "tests": [
+        "lib::standin::responding::a_partial_answer_names_the_topics_expert_or_else_the_escalation_contact"
+      ]
+    },
+    {
+      "id": "STAND-EXPERT",
+      "area": "stand-in",
+      "claim": "A stand-in topic's expert (#1846) is set where topics are set: proofkin standin topic add --expert NAME, expert in PUT /api/standin/topics/{name} (null or empty for none), and Who knows it on the Stand-in dialog's Topics tab, which shows it and keeps it when the topic is changed. It is a name, trimmed, on one line of at most 100 characters; anything else is refused, naming the field expert and changing nothing. topic list and show print it, GET /api/standin gives it, and standin.json keeps it only when one is set.",
+      "tests": [
+        "lib::standin::topics::a_topic_names_its_expert_on_one_line",
+        "standin::topic_add_list_and_remove_change_standin_json_and_show_lists_the_topics",
+        "ui::the_standin_api_adds_and_removes_topics_and_never_answer_subjects",
+        "ui::the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_the_file",
+        "ui::the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error"
+      ]
+    }
+  ]
+}

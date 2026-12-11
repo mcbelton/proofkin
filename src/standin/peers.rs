@@ -118,7 +118,8 @@ impl Asker {
 /// label first (none for a skip), and for a skip, why when the rules let the stand-in say it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Asked {
-    /// `answer`, `take-message` or `skip`.
+    /// `answer`, `clarify` (a clarifying question, which their next question in the chat
+    /// answers), `take-message` or `skip`.
     pub decision: Decision,
     /// The reply, as the asker gets it: none for a skip.
     pub reply: Option<String>,
@@ -193,13 +194,18 @@ pub async fn ask(
     let standin = StandIn::load(&profile.standin_path())?;
     let owner = Owner::of(profile);
     let posted = log::replies(profile)?;
+    let at = crate::runs::unix_now();
+    // The peer's or the agent's answer to the stand-in's clarifying question in its chat.
+    let clarifies = log::clarified(profile, chat, None, &asker.id, at)?;
     let question = Question {
         id: format!("{chat}/{}", uuid::Uuid::new_v4().simple()),
         text: text.to_owned(),
         asker,
         chat: chat.to_owned(),
-        at: crate::runs::unix_now(),
+        at,
         outsiders: None,
+        before: Vec::new(),
+        clarifies,
     };
     let absence = away::Absence::now(standin.away, profile);
     let judged = standin

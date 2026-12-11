@@ -80,6 +80,7 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
                 "skills": topic.skills,
                 "mcp": topic.mcp,
                 "mode": topic.mode,
+                "expert": topic.expert,
                 "warning": topic.not_allowed(&kb, &labels).map(|why| why.describe()),
                 "shown": topic.describe(),
             })
@@ -668,8 +669,9 @@ pub(super) async fn change(
 }
 
 /// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
-/// does: `{"about", "knowledge", "skills", "mcp", "mode"}`, the MCP tools either as an object
-/// of each server's tools or as a list of `server=tool1,tool2`.
+/// does: `{"about", "knowledge", "skills", "mcp", "mode", "expert"}`, the MCP tools either as
+/// an object of each server's tools or as a list of `server=tool1,tool2`, and the expert a
+/// name, or null or empty for none.
 pub(super) async fn put_topic(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -679,7 +681,7 @@ pub(super) async fn put_topic(
     only(
         "topic",
         body,
-        &["about", "knowledge", "skills", "mcp", "mode"],
+        &["about", "knowledge", "skills", "mcp", "mode", "expert"],
     )?;
     let about = match body.get("about") {
         Some(about) => text("about", about)?,
@@ -728,7 +730,11 @@ pub(super) async fn put_topic(
             })?
         }
     };
-    let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode);
+    let expert = match body.get("expert") {
+        None | Some(Value::Null) => String::new(),
+        Some(expert) => text("expert", expert)?,
+    };
+    let topic = Topic::of(&name, &about, &knowledge, &skills, mcp, mode).with_expert(&expert);
     let profile = s.profile_now();
     topic
         .check_fields(&profile)

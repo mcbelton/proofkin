@@ -2,13 +2,15 @@
 //! there (see [`super::super::listening`]): in a 1:1 chat, every message; where it listens when
 //! the owner is mentioned, a Teams @mention of them or, once they added mention names, a
 //! message that names them; where it listens to any question to the group, also a question
-//! that @mentions no one else.
+//! that @mentions no one else; and anywhere but where it is off, the answer its clarifying
+//! question awaits there from its asker, mention or not.
 
 use super::*;
 use crate::standin::mentions;
 
 /// How the stand-in hears the messages of one chat or channel: the owner's Teams user ID, the
-/// names that mention them, and the mode it listens in there.
+/// names that mention them, the mode it listens in there, and the clarifying questions whose
+/// answers it awaits.
 pub(in crate::standin) struct Listener<'a> {
     /// The owner's Teams user ID.
     pub owner: &'a str,
@@ -16,6 +18,8 @@ pub(in crate::standin) struct Listener<'a> {
     /// mention names they added, once they added any; none before, as before mention names.
     pub names: &'a [String],
     pub mode: Mode,
+    /// The clarifying questions that await their askers' answers (see [`log::awaiting`]).
+    pub awaited: &'a [log::Awaited],
 }
 
 /// The words a question may start with, without a question mark; words that often start
@@ -51,6 +55,25 @@ impl Listener<'_> {
     /// stand-in listens when they are mentioned.
     pub(in crate::standin) fn mentioned(&self, message: &Value, text: &str) -> bool {
         mentions_owner(message, self.owner) || self.names(text)
+    }
+
+    /// Whether a message from `sender` (their Teams user ID), sent at `at`, in milliseconds
+    /// since the Unix epoch, in the chat `chat`, in the thread of the message `root` for a
+    /// reply in a channel's thread, may be the answer a clarifying question of the stand-in
+    /// awaits there from its asker (see [`log::Awaited::awaits`]): never where it is off.
+    pub(in crate::standin) fn awaits(
+        &self,
+        chat: &str,
+        root: Option<&str>,
+        sender: &str,
+        at: i64,
+    ) -> bool {
+        let at = u64::try_from(at / 1000).unwrap_or_default();
+        self.mode != Mode::Off
+            && self
+                .awaited
+                .iter()
+                .any(|awaited| awaited.awaits(chat, root, sender, at))
     }
 
     /// Whether `text` names the owner: one of [`Listener::names`], its words whole and in
@@ -561,6 +584,8 @@ mod tests {
             chat: ONE.to_owned(),
             at: 0,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         }
     }
 }

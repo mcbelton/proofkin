@@ -184,7 +184,8 @@ impl StandIn {
     /// (see [`StandIn::saved_reply`]); an answer ends "*owner* can confirm when they're back."
     /// only as the conversation's first reply. Each carries the label, and its judgment says
     /// whether it said the away line, for the log (see [`Judgment::away_line`]). Any other
-    /// judgment stays as it is.
+    /// judgment stays as it is, a clarifying question included: it says neither, so the
+    /// conversation hasn't heard them yet.
     pub fn in_conversation(
         &self,
         owner: &Owner,
@@ -208,12 +209,14 @@ impl StandIn {
                     let confirm = format!("{name} can confirm when they're back.");
                     let confirm = (!told.replied).then_some(confirm.as_str());
                     let sources = &judgment.sources;
-                    let reply = self.answer_reply_ending(name, topic, answer, sources, confirm);
+                    let rest = judgment.ask_for_rest.as_deref();
+                    let reply =
+                        self.answer_reply_ending(name, topic, answer, sources, rest, confirm);
                     judgment.reply = Some(reply);
                 }
                 judgment.away_line = Some(false);
             }
-            Decision::Skip | Decision::AnswerCandidate => {}
+            Decision::Skip | Decision::AnswerCandidate | Decision::Clarify => {}
         }
         judgment
     }
@@ -251,7 +254,9 @@ mod tests {
             }],
             reply: None,
             off_subject: None,
+            ask_for_rest: None,
             model: None,
+            model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
         }
@@ -526,6 +531,8 @@ mod tests {
             chat: "peer:bob".to_owned(),
             at: now - 1200,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         };
         let judged = standin.judge(&Owner::of(&profile), &earlier, &[], &profile.knowledge());
         log::record(&profile, &earlier, None, &judged).unwrap();

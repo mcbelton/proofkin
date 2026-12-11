@@ -83,7 +83,9 @@ use super::conversations;
 use super::listening::{Listen, Mode, Place, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
-use super::{Asker, Away, Decision, Judgment, Owner, Question, Reply, StandIn, stand_in_label};
+use super::{
+    Asker, Away, Decision, Judgment, Owner, Question, Reply, Said, StandIn, stand_in_label,
+};
 use crate::llm::Executor;
 use crate::profile::Profile;
 use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
@@ -279,13 +281,20 @@ pub struct Asked {
     /// a reply there, or may, as the watcher checked it (see [`audience`]). None in a 1:1
     /// chat, where everyone who can is in it, and for a question the owner has read.
     pub outsiders: Option<Outsiders>,
+    /// The messages before it in its chat, or in its thread in a channel, oldest first, as
+    /// the watcher read them with it (see [`thread_before`]): context for the model, held in
+    /// memory only and never kept (see [`Question::before`]).
+    pub before: Vec<Said>,
+    /// Whether the stand-in hears it only as the answer its clarifying question awaits there
+    /// from its asker (see [`log::awaiting`]), not as a question it hears otherwise.
+    pub awaited: bool,
 }
 
 impl Asked {
     /// The question as the stand-in's rules take it. The asker is the sender, by their Teams
     /// user ID, in their tenant's organization only when they are a person in a tenant
     /// (`aadUser`): others count as outside the owner's. Who else can read a reply there is
-    /// as the watcher checked it.
+    /// as the watcher checked it, and the thread before it as it read it.
     fn question(&self) -> Question {
         let sender = &self.sender;
         let person = sender.identity_type.as_deref() == Some("aadUser");
@@ -303,6 +312,8 @@ impl Asked {
             chat: self.chat.clone(),
             at: u64::try_from(self.at / 1000).unwrap_or_default(),
             outsiders: self.outsiders,
+            before: self.before.clone(),
+            clarifies: None,
         }
     }
 }
@@ -484,13 +495,16 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// The message `message`, sent at `at` in the chat `chat` of kind `kind`, as a question to
-/// the owner, if it is one: a message (not a system event), not deleted, from a user other
-/// than the owner (not a bot), that `listener` hears (see [`Listener::hears`]), and not
+/// The message `message`, sent at `at` in the chat `chat` of kind `kind`, in the thread of the
+/// message `root` for a reply in a channel's thread, as a question to the owner, if it is
+/// one: a message (not a system event), not deleted, from a user other than the owner (not a
+/// bot), that `listener` hears (see [`Listener::hears`]) or that is the answer a clarifying
+/// question of the stand-in awaits there from its sender (see [`Listener::awaits`]), and not
 /// another stand-in's reply.
 pub(super) fn question(
     message: &Value,
     chat: &str,
+    root: Option<&str>,
     kind: ChatKind,
     listener: &Listener<'_>,
     at: i64,
@@ -510,19 +524,13 @@ pub(super) fn question(
     if sender.eq_ignore_ascii_case(listener.owner) {
         return None;
     }
-    let body = message.get("body")?;
-    let content = body.get("content")?.as_str()?;
-    let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
-    let plain = if html {
-        html_text(content)
-    } else {
-        content.to_owned()
-    };
-    let plain = plain.trim();
-    if plain.is_empty() || stand_in_label(plain).is_some() {
+    let plain = body_text(message)?;
+    if stand_in_label(&plain).is_some() {
         return None;
     }
-    if !listener.hears(kind, message, plain) {
+    let heard = listener.hears(kind, message, &plain);
+    let awaited = !heard && listener.awaits(chat, root, sender, at);
+    if !heard && !awaited {
         return None;
     }
     let owned = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
@@ -540,11 +548,63 @@ pub(super) fn question(
             tenant: owned(str_of(user, "tenantId")),
             identity_type: owned(str_of(user, "userIdentityType")),
         },
-        text: plain.to_owned(),
+        mentioned: listener.mentioned(message, &plain),
+        text: plain,
         read: false,
-        mentioned: listener.mentioned(message, plain),
         outsiders: None,
+        before: Vec::new(),
+        awaited,
     })
+}
+
+/// The text of `message`'s body in plain text, trimmed, if it has any.
+fn body_text(message: &Value) -> Option<String> {
+    let body = message.get("body")?;
+    let content = body.get("content")?.as_str()?;
+    let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
+    let plain = if html {
+        html_text(content)
+    } else {
+        content.to_owned()
+    };
+    let plain = plain.trim();
+    (!plain.is_empty()).then(|| plain.to_owned())
+}
+
+/// `message` as the thread before a later question has it (see [`Said`]), with when it was
+/// sent, in milliseconds since the Unix epoch, if it is a message (not a system event), not
+/// deleted, with text: whoever sent it, the owner, a bot or a stand-in included, by the name
+/// they show.
+pub(super) fn said(message: &Value) -> Option<(i64, Said)> {
+    if str_of(message, "messageType") != Some("message") {
+        return None;
+    }
+    if message.get("deletedDateTime").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let at = time_of(message.get("createdDateTime"))?;
+    let from = message.get("from").filter(|from| !from.is_null());
+    let by = from
+        .and_then(|from| {
+            ["user", "application"].into_iter().find_map(|kind| {
+                let who = from.get(kind).filter(|who| !who.is_null())?;
+                str_of(who, "displayName").filter(|name| !name.is_empty())
+            })
+        })
+        .unwrap_or("someone");
+    let text = body_text(message)?;
+    let by = by.to_owned();
+    Some((at, Said { by, text }))
+}
+
+/// The thread before the question `asked` among `messages`, those of its chat or thread the
+/// watcher read with it, each with when it was sent (see [`said`]): those sent before it,
+/// oldest first, as the model gets them (see [`Said::thread`]).
+pub(super) fn thread_before(asked: &Asked, messages: &[(i64, Said)]) -> Vec<Said> {
+    let mut earlier: Vec<&(i64, Said)> = messages.iter().filter(|(at, _)| *at < asked.at).collect();
+    earlier.sort_by_key(|(at, _)| *at);
+    let earlier: Vec<Said> = earlier.into_iter().map(|(_, said)| said.clone()).collect();
+    Said::thread(&earlier)
 }
 
 /// Whether `message` @mentions the user `owner`.
@@ -876,10 +936,23 @@ mod tests {
     }
 
     /// Alice's model: it routes every question to the topic payments-release, but a question
-    /// about lunch, which no topic covers, to none, and answers from that topic, with a
-    /// source, counting the times it is asked.
+    /// about lunch, which no topic covers, to none, and asks what "it" means of one that asks
+    /// whether it is fixed, when routing may ask; answers from that topic, with a source and
+    /// the excerpt it cites, and finds each answer grounded, counting the times it is asked
+    /// and keeping each prompt.
     #[derive(Default)]
-    struct Model(AtomicUsize);
+    struct Model {
+        asked: AtomicUsize,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    /// The question in a prompt of the stand-in's model: the text of its envelope.
+    fn question_in(prompt: &str) -> &str {
+        prompt
+            .split_once("<external_content source=\"question\">\n")
+            .and_then(|(_, rest)| rest.split_once("\n</external_content>"))
+            .map_or("", |(question, _)| question)
+    }
 
     #[async_trait::async_trait]
     impl Executor for Model {
@@ -888,19 +961,28 @@ mod tests {
         }
 
         async fn execute(&self, task: &LlmTask, _: &TaskContext) -> Result<Ran> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.prompts.lock().unwrap().push(task.prompt.clone());
             let output = if task.prompt.contains("You route a question") {
-                let off_subject = task.prompt.contains("lunch");
-                let topic = if off_subject {
-                    "none"
+                let question = question_in(&task.prompt);
+                let may_clarify = task.prompt.contains("{\"clarify\": ");
+                if question.contains("lunch") {
+                    json!({ "topic": "none" })
+                } else if question.contains("is it fixed") && may_clarify {
+                    json!({ "clarify": "What do you mean by \"it\"?" })
                 } else {
-                    "payments-release"
-                };
-                json!({ "topic": topic })
+                    json!({ "topic": "payments-release" })
+                }
+            } else if task.prompt.contains("You check an answer") {
+                json!({ "supported": true, "on_subject": true })
             } else {
                 json!({
                     "answer": "The payments release ships on 4 June.",
-                    "sources": [{ "title": "What the team knows", "section": "payments-release" }],
+                    "sources": [{
+                        "title": "What the team knows",
+                        "section": "payments-release",
+                        "excerpt": "What the team knows about payments-release."
+                    }],
                     "covered": true,
                 })
             };
@@ -1189,7 +1271,12 @@ mod tests {
 
         /// How many times the model was asked.
         pub(super) fn asked(&self) -> usize {
-            self.model.0.load(Ordering::SeqCst)
+            self.model.asked.load(Ordering::SeqCst)
+        }
+
+        /// The prompts the model got since the last call, in order.
+        pub(super) fn prompts(&self) -> Vec<String> {
+            std::mem::take(&mut *self.model.prompts.lock().unwrap())
         }
 
         /// The stand-in's log, oldest question first.

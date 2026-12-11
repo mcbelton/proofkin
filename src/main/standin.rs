@@ -408,11 +408,11 @@ post is logged, waits in your queue and is never retried.")]
 #[derive(Subcommand)]
 pub(super) enum StandinTopicCommand {
     /// Add a topic the stand-in answers from, or replace the one of that name: what it covers,
-    /// the knowledge base topics it answers from, the skills and MCP tools it may use, and
-    /// whether it answers (the default) or only takes messages for you.
+    /// the knowledge base topics it answers from, the skills and MCP tools it may use,
+    /// whether it answers (the default) or only takes messages for you, and who knows it.
     #[command(after_help = r#"examples:
   proofkin standin topic add payments-release --about "The payments release: dates and scope" \
-      --knowledge payments-release --skills release-notes --profile alice
+      --knowledge payments-release --skills release-notes --expert "Megan Bowen" --profile alice
   proofkin standin topic add onboarding --about "How new people get started" \
       --knowledge onboarding,team-practices --mcp team-wiki=search_pages,get_page --profile alice
   proofkin standin topic add budget --about "Budget questions" --knowledge team-practices \
@@ -422,7 +422,10 @@ The knowledge base topics (proofkin kb list), skills (proofkin skill list) and M
 pick ones that only read: the topic offers nothing else from that server. Work IQ can't be a
 topic's MCP server. Knowledge imported from Microsoft 365 may only hold content with the
 sensitivity labels the stand-in allows (General and Public unless you change them with
-proofkin standin labels), and no content without label information."#)]
+proofkin standin labels), and no content without label information. When the topic's
+knowledge answers only part of a question, the reply answers that part and names its
+--expert for the rest, or else your escalation contact (proofkin standin escalation); with
+neither, it takes a message."#)]
     Add {
         /// The topic's name: letters, digits, '-', '_' and '.'.
         name: String,
@@ -443,6 +446,11 @@ proofkin standin labels), and no content without label information."#)]
         /// Whether it answers from the topic (the default) or only takes messages for you.
         #[arg(long, value_enum, default_value_t)]
         mode: proofkin::standin::TopicMode,
+        /// Who knows the topic, as askers see their name: when its knowledge answers only part
+        /// of a question, the reply names them for the rest. Without it, your escalation
+        /// contact.
+        #[arg(long, value_name = "NAME")]
+        expert: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1117,9 +1125,11 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             skills,
             mcp,
             mode,
+            expert,
             profile,
         } => {
-            let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?;
+            let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?
+                .with_expert(expert.as_deref().unwrap_or_default());
             let name = topic.name.clone();
             let shown = topic.describe();
             let profile = Profile::open(&profile.name)?;
