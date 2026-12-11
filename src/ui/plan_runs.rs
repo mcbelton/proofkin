@@ -515,6 +515,9 @@ async fn watch_waits(
     let mut issues: HashMap<String, (std::time::Instant, Status)> = HashMap::new();
     // Whether GitHub last said each issue waited for is open.
     let mut open: HashMap<String, bool> = HashMap::new();
+    // The conventions of its steps' folders: the shared docs they name make it wait for
+    // nothing, so its waits don't name them (#2034).
+    let linked = crate::plan::conventions::Linked::of(&shared.profile_now());
     loop {
         // Made before looking, so a change while it looks wakes it.
         let changed_tasks = shared.changed.notified();
@@ -533,6 +536,26 @@ async fn watch_waits(
         for r in &running {
             seen_running.insert(r.plan, r.title.clone());
         }
+        // The files that make it wait, which each wait names while it waits (#2034): those
+        // known as it was added, else, for a plan, those both plans change now; never the
+        // shared docs, which a Run after it's overlap may name too.
+        let (peers, squads) = (shared.agent.peers(), shared.squads.lock().unwrap().clone());
+        let mine = {
+            let files = running.iter().find(|r| r.plan == plan_id).map_or_else(
+                || waits::plan_files(&plan, &Default::default()),
+                |r| r.files.clone(),
+            );
+            linked.waiting_files(&plan, &peers, &squads, &files)
+        };
+        let files_of = |on: &crate::plan::WaitOn| -> Vec<String> {
+            if !on.files.is_empty() || !matches!(on.wait, crate::plan::Wait::Plan(_)) {
+                return linked.waiting_named(&plan, &peers, &squads, &on.files);
+            }
+            waits::working_plan(&runs_dir, &running, &on.wait, repo.as_deref())
+                .filter(|r| r.plan != plan_id)
+                .map(|r| waits::both_change(&mine, r))
+                .unwrap_or_default()
+        };
         let mut seen = Vec::new();
         for on in &waiting {
             let status = match &on.wait {
@@ -557,7 +580,7 @@ async fn watch_waits(
                     }
                 },
             };
-            seen.push((on.wait.clone(), status));
+            seen.push((on.wait.clone(), status.naming(&files_of(on))));
         }
         // All it waits for is done, so it reaches its start: the waits the check there gives
         // it hold it before these let it go (#1593).
@@ -768,14 +791,15 @@ pub(super) async fn check_start(
             .iter()
             .map(|(id, control)| (*id, control.waits_for.clone()))
             .collect();
-        for wait in linked.overlap_waits(plan, Some(plan_id), &peers, &squads, repo) {
+        for (wait, files) in linked.overlap_waits_naming(plan, Some(plan_id), &peers, &squads, repo)
+        {
             // A wait for a plan that waits for this one would never end.
             if matches!(wait, crate::plan::Wait::Plan(n)
                 if crate::plan::waits::waits_through(&waiting, n, plan_id))
             {
                 continue;
             }
-            if pauses.wait_for(wait.clone()) {
+            if pauses.wait_for(wait.clone(), files) {
                 added.push(wait.clone());
             }
             found.push(wait);

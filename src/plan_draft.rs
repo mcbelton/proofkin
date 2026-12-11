@@ -465,6 +465,7 @@ impl Available {
                 claim: None,
                 code: Some("plan_conventions"),
                 error: false,
+                info: false,
                 message,
                 fixes: Vec::new(),
             })
@@ -506,6 +507,7 @@ impl Available {
             claim: None,
             code: None,
             error: true,
+            info: false,
             message,
             fixes: Vec::new(),
         };
@@ -1139,6 +1141,7 @@ fn with_offers(
                 claim: None,
                 code: None,
                 error: true,
+                info: false,
                 message: format!("{e:#}"),
                 fixes: Vec::new(),
             });
@@ -1149,6 +1152,7 @@ fn with_offers(
                 claim: None,
                 code: Some("attachment_topic"),
                 error: false,
+                info: false,
                 message: format!(
                     "context={}: save {} as knowledge topic {} before the plan runs, as \
                      offered; the step gets it within the sharing scope you give it",

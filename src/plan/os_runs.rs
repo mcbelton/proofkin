@@ -235,6 +235,7 @@ pub(super) fn warnings(
             claim: None,
             code: None,
             error: false,
+            info: false,
             message: format!(
                 "it asks for runs on {}, and {who} runs {}: {}",
                 missing.join(" and "),

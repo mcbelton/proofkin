@@ -2804,8 +2804,10 @@ after it**:
   other. A repository's [plan conventions](#drafting-a-plan-with-a-model) can add those
   waits (`wait: overlapping`).
 
-Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text` and
-`blocked` when it waits for its owner) and `overlaps` (each with its `files`, the `plan`
+Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
+names the files that make the plan wait while it waits, *...: both change ui/app.js*,
+without the shared docs, and `blocked` when it waits for its owner) and `overlaps` (each
+with its `files`, the `plan`
 or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
 `pulls` the plan could wait for instead when the files come only from the running plan's
 open pull requests, and `sure`: for each file both sides or one side change for sure,
@@ -3678,7 +3680,11 @@ unless both reach their start at once: when it is about to start, the same check
 wait for the overlapping plans that started before it, and for those that reach their start
 with it and come ahead of it ([plan priority](#plan-priority)), so whichever starts first
 goes first. The plan check shows both kinds of overlap as notes, with no fix to wait for
-them.
+them; those only in shared docs fold into one info note at its end, which names each of
+their plans and shared docs once, collapsed in the web UI until you open it. The warning
+about an overlap that makes a plan wait names only the files that make it wait, and any
+shared docs after them, apart (*This plan changes ui/app/70-live.js (README.md too, which
+makes no wait), like plan 1381 ...*).
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:

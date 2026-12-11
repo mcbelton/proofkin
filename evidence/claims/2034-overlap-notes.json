@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-WAIT-FILES-2034",
+      "area": "plans",
+      "claim": "With wait: overlapping, the plan check's warning about an overlap that makes a plan wait names only the files that make it wait, then the shared docs it changes besides, apart: \"This plan changes ui/app/70-live.js (README.md too, which makes no wait), like plan 1381 (...)\". It keeps its Run after it fix.",
+      "tests": [
+        "lib::plan::conventions::an_overlap_that_makes_a_plan_wait_names_only_its_files_and_the_shared_docs_apart",
+        "lib::plan::conventions::an_overlap_in_source_with_a_started_plan_still_waits_for_that_plan"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-SHARED-NOTE-2034",
+      "area": "plans",
+      "claim": "The overlaps only in shared docs fold into one note at the end of the plan check, at its info level (info: true), without a fix, naming each of their plans and open pull requests and each shared doc once: \"Like plans 1396, 1406, 1340, 1346 and 1411, it changes README.md, which is shared docs and makes no plan wait: ...\". The web UI's check list shows it after the warnings as an info line, collapsed to what it says until opened to say why, as do the Develop screen's plan request check and New from an idea's preview, and a check with only info notes says the plan is ready to run.",
+      "tests": [
+        "lib::plan::conventions::overlaps_only_in_shared_docs_fold_into_one_info_note_at_the_end_of_the_check",
+        "lib::plan::conventions::a_plan_overlapping_a_running_plan_only_in_readme_gets_no_wait_and_the_check_notes_it",
+        "ui::the_check_list_folds_shared_doc_overlaps_into_an_info_line_and_waits_name_their_files"
+      ]
+    },
+    {
+      "id": "PLAN-WAIT-NAMES-FILES-2034",
+      "area": "plans",
+      "claim": "A running plan's wait names the files that make it wait while it waits (\"Waiting for plan 1381 (...) to finish and merge its pull requests: both change ui/app/70-live.js\") in plan_run.waits[].text: those the check at its start found, those of the overlap a Run after it settles, or, for a wait: plan N line, those both plans change now, each but the shared docs. Its waiting card and the tooltip of its wait: line's chip show that text.",
+      "tests": [
+        "lib::plan::conventions::a_plans_wait_names_the_files_that_make_it_wait",
+        "ui::a_plan_that_waits_for_another_starts_once_it_is_done",
+        "ui::a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_before_it",
+        "ui::the_check_list_folds_shared_doc_overlaps_into_an_info_line_and_waits_name_their_files"
+      ]
+    },
+    {
+      "id": "PLAN-FILES-BARE-NAME-2034",
+      "area": "plans",
+      "claim": "A bare file name a step's text names (70-live.js) that is the last part of a path the plan names or changes (ui/app/70-live.js) counts once, as that path, wherever a plan's changed files are gathered, so an overlap names it once. A file a commit or a diff changes, such as README.md at the repository's top, stays beside docs/README.md.",
+      "tests": [
+        "lib::plan::conventions::a_bare_file_name_that_ends_a_path_the_plan_names_counts_once_as_that_path"
+      ]
+    }
+  ]
+}

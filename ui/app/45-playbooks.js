@@ -460,9 +460,22 @@ function fixButton(f, input, box) {
   }, f.label);
 }
 
+/// One of the plan check's info notes as its line in the check list (#2034): an info line,
+/// collapsed to what it says until opened to say why.
+function planCheckInfo(p) {
+  const at = p.message.indexOf(": ");
+  const gist = at < 0 ? p.message : p.message.slice(0, at);
+  const why = at < 0 ? null : p.message.slice(at + 2);
+  return el("li", { class: "info" },
+    el("details", {},
+      el("summary", {}, el("strong", { text: `Info${p.step ? ` (step ${p.step})` : ""}: ` }), gist),
+      why ? el("p", { class: "muted small", text: why }) : null));
+}
+
 /// Checks the plan against connected peers, folders, checks, squads, knowledge and
 /// skills; shows the problems in `box` (under the plan's `input`), with buttons for
-/// the fixes the check offers (in the plan builder, on the cards); true if it can run.
+/// the fixes the check offers (in the plan builder, on the cards), then its info notes;
+/// true if it can run.
 async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
   const building = input.id === "plan-editor-text" && planBuilder.active();
   const graphing = input.id === "plan-editor-text";
@@ -483,15 +496,19 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
     return res.ok;
   }
   box.hidden = false;
+  const notes = res.problems.filter((p) => p.info);
+  const problems = res.problems.filter((p) => !p.info);
+  const ready = el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` });
   if (!res.problems.length) {
-    box.replaceChildren(el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` }));
+    box.replaceChildren(ready);
     return true;
   }
   box.replaceChildren(
-    el("p", { class: res.ok ? "warn" : "bad", text: res.ok ? "Ready to run, with warnings:" : "Can't run yet:" }),
-    el("ul", {}, ...res.problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
+    problems.length ? el("p", { class: res.ok ? "warn" : "bad", text: res.ok ? "Ready to run, with warnings:" : "Can't run yet:" }) : ready,
+    el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
       el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
-      p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, input, box))) : null))));
+      p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, input, box))) : null)),
+      ...notes.map(planCheckInfo)));
   return res.ok;
 }
 

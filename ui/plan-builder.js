@@ -884,16 +884,23 @@ const planBuilder = (() => {
     summary.hidden = false;
     const cards = incomplete.size;
     const errors = problemsOf(check).filter((p) => p.error).length;
+    // Info notes ask nothing of the plan (#2034).
+    const asks = check?.problems.filter((p) => !p.info).length;
     const head = cards ? el("p", { class: "warn", text: `Not ready yet: ${nOf(cards, "card")} still ${cards === 1 ? "needs" : "need"} something.` })
       : !check ? el("p", { class: "muted", text: "Checking the plan…" })
-        : !check.problems.length ? el("p", { class: "ok", text: `✓ Ready to run: ${nOf(check.steps, "step")}, ${nOf(check.claims, "claim")}` })
+        : !asks ? el("p", { class: "ok", text: `✓ Ready to run: ${nOf(check.steps, "step")}, ${nOf(check.claims, "claim")}` })
           : el("p", { class: errors ? "bad" : "warn", text: errors ? `Can't run yet: ${nOf(errors, "problem")}, marked where they are.` : "Ready to run, with warnings (marked where they are)." });
-    summary.replaceChildren(...[head, rest.length ? el("ul", {}, ...rest.map((p) => el("li", { class: p.error ? "bad" : "warn" }, problemLine(p)))) : null].filter(Boolean));
+    summary.replaceChildren(...[head, rest.length ? el("ul", {}, ...rest.map((p) => el("li", { class: problemLevel(p) }, problemLine(p)))) : null].filter(Boolean));
+  }
+
+  /// "bad" for an error, "info" for an info note, else "warn".
+  function problemLevel(p) {
+    return p.error ? "bad" : p.info ? "info" : "warn";
   }
 
   function problemLine(p) {
-    return el("p", { class: `pb-problem ${p.error ? "bad" : "warn"}` },
-      el("strong", { text: p.error ? "Error: " : "Warning: " }), p.message.replace(/^line \d+: /, ""),
+    return el("p", { class: `pb-problem ${problemLevel(p)}` },
+      el("strong", { text: p.error ? "Error: " : p.info ? "Info: " : "Warning: " }), p.message.replace(/^line \d+: /, ""),
       p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, editor(), $("#plan-editor-check")))) : null);
   }
 

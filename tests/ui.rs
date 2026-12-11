@@ -6489,14 +6489,16 @@ async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
         refused.body
     );
 
-    // A plan that waits: its card says so.
+    // A plan that waits: its card says so, naming the files that make it wait (#2034).
     let waiting = boss.plan(&waiting_text).await;
     boss.until("the waiting plan's card says what it waits for", |steps| {
         paused_of(steps, "fix").is_some_and(|p| {
             p["waits"][0]["wait"] == format!("plan {first}")
                 && p["waits"][0]["text"].as_str().is_some_and(|text| {
                     text.starts_with(&format!("Waiting for plan {first} ("))
-                        && text.ends_with("to finish and merge its pull requests")
+                        && text.ends_with(
+                            "to finish and merge its pull requests: both change ui/app.js",
+                        )
                 })
                 && p["waits"][0].get("blocked").is_none()
         })
@@ -6747,7 +6749,9 @@ async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_b
                 && p["waits"][0]["wait"] == format!("plan {b}")
                 && p["waits"][0]["text"].as_str().is_some_and(|text| {
                     text.starts_with(&format!("Waiting for plan {b} ("))
-                        && text.ends_with("to finish and merge its pull requests")
+                        && text.ends_with(
+                            "to finish and merge its pull requests: both change src/x.rs",
+                        )
                 })
         })
     })
@@ -7309,6 +7313,27 @@ fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the plan wait card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2034: the plan check's overlaps only in shared docs, folded into one info note at the
+/// end, show in its check list as an info line after the warnings, collapsed until opened, and
+/// a check with only info notes says the plan is ready to run; a wait's text, which names the
+/// files that make the plan wait, is what its card says and its wait: line's tooltip
+/// (tests/plan_check_notes.test.cjs, run in node).
+#[test]
+fn the_check_list_folds_shared_doc_overlaps_into_an_info_line_and_waits_name_their_files() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_check_notes.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan check notes tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
