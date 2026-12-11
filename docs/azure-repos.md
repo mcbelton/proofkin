@@ -22,6 +22,10 @@ The folder's agent does what it does on GitHub:
   characters of a description: a longer one is cut, and says so.
 - It asks the step's reviewers (`az repos pr reviewer add`), and follows the pull request
   (`az repos pr show`) until it completes or is abandoned: GitHub's `MERGED` and `CLOSED`.
+- Of a run tracked in Azure Boards, it links the pull request to the step's Task, or to the
+  run's work item (`az repos pr work-item add`), and again if the link goes missing
+  (`az repos pr work-item list`), so a branch policy that checks for linked work items passes
+  ([Linking pull requests to their Tasks](azure-devops.md#linking-pull-requests-to-their-tasks)).
 - It merges the base in when Azure DevOps reports conflicts, and marks a draft ready
   (`az repos pr update --draft false`). Its maintenance comments are threads closed at once, so
   they leave nothing to resolve.

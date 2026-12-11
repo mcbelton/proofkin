@@ -9,7 +9,9 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use super::checking::{copilot_version_note, labels_warning, preflight, same_peer_note};
+use super::checking::{
+    copilot_version_note, labels_warning, preflight, same_peer_note, work_item_version_note,
+};
 use super::controls::{
     MoveAsk, Moves, StepMoved, StepStopped, hand_over_channel, keep_handover, move_after_attempts,
     moved_takeover, stops_to_move, unless_stopped,
@@ -2416,6 +2418,18 @@ pub(crate) async fn run_plan_reporting(
                                     });
                                 if let Some(old) =
                                     copilot_version_note(&peer).filter(|_| ask.copilot_review)
+                                {
+                                    note = Some(match note.take() {
+                                        Some(note) => format!("{note}; {old}"),
+                                        None => old,
+                                    });
+                                }
+                                // A run tracked in Azure Boards: its pull request links the
+                                // step's Task, else the run's work item (#1891); an older peer
+                                // ignores it, and the card says so.
+                                ask.work_item = ctx.issues.work_item(&step.id);
+                                if let Some(old) = work_item_version_note(&peer)
+                                    .filter(|_| ask.work_item.is_some())
                                 {
                                     note = Some(match note.take() {
                                         Some(note) => format!("{note}; {old}"),

@@ -238,6 +238,19 @@ pub(super) fn copilot_version_note(peer: &PeerInfo) -> Option<String> {
     ))
 }
 
+/// What a pull request step's card says when its run is tracked in Azure Boards but `peer`
+/// runs a release from before [`crate::pulls::WORK_ITEM_SINCE`], which opens the pull request
+/// without linking the step's work item (#1891).
+pub(super) fn work_item_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::WORK_ITEM_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "its pull request won't be linked to its Azure Boards work item: {} runs v{version} \
+         (v{since} links it)",
+        peer.name
+    ))
+}
+
 /// What the check says of a step that names skills only its folder's repository keeps
 /// (`names`, see [`Skills::sections_in`]) when peers `able` to run it are from before
 /// [`crate::repository_skills::SINCE`]: they don't read repository skills, so they would run
@@ -2390,6 +2403,25 @@ ship after build pr #any:app",
         );
         assert!(problems("a @new:app do\nship after a pr @new:app labels=windows").is_empty());
         assert!(problems("a @old:app do\nship after a pr @old:app").is_empty());
+    }
+
+    /// Issue #1891: a pull request step of a run tracked in Azure Boards names, on its card, a
+    /// peer from before pull requests link their run's work item: it would open its pull request
+    /// without the link. A peer from that release on isn't named.
+    #[test]
+    fn a_pull_request_steps_card_names_a_peer_before_work_item_links() {
+        let since = crate::pulls::WORK_ITEM_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.10".into());
+        peers[1].version = Some(since.into());
+        assert_eq!(
+            work_item_version_note(&peers[0]),
+            Some(format!(
+                "its pull request won't be linked to its Azure Boards work item: old runs \
+                 v0.56.10 (v{since} links it)"
+            ))
+        );
+        assert_eq!(work_item_version_note(&peers[1]), None);
     }
 
     /// The plan check warns when more steps can run at once on one machine's agents (named,

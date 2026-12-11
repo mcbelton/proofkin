@@ -31,6 +31,13 @@
 // wrote: `{ text, by, at }`. Each work item made or changed adds a line to workitems.jsonl; its
 // comments are read through `az devops invoke` (newest first, as Azure Boards lists them).
 //
+// A pull request is linked to work items (`az repos pr work-item add`, its `workItemRefs`), each
+// link adding a line to workitems.jsonl, and a branch policy of type Work item linking (Check for
+// linked work items) approves it while it is linked to one, and rejects it while it isn't, as it
+// is evaluated again whenever its policies are listed or it is completed. With `unlinkOnce`, a
+// person removes a pull request's links once, the first time its policies are listed while it
+// has one.
+//
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
 // holds state.lock (which holds its process ID) from before it reads state.json until it exits.
@@ -211,6 +218,17 @@ function policiesPass() {
       p.configuration.isEnabled === false ||
       ["approved", "notApplicable"].includes(p.status),
   );
+}
+
+// Evaluates the Work item linking policies (Check for linked work items) on `pr` again, as Azure
+// DevOps does when its links change: approved while it is linked to a work item, else rejected.
+function evaluateLinks(pr) {
+  for (const p of state.policies || []) {
+    const type = p.configuration.type || {};
+    if (type.displayName === "Work item linking" || type.id === "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e") {
+      p.status = (pr.workItemRefs || []).length ? "approved" : "rejected";
+    }
+  }
 }
 
 function threadsOf(pr) {
@@ -478,6 +496,7 @@ function invoke() {
     if (body.lastMergeSourceCommit?.commitId !== pr.lastMergeSourceCommit.commitId) {
       fail("TF401192: The source branch of the pull request was updated.");
     }
+    evaluateLinks(pr);
     if (!body.bypassPolicy && !policiesPass()) fail("TF401027: The pull request's policies aren't met.");
     pr.status = "completed";
     pr.closedBy = author;
@@ -554,8 +573,14 @@ if (command.startsWith("account show")) {
   console.log(JSON.stringify(pr));
 } else if (command === "repos pr policy list") {
   inOrganization();
-  pullRequest(flag("id"));
+  const pr = pullRequest(flag("id"));
   state.policyLists = (state.policyLists || 0) + 1;
+  if (state.unlinkOnce && (pr.workItemRefs || []).length) {
+    const items = pr.workItemRefs.map((ref) => Number(ref.id));
+    record("workitems.jsonl", { unlinkedPullRequest: pr.pullRequestId, items });
+    pr.workItemRefs = [];
+    delete state.unlinkOnce;
+  }
   // A build validation queued again with `queuedBuildAfter` gets its build only now, passed.
   for (const p of state.policies || []) {
     if (p.listsWithoutBuild === undefined) continue;
@@ -571,8 +596,32 @@ if (command.startsWith("account show")) {
   if (state.policiesPassAfter !== undefined && state.policyLists >= state.policiesPassAfter) {
     for (const p of state.policies || []) p.status = "approved";
   }
+  evaluateLinks(pr);
   save();
   console.log(JSON.stringify(state.policies || []));
+} else if (command === "repos pr work-item list") {
+  // The work items a pull request is linked to, as az shows them: reading them needs the
+  // account's Work Items (Read).
+  inOrganization();
+  const refs = pullRequest(flag("id")).workItemRefs || [];
+  if (refs.length) mayWorkItems("read");
+  console.log(JSON.stringify(refs.map((ref) => shown(workItem(ref.id)))));
+} else if (command === "repos pr work-item add") {
+  // Links a pull request to work items, each given an artifact link to it (Work Items (Read &
+  // write)); az answers the work items it is linked to.
+  inOrganization();
+  const pr = pullRequest(flag("id"));
+  mayWorkItems("write");
+  pr.workItemRefs = pr.workItemRefs || [];
+  for (const id of String(flag("work-items") || "").split(/\s+/).filter(Boolean)) {
+    const item = workItem(id);
+    if (pr.workItemRefs.some((ref) => ref.id === String(item.id))) continue;
+    pr.workItemRefs.push({ id: String(item.id), url: `${ORGANIZATION}/_apis/wit/workItems/${item.id}` });
+    item.rev = (item.rev || 1) + 1;
+    record("workitems.jsonl", { pullRequest: pr.pullRequestId, item: item.id });
+  }
+  save();
+  console.log(JSON.stringify(pr.workItemRefs.map((ref) => shown(workItem(ref.id)))));
 } else if (command === "repos pr policy queue") {
   // Queues a policy's evaluation again: a build validation gets a new build, running; with
   // `queuedBuildAfter`, it reads queued, without a build, for that many listings first.

@@ -6919,8 +6919,14 @@ plans, or **Link** on the **Tracker** card). The run gets a work item of the pro
 backlog type (User Story, Product Backlog Item, Issue or Requirement), or of the type the
 link names (`--work-item-type`), and each step a Task under it. A Task's state follows its
 step: in progress while it runs, closed once it is done with nothing to merge or once the
-run's pull request with its work merges, and back to New (To Do, Proposed) if it fails. When
-the run ends, its work item gets the run's summary, and is resolved if the run passed with
+run's pull request with its work merges, and back to New (To Do, Proposed) if it fails. A pull
+request step's pull request is linked to its Task. On Azure Repos, the step links it with the
+repository's account once it is open, and again if the link goes missing, so a branch policy
+that checks for linked work items (**Check for linked work items**) passes. On GitHub, its
+description names the Task as `AB#N`: the link works once the Azure Boards app for GitHub
+connects the repository to the project
+([Linking pull requests to their Tasks](docs/azure-devops.md#linking-pull-requests-to-their-tasks)).
+When the run ends, its work item gets the run's summary, and is resolved if the run passed with
 every Task closed. Proofkin makes them with the account of a repository you connected in
 that project, which needs Work Items (Read & write) there; without it, the run goes on
 untracked. Such a run works on no GitHub issue (`track: #N`, `issue=`), and has no plan

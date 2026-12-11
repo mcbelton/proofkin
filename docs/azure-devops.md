@@ -116,7 +116,10 @@ Without one of them, Proofkin says what Azure DevOps answered, and goes on as fa
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in
 this node** and **Edit work items in this node** on the project's area path (token scope Work
 Items (Read & write)), and drafting a plan for one of its work items needs the first (Work Items
-(Read)): see [The account and its permissions](#the-account-and-its-permissions).
+(Read)): see [The account and its permissions](#the-account-and-its-permissions). On Azure Repos,
+a pull request step of such a run links its pull request to its Task with the repository's
+account, which needs both of them there too
+([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)).
 
 ## Branch policies
 
@@ -134,7 +137,10 @@ DevOps says it can merge a pull request, Proofkin reads its policies' evaluation
 That covers **Require a minimum number of reviewers** and **Automatically included
 reviewers** (required reviewers), **Build validation**, and the others, such as **Check for
 comment resolution**, **Check for linked work items** and required status checks. Proofkin
-doesn't vote, so it never counts as a reviewer of its own pull requests.
+doesn't vote, so it never counts as a reviewer of its own pull requests. A pull request step of
+a run tracked in Azure Boards links its pull request to its Task, so **Check for linked work
+items** passes ([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks));
+another pull request waits for a person to link a work item.
 
 ### Pull request steps
 
@@ -147,6 +153,8 @@ A step follows its pull request (see
 - Once one rejected it, the step's card says it is **waiting for a rejected Azure DevOps
   branch policy to pass**: a person fixes what it rejected (a failed build) or changes their
   vote.
+- Of a run tracked in Azure Boards, the step links its pull request to its Task once it is open,
+  and again if the link goes missing. While it can't, its card says why.
 - When Azure DevOps reports conflicts, the step merges the base in, as on GitHub. A draft is
   marked ready once Azure DevOps says it can be merged.
 
@@ -231,7 +239,9 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
 A run can be tracked in an Azure DevOps project's Azure Boards (issue #1891) instead of in a
 GitHub repository's issues: the run gets a work item there, or works on one you name
 ([A work item you name](#a-work-item-you-name)), and each step a Task under it whose state
-follows the step. A model can also draft a plan for a work item there
+follows the step, and to which a pull request step's pull request is linked
+([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)). A model can
+also draft a plan for a work item there
 ([Drafting a plan for a work item](#drafting-a-plan-for-a-work-item)). Proofkin reads, makes
 and changes them through the Azure CLI (`az boards work-item`, and `az devops invoke` to read
 the process's work item types and their states, and a work item's comments), with the account
@@ -490,8 +500,9 @@ it on GitHub:
 
 ### Closing as pull requests merge
 
-The steps' commits and pull requests don't name their Tasks. Proofkin closes the Tasks itself,
-from what the run's pull request steps see:
+The steps' commits don't name their Tasks, and a pull request is linked to its own step's Task
+only ([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)). Proofkin
+closes the Tasks itself, from what the run's pull request steps see:
 
 - When a pull request step's pull request merges, the step's Task closes, and so do the Tasks
   of the steps whose work it carried, each with a link to it (*✅ Pull request #7 with the work
@@ -519,6 +530,47 @@ item or a Task after the run ends: `tracker sync` and the agent's periodic check
 run's GitHub issue once its sub-issues are closed, read GitHub only. Close what still waits in
 Azure Boards once its work merges.
 
+### Linking pull requests to their Tasks
+
+A pull request step of a run tracked in Azure Boards has its pull request linked to the step's
+Task, or to the run's work item when the step has no Task. The step's agent, which opens and
+follows the pull request, does it in one of two ways, by the repository's host:
+
+- **On Azure Repos**, it links the pull request itself (`az repos pr work-item add`), with the
+  account its owner connected the repository to, once the pull request is open: one it opened,
+  or one it follows that was open already (an earlier try's, or one it took over). Then, on each
+  poll, it lists the pull request's work items (`az repos pr work-item list`), and links the
+  work item again if the link went missing, saying so on the step's card (*pull request #7:
+  linked it to Azure Boards work item 413 again: the link was missing*). A branch policy that
+  checks for linked work items, **Check for linked work items**, then passes, rather than the
+  step waiting for a rejected Azure DevOps branch policy.
+- **On GitHub**, it opens the pull request with a line in its description that names the work
+  item in the `AB#N` syntax of the
+  [Azure Boards app for GitHub](https://learn.microsoft.com/azure/devops/boards/github/):
+  *Tracked in Azure Boards as AB#413.* The link works once the app connects the repository to
+  the project: the app, not Proofkin, then links the pull request to the work item, and Proofkin
+  doesn't check that it did. The line doesn't say *Fixes*: the run's tracking moves the work
+  item's state ([Closing as pull requests merge](#closing-as-pull-requests-merge)).
+
+On Azure Repos:
+
+- It links that work item only, once it read it in the project the run is tracked in
+  (`az boards work-item show`), and changes nothing else there. A work item's number is its
+  organization's, so the pull request of a repository in another organization isn't linked, and
+  the step's card says why.
+- Linking reads the work item and changes it, so the repository's account needs **View work
+  items in this node** and **Edit work items in this node** on its area path (Work Items (Read &
+  write) for a token). That account may not be the one the run's tracking uses
+  ([The account and its permissions](#the-account-and-its-permissions)). Without them, the pull
+  request isn't linked, and the step's card says which permission the account lacks in which
+  project (*couldn't link it to Azure Boards work item 413: az login account alice@example.com
+  can't create or change work items in Azure DevOps project acme/shop: it lacks the Work Items
+  (Read & write) permission there …*). Once the account has them, the next poll links it.
+
+An agent before release 0.56.11 neither links the work item nor names it, and the step's card
+says so (*its pull request won't be linked to its Azure Boards work item: alice runs v0.56.10
+(v0.56.11 links it)*).
+
 ### The account and its permissions
 
 Proofkin reaches the project's Azure Boards with the account of a repository connected in it
@@ -537,13 +589,15 @@ permissions on the project's area path:
 | --- | --- | --- |
 | Read the project's work item types and their states (linking, and as each run starts), the work items a run made (a run that goes on after a restart, or resumes), the one a plan names with `track:`, and the one a plan is drafted for, with its discussion | View work items in this node | Work Items (Read) |
 | Make the run's work item and its Tasks, put the Tasks under it (or under the one a plan names), change their states and comment in their discussions | Edit work items in this node | Work Items (Read & write) |
+| On Azure Repos, link a pull request step's pull request to its Task, with the account of the pull request's repository ([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)) | Edit work items in this node | Work Items (Read & write) |
 
 Set them in **Project settings** › **Project configuration** › **Areas**, in the area's **⋯** ›
 **Security**. Members of the project's **Contributors** group have both by default; its
 **Readers** can only view work items. A token for a repository there then needs Work Items
 (Read & write) beside its Code scopes ([The permissions it needs](#the-permissions-it-needs)).
 Proofkin deletes no work item, and changes none a run didn't make but the one a plan names with
-`track:`, under which it puts its Tasks and in whose discussion it comments.
+`track:`, under which it puts its Tasks and in whose discussion it comments. On Azure Repos, a
+pull request step links its pull request to one of them, and changes nothing else there.
 
 ### Without the permission
 
@@ -602,7 +656,8 @@ problems (*updating step api's Task 413: …*).
   with) says what the run is, and its summary how it ended.
 - A lead's `read_issue` reads GitHub issues only: a lead drafts a plan for a work item with
   `draft_plan`, but doesn't read the work item itself.
-- Proofkin links no work item to the pull requests it opens, not even the Tasks of a run
-  tracked in Azure Boards: a branch policy that checks for linked work items holds each of its
-  pull requests for a person, as
-  [the fit report](connect-repository.md#how-well-proofkin-fits-it) says.
+- Only a pull request step of a run tracked in Azure Boards links its pull request to a work
+  item, or names it as `AB#N` on GitHub: its own Task, not those of the steps whose work it
+  carries. Another pull request (of a run tracked on GitHub or untracked, or asked for from a
+  finished run's card) waits for a person to link one where a branch policy checks for linked
+  work items, as [the fit report](connect-repository.md#how-well-proofkin-fits-it) says.

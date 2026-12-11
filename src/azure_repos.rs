@@ -15,6 +15,11 @@
 //! (`--title=@<file>`, `--in-file`), never on its command line, where Windows' batch launcher
 //! and az's own parsing would change it.
 //!
+//! A pull request step of a run tracked in Azure Boards links its pull request to the step's
+//! Task, else the run's work item (`az repos pr work-item`, see [`AzureRepos::link_work_item`]),
+//! when it opens it and again if the link goes missing: a branch policy that checks for linked
+//! work items then passes (#1891).
+//!
 //! Azure Pipelines are the pull request's CI (part 3): its blocking build validations, as their
 //! policy evaluations report them, are its checks. The step waits for them and names the one
 //! that failed; its CI-fix round reads the logs of that build's failed tasks (its timeline and
@@ -37,6 +42,7 @@ use crate::Profile;
 use crate::github::{
     CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck, Repo, TaskBase,
 };
+use crate::plan::NamedWorkItem;
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::reviews::{HostComment, HostThread};
@@ -640,6 +646,22 @@ impl AzureRepos {
         ])
         .await
         .map(drop)
+    }
+
+    /// Links pull request `number` to Azure Boards work item `item` of a run tracked there
+    /// (#1891) with the account, unless it is linked already: whether it linked it now (see
+    /// [`crate::tracker::link_pull_request`]). Then a branch policy that checks for linked work
+    /// items passes.
+    pub async fn link_work_item(&self, number: u64, item: &NamedWorkItem) -> Result<bool> {
+        crate::tracker::link_pull_request(
+            &self.azure,
+            &self.account,
+            &self.token,
+            Cli::az(),
+            number,
+            item,
+        )
+        .await
     }
 
     /// Comments on pull request `number`, in a thread of its own that is closed at once: it

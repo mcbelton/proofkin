@@ -226,6 +226,7 @@ pub fn run_pull_request(
         people: crate::pulls::approvals::PeopleAsk::Now,
         requester_github: recipients.github.clone(),
         copilot_review: false,
+        work_item: None,
     };
     Ok((work, ask))
 }
