@@ -2151,7 +2151,7 @@ pub(crate) async fn run_plan_reporting(
                             plan.steps.iter().any(|s| s.pr && before.contains(&s.id));
                         task.for_pull_request = plan.steps.iter().any(|later| {
                             later.pr
-                                && (moved || pr_routes.includes(&later.target, &peer))
+                                && (moved || pr_routes.includes(later, &peer))
                                 && pr_sources(plan, later)
                                     .iter()
                                     .any(|source| source.id == step.id)
@@ -2161,7 +2161,7 @@ pub(crate) async fn run_plan_reporting(
                                 later.runs_model() && later.apply.as_ref() == Some(&step.id);
                             let opens = || {
                                 later.pr
-                                    && (moved || pr_routes.includes(&later.target, &peer))
+                                    && (moved || pr_routes.includes(later, &peer))
                                     && pr_branch_sources(plan, later)
                                         .iter()
                                         .any(|source| source.id == step.id)

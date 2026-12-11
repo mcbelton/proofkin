@@ -4530,7 +4530,11 @@ ship after ok pr @alice:shop
   no checks), conflict updates and review fixes need Proofkin v0.35.0. For a squad,
   the boss skips members that report an older version and lack any enabled feature,
   explaining why in the plan check and on the step's card. The plan check refuses the
-  step if no member can both make the branch and maintain its pull request. If the
+  step if no member can both make the branch and maintain its pull request. A step making
+  the branch that is pinned to a peer makes it there, or on a member of the squad it goes
+  to while that peer is away: its `or #squad`, else the squad it
+  [follows](#plan-move) (#2063). So the plan check passes while that peer is asleep, and
+  the pull request opens from the member that made the branch. If the
   step names an old peer instead, the boss sends it anyway and warns there, for example:
   **belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)**.
 - The folder's agent first checks that the branch is work it did for you, as it was done:

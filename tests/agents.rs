@@ -14246,6 +14246,130 @@ async fn a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_
     assert!(ctx.moves.now().is_empty());
 }
 
+/// Issue #2063: a plan like #2022's, whose pull request step on #devboxes opens the branch of a
+/// step pinned to w1 (on the boss's allowlist, asleep: it never connects), passes the plan
+/// check with only a warning about w1, whether that step has `or #devboxes` or follows its
+/// folder's squad (#1943, here #devboxes after its grace; a minute lasts 100 ms). It runs: the
+/// step moves to #devboxes and makes the branch on a member, and the pull request step opens
+/// the pull request from that member's branch, never from the other member.
+#[tokio::test]
+async fn a_branch_step_moved_off_its_away_peer_has_its_pull_request_opened_by_the_member_that_made_it()
+ {
+    let repos = [git_repo(), git_repo()];
+    let pulls = [
+        Arc::new(FakePulls::default()),
+        Arc::new(FakePulls::default()),
+    ];
+    let members = ["w2", "w3"];
+    let mut boss = Node::new("boss");
+    boss.trusts(&Node::new("w1"), None);
+    let mut workers = Vec::new();
+    for (i, name) in members.into_iter().enumerate() {
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        mutual(&mut worker, &mut boss);
+        worker
+            .shares
+            .add_with(
+                "app",
+                repos[i].path(),
+                Access::WorkspaceWrite,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+        worker.pulls = Some(pulls[i].clone());
+        workers.push(worker.start().await);
+    }
+    let (boss, _boss_events) = boss.start().await;
+    for (worker, _) in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    let devboxes = ["w1", "w2", "w3"].map(String::from).to_vec();
+    squads.set("devboxes", devboxes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(dir.path().join("kb"));
+    let skills = proofkin::skills::Skills::new(dir.path().join("skills"));
+    let recipients = proofkin::plan::Recipients::new(boss.trusted(), Vec::new());
+    let at = |name: &str| members.iter().position(|member| *member == name).unwrap();
+    for (review, warned) in [
+        (
+            "review @w1:app or #devboxes create feature.txt",
+            "w1 is not connected: it goes to #devboxes instead",
+        ),
+        (
+            "review @w1:app create feature.txt",
+            "w1 is not connected: the step waits for it, and moves to a squad that can run it \
+             if w1 stays away for 10 minutes",
+        ),
+    ] {
+        let plan = Plan::parse(&format!("{review}\nship after review pr #devboxes:app")).unwrap();
+        let problems =
+            proofkin::plan::preflight(&plan, &boss.peers(), &squads, &kb, &skills, &recipients);
+        let found: Vec<_> = problems
+            .iter()
+            .map(|p| (p.error, p.step.as_deref(), p.message.as_str()))
+            .collect();
+        assert_eq!(found, [(false, Some("review"), warned)], "{review}");
+
+        let ctx = RunContext {
+            fallback_minute: Some(Duration::from_millis(100)),
+            ..Default::default()
+        };
+        let states = timeout(
+            wait(),
+            run_plan_with(&boss, &squads, &plan, &ctx, |id, state| {
+                if let StepState::Running {
+                    peer,
+                    progress: Some(progress),
+                } = state
+                    && id == "ship"
+                    && progress.text.contains(" is open")
+                {
+                    for state in pulls[at(peer)].states.lock().unwrap().values_mut() {
+                        *state = "MERGED".into();
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctx.moves.now(),
+            std::collections::BTreeMap::from([(
+                "review".to_owned(),
+                proofkin::plan::Target::Squad("devboxes".into())
+            )]),
+            "{review}"
+        );
+        let StepState::Done {
+            peer: maker,
+            evidence: Some(evidence),
+            ..
+        } = &states["review"]
+        else {
+            panic!("{review}: {states:?}");
+        };
+        let branch = &evidence.git.as_ref().expect("a committed branch").branch;
+        assert!(
+            matches!(&states["ship"], StepState::Done { peer, verified: true, .. } if peer == maker),
+            "{review}: {states:?}"
+        );
+        let opened = |member: &str| {
+            let calls = pulls[at(member)].calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|(_, ask, ..)| &ask.branch == branch)
+                .count()
+        };
+        let other = members.into_iter().find(|member| member != maker).unwrap();
+        assert_eq!((opened(maker), opened(other)), (1, 0), "{review}");
+    }
+}
+
 /// Issue #1943: the boss learns when a peer is usually away from when it saw it connect and go
 /// away while it was up, as its profile keeps them. w1 was away on each of the last seven days
 /// from 20 minutes after this time of day, for three hours: a squad step, expected to take at
