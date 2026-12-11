@@ -11,7 +11,7 @@ use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use anyhow::{Context, Result, bail};
@@ -77,6 +77,12 @@ pub struct Worktree {
     /// Who its commits are by (see [`Worktree::commit_as_owner`]); None: the owner's git
     /// identity, read when it commits.
     identity: Option<CommitIdentity>,
+    /// The commit the runtime left `HEAD` on last: the base, or a commit it made. `HEAD`
+    /// anywhere else means the task's model moved it, running git commit by itself (#2134).
+    head: StdMutex<String>,
+    /// How many commits the model made by itself the last [`Worktree::commit`] folded into
+    /// its own.
+    folded: AtomicUsize,
 }
 
 /// What a worktree hands on as it goes, when asked to before (see [`Worktree::hand_on`]):
@@ -764,6 +770,8 @@ impl Worktree {
             unfinished: None,
             handover: None,
             identity: None,
+            head: StdMutex::new(base.to_owned()),
+            folded: AtomicUsize::new(0),
         };
         wt.restore_caches().await?;
         Ok(wt)
@@ -885,6 +893,8 @@ impl Worktree {
             unfinished: None,
             handover: None,
             identity: None,
+            head: StdMutex::new(head.to_owned()),
+            folded: AtomicUsize::new(0),
         })
     }
 
@@ -1047,6 +1057,7 @@ impl Worktree {
     pub(crate) async fn continue_from(&mut self, commit: &str) -> Result<()> {
         git(&self.path, &self.hooks, &["reset", "-q", commit]).await?;
         self.base = commit.to_owned();
+        *self.head.get_mut().unwrap() = commit.to_owned();
         Ok(())
     }
 
@@ -1210,6 +1221,7 @@ impl Worktree {
             .await?;
         drop(index);
         git(&self.path, &self.hooks, &["reset", "-q", &base]).await?;
+        *self.head.get_mut().unwrap() = base.clone();
         self.base = base;
         Ok(BaseMove::Moved(conflicts))
     }
@@ -1608,7 +1620,7 @@ impl Worktree {
     pub async fn left_files(&self) -> Result<Vec<String>> {
         let index = self.copy_index().await?;
         index.git(&["add", "-A"]).await?;
-        unstage_caches(&self.path, &self.hooks, Some(&index.path))?;
+        unstage_caches(&self.path, &self.hooks, Some(&index.path), None)?;
         let listed = index
             .git(&[
                 "-c",
@@ -1712,6 +1724,16 @@ impl Worktree {
     }
 
     async fn stage_without_caches(&self, index: Option<&IndexCopy<'_>>) -> Result<Vec<String>> {
+        self.stage_without_caches_since(index, None).await
+    }
+
+    /// Stages everything but the new files of build and tool caches, new since commit `from`
+    /// (None: `HEAD`).
+    async fn stage_without_caches_since(
+        &self,
+        index: Option<&IndexCopy<'_>>,
+        from: Option<String>,
+    ) -> Result<Vec<String>> {
         let args = ["add", "-A"];
         match index {
             Some(index) => index.git(&args).await?,
@@ -1719,16 +1741,24 @@ impl Worktree {
         };
         let (path, hooks) = (self.path.clone(), self.hooks.clone());
         let index = index.map(|index| index.path.clone());
-        tokio::task::spawn_blocking(move || unstage_caches(&path, &hooks, index.as_deref()))
-            .await
-            .context("leaving caches out of the commit")?
+        tokio::task::spawn_blocking(move || {
+            unstage_caches(&path, &hooks, index.as_deref(), from.as_deref())
+        })
+        .await
+        .context("leaving caches out of the commit")?
     }
 
-    /// Whether there is work to commit, without changing the worktree's own index.
+    /// Whether there is work to commit, without changing the worktree's own index: what the
+    /// model committed by itself counts too (see [`Worktree::commit`]), but for the caches it
+    /// committed, which the commit leaves out once it folds the model's commits.
     pub(crate) async fn has_changes(&self) -> Result<bool> {
         let index = self.copy_index().await?;
-        self.stage_without_caches(Some(&index)).await?;
-        let files = index.git(&["diff", "--cached", "--name-only"]).await?;
+        let head = self.head.lock().unwrap().clone();
+        self.stage_without_caches_since(Some(&index), Some(head.clone()))
+            .await?;
+        let files = index
+            .git(&["diff", "--cached", "--name-only", &head, "--"])
+            .await?;
         Ok(!files.trim().is_empty())
     }
 
@@ -1875,7 +1905,8 @@ impl Worktree {
     /// Commits everything the task changed but build and tool caches (see
     /// [`CACHE_DIRS`]: new files there stay out, listed in the record's `left_out`);
     /// returns the commit record and the patch (None if the task changed nothing or the
-    /// patch is too large to send).
+    /// patch is too large to send). Commits the model made by itself, though told not to,
+    /// are folded into this one signed commit first (see [`Worktree::folded_note`]).
     pub async fn commit(&self, message: &str) -> Result<(GitCommit, Option<String>)> {
         let mut record = GitCommit {
             branch: self.branch.clone(),
@@ -1886,6 +1917,11 @@ impl Worktree {
             merged: None,
             left_out: Vec::new(),
         };
+        self.folded.store(0, Ordering::SeqCst);
+        let folded = self
+            .fold_model_commits()
+            .await
+            .context("folding the commits the model made by itself into one signed commit")?;
         record.left_out = self.stage_without_caches(None).await?;
         if git(
             &self.path,
@@ -1908,6 +1944,8 @@ impl Worktree {
             .await?
             .trim()
             .to_owned();
+        *self.head.lock().unwrap() = commit.clone();
+        self.folded.store(folded, Ordering::SeqCst);
         let range = format!("{}..{commit}", self.base);
         record.files = git(&self.path, &self.hooks, &["diff", "--name-only", &range])
             .await?
@@ -1920,11 +1958,54 @@ impl Worktree {
         Ok((record, (patch.len() <= MAX_PATCH_BYTES).then_some(patch)))
     }
 
+    /// Undoes the commits the task's model made by itself, keeping what they changed in the
+    /// workspace and the index, so the runtime's commit holds it: when `HEAD` isn't where the
+    /// runtime left it, the branch goes back there with `git reset --soft`. Only `HEAD` says
+    /// so, never the model; the runtime's own commits stay. How many commits it undid.
+    async fn fold_model_commits(&self) -> Result<usize> {
+        let own = self.head.lock().unwrap().clone();
+        let head = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )
+        .await?;
+        let head = head.trim();
+        if head == own {
+            return Ok(0);
+        }
+        let range = format!("{own}..{head}");
+        let made = git(&self.path, &self.hooks, &["rev-list", "--count", &range]).await?;
+        let made = made
+            .trim()
+            .parse()
+            .with_context(|| format!("git counted the model's commits as '{}'", made.trim()))?;
+        git(&self.path, &self.hooks, &["reset", "--soft", "-q", &own]).await?;
+        Ok(made)
+    }
+
+    /// What a task's result says when its model ran git commit by itself, and the last
+    /// [`Worktree::commit`] folded those commits into its one signed commit; None otherwise.
+    pub fn folded_note(&self) -> Option<String> {
+        match self.folded.load(Ordering::SeqCst) {
+            0 => None,
+            1 => Some(
+                "The model committed by itself, though told not to: its commit was folded into \
+                 the task's one signed commit."
+                    .to_owned(),
+            ),
+            n => Some(format!(
+                "The model committed by itself, though told not to: its {n} commits were folded \
+                 into the task's one signed commit."
+            )),
+        }
+    }
+
     /// Commits what is left in the worktree but build and tool caches (see
     /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. It blocks.
     fn commit_left(&self, message: &str) -> Result<Option<String>> {
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
-        unstage_caches(&self.path, &self.hooks, None)?;
+        unstage_caches(&self.path, &self.hooks, None, None)?;
         let staged = git_blocking(
             &self.path,
             &self.hooks,
@@ -1948,7 +2029,7 @@ impl Worktree {
     /// [`MAX_PATCH_BYTES`]. It blocks.
     fn left_patch(&self) -> Result<Option<String>> {
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
-        unstage_caches(&self.path, &self.hooks, None)?;
+        unstage_caches(&self.path, &self.hooks, None, None)?;
         let patch = git_blocking(
             &self.path,
             &self.hooks,
@@ -2015,10 +2096,16 @@ fn copy_keeping_mtime(from: &Path, to: &Path) -> std::io::Result<()> {
     copy.set_modified(modified)
 }
 
-/// Takes the new files of build and tool caches out of `worktree`'s index (they stay in the
-/// worktree, untracked); the cache folders and files it took out. It blocks: it runs where
-/// nothing can be awaited too (a worktree that is dropped).
-fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result<Vec<String>> {
+/// Takes the new files of build and tool caches, new since commit `from` (None: `HEAD`), out
+/// of `worktree`'s index (they stay in the worktree, untracked); the cache folders and files
+/// it took out. It blocks: it runs where nothing can be awaited too (a worktree that is
+/// dropped).
+fn unstage_caches(
+    worktree: &Path,
+    hooks: &Path,
+    index: Option<&Path>,
+    from: Option<&str>,
+) -> Result<Vec<String>> {
     let git = |args: &[&str]| {
         let mut cmd = git_command(worktree, hooks, args);
         if let Some(index) = index {
@@ -2026,7 +2113,7 @@ fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result
         }
         git_output(args, cmd.output())
     };
-    let added = git(&[
+    let mut args = vec![
         "-c",
         "core.quotepath=off",
         "diff",
@@ -2035,7 +2122,11 @@ fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result
         "--no-renames",
         "--diff-filter=A",
         "-z",
-    ])?;
+    ];
+    if let Some(from) = from {
+        args.extend([from, "--"]);
+    }
+    let added = git(&args)?;
     // The base commit's folders, read only when a new file is named like a cache.
     let mut folders: Option<std::collections::HashSet<String>> = None;
     let mut left_out: Vec<String> = Vec::new();
@@ -2056,7 +2147,7 @@ fn unstage_caches(worktree: &Path, hooks: &Path, index: Option<&Path>) -> Result
                 "-d",
                 "-z",
                 "--name-only",
-                "HEAD",
+                from.unwrap_or("HEAD"),
             ])?;
             folders = Some(
                 listing
@@ -3240,5 +3331,215 @@ pub(crate) mod tests {
         let task = made(record.commit.unwrap()).await;
         assert!(!task.contains("gpgsig"), "{task}");
         assert!(task.contains(&format!("\nauthor {owner} ")), "{task}");
+    }
+
+    /// Commits what is staged in `wt` as a task's model does when it runs git commit itself:
+    /// with an author given on git's command line, unsigned.
+    async fn model_commits(wt: &Worktree, message: &str) {
+        git(
+            &wt.path,
+            &wt.hooks,
+            &[
+                "-c",
+                "user.name=Model",
+                "-c",
+                "user.email=model@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The commits of `wt`'s branch after `from`, newest first.
+    async fn commits_after(wt: &Worktree, from: &str) -> Vec<String> {
+        let range = format!("{from}..HEAD");
+        let listed = git(&wt.path, &wt.hooks, &["rev-list", &range])
+            .await
+            .unwrap();
+        listed.lines().map(str::to_owned).collect()
+    }
+
+    /// #2134: a model that commits its change itself, though told not to, gets the runtime's
+    /// signed commit of it, by the agent's owner rather than the model's author, as the only
+    /// commit after the base, with its files and patch in the record and a note in the result.
+    /// A later commit of the model's is folded onto the runtime's, which stays.
+    #[tokio::test]
+    async fn a_models_own_commit_is_folded_into_the_runtimes_signed_commit() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        let key = root.path().join("key.pub");
+        std::fs::write(&key, "ssh-ed25519 AAAA fake\n").unwrap();
+        let signer = fake_ssh_signer(root.path());
+        for (key, value) in [
+            ("gpg.format", "ssh".to_owned()),
+            ("user.signingkey", key.display().to_string()),
+            ("gpg.ssh.program", signer.display().to_string()),
+        ] {
+            git(repo.path(), &hooks, &["config", key, &value])
+                .await
+                .unwrap();
+        }
+        let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-1")
+            .await
+            .unwrap();
+        wt.commit_as_owner(Some(&Octo)).await;
+        std::fs::write(wt.path.join("a.txt"), "one\nfixed\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "The model's fix").await;
+        assert!(wt.has_changes().await.unwrap());
+
+        let (record, patch) = wt.commit("Task work").await.unwrap();
+        let commit = record.commit.clone().unwrap();
+        assert_eq!(commits_after(&wt, &wt.base).await, [commit.as_str()]);
+        let made = git(&wt.path, &wt.hooks, &["cat-file", "commit", &commit])
+            .await
+            .unwrap();
+        let owner = "Octo Owner <42+octo@users.noreply.github.com>";
+        assert!(made.contains(&format!("\nauthor {owner} ")), "{made}");
+        assert!(made.contains(&format!("\ncommitter {owner} ")), "{made}");
+        assert!(!made.contains("model@example.com"), "{made}");
+        assert!(
+            made.contains("\ngpgsig -----BEGIN SSH SIGNATURE-----"),
+            "{made}"
+        );
+        assert_eq!(record.files, ["a.txt"]);
+        let patch = patch.unwrap();
+        assert!(patch.contains("+fixed"), "{patch}");
+        assert_eq!(
+            record.patch_sha256.as_deref(),
+            Some(sha256_hex(patch.as_bytes()).as_str())
+        );
+        let note = wt.folded_note().unwrap();
+        assert!(note.contains("committed by itself"), "{note}");
+        assert!(note.contains("its commit was folded into"), "{note}");
+
+        // The runtime's own commit is never folded: only the model's next one is.
+        std::fs::write(wt.path.join("b.txt"), "later\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "The model's later fix").await;
+        let (later, _) = wt.commit("More task work").await.unwrap();
+        let later = later.commit.unwrap();
+        assert_eq!(commits_after(&wt, &wt.base).await, [later, commit]);
+        assert!(wt.folded_note().is_some());
+    }
+
+    /// #2134: a model that commits some of its changes and leaves others uncommitted, a new
+    /// untracked file among them, gets one commit of all of them on the base.
+    #[tokio::test]
+    async fn a_models_commits_and_uncommitted_changes_make_one_commit() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-2")
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(wt.path.join("committed.txt"), "committed\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "First part").await;
+        std::fs::write(wt.path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "a.txt"]).await.unwrap();
+        model_commits(&wt, "Second part").await;
+        std::fs::write(wt.path.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(wt.path.join("untracked.txt"), "new\n").unwrap();
+
+        let (record, patch) = wt.commit("Task work").await.unwrap();
+        let commit = record.commit.unwrap();
+        assert_eq!(commits_after(&wt, &wt.base).await, [commit.as_str()]);
+        let parent = git(&wt.path, &wt.hooks, &["rev-parse", &format!("{commit}^")])
+            .await
+            .unwrap();
+        assert_eq!(parent.trim(), wt.base);
+        assert_eq!(record.files, ["a.txt", "committed.txt", "untracked.txt"]);
+        let patch = patch.unwrap();
+        for added in ["+four", "+committed", "+new"] {
+            assert!(patch.contains(added), "{added}: {patch}");
+        }
+        let note = wt.folded_note().unwrap();
+        assert!(note.contains("its 2 commits were folded into"), "{note}");
+        let status = git(&wt.path, &wt.hooks, &["status", "--porcelain"])
+            .await
+            .unwrap();
+        assert!(status.trim().is_empty(), "{status}");
+    }
+
+    /// #2134: a model that commits a change and then reverts it changed nothing, and its
+    /// commits leave the branch.
+    #[tokio::test]
+    async fn a_model_that_commits_and_reverts_changes_nothing() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-3")
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("a.txt"), "one\nbroken\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "A change").await;
+        std::fs::write(wt.path.join("a.txt"), "one\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "Revert the change").await;
+        assert!(!wt.has_changes().await.unwrap());
+
+        let (record, patch) = wt.commit("Task work").await.unwrap();
+        assert_eq!(record.commit, None);
+        assert!(record.files.is_empty());
+        assert_eq!(patch, None);
+        assert_eq!(wt.folded_note(), None);
+        assert!(commits_after(&wt, &wt.base).await.is_empty());
+    }
+
+    /// #2134: a model that commits only build and tool caches changed nothing, as it would
+    /// have left them uncommitted: the caches stay out of the commit once its commits are
+    /// folded, so the step can't go on as if it had made a change and hand on no patch.
+    #[tokio::test]
+    async fn a_model_that_commits_only_caches_changes_nothing() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-4")
+            .await
+            .unwrap();
+        std::fs::create_dir_all(wt.path.join("node_modules/pkg")).unwrap();
+        std::fs::write(wt.path.join("node_modules/pkg/index.js"), "x\n").unwrap();
+        git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
+        model_commits(&wt, "Add the caches").await;
+        assert!(!wt.has_changes().await.unwrap());
+
+        let (record, patch) = wt.commit("Task work").await.unwrap();
+        assert_eq!(record.commit, None);
+        assert_eq!(record.left_out, ["node_modules/"]);
+        assert_eq!(patch, None);
+        assert!(commits_after(&wt, &wt.base).await.is_empty());
+    }
+
+    /// #2134: when the model's commits can't be folded, here because it left `HEAD` on a new
+    /// branch with no commit, the commit fails, saying it was folding the model's commits.
+    #[tokio::test]
+    async fn a_fold_that_fails_says_so() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-5")
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("a.txt"), "one\nfixed\n").unwrap();
+        git(
+            &wt.path,
+            &wt.hooks,
+            &["checkout", "-q", "--orphan", "elsewhere"],
+        )
+        .await
+        .unwrap();
+
+        let error = wt.commit("Task work").await.unwrap_err();
+        let said = format!("{error:#}");
+        assert!(
+            said.starts_with("folding the commits the model made by itself into one signed commit"),
+            "{said}"
+        );
     }
 }
