@@ -31,8 +31,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Ubuntu's packages only: the runner image's apt sources for packages.microsoft.com, which
+      # nothing here installs from, are deleted first, so their outage (a 403 Forbidden on their
+      # InRelease) can't fail the update.
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+        run: |
+          sudo find /etc/apt/sources.list.d -type f -exec grep -qF packages.microsoft.com {} \; -delete
+          sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
       - name: Evidence (gates, tests, claims)
         timeout-minutes: 20
