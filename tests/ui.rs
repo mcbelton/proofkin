@@ -5231,8 +5231,9 @@ async fn a_requested_restart_goes_ahead_while_a_plan_waits_on_a_peer_and_the_run
     .await
     .expect("the step started on the worker");
 
-    // `proofkin --upgrade` asks the boss to restart: it does at once, while its plan waits.
-    std::fs::write(profile.dir.join("service-restart"), "999.0.0").unwrap();
+    // `proofkin --upgrade` asks the boss to restart: it does at once, while its plan waits. The
+    // request is written whole, as `--upgrade` writes it: a half-written one is dropped (#2087).
+    proofkin::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
     tokio::time::timeout(Duration::from_secs(10), boss.wait_restarting())
         .await
         .expect("the boss restarts while its plan waits for the worker");
