@@ -401,7 +401,15 @@ impl Inner {
                     );
                 }
                 if !checked.reviewers.is_empty() {
-                    text += &format!("- Asked to review: {}\n", checked.reviewers.join(", "));
+                    let named: Vec<String> = checked
+                        .reviewers
+                        .iter()
+                        .map(|name| match crate::pulls::azure_reviewer(name) {
+                            Some((user, true)) => format!("{user} (required)"),
+                            _ => name.clone(),
+                        })
+                        .collect();
+                    text += &format!("- Asked to review: {}\n", named.join(", "));
                 }
                 if !labels.is_empty() {
                     text += &format!("- Labels it adds: {}\n", labels.join(", "));
@@ -525,7 +533,11 @@ impl Inner {
                             Phase::PullRequest,
                             format!(
                                 "asking {} to review pull request #{}",
-                                logins.join(", "),
+                                logins
+                                    .iter()
+                                    .map(|login| crate::pulls::reviewer_name(login))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
                                 opened.number
                             ),
                         ),
@@ -803,7 +815,11 @@ impl Inner {
         let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
         // The review threads its card last listed for a person (#1213).
         let mut held_sent: Vec<crate::protocol::HeldReview> = Vec::new();
-        let (plan_reviewers, _) = crate::pulls::reviewers_to_ask(ask);
+        let plan_reviewers: Vec<String> = crate::pulls::reviewers_to_ask(ask)
+            .0
+            .iter()
+            .map(|name| crate::pulls::reviewer_name(name).to_owned())
+            .collect();
         let mut retrying_reviews = false;
         // The last head a maintenance round here pushed, and what that round was: the wait
         // for its checks names it.

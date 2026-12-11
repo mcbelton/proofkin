@@ -175,8 +175,8 @@ pub struct PullRequestAsk {
     /// lists those that check out (see [`SignOff::checks_out`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signoffs: Vec<SignOff>,
-    /// The GitHub accounts asked to review it when it is opened (see
-    /// [`crate::plan::Step::reviewers`]).
+    /// The GitHub accounts, and Azure DevOps users (see [`azure_reviewer`]), asked to review it
+    /// when it is opened (see [`crate::plan::Step::reviewers`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers: Vec<String>,
     /// Whether to leave the branch as it is when GitHub reports a conflict.
@@ -326,6 +326,12 @@ pub struct Review {
     pub login: String,
     /// Why its review wasn't requested (none: it was).
     pub not_asked: Option<String>,
+    /// It was asked as a required reviewer (an Azure DevOps user named so, see
+    /// [`azure_reviewer`]).
+    pub required: bool,
+    /// Why a reviewer asked as a required one was asked as an optional one only (Azure DevOps
+    /// added them, but didn't make them required).
+    pub not_required: Option<String>,
 }
 
 impl Review {
@@ -333,6 +339,24 @@ impl Review {
         Self {
             login: login.to_owned(),
             not_asked: None,
+            required: false,
+            not_required: None,
+        }
+    }
+
+    /// Asked as a required reviewer.
+    pub fn asked_required(login: &str) -> Self {
+        Self {
+            required: true,
+            ..Self::asked(login)
+        }
+    }
+
+    /// Asked as a required reviewer, but asked as an optional one only, for `why`.
+    pub fn asked_optional_only(login: &str, why: impl Into<String>) -> Self {
+        Self {
+            not_required: Some(why.into()),
+            ..Self::asked(login)
         }
     }
 
@@ -340,21 +364,62 @@ impl Review {
         Self {
             login: login.to_owned(),
             not_asked: Some(why.into()),
+            required: false,
+            not_required: None,
         }
     }
 }
 
-/// The reviewers of `ask` that can be asked (GitHub logins, each once, at most
-/// [`crate::plan::MAX_REVIEWERS`]), and the others with why they aren't.
+/// What follows an Azure DevOps user a step names in `reviewers=` to make them a required
+/// reviewer of its pull request on Azure Repos (`reviewers=ada@example.com!`); without it, they
+/// are an optional one.
+pub const REQUIRED_REVIEWER: char = '!';
+
+/// The Azure DevOps user reviewer `name` is (by email, see [`crate::azure_repos::user_ok`]),
+/// and whether it makes them required ([`REQUIRED_REVIEWER`]); none for any other name.
+pub fn azure_reviewer(name: &str) -> Option<(&str, bool)> {
+    let (user, required) = match name.strip_suffix(REQUIRED_REVIEWER) {
+        Some(user) => (user, true),
+        None => (name, false),
+    };
+    crate::azure_repos::user_ok(user).then_some((user, required))
+}
+
+/// Reviewer `name` without what makes an Azure DevOps user required: who they are.
+pub fn reviewer_name(name: &str) -> &str {
+    azure_reviewer(name).map_or(name, |(user, _)| user)
+}
+
+/// Adds reviewer `name` to `list` unless it names them already (case aside); an Azure DevOps
+/// user named again as required becomes required.
+pub fn add_reviewer(list: &mut Vec<String>, name: &str) {
+    let who = reviewer_name(name);
+    match list
+        .iter_mut()
+        .find(|have| reviewer_name(have).eq_ignore_ascii_case(who))
+    {
+        Some(have) if who != name => name.clone_into(have),
+        Some(_) => {}
+        None => list.push(name.to_owned()),
+    }
+}
+
+/// The reviewers of `ask` that can be asked (GitHub logins and Azure DevOps users, each once,
+/// at most [`crate::plan::MAX_REVIEWERS`]), and the others with why they aren't.
 pub fn reviewers_to_ask(ask: &PullRequestAsk) -> (Vec<String>, Vec<Review>) {
     let (mut ok, mut not): (Vec<String>, Vec<Review>) = (Vec::new(), Vec::new());
     for login in &ask.reviewers {
-        if ok.iter().any(|l| l.eq_ignore_ascii_case(login)) {
-            continue;
-        }
+        let named = ok
+            .iter()
+            .any(|l| reviewer_name(l).eq_ignore_ascii_case(reviewer_name(login)));
         let clean: String = login.chars().filter(|c| !c.is_control()).take(40).collect();
-        if !crate::github::login_ok(login) {
-            not.push(Review::not_asked(&clean, "not a GitHub login"));
+        if named {
+            add_reviewer(&mut ok, login);
+        } else if !crate::github::login_ok(login) && azure_reviewer(login).is_none() {
+            not.push(Review::not_asked(
+                &clean,
+                "not a GitHub login or an Azure DevOps user",
+            ));
         } else if ok.len() == crate::plan::MAX_REVIEWERS {
             not.push(Review::not_asked(
                 &clean,
@@ -370,10 +435,14 @@ pub fn reviewers_to_ask(ask: &PullRequestAsk) -> (Vec<String>, Vec<Review>) {
 /// What a pull request step's output says about its reviewers: who was asked to review,
 /// and who wasn't and why. Logins go without `@`, so quoting it mentions no one.
 pub fn reviews_text(reviews: &[Review]) -> String {
-    let asked: Vec<&str> = reviews
+    let asked: Vec<String> = reviews
         .iter()
         .filter(|r| r.not_asked.is_none())
-        .map(|r| r.login.as_str())
+        .map(|r| match (&r.not_required, r.required) {
+            (Some(why), _) => format!("{} (optional only, not made required: {why})", r.login),
+            (None, true) => format!("{} (required)", r.login),
+            (None, false) => r.login.clone(),
+        })
         .collect();
     let not: Vec<String> = reviews
         .iter()
@@ -1441,10 +1510,10 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't set commit statuses")
     }
 
-    /// Asks GitHub accounts `logins` to review pull request `number` of folder `share`'s
-    /// repository (one it just opened), one at a time, since GitHub refuses the whole
-    /// request for one it can't ask. Its own account, the pull request's author, isn't
-    /// asked.
+    /// Asks reviewers `logins` (GitHub accounts, or on Azure Repos also Azure DevOps users, see
+    /// [`azure_reviewer`]) to review pull request `number` of folder `share`'s repository (one
+    /// it just opened), one at a time, since GitHub refuses the whole request for one it can't
+    /// ask. Its own account, the pull request's author, isn't asked.
     async fn request_reviews(&self, share: &str, number: u64, logins: &[String]) -> Vec<Review>;
 
     /// Adds `labels` to pull request `number` of folder `share`'s repository (one it just
@@ -2264,14 +2333,20 @@ impl PullRequests for ProfilePulls {
                 Ok(None) => return Vec::new(),
                 Err(e) => {
                     let why = format!("{e:#}");
-                    return logins.iter().map(|l| Review::not_asked(l, &why)).collect();
+                    return logins
+                        .iter()
+                        .map(|l| Review::not_asked(reviewer_name(l), &why))
+                        .collect();
                 }
             };
             let mut reviews = Vec::new();
             for login in logins {
-                reviews.push(match azure.request_reviewer(number, login).await {
-                    Ok(()) => Review::asked(login),
-                    Err(e) => Review::not_asked(login, format!("{e:#}")),
+                let (who, required) = azure_reviewer(login).unwrap_or((login, false));
+                reviews.push(match azure.request_reviewer(number, who, required).await {
+                    Ok(None) if required => Review::asked_required(who),
+                    Ok(None) => Review::asked(who),
+                    Ok(Some(why)) => Review::asked_optional_only(who, why),
+                    Err(e) => Review::not_asked(who, format!("{e:#}")),
                 });
             }
             return reviews;
@@ -2280,12 +2355,20 @@ impl PullRequests for ProfilePulls {
             Ok(linked) => linked,
             Err(e) => {
                 let why = format!("{e:#}");
-                return logins.iter().map(|l| Review::not_asked(l, &why)).collect();
+                return logins
+                    .iter()
+                    .map(|l| Review::not_asked(reviewer_name(l), &why))
+                    .collect();
             }
         };
         let mut reviews = Vec::new();
         for login in logins {
-            reviews.push(if login.eq_ignore_ascii_case(&creds.user) {
+            reviews.push(if let Some((user, _)) = azure_reviewer(login) {
+                Review::not_asked(
+                    user,
+                    "an Azure DevOps user, and the pull request is on GitHub",
+                )
+            } else if login.eq_ignore_ascii_case(&creds.user) {
                 Review::not_asked(login, "the pull request's author")
             } else {
                 match creds.request_reviewer(&repo, number, login).await {
@@ -2297,11 +2380,11 @@ impl PullRequests for ProfilePulls {
         reviews
     }
 
-    /// On GitHub, through its issues API, which answers with the pull request's labels; Azure
-    /// Repos' pull requests aren't labeled.
+    /// On GitHub, through its issues API, which answers with the pull request's labels; on
+    /// Azure Repos, as the pull request's tags (see [`AzureRepos::add_labels`]).
     async fn add_labels(&self, share: &str, number: u64, labels: &[String]) -> Result<()> {
-        if self.on_azure(share) {
-            bail!("Proofkin adds labels only to pull requests on GitHub");
+        if let Some(azure) = self.azure(share).await? {
+            return azure.add_labels(number, labels).await;
         }
         let (repo, creds) = self.linked(share)?;
         let endpoint = format!("repos/{}/issues/{number}/labels", repo.slug);
@@ -2644,8 +2727,8 @@ mod tests {
         assert_eq!(
             not,
             [
-                Review::not_asked("bad login", "not a GitHub login"),
-                Review::not_asked("-x", "not a GitHub login")
+                Review::not_asked("bad login", "not a GitHub login or an Azure DevOps user"),
+                Review::not_asked("-x", "not a GitHub login or an Azure DevOps user")
             ]
         );
         let many = PullRequestAsk {
@@ -2666,6 +2749,50 @@ mod tests {
             " Asked to review: carol, dave. Not asked to review: erin (not a collaborator of acme/app); boss (the pull request's author)."
         );
         assert_eq!(reviews_text(&[]), "");
+    }
+
+    /// Issue #1894: a pull request step asks Azure DevOps users, by email, beside GitHub
+    /// logins: each once, case aside, required when it is named so once (`!` after the email),
+    /// and its output says which are required. Only an email takes the `!`.
+    #[test]
+    fn azure_devops_users_are_asked_once_each_and_required_when_named_so() {
+        let ask: PullRequestAsk = serde_json::from_value(json!({
+            "branch": "p2p/boss/1", "commit": "c", "title": "t",
+            "reviewers": [
+                "ada@example.com", "octocat", "bo@example.com", "BO@example.com!",
+                "Ada@example.com", "octocat!", "ada@localhost",
+            ],
+        }))
+        .unwrap();
+        let (ok, not) = reviewers_to_ask(&ask);
+        assert_eq!(ok, ["ada@example.com", "octocat", "BO@example.com!"]);
+        let why = "not a GitHub login or an Azure DevOps user";
+        assert_eq!(
+            not,
+            [
+                Review::not_asked("octocat!", why),
+                Review::not_asked("ada@localhost", why)
+            ]
+        );
+        assert_eq!(
+            azure_reviewer("BO@example.com!"),
+            Some(("BO@example.com", true))
+        );
+        assert_eq!(
+            azure_reviewer("ada@example.com"),
+            Some(("ada@example.com", false))
+        );
+        assert_eq!(azure_reviewer("octocat"), None);
+        assert_eq!(reviewer_name("BO@example.com!"), "BO@example.com");
+        assert_eq!(
+            reviews_text(&[
+                Review::asked("ada@example.com"),
+                Review::asked_required("bo@example.com"),
+                Review::asked_optional_only("guest@partner.example", "not listed"),
+            ]),
+            " Asked to review: ada@example.com, bo@example.com (required), \
+             guest@partner.example (optional only, not made required: not listed)."
+        );
     }
 
     /// Issue #1646: a pull request step adds each label it is asked for once, case aside (as

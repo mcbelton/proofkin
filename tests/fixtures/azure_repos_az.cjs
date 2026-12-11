@@ -22,6 +22,12 @@
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
 //
+// The Azure DevOps users az can find by email are `users` (each an email, or `{ email,
+// uniqueName }` for one whose uniqueName isn't their email): `az repos pr reviewer add` adds them
+// to a pull request's `reviewers`, optional, adding a line to reviewers.jsonl, and a REST PUT of
+// one of them makes them required. A pull request's tags are its `labels`, added one at a time
+// through the (preview) pull request labels REST API.
+//
 // Azure Boards (#1891) is `boards`: project acme/app's work items (`items`, each with its `id`,
 // `type`, `title`, `description`, `state`, `parent` and `comments`, and optionally its
 // `acceptanceCriteria` and the `project` it is in, when it isn't app), its process (`process`:
@@ -443,7 +449,9 @@ function invokeWit(route) {
 function invoke() {
   inOrganization();
   if (flag("area") === "wit") return invokeWit(routeParameters());
-  if (flag("api-version") !== "7.1") fail("unexpected API version");
+  // Pull request labels (tags) are still a preview API.
+  const version = flag("resource") === "pullRequestLabels" ? "7.1-preview.1" : "7.1";
+  if (flag("api-version") !== version) fail("unexpected API version");
   if (flag("area") === "build") return invokeBuild(routeParameters());
   if (flag("area") !== "git") fail("unexpected API area");
   const route = routeParameters();
@@ -489,6 +497,26 @@ function invoke() {
     found.comments.push(comment);
     save();
     return comment;
+  }
+  if (resource === "pullRequestLabels" && method === "POST") {
+    // A tag the pull request has already is answered as it is, as Azure DevOps does; one in
+    // `refusedTags` is refused.
+    if ((state.refusedTags || []).includes(body.name)) fail(`VS403671: The tag ${body.name} is not allowed.`);
+    pr.labels = pr.labels || [];
+    let tag = pr.labels.find((l) => l.name.toLowerCase() === String(body.name).toLowerCase());
+    if (!tag) {
+      tag = { id: `tag-${body.name}`, name: body.name, active: true };
+      pr.labels.push(tag);
+      save();
+    }
+    return tag;
+  }
+  if (resource === "pullRequestReviewers" && method === "PUT") {
+    const reviewer = (pr.reviewers || []).find((r) => r.id === route.reviewerId);
+    if (!reviewer) fail("TF401179: The reviewer was not found on the pull request.");
+    if (body.isRequired !== undefined) reviewer.isRequired = body.isRequired;
+    save();
+    return reviewer;
   }
   if (resource === "pullRequests" && method === "PATCH") {
     if (body.status !== "completed") fail("unexpected pull request update");
@@ -622,6 +650,30 @@ if (command.startsWith("account show")) {
   }
   save();
   console.log(JSON.stringify(pr.workItemRefs.map((ref) => shown(workItem(ref.id)))));
+} else if (command === "repos pr reviewer add") {
+  // Adds the users `--reviewers` names, by email, as optional reviewers (az adds no required
+  // one); az answers the pull request's reviewers. One `users` doesn't have isn't found.
+  inOrganization();
+  const pr = pullRequest(flag("id"));
+  pr.reviewers = pr.reviewers || [];
+  // A user is their email, or, like a guest whose uniqueName isn't their email, `{ email,
+  // uniqueName }`.
+  const users = (state.users || []).map((u) => (typeof u === "string" ? { email: u, uniqueName: u } : u));
+  for (const name of String(flag("reviewers") || "").split(/\s+/).filter(Boolean)) {
+    const user = users.find((u) => u.email.toLowerCase() === name.toLowerCase());
+    if (!user) fail(`Could not resolve identity: ${name}`);
+    if (pr.reviewers.some((r) => r.uniqueName === user.uniqueName)) continue;
+    pr.reviewers.push({
+      id: `id-${user.uniqueName}`,
+      uniqueName: user.uniqueName,
+      displayName: user.email,
+      vote: 0,
+      isRequired: false,
+    });
+  }
+  save();
+  record("reviewers.jsonl", { id: pr.pullRequestId, reviewers: flag("reviewers") });
+  console.log(JSON.stringify(pr.reviewers));
 } else if (command === "repos pr policy queue") {
   // Queues a policy's evaluation again: a build validation gets a new build, running; with
   // `queuedBuildAfter`, it reads queued, without a build, for that many listings first.

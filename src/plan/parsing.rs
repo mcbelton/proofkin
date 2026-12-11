@@ -847,7 +847,9 @@ step it waits for. The peer that holds the clone opens it (the folder must take 
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
 the member that commits the branch opens it. \
 `reviewers=` (or `reviewer=`; at most 10, or `none`): who is asked to \
-review it (default: those who signed off before it). Peers that review the repository's pull \
+review it (default: those who signed off before it). On Azure Repos it also takes Azure DevOps \
+users by email, asked as optional reviewers, or as required ones with a `!` after the email \
+(`reviewers=ada@example.com,bo@example.com!`). Peers that review the repository's pull \
 requests for you review it with their own GitHub account: those `reviewers=` names (a \
 `#squad` names its members), else one, a code owner of the changed paths if any, never the \
 one whose work it is while another can. `approvers=` says who is asked for the approvals \
@@ -856,7 +858,7 @@ on their owners' conditions, then those that ask their owners, then people; `ask
 that ask their owners, then people; `people` only people; `none` no one. \
 `labels=windows,ci` (at most 10): labels the step adds to the pull request when it opens it, \
 with those the plan conventions of its folder's repository give (`pr_labels:`), so that a \
-workflow that runs on a label runs before the merge. `comments=off` leaves \
+workflow that runs on a label runs before the merge; on Azure Repos they are its tags. `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
@@ -1628,20 +1630,43 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     Ok(step)
 }
 
-/// Checks the reviewers a step names (see [`Step::reviewers`]): GitHub logins, peer names,
-/// `#squad`s (whose members that review pull requests are asked to, #1127) or `me`, at most
-/// [`MAX_REVIEWERS`], or `none` alone, which leaves `list` empty.
+/// Checks the reviewers a step names (see [`Step::reviewers`]): GitHub logins, Azure DevOps
+/// users by email (required ones with [`crate::pulls::REQUIRED_REVIEWER`] after them), peer
+/// names, `#squad`s (whose members that review pull requests are asked to, #1127) or `me`, at
+/// most [`MAX_REVIEWERS`] (each once), or `none` alone, which leaves `list` empty.
 fn check_reviewers(list: &mut Vec<String>) -> Result<()> {
     if list.is_empty() {
-        bail!("reviewers= needs GitHub logins, peer names, #squads, me or none");
+        bail!(
+            "reviewers= needs GitHub logins, Azure DevOps users by email, peer names, #squads, me or none"
+        );
     }
-    if let Some(bad) = list.iter().find(|r| {
+    let known = |r: &str| {
         let squad = r
             .strip_prefix('#')
             .is_some_and(|name| SquadStore::check_name(name).is_ok() || name == ANY_SQUAD);
-        !squad && validate_name(r).is_err() && !crate::github::login_ok(r)
-    }) {
-        bail!("reviewers= needs GitHub logins, peer names, me or none, got {bad:?}");
+        squad || validate_name(r).is_ok() || crate::github::login_ok(r)
+    };
+    if let Some(bad) = list
+        .iter()
+        .find(|r| !known(r) && crate::pulls::azure_reviewer(r).is_none())
+    {
+        if bad
+            .strip_suffix(crate::pulls::REQUIRED_REVIEWER)
+            .is_some_and(known)
+        {
+            bail!(
+                "reviewers= makes only Azure DevOps users required, by email with a '{}' after it (ada@example.com{}), got {bad:?}",
+                crate::pulls::REQUIRED_REVIEWER,
+                crate::pulls::REQUIRED_REVIEWER
+            );
+        }
+        bail!(
+            "reviewers= needs GitHub logins, Azure DevOps users by email, peer names, me or none, got {bad:?}"
+        );
+    }
+    let named = std::mem::take(list);
+    for name in &named {
+        crate::pulls::add_reviewer(list, name);
     }
     if list.iter().any(|r| r.eq_ignore_ascii_case("none")) {
         if list.len() > 1 {

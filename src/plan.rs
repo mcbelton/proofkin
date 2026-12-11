@@ -400,7 +400,9 @@ pub struct Step {
     pub availability: Option<AvailabilityStep>,
     /// Who a pull request step asks to review (`reviewers=me,carol,octocat`): `me` is this
     /// profile's GitHub account, an allowlisted peer is the account the allowlist has for
-    /// it, any other name is a GitHub login; a `#squad` asks its members that review pull
+    /// it, an email is an Azure DevOps user, asked on Azure Repos as an optional reviewer, or a
+    /// required one with [`crate::pulls::REQUIRED_REVIEWER`] after it (`ada@example.com!`), any
+    /// other name is a GitHub login; a `#squad` asks its members that review pull
     /// requests (#1127). Empty (`reviewers=none`): no one. None: those
     /// who signed off before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

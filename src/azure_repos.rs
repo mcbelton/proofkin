@@ -55,6 +55,10 @@ use crate::repo_account::{AzureRepo, Cli, OsCredentialStore, RepoAccount, RepoAc
 /// The Azure DevOps REST API version of the calls through `az devops invoke`.
 const API_VERSION: &str = "7.1";
 
+/// The version of Azure DevOps' pull request labels API (a pull request's tags), still in
+/// preview.
+const LABELS_API_VERSION: &str = "7.1-preview.1";
+
 /// The most of a pull request's description Azure DevOps keeps.
 const MAX_DESCRIPTION: usize = 4000;
 
@@ -238,6 +242,20 @@ impl AzureRepos {
         method: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        self.devops_invoke_at(API_VERSION, area, resource, route, method, body)
+            .await
+    }
+
+    /// [`Self::devops_invoke`], at API version `version`.
+    async fn devops_invoke_at(
+        &self,
+        version: &str,
+        area: &str,
+        resource: &str,
+        route: &[(&str, String)],
+        method: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let files = AzFiles::new()?;
         let mut args: Vec<String> = [
             "devops",
@@ -247,7 +265,7 @@ impl AzureRepos {
             "--resource",
             resource,
             "--api-version",
-            API_VERSION,
+            version,
             "--http-method",
             method,
             "--output",
@@ -634,22 +652,120 @@ impl AzureRepos {
         Ok(())
     }
 
-    pub async fn request_reviewer(&self, number: u64, login: &str) -> Result<()> {
+    /// Adds `login` (an Azure DevOps user, as az names them: by email, see [`user_ok`]) to pull
+    /// request `number`'s reviewers, an optional one (`az repos pr reviewer add`), then, when
+    /// `required`, makes them a required one through the REST API: az adds only optional
+    /// reviewers. Once az added them, they review it: why they couldn't be made required (none:
+    /// they are, or weren't to be) is the answer, not an error.
+    pub async fn request_reviewer(
+        &self,
+        number: u64,
+        login: &str,
+        required: bool,
+    ) -> Result<Option<String>> {
         let id = format!("--id={number}");
         let reviewer = format!("--reviewers={login}");
-        self.az(&[
-            "repos",
-            "pr",
-            "reviewer",
-            "add",
-            &id,
-            &reviewer,
-            &self.organization(),
-            "--output",
-            "json",
-        ])
-        .await
-        .map(drop)
+        let reviewers = self
+            .az(&[
+                "repos",
+                "pr",
+                "reviewer",
+                "add",
+                &id,
+                &reviewer,
+                &self.organization(),
+                "--output",
+                "json",
+            ])
+            .await?;
+        if !required {
+            return Ok(None);
+        }
+        Ok(self
+            .make_required(number, login, &reviewers)
+            .await
+            .err()
+            .map(|e| format!("{e:#}")))
+    }
+
+    /// Makes `login`, one of pull request `number`'s `reviewers` as az listed them, a required
+    /// reviewer. az names a reviewer by their `uniqueName`, which for most users is their email,
+    /// but not for every guest.
+    async fn make_required(&self, number: u64, login: &str, reviewers: &Value) -> Result<()> {
+        let added = reviewers
+            .as_array()
+            .and_then(|all| {
+                all.iter().find(|r| {
+                    r["uniqueName"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(login))
+                })
+            })
+            .with_context(|| {
+                format!("Azure DevOps didn't list {login} among the pull request's reviewers")
+            })?;
+        let reviewer_id = added["id"]
+            .as_str()
+            .with_context(|| format!("Azure DevOps gave {login} no ID"))?;
+        let made = self
+            .invoke(
+                "pullRequestReviewers",
+                &[
+                    ("pullRequestId", number.to_string()),
+                    ("reviewerId", reviewer_id.to_owned()),
+                ],
+                "PUT",
+                Some(&json!({ "id": reviewer_id, "isRequired": true })),
+            )
+            .await?;
+        if made["isRequired"].as_bool() != Some(true) {
+            bail!("Azure DevOps didn't confirm that {login} is a required reviewer");
+        }
+        Ok(())
+    }
+
+    /// Tags pull request `number` with `labels` (Azure DevOps' pull request tags), one at a
+    /// time: Azure DevOps answers each with the tag it added. One that fails stops the rest,
+    /// and its error names those that went on before it.
+    pub async fn add_labels(&self, number: u64, labels: &[String]) -> Result<()> {
+        let route = [
+            ("repositoryId", self.azure.repository.clone()),
+            ("pullRequestId", number.to_string()),
+        ];
+        let mut added: Vec<&str> = Vec::new();
+        for label in labels {
+            let tagged = self
+                .devops_invoke_at(
+                    LABELS_API_VERSION,
+                    "git",
+                    "pullRequestLabels",
+                    &route,
+                    "POST",
+                    Some(&json!({ "name": label })),
+                )
+                .await
+                .and_then(|tag| {
+                    if tag["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(label))
+                    {
+                        Ok(())
+                    } else {
+                        bail!("Azure DevOps didn't confirm that it added the tag {label}")
+                    }
+                });
+            if let Err(e) = tagged {
+                if added.is_empty() {
+                    return Err(e);
+                }
+                return Err(e.context(format!(
+                    "tagged it with {} only, not with {label}",
+                    added.join(", ")
+                )));
+            }
+            added.push(label);
+        }
+        Ok(())
     }
 
     /// Links pull request `number` to Azure Boards work item `item` of a run tracked there
@@ -905,7 +1021,7 @@ impl MergeHost for AzureRepos {
     /// when its base branch moved on from the commit its builds merged it with, or from the
     /// one those checks ran on. A build still in progress is waited for: re-running a check
     /// stuck in progress past its limit (#1623) is GitHub Actions', so `_stuck` isn't read, nor
-    /// is `_labeled`: Azure Repos' pull requests aren't labeled (#1646).
+    /// is `_labeled`: an Azure Repos pull request's tags start no GitHub Actions workflow (#1646).
     async fn check_ready(
         &self,
         _host: &str,
@@ -1273,6 +1389,32 @@ fn plain(text: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     crate::runs::one_line(&text)
+}
+
+/// Whether `name` can be an Azure DevOps user's sign-in name, as a step names them in
+/// `reviewers=` and az takes them: an email address, of letters, digits and `.`, `_`, `+` or
+/// `-` before its `@`, and a domain of at least two parts after it; at most 254 characters.
+pub fn user_ok(name: &str) -> bool {
+    let Some((local, domain)) = name.split_once('@') else {
+        return false;
+    };
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 63
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+    };
+    name.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        && !local.starts_with(['.', '-'])
+        && !local.ends_with('.')
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(part_ok)
 }
 
 /// Files az reads what Proofkin writes from, in a folder of their own that goes when dropped.
@@ -2038,6 +2180,127 @@ mod tests {
         let replied: Vec<&str> = after.replied.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(replied, ["7:3"]);
         assert!(azure.has_open_thread(7).await.unwrap());
+    }
+
+    /// Issue #1894: on Azure Repos, a reviewer a step names by email is added to its pull
+    /// request as an optional reviewer with `az repos pr reviewer add`, and a required one is
+    /// then made required through the REST API, as az can't; a user Azure DevOps can't find
+    /// isn't added, and says why. A guest whose uniqueName isn't their email is added, but can't
+    /// be made required: they review it as an optional reviewer, and the answer says why. Its
+    /// labels become the pull request's tags, each confirmed; one Azure DevOps refuses stops the
+    /// rest, and its error names the tags that went on before it.
+    #[tokio::test]
+    async fn azure_devops_users_become_optional_or_required_reviewers_and_labels_become_tags() {
+        const GUEST: &str = "guest_partner.example#EXT#@acme.onmicrosoft.com";
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "users": [
+                REVIEWER,
+                "lead@example.com",
+                { "email": "guest@partner.example", "uniqueName": GUEST },
+            ],
+            "refusedTags": ["blocked"],
+            "prs": [active_pull_request(&"a".repeat(40))],
+        }));
+        let azure = fake.repos();
+        assert_eq!(
+            azure.request_reviewer(7, REVIEWER, false).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            azure
+                .request_reviewer(7, "LEAD@example.com", true)
+                .await
+                .unwrap(),
+            None
+        );
+        let error = azure
+            .request_reviewer(7, "nobody@example.com", true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Could not resolve identity: nobody@example.com"),
+            "{error:#}"
+        );
+        let why = azure
+            .request_reviewer(7, "guest@partner.example", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "Azure DevOps didn't list guest@partner.example among the pull request's reviewers"
+            )
+        );
+        let state = fake.state();
+        let reviewers: Vec<(String, bool)> = state["prs"][0]["reviewers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["uniqueName"].as_str().unwrap().to_owned(),
+                    r["isRequired"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reviewers,
+            [
+                (REVIEWER.to_owned(), false),
+                ("lead@example.com".to_owned(), true),
+                (GUEST.to_owned(), false),
+            ]
+        );
+        let put: Vec<Value> = fake
+            .lines("invoked.jsonl")
+            .into_iter()
+            .filter(|call| call["resource"] == "pullRequestReviewers")
+            .collect();
+        assert_eq!(put.len(), 1, "{put:?}");
+        assert_eq!(put[0]["method"], "PUT");
+        assert_eq!(put[0]["route"]["reviewerId"], "id-lead@example.com");
+
+        azure
+            .add_labels(7, &["windows".into(), "ci".into()])
+            .await
+            .unwrap();
+        let tags: Vec<String> = fake.state()["prs"][0]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tag| tag["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(tags, ["windows", "ci"]);
+        let tagged: Vec<Value> = fake
+            .lines("invoked.jsonl")
+            .into_iter()
+            .filter(|call| call["resource"] == "pullRequestLabels")
+            .map(|call| call["body"].clone())
+            .collect();
+        assert_eq!(
+            tagged,
+            [json!({ "name": "windows" }), json!({ "name": "ci" })]
+        );
+
+        // A tag Azure DevOps refuses stops the rest, and the error names those that went on.
+        let error = azure
+            .add_labels(7, &["deploy".into(), "blocked".into(), "never".into()])
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("tagged it with deploy only, not with blocked")
+                && error.contains("The tag blocked is not allowed"),
+            "{error}"
+        );
+        let tags: Vec<String> = fake.state()["prs"][0]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tag| tag["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(tags, ["windows", "ci", "deploy"]);
     }
 
     /// A blocking build validation's evaluation, with its policy evaluation's ID and its
