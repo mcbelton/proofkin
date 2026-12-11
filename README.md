@@ -9608,14 +9608,16 @@ allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
 and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
 the check adds content through its API: a running plan whose hyphenated steps each have an
-issue on the board, a one-row plan, a lead session, and three
+issue on the board, a one-row plan, a lead session, three
 [chat conversations](#chat-conversations): a question to a stand-in peer whose answer is still
-coming, a private chat, and an archived private chat.
+coming, a private chat, and an archived private chat; and the
+[stand-in](docs/stand-in.md)'s topic (its knowledge added before the agent starts), two mention
+names and three places it listens in.
 
 It opens these screens and dialogs:
 
 - the conversation, the kept conversations (the one whose answer is coming open, and the
-  archived one), the Peers pane and Lead;
+  archived one), the Peers pane, and Lead with its **About** folded and open;
 - an Ask an agent conversation's [next steps in Microsoft 365](docs/work-iq.md): a card in
   each state (a draft, one edited after its sign-off, one being made, done, refused, failed,
   one that can't be made, of unknown outcome, and one with a recipient flagged), and a draft
@@ -9623,7 +9625,10 @@ It opens these screens and dialogs:
   page gets that conversation from routes of the check's own
   ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
 - Tasks, the running plan's graph and table, and the one-row plan's graph;
-- Board items, every Settings section and the Stand-in dialog;
+- Board items, every Settings section, and each tab of the Stand-in dialog: Where it listens
+  with its Add a chat, team or channel section open, and Try it with a question's result, which
+  a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
+  agent has no model to judge one;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
   started, and its Set up more with each capability's guided steps.
 
@@ -9643,7 +9648,9 @@ A screen can add assertions of its own (`measure` in `e2e/ux/screens.mjs`). The 
 checks that each machine's numbers and each chart's range in words read whole: in a column
 at least 160 px wide (or on one line), never a word or two a line beside the chart
 (`e2e/ux/readings.mjs`). Lead checks that New session shares its top or baseline with
-any field on its line, or whose label is: it lines up with a field, never with its label
+any field on its line, or whose label is: it lines up with a field, never with its label; with
+its **About** open, that About's summary is above its four sections, two side by side where
+About is 520 px wide or more and one under another where it is under 480 px
 (`e2e/ux/develop.mjs`). Documents checks that **Branch or pull request** sits in the
 Repository field's row, its input sharing a top or a baseline with each control there, and,
 in the reader's frame, that each word of a table's header (the README's **Provider**) is on
@@ -9655,7 +9662,10 @@ no taller than its row (`e2e/ux/plan-graph.mjs`). The plan table checks that eac
 is on one line wherever the table names it (Step, Depends on, a status), and that each row's
 Links cell, its button and its links stay inside the row, on one line
 (`e2e/ux/plan-table.mjs`), once a row shows its links: a step's issue comes from the board as
-the plan runs, and the check waits for a row's link before it measures.
+the plan runs, and the check waits for a row's link before it measures. Each tab of the
+Stand-in dialog checks that its form's Save changes stays in view as the tab scrolls, that each
+listed place's mode, when it answers and Remove sit beside its name, and that Try it's question
+and result are side by side (`e2e/ux/standin.mjs`).
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
 in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
@@ -10369,7 +10379,9 @@ The pane above the text box has:
     opens them again: **Changes**, **Wakes on** (see [Keeping watch](#keeping-watch)), and
     the lead the session keeps (**New session** starts one with another lead). **Done**
     folds them.
-  - The help text, what a lead does and what each setting means, is under **About**.
+  - **About** holds the help: a short summary, then a section each, in short bullets, on what
+    a lead does, where it runs, its changes and its follow-through (with keeping watch), on
+    the [section pattern](docs/ux-guidelines.md#sections).
 - **Project**, once the profile has a
   [project of several repositories](#projects-an-app-of-several-repositories): the lead
   learns its repositories in the order their changes land, with the folders linked to each,

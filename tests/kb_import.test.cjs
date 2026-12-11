@@ -71,6 +71,8 @@ const results = $("#kb-import-results");
 const submit = $("#kb-import-submit");
 const lines = () => $("#kb-list").querySelectorAll("button");
 const line = (name) => lines().find((b) => b.querySelector(".task-title")?.textContent === name);
+/// What a line's button says beyond what it shows, which names it: its description.
+const about = (button) => $(`#${button.getAttribute("aria-describedby")}`).textContent;
 
 async function raw(method, p) {
   const res = await fetch(base + p, { method, headers: { Authorization: `Bearer ${token}` } });
@@ -154,8 +156,10 @@ async function run() {
   assert.equal(badge.textContent, "cut");
   assert.ok(badge.getAttribute("title").startsWith("Cut at import to stay within the size kept"));
   assert.equal(badge.previousElementSibling.textContent, `${topic.chars} chars`, "next to the size");
-  const label = shown.getAttribute("aria-label");
-  assert.ok(label.startsWith("Open knowledge topic cut-one (") && label.endsWith(", cut to fit the size kept"), label);
+  // Its button is named by what it shows, "cut" with it; its description says what that means.
+  assert.equal(shown.getAttribute("aria-label"), null);
+  const described = about(shown);
+  assert.ok(described.startsWith("Open knowledge topic (") && described.endsWith(", cut to fit the size kept"), described);
   await fire(dialog, "keydown", { key: "Escape" });
   assert.ok(!dialog.open, "Escape closes it");
   assert.equal(document.activeElement, $("#kb-import-btn"));
@@ -171,7 +175,7 @@ async function run() {
   assert.ok(result.textContent.endsWith("Plan steps use it with context=whole."), result.textContent);
   assert.ok(!result.textContent.includes("Cut at"));
   assert.ok(!line("whole").querySelector(".badge.cut"), "a whole topic isn't marked");
-  assert.ok(!line("whole").getAttribute("aria-label").includes("cut"));
+  assert.ok(!about(line("whole")).includes("cut"));
   assert.ok(line("cut-one").querySelector(".badge.cut"), "the cut one still is");
   await fire($("#kb-import-cancel"), "click");
 

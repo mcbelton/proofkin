@@ -14,9 +14,12 @@
 // the thresholds that applied; Topics and Where it listens set those thresholds, and General
 // whether askers see the confidence label. Right and Wrong mark each answer in the digest and
 // the log (/api/standin/log/{id}/mark), which the topic's next scores count. An answer held as
-// a draft waits under Waiting for you, where Send, Edit… and Discard act on it (/api/standin/queue/{id}/send|edit|discard). It
-// also sets your name in Settings › This agent › Your name, through /api/profile/name. Uses
-// app.js helpers: $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel and
+// a draft waits under Waiting for you, where Send, Edit… and Discard act on it
+// (/api/standin/queue/{id}/send|edit|discard). Each tab is in sections (#1849,
+// docs/ux-guidelines.md), its short lists (never-answer subjects, mention names) as chips, and
+// each form's footer says when it has unsaved changes. It also sets your name in Settings ›
+// This agent › Your name, through /api/profile/name. Uses app.js helpers: $, el, api, toast,
+// stamp, confirmDialog, externalLink, providerLabel, wholeWords and
 // openKbImport.
 "use strict";
 
@@ -32,6 +35,10 @@ const standinState = {
   // and why questions get only take-a-message replies in each channel listed since the dialog
   // opened, by its team's and its own IDs (see standinReadersKey).
   listening: null, found: null, readers: {},
+  // Where it listens' mention names, as its chips show them until they are saved.
+  mentions: [],
+  // The topic form as it was filled (see standinTopicNow), to tell when it has changed.
+  topicFilled: null,
   // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
   // (null while it lists them), that request, and why it failed.
   choices: null, choosing: null, choicesError: null,
@@ -137,7 +144,7 @@ function standinSignals(confidence) {
   return el("ul", { class: "plain-list standin-signals", role: "list" }, ...confidence.signals.map((signal) =>
     el("li", {},
       el("span", { class: "standin-signal", text: `${STANDIN_SIGNALS[signal.signal] ?? signal.signal} ${signal.points} of ${signal.weight}: ` }),
-      signal.why)));
+      ...wholeWords(signal.why))));
 }
 
 /// The thresholds that applied to an answer (`applied`), each with where it comes from: "Post
@@ -188,6 +195,13 @@ async function loadStandin() {
 /// "a", "a and b", "a, b and c".
 function standinJoin(items) {
   return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+/// Sets `node`'s text to `text`, each word with a hyphen or a slash in it (a name, stand-in,
+/// take-a-message) whole on its line (wholeWords, #1395), as the dialog's sections wrap their
+/// hints in narrower columns (#1849).
+function standinWords(node, text) {
+  node.replaceChildren(...wholeWords(text));
 }
 
 /// Whether you count as away now, in words, and where that comes from.
@@ -313,6 +327,9 @@ async function openStandin(tab, opener) {
   renderStandinTopics();
   renderStandinNever();
   renderStandinRead();
+  // Adding a place is a section of its own, open while no place is listed.
+  $("#standin-find-section").open = !STANDIN_LISTED_KINDS.some((kind) => standinState.listening[kind].length);
+  standinShowUnsaved();
   selectStandinTab(tab);
   $("#standin-dialog").showModal();
   // Whether the model that answers for the stand-in takes images, as it is set now.
@@ -511,7 +528,7 @@ function standinFillGeneral() {
   standinCheck("standin-away", info.away.setting);
   const name = $("#standin-owner-name");
   ownerNameFill(name, $("#standin-owner-name-hint"), info.name, null, true);
-  $("#standin-owner-name-hint").textContent = `What its replies, its label and its digest call you. ${ownerNameHint(info.name)}`;
+  standinWords($("#standin-owner-name-hint"), `What its replies, its label and its digest call you. ${ownerNameHint(info.name)}`);
   const label = $("#standin-label");
   label.value = info.label.set ?? "";
   label.setAttribute("placeholder", info.label.default_text);
@@ -520,14 +537,14 @@ function standinFillGeneral() {
   const message = $("#standin-away-message");
   message.value = away.set ?? "";
   message.setAttribute("placeholder", away.default_line);
-  $("#standin-away-message-hint").textContent = STANDIN_AWAY_MESSAGE_HINT;
+  standinWords($("#standin-away-message-hint"), STANDIN_AWAY_MESSAGE_HINT);
   standinAwayMessageCount();
-  $("#standin-away-message-note").textContent = standinAwayMessageNote(away);
+  standinWords($("#standin-away-message-note"), standinAwayMessageNote(away));
   standinFillPickers(info.model.set ?? "", info.agent.set ?? "");
   const problem = $("#standin-model-problem");
-  problem.textContent = info.model.problem ?? "";
+  standinWords(problem, info.model.problem ?? "");
   problem.hidden = !info.model.problem;
-  $("#standin-agent-now").textContent = `Now: ${info.agent.shown}`;
+  standinWords($("#standin-agent-now"), `Now: ${info.agent.shown}`);
   $("#standin-retention").value = `${info.retention.days}d`;
   $("#standin-digest-daily").checked = info.digest.daily;
   $("#standin-confidence-label").checked = info.confidence.label;
@@ -587,7 +604,7 @@ function standinFillModel(value) {
   else if (provider && !listing.models.length) hint += ` ${provider} doesn't list its models.`;
   const uses = info.model.uses;
   if (uses) hint += ` It uses ${uses.model ?? `${providerLabel(uses.provider)}'s own default`} (${uses.provider}) now.`;
-  $("#standin-model-hint").textContent = hint;
+  standinWords($("#standin-model-hint"), hint);
 }
 
 /// The Stand-in agent picker: none, the factory's agents the stand-in can answer by, and the
@@ -601,7 +618,7 @@ function standinFillAgent(value) {
   if (standinState.choicesError) hint += ` Couldn't list the factory's stand-in agents: ${standinState.choicesError}.`;
   else if (!standinState.choices) hint += " Listing the factory's stand-in agents…";
   else if (!agents.length) hint += " Your factory has no released stand-in agent yet: draft one from the stand-in template, evaluate it and release it.";
-  $("#standin-agent-hint").textContent = hint;
+  standinWords($("#standin-agent-hint"), hint);
 }
 
 /// The label as replies will carry it, as the server makes it from what is typed.
@@ -609,18 +626,18 @@ function standinLabelPreview() {
   const typed = $("#standin-label").value.trim();
   const preview = $("#standin-label-preview");
   if (!typed) {
-    preview.textContent = `Replies start with: ${standinState.info.label.default_text}. This is the default.`;
+    standinWords(preview, `Replies start with: ${standinState.info.label.default_text}. This is the default.`);
   } else if (typed.endsWith("(AI)")) {
-    preview.textContent = `Replies start with: ${typed}.`;
+    standinWords(preview, `Replies start with: ${typed}.`);
   } else {
-    preview.textContent = `Replies start with: ${typed} (AI). "(AI)" is added so askers know it is an AI.`;
+    standinWords(preview, `Replies start with: ${typed} (AI). "(AI)" is added so askers know it is an AI.`);
   }
 }
 
-async function standinSaveGeneral() {
-  const form = $("#standin-general-form");
+/// The settings of the General tab that differ from the saved ones, as PUT /api/standin takes
+/// them.
+function standinGeneralChanges() {
   const info = standinState.info;
-  standinClearErrors(form);
   const body = {};
   const enabled = $("#standin-enabled").checked;
   if (enabled !== info.enabled) body.enabled = enabled;
@@ -642,6 +659,13 @@ async function standinSaveGeneral() {
   if (daily !== info.digest.daily) body.digest_daily = daily;
   const shown = $("#standin-confidence-label").checked;
   if (shown !== info.confidence.label) body.confidence_label = shown;
+  return body;
+}
+
+async function standinSaveGeneral() {
+  const form = $("#standin-general-form");
+  standinClearErrors(form);
+  const body = standinGeneralChanges();
   if (!Object.keys(body).length) {
     toast("Nothing to save: no setting changed");
     return;
@@ -654,6 +678,7 @@ async function standinSaveGeneral() {
   }
   renderStandin();
   standinFillGeneral();
+  standinShowUnsaved();
   toast("Stand-in settings saved");
 }
 
@@ -733,7 +758,47 @@ async function standinSaveRules() {
   }
   renderStandin();
   standinFillRules();
+  standinShowUnsaved();
   toast("Stand-in settings saved");
+}
+
+// ---------- chips and unsaved changes (#1849) ----------
+
+/// A chip of the list of short values it belongs to: `text`, then the button that removes it,
+/// named `remove` (like "Remove travel plans"), which calls `onRemove`.
+function standinChip(text, remove, onRemove) {
+  return el("li", { class: "form-chip" },
+    el("span", { class: "form-chip-text" }, ...wholeWords(text)),
+    el("button", {
+      "data-icon": "trash",
+      type: "button", class: "btn form-chip-remove", "aria-label": remove, title: remove,
+      onclick: onRemove,
+    }));
+}
+
+/// What the topic form says, to tell whether it changed since it was filled.
+function standinTopicNow() {
+  return JSON.stringify({ name: $("#standin-topic-name").value, ...standinTopicBody() });
+}
+
+/// Says in each form's footer, in words, when the form has changes it hasn't saved: General,
+/// Where it listens and Who and limits against the settings as saved, the topic form against
+/// the topic it was filled with.
+function standinShowUnsaved() {
+  if (!standinState.info) return;
+  const say = (id, changed, words) => {
+    $(id).textContent = changed ? words : "";
+  };
+  const tab = "Unsaved changes on this tab";
+  say("#standin-general-unsaved", Object.keys(standinGeneralChanges()).length > 0, tab);
+  say("#standin-rules-unsaved", Object.keys(standinRulesChanges()).length > 0, tab);
+  if (standinState.listening) {
+    say("#standin-listening-unsaved",
+      JSON.stringify(standinListeningBody()) !== JSON.stringify(standinListeningSaved()), tab);
+  }
+  if (standinState.topicFilled !== null) {
+    say("#standin-topic-unsaved", standinTopicNow() !== standinState.topicFilled, "Unsaved changes to this topic");
+  }
 }
 
 // ---------- never-answer subjects ----------
@@ -745,13 +810,8 @@ function renderStandinNever() {
     list.replaceChildren(el("li", { class: "empty", text: "None: it may answer any question on its topics." }));
     return;
   }
-  list.replaceChildren(...never.subjects.map((subject) => el("li", {},
-    el("span", { class: "standin-grow", text: subject }),
-    el("button", {
-      "data-icon": "trash",
-      type: "button", class: "btn small danger", "aria-label": `Remove ${subject}`,
-      onclick: () => standinRemoveNever(subject),
-    }, "Remove"))));
+  list.replaceChildren(...never.subjects.map((subject) =>
+    standinChip(subject, `Remove ${subject}`, () => standinRemoveNever(subject))));
 }
 
 async function standinAddNever() {
@@ -796,19 +856,24 @@ async function standinRemoveNever(subject) {
 
 // ---------- topics ----------
 
-/// What a topic answers from, in words.
-function standinUses(topic) {
-  const parts = [];
-  if (topic.knowledge.length) parts.push(`Knowledge: ${topic.knowledge.join(", ")}`);
-  if (topic.skills.length) parts.push(`Skills: ${topic.skills.join(", ")}`);
+/// A topic's knowledge, skills, tools and who knows it, as its card lists them, and its own
+/// thresholds and freshness, where it has them.
+function standinTopicFacts(topic) {
   const tools = Object.entries(topic.mcp ?? {}).map(([server, names]) => `${server} (${names.join(", ")})`);
-  if (tools.length) parts.push(`Tools: ${tools.join("; ")}`);
-  if (topic.expert) parts.push(`Who knows it: ${topic.expert}`);
-  if (topic.post_at != null || topic.draft_at != null) parts.push(`Thresholds: ${topic.confidence_shown}`);
-  if (topic.fresh_days != null) parts.push(`Fresh for ${topic.fresh_days} days`);
-  return parts.join(" · ");
+  const facts = [
+    ["Knowledge", topic.knowledge.join(", ")],
+    ["Skills", topic.skills.join(", ")],
+    ["Tools", tools.join("; ")],
+  ];
+  if (topic.expert) facts.push(["Who knows it", topic.expert]);
+  if (topic.post_at != null || topic.draft_at != null) facts.push(["Thresholds", topic.confidence_shown]);
+  if (topic.fresh_days != null) facts.push(["Fresh for", `${topic.fresh_days} days`]);
+  return el("dl", { class: "facts standin-topic-facts" },
+    ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value || "None"))]));
 }
 
+/// Each topic as a card: its name and mode, what it covers, what it answers from, then
+/// Change and Remove.
 function renderStandinTopics() {
   const topics = standinState.info.topics;
   const list = $("#standin-topic-list");
@@ -816,15 +881,14 @@ function renderStandinTopics() {
     list.replaceChildren(el("li", { class: "empty", text: "No topics yet: add one below, and it answers questions on it." }));
     return;
   }
-  list.replaceChildren(...topics.map((topic) => el("li", { class: "standin-topic" },
-    el("div", { class: "who" },
-      el("span", { class: "name", text: topic.name }),
-      el("span", { class: "sub" },
-        el("span", { class: topic.mode === "answer" ? "badge ok" : "badge neutral", text: topic.mode === "answer" ? "Answers" : "Takes messages" }),
-        topic.description),
-      el("span", { class: "muted small", text: standinUses(topic) }),
-      topic.warning ? el("span", { class: "small warn-text", text: topic.warning }) : null),
-    el("div", { class: "head-actions" },
+  list.replaceChildren(...topics.map((topic) => el("li", { class: "form-section standin-topic" },
+    el("div", { class: "standin-topic-head" },
+      el("h4", {}, ...wholeWords(topic.name)),
+      el("span", { class: topic.mode === "answer" ? "badge ok" : "badge neutral", text: topic.mode === "answer" ? "Answers" : "Takes messages" })),
+    topic.description ? el("p", { class: "standin-topic-about" }, ...wholeWords(topic.description)) : null,
+    standinTopicFacts(topic),
+    topic.warning ? el("p", { class: "small warn-text" }, ...wholeWords(topic.warning)) : null,
+    el("div", { class: "standin-topic-actions" },
       el("button", { type: "button", class: "btn small", "aria-label": `Change ${topic.name}`, onclick: () => standinEditTopic(topic.name) }, "Change"),
       el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${topic.name}`, onclick: () => standinRemoveTopic(topic.name) }, "Remove")))));
 }
@@ -833,7 +897,7 @@ function renderStandinTopics() {
 function standinPick(cls, value, checked, ...text) {
   return el("label", { class: "check" },
     el("input", { type: "checkbox", class: cls, value, checked }),
-    el("span", {}, ...text));
+    el("span", {}, ...text.flatMap((part) => (typeof part === "string" ? wholeWords(part) : [part]))));
 }
 
 /// The topic form's skills: every skill the profile `offered` and those the topic has
@@ -847,7 +911,7 @@ function standinFillSkills(offered, chosen) {
     .sort(([a], [b]) => Number(!answers(a)) - Number(!answers(b)))
     .map(([name, about]) => {
       const row = standinPick("standin-skill", name, chosen.includes(name), name,
-        about ? el("span", { class: "muted small", text: ` ${about}` }) : null);
+        about ? el("span", { class: "muted small" }, ...wholeWords(` ${about}`)) : null);
       row.dataset.find = `${name} ${about}`.toLowerCase();
       row.dataset.answers = String(answers(name));
       row.dataset.kept = String(chosen.includes(name));
@@ -892,7 +956,7 @@ function standinFillTopic(topic) {
   const form = $("#standin-topic-form");
   standinClearErrors(form);
   standinState.editing = topic?.name ?? null;
-  $("#standin-topic-h").textContent = topic ? `Change ${topic.name}` : "Add a topic";
+  standinWords($("#standin-topic-h"), topic ? `Change ${topic.name}` : "Add a topic");
   $("#standin-topic-submit").textContent = topic ? "Save topic" : "Add topic";
   const name = $("#standin-topic-name");
   name.value = topic?.name ?? "";
@@ -907,7 +971,7 @@ function standinFillTopic(topic) {
   for (const k of topic?.knowledge ?? []) if (!knowledge.has(k)) knowledge.set(k, null);
   $("#standin-topic-knowledge-list").replaceChildren(...(knowledge.size
     ? [...knowledge].map(([k, labels]) => standinPick("standin-knowledge", k, topic?.knowledge.includes(k), k,
-      labels ? el("span", { class: "muted small", text: ` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})` }) : null))
+      labels ? el("span", { class: "muted small" }, ...wholeWords(` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})`)) : null))
     : [el("p", { class: "muted small", text: "Your knowledge base has no topics yet: add some in Knowledge first." })]));
 
   standinFillSkills(info.offer.skills, topic?.skills ?? []);
@@ -921,7 +985,7 @@ function standinFillTopic(topic) {
   }
   $("#standin-topic-mcp-list").replaceChildren(...(servers.length
     ? servers.map((server) => el("fieldset", { class: "standin-mcp-server" },
-      el("legend", { text: server.paused ? `${server.name} (paused)` : server.name }),
+      el("legend", {}, ...wholeWords(server.paused ? `${server.name} (paused)` : server.name)),
       server.tools?.length
         ? el("div", { class: "share-checks" }, ...server.tools.map((tool) => {
           const pick = standinPick("standin-mcp-tool", tool, picked[server.name]?.includes(tool), tool);
@@ -932,6 +996,8 @@ function standinFillTopic(topic) {
           el("span", { text: "Tools to allow, separated by commas" }),
           el("input", { type: "text", class: "standin-mcp-tools", "data-server": server.name, spellcheck: "false", autocomplete: "off", value: (picked[server.name] ?? []).join(", ") }))))
     : [el("p", { class: "muted small", text: "This profile has no MCP servers a topic can use." })]));
+  standinState.topicFilled = standinTopicNow();
+  standinShowUnsaved();
 }
 
 /// The topic the form describes, as PUT /api/standin/topics/{name} takes it.
@@ -1164,7 +1230,7 @@ function standinTopicsHint(kind, place) {
 function standinRefreshChannelTopics() {
   standinState.listening.channels.forEach((place, i) => {
     const hint = document.getElementById(`${standinPlaceId("channels", i)}-topics-hint`);
-    if (hint) hint.textContent = standinTopicsHint("channels", place);
+    if (hint) standinWords(hint, standinTopicsHint("channels", place));
   });
 }
 
@@ -1188,11 +1254,12 @@ function standinListeningSaved() {
 }
 
 /// What the listening form says, as PUT /api/standin/listening takes it: each setting whole.
+/// Its mention names are its chips, then the names typed in its field and not added yet.
 function standinListeningBody() {
   const listed = standinState.listening;
   return {
     unlisted_chats: standinChecked("standin-unlisted"),
-    mention_names: standinSplit($("#standin-mention-names").value),
+    mention_names: [...standinState.mentions, ...standinSplit($("#standin-mention-names").value)],
     chats: listed.chats,
     teams: listed.teams,
     channels: listed.channels,
@@ -1203,9 +1270,12 @@ function standinFillListening() {
   const listening = standinState.info.listening;
   standinClearErrors($("#standin-listening-form"));
   standinCheck("standin-unlisted", listening.unlisted_chats);
-  $("#standin-mention-names").value = listening.mention_names.join(", ");
+  standinState.mentions = [...listening.mention_names];
+  $("#standin-mention-names").value = "";
+  $("#standin-mention-status").textContent = "";
+  renderStandinMentions();
   const yours = listening.display_name ? `your display name, ${listening.display_name}` : "your display name";
-  $("#standin-mention-names-hint").textContent = `Names besides ${yours}, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.`;
+  standinWords($("#standin-mention-names-hint"), `Names besides ${yours}, separated by commas. Once you add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as mentioning you; without any, only Teams @mentions count.`);
   $("#standin-listened-status").textContent = "";
   standinState.listening = standinListenedOf(listening);
   // The topics removed from the stand-in that left each saved place's pick, by its entry.
@@ -1213,6 +1283,54 @@ function standinFillListening() {
     standinState.listening[kind].map((place, i) => [place, listening[kind][i].removed_topics ?? []])));
   renderStandinListened();
   standinFillTryPlaces();
+}
+
+/// Mention names as chips (#1849): each name the tab has, saved or added since, with the
+/// button that takes it off; the field under them adds more.
+function renderStandinMentions() {
+  const names = standinState.mentions;
+  $("#standin-mention-list").replaceChildren(...(names.length
+    ? names.map((name) => standinChip(name, `Remove mention name ${name}`, () => standinRemoveMention(name)))
+    : [el("li", { class: "empty", text: "None yet: only Teams @mentions count." })]));
+}
+
+/// Adds the names typed in Mention names, separated by commas, to its chips, each once whatever
+/// its case, as the server keeps them; nothing is saved until Save changes.
+function standinAddMentions() {
+  const input = $("#standin-mention-names");
+  const typed = standinSplit(input.value);
+  if (!typed.length) {
+    input.focus();
+    return;
+  }
+  const names = standinState.mentions;
+  const added = [];
+  for (const name of typed) {
+    if (names.some((n) => n.toLowerCase() === name.toLowerCase())) continue;
+    names.push(name);
+    added.push(name);
+  }
+  input.value = "";
+  renderStandinMentions();
+  standinWords($("#standin-mention-status"), added.length
+    ? `${standinJoin(added)} added: save changes to keep ${added.length === 1 ? "it" : "them"}.`
+    : `${standinJoin(typed)} ${typed.length === 1 ? "is" : "are"} already there.`);
+  input.focus();
+  standinShowUnsaved();
+}
+
+/// Takes the mention name `name` off the chips until the tab is saved; focus goes to the next
+/// chip's button, or to the field once none is left.
+function standinRemoveMention(name) {
+  const names = standinState.mentions;
+  const at = names.indexOf(name);
+  if (at < 0) return;
+  names.splice(at, 1);
+  renderStandinMentions();
+  standinWords($("#standin-mention-status"), `${name} removed: save changes to stop counting it.`);
+  const left = [...document.querySelectorAll("#standin-mention-list button")];
+  (left[Math.min(at, left.length - 1)] ?? $("#standin-mention-names")).focus();
+  standinShowUnsaved();
 }
 
 /// A listed chat's, team's or channel's name (`kind` is `chats`, `teams` or `channels`).
@@ -1238,7 +1356,7 @@ function standinReadersKey(place) {
 /// when it listed the channel, in a note; none when it didn't say so.
 function standinReadersNote(place) {
   const why = standinState.readers[standinReadersKey(place)];
-  return why ? el("p", { class: "small warn-text standin-readers", text: why }) : null;
+  return why ? el("p", { class: "small warn-text standin-readers" }, ...wholeWords(why)) : null;
 }
 
 /// Whether a place of `kind` like `place` is in the list: the same ID (a channel's and its
@@ -1304,14 +1422,14 @@ function standinPlaceAnswers(kind, place, index, name) {
   topics.value = way();
   const topicsHint = el("span", { class: "muted small", id: `${id}-topics-hint` });
   const showHint = () => {
-    topicsHint.textContent = standinTopicsHint(kind, place);
+    standinWords(topicsHint, standinTopicsHint(kind, place));
     if (kind === "teams") standinRefreshChannelTopics();
   };
   showHint();
   const boxes = offered.map((topic) => standinPick("standin-place-topic", topic,
     Array.isArray(place.topics) && place.topics.includes(topic), topic));
-  const pickList = el("fieldset", { class: "field standin-topic-pick", hidden: way() !== "pick" },
-    el("legend", { text: `Topics it answers from in ${name}` }),
+  const pickList = el("fieldset", { class: "field form-grid-full standin-topic-pick", hidden: way() !== "pick" },
+    el("legend", {}, ...wholeWords(`Topics it answers from in ${name}`)),
     ...(boxes.length ? boxes : [el("p", { class: "muted small", text: "The stand-in has no topics yet: add one in Topics." })]));
   const picked = () => [...pickList.querySelectorAll("input.standin-place-topic")].filter((c) => c.checked).map((c) => c.value);
   pickList.addEventListener("change", () => {
@@ -1354,6 +1472,9 @@ function standinPlaceAnswers(kind, place, index, name) {
   const briefHint = kind === "channels"
     ? "Who asks here and about what, for the model to answer by. It never overrides the rules. Empty: its team's brief."
     : "Who asks here and about what, for the model to answer by. It never overrides the rules.";
+  const briefField = standinPlaceField(brief, ["Brief ", el("span", { class: "muted", text: "(optional)" })],
+    el("span", { class: "muted small", id: `${id}-brief-hint`, text: briefHint }), count);
+  briefField.className = "field form-grid-full";
 
   // Post at and draft at here: none of its own (null) until typed; where its topic sets one
   // too, the higher applies.
@@ -1376,27 +1497,24 @@ function standinPlaceAnswers(kind, place, index, name) {
   return {
     syncDefault,
     nodes: [
-      el("div", { class: "standin-listen standin-listen-answers" },
-        standinPlaceField(topics, "Answers from", topicsHint),
-        standinPlaceField(offSubject, "Off-subject questions", el("span", {
-          class: "muted small", id: `${id}-off-subject-hint`,
-          text: "When none of its topics here covers a question. Stay quiet: no reply, and it isn't queued. A question that mentions you always gets a message taken.",
-        }))),
+      standinPlaceField(topics, "Answers from", topicsHint),
+      standinPlaceField(offSubject, "Off-subject questions", el("span", {
+        class: "muted small", id: `${id}-off-subject-hint`,
+        text: "When none of its topics here covers a question. Stay quiet: no reply, and it isn't queued. A question that mentions you always gets a message taken.",
+      })),
       pickList,
-      standinPlaceField(brief, ["Brief ", el("span", { class: "muted", text: "(optional)" })],
-        el("span", { class: "muted small", id: `${id}-brief-hint`, text: briefHint }), count),
-      el("div", { class: "standin-listen standin-listen-answers" },
-        threshold("post-at", "Post at", defaults.post_at,
-          `From 0 to 100: an answer here that scores this or more is posted. Empty: its topic's, or ${defaults.post_at}, the default. Where both set one, the higher applies.`),
-        threshold("draft-at", "Draft at", defaults.draft_at,
-          `From 0 to 100: one that scores this or more, but less than post at, waits for you as a draft; below it, it takes a message. Empty: its topic's, or ${defaults.draft_at}, the default.`)),
+      briefField,
+      threshold("post-at", "Post at", defaults.post_at,
+        `From 0 to 100: an answer here that scores this or more is posted. Empty: its topic's, or ${defaults.post_at}, the default. Where both set one, the higher applies.`),
+      threshold("draft-at", "Draft at", defaults.draft_at,
+        `From 0 to 100: one that scores this or more, but less than post at, waits for you as a draft; below it, it takes a message. Empty: its topic's, or ${defaults.draft_at}, the default.`),
     ],
   };
 }
 
-/// A listed chat, team or channel (the `index`th of `kind`): its name, what it is, its mode
-/// and when it answers there, what it answers from there (see standinPlaceAnswers), each
-/// changed in the list until it is saved, and Remove.
+/// A listed chat, team or channel (the `index`th of `kind`), as a compact row: its name and
+/// what it is beside its mode, when it answers there and Remove; then what it answers from
+/// there (see standinPlaceAnswers), each changed in the list until it is saved.
 function standinListenedEntry(kind, place, index) {
   const options = standinState.info.listening.options;
   const name = standinPlaceName(kind, place);
@@ -1419,15 +1537,16 @@ function standinListenedEntry(kind, place, index) {
   });
   const remove = el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${name}`, text: "Remove" });
   remove.addEventListener("click", () => standinUnlist(kind, place));
-  return el("li", { class: "standin-entry", "data-kind": kind },
-    el("div", { class: "standin-entry-head", text: name }),
-    el("p", { class: "muted small", text: standinPlaceKind(kind, place) }),
-    kind === "channels" ? standinReadersNote(place) : null,
-    el("div", { class: "standin-listen" },
+  return el("li", { class: "standin-entry standin-place", "data-kind": kind },
+    el("div", { class: "standin-place-row" },
+      el("div", { class: "standin-place-what" },
+        el("div", { class: "standin-entry-head" }, ...wholeWords(name)),
+        el("p", { class: "muted small" }, ...wholeWords(standinPlaceKind(kind, place)))),
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
       remove),
-    ...answers.nodes);
+    kind === "channels" ? standinReadersNote(place) : null,
+    el("div", { class: "form-grid standin-place-answers" }, ...answers.nodes));
 }
 
 /// Adds `place` to the list of `kind`, until it is saved; focus goes to its mode.
@@ -1436,8 +1555,9 @@ function standinList(kind, place) {
   standinState.listening[kind].push(place);
   renderStandinListened();
   renderStandinFound();
-  $("#standin-listened-status").textContent = `${standinPlaceName(kind, place)} added: set how it listens there, then save changes.`;
+  standinWords($("#standin-listened-status"), `${standinPlaceName(kind, place)} added: set how it listens there, then save changes.`);
   standinListedItem(kind, place)?.querySelector("select.standin-listen-mode").focus();
+  standinShowUnsaved();
 }
 
 /// Takes `place` out of the list of `kind`, until it is saved; focus goes to the next one's
@@ -1450,9 +1570,10 @@ function standinUnlist(kind, place) {
   list.splice(list.indexOf(place), 1);
   renderStandinListened();
   renderStandinFound();
-  $("#standin-listened-status").textContent = `${standinPlaceName(kind, place)} removed: save changes to stop listening there.`;
+  standinWords($("#standin-listened-status"), `${standinPlaceName(kind, place)} removed: save changes to stop listening there.`);
   const left = [...document.querySelectorAll("#standin-listened-list select.standin-listen-mode")];
   (left[Math.min(at, left.length - 1)] ?? $("#standin-listened-list")).focus();
+  standinShowUnsaved();
 }
 
 async function standinSaveListening() {
@@ -1473,6 +1594,7 @@ async function standinSaveListening() {
   }
   standinState.info = { ...standinState.info, listening: saved };
   standinFillListening();
+  standinShowUnsaved();
   renderStandinFound();
   toast("Where it listens saved");
   // Last poll names the chats it read as the saved settings know them.
@@ -1500,8 +1622,8 @@ function standinFoundChat(chat) {
   const place = { id: chat.id, name: chat.name, kind: chat.kind, mode: "mentioned", when: "away", ...STANDIN_NEW_ANSWERS };
   const name = standinPlaceName("chats", place);
   return el("li", { class: "standin-entry standin-found", "data-id": chat.id },
-    el("div", { class: "standin-entry-head", text: name }),
-    el("p", { class: "muted small", text: standinPlaceKind("chats", place) }),
+    el("div", { class: "standin-entry-head" }, ...wholeWords(name)),
+    el("p", { class: "muted small" }, ...wholeWords(standinPlaceKind("chats", place))),
     el("div", { class: "standin-entry-actions" }, standinAddButton("chats", place, name)));
 }
 
@@ -1521,12 +1643,12 @@ function standinFoundTeam(team) {
       mode: "mentioned", when: "away", ...STANDIN_NEW_ANSWERS,
     };
     return el("li", { class: "standin-found-channel" },
-      el("span", { class: "standin-grow", text: channel.channel }),
+      el("span", { class: "standin-grow" }, ...wholeWords(channel.channel)),
       standinAddButton("channels", found, standinPlaceName("channels", found)),
       standinReadersNote(found));
   });
   return el("li", { class: "standin-entry standin-found", "data-id": team.id },
-    el("div", { class: "standin-entry-head", text: name }),
+    el("div", { class: "standin-entry-head" }, ...wholeWords(name)),
     el("p", { class: "muted small", text: "Team" }),
     el("div", { class: "standin-entry-actions" }, standinAddButton("teams", place, `the team ${name}`, "Add team"), show),
     channels && listed.length ? el("ul", { class: "plain-list standin-found-channels", role: "list", "aria-label": `Channels of the team ${name}` }, ...listed) : null,
@@ -1561,7 +1683,7 @@ async function standinFind() {
     ? ["chat", "chats", "No group or meeting chat found"] : ["team", "teams", "No team found"];
   const count = items.length ? `${items.length} ${items.length === 1 ? one : many} found` : none;
   const more = found.more ? ": Proofkin reads only the first pages of them, so search to narrow them down" : "";
-  $("#standin-find-status").textContent = `${count}${more}.`;
+  standinWords($("#standin-find-status"), `${count}${more}.`);
 }
 
 /// Shows the channels of the team `team` under it, read through Work IQ, or hides them.
@@ -1591,18 +1713,18 @@ async function standinTeamChannels(team, button) {
   renderStandinFound();
   refocus();
   const n = answer.channels.length;
-  $("#standin-find-status").textContent = `${team.name || team.id} has ${n} ${n === 1 ? "channel" : "channels"} you can see.`;
+  standinWords($("#standin-find-status"), `${team.name || team.id} has ${n} ${n === 1 ? "channel" : "channels"} you can see.`);
 }
 
 /// Last poll, in the tab: when the agent last polled, and the chats and channels the polls
 /// read, each with when, those read last first.
 function renderStandinRead() {
   const polls = standinState.info.polls;
-  $("#standin-read-when").textContent = `${standinLastPoll(polls)}.`;
+  standinWords($("#standin-read-when"), `${standinLastPoll(polls)}.`);
   const read = polls.read ?? [];
   $("#standin-read-list").replaceChildren(...(read.length
     ? read.map((place) => el("li", { class: "standin-entry" },
-      el("span", { class: "standin-grow", text: place.name }),
+      el("span", { class: "standin-grow" }, ...wholeWords(place.name)),
       el("span", { class: "muted small", text: `read ${stamp(place.at_ms)}` })))
     : [el("li", { class: "empty muted small", text: "No chat read yet: each chat and channel the polls read shows here, with when." })]));
 }
@@ -1655,7 +1777,7 @@ function standinTrySubject(trial) {
   }
   if (trial.topic) {
     return el("p", { class: "small standin-try-subject" },
-      el("span", { class: "muted", text: "Routed to: " }), trial.topic,
+      el("span", { class: "muted", text: "Routed to: " }), ...wholeWords(trial.topic),
       el("span", { class: "muted", text: ", one of the topics it answers from there" }));
   }
   return null;
@@ -1677,9 +1799,9 @@ function standinMissing(missing) {
     }, "Add a topic…"));
   }
   return el("div", { class: "standin-missing" },
-    el("p", { class: "small", text: missing.shown }),
+    el("p", { class: "small" }, ...wholeWords(missing.shown)),
     missing.subject ? el("p", { class: "small standin-missing-subject" },
-      el("span", { class: "muted", text: "Its subject: " }), missing.subject) : null,
+      el("span", { class: "muted", text: "Its subject: " }), ...wholeWords(missing.subject)) : null,
     actions.length ? el("div", { class: "standin-missing-actions" }, ...actions) : null);
 }
 
@@ -1711,6 +1833,7 @@ function standinAddSuggested(topic) {
   for (const box of document.querySelectorAll("#standin-topic-form input.standin-knowledge")) {
     box.checked = topic.knowledge.includes(box.value);
   }
+  standinShowUnsaved();
   selectStandinTab("topics");
   $("#standin-topic-name").focus();
 }
@@ -1725,29 +1848,29 @@ function renderStandinTry(trial) {
     el("h4", { text: "Decision" }),
     el("p", {}, el("span", { class: cls, text: word }), el("span", { class: "muted small", text: ` by rule ${trial.rule}` })),
     place ? el("h4", { text: "Where" }) : null,
-    place ? el("p", { class: "small", text: standinTryWhere(place) }) : null,
-    place?.brief ? el("p", { class: "small" }, el("span", { class: "muted", text: "Its brief: " }), place.brief) : null,
+    place ? el("p", { class: "small" }, ...wholeWords(standinTryWhere(place))) : null,
+    place?.brief ? el("p", { class: "small" }, el("span", { class: "muted", text: "Its brief: " }), ...wholeWords(place.brief)) : null,
     el("h4", { text: "Why" }),
     trial.reasons.length > 1
-      ? el("ol", { class: "plain-list" }, ...trial.reasons.map((reason) => el("li", { text: reason })))
-      : el("p", { text: trial.reason }),
+      ? el("ol", { class: "plain-list" }, ...trial.reasons.map((reason) => el("li", {}, ...wholeWords(reason))))
+      : el("p", {}, ...wholeWords(trial.reason)),
     place ? standinTrySubject(trial)
-      : trial.topic ? el("p", { class: "small" }, el("span", { class: "muted", text: "Topic: " }), trial.topic) : null,
+      : trial.topic ? el("p", { class: "small" }, el("span", { class: "muted", text: "Topic: " }), ...wholeWords(trial.topic)) : null,
     trial.missing ? standinMissing(trial.missing) : null,
     sources.length ? el("h4", { text: "Sources" }) : null,
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map((s) =>
-      el("li", { text: [s.title, s.section, s.link].filter(Boolean).join(" · ") }))) : null,
+      el("li", {}, ...wholeWords([s.title, s.section, s.link].filter(Boolean).join(" · "))))) : null,
     ...standinTryConfidence(trial),
     el("h4", { text: "What the asker sees" }),
-    el("p", { class: "muted small", text: `${asker} asked: ${trial.question}` }),
+    el("p", { class: "muted small" }, ...wholeWords(`${asker} asked: ${trial.question}`)),
     trial.images?.length ? el("p", {
       class: "muted small",
       text: `With ${trial.images.length === 1 ? "1 image" : `${trial.images.length} images`}, which only the model saw and nothing keeps: ${trial.images.map((i) => `${imageName(i)} (${imageSize(i.size)})`).join(", ")}.`,
     }) : null,
     trial.reply
-      ? el("p", { class: "standin-reply", text: trial.reply })
+      ? el("p", { class: "standin-reply" }, ...wholeWords(trial.reply))
       : el("p", { class: "muted", text: "Nothing: the asker gets no reply." }),
-    el("p", { class: "muted small", text: `${trial.note.charAt(0).toUpperCase()}${trial.note.slice(1)}.` }),
+    el("p", { class: "muted small" }, ...wholeWords(`${trial.note.charAt(0).toUpperCase()}${trial.note.slice(1)}.`)),
   ].filter(Boolean));
 }
 
@@ -1765,7 +1888,7 @@ function standinTryConfidence(trial) {
   if (trial.draft) {
     parts.push(el("h4", { text: "Draft for you" }),
       el("p", { class: "muted small", text: "It would hold this answer under Waiting for you, for you to send, edit or discard, and take a message meanwhile:" }),
-      el("p", { class: "standin-reply", text: trial.draft.answer }));
+      el("p", { class: "standin-reply" }, ...wholeWords(trial.draft.answer)));
   }
   return parts;
 }
@@ -2612,6 +2735,9 @@ async function standinToggle() {
   for (const radio of document.querySelectorAll('input[name="standin-audience"]')) {
     radio.addEventListener("change", standinShowAudience);
   }
+  $("#standin-mention-add").addEventListener("click", standinAddMentions);
+  // Each form's footer says when it has unsaved changes, as they are typed and picked.
+  for (const type of ["input", "change"]) dialog.addEventListener(type, () => standinShowUnsaved());
   submit("#standin-general-form", standinSaveGeneral);
   submit("#standin-rules-form", standinSaveRules);
   submit("#standin-topic-form", standinSaveTopic);

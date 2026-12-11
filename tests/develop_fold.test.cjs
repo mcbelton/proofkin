@@ -1,9 +1,10 @@
 // Cases for the Develop tab putting the conversation first (ui/develop.js), run by
 // tests/ui.rs: once a session has started, its lead settings fold into a one-line summary
 // with Change, which opens them again (Changes, and the lead the session keeps); the help
-// text is under an About disclosure. The page is ui/index.html's markup, app.js's own helpers
-// and ui/models.js's model picker on the small fake page of tests/fake-page.cjs, with the
-// agent played by a fake fetch.
+// text is under an About disclosure, a short summary then a section card each for what a lead
+// does, where it runs, its changes and its follow-through, in short bullets (#1849). The page
+// is ui/index.html's markup, app.js's own helpers and ui/models.js's model picker on the small
+// fake page of tests/fake-page.cjs, with the agent played by a fake fetch.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -128,6 +129,49 @@ async function theHelpIsUnderAbout() {
   assert.equal($("#develop-folder").getAttribute("aria-describedby"), "develop-lead-hint");
   assert.equal(radios()[0].getAttribute("aria-describedby"), "develop-mode-hint");
   assert.equal($("#develop-follow-toggle").getAttribute("aria-describedby"), "develop-follow-hint");
+
+  // About is a short summary, then a section card (#1849) for each of what a lead does, where
+  // it runs, its changes and its follow-through, named by its heading: each holds its help, in
+  // short bullets, under the ids its fields name.
+  const summary = about.querySelector(".develop-about-summary");
+  const sections = about.querySelectorAll("section");
+  const inOrder = about.querySelectorAll("*");
+  assert.ok(summary && inOrder.indexOf(summary) < inOrder.indexOf(sections[0]), "the summary comes first");
+  assert.ok(summary.textContent.length <= 160, `a short summary: ${summary.textContent}`);
+  const headingOf = (section) => document.getElementById(section.getAttribute("aria-labelledby"));
+  assert.deepEqual(sections.map((s) => [s.matches(".form-section"), headingOf(s)?.localName, headingOf(s)?.textContent]), [
+    [true, "h3", "What a lead does"],
+    [true, "h3", "Where it runs"],
+    [true, "h3", "Changes"],
+    [true, "h3", "Follow-through"],
+  ]);
+  const holds = {
+    "What a lead does": ["develop-session-hint"],
+    "Where it runs": ["develop-lead-hint", "develop-project-hint"],
+    Changes: ["develop-mode-hint"],
+    "Follow-through": ["develop-follow-hint", "develop-watch-hint"],
+  };
+  for (const section of sections) {
+    const name = headingOf(section).textContent;
+    assert.ok(section.contains(headingOf(section)), `${name}: its own heading`);
+    const hers = help.filter((h) => section.contains(h));
+    assert.deepEqual(hers.map((h) => h.id), holds[name], `${name} holds its help`);
+    for (const hint of hers) assert.ok(hint.querySelectorAll("li").length > 0, `${hint.id}: bullets`);
+    assert.deepEqual(section.querySelectorAll("p"), [], `${name}: bullets, not paragraphs`);
+  }
+  for (const item of about.querySelectorAll("li")) assert.ok(item.textContent.length <= 120, `a short bullet: ${item.textContent}`);
+  // A project's help (shown once the profile has one) and keeping watch's are parts with their own heading.
+  assert.equal($("#develop-project-hint").querySelector("h4").textContent, "With a project");
+  assert.equal($("#develop-watch-hint").querySelector("h4").textContent, "Keeping watch");
+  // Where it runs names the lead's peer whole: a line never breaks at its hyphens.
+  assert.ok($("#develop-lead-hint").querySelectorAll(".whole-word").some((w) => w.textContent === "belton-devbox-office"),
+    "the peer's name is a whole word");
+  // The pane's headings in order: its h2, then h3s and h4s, never skipping a level.
+  const levels = $("#develop-pane").querySelectorAll("h1, h2, h3, h4, h5, h6").map((h) => Number(h.localName.slice(1)));
+  assert.equal(levels[0], 2);
+  levels.forEach((level, i) => assert.ok(i === 0 || level <= levels[i - 1] + 1, `headings in order: ${levels.join(", ")}`));
+  // The keyboard as before: About's summary is the one thing in it to tab to.
+  assert.deepEqual(about.querySelectorAll("a, button, input, select, textarea, [tabindex]").map((n) => n.localName), []);
 }
 
 async function theSettingsFoldIntoALineOnceASessionStarts() {
@@ -204,7 +248,7 @@ async function changeOpensTheSettingsAgain() {
   await theHelpIsUnderAbout();
   await theSettingsFoldIntoALineOnceASessionStarts();
   await changeOpensTheSettingsAgain();
-  console.log("ok: once a Develop session starts its lead settings fold into a line, Change opens them again, and the help is under About");
+  console.log("ok: once a Develop session starts its lead settings fold into a line, Change opens them again, and the help is under About, in sections of short bullets");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

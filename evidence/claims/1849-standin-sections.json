@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "STAND-DIALOG-SECTIONS",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's five tabs are in sections (#1849), each a heading and a line saying what it holds, then its controls: General's Status (Stand-in on, When you count as away, Your away message), Replies (Your name, Label on every reply, Model, Stand-in agent, Tell askers how sure it is) and Digest and retention; the topic form's The topic, What it answers from, How it answers and Confidence (Post at, Draft at, Fresh for); Where it listens' Chats you haven't listed, Mention names, Places, Add a chat, team or channel and Last poll; Who and limits' Never answers, Who it answers, What it may share, Urgent issues and Limits; and Try it's question and its Result. The dialog's headings never skip a level, its groups are fieldsets with legends, every control keeps its id and label and is in keyboard order, section by section, and General, Where it listens and Who and limits each end with a footer holding Cancel and Save changes.",
+      "tests": [
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes",
+        "ui::the_standin_general_tab_turns_the_confidence_label_off_and_on",
+        "ui::the_standin_topics_and_places_set_post_at_and_draft_at_showing_the_defaults"
+      ]
+    },
+    {
+      "id": "STAND-DIALOG-UNSAVED",
+      "area": "stand-in",
+      "claim": "Each footer of the Stand-in dialog's forms (#1849) says in words when its form has changes it hasn't saved, against the settings as saved (\"Unsaved changes on this tab\", for General, Where it listens and Who and limits) or against the topic the form was filled with (\"Unsaved changes to this topic\"), and says nothing while there are none or once they are saved. Each tab still saves on its own what it saved before.",
+      "tests": [
+        "ui::the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error",
+        "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists"
+      ]
+    },
+    {
+      "id": "STAND-DIALOG-CHIPS-CARDS",
+      "area": "stand-in",
+      "claim": "In the Stand-in dialog (#1849) the subjects it never answers are chips, each with a button named Remove and the subject that removes it after asking, as its row's Remove did, above the field that adds one; the mention names are chips too, each with a button that takes it off, above the field that adds names with Add names, each once whatever its case, nothing saved until Save changes, which sends the chips and the names typed and not added yet, as Enter in the field does.       Each topic is a card with its name and mode, what it covers, its knowledge, skills, tools and who knows it, and its own thresholds and freshness where it has them, then Change and Remove; each listed place is a compact row, its mode, when it answers and Remove beside its name, what it answers from there and its thresholds under it; and adding a place is a section of its own that folds, open while no place is listed.",
+      "tests": [
+        "ui::the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error",
+              "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists",
+              "ui::the_standin_topics_and_places_set_post_at_and_draft_at_showing_the_defaults"
+      ]
+    }
+  ]
+}

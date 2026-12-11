@@ -144,8 +144,17 @@ const DEVELOP_UNDO_MS = 10 * 60 * 1000;
 const DEVELOP_BUSY = {
   pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
 };
-const DEVELOP_HINT_HERE = "A folder this agent shares that is linked to a repository. The lead reads a fresh checkout of its default branch: it can't edit files, run commands, merge or release.";
-const developHintOn = (peer) => `A folder ${peer} shares with this agent that is linked to a repository. The lead runs on ${peer} and reads its clone of the folder, read-only, as a task there does; its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.`;
+// About's Where it runs (#1849), in bullets: the folder, where the lead runs and what it reads.
+const DEVELOP_HINT_HERE = [
+  "A folder this agent shares that is linked to a repository.",
+  "The lead reads a fresh checkout of its default branch.",
+  "It can't edit files, run commands, merge or release.",
+];
+const developHintOn = (peer) => [
+  `A folder ${peer} shares with this agent that is linked to a repository.`,
+  `The lead runs on ${peer} and reads its clone of the folder, read-only, as a task there does.`,
+  "Its tool calls run on this agent, which asks you first as the session says and keeps the session's budgets.",
+];
 
 // ---------- what the page shows, worked out ----------
 
@@ -765,6 +774,13 @@ function developSetText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+/** `list`'s bullets: an item for each of `lines`, each word with a hyphen whole on its line (a
+ * peer's name, read-only); drawn again only when they change. */
+function developSetBullets(list, lines) {
+  if (JSON.stringify([...list.children].map((item) => item.textContent)) === JSON.stringify(lines)) return;
+  list.replaceChildren(...lines.map((line) => el("li", {}, wholeWords(line))));
+}
+
 /** The session list: New session, how sessions are kept, the latest deletion's Undo, the
  * sessions at hand (pinned first, then the latest active) or those a search found, and the
  * archived ones while shown. Drawn again whole: the focus stays on the control it was on. */
@@ -946,7 +962,7 @@ function renderDevelopLead() {
       trackerRepo: tracker?.linked ? tracker.tracker?.repo : null,
     });
     developState.lead = lead;
-    developSetText($("#develop-lead-hint"), lead.peer ? developHintOn(lead.peer) : DEVELOP_HINT_HERE);
+    developSetBullets($("#develop-lead-hint"), lead.peer ? developHintOn(lead.peer) : DEVELOP_HINT_HERE);
     // This agent, listed but not to be chosen: why, and the command that signs it in.
     const unsigned = lead.targets.find((t) => t.value === "local" && t.disabled);
     const whereWhy = $("#develop-where-why");

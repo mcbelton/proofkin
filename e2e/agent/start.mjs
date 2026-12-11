@@ -154,6 +154,10 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
     copilot: { source: "gh", user: "alice", host: "github.com" },
   });
   run(env, "share", "add", "app", clone, "--access", "workspace-write", "--worktrees", "--profile", "boss");
+  // The knowledge the stand-in's topic answers from (seed.mjs).
+  const onboarding = path.join(dir, "onboarding.md");
+  fs.writeFileSync(onboarding, "# Onboarding\n\nNew joiners get their laptop on their first day, and a buddy for their first month.\n");
+  run(env, "kb", "add", "onboarding", onboarding, "--profile", "boss");
   writeJson(path.join(profileDir, "repos.json"), {
     repos: [{ name: "app", slug: "acme/app", host: "github.com", path: clone, branch: "main" }],
   });

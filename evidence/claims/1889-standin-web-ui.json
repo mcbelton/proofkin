@@ -13,7 +13,7 @@
     {
       "id": "STAND-UI-AWAY-MESSAGE",
       "area": "stand-in",
-      "claim": "The Stand-in dialog's General tab sets your away message (#1889), optional, with a count of its characters (of at most 300, saying how many too many) and a note that {name} becomes your name and {until} the day your absence ends, or \"further notice\" without one, and quotes the default line the message replaces, which GET /api/standin gives as away_message.default_line even while a message is set. A message the server refuses shows next to the field, keeping it; clearing it goes back to the default line. The keyboard reaches Your name after When you count as away, and the away message after the label.",
+      "claim": "The Stand-in dialog's General tab sets your away message (#1889), optional, with a count of its characters (of at most 300, saying how many too many) and a note that {name} becomes your name and {until} the day your absence ends, or \"further notice\" without one, and quotes the default line the message replaces, which GET /api/standin gives as away_message.default_line even while a message is set. A message the server refuses shows next to the field, keeping it; clearing it goes back to the default line. The keyboard reaches the away message after When you count as away, in the tab's Status section (#1849), then Your name, first in its Replies section, before the label.",
       "tests": [
         "ui::the_standin_general_tab_sets_your_name_and_away_message_noting_the_line_it_replaces",
         "ui::the_standin_api_sets_your_name_and_away_message_and_try_it_says_what_is_missing",

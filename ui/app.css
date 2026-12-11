@@ -564,7 +564,11 @@ textarea { resize: vertical; }
 .main[data-composer="collapsed"] .composer { display: none; }
 .main[data-composer="collapsed"] .composer-split { visibility: hidden; }
 .main[data-composer-size] .composer { height: var(--composer-h); max-height: 85%; }
-.composer { padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; }
+/* The message box is the containing block of what it positions (its visually hidden labels),
+   so they scroll and clip with it. Otherwise, where the conversation stays in view (sticky, at
+   1180 px and less), they would reach past the conversation once the box scrolls, as it does
+   with Lead's About open. */
+.composer { position: relative; padding: 4px 14px 10px; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; }
 .composer-top { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .chat-options { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .chat-options[hidden], #chat-error:empty { display: none; }
@@ -722,6 +726,22 @@ textarea { resize: vertical; }
 .develop-about { margin-inline-start: auto; font-size: 13px; }
 .develop-about[open] { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; }
 .develop-about summary { cursor: pointer; color: var(--muted); width: max-content; }
+/* About's help (#1849) on the section pattern: a short summary, then a section card each for
+   what a lead does, where it runs, its changes and its follow-through, each its heading and
+   short bullets, two cards side by side where About is wide and one under another where it is
+   narrow, the cards of a row as tall as each other. */
+.develop-about-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 4px; }
+.develop-about .develop-about-sections { align-items: stretch; }
+.develop-about .form-section { gap: 6px; padding: 10px 12px; }
+.develop-about h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.develop-about-list { min-width: 0; margin: 0; padding-inline-start: 18px; overflow-wrap: anywhere; }
+.develop-about-list li + li { margin-top: 2px; }
+/* A part of a section (a project's help, keeping watch) and a second list stand apart from
+   what comes before them. */
+.develop-about-part { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.develop-about-part[hidden] { display: none; }
+.develop-about-list + .develop-about-part { margin-top: 4px; }
+.develop-about-list + .develop-about-list { margin-top: 8px; }
 .develop-settings { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 /* The session list beside the conversation, a quarter of the room at most, so the
    conversation keeps most of it; above it when the conversation's room is narrow. */
@@ -3001,6 +3021,67 @@ dialog .tool-form .field-inline select { width: auto; }
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
 }
 
+/* Sections in long dialogs and long help (#1849, docs/ux-guidelines.md, Sections): one pattern
+   for every dialog. A section card holds a heading, a line saying what it holds, then its
+   fields, in a grid of two columns where the section is wide and one where it is narrow; a
+   field or group that needs the width (radios, a long hint, a list) takes the whole row. A
+   section that is one group or one field has its heading in the group's legend or in the
+   field's label, so its name shows once; one that folds is a <details> whose summary is its
+   heading. Short values are chips, each with a button that takes it off, above the field that
+   adds one. A form's footer stays in view where its dialog or tab scrolls, with its error,
+   Cancel and its primary button, and says in words when the form has unsaved changes. */
+.form-section {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0;
+  padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface);
+}
+.form-section-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.form-section-head h3, .form-section-head h4, .form-section legend h3, .form-section summary h3 {
+  margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere;
+}
+.form-section-about { margin: 0; }
+.form-section p { margin: 0; }
+.form-section legend { padding: 0; }
+/* A heading in a legend sits over its line as a section's head does, the fields 10 px below. */
+.form-section legend:has(h3) { margin-bottom: 2px; }
+.form-section legend + .form-section-about { margin-bottom: 6px; }
+.form-section-head label { cursor: pointer; }
+details.form-section { display: block; }
+.form-section > summary { min-height: 24px; cursor: pointer; }
+.form-section > summary h3 { display: inline; }
+.form-section-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.form-grid {
+  display: grid; gap: 12px 16px; align-items: start;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(240px, calc(50% - 9px))), 1fr));
+}
+.form-grid > .form-grid-full { grid-column: 1 / -1; }
+.form-chips { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.form-chips li.empty { padding: 2px 0; }
+.form-chip {
+  display: inline-flex; align-items: flex-start; gap: 2px; min-width: 0; max-width: 100%;
+  padding: 1px 1px 1px 10px; border: 1px solid var(--border); border-radius: 14px;
+  background: var(--surface-2); color: var(--text); font-size: 13px;
+}
+.form-chip-text { min-width: 0; padding: 2px 0; line-height: 20px; overflow-wrap: anywhere; }
+.btn.form-chip-remove {
+  flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%;
+  background: none; color: var(--muted);
+}
+.btn.form-chip-remove:hover { background: var(--surface-3); color: var(--danger); }
+.form-chip-add { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.form-chip-add input { flex: 1 1 auto; min-width: 0; }
+.form-chip-add .btn { flex: none; }
+.form-footer {
+  position: sticky; bottom: 0; z-index: 1;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 12px;
+  padding: 10px 0 2px; border-top: 1px solid var(--border); background: var(--surface);
+}
+/* A tab's panel scrolls with 8 px of padding under its content: the footer covers it. */
+.tab-panel .form-footer { bottom: -8px; padding-bottom: 10px; }
+.form-footer > .form-error { flex: 1 1 100%; }
+.form-footer-note { flex: 1 1 auto; margin: 0; color: var(--warn); font-size: 13px; font-weight: 600; }
+.form-footer > .dialog-actions { margin-left: auto; }
+
 /* Stand-in (ui/standin.js): each error sits under its field and takes no room while there is
    none; the try-it reply reads as the asker would see it. */
 .field-error:empty { display: none; }
@@ -3010,6 +3091,16 @@ dialog .tool-form .field-inline select { width: auto; }
    the tab scrolls in itself. Its top stays 32px down, so the tabs don't move between tabs. */
 #standin-dialog { margin-block: 32px auto; }
 #standin-dialog .tab-panel { flex: 0 1 auto; }
+/* Its sections (#1849) sit 12 px apart, and on a phone its tabs take two lines. In forced
+   colors only the open tab is underlined, as the panes' tabs are (the others' transparent line
+   would show). */
+#standin-dialog .tab-panel, #standin-dialog .tool-form { gap: 12px; }
+#standin-tabs { flex-wrap: wrap; }
+@media (forced-colors: active) {
+  #standin-tabs [role="tab"] { border-bottom-color: Canvas; }
+  #standin-tabs [role="tab"][aria-selected="true"] { border-bottom-color: Highlight; }
+}
+.standin-tab-about { margin: 0; }
 .standin-form .check, .standin-mcp-server .field span { font-weight: 400; }
 /* Topics: the skills search sits above the skills, under the group's legend. */
 .standin-skill-find { margin-bottom: 8px; }
@@ -3020,9 +3111,17 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-mcp { display: flex; flex-direction: column; gap: 8px; }
 .standin-mcp-server { margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .standin-mcp-server legend { padding: 0 4px; font-weight: 600; }
-.list li.standin-topic { align-items: flex-start; }
-.standin-topic .who { gap: 2px; }
+/* Topics: each topic a card, its name and mode, what it covers, what it answers from, then
+   Change and Remove. */
+.standin-topics { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.standin-topic { gap: 6px; padding: 12px 14px; }
+.standin-topic-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.standin-topic-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.standin-topic-about { margin: 0; overflow-wrap: anywhere; }
+.standin-topic-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .standin-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* Try it: the question and its result side by side where the dialog is wide. */
+.standin-try { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; align-items: start; }
 .standin-result { display: flex; flex-direction: column; gap: 6px; }
 .standin-result:empty { display: none; }
 .standin-result h4 { margin: 6px 0 0; font-size: 13px; }
@@ -3048,15 +3147,15 @@ dialog .tool-form .field-inline select { width: auto; }
 .standin-entry a { color: var(--accent); }
 .standin-entry .btn.small { align-self: flex-start; }
 .standin-entry-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-/* Where it listens: each listed place's mode and when side by side, and a found team's
-   channels under it, each with why questions there get only take-a-message replies on a line
-   of its own. */
-.standin-listen { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
-.standin-listen .field { margin: 0; }
-/* What a listed place answers from: Answers from and Off-subject questions side by side, each
-   with its hint under it; the picked topics, then the brief and its count, below them. */
-.standin-listen.standin-listen-answers { align-items: flex-start; }
-.standin-listen-answers .field { flex: 1 1 220px; min-width: 0; }
+/* Where it listens: each listed place a compact row, its name and what it is beside its mode,
+   when it answers and Remove, then what it answers from there in the section's grid; a found
+   team's channels under it, each with why questions there get only take-a-message replies on a
+   line of its own. */
+.standin-place-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.standin-place-what { flex: 1 1 140px; min-width: 0; align-self: center; }
+.standin-place-row .field { margin: 0; }
+.standin-entry .standin-place-row .btn.small { align-self: flex-end; }
+.standin-place-answers { margin-top: 4px; }
 .standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
 .standin-entry .standin-place-brief { width: 100%; resize: vertical; }
 .standin-try-subject { overflow-wrap: anywhere; }
@@ -3088,9 +3187,6 @@ dialog .tool-form .field-inline select { width: auto; }
 /* Your right or wrong mark on an answer, in the digest and the log, with Right and Wrong. */
 .standin-mark { display: flex; flex-direction: column; gap: 4px; }
 .standin-mark p { margin: 0; }
-/* Topics: post at, draft at and fresh for side by side, each with its hint under it. */
-.standin-thresholds { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
-.standin-thresholds .field { flex: 1 1 180px; min-width: 0; margin: 0; }
 
 /* Images with a message (#1401): a box's Attach image and the thumbnails to send, the images
    a message, task, step or idea was sent with, and one shown full size. */

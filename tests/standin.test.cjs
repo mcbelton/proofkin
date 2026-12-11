@@ -245,9 +245,18 @@ async function cardCases() {
   assert.equal($("#standin-retention").value, "30d");
   assert.equal(await submit("#standin-general-form"), 0, "an unchanged form sends nothing");
   assert.equal(lastToast(), "Nothing to save: no setting changed");
+  // Its footer (#1849) holds Cancel and Save changes, and says nothing while nothing changed;
+  // once a field changes, it says so in words, until the change is saved. Adding a place, in
+  // Where it listens, is open while none is listed.
+  const footer = $("#standin-general-submit").closest(".form-footer");
+  assert.ok(footer && footer.contains($("#standin-general-cancel")) && footer.contains($("#standin-general-unsaved")));
+  assert.equal($("#standin-general-unsaved").getAttribute("role"), "status");
+  assert.equal(textOf("#standin-general-unsaved"), "");
+  assert.ok($("#standin-find-section").open, "adding a place is open while none is listed");
 
   await type("#standin-label", "Alice's helper");
   assert.equal(textOf("#standin-label-preview"), 'Replies start with: Alice\'s helper (AI). "(AI)" is added so askers know it is an AI.');
+  assert.equal(textOf("#standin-general-unsaved"), "Unsaved changes on this tab");
   await type("#standin-retention", "0d");
   let why = await refusal("PUT", "/api/standin", { label: "Alice's helper", retention: "0d" }, "retention");
   await submit("#standin-general-form", "#standin-general-submit", "Saving…");
@@ -274,6 +283,7 @@ async function cardCases() {
   await pick("standin-away", "on");
   await submit("#standin-general-form", "#standin-general-submit", "Saving…");
   assert.equal(lastToast(), "Stand-in settings saved");
+  assert.equal(textOf("#standin-general-unsaved"), "", "once saved, nothing is unsaved");
   info = await saved();
   assert.equal(info.label.text, "Alice's helper (AI)");
   assert.equal(info.away.setting, "on");
@@ -289,6 +299,7 @@ async function cardCases() {
   await fire($("#standin-tab-topics"), "click");
   assert.ok(!$("#standin-panel-topics").hidden && $("#standin-panel-general").hidden);
   assert.equal(textOf("#standin-topic-list"), "No topics yet: add one below, and it answers questions on it.");
+  assert.equal(textOf("#standin-topic-unsaved"), "");
   const offered = (cls) => document.querySelectorAll(`#standin-topic-form input.${cls}`).map((c) => c.value);
   assert.deepEqual(offered("standin-knowledge"), info.offer.knowledge.map((k) => k.name));
   assert.deepEqual(offered("standin-skill").sort(), info.offer.skills.map((s) => s.name).sort());
@@ -300,6 +311,7 @@ async function cardCases() {
   await submit("#standin-topic-form");
   shownAt("standin-topic-name", "Give the topic a name, like payments-release.");
   await type("#standin-topic-name", "payments-release");
+  assert.equal(textOf("#standin-topic-unsaved"), "Unsaved changes to this topic");
   await type("#standin-topic-about", "When the payments release ships");
   const empty = { about: "When the payments release ships", knowledge: [], skills: [], mcp: {}, mode: "answer" };
   why = await refusal("PUT", "/api/standin/topics/payments-release", empty, "knowledge");
@@ -320,8 +332,14 @@ async function cardCases() {
   assert.deepEqual(info.topics.map((t) => [t.name, t.description, t.knowledge, t.skills, t.mcp, t.mode, t.expert]), [[
     "payments-release", "When the payments release ships", ["payments-release"], ["release-notes"],
     { "team-wiki": ["search_pages", "list_pages"], tickets: ["get_ticket"] }, "take-message", "Megan Bowen"]]);
+  // Each topic is a card (#1849): its name and mode, what it covers, what it answers from, then
+  // Change and Remove.
   assert.equal(textOf("#standin-topic-list"),
-    "payments-release Takes messages When the payments release ships Knowledge: payments-release · Skills: release-notes · Tools: team-wiki (search_pages, list_pages); tickets (get_ticket) · Who knows it: Megan Bowen Change Remove");
+    "payments-release Takes messages When the payments release ships Knowledge payments-release Skills release-notes Tools team-wiki (search_pages, list_pages); tickets (get_ticket) Who knows it Megan Bowen Change Remove");
+  const topicCard = $("#standin-topic-list li");
+  assert.equal(textOf("#standin-topic-list li h4"), "payments-release");
+  assert.deepEqual(topicCard.querySelectorAll("dl dt").map((n) => n.textContent), ["Knowledge", "Skills", "Tools", "Who knows it"]);
+  assert.equal(textOf("#standin-topic-unsaved"), "", "the form is new again, and nothing is unsaved");
   assert.equal(textOf("#standin-topic-h"), "Add a topic", "the form is empty again");
   assert.equal($("#standin-topic-name").value, "");
   assert.equal($("#standin-topic-expert").value, "");
@@ -340,10 +358,12 @@ async function cardCases() {
   assert.ok($('input.standin-mcp-tool[value="get_ticket"]').checked && !$('input.standin-mcp-tool[value="search_tickets"]').checked);
   assert.equal($('input.standin-mcp-tools[data-server="team-wiki"]').value, "search_pages, list_pages");
   assert.equal(document.querySelector('input[name="standin-topic-mode"]:checked').value, "take-message");
+  assert.equal(textOf("#standin-topic-unsaved"), "", "filled with the topic as it is");
   tick('input.standin-skill[value="release-notes"]', false);
   tick('input.standin-mcp-tool[value="search_tickets"]');
   await type('input.standin-mcp-tools[data-server="team-wiki"]', "");
   await pick("standin-topic-mode", "answer");
+  assert.equal(textOf("#standin-topic-unsaved"), "Unsaved changes to this topic");
   await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
   assert.equal(lastToast(), "Topic payments-release saved");
   info = await saved();
@@ -382,9 +402,16 @@ async function cardCases() {
   await fire($("#standin-tab-rules"), "click");
   assert.ok(!$("#standin-panel-rules").hidden && $("#standin-panel-topics").hidden);
   info = await saved();
-  const subjects = () => document.querySelectorAll("#standin-never-list li .standin-grow").map((s) => s.textContent);
+  // The subjects are chips (#1849), each with a button that removes it as its row's Remove did,
+  // named by it; the field under them adds one.
+  const subjects = () => document.querySelectorAll("#standin-never-list li.form-chip .form-chip-text").map((s) => s.textContent);
   assert.deepEqual(subjects(), info.never.subjects);
   assert.ok(info.never.subjects.length > 0, "the default subjects show");
+  for (const chip of $("#standin-never-list").children) {
+    const remove = chip.querySelector("button");
+    assert.equal(remove.getAttribute("aria-label"), `Remove ${chip.querySelector(".form-chip-text").textContent}`);
+    assert.equal(remove.getAttribute("type"), "button");
+  }
   why = await refusal("POST", "/api/standin/never", { subject: "  " }, "subject");
   await type("#standin-never-subject", "  ");
   await submit("#standin-never-form", "#standin-never-submit", "Adding…");
@@ -404,7 +431,9 @@ async function cardCases() {
 
   assert.equal(document.querySelector('input[name="standin-audience"]:checked').value, "everyone");
   assert.ok($("#standin-allow-field").hidden && $("#standin-deny-field").hidden);
+  assert.equal(textOf("#standin-rules-unsaved"), "");
   await pick("standin-audience", "allow");
+  assert.equal(textOf("#standin-rules-unsaved"), "Unsaved changes on this tab");
   assert.ok(!$("#standin-allow-field").hidden && $("#standin-deny-field").hidden);
   await type("#standin-allow", "bob");
   why = await refusal("PUT", "/api/standin", { audience: { allow: "bob" } }, "audience.allow");
@@ -438,6 +467,7 @@ async function cardCases() {
   await type("#standin-esc-user", "megan@contoso.com");
   await submit("#standin-rules-form", "#standin-rules-submit", "Saving…");
   assert.equal(lastToast(), "Stand-in settings saved");
+  assert.equal(textOf("#standin-rules-unsaved"), "", "once saved, nothing is unsaved");
   assert.equal(dialog.querySelectorAll('[aria-invalid="true"]').length, 0);
   info = await saved();
   assert.deepEqual([info.audience.everyone, info.audience.allow], [false, ["adele@contoso.com", "bob@contoso.com"]]);
@@ -1070,6 +1100,8 @@ async function listeningCases() {
   };
   /// The count under the brief of the control `id`, and whether it warns.
   const countOf = (id) => [$(`#${id}-count`).textContent, $(`#${id}-count`).className.includes("warn-text")];
+  /// The mention names' chips (#1849), as the tab shows them.
+  const mentionChips = () => document.querySelectorAll("#standin-mention-list li.form-chip .form-chip-text").map((n) => n.textContent);
 
   // The card's Last poll says which chats and channels the polls read, and when.
   await S.loadStandin();
@@ -1090,6 +1122,10 @@ async function listeningCases() {
   assert.equal($("#standin-tab-listening").getAttribute("aria-selected"), "true");
   assert.equal(document.querySelector('input[name="standin-unlisted"]:checked').value, "one-on-one-and-mentions");
   assert.equal($("#standin-mention-names").value, "");
+  assert.deepEqual(mentionChips(), []);
+  assert.equal(textOf("#standin-mention-list"), "None yet: only Teams @mentions count.");
+  assert.ok(!$("#standin-find-section").open, "adding a place is a section of its own, folded while places are listed");
+  assert.equal(textOf("#standin-listening-unsaved"), "");
   assert.equal(textOf("#standin-mention-names-hint"), "Names besides your display name, Alice Smith, separated by commas. Once you "
     + "add one, in a chat set to When I'm mentioned, a message that names it or your display name as whole words counts as "
     + "mentioning you; without any, only Teams @mentions count.");
@@ -1149,6 +1185,14 @@ async function listeningCases() {
   assert.deepEqual(listed(), [["Design review", "mentioned", "away"], ["Platform / General", "mentioned", "away"]]);
   assert.equal(document.activeElement, modeOf("Design review"));
   assert.equal(textOf("#standin-listened-status"), "Design review added: set how it listens there, then save changes.");
+  assert.equal(textOf("#standin-listening-unsaved"), "Unsaved changes on this tab");
+  // Each place is a compact row (#1849): its name and what it is beside its mode, when it
+  // answers and Remove; what it answers from there comes under it.
+  const row = entryOf("Design review").querySelector(".standin-place-row");
+  assert.ok(row.contains(modeOf("Design review")) && row.contains(whenOf("Design review"))
+    && row.contains($('button[aria-label="Remove Design review"]')));
+  assert.equal(words(row.querySelector(".standin-place-what")), "Design review Group chat");
+  assert.ok(!row.contains($("#standin-chats-0-topics")) && entryOf("Design review").contains($("#standin-chats-0-topics")));
   const added = $('button[aria-label="Design review is listed"]');
   assert.ok(added.disabled && added.textContent === "Listed", "a listed chat can't be added twice");
   assert.deepEqual((await listening()).chats, [], "adding saves nothing");
@@ -1326,9 +1370,48 @@ async function listeningCases() {
   assert.deepEqual(answersOf("Payments / Releases"), {
     topics: "team", picked: null, hint: "As its team Payments does: payments-release.", off: "take-message", brief: longest,
   });
-  assert.equal($("#standin-mention-names").value, "Belton, BA");
+  // The names typed are chips once saved (#1849), and the field is empty for more.
+  assert.deepEqual(mentionChips(), ["Belton", "BA"]);
+  assert.equal($("#standin-mention-names").value, "");
   assert.equal(document.querySelector('input[name="standin-unlisted"]:checked').value, "one-on-one");
+  assert.equal(textOf("#standin-listening-unsaved"), "", "once saved, nothing is unsaved");
   assert.equal(await submit("#standin-listening-form"), 0, "a saved form sends nothing");
+
+  // A chip's button takes its name off, and Add names adds what is typed, each once whatever its
+  // case, saving nothing until Save changes, which sends the chips and what is typed but not
+  // added yet, as Enter in the field does.
+  await fire($('button[aria-label="Remove mention name BA"]'), "click");
+  assert.deepEqual(mentionChips(), ["Belton"]);
+  assert.equal(document.activeElement, $('button[aria-label="Remove mention name Belton"]'));
+  assert.equal(textOf("#standin-mention-status"), "BA removed: save changes to stop counting it.");
+  assert.equal(textOf("#standin-listening-unsaved"), "Unsaved changes on this tab");
+  await type("#standin-mention-names", "belton, Bel A");
+  sent = requests.length;
+  await fire($("#standin-mention-add"), "click");
+  assert.equal(requests.length, sent, "adding a name saves nothing");
+  assert.deepEqual(mentionChips(), ["Belton", "Bel A"]);
+  assert.equal($("#standin-mention-names").value, "");
+  assert.equal(document.activeElement, $("#standin-mention-names"));
+  assert.equal(textOf("#standin-mention-status"), "Bel A added: save changes to keep it.");
+  assert.deepEqual((await listening()).mention_names, ["Belton", "BA"]);
+  await type("#standin-mention-names", "AB");
+  sent = requests.length;
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  assert.deepEqual(bodies[sent].mention_names, ["Belton", "Bel A", "AB"]);
+  assert.deepEqual((await listening()).mention_names, ["Belton", "Bel A", "AB"]);
+  assert.deepEqual(mentionChips(), ["Belton", "Bel A", "AB"]);
+  assert.equal(textOf("#standin-listening-unsaved"), "");
+  // Back to the names the rest of these cases, and tests/ui.rs, expect: two chips taken off, and
+  // a name typed, saved with the one left.
+  await fire($('button[aria-label="Remove mention name AB"]'), "click");
+  assert.equal(document.activeElement, $('button[aria-label="Remove mention name Bel A"]'));
+  await fire($('button[aria-label="Remove mention name Bel A"]'), "click");
+  assert.deepEqual(mentionChips(), ["Belton"]);
+  await type("#standin-mention-names", "BA");
+  sent = requests.length;
+  await submit("#standin-listening-form");
+  assert.deepEqual(bodies[sent].mention_names, ["Belton", "BA"]);
+  assert.deepEqual(mentionChips(), ["Belton", "BA"]);
 
   // Last poll now names the chat it read by its name, as it is listed.
   info = await saved();
@@ -1905,7 +1988,10 @@ async function thresholdsCases() {
   let topic = await topicOf();
   assert.deepEqual([topic.post_at, topic.draft_at, topic.fresh_days], [85, 60, 90]);
   assert.equal(lastToast(), "Topic payments-release saved");
-  assert.ok(textOf("#standin-topic-list").includes("Thresholds: post at 85, draft at 60 · Fresh for 90 days"), textOf("#standin-topic-list"));
+  // Its card lists them (#1849): its thresholds, then how long its knowledge is fresh.
+  assert.ok(textOf("#standin-topic-list").includes("Thresholds post at 85, draft at 60 Fresh for 90 days"), textOf("#standin-topic-list"));
+  assert.deepEqual($('button[aria-label="Change payments-release"]').closest("li").querySelectorAll("dl dt").map((n) => n.textContent),
+    ["Knowledge", "Skills", "Tools", "Thresholds", "Fresh for"]);
   const onboarding = words($('button[aria-label="Change onboarding"]').closest("li"));
   assert.ok(!onboarding.includes("Thresholds"), `a topic without its own shows none: ${onboarding}`);
   // Changed, they show; emptied, the defaults apply again.
@@ -1917,7 +2003,7 @@ async function thresholdsCases() {
   assert.deepEqual([bodies[sent].post_at, bodies[sent].draft_at, bodies[sent].fresh_days], [null, null, null]);
   topic = await topicOf();
   assert.deepEqual([topic.post_at, topic.draft_at, topic.fresh_days], [null, null, null]);
-  assert.ok(!textOf("#standin-topic-list").includes("Thresholds:"), textOf("#standin-topic-list"));
+  assert.ok(!textOf("#standin-topic-list").includes("Thresholds"), textOf("#standin-topic-list"));
 
   // Where it listens: the chat's own show, with the defaults in their place and hints.
   await fire($("#standin-tab-listening"), "click");
@@ -1929,6 +2015,10 @@ async function thresholdsCases() {
     assert.ok(textOf(`#${id}-${key}-hint`).includes(`or ${fallback}, the default`), textOf(`#${id}-${key}-hint`));
   }
   assert.ok(textOf(`#${id}-post-at-hint`).endsWith("Where both set one, the higher applies."));
+  // Under the place's row (#1849), in the grid of what it answers from there, after its brief.
+  const answersGrid = $(`#${id}-brief`).closest(".standin-place-answers");
+  assert.ok(answersGrid && answersGrid.contains($(`#${id}-post-at`)) && answersGrid.contains($(`#${id}-draft-at`)));
+  assert.ok(!$(`#${id}-post-at`).closest(".standin-place-row"), "the thresholds aren't in the place's row");
   audit(dialog);
   inOrder(dialog, `#${id}-brief`, `#${id}-post-at`, `#${id}-draft-at`, "#standin-listening-submit");
   // Crossed: refused next to draft at, in the server's words, saving nothing.
@@ -1969,8 +2059,9 @@ async function labelCases() {
   assert.equal(textOf("#standin-confidence-label-hint"),
     "Each answer says it in a word, with its sources, like \"High confidence · from 2 sources\", never the score. On by default.");
   audit(dialog);
-  inOrder(dialog, "#standin-retention", "#standin-digest-daily", "#standin-confidence-label", "#standin-general-cancel",
-    "#standin-general-submit");
+  // The last of Replies (#1849), before Digest and retention.
+  inOrder(dialog, "#standin-agent", "#standin-confidence-label", "#standin-digest-daily", "#standin-retention",
+    "#standin-general-cancel", "#standin-general-submit");
 
   // Off: saved alone, and shown so when the dialog opens again.
   tick("#standin-confidence-label", false);
@@ -2281,11 +2372,71 @@ async function accessibilityCases() {
   await key("Escape");
   await fire($("#standin-open"), "click");
   audit(dialog);
+  // Status, Replies, then Digest and retention (#1849): the away message is in Status, after
+  // When you count as away; Your name opens Replies, before the label, and Tell askers how sure
+  // it is ends it.
   inOrder(dialog, "#standin-close", "#standin-tab-general", "#standin-panel-general", "#standin-enabled",
-    'input[name="standin-away"]', "#standin-owner-name", "#standin-label", "#standin-away-message", "#standin-model",
-    "#standin-agent", "#standin-retention", "#standin-general-cancel", "#standin-general-submit");
+    'input[name="standin-away"]', "#standin-away-message", "#standin-owner-name", "#standin-label", "#standin-model",
+    "#standin-agent", "#standin-confidence-label", "#standin-digest-daily", "#standin-retention", "#standin-general-cancel",
+    "#standin-general-submit");
   assert.deepEqual(stops(dialog).filter((n) => n.matches("[role=tab]")).map((n) => n.id), ["standin-tab-general"],
     "the tabs are one stop: the arrow keys move between them");
+
+  // Each tab in sections (#1849), each a heading and a line saying what it holds, then its
+  // controls, with the dialog's headings in order (none skips a level).
+  const SECTIONS = {
+    "#standin-panel-general": [
+      ["Status", ["#standin-enabled", "#standin-away", "#standin-away-message"]],
+      ["Replies", ["#standin-owner-name", "#standin-label", "#standin-model", "#standin-agent", "#standin-confidence-label"]],
+      ["Digest and retention", ["#standin-digest-daily", "#standin-retention"]],
+    ],
+    "#standin-topic-form": [
+      ["The topic", ["#standin-topic-name", "#standin-topic-about"]],
+      ["What it answers from", ["#standin-topic-knowledge", "#standin-topic-skills", "#standin-topic-mcp"]],
+      ["How it answers", ["#standin-topic-mode", "#standin-topic-expert"]],
+      ["Confidence", ["#standin-topic-post-at", "#standin-topic-draft-at", "#standin-topic-fresh-days"]],
+    ],
+    "#standin-panel-listening": [
+      ["Chats you haven't listed", ["#standin-unlisted"]],
+      ["Mention names (optional)", ["#standin-mention-list", "#standin-mention-names", "#standin-mention-add"]],
+      ["Places", ["#standin-listened-list"]],
+      ["Add a chat, team or channel", ["#standin-find-form", "#standin-find-list"]],
+      ["Last poll", ["#standin-read-list"]],
+    ],
+    "#standin-panel-rules": [
+      ["Never answers", ["#standin-never-list", "#standin-never-subject", "#standin-never-submit"]],
+      ["Who it answers", ["#standin-audience", "#standin-allow", "#standin-deny"]],
+      ["What it may share", ["#standin-labels"]],
+      ["Urgent issues", ["#standin-esc-name", "#standin-esc-user"]],
+      ["Limits", ["#standin-per-day", "#standin-cooldown"]],
+    ],
+    "#standin-panel-try": [
+      ["Try a question", ["#standin-try-asker", "#standin-try-place", "#standin-try-question"]],
+      ["Result", ["#standin-try-result"]],
+    ],
+  };
+  const headingOf = (section) => words(section.querySelector("h3, h4"));
+  for (const [root, sections] of Object.entries(SECTIONS)) {
+    const shownSections = $(root).querySelectorAll(".form-section").filter((s) => !s.matches(".standin-topic"));
+    assert.deepEqual(shownSections.map(headingOf), sections.map(([heading]) => heading), `${root}'s sections`);
+    for (const [heading, held] of sections) {
+      const section = shownSections.find((s) => headingOf(s) === heading);
+      assert.ok(section.querySelector(".form-section-about"), `${heading} says what it holds`);
+      for (const sel of held) assert.ok(section.contains($(sel)), `${sel} is in ${heading}`);
+    }
+  }
+  let level = 2;
+  for (const heading of dialog.querySelectorAll("h2, h3, h4")) {
+    const at = Number(heading.localName.slice(1));
+    assert.ok(at <= level + 1, `${desc(heading)} (h${at}) skips a level after h${level}`);
+    level = at;
+  }
+  for (const id of ["general", "listening", "rules"]) {
+    const footer = $(`#standin-${id}-submit`).closest(".form-footer");
+    assert.ok(footer && footer.contains($(`#standin-${id}-cancel`)) && footer.contains($(`#standin-${id}-unsaved`)),
+      `${id}'s footer holds Cancel, Save changes and what is unsaved`);
+    assert.equal($(`#standin-${id}-submit`).textContent, "Save changes");
+  }
 
   // An error shows, tied to its field, in both themes' colors.
   await type("#standin-retention", "0d");

@@ -70,15 +70,13 @@ async function loadOps() {
   const kb = $("#kb-list");
   state.knowledge = ops.knowledge;
   $("#kb-count").textContent = ops.knowledge.length;
-  kb.replaceChildren(...(ops.knowledge.length ? ops.knowledge.map((k) => {
+  kb.replaceChildren(...(ops.knowledge.length ? ops.knowledge.map((k, i) => {
     // Imported from Microsoft 365: its labels decide which peers it may go to.
     const origin = knowledgeOrigin(k.workiq);
     const cut = k.cut && !k.tsg;
     return el("li", {},
-      el("button", {
-        type: "button", class: "run-open", onclick: () => openTopic(k.name),
-        "aria-label": `Open knowledge topic ${k.name}${origin ? ` (${origin.text})` : ""}, ${sharingSummary(k.sharing)}${cut ? ", cut to fit the size kept" : ""}`,
-      },
+      listOpener(`kb-about-${i}`, () => openTopic(k.name),
+        `Open knowledge topic${origin ? ` (${origin.text})` : ""}, ${sharingSummary(k.sharing)}${cut ? ", cut to fit the size kept" : ""}`,
       el("span", { class: "task-title", text: k.name }),
       el("span", { class: "kb-facts" },
         origin ? el("span", { class: "muted small kb-origin", title: origin.title, text: origin.text }) : null,
@@ -91,6 +89,18 @@ async function loadOps() {
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
   // What other people's agents shared with their tasks here, waiting for you (#1551).
   await loadReceivedKnowledge();
+}
+
+/** A Knowledge or Skills line's button, opening its topic or skill with `onclick`, and its
+ * description. The button is named by what it shows (`shown`), as WCAG 2.5.3 (axe's
+ * label-content-name-mismatch) wants; the rest it says (`about`: what it opens, where it came
+ * from, who it goes to) is its description, by reference to a hidden element (`id`), so it is
+ * read only as that. */
+function listOpener(id, onclick, about, ...shown) {
+  return [
+    el("button", { type: "button", class: "run-open", onclick, "aria-describedby": id }, ...shown),
+    el("span", { id, hidden: true, text: about }),
+  ];
 }
 
 /** What the Health card says of the mains Fix main first watches (#1879, `fix_main` of
@@ -355,11 +365,9 @@ async function loadSkills() {
   state.agents = res.agents ?? [];
   $("#skills-summary").textContent = `Skills (${res.skills.length})`;
   // Your own skills show who plan steps may give them to (#1551); others go wherever named.
-  $("#skill-list").replaceChildren(...res.skills.map((s) => el("li", {},
-    el("button", {
-      type: "button", class: "run-open", onclick: () => openSkill(s.name),
-      "aria-label": `Open skill ${s.name}${s.source === "profile" ? `, ${sharingSummary(s.sharing)}` : ""}`,
-    },
+  $("#skill-list").replaceChildren(...res.skills.map((s, i) => el("li", {},
+    listOpener(`skill-about-${i}`, () => openSkill(s.name),
+      `Open skill${s.source === "profile" ? `, ${sharingSummary(s.sharing)}` : ""}`,
     el("span", { class: "task-title", text: s.name }),
     el("span", { class: "kb-facts" },
       el("span", { class: `badge ${s.source === "profile" ? "ok" : "neutral"}`, text: s.source }),
