@@ -400,7 +400,8 @@ pub struct Evidence {
     /// The model used for a delegated sign-off, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// On a pull request step, the GitHub checks observed for the merged head.
+    /// On a pull request step, the CI checks observed for the merged head: GitHub's, or on
+    /// Azure Repos its Azure Pipelines builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<crate::pulls::MergedPullRequest>,
     /// Another passing route did the work after the requested route failed.

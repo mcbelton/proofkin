@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-PIPELINES-MERGED-EVIDENCE",
+      "area": "azure repos",
+      "claim": "A merged Azure Repos pull request's signed evidence records the Azure Pipelines builds it passed, as a merged GitHub pull request's records its checks: once Azure DevOps confirms the pull request completed from the step's branch at a full head commit, each blocking build validation that applies to it is a required check, named as the step's card names it, with its verdict on the merged head (a result that expired once the merge updated the target branch still passed; a build of an earlier merge didn't run on the head) and how long its build took, read with az pipelines build show, which must confirm the build built that pull request's merged head. Optional and not applicable build validations and other policies aren't checks. A pull request step on Azure Repos whose pull request merged carries them in its evidence, tested against a fake az.",
+      "tests": [
+        "lib::azure_repos::a_merged_azure_pull_requests_evidence_records_the_azure_pipelines_builds_it_passed",
+        "azure_repos::on_azure_repos_a_merged_pull_requests_evidence_records_the_azure_pipelines_builds_it_passed"
+      ]
+    }
+  ]
+}

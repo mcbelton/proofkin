@@ -535,7 +535,8 @@ pub struct Opened {
     pub proof: bool,
 }
 
-/// GitHub's check results for the head of a merged pull request.
+/// The CI check results for the head of a merged pull request: GitHub's checks, or on Azure
+/// Repos its blocking build validations' Azure Pipelines builds (#1894).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergedPullRequest {
     pub number: u64,
@@ -757,7 +758,8 @@ fn ci_verdict(pull: &MergedPullRequest) -> String {
     };
     let short: String = pull.head.chars().take(12).collect();
     if deciding.is_empty() {
-        format!("GitHub reported no CI check on its merged head `{short}`")
+        // GitHub's checks, or on Azure Repos its build validations (#1894).
+        format!("no CI check was reported on its merged head `{short}`")
     } else {
         format!(
             "it {verdict} on its merged head `{short}`: {}",
@@ -1331,7 +1333,8 @@ pub trait PullRequests: Send + Sync {
     /// State and mergeability of pull request `number` of folder `share`'s repository.
     async fn status(&self, share: &str, number: u64) -> Result<Status>;
 
-    /// Confirms the merged pull request's head and reads its checks, passing or not.
+    /// Confirms the merged pull request's head and reads its checks, passing or not: on Azure
+    /// Repos, its Azure Pipelines builds.
     async fn merged_evidence(
         &self,
         _share: &str,
@@ -2088,9 +2091,9 @@ impl PullRequests for ProfilePulls {
         number: u64,
         branch: &str,
     ) -> Result<Option<MergedPullRequest>> {
-        // Azure Pipelines' builds aren't recorded in a merged pull request's evidence.
-        if self.on_azure(share) {
-            return Ok(None);
+        // On Azure Repos, its Azure Pipelines builds are its checks (#1894).
+        if let Some(azure) = self.azure(share).await? {
+            return azure.merged_builds(number, branch).await.map(Some);
         }
         let (repo, creds) = self.linked(share)?;
         let api = crate::tracker::GhApi::new(creds);
@@ -3423,7 +3426,7 @@ mod tests {
              `test`: FAILURE, `docs`: SUCCESS."
         );
         let none = ci_decided(&["claims".into()], &pull(Vec::new()));
-        let decided = "CI decided: GitHub reported no CI check on its merged head `0123456789ab`.";
+        let decided = "CI decided: no CI check was reported on its merged head `0123456789ab`.";
         assert!(none.ends_with(decided), "{none}");
         // Issue #1049: checks the boss left to the pull request's CI say that CI was their
         // gate, with its verdict.

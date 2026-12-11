@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-PIPELINES-RUN-REPORT",
+      "area": "azure repos",
+      "claim": "A run's report (report.md, proofkin runs show) calls a merged pull request's recorded checks CI checks on any host, whether they are a GitHub pull request's checks or, on Azure Repos, its Azure Pipelines builds: its pull request step lists them under \"CI checks for pull request #N merged at `HEAD`:\", and a run without claims that they decide says \"No claims; CI checks are recorded with the pull request step below.\" It doesn't call them GitHub checks (#1894).",
+      "tests": [
+        "lib::runs::the_run_report_lists_a_merged_pull_requests_ci_checks_on_any_host"
+      ]
+    }
+  ]
+}
