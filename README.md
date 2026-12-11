@@ -2422,9 +2422,10 @@ report after api,tests @helper Write a one-paragraph status report
   at least 3 days and 70% of the days watched, lasting 30 minutes to 20 hours, is a usual
   absence (*away 00:20–06:00 daily*). The agent keeps 21 days of it in the profile's
   `peer-presence.json`, with when it was up and an outage still going on when it stopped.
-  It expects a step to take 30 minutes plus the usual time of its checks on that member
-  (the median of its last 5 passing runs), at most its `timeout=`. It doesn't start a squad
-  step on a member whose next usual absence starts before the step should end, or has
+  It expects a step to take 30 minutes for its model, at most its `timeout=`, plus the usual
+  time of its checks on that member (the median of its last 5 passing runs), which its
+  timeout doesn't cap ([check time and timeouts](docs/check-time.md)). It doesn't start a
+  squad step on a member whose next usual absence starts before the step should end, or has
   started, if another member can run it: the step goes to that member, even one it has to
   wait for; its card says why (*on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the
   last 7 days), which starts in 50 min, and this step should take about 1 h 10 min*). If
@@ -2588,12 +2589,17 @@ report after api,tests @helper Write a one-paragraph status report
   long as its timeout: its work brought up to date with the repository, or a pull request
   round merging main ([merge time and timeouts](docs/merge-time.md)). Past that, the time it
   merges counts, so a merge that doesn't end can't hold its slot: a step runs at most twice
-  its timeout. Once its task runs, its card says how much of its timeout it has used
-  (*Timeout: ran 16 min of its 1 h, not counting 25 min merging its base branch*), and while
-  its member merges, whether this time counts. If its timeout still cancels it while it
-  merges (it merged longer than its timeout, or a member on an older release doesn't say
-  when it merges), the boss runs it again by itself, once, with twice the timeout it ran
-  with, at most 7 days. Work
+  its timeout, not counting its checks. The time its member runs the step's checks after its
+  model (`verify=`, on each attempt) doesn't count either, and has no limit of the timeout's:
+  the checks keep their own limits, so a step whose model finishes in time isn't cancelled
+  while its checks run ([check time and timeouts](docs/check-time.md)). Once its task runs,
+  its card says how much of its timeout it has used (*Timeout: ran 52 min of its 1 h, not
+  counting 25 min merging its base branch; checks 14 min, counted apart*), and while its
+  member merges, whether this time counts. If its timeout still cancels it while it merges
+  (it merged longer than its timeout, or a member on an older release doesn't say when it
+  merges) or while it runs its checks (a member that doesn't say so, only its words show
+  it), the boss runs it again by itself, once, with twice the timeout it ran with, at most
+  7 days. Work
   the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
   from its start. To give a step its timeout cancelled more time, resume it with a new
   timeout ([resuming a run](#run-resume)).
@@ -3233,6 +3239,11 @@ timeout, or a member on an older release doesn't say when it merges), the boss r
 again by itself, once, with twice the timeout it ran with, at most 7 days
 (`timeout=2h` runs again with `timeout=4h`); a pull request step goes on with its pull
 request ([merge time and timeouts](docs/merge-time.md)). A second timeout fails it.
+The time the runtime runs a step's checks after its model counts apart from its `timeout=`
+too, with no limit of the timeout's: each check keeps its own. A step its timeout still
+cancels while it runs them (a member that doesn't say so, only its words show it) runs again
+once the same way ([check time and timeouts](docs/check-time.md)); a step runs again so once
+in all.
 A resume places steps as a run does: a squad or `#any` step doesn't go to a
 member whose provider refused its model at session start in the last 30 minutes
 (`proofkin plans model-refusal <minutes> --profile boss` changes this), or whose model list
@@ -4216,7 +4227,9 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 - **Its timeout**: once its task runs, a plan step with a `timeout=` also says how much of
   its timeout it has used, as the boss counts it: "Timeout: ran 16 min of its 1 h" on its
   card in the web UI (`progress.timeout`). Only the time its task runs counts, not the time
-  it waited at its peer before it started ([squads and plans](#squads-and-plans)).
+  it waited at its peer before it started ([squads and plans](#squads-and-plans)), nor the
+  time its checks ran after its model, which it says apart: "Timeout: ran 52 min of its 1 h;
+  checks 14 min, counted apart" ([check time and timeouts](docs/check-time.md)).
 - **Team**: a team step's lead reports each step of its team run (below), with the same
   status for each one, nested level by level.
 - **Reconnecting**, and **moved here** for a squad step that went to another member.
@@ -5630,7 +5643,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
-| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, or the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)). A timeout while it merges runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
@@ -5775,7 +5788,8 @@ review @alice:app verify=test Check the change:
   counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
   doesn't count either; Claude and Codex runs have no limit of their own; a step's
   `timeout=`, which counts all the time its task runs except [merging its base
-  branch](docs/merge-time.md), stops any sooner). A run that stops
+  branch](docs/merge-time.md) and [its checks after the model](docs/check-time.md), stops
+  any sooner). A run that stops
   before the model finishes (it runs out of time, or its provider fails) is a failed attempt:
   with attempts left, the next one goes on in the same worktree, told why the last run
   stopped. After a Copilot run, the next attempt also sees the worktree's changes since
@@ -5816,8 +5830,10 @@ review @alice:app verify=test Check the change:
   dependencies**). These runs help the model find mistakes before it finishes; they
   aren't evidence. The runtime runs the checks again after the model, and only those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
-  this machine (3 checks running)**. A step's own `timeout=` still counts that wait, as it
-  counts all the time the step's task runs, except the time it merges its base branch in.
+  this machine (3 checks running)**. A step's own `timeout=` doesn't count that wait, nor
+  the time the runtime's checks run: it counts them apart, and each check keeps its own
+  limit ([check time and timeouts](docs/check-time.md)). It does count the time the model
+  waits for its own checks, as part of the time its model works.
 - **Approvals**: the approver sees the request in their web UI (**Waiting for your
   approval**) or terminal (`/approvals`, then `/approve <n> [note]` or `/reject <n> <why>`).
   The answer is signed with their key. Approvers only need to be allowlisted; they need no

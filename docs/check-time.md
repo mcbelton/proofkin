@@ -1,0 +1,72 @@
+# Check time and timeouts
+
+Issue [#2004](https://github.com/mcbelton/proofkin/issues/2004). After a step's model
+finishes, the runtime on its member runs the step's checks, and it runs them again after each
+later attempt. On a busy machine that takes a while: `changed` alone can take 7 minutes, and
+fmt and clippy 3 more. On 2026-12-10 a review with `timeout=60m` whose model finished its
+first attempt in about 45 minutes was cancelled at the hour while the runtime ran its checks:
+its finished work was thrown away, its plan failed, and a plan waiting for it waited for a
+person. So the time the runtime's checks take counts apart from a step's `timeout=`, as the
+time it waits in a queue does ([#1629](../README.md#squads-and-plans)) and the time it merges
+its base branch in does ([merge time and timeouts](merge-time.md)).
+
+## What counts apart
+
+A step's `timeout=` leaves out the time its member says it runs the step's checks after its
+model:
+
+- the checks the step was given (`verify=`, with those its folder's
+  [plan conventions](plan-conventions.md) add), such as fmt, clippy and changed, after each
+  attempt's model;
+- a failed check run again on the commit the step started from, to see whether it fails
+  without the change;
+- the wait for a check slot on the member's machine, or for its memory, disk space or
+  processors, before a check starts;
+- a pull request step's round: its checks after its model. In a round that merges its base
+  branch in, they are [merge time](merge-time.md), as before.
+
+Its member says so with each progress it reports then: its phase is *checking*, as in
+*attempt 1 of 2: running check clippy (2 of 3); fmt passed*. The clock stops, as it does
+while the step waits in a queue, and starts again once its member reports anything else,
+such as its next attempt's model working or the work being committed. That time is neither
+time it ran nor time it waited: the card says it apart, *Timeout: ran 52 min of its 1 h;
+checks 14 min, counted apart* (with merge time too: *ran 52 min of its 1 h, not counting
+25 min merging its base branch; checks 14 min, counted apart*). A cancellation still says
+only how long the step ran and had waited.
+
+Everything else its task does still counts: its model working on each attempt, the checks its
+model runs itself while it works (`run_check`), bringing its work up to date with the
+repository (resolving the conflicts that leaves is [merge time](merge-time.md)), and
+committing it. A model that itself runs past `timeout=` is cancelled as before, whichever
+attempt it is on: a step with `timeout=1h` whose model works 30 minutes, whose checks then
+run 20 and fail, and whose next attempt's model works 40 more, is cancelled once its models
+have worked an hour, 80 minutes after it started.
+
+## Their own limits
+
+The time the checks take counts apart with no limit of the timeout's, unlike merge time:
+each check keeps its own limit on its member (30 minutes a run for a step's checks), and a
+check that runs out of time stops the task without using an attempt. So a step whose model
+finishes within its `timeout=` isn't cancelled while its checks run, however long they take.
+Like a wait in a queue, a wait for a check slot or for the machine's resources has no limit.
+The boss counts them apart too when it estimates how long a step should take, to place it
+around a member's [usual absence](usual-absences.md#how-a-steps-expected-length-is-estimated):
+its timeout caps only its model's half hour, not its checks' usual time.
+
+## A timeout while its checks run
+
+A member that doesn't say it runs a step's checks, only its words show it (*running check
+...*, *checking whether ... fails without the change* or *waiting for a check slot*), has
+that time counted, so its step's timeout may still cancel it while its checks run. Then the
+boss runs it again by itself, once, with **twice the timeout it ran with**, at most 7 days,
+as it does for a timeout while it merges: a step with `timeout=1h` runs again with
+`timeout=2h`. Its card and result say so: *run again with timeout=2h: its timeout=1h
+cancelled it while it ran its checks*.
+
+A step runs again so once in all, whether its timeout cancelled it while it merged or while
+it ran its checks. Its timeout cancelling it a second time fails it, as any timeout does;
+[Resume…](../README.md#run-resume) can then give it a new timeout. A step its timeout cancels
+while its model works fails as before.
+
+A restart of the boss while the step runs again starts its clock over, as for any step, with
+the timeout the plan gives it.

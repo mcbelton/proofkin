@@ -22,10 +22,11 @@ or resolves the conflicts that brings:
 
 Its member says so with each progress it reports then (`merging` in the step's progress).
 The clock stops, as it does while the step waits in a queue, and starts again once its member
-reports anything else, such as its checks. That time is neither time it ran nor time it
-waited: the card says it apart, *Timeout: ran 16 min of its 1 h, not counting 25 min merging
-its base branch*. While its member merges, the card's Timeout line adds *merging its base
-branch now, which doesn't count*.
+reports anything else that counts, such as its model working again; its checks after the
+model count apart too ([check time and timeouts](check-time.md)). That time is neither time
+it ran nor time it waited: the card says it apart, *Timeout: ran 16 min of its 1 h, not
+counting 25 min merging its base branch*. While its member merges, the card's Timeout line
+adds *merging its base branch now, which doesn't count*.
 
 ## Up to as long as its timeout
 
@@ -35,11 +36,11 @@ merge that doesn't end (resolving conflicts, then bringing main in and resolving
 long as main moves, or a run that hangs) would otherwise hold its slot with nothing to stop
 it. Once a step has merged as long as its timeout, the time it merges counts toward its
 timeout, as the time it runs does: a step runs at most twice its timeout in all, not counting
-the time it waits or is paused. While it merges then, the card's Timeout line says *merging
-its base branch now, which counts: it has merged as long as its timeout*. A step with
-`timeout=1h` whose model works 40 minutes, then whose member stays merging, is cancelled two
-hours after it started (*ran 1 h of its 1 h, not counting 1 h merging its base branch*), and
-runs again as below.
+the time it waits, is paused or runs its checks. While it merges then, the card's Timeout
+line says *merging its base branch now, which counts: it has merged as long as its timeout*.
+A step with `timeout=1h` whose model works 40 minutes, then whose member stays merging, is
+cancelled two hours after it started (*ran 1 h of its 1 h, not counting 1 h merging its base
+branch*), and runs again as below.
 
 ## A timeout while it merges
 
@@ -55,8 +56,9 @@ result say so: *run again with timeout=4h: its timeout=2h cancelled it while it 
 base branch*.
 
 Its timeout cancelling it a second time fails it, as any timeout does; [Resume…](../README.md#run-resume)
-can then give it a new timeout. A step its timeout cancels while it does anything else fails
-as before.
+can then give it a new timeout. A step its timeout cancels while it runs its checks runs
+again the same way ([check time and timeouts](check-time.md)), once in all; while it does
+anything else, it fails as before.
 
 A restart of the boss while the step runs again starts its clock over, as for any step, with
 the timeout the plan gives it.

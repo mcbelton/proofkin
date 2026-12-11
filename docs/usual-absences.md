@@ -34,8 +34,10 @@ So the boss learns when each peer is usually away and plans around it.
 A step is expected to take half an hour for its model's work, plus the time its checks
 (`verify=`) typically take that member in the step's folder: the median of its last five
 passing runs, as the boss's evidence runs say. Without such a run there, it takes the longest
-another member of the squad typically takes. A step with a `timeout=` is expected to take at
-most that.
+another member of the squad typically takes. A step's `timeout=` caps only its model's half
+hour, as the time its checks take counts apart from its timeout
+([check time and timeouts](check-time.md)): a step with `timeout=20m` whose checks typically
+take 25 minutes is expected to take 45.
 
 ## Placing a step
 

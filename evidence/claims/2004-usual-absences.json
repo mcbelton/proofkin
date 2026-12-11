@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHECK-TIME-2004-ABSENCES",
+      "area": "plans",
+      "claim": "A step's checks count apart from its timeout=, so its timeout caps only its model's half hour of the time the boss expects it to take when it places it before a member's usual absence (issues #1943, #2004). A step with timeout=20m whose test check typically takes w1 25 minutes should take 45 minutes there, not 20, so at 23:40 it isn't started on w1, usually away from 00:20, its card saying why (it is usually away 00:20-06:00 (6 of the last 7 days), which starts in 40 min, and this step should take about 45 min).",
+      "tests": [
+        "lib::plan::absences::a_steps_timeout_doesnt_cap_the_time_its_checks_should_take"
+      ]
+    }
+  ]
+}

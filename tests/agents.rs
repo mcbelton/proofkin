@@ -16648,6 +16648,62 @@ async fn a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slo
     wait_stopped(&stopped, 3).await;
 }
 
+/// Issue #2004, through a run: the time the runtime runs a step's checks after its model
+/// doesn't use up its `timeout=`. Its model answers at once, then its check runs 40 s, longer
+/// than the step's `timeout=35s`; its worker says it runs its checks meanwhile, so the step is
+/// done, not cancelled, and its card says the time its checks ran apart. Were that time
+/// counted, its timeout would cancel it while the check ran.
+#[tokio::test]
+async fn a_steps_timeout_leaves_out_the_time_the_runtime_runs_its_checks() {
+    let repo = git_repo();
+    let slow = if cfg!(windows) {
+        "slow=ping -n 41 127.0.0.1 >nul"
+    } else {
+        "slow=sleep 40"
+    };
+    let model = Arc::new(FakeExecutor {
+        providers: vec![Provider::Copilot],
+        dropped: Arc::default(),
+    });
+    let (_worker, (boss, _be)) =
+        dependency_worker_with(repo.path(), model, &[slow.to_owned()]).await;
+    let plan = Plan::parse("build @worker:app verify=slow timeout=35s create built.txt").unwrap();
+    let mut said = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+            if let StepState::Running {
+                progress: Some(progress),
+                ..
+            } = state
+                && let Some(used) = &progress.timeout
+            {
+                said.push(used.text.clone());
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let StepState::Done {
+        evidence: Some(evidence),
+        ..
+    } = &states["build"]
+    else {
+        panic!("{:?}", states["build"]);
+    };
+    assert_eq!(evidence.checks.len(), 1);
+    assert!(
+        evidence.checks[0].name == "slow" && evidence.checks_passed(),
+        "{}",
+        evidence.checks[0].output
+    );
+    assert!(
+        said.iter()
+            .any(|text| text.contains(" of its 35 s; checks ") && text.ends_with(", counted apart")),
+        "{said:?}"
+    );
+}
+
 /// Issue #1839: plans 1 and 2, both normal, each send a step to the worker while both its slots
 /// are busy, plan 1's first: it waits first in the worker's queue. Raising plan 2's priority
 /// tells the worker, which puts plan 2's step first: the boss sees it first in the worker's

@@ -39,6 +39,12 @@ pr_labels: windows
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
 | `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
 
+The time the runtime runs a step's `verify=` checks after its model, those a `verify:`
+convention adds among them, counts apart from the step's `timeout=`, on each attempt
+([check time and timeouts](check-time.md)): a convention that adds a slow check, such as
+`changed`, doesn't use up the timeouts of the steps it adds it to, and each check keeps its
+own limit.
+
 The text after the front matter covers everything else, in the repository's own words. The
 model follows it. Proofkin doesn't enforce it.
 
