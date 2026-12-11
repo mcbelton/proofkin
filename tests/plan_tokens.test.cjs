@@ -38,6 +38,7 @@ const partCases = [
   // Headers, with their values.
   ["track: #12", "header:track: issue:#12"],
   ["track: acme/app#7", "header:track: issue:acme/app#7"],
+  ["track: ado:acme/shop#42", "header:track: issue:ado:acme/shop#42"],
   ["track: off", "header:track: value:off"],
   ["track: Fix the #3 crash", "header:track: text:Fix the issue:#3 text:crash"],
   ["track:", "header:track:"],

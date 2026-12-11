@@ -467,6 +467,61 @@ cases.push(
   ["setting it again replaces the line", planText.setTrack("// c\ntrack: off\na @x Do it", "#4"), "// c\ntrack: #4\na @x Do it"],
   ["no value takes it out", planText.setTrack("track: #4\na @x Do it", null), "a @x Do it"],
   ["no value takes out a last line too", planText.setTrack("a @x Do it\ntrack: off", null), "a @x Do it"],
+  // An existing work item in Azure Boards (#1891), read as src/plan.rs NamedWorkItem::parse reads
+  // ado:<organization>/<project>#N: its project tracks the run.
+  ["track: ado:organization/project#N works on that work item, in its project",
+    JSON.stringify(planText.trackOf("track: ado:acme/shop#42\na @x Do it")),
+    JSON.stringify({ kind: "workitem", id: 42, organization: "acme", project: "shop", repo: "ado:acme/shop" })],
+  ["a work item is named in any case, with the spaces the parser trims, as the agent names it",
+    JSON.stringify(["ADO:acme/shop #7", " ado: acme/My Shop#007 "].map((v) => planText.workItemRef(planText.namedWorkItem(v)))),
+    JSON.stringify(["ado:acme/shop#7", "ado:acme/My Shop#7"])],
+  ["what isn't ado:organization/project#N names no work item",
+    JSON.stringify(["ado:acme/shop", "ado:acme/shop#", "ado:acme/shop#0", "ado:acme/shop#4a", "ado:acme#4",
+      "ado:acme corp/shop#4", "acme/shop#4", "#4"].map(planText.namedWorkItem)),
+    JSON.stringify([null, null, null, null, null, null, null, null])],
+  ["a track: work item without its number is one still to type, in the project it names if any",
+    JSON.stringify([planText.trackOf("track: ado:acme/shop"), planText.trackOf("track: ado:acme#4")]),
+    JSON.stringify([{ kind: "workitem", id: null, organization: "acme", project: "shop", repo: "ado:acme/shop" },
+      { kind: "workitem", id: null }])],
+  ["its project tracks the run though a GitHub repository is linked",
+    planText.trackerForPlan("track: ado:acme/shop#42\na @x Do it", { signed_in: true, tracker: { repo: "acme/app" } }).repo,
+    "ado:acme/shop"],
+  ["with the link to its project, whatever its case",
+    planText.trackerForPlan("track: ado:ACME/Shop#42", { tracker: { repo: "ado:acme/shop", work_item_type: "Bug" } }).work_item_type,
+    "Bug"],
+  ["the work item in track: means one in Azure Boards at the caret",
+    (() => {
+      const text = "track: ado:acme/shop#42";
+      return planText.partMeaning(text, planText.tokenize(text).find((t) => t.type === "issue"));
+    })(),
+    "the work item in Azure Boards the run works on: its steps become Tasks under it"],
+  // What running it does there, as the line under the choice says it.
+  ...(() => {
+    const say = (track, tracker) => {
+      const { parts, warn } = planText.trackNote(track, tracker);
+      return `${warn ? "! " : ""}${parts.map((p) => (typeof p === "string" ? p : `[${p.text}](${p.href})`)).join("")}`;
+    };
+    const shop = { repo: "ado:acme/shop" };
+    return [
+      ["a work item the plan names: a link to it, a Task per step under it, and it keeps its state",
+        say(planText.trackOf("track: ado:acme/shop#42"), shop),
+        "Running it works on [work item 42](https://dev.azure.com/acme/shop/_workitems/edit/42) in the Azure Boards of"
+        + " [acme/shop](https://dev.azure.com/acme/shop/_boards): its steps become Tasks under it. Each Task's state follows its step,"
+        + " and each result is commented on it (one that may hold Microsoft 365 content stays off Azure Boards)."
+        + " Work item 42 keeps its state; its discussion says when the run starts and how it ends."],
+      ["a work item without its number asks for it", say({ kind: "workitem", id: null }, shop),
+        "Type the number of a work item in the Azure Boards of [acme/shop](https://dev.azure.com/acme/shop/_boards):"
+        + " the run works on it, and its steps become Tasks under it."],
+      ["a GitHub issue in Azure Boards: a warning that names a work item instead", say({ kind: "issue", number: 12 }, shop),
+        "! A run tracked in Azure Boards can't work on a GitHub issue: name a work item there instead, choose New work item,"
+        + " or give a GitHub repository."],
+      ["a work item tracked in a GitHub repository: a warning that its project tracks the run",
+        say(planText.trackOf("track: ado:acme/shop#42"), { repo: "acme/app" }),
+        "! The work item is in ado:acme/shop, not acme/app: its project's Azure Boards track the run."],
+      ["one that isn't ado:organization/project#N, tracked on GitHub, says how to name it",
+        say({ kind: "workitem", id: null }, { repo: "acme/app" }), "! Name the work item as ado:organization/project#N."],
+    ];
+  })(),
   // The line under the choice says what running the plan does on GitHub.
   ...(() => {
     const repo = { repo: "acme/shop", repo_url: "https://github.com/acme/shop", login: "alice", visibility: "public",

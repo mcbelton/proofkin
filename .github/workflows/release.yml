@@ -41,7 +41,20 @@ jobs:
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+        run: |
+          # Proofkin's builds need only Ubuntu's own packages: drop the runner's sources for
+          # packages.microsoft.com, which sometimes answer 403, and try three times, as a mirror
+          # caught mid-sync can lack a package for a moment (#2007).
+          for source in /etc/apt/sources.list.d/*; do
+            if grep -qs 'packages.microsoft.com' "$source"; then sudo rm -f "$source"; fi
+          done
+          for try in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+              exit 0
+            fi
+            if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
+          done
+          exit 1
 
       # Keep line tables instead of stripping them, so that the build also writes proofkin.pdb
       # (function names and lines) for stacks from a dump of a hung agent: see the README's

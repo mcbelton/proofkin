@@ -1570,7 +1570,8 @@ async fn other_agents_draft_plans_over_mcp_and_drafting_runs_nothing() {
 }
 
 /// The owner's model, as the stand-in asks it: it routes every question to the topic
-/// payments-release and answers it from that topic, with a source.
+/// payments-release, answers it from that topic, with a source and the excerpt it cites, and
+/// finds the answer grounded.
 struct StandInModel;
 
 #[async_trait]
@@ -1582,10 +1583,16 @@ impl Executor for StandInModel {
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<proofkin::Ran> {
         let output = if task.prompt.contains("You route a question") {
             json!({ "topic": "payments-release" })
+        } else if task.prompt.contains("You check an answer") {
+            json!({ "supported": true, "on_subject": true })
         } else {
             json!({
                 "answer": "The payments release ships on 4 June.",
-                "sources": [{ "title": "What the team knows", "section": "payments-release" }],
+                "sources": [{
+                    "title": "What the team knows",
+                    "section": "payments-release",
+                    "excerpt": "What the team knows about payments-release.",
+                }],
                 "covered": true,
             })
         };

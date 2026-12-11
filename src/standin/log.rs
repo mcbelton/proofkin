@@ -1,15 +1,18 @@
 //! The stand-in's log: `standin/log.jsonl` in the owner's profile, owner-only (see
 //! docs/stand-in.md). It has an entry for each question from Teams or a peer that the stand-in
 //! decided: when it was asked, who asked it (their ID and name), where, the question, the
-//! decision and why, the reply, the sources, the model, and later whether the reply was posted.
-//! Secrets are redacted from them before they are kept, as elsewhere in Proofkin (see
-//! [`crate::redact`]).
+//! decision and why, the reply, the sources, the model and its calls, and later whether the
+//! reply was posted. Secrets are redacted from them before they are kept, as elsewhere in
+//! Proofkin (see [`crate::redact`]).
 //!
 //! The queue is every taken message, and every reply whose posting failed, that the owner
 //! hasn't marked done: `proofkin standin queue` lists it, and `proofkin standin queue done
 //! <id>` marks one done. The log keeps a question for the retention period the owner sets (see
 //! [`StandIn::retention`]), and one while it waits in the queue, for at most [`QUEUE_DAYS`]
-//! days. The agent removes the rest when it starts and once a day (see [`keep_pruned`]).
+//! days. The agent removes the rest when it starts and once a day (see [`keep_pruned`]). A
+//! clarifying question the stand-in asked waits a day for its asker's answer where it was
+//! asked (see [`awaiting`]). Neither the log nor the queue keeps the messages before a
+//! question, which reach the model only (see [`Question::before`]).
 //!
 //! The log stays on the owner's machine: it is never sent to peers, and never goes into
 //! evidence runs or the audit log, which only notes that the stand-in decided a question, with
@@ -24,8 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use super::channels::Thread;
 use super::{
-    DAY_SECS, Decision, Judgment, Posted, Question, Source, StandIn, answers, duration_secs,
-    indented,
+    DAY_SECS, Decision, Judgment, ModelUse, Posted, Question, Source, StandIn, answers,
+    duration_secs, indented,
 };
 use crate::audit::AuditLog;
 use crate::plan::timeout_text;
@@ -156,6 +159,11 @@ pub struct Entry {
     /// The provider and the model the stand-in asked, if it asked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Each call to the model for the question, by its step (topic routing, the answer and
+    /// the grounding check), and what the calls used, as the provider reported it; none when
+    /// the model wasn't called, and in entries logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_use: Option<ModelUse>,
     /// Whether the reply was posted, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting: Option<Posting>,
@@ -250,6 +258,7 @@ impl Entry {
             away_line: judged.reply.as_ref().and(judged.away_line),
             sources: judged.sources.iter().map(redacted_source).collect(),
             model: judged.model.clone(),
+            model_use: (!judged.model_use.calls.is_empty()).then(|| judged.model_use.clone()),
             posting: None,
             done: None,
             answers: Vec::new(),
@@ -287,8 +296,8 @@ impl Entry {
 
     /// The entry as `proofkin standin log` and `queue` print it: its ID and when it was asked,
     /// then who asked, where (with the channel's thread), the question, the decision and its
-    /// rule, why, the topic, the sources, the model, the reply, whether it was posted, when it
-    /// was marked done, and the owner's answers.
+    /// rule, why, the topic, the sources, the model with its calls and what they used, the
+    /// reply, whether it was posted, when it was marked done, and the owner's answers.
     pub fn describe(&self) -> String {
         let place = match self.thread() {
             Some(thread) => format!(
@@ -323,8 +332,13 @@ impl Entry {
                 .collect();
             rows.push(("sources", sources.join("\n")));
         }
-        if let Some(model) = &self.model {
-            rows.push(("model", model.clone()));
+        let model = match (&self.model, &self.model_use) {
+            (Some(model), Some(used)) => Some(format!("{model}: {}", used.describe())),
+            (Some(model), None) => Some(model.clone()),
+            (None, used) => used.as_ref().map(ModelUse::describe),
+        };
+        if let Some(model) = model {
+            rows.push(("model", model));
         }
         let reply = match &self.reply {
             Some(reply) => reply.clone(),
@@ -619,6 +633,102 @@ pub fn decided(profile: &Profile, chat: &str, id: &str) -> Result<bool> {
         .any(|entry| entry.chat == chat && entry.question_id.as_deref() == Some(id.as_str())))
 }
 
+/// How long a clarifying question waits for its asker's answer, in seconds: a day after the
+/// question it clarifies was asked (see [`awaiting`]).
+pub const CLARIFYING_WAITS_SECS: u64 = DAY_SECS;
+
+/// A clarifying question the stand-in asked that waits for its asker's answer (see
+/// [`awaiting`]), as the log keeps it: its entry's ID, where it was asked, who it asked and
+/// when the question it clarifies was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Awaited {
+    /// The ID of its entry in the log.
+    pub id: String,
+    /// The chat's ID, or the watched channel's.
+    pub chat: String,
+    /// In a watched channel, the ID of its thread's first message.
+    pub root: Option<String>,
+    /// Who it asked, by their ID (see [`Who::id`]).
+    pub asker: String,
+    /// When the question it clarifies was asked, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
+impl Awaited {
+    /// Whether a message from `sender` (their ID), sent at `at`, in seconds since the Unix
+    /// epoch, in the chat `chat`, in the thread of the message `root` for a watched channel's,
+    /// may be the answer it waits for: there, from its asker, after the question it clarifies
+    /// and less than [`CLARIFYING_WAITS_SECS`] after it.
+    pub fn awaits(&self, chat: &str, root: Option<&str>, sender: &str, at: u64) -> bool {
+        self.chat == redacted(chat)
+            && self.root == root.map(redacted)
+            && self
+                .asker
+                .trim()
+                .eq_ignore_ascii_case(redacted(sender).trim())
+            && self.at < at
+            && at < self.at.saturating_add(CLARIFYING_WAITS_SECS)
+    }
+}
+
+/// The clarifying questions in `profile`'s stand-in log that wait for their askers' answers at
+/// `now`: each question the stand-in asked to clarify (see [`Decision::Clarify`]) less than
+/// [`CLARIFYING_WAITS_SECS`] before, whose reply wasn't a failed post (a dry run's counts, as
+/// it would have been posted), and after which its asker asked nothing more in its chat, or
+/// in its thread for a watched channel's. The watcher hears its asker's next message there,
+/// whether it mentions the owner or not.
+pub fn awaiting(profile: &Profile, now: u64) -> Result<Vec<Awaited>> {
+    let entries = read(&profile.standin_log_path())?;
+    Ok(waiting_answers(&entries)
+        .filter(|awaited| now < awaited.at.saturating_add(CLARIFYING_WAITS_SECS))
+        .collect())
+}
+
+/// The clarifying question in `profile`'s stand-in log that the question asked by `asker`
+/// (their ID) at `at` in the chat `chat`, in `thread` for a watched channel's, answers, if it
+/// does: the latest that waits there for that asker's answer then (see [`Awaited::awaits`]).
+/// Its entry's ID.
+pub fn clarified(
+    profile: &Profile,
+    chat: &str,
+    thread: Option<&Thread>,
+    asker: &str,
+    at: u64,
+) -> Result<Option<String>> {
+    let entries = read(&profile.standin_log_path())?;
+    let root = thread.map(|thread| thread.root.as_str());
+    Ok(waiting_answers(&entries)
+        .filter(|awaited| awaited.awaits(chat, root, asker, at))
+        .max_by_key(|awaited| awaited.at)
+        .map(|awaited| awaited.id))
+}
+
+/// Each clarifying question in `entries` whose reply wasn't a failed post, and after which
+/// its asker asked nothing more where it was asked: no later entry from them in its chat,
+/// and in its thread for a watched channel's.
+fn waiting_answers(entries: &[Entry]) -> impl Iterator<Item = Awaited> + '_ {
+    let answered = |entry: &Entry| {
+        entries.iter().any(|later| {
+            later.at > entry.at
+                && later.chat == entry.chat
+                && later.root_id == entry.root_id
+                && later.asker.id.eq_ignore_ascii_case(&entry.asker.id)
+        })
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.decision == Decision::Clarify && entry.reply.is_some())
+        .filter(|entry| !matches!(entry.posting, Some(Posting::Failed { .. })))
+        .filter(move |entry| !answered(entry))
+        .map(|entry| Awaited {
+            id: entry.id.clone(),
+            chat: entry.chat.clone(),
+            root: entry.root_id.clone(),
+            asker: entry.asker.id.clone(),
+            at: entry.at,
+        })
+}
+
 /// The replies the stand-in gave while the owner was away in the conversation of the chat
 /// `chat`, or of its thread `thread` for a watched channel's question, to questions asked at
 /// `since` or later, as `profile`'s log keeps them (see [`Entry::away_line`]): all but those
@@ -785,6 +895,8 @@ mod tests {
             chat: "19:chat@thread.v2".to_owned(),
             at: now - age,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         }
     }
 
@@ -793,7 +905,7 @@ mod tests {
         let rule = match decision {
             Decision::Skip => 2,
             Decision::TakeMessage => 6,
-            Decision::AnswerCandidate | Decision::Answer => 8,
+            Decision::AnswerCandidate | Decision::Answer | Decision::Clarify => 8,
         };
         let reason = format!("decided {}", decision.name());
         let reply = (decision != Decision::Skip)
@@ -808,7 +920,9 @@ mod tests {
             sources: Vec::new(),
             reply,
             off_subject: None,
+            ask_for_rest: None,
             model: None,
+            model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
         }
@@ -862,7 +976,9 @@ mod tests {
             }],
             reply: Some(Reply(format!("Alice's stand-in (AI): It is {token}."))),
             off_subject: None,
+            ask_for_rest: None,
             model: Some("copilot claude-sonnet-5".to_owned()),
+            model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
         };
@@ -1103,6 +1219,84 @@ mod tests {
         };
         let error = record_posting(&profile, "nope", again).unwrap_err();
         shows(error, "the stand-in's log has no question \"nope\"");
+    }
+
+    /// A clarifying question the stand-in asked waits a day for its asker's answer where it
+    /// was asked, as the log keeps it: their next question there, in its chat, or in its
+    /// thread for a watched channel's, from their ID in any case, answers it, and then it
+    /// waits no more. A question asked with it or before it, another asker's, one in another
+    /// chat or thread and one a day later answer nothing; nor does any after a clarifying
+    /// question whose post failed, which no one read.
+    #[test]
+    fn a_clarifying_question_awaits_its_askers_answer_for_a_day_where_it_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let chat = "19:chat@thread.v2";
+        let adele = "adele@contoso.com";
+        let asked = logged(&profile, Decision::Clarify, NOW, 600);
+        let waits = awaiting(&profile, NOW).unwrap();
+        let awaited = Awaited {
+            id: asked.id.clone(),
+            chat: chat.to_owned(),
+            root: None,
+            asker: adele.to_owned(),
+            at: NOW - 600,
+        };
+        assert_eq!(waits, [awaited]);
+        let answers = |chat: &str, thread: Option<&Thread>, asker: &str, at: u64| {
+            clarified(&profile, chat, thread, asker, at).unwrap()
+        };
+        assert_eq!(
+            answers(chat, None, " ADELE@Contoso.com ", NOW),
+            Some(asked.id)
+        );
+        let thread = Thread {
+            team: "team-1".to_owned(),
+            root: "root-1".to_owned(),
+        };
+        let a_day = NOW - 600 + DAY_SECS;
+        for (chat, thread, asker, at) in [
+            (chat, None, adele, NOW - 600),
+            (chat, None, "megan@contoso.com", NOW),
+            ("19:other@thread.v2", None, adele, NOW),
+            (chat, Some(&thread), adele, NOW),
+            (chat, None, adele, a_day),
+        ] {
+            assert_eq!(
+                answers(chat, thread, asker, at),
+                None,
+                "{chat} {asker} {at}"
+            );
+        }
+        assert!(awaiting(&profile, a_day).unwrap().is_empty());
+
+        let next = question("The offsite in March", NOW, 60);
+        record(&profile, &next, None, &judged(Decision::Answer)).unwrap();
+        assert!(awaiting(&profile, NOW).unwrap().is_empty());
+        assert_eq!(answers(chat, None, adele, NOW), None);
+
+        let channel = "19:channel@thread.tacv2";
+        let in_thread = Question {
+            chat: channel.to_owned(),
+            ..question("Is it done?", NOW, 300)
+        };
+        let clarify = judged(Decision::Clarify);
+        let entry = record(&profile, &in_thread, Some(&thread), &clarify).unwrap();
+        let id = Some(entry.id.clone());
+        assert_eq!(answers(channel, Some(&thread), adele, NOW), id);
+        let other = Thread {
+            root: "root-2".to_owned(),
+            ..thread.clone()
+        };
+        assert_eq!(answers(channel, Some(&other), adele, NOW), None);
+        assert_eq!(answers(channel, None, adele, NOW), None);
+        let failed = Posting::Failed {
+            at: NOW - 290,
+            error: "Work IQ answered 500".to_owned(),
+        };
+        record_posting(&profile, &entry.id, failed).unwrap();
+        assert_eq!(answers(channel, Some(&thread), adele, NOW), None);
+        assert!(awaiting(&profile, NOW).unwrap().is_empty());
     }
 
     /// Retention removes the questions asked longer ago than the retention period, but for the

@@ -92,7 +92,8 @@ pub use audience::{Outside, Outsiders};
 pub use conversations::{MAX_AWAY_MESSAGE_CHARS, Told, UNTIL_UNKNOWN};
 use judging::DAY_SECS;
 pub use judging::{
-    ASK_NOTE, Asker, Decision, Judgment, Lacking, Owner, Posted, Question, Reply, Source, mentions,
+    ASK_NOTE, Asker, CLARIFYING, Decision, Judgment, Lacking, MAX_THREAD_CHARS,
+    MAX_THREAD_MESSAGES, ModelUse, Owner, Posted, Question, Reply, Said, Source, mentions,
     parse_asker, stand_in_label,
 };
 pub use missing::{Link, Missing, NewTopic};
@@ -104,7 +105,7 @@ pub use settings::{Audience, Away, Escalation, Limits, parse_cooldown, parse_ret
 use settings::{duration_secs, person};
 pub use text::plain_text;
 use text::{WEB_URL, cut, escape_text, invisible, one_line, plain_text_with_links, web_url};
-pub use topics::{NotAllowed, Topic, TopicMode, hosting_warning, parse_mcp};
+pub use topics::{MAX_EXPERT_CHARS, NotAllowed, Topic, TopicMode, hosting_warning, parse_mcp};
 use topics::{add_topic_command, describe_topic, or_none};
 
 /// The configuration's file in the profile's folder.
@@ -2175,6 +2176,8 @@ mod tests {
             chat: "chat-1".to_owned(),
             at: NOW,
             outsiders: None,
+            before: Vec::new(),
+            clarifies: None,
         }
     }
 
@@ -2197,7 +2200,10 @@ mod tests {
         assert_eq!(judged, (decision, rule, reason));
         let last = judgment.reasons.last().map(String::as_str);
         assert_eq!(last, Some(reason), "{judgment:?}");
-        let replies = matches!(decision, Decision::TakeMessage | Decision::Answer);
+        let replies = matches!(
+            decision,
+            Decision::TakeMessage | Decision::Answer | Decision::Clarify
+        );
         assert_eq!(judgment.reply.is_some(), replies, "{judgment:?}");
     }
 

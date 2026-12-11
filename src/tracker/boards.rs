@@ -19,15 +19,22 @@
 //!   links, and is resolved (its type's Resolved state where it has one, else its Completed
 //!   state) once the run passed and every Task is closed, as a run's GitHub issue closes once
 //!   its sub-issues are; while some still wait for pull requests it stays in progress, and a
-//!   run that failed sends it back to its Proposed state.
+//!   run that failed sends it back to its Proposed state;
+//! - a plan that names an existing work item (`track: ado:<organization>/<project>#N`) works on
+//!   it as `track: owner/repo#N` works on a GitHub issue: the run makes no work item of its own,
+//!   and puts its Tasks under that one, which says which run works on it when the run starts,
+//!   and gets the run's summary when it ends. It keeps its state, title and description: it may
+//!   hold other work. The plan drafter reads its title, description, acceptance criteria and
+//!   discussion (see [`work_item_for_draft`]).
 //!
 //! Everything goes through the Azure CLI, `az boards work-item` and `az devops invoke` for the
-//! process's types and states, with the account of a repository connected in that project
-//! (see [`crate::repo_account`]): it needs Work Items (Read & write) there. Without it, starting
-//! the run's tracking fails, saying which permission the account lacks in which project, and
-//! the run goes on untracked. What Proofkin writes there goes to az in files, never on its
-//! command line, as for Azure Repos. A run only changes the work items it made: its own and its
-//! Tasks.
+//! process's types and states, and a work item's comments, with the account of a repository
+//! connected in that project (see [`crate::repo_account`]): it needs Work Items (Read & write)
+//! there. Without it, starting the run's tracking fails, saying which permission the account
+//! lacks in which project, and the run goes on untracked. What Proofkin writes there goes to az
+//! in files, never on its command line, as for Azure Repos. A run only changes the work items
+//! it made, its own and its Tasks, and the one its plan names, under which it puts its Tasks
+//! and in whose discussion it comments.
 
 use super::*;
 use crate::azure_repos::AzFiles;
@@ -335,12 +342,12 @@ pub async fn boards_status(
 }
 
 /// The Azure Boards link that tracks `plan`'s run, if Azure Boards track it: the project its
-/// `tracker:` names, with the settings of a link to that project if the profile has one (else
-/// the main tracker's plan details), or else the link of the slot that would track it, as a
-/// GitHub tracker link would (see [`Slot::defaults`]). None for `track: off`, and for a run
-/// tracked on GitHub: one whose plan names a GitHub repository (`tracker: owner/repo`,
-/// `track: owner/repo#N`) or a project of several repositories (`project:`), or that a GitHub
-/// tracker link tracks.
+/// `tracker:` names, or that of the work item its `track:` names (`ado:…#N`), with the settings
+/// of a link to that project if the profile has one (else the main tracker's plan details), or
+/// else the link of the slot that would track it, as a GitHub tracker link would (see
+/// [`Slot::defaults`]). None for `track: off`, and for a run tracked on GitHub: one whose plan
+/// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`) or a project of
+/// several repositories (`project:`), or that a GitHub tracker link tracks.
 pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLink>> {
     if plan.track == Some(Track::Off) {
         return Ok(None);
@@ -381,6 +388,19 @@ fn named_link(profile: &Profile, project: BoardsProject, kind: Option<Kind>) -> 
         work_item_type: None,
         hide_plan_details,
     })
+}
+
+/// What the plan drafter reads of work item `item` (`ado:<organization>/<project>#N`, #1891)
+/// with the account of a repository `profile`'s owner connected in its project: its title,
+/// description, acceptance criteria and discussion, as plain text (see [`text::for_draft`]).
+/// Without Work Items (Read) there, it says which permission the account lacks. It changes
+/// nothing.
+pub async fn work_item_for_draft(profile: &Profile, item: &NamedWorkItem) -> Result<IssueForDraft> {
+    let project = BoardsProject::parse(&item.project)?;
+    Boards::connect(profile, &project)
+        .await?
+        .for_draft(item.id)
+        .await
 }
 
 /// Checks the name of a work item type a link gives: what Azure Boards allows in one, and
@@ -523,6 +543,22 @@ impl Boards {
              DevOps said: {e:#}",
             self.who,
             self.project.name()
+        )
+    }
+
+    /// `e`, from az showing work item `id`, said plainly. Azure DevOps answers alike for a work
+    /// item that doesn't exist and for one the account can't read (TF401232), so that refusal
+    /// says both; another as [`Self::refused`] says it.
+    fn unreadable(&self, id: u64, e: anyhow::Error) -> anyhow::Error {
+        if !format!("{e:#}").to_ascii_lowercase().contains("tf401232") {
+            return self.refused(Need::Read, e);
+        }
+        anyhow!(
+            "there's no work item {id} in Azure DevOps project {}, or {} can't read it: reading \
+             it needs the Work Items (Read) permission there (View work items in this node, on \
+             its area path; a token needs the Work Items (Read) scope). Azure DevOps said: {e:#}",
+            self.project.name(),
+            self.who
         )
     }
 
@@ -681,8 +717,11 @@ impl Boards {
         .map_err(|e| self.refused(Need::Write, e))
     }
 
-    /// Work item `id`'s type and state.
-    async fn show(&self, id: u64) -> Result<(String, Option<String>)> {
+    /// Work item `id` as az shows it: its fields, and the format of its multi-line fields. A
+    /// work item's ID is the organization's, so one of another project is refused: a run
+    /// reads and changes only the project's. One az can't show is refused as
+    /// [`Self::unreadable`] says.
+    async fn shown(&self, id: u64) -> Result<Value> {
         let id_arg = format!("--id={id}");
         let shown = self
             .az(&[
@@ -695,7 +734,22 @@ impl Boards {
                 "json",
             ])
             .await
-            .map_err(|e| self.refused(Need::Read, e))?;
+            .map_err(|e| self.unreadable(id, e))?;
+        let project = shown["fields"]["System.TeamProject"]
+            .as_str()
+            .unwrap_or_default();
+        if !project.eq_ignore_ascii_case(&self.project.project) {
+            bail!(
+                "work item {id} isn't in Azure DevOps project {}",
+                self.project.name()
+            );
+        }
+        Ok(shown)
+    }
+
+    /// Work item `id`'s type and state.
+    async fn show(&self, id: u64) -> Result<(String, Option<String>)> {
+        let shown = self.shown(id).await?;
         let fields = &shown["fields"];
         let kind = fields["System.WorkItemType"]
             .as_str()
@@ -705,6 +759,36 @@ impl Boards {
             kind.to_owned(),
             fields["System.State"].as_str().map(str::to_owned),
         ))
+    }
+
+    /// The comments in work item `id`'s discussion, oldest first, as Azure Boards gives their
+    /// first page, and how many it has in all.
+    async fn comments(&self, id: u64) -> Result<(Vec<Value>, usize)> {
+        let id = id.to_string();
+        let mut answer = self.read("comments", &[("workItemId", &id)]).await?;
+        let mut comments = match answer["comments"].take() {
+            Value::Array(comments) => comments,
+            _ => Vec::new(),
+        };
+        comments.sort_by_key(|comment| comment["id"].as_u64().unwrap_or_default());
+        let total = answer["totalCount"]
+            .as_u64()
+            .and_then(|total| usize::try_from(total).ok())
+            .unwrap_or_default()
+            .max(comments.len());
+        Ok((comments, total))
+    }
+
+    /// What the plan drafter reads of work item `id` (see [`text::for_draft`]): its title,
+    /// description, acceptance criteria and discussion. It needs Work Items (Read), and
+    /// changes nothing.
+    async fn for_draft(&self, id: u64) -> Result<IssueForDraft> {
+        let shown = self.shown(id).await?;
+        let (comments, total) = self.comments(id).await?;
+        Ok(IssueForDraft {
+            text: text::for_draft(&self.project, id, &shown, &comments, total),
+            parent: None,
+        })
     }
 }
 

@@ -1,7 +1,8 @@
 //! What a run tracked in Azure Boards writes there: its work item's and its Tasks' titles and
 //! descriptions, and the comments in their discussions. Azure Boards keeps them as HTML: what
 //! Proofkin writes is escaped, with its own `**bold**` and `` `code` `` words as on GitHub, and
-//! redacted as everything posted on GitHub is (see [`scrub`]).
+//! redacted as everything posted on GitHub is (see [`scrub`]). And what the plan drafter reads
+//! there of a work item, as plain text (see [`for_draft`]).
 
 use super::*;
 
@@ -80,11 +81,35 @@ pub(super) fn run_description(
     plan_id: Option<u64>,
     hide: bool,
 ) -> String {
-    let mut html = para(&format!(
+    let html = para(&format!(
         "**{agent}**'s {}, tracked by Proofkin: each step is a Task under this work item, and \
          its state follows the step.",
         run_name(plan_id, run_id)
     ));
+    html + &run_parts(plan, hide)
+}
+
+/// What a work item the plan names (`track: ado:…#N`) says when its run starts: which run works
+/// on it, that it keeps its state, then what the run's own work item's description would say
+/// (see [`run_description`]).
+pub(super) fn works_on(
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    plan_id: Option<u64>,
+    hide: bool,
+) -> String {
+    let html = para(&format!(
+        "▶️ **{agent}**'s {} works on this work item, tracked by Proofkin: each step is a Task \
+         under it, whose state follows the step. This work item keeps its state.",
+        run_name(plan_id, run_id)
+    ));
+    html + &run_parts(plan, hide)
+}
+
+/// The plan's description (`about:`), what it must prove and its steps.
+fn run_parts(plan: &Plan, hide: bool) -> String {
+    let mut html = String::new();
     if let Some(about) = &plan.about {
         html += &para("**About**");
         html += &format!("<p>{}</p>", words(safe(about, MAX_TEXT).trim_end()));
@@ -418,6 +443,8 @@ pub(super) enum Ending {
     Waiting(String, Vec<(String, u64)>),
     /// The run didn't pass: the work item is back to this state.
     Back(String),
+    /// The work item is the one the plan names (`track:`, this reference): it keeps its state.
+    Kept(String),
 }
 
 /// The run's summary on its work item, as the run's GitHub issue gets it (see
@@ -518,8 +545,94 @@ pub(super) fn summary(
             ))
         }
         Ending::Back(state) => para(&format!("This work item is back to {state}.")),
+        Ending::Kept(named) => para(&format!(
+            "This work item keeps its state: a run resolves only a work item it made, and this \
+             one was named with `track: {named}`, so it may hold other work."
+        )),
     };
     html
+}
+
+/// Azure Boards' `text` of a multi-line field or a comment as plain text: its HTML's tags taken
+/// out and its entities written out (see [`crate::workiq::changes::html_text`]), without empty
+/// lines; Markdown (`markdown`) stays as written.
+fn plain(text: &str, markdown: bool) -> String {
+    if markdown {
+        return text.trim().to_owned();
+    }
+    crate::workiq::changes::html_text(text)
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the plan drafter reads of work item `id` of `project`, as az showed it (`shown`), with
+/// the comments in its discussion (`comments`, oldest first, of `total`): its title, then its
+/// description, acceptance criteria and discussion as plain text (see [`plain`]), each comment
+/// with who wrote it and when. People wrote it: it is redacted and cut as an issue's text is
+/// (see [`read_text`]), and the drafter reads it as external content.
+pub(super) fn for_draft(
+    project: &BoardsProject,
+    id: u64,
+    shown: &Value,
+    comments: &[Value],
+    total: usize,
+) -> String {
+    let fields = &shown["fields"];
+    // A multi-line field, and a comment, are HTML unless Azure Boards says they are Markdown.
+    let markdown = |format: &Value| {
+        format
+            .as_str()
+            .is_some_and(|format| format.eq_ignore_ascii_case("markdown"))
+    };
+    let title = fields["System.Title"].as_str().unwrap_or_default().trim();
+    let mut text = format!("{project}#{id} {title}");
+    for (field, heading) in [
+        ("System.Description", "Description"),
+        (
+            "Microsoft.VSTS.Common.AcceptanceCriteria",
+            "Acceptance criteria",
+        ),
+    ] {
+        let format = &shown["multilineFieldsFormat"][field];
+        let said = fields[field]
+            .as_str()
+            .map(|said| plain(said, markdown(format)))
+            .unwrap_or_default();
+        if !said.is_empty() {
+            text += &format!("\n\n{heading}:\n{said}");
+        }
+    }
+    let discussion: Vec<String> = comments
+        .iter()
+        .filter_map(|comment| {
+            let said = plain(comment["text"].as_str()?, markdown(&comment["format"]));
+            let by = &comment["createdBy"];
+            let who = by["displayName"]
+                .as_str()
+                .or_else(|| by["uniqueName"].as_str())
+                .unwrap_or("someone");
+            let when = comment["createdDate"]
+                .as_str()
+                .and_then(|date| date.get(..10))
+                .map(|day| format!(" on {day}"))
+                .unwrap_or_default();
+            (!said.is_empty()).then(|| format!("{who}{when}:\n{said}"))
+        })
+        .collect();
+    if !discussion.is_empty() {
+        text += "\n\nDiscussion, oldest first:\n";
+        text += &discussion.join("\n\n");
+    }
+    if total > comments.len() {
+        text += &format!(
+            "\n\n[... {} more comments are in its discussion]",
+            total - comments.len()
+        );
+    }
+    read_text(&text, "work item", &project.item_url(id))
 }
 
 #[cfg(test)]

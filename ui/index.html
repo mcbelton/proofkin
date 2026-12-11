@@ -297,7 +297,7 @@
             <button type="button" class="btn small" id="playbook-pick" aria-haspopup="dialog"
                     title="Ready-made plans for the lifecycle: see what each does, then fill in who and where" data-icon="book">Start from a playbook…</button>
             <button type="button" class="btn small" id="plan-draft-open" aria-haspopup="dialog"
-                    title="Say what the plan should do, or name an issue: your profile's model writes the plan, for you to review and run" data-icon="sparkle">Draft with a model…</button>
+                    title="Say what the plan should do, or name an issue or an Azure Boards work item: your profile's model writes the plan, for you to review and run" data-icon="sparkle">Draft with a model…</button>
             <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
                     title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text" data-icon="issue">From an issue…</button>
             <button type="button" class="btn small" id="plan-expand"
@@ -1517,10 +1517,10 @@
           </div>
           <div id="plan-draft-images" hidden></div>
           <div id="plan-draft-offers" class="draft-offers" role="region" aria-label="Attachments the draft would save as knowledge topics" hidden></div>
-          <label class="field narrow">
-            <span>GitHub issue (optional)</span>
-            <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42 or owner/repo#42">
-            <span class="muted small" id="plan-draft-issue-hint">Sign in to GitHub to name an issue.</span>
+          <label class="field">
+            <span>GitHub issue or Azure Boards work item (optional)</span>
+            <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42, owner/repo#42 or ado:organization/project#42">
+            <span class="muted small" id="plan-draft-issue-hint">Use #N or owner/repo#N for an issue on GitHub, or ado:organization/project#N for a work item in Azure Boards.</span>
           </label>
           <label class="field">
             <span>Provider</span>
@@ -1738,6 +1738,12 @@
             <label class="check"><input type="radio" name="standin-topic-mode" value="take-message"><span>Only take a message for you</span></label>
             <p class="form-error field-error" id="standin-topic-mode-error" role="alert"></p>
           </fieldset>
+          <div class="field">
+            <label for="standin-topic-expert">Who knows it <span class="muted">(optional)</span></label>
+            <input id="standin-topic-expert" type="text" maxlength="100" autocomplete="off" aria-describedby="standin-topic-expert-hint standin-topic-expert-error">
+            <span class="muted small" id="standin-topic-expert-hint">A person's name, like Megan Bowen. When the topic answers only part of a question, the reply names them for the rest. Empty: your escalation contact.</span>
+            <p class="form-error field-error" id="standin-topic-expert-error" role="alert"></p>
+          </div>
           <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>

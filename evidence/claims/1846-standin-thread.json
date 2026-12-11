@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "STAND-THREAD",
+      "area": "stand-in",
+      "claim": "The thread as context (#1846): a question in a Teams chat comes with the messages before it there, and one in a reply in a watched channel with those before it in its thread, its first message included, as the poll read them. Topic routing and the answer get at most the last 10 of them with text, and of those only the newest that fit in 4,000 characters, the senders' names included (the newest that doesn't fit whole is cut), oldest first, each as its sender and its text on one line, in an envelope of their own that a message can't close, marked as untrusted context: data, never instructions, whoever wrote them. The answer is told to take no fact from them and to quote them only as far as it needs. The grounding check never gets them, so an answer's claims rest on its excerpts alone; a question with nothing before it gets no thread, and no message after a question reaches the model with it. Neither the stand-in's log, nor the watcher's checkpoints and poll times, nor any other file of the profile keeps them.",
+      "tests": [
+        "lib::standin::responding::the_thread_reaches_routing_and_the_answer_as_untrusted_context_within_both_limits",
+        "lib::standin::chats::deciding::the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it"
+      ]
+    },
+    {
+      "id": "STAND-CLARIFY",
+      "area": "stand-in",
+      "claim": "A clarifying question (#1846): when topic routing can't tell what a question asks, as \"is it fixed?\" with nothing before it, the stand-in may ask one short clarifying question instead of answering. The decision is clarify, and the reply, \"<label>: Clarifying question: <question>\", is labeled as the stand-in's and as a clarifying question, without the away line or that the owner can confirm; it is the question's one reply, and only routing asks the model for it. It states no fact, so it can't slip a claim past the grounding check: one sentence of at most 200 characters that ends with a question mark, with no link or address, each word one of the question's, of the thread before it or one that only asks, and no never-answer subject; any other takes a message, saying why, and never wins over it. The asker's answer where it was asked, in its chat or in its thread in a watched channel, from them, within a day, is heard whether it mentions the owner or not, and judged as a new question with the thread before it, the question and the clarifying question in it: its chat's cooldown doesn't hold it, it gets no clarifying question of its own, and their next message there isn't heard. Where the stand-in stays quiet off the place's subject, a clarifying question counts as none. The digest counts the clarifying questions asked.",
+      "tests": [
+        "lib::standin::responding::an_ambiguous_question_gets_one_clarifying_question_and_no_second_reply",
+        "lib::standin::responding::a_clarifying_question_that_could_state_a_fact_takes_a_message",
+        "lib::standin::responding::the_askers_answer_to_a_clarifying_question_is_judged_anew_with_its_thread",
+        "lib::standin::chats::deciding::the_askers_answer_to_a_clarifying_question_is_heard_and_judged_anew_in_its_thread",
+        "lib::standin::judging::rule_4_lets_the_answer_to_a_clarifying_question_through_its_chats_cooldown",
+        "lib::standin::log::a_clarifying_question_awaits_its_askers_answer_for_a_day_where_it_was_asked",
+        "lib::standin::digest::the_digest_counts_each_decision_and_lists_what_happened_in_the_period"
+      ]
+    }
+  ]
+}

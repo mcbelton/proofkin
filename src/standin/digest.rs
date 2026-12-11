@@ -202,19 +202,29 @@ pub struct Counts {
     pub answered: usize,
     pub taken: usize,
     pub skipped: usize,
+    /// The questions it asked a clarifying question about (see [`Decision::Clarify`]).
+    pub clarified: usize,
 }
 
 impl Counts {
     pub fn total(&self) -> usize {
-        self.answered + self.taken + self.skipped
+        self.answered + self.taken + self.skipped + self.clarified
     }
 
-    /// "3 questions: 1 answered, 1 message taken, 1 skipped", or "no questions".
+    /// "3 questions: 1 answered, 1 message taken, 1 skipped", then ", 1 clarifying question
+    /// asked" when it asked any, or "no questions".
     pub fn describe(&self) -> String {
+        let clarified = match self.clarified {
+            0 => String::new(),
+            n => format!(
+                ", {} asked",
+                plural(n, "clarifying question", "clarifying questions")
+            ),
+        };
         match self.total() {
             0 => "no questions".to_owned(),
             total => format!(
-                "{}: {} answered, {}, {} skipped",
+                "{}: {} answered, {}, {} skipped{clarified}",
                 plural(total, "question", "questions"),
                 self.answered,
                 plural(self.taken, "message taken", "messages taken"),
@@ -355,6 +365,7 @@ impl Digest {
                     }
                     Decision::TakeMessage => digest.counts.taken += 1,
                     Decision::Skip => digest.counts.skipped += 1,
+                    Decision::Clarify => digest.counts.clarified += 1,
                     Decision::AnswerCandidate => {}
                 }
                 if let Some(Posting::Failed { at, error }) = &entry.posting {
@@ -540,14 +551,18 @@ impl Digest {
             .iter()
             .map(|gap| json!({ "from": ms(gap.from), "to": ms(gap.to) }))
             .collect();
+        let mut counts = json!({
+            "answered": self.counts.answered,
+            "taken": self.counts.taken,
+            "skipped": self.counts.skipped,
+        });
+        if self.counts.clarified > 0 {
+            counts["clarified"] = json!(self.counts.clarified);
+        }
         json!({
             "from": ms(self.from),
             "to": ms(self.to),
-            "counts": {
-                "answered": self.counts.answered,
-                "taken": self.counts.taken,
-                "skipped": self.counts.skipped,
-            },
+            "counts": counts,
             "answered": items(&self.answered),
             "waiting": items(&self.waiting),
             "failed": failed,
@@ -1271,6 +1286,8 @@ mod tests {
                 chat: "19:chat@thread.v2".to_owned(),
                 at: at as u64,
                 outsiders: None,
+                before: Vec::new(),
+                clarifies: None,
             };
             let answer = decision == Decision::Answer;
             let sources = vec![Source {
@@ -1289,7 +1306,9 @@ mod tests {
                 reply: (decision != Decision::Skip)
                     .then(|| Reply("Alice Smith's stand-in (AI): On Dec 18.".to_owned())),
                 off_subject: None,
+                ask_for_rest: None,
                 model: None,
+                model_use: Default::default(),
                 away_line: None,
                 lacking: None,
             };
@@ -1351,6 +1370,7 @@ mod tests {
         let done = alice.asked(megan, "And the budget?", "2026-12-14 12:00", taken);
         log::mark_done(profile, &done.id, utc("2026-12-14 13:00") as u64).unwrap();
         alice.asked(megan, "Ignored", "2026-12-14 14:00", Decision::Skip);
+        alice.asked(megan, "Is it fixed?", "2026-12-14 15:00", Decision::Clarify);
         let failed = alice.asked(adele, "Who owns it?", "2026-12-15 09:00", Decision::Answer);
         let posting = Posting::Failed {
             at: utc("2026-12-15 09:01") as u64,
@@ -1387,6 +1407,7 @@ mod tests {
             answered: 2,
             taken: 2,
             skipped: 1,
+            clarified: 1,
         };
         assert_eq!(digest.counts, counts);
         let ids = |items: &[Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
@@ -1415,8 +1436,8 @@ mod tests {
         );
         for part in [
             "Alice Smith's stand-in: the digest from Mon 2026-12-14 09:00 to Wed 2026-12-16 \
-             18:00\n  5 questions: 2 answered, 2 messages taken, 1 skipped\n  1 message waits \
-             for you in the queue\n",
+             18:00\n  6 questions: 2 answered, 2 messages taken, 1 skipped, 1 clarifying \
+             question asked\n  1 message waits for you in the queue\n",
             "\nanswered:\n",
             &first_line,
             "    topic: payments-release\n",

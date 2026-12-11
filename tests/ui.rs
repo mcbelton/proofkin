@@ -7438,11 +7438,31 @@ fn the_plans_view_names_a_work_item_and_never_takes_it_for_a_waited_github_issue
 }
 
 /// Issue #1891: a plan's tracking choice says what running it makes in Azure Boards, looks
-/// nothing up on GitHub, and says such a run works on no GitHub issue; the Kind note, about
-/// GitHub's labels and issue types, isn't shown for it.
+/// nothing up on GitHub, and says such a run works on no GitHub issue but on a work item of the
+/// project, by its number; the Kind note, about GitHub's labels and issue types, isn't shown for
+/// it.
 #[test]
 fn the_plans_tracking_choice_says_what_a_run_tracked_in_azure_boards_gets() {
     tracker_boards_case("composer");
+}
+
+/// Issue #1891: Plan › Draft with a model… takes an existing work item in Azure Boards
+/// (`ado:<organization>/<project>#N`) where it takes a GitHub issue, without a GitHub sign-in:
+/// its hint says what the model gets of it and what reading it needs, what isn't one is refused
+/// on the field before anything is sent, and one the agent can't read is said by the field, why
+/// in the agent's words, keeping what was typed.
+#[test]
+fn plan_draft_takes_a_work_item_and_says_by_its_field_why_it_cant_be_read() {
+    tracker_boards_case("draft");
+}
+
+/// Issue #1891: the tracking choice of a plan that works on a work item, as Plan › Draft writes
+/// it, shows the work item as it shows an issue, linked, in its project's Azure Boards even
+/// without a GitHub sign-in or a tracker link, and keeps the run in that project when another
+/// choice is made.
+#[test]
+fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
+    tracker_boards_case("workitem");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
@@ -20708,6 +20728,50 @@ async fn plan_draft_refuses_disallowed_models_and_efforts_before_reading_an_issu
     agent.shutdown().await;
 }
 
+/// Issue #1891: Plan › Draft takes an existing work item in Azure Boards
+/// (`ado:<organization>/<project>#N`) where it takes an issue. One it can't read is refused
+/// before a model is asked, by its field (`"field": "issue"`, for the page to say it there),
+/// saying plainly why: here no repository of its Azure DevOps project is connected, so no
+/// account reaches its Azure Boards. An issue it can't read is refused by the same field.
+#[tokio::test]
+async fn plan_draft_refuses_a_work_item_it_cant_read_by_its_field_saying_why() {
+    let home = tempfile::tempdir().unwrap();
+    let planner = Arc::new(Planner::default());
+    let (_, agent, port, token) = plan_draft_ui(home.path(), planner.clone()).await;
+    let host = format!("127.0.0.1:{port}");
+    for (issue, why) in [
+        (
+            serde_json::json!("ado:acme/app#4"),
+            "no repository of Azure DevOps project acme/app is connected on profile 'owner', so \
+             no account can reach its Azure Boards: connect one of its repositories",
+        ),
+        (
+            serde_json::json!(42),
+            "profile 'owner' has no tracker; give the issue as owner/repo#N",
+        ),
+    ] {
+        let body = serde_json::json!({ "goal": "Export", "issue": issue, "model": "planner-1" });
+        let response = request(
+            port,
+            "POST",
+            "/api/plans/draft",
+            &host,
+            Some(&token),
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{}", response.body);
+        let refused = response.json();
+        assert_eq!(refused["field"], "issue", "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+    assert!(planner.prompts.lock().unwrap().is_empty());
+    agent.shutdown().await;
+}
+
 /// An owner sets, replaces and removes a shared folder's team plan through the API;
 /// the running agent and `shares.json` follow, and bad plans change nothing.
 #[tokio::test]
@@ -24892,8 +24956,9 @@ async fn the_factory_api_answers_as_its_contract_says() {
     agent.shutdown().await;
 }
 /// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
-/// and the answer comes from its knowledge, with a source. It keeps the prompts it gets.
-/// Copilot offers two models, standin-big and standin-small.
+/// the answer comes from its knowledge, with a source and the excerpt it cites, and the
+/// grounding check finds it grounded. It keeps the prompts it gets. Copilot offers two
+/// models, standin-big and standin-small.
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
@@ -24921,10 +24986,12 @@ impl Executor for StandinModel {
         self.prompts.lock().unwrap().push(task.prompt.clone());
         let output = if task.prompt.contains("You route a question") {
             "```json\n{\"topic\": \"payments-release\"}\n```"
+        } else if task.prompt.contains("You check an answer") {
+            "```json\n{\"supported\": true, \"on_subject\": true}\n```"
         } else {
             "```json\n{\"answer\": \"The payments release ships on Friday.\", \"sources\": \
-             [{\"title\": \"Payments release plan\", \"section\": \"Dates\"}], \"covered\": \
-             true}\n```"
+             [{\"title\": \"Payments release plan\", \"section\": \"Dates\", \"excerpt\": \
+             \"The payments release ships on Friday.\"}], \"covered\": true}\n```"
         };
         Ok(Ran::new(output.to_owned(), task.model.clone()))
     }
@@ -25288,8 +25355,9 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
 /// contact without a name, a stand-in agent the factory doesn't have, a value of the wrong
 /// kind, a setting it doesn't have, and a topic
 /// with knowledge the profile doesn't have, Work IQ or a tool its MCP server doesn't allow, a
-/// reserved name, nothing it covers, a skill the profile doesn't have or an unknown mode;
-/// removing a topic or a never-answer subject it doesn't have, and an empty subject.
+/// reserved name, nothing it covers, a skill the profile doesn't have, an unknown mode or an
+/// expert's name of two lines; removing a topic or a never-answer subject it doesn't have, and
+/// an empty subject.
 #[tokio::test]
 async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_the_file() {
     use proofkin::standin::{Audience, Limits, StandIn, Topic, TopicMode};
@@ -25496,6 +25564,30 @@ async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_th
             "a topic's mode is answer or take-message, not \"sometimes\"".to_owned(),
         ),
         (
+            "PUT",
+            pay,
+            json!({
+                "about": about,
+                "knowledge": ["payments-release"],
+                "expert": "Megan\nBowen"
+            }),
+            "expert",
+            error(
+                Topic::new(
+                    "payments-release",
+                    about,
+                    &["payments-release".to_owned()],
+                    &[],
+                    &[],
+                    TopicMode::Answer,
+                )
+                .unwrap()
+                .with_expert("Megan\nBowen")
+                .check(&profile)
+                .unwrap_err(),
+            ),
+        ),
+        (
             "DELETE",
             "/api/standin/topics/nope",
             Value::Null,
@@ -25528,9 +25620,9 @@ async fn the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_th
 }
 
 /// The stand-in API adds a topic, picked from what the profile has (knowledge, skills and MCP
-/// tools, one by one) with its mode, as `proofkin standin topic add` does, replaces the topic
-/// of that name, and removes one whatever its case; it adds a never-answer subject once
-/// whatever its case, and removes one by its name in the path.
+/// tools, one by one) with its mode and who knows it, as `proofkin standin topic add` does,
+/// replaces the topic of that name, and removes one whatever its case; it adds a never-answer
+/// subject once whatever its case, and removes one by its name in the path.
 #[tokio::test]
 async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
     use proofkin::standin::{DEFAULT_NEVER, StandIn, Topic, TopicMode};
@@ -25565,6 +25657,7 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "skills": ["release-notes"],
         "mcp": { "tickets": ["get_ticket"] },
         "mode": "answer",
+        "expert": null,
         "warning": null,
         "shown": topic.describe()
     }]);
@@ -25575,16 +25668,21 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "about": "The payments release and its dates",
         "knowledge": ["payments-release"],
         "mcp": ["tickets=search_tickets,get_ticket"],
-        "mode": "take-message"
+        "mode": "take-message",
+        "expert": " Megan Bowen "
     });
     let state = standin_call(port, &token, "PUT", pay, replaced, 200).await;
     let topics = StandIn::load(&file).unwrap().topics;
     assert_eq!(topics.len(), 1, "{state}");
     assert_eq!(topics[0].mode, TopicMode::TakeMessage);
     assert_eq!(topics[0].skills, Vec::<String>::new());
+    assert_eq!(topics[0].expert.as_deref(), Some("Megan Bowen"));
     let tools = json!({ "tickets": ["search_tickets", "get_ticket"] });
     assert_eq!(state["topics"][0]["mcp"], tools);
     assert_eq!(state["topics"][0]["mode"], "take-message");
+    assert_eq!(state["topics"][0]["expert"], "Megan Bowen");
+    let listed = state["topics"][0]["shown"].as_str().unwrap();
+    assert!(listed.ends_with("\n  expert     Megan Bowen\n"), "{listed}");
 
     let onboarding = json!({
         "about": "Joining the team",
@@ -26878,6 +26976,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         away_line: None,
         sources: Vec::new(),
         model: None,
+        model_use: None,
         posting: None,
         done: None,
         answers: Vec::new(),

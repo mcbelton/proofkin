@@ -535,12 +535,14 @@ function trackLookup(cache, refresh) {
 
 function trackChoice(box, input, changed, shown) {
   const noteId = `${box.id}-note`;
-  // A run tracked in Azure Boards (#1891) gets a work item rather than an issue: sync says which.
+  // A run tracked in Azure Boards (#1891) gets, or works on, a work item rather than an issue:
+  // sync says which.
   const where = el("span", { text: "Track on GitHub" });
   const fresh = el("option", { value: "new", text: "New issue" });
+  const existingOption = el("option", { value: "issue", text: "Existing issue…" });
   const kind = el("select", { id: `${box.id}-kind`, "aria-describedby": noteId },
     fresh,
-    el("option", { value: "issue", text: "Existing issue…" }),
+    existingOption,
     el("option", { value: "off", text: "Don't track" }));
   const repo = el("input", {
     type: "text", id: `${box.id}-repo`, placeholder: "owner/repo", size: "20", spellcheck: "false", autocomplete: "off",
@@ -550,7 +552,8 @@ function trackChoice(box, input, changed, shown) {
     type: "text", id: `${box.id}-issue`, placeholder: "#12 or owner/repo#12", size: "20", spellcheck: "false", autocomplete: "off",
     "aria-describedby": noteId,
   });
-  const numberField = el("label", { class: "track-field small" }, "Issue", number);
+  const numberName = el("span", { text: "Issue" });
+  const numberField = el("label", { class: "track-field small" }, numberName, number);
   const note = el("p", { id: noteId, class: "plan-track-note", "aria-live": "polite" });
   box.replaceChildren(el("label", { class: "track-field small" }, where, kind),
     el("label", { class: "track-field small" }, "Repository", repo), numberField, note);
@@ -561,15 +564,36 @@ function trackChoice(box, input, changed, shown) {
     input.value = value;
     changed();
   };
+  /// The plan with its track: line set to `value` (null: none). A work item's project tracked
+  /// the run (#1891): unless the new line names where, that project still does.
+  const retrack = (value) => {
+    const was = planText.trackOf(input.value);
+    let text = planText.setTrack(input.value, value);
+    if (was.kind === "workitem" && was.repo && planText.trackerOf(text) == null && planText.trackOf(text).repo == null) {
+      text = planText.setTrackingRepo(text, was.repo, planText.defaultTrackerForPlan(text, tracker)?.repo);
+    }
+    return text;
+  };
   const writeIssue = (issue) => {
     picking = !issue;
-    let text = planText.setTrack(input.value, issue ? planText.issueRef(issue) : null);
+    const value = issue?.kind === "workitem" ? planText.workItemRef(issue) : issue ? planText.issueRef(issue) : null;
+    let text = retrack(value);
     const override = planText.trackerOf(text);
     if (issue?.repo && override != null && !planText.sameTrackerRepo(issue.repo, override)) {
       const linked = planText.defaultTrackerForPlan(text, tracker)?.repo;
       text = planText.setTrackingRepo(text, issue.repo, linked);
     }
     write(text);
+  };
+  /// What the Issue field's `value` names: an issue on GitHub, or a work item in Azure Boards
+  /// (#1891), as ado:organization/project#N, or as #N where Azure Boards track the run.
+  const named = (value) => {
+    const typed = value.trim();
+    if (planText.namesBoards(typed)) return planText.namedWorkItem(typed);
+    const issue = planText.namedIssue(typed);
+    const project = planText.boardsProject(planText.trackerForPlan(input.value, tracker)?.repo);
+    return project && issue && !issue.repo
+      ? planText.namedWorkItem(`ado:${project.organization}/${project.project}#${issue.number}`) : issue;
   };
   kind.addEventListener("change", () => {
     picking = kind.value === "issue";
@@ -578,32 +602,39 @@ function trackChoice(box, input, changed, shown) {
       number.value = "";
       writeIssue(null);
       number.focus();
-    } else write(planText.setTrack(input.value, kind.value === "off" ? "off" : null));
+    } else write(retrack(kind.value === "off" ? "off" : null));
   });
   repo.addEventListener("input", () => {
     const linked = planText.defaultTrackerForPlan(input.value, tracker)?.repo;
     write(planText.setTrackingRepo(input.value, repo.value.trim(), linked));
   });
   repo.addEventListener("blur", () => sync());
-  number.addEventListener("input", () => writeIssue(planText.namedIssue(number.value.trim())));
+  number.addEventListener("input", () => writeIssue(named(number.value)));
   const lookupRepo = trackLookup(trackRepoLookups, () => sync());
   const lookupIssue = trackLookup(trackLookups, () => sync());
   const sync = () => {
-    // A tracker link to an Azure DevOps project needs no GitHub sign-in (#1891).
-    const reachable = tracker?.signed_in || trackerInBoards(tracker?.tracker) || trackerInBoards(tracker?.tasks);
-    box.hidden = !reachable || !shown();
     const text = input.value;
     const now = planText.trackOf(text);
-    const track = picking && now.kind === "new" ? { kind: "issue" } : now;
-    kind.value = track.kind;
-    numberField.hidden = track.kind !== "issue";
-    if (track.number && document.activeElement !== number) number.value = planText.issueRef(track);
     const destination = planText.trackerForPlan(text, tracker);
     const name = destination?.repo ?? "";
     // An Azure DevOps project's Azure Boards: nothing to look up on GitHub.
     const boards = planText.namesBoards(name);
+    // A tracker link to an Azure DevOps project, or a plan tracked in one, needs no GitHub
+    // sign-in (#1891).
+    const reachable = tracker?.signed_in || trackerInBoards(tracker?.tracker) || trackerInBoards(tracker?.tasks) || boards;
+    box.hidden = !reachable || !shown();
+    // Existing issue… (Existing work item… in Azure Boards) picked, before its number is typed.
+    const track = picking && now.kind === "new" ? { kind: boards ? "workitem" : "issue" } : now;
+    const existing = track.kind === "issue" || track.kind === "workitem";
+    kind.value = existing ? "issue" : track.kind;
+    numberField.hidden = !existing;
+    const ref = track.kind === "workitem" ? track.id && planText.workItemRef(track) : track.number && planText.issueRef(track);
+    if (ref && document.activeElement !== number) number.value = ref;
     where.textContent = boards ? "Track in Azure Boards" : "Track on GitHub";
     fresh.textContent = boards ? "New work item" : "New issue";
+    existingOption.textContent = boards ? "Existing work item…" : "Existing issue…";
+    numberName.textContent = track.kind === "workitem" ? "Work item" : "Issue";
+    number.setAttribute("placeholder", boards ? "#12 or ado:organization/project#12" : "#12 or owner/repo#12");
     if (document.activeElement !== repo) repo.value = name;
     const slot = planText.planKind(text) === "task" ? "&for=tasks" : "";
     const active = !box.hidden && track.kind !== "off";
@@ -617,9 +648,11 @@ function trackChoice(box, input, changed, shown) {
     const found = lookupIssue(lookup,
       `/api/tracker/issues/${track.number}?repo=${encodeURIComponent(name)}${slot}`);
     if (box.hidden) return;
-    const needed = asked && track.kind === "issue" && (!track.number || !name);
+    const needed = asked && existing && (!(track.number ?? track.id) || !name);
+    const differs = track.kind === "workitem" ? `The work item is in ${track.repo}, not ${name}. Use its project in both fields.`
+      : `The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`;
     const { parts, warn } = !active ? planText.trackNote(track, destination)
-      : conflict ? { parts: [`The issue is in ${track.repo}, not ${name}. Use the same repository in both fields.`], warn: true }
+      : conflict ? { parts: [differs], warn: true }
         : name && !valid ? { parts: [boards ? "Enter an Azure DevOps project as ado:organization/project." : "Enter a GitHub repository as owner/repo."], warn: true }
           : checked?.error ? { parts: [`Couldn't look up ${name}: ${checked.error}`], warn: true }
             : details && !checked ? { parts: [`Looking up ${name}…`] }
@@ -818,8 +851,8 @@ function openPlanDraft() {
 }
 
 /// Fills in the Describe view: the providers the profile is signed in to; the tracker's
-/// repository, for the issue; and "What should change?"
-/// when the editor holds a plan.
+/// repository, for the issue (a work item in Azure Boards needs no GitHub sign-in, #1891); and
+/// "What should change?" when the editor holds a plan.
 async function showPlanDescribe({ focus = true } = {}) {
   const hasPlan = Boolean($("#plan-editor-text").value.trim());
   $("#plan-draft-note-field").hidden = !hasPlan;
@@ -849,8 +882,6 @@ async function showPlanDescribe({ focus = true } = {}) {
   if (!providers.length) {
     $("#plan-draft-error").textContent = "Your profile isn't signed in to a provider whose model could write the plan: sign it in to Copilot, Claude or Codex first (proofkin auth login).";
   }
-  const issue = $("#plan-draft-issue");
-  issue.disabled = !options.github_signed_in;
   showPlanDraftIssueHint();
   syncPlanDraftImages();
 }
@@ -883,16 +914,24 @@ function syncPlanDraftImages() {
   box.ask(provider ? `target=local&provider=${encodeURIComponent(provider)}${model ? `&model=${encodeURIComponent(model)}` : ""}` : null);
 }
 
-/** The hint under Describe's issue field: where #N is, and what the model gets of it. */
+/** The hint under Describe's issue field: how to name an issue, or a work item in Azure Boards
+ * (#1891), and what the model gets of the one named. */
 function showPlanDraftIssueHint() {
   const options = draftListState?.options;
   if (!options) return;
-  const gets = draftTreeFor($("#plan-draft-issue").value.trim())
-    ? "The model gets the issue's text, its sub-issues and what they need."
-    : "The model gets the issue's text.";
-  $("#plan-draft-issue-hint").textContent = options.tracker
-    ? `Use #N in ${options.tracker}, or owner/repo#N for another repository. ${gets}`
-    : options.github_signed_in ? `Use owner/repo#N. ${gets}` : "Sign in to GitHub to name an issue.";
+  const typed = $("#plan-draft-issue").value.trim();
+  const how = !options.github_signed_in
+    ? "Use ado:organization/project#N for a work item in Azure Boards. Sign in to GitHub to name an issue."
+    : options.tracker
+      ? `Use #N in ${options.tracker}, owner/repo#N for another repository, or ado:organization/project#N for a work item in Azure Boards.`
+      : "Use owner/repo#N, or ado:organization/project#N for a work item in Azure Boards.";
+  const item = planText.namedWorkItem(typed);
+  const workItem = "The model gets the work item's title, description, acceptance criteria and discussion";
+  const gets = item
+    ? `${workItem}, read with the account of a repository you connected in ${item.organization}/${item.project}: it needs Work Items (Read) there.`
+    : planText.namesBoards(typed) || (!typed && !options.github_signed_in) ? `${workItem}.`
+      : draftTreeFor(typed) ? "The model gets the issue's text, its sub-issues and what they need." : "The model gets the issue's text.";
+  $("#plan-draft-issue-hint").textContent = `${how} ${gets}`;
 }
 
 /// What the model says it is doing while it drafts (see `POST /api/plans/draft`).
@@ -913,18 +952,31 @@ async function submitPlanDraft(e) {
   const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
   const goal = $("#plan-draft-goal").value.trim();
   const issueInput = $("#plan-draft-issue");
-  const issue = issueInput.disabled ? "" : issueInput.value.trim();
+  const issue = issueInput.value.trim();
+  // An issue on GitHub, or a work item in Azure Boards (#1891), which needs no GitHub sign-in.
+  const item = planText.namedWorkItem(issue);
   const reference = planText.namedIssue(issue);
-  if (issue && !reference) {
+  const refuse = (message) => {
     issueInput.setAttribute("aria-invalid", "true");
-    error.textContent = "Name the issue as #N or owner/repo#N.";
+    error.textContent = message;
     issueInput.focus();
+  };
+  if (issue && planText.namesBoards(issue) && !item) {
+    refuse("Name the work item as ado:organization/project#N, as its address on dev.azure.com names them.");
+    return;
+  }
+  if (issue && !item && !reference) {
+    refuse("Name the issue as #N or owner/repo#N, or a work item in Azure Boards as ado:organization/project#N.");
+    return;
+  }
+  if (reference && !draftListState?.options?.github_signed_in) {
+    refuse("Sign in to GitHub to name an issue (Settings › GitHub and the tracker), or name a work item in Azure Boards as ado:organization/project#N.");
     return;
   }
   if (!goal && !issue && !note) {
     error.textContent = plan
       ? "Say what should change in the plan, or what a new plan should do."
-      : "Say what the plan should do, or name an issue.";
+      : "Say what the plan should do, or name an issue or a work item.";
     $(plan ? "#plan-draft-note" : "#plan-draft-goal").focus();
     return;
   }
@@ -952,7 +1004,8 @@ async function submitPlanDraft(e) {
     ...(sent.length ? { images: sent } : {}),
     ...(attachments ? { attachments } : {}),
   };
-  if (reference) body.issue = planText.issueRef(reference);
+  if (item) body.issue = planText.workItemRef(item);
+  else if (reference) body.issue = planText.issueRef(reference);
   const tree = draftTreeFor(issue);
   if (tree) body.tree = tree;
   if (note) Object.assign(body, { plan, note });
@@ -986,7 +1039,10 @@ async function submitPlanDraft(e) {
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Draft without images.
     if (images?.failed(err)) images.point();
-    else showRequestError(error, err);
+    // The issue or work item the agent couldn't read: why, in its words, by the field.
+    else if (err.body?.field === "issue") {
+      refuse(`Couldn't read ${item ? `work item ${item.id} of ${item.organization}/${item.project}` : `issue ${body.issue}`}: ${err.message}`);
+    } else showRequestError(error, err);
   } finally {
     planDrafting = false;
     images?.disable(false);

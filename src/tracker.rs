@@ -80,6 +80,7 @@
 //! [`boards`]): `tracker: ado:<organization>/<project>` in its plan, or a tracker link to such a
 //! project, gives it a work item there and each step a Task under it, through the Azure CLI
 //! with the account of a repository connected in that project.
+//! `track: ado:<organization>/<project>#N` puts the Tasks under that existing work item instead.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -97,7 +98,8 @@ use crate::agent::PeerInfo;
 use crate::evidence::Evidence;
 use crate::github::GithubCredentials;
 use crate::plan::{
-    Edit, Fix, Kind, NamedIssue, Plan, Problem, SquadStore, Step, StepState, Target, Track,
+    Edit, Fix, Kind, NamedIssue, NamedWorkItem, Plan, Problem, SquadStore, Step, StepState, Target,
+    Track,
 };
 use crate::profile::{GithubAuth, Profile};
 use crate::runs::RunRecord;
@@ -127,7 +129,7 @@ pub use api::{Api, GhApi, GqlError, Reply};
 pub use board::{AddItems, AddResult, Added};
 pub use boards::{
     BOARDS_PREFIX, BoardsInfo, BoardsLink, BoardsProject, LinkedBoards, boards_link, boards_status,
-    is_work_item_url, names_boards, prepare_boards_link,
+    is_work_item_url, names_boards, prepare_boards_link, work_item_for_draft,
 };
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 use comments::{
@@ -989,13 +991,19 @@ fn issue_text(repo: &str, issue: &Issue) -> String {
         issue.title.trim(),
         body.join("\n").trim()
     );
+    read_text(&text, "issue", &issue.url)
+}
+
+/// `text`, which people wrote in an issue or a work item (`what`) at `url`, as a model reads
+/// it: secrets redacted, cut at [`MAX_ISSUE_TEXT`] characters, saying how much is left out
+/// and where the whole of it is.
+fn read_text(text: &str, what: &str, url: &str) -> String {
     let text = crate::redact::redact(text.trim_end()).0;
     match text.char_indices().nth(MAX_ISSUE_TEXT) {
         Some((at, _)) => format!(
-            "{}\n[... cut: {} more characters; the whole issue is {}]",
+            "{}\n[... cut: {} more characters; the whole {what} is {url}]",
             &text[..at],
-            text[at..].chars().count(),
-            issue.url
+            text[at..].chars().count()
         ),
         None => text,
     }

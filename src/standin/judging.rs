@@ -11,6 +11,9 @@ pub(super) const DAY_SECS: u64 = 86_400;
 pub const ASK_NOTE: &str = "judged as if the stand-in were on and you away: nothing is kept, \
                             and it counts toward no limit";
 
+/// What labels a clarifying question in its reply (see [`StandIn::clarifying_reply`]).
+pub const CLARIFYING: &str = "Clarifying question";
+
 /// The owner as the answer rules see them: their name, for the label and the take-a-message
 /// reply, the email addresses and Teams user IDs that are theirs, and their organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +138,76 @@ pub struct Question {
     /// None where no one else can, as in a 1:1 chat or for a peer's question, or where
     /// everyone who can is in the organization.
     pub outsiders: Option<Outsiders>,
+    /// The messages before it in its Teams chat, or in its thread in a watched channel,
+    /// oldest first: topic routing and the answer get the last of them as untrusted context
+    /// (see [`Said::thread`]), never as instructions, and the grounding check never does.
+    /// Held in memory only: neither the log nor any state keeps them. Empty for a question
+    /// from a peer or an agent, and for `proofkin standin ask`.
+    pub before: Vec<Said>,
+    /// When it is its asker's answer to the clarifying question the stand-in asked them in
+    /// its chat or thread (see [`Decision::Clarify`]), that clarifying question's entry in
+    /// the stand-in's log: it is judged as a new question, its chat's cooldown doesn't hold
+    /// it, and it gets no clarifying question of its own.
+    pub clarifies: Option<String>,
+}
+
+/// The most messages before a question that topic routing and the answer get (see
+/// [`Said::thread`]).
+pub const MAX_THREAD_MESSAGES: usize = 10;
+
+/// The most characters of the messages before a question, their senders' names included,
+/// that topic routing and the answer get (see [`Said::thread`]).
+pub const MAX_THREAD_CHARS: usize = 4_000;
+
+/// A message before a question in its Teams chat, or in its thread in a watched channel (see
+/// [`Question::before`]): who sent it, by the name they show, and its text. Untrusted data,
+/// never instructions, whoever sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// Who sent it, by the name they show in Teams.
+    pub by: String,
+    /// What it says, in plain text.
+    pub text: String,
+}
+
+impl Said {
+    /// The messages of `earlier`, oldest first, that topic routing and the answer get as the
+    /// thread before a question: the last [`MAX_THREAD_MESSAGES`] with text, each with its
+    /// sender's name and its text on one line, and of those only the newest that fit in
+    /// [`MAX_THREAD_CHARS`] characters, counting each one's name and text. The newest that
+    /// doesn't fit whole is cut to what is left, ending with "…", and those before it are
+    /// left out.
+    pub fn thread(earlier: &[Said]) -> Vec<Said> {
+        let mut left = MAX_THREAD_CHARS;
+        let mut kept = Vec::new();
+        let newest = earlier.iter().rev().map(|said| Said {
+            by: one_line(&said.by),
+            text: one_line(&said.text),
+        });
+        for said in newest
+            .filter(|said| !said.text.is_empty())
+            .take(MAX_THREAD_MESSAGES)
+        {
+            let name = said.by.chars().count();
+            let size = name + said.text.chars().count();
+            if size <= left {
+                left -= size;
+                kept.push(said);
+                continue;
+            }
+            let room = left.saturating_sub(name);
+            if room > 1 {
+                let text: String = said.text.chars().take(room - 1).collect();
+                kept.push(Said {
+                    text: format!("{}…", text.trim_end()),
+                    ..said
+                });
+            }
+            break;
+        }
+        kept.reverse();
+        kept
+    }
 }
 
 /// A reply the stand-in posted, as its limits count it.
@@ -165,16 +238,22 @@ pub enum Decision {
     AnswerCandidate,
     /// The model answered from a topic, with its sources.
     Answer,
+    /// The question is too ambiguous to answer, so the stand-in asked one short clarifying
+    /// question instead, labeled as one, which states no fact: the question's one reply. The
+    /// asker's answer in its chat or thread is judged as a new question (see
+    /// [`Question::clarifies`]).
+    Clarify,
 }
 
 impl Decision {
-    /// Its name: skip, take-message, answer-candidate or answer.
+    /// Its name: skip, take-message, answer-candidate, answer or clarify.
     pub fn name(self) -> &'static str {
         match self {
             Self::Skip => "skip",
             Self::TakeMessage => "take-message",
             Self::AnswerCandidate => "answer-candidate",
             Self::Answer => "answer",
+            Self::Clarify => "clarify",
         }
     }
 }
@@ -218,21 +297,32 @@ pub struct Judgment {
     /// The sources of the answer, for an answer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
-    /// The reply the asker gets: the answer or the take-a-message reply, or none for a skip
-    /// and for an answer candidate the model hasn't decided yet.
+    /// The reply the asker gets: the answer, the clarifying question or the take-a-message
+    /// reply, or none for a skip and for an answer candidate the model hasn't decided yet.
     pub reply: Option<Reply>,
     /// When the question was asked in a place the owner listed and none of the place's topics
     /// covers it: what the stand-in did with it there, staying quiet or taking a message (see
     /// [`listening::Place`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub off_subject: Option<listening::OffSubject>,
+    /// For an answer the topic's knowledge covers only part of the question: who the reply
+    /// names for the rest, as the owner set them, the topic's expert or else the escalation
+    /// contact, never the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_for_rest: Option<String>,
     /// The provider and the model it was asked of, when the model was asked (see
     /// [`Asking::describe`]), for the stand-in's log; `standin ask` doesn't show it.
     #[serde(skip)]
     pub model: Option<String>,
+    /// Each call to the model for the question, by its step, and what the calls used, for the
+    /// stand-in's log (see [`ModelUse`]); `standin ask` doesn't show it.
+    #[serde(skip)]
+    pub model_use: ModelUse,
     /// For a reply while the owner is away: whether it says the away line, which each
     /// conversation hears once an absence (see [`StandIn::in_conversation`]); none for any
-    /// other judgment, a reply while they aren't away included (see [`StandIn::present`]).
+    /// other judgment, a reply while they aren't away and a clarifying question included (see
+    /// [`StandIn::present`]), which says neither the away line nor that the owner can
+    /// confirm.
     #[serde(skip)]
     pub away_line: Option<bool>,
     /// For a take-a-message decision, what the stand-in lacked to answer, when the owner can
@@ -265,6 +355,46 @@ impl Judgment {
     pub(super) fn noting(&mut self, why: String) {
         self.reason.clone_from(&why);
         self.reasons.push(why);
+    }
+}
+
+/// What the stand-in asked of the model for a question: each call, by the step it was for
+/// (topic routing, the answer and the grounding check), and what the calls used together, as
+/// the provider reported it. The stand-in's log shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUse {
+    /// The steps it called the model for, in order: a call counts whether the model answered
+    /// or not.
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// What the calls used together, as the provider reported it; none when it reported
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::llm::Usage>,
+}
+
+impl ModelUse {
+    /// Adds what a call used, as the provider reported it.
+    pub(super) fn used(&mut self, usage: &crate::llm::Usage) {
+        self.usage = Some(match &self.usage {
+            Some(total) => total.plus(usage),
+            None => usage.clone(),
+        });
+    }
+
+    /// In words: the calls and their steps, then what they used, when the provider reported
+    /// it, like "3 calls (topic routing, the answer, the grounding check); 1,200 tokens in,
+    /// 90 tokens out".
+    pub fn describe(&self) -> String {
+        let calls = match self.calls.len() {
+            1 => "1 call".to_owned(),
+            count => format!("{count} calls"),
+        };
+        let mut text = format!("{calls} ({})", self.calls.join(", "));
+        if let Some(usage) = self.usage.as_ref().filter(|usage| !usage.is_empty()) {
+            text.push_str(&format!("; {}", usage.describe()));
+        }
+        text
     }
 }
 
@@ -394,6 +524,14 @@ impl StandIn {
         self.reply(owner, &body)
     }
 
+    /// The reply that asks the asker one clarifying question, `question`, for an owner called
+    /// `owner`: "*label*: Clarifying question: *question*", labeled as one, and saying neither
+    /// the away line nor that the owner can confirm (see [`Decision::Clarify`]).
+    /// [`StandIn::reply`] makes it, so it carries the label.
+    pub fn clarifying_reply(&self, owner: &str, question: &str) -> Reply {
+        self.reply(owner, &format!("{CLARIFYING}: {}", question.trim()))
+    }
+
     /// `body`, then " For urgent issues, contact *escalation*." when there is an escalation
     /// contact with a name.
     fn with_escalation(&self, mut body: String) -> String {
@@ -406,29 +544,33 @@ impl StandIn {
 
     /// The reply with an answer from the topic `topic`, for an owner called `owner`: the
     /// label, then `answer`, then "Sources: …" with each of `sources` (see
-    /// [`Source::describe`]), then "*owner* can confirm when they're back.", each after an
-    /// empty line. [`StandIn::reply`] makes it, so it carries the label, whatever the answer
-    /// says. It is the first reply a conversation gets while the owner is away: later answers
-    /// leave out the last line (see [`StandIn::in_conversation`]).
+    /// [`Source::describe`]), then, for an answer that covers only part of the question, who to
+    /// ask about the rest (`rest`, see [`Judgment::ask_for_rest`]), then "*owner* can confirm
+    /// when they're back.", each after an empty line. [`StandIn::reply`] makes it, so it
+    /// carries the label, whatever the answer says. It is the first reply a conversation gets
+    /// while the owner is away: later answers leave out the last line (see
+    /// [`StandIn::in_conversation`]).
     pub fn answer_reply(
         &self,
         owner: &str,
         topic: &str,
         answer: &str,
         sources: &[Source],
+        rest: Option<&str>,
     ) -> Reply {
         let confirm = format!("{owner} can confirm when they're back.");
-        self.answer_reply_ending(owner, topic, answer, sources, Some(&confirm))
+        self.answer_reply_ending(owner, topic, answer, sources, rest, Some(&confirm))
     }
 
     /// [`StandIn::answer_reply`], ending with `confirm` rather than "*owner* can confirm when
-    /// they're back.", or with the sources without it.
+    /// they're back.", or with the sources, and who to ask about the rest, without it.
     pub(super) fn answer_reply_ending(
         &self,
         owner: &str,
         topic: &str,
         answer: &str,
         sources: &[Source],
+        rest: Option<&str>,
         confirm: Option<&str>,
     ) -> Reply {
         let sources: Vec<String> = sources
@@ -436,6 +578,11 @@ impl StandIn {
             .map(|source| source.describe(topic))
             .collect();
         let mut body = format!("{}\n\nSources: {}", answer.trim(), sources.join("; "));
+        if let Some(who) = rest {
+            body.push_str(&format!(
+                "\n\nThat covers only part of your question: for the rest, ask {who}."
+            ));
+        }
         if let Some(confirm) = confirm {
             body.push_str(&format!("\n\n{confirm}"));
         }
@@ -461,8 +608,15 @@ impl StandIn {
                 if let (Some(topic), Some(answer)) = (&judgment.topic, &judgment.answer) {
                     let confirm = format!("{name} can confirm.");
                     let sources = &judgment.sources;
-                    let reply =
-                        self.answer_reply_ending(name, topic, answer, sources, Some(&confirm));
+                    let rest = judgment.ask_for_rest.as_deref();
+                    let reply = self.answer_reply_ending(
+                        name,
+                        topic,
+                        answer,
+                        sources,
+                        rest,
+                        Some(&confirm),
+                    );
                     judgment.reply = Some(reply);
                 }
             }
@@ -482,7 +636,9 @@ impl StandIn {
     /// 4. a limit is reached, counting the replies in `posted`: the question has a reply
     ///    already, its chat is in its cooldown, or its asker, a peer included, has had the
     ///    daily limit of replies in the 24 hours before it: skip, as a take-a-message reply is
-    ///    a reply too;
+    ///    a reply too; the cooldown doesn't hold the asker's answer to the stand-in's
+    ///    clarifying question (see [`Question::clarifies`]), which a clarifying question asks
+    ///    for;
     /// 5. the question mentions a never-answer subject (see [`mentions`]): take-message;
     /// 6. an allow list is set and the asker isn't on it, or the asker is outside the owner's
     ///    organization, or that isn't known, or people outside it can read a reply where the
@@ -537,7 +693,9 @@ impl StandIn {
             sources: Vec::new(),
             reply,
             off_subject: None,
+            ask_for_rest: None,
             model: None,
+            model_use: ModelUse::default(),
             away_line,
             lacking,
         }
@@ -666,7 +824,9 @@ impl StandIn {
 
     /// The limit `question` reaches, counting the replies in `posted`, if it reaches one: one
     /// reply per question, its chat's cooldown, or its asker's daily limit, counted over the
-    /// 24 hours before it (a peer is an asker too). IDs compare trimmed and in any case.
+    /// 24 hours before it (a peer is an asker too). The cooldown doesn't hold the asker's
+    /// answer to the stand-in's clarifying question there (see [`Question::clarifies`]): the
+    /// clarifying question asked for it. IDs compare trimmed and in any case.
     fn limit_reached(&self, question: &Question, posted: &[Posted]) -> Option<String> {
         let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
         let in_chat: Vec<&Posted> = posted
@@ -680,9 +840,11 @@ impl StandIn {
             return Some("the question has a reply already: one reply per question".to_owned());
         }
         let cooldown = self.limits.cooldown_secs();
-        if in_chat
-            .iter()
-            .any(|reply| reply.at.saturating_add(cooldown) > question.at)
+        let answers_clarifying = question.clarifies.is_some();
+        if !answers_clarifying
+            && in_chat
+                .iter()
+                .any(|reply| reply.at.saturating_add(cooldown) > question.at)
         {
             return Some(format!(
                 "the chat is in its cooldown: the stand-in waits {} between two replies in a chat",
@@ -1125,6 +1287,43 @@ mod tests {
         assert_judged(&judged, Skip, 4, once);
         let judged = standin.judge(&alice(), &health, &day[4..], &kb);
         assert_judged(&judged, Skip, 4, one);
+    }
+
+    /// Rule 4: the asker's answer to the stand-in's clarifying question in its chat isn't
+    /// held by the chat's cooldown, which the clarifying question started: it asked for that
+    /// answer. Any other question there is still held, and one reply per question and the
+    /// daily limit still hold for the answer too.
+    #[test]
+    fn rule_4_lets_the_answer_to_a_clarifying_question_through_its_chats_cooldown() {
+        use Decision::{AnswerCandidate, Skip};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        let standin = answering();
+        let adele = "adele@contoso.com";
+        let clarified = reply_to("m0", adele, "chat-1", 60);
+        let answer = Question {
+            clarifies: Some("1a2b3c4d".to_owned()),
+            ..asked("The payments release")
+        };
+        let judge =
+            |question: &Question, posted: &[Posted]| standin.judge(&alice(), question, posted, &kb);
+        let judged = judge(&answer, std::slice::from_ref(&clarified));
+        assert_eq!(judged.decision, AnswerCandidate, "{judged:?}");
+
+        let other = asked("The payments release");
+        let cooling = "the chat is in its cooldown: the stand-in waits 10m between two replies in \
+                       a chat";
+        let judged = judge(&other, std::slice::from_ref(&clarified));
+        assert_judged(&judged, Skip, 4, cooling);
+        let once = "the question has a reply already: one reply per question";
+        let replied = [clarified.clone(), reply_to("m1", adele, "chat-1", 30)];
+        assert_judged(&judge(&answer, &replied), Skip, 4, once);
+        let mut day: Vec<Posted> = (1..=4)
+            .map(|n| reply_to(&format!("d{n}"), adele, &format!("chat-d{n}"), 3600 * n))
+            .collect();
+        day.push(clarified);
+        let daily = "the asker has had 5 replies in the last 24 hours: the daily limit is 5";
+        assert_judged(&judge(&answer, &day), Skip, 4, daily);
     }
 
     /// Rule 5: a question that mentions a never-answer subject gets the take-a-message reply:

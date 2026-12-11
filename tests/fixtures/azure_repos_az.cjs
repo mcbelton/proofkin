@@ -23,10 +23,13 @@
 // body az read from its `--in-file`); each pull request completed, one to merges.jsonl.
 //
 // Azure Boards (#1891) is `boards`: project acme/app's work items (`items`, each with its `id`,
-// `type`, `title`, `description`, `state`, `parent` and `comments`), its process (`process`:
+// `type`, `title`, `description`, `state`, `parent` and `comments`, and optionally its
+// `acceptanceCriteria` and the `project` it is in, when it isn't app), its process (`process`:
 // Agile, the default, Scrum, Basic or CMMI), which gives its backlog type and each type's states
 // by category, and what the account may do with work items (`access`: write, the default, read
-// or none). Each work item made or changed adds a line to workitems.jsonl.
+// or none). A comment is the HTML az was given, written by the signed-in user, or one a person
+// wrote: `{ text, by, at }`. Each work item made or changed adds a line to workitems.jsonl; its
+// comments are read through `az devops invoke` (newest first, as Azure Boards lists them).
 //
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
@@ -356,12 +359,13 @@ function workItem(id) {
 // A work item as az shows it.
 function shown(item) {
   const fields = {
-    "System.TeamProject": "app",
+    "System.TeamProject": item.project || "app",
     "System.WorkItemType": item.type,
     "System.Title": item.title,
     "System.State": item.state,
     "System.Description": item.description,
   };
+  if (item.acceptanceCriteria) fields["Microsoft.VSTS.Common.AcceptanceCriteria"] = item.acceptanceCriteria;
   if (item.parent) fields["System.Parent"] = item.parent;
   return {
     id: item.id,
@@ -373,7 +377,7 @@ function shown(item) {
 }
 
 // A REST call of Azure Boards' work item tracking API through `az devops invoke`: a category's
-// default work item type, and a work item type's states.
+// default work item type, a work item type's states, and a work item's comments.
 function invokeWit(route) {
   if (flag("api-version") !== "7.1-preview") fail("unexpected API version");
   if (route.project !== "app") fail("TF200016: The following project does not exist: x");
@@ -395,6 +399,24 @@ function invokeWit(route) {
   if (resource === "workItemTypeStates") {
     const states = statesOf(route.type).map(([name, category]) => ({ name, color: "b2b2b2", category }));
     return { count: states.length, value: states };
+  }
+  if (resource === "comments") {
+    const item = workItem(route.workItemId);
+    if ((item.project || "app") !== route.project) {
+      fail(`TF401232: Work item ${item.id} does not exist, or you do not have permissions to read it.`);
+    }
+    const comments = item.comments.map((comment, at) => {
+      const { text, by, at: day } = typeof comment === "string" ? { text: comment } : comment;
+      return {
+        workItemId: item.id,
+        id: at + 1,
+        version: 1,
+        text,
+        createdBy: { displayName: by || state.user, uniqueName: by ? undefined : state.user },
+        createdDate: day || "2026-12-01T09:00:00Z",
+      };
+    });
+    return { totalCount: comments.length, count: comments.length, comments: comments.reverse() };
   }
   fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
 }

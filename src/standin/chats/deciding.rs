@@ -58,10 +58,13 @@ impl Decider {
         }
     }
 
-    /// Decides on `asked`, unless the stand-in's log has it already, and logs it. While Teams
-    /// replies are on, its reply is logged first, so it counts toward the limits, then posted
-    /// once with `poster` (see [`post_reply`]), never retried, and the result logged: a reply
-    /// that wasn't posted waits in the queue. With replies off, it is logged as a dry run.
+    /// Decides on `asked`, unless the stand-in's log has it already, and logs it. The asker's
+    /// answer to the stand-in's clarifying question there is judged as a new question (see
+    /// [`Question::clarifies`]); a message heard only as that answer when none awaits it any
+    /// more isn't a question, and nothing is logged. While Teams replies are on, its reply is
+    /// logged first, so it counts toward the limits, then posted once with `poster` (see
+    /// [`post_reply`]), never retried, and the result logged: a reply that wasn't posted waits
+    /// in the queue. With replies off, it is logged as a dry run.
     async fn one(
         &self,
         profile: &Profile,
@@ -76,8 +79,16 @@ impl Decider {
         if log::decided(profile, &asked.chat, &asked.id)? {
             return Ok(());
         }
-        let question = asked.question();
+        let mut question = asked.question();
         let thread = asked.thread.as_ref();
+        // The asker's answer to the stand-in's clarifying question there is judged anew.
+        let asker = &question.asker.id;
+        question.clarifies = log::clarified(profile, &asked.chat, thread, asker, question.at)?;
+        if asked.awaited && question.clarifies.is_none() {
+            // Heard only as an answer that no clarifying question awaits any more: not a
+            // question to the owner, so nothing is decided or kept.
+            return Ok(());
+        }
         let judged = if asked.read {
             Judgment {
                 decision: Decision::Skip,
@@ -89,7 +100,9 @@ impl Decider {
                 sources: Vec::new(),
                 reply: None,
                 off_subject: None,
+                ask_for_rest: None,
                 model: None,
+                model_use: Default::default(),
                 away_line: None,
                 lacking: None,
             }
@@ -513,7 +526,8 @@ mod tests {
         alice.at("2026-12-15 09:02").await;
 
         // The question she read is skipped before the rules. The model routes the others to
-        // payments-release and answers them: replies the dry run doesn't post.
+        // payments-release, answers them and checks each answer: replies the dry run doesn't
+        // post.
         let entries = alice.entries();
         assert_eq!(
             decisions(&entries),
@@ -524,7 +538,7 @@ mod tests {
                 ("meeting-2", Decision::Answer, 8, true),
             ]
         );
-        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.asked(), 9);
         let read = &entries[0];
         assert_eq!((read.reason.as_str(), read.reply.as_ref()), (READ, None));
         let answered = &entries[1];
@@ -554,7 +568,7 @@ mod tests {
         let entries = alice.entries();
         let taken = ("guest-1", Decision::TakeMessage, 6, true);
         assert_eq!(decisions(&entries)[4], taken);
-        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.asked(), 9);
         let now = utc("2026-12-15 09:04") as u64;
         let queue = log::queue(&alice.profile, now).unwrap();
         let queued: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
@@ -602,7 +616,7 @@ mod tests {
         *alice.recorder.fails_after.lock().unwrap() = Some(2);
         alice.at("2026-12-15 09:02").await;
         assert_eq!(question_ids(&alice.entries()), ["one-1", "one-2"]);
-        assert_eq!(alice.asked(), 2);
+        assert_eq!(alice.asked(), 3);
         assert_eq!(alice.decided().len(), 2);
         let since = ms("2026-12-15 09:00");
         assert_eq!(alice.kept(), Some(json!({ "since": since })));
@@ -620,7 +634,7 @@ mod tests {
         assert_eq!(alice.found().concat().len(), 4);
         let all = ["one-1", "one-2", "group-1", "meeting-2"];
         assert_eq!(question_ids(&alice.entries()), all);
-        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.asked(), 9);
         assert_eq!(alice.decided().len(), 2);
         assert!(alice.kept().unwrap()["chats"].get(ONE).is_some());
 
@@ -630,7 +644,7 @@ mod tests {
         alice.at("2026-12-15 09:08").await;
         assert!(alice.found().is_empty());
         assert_eq!(question_ids(&alice.entries()), all);
-        assert_eq!(alice.asked(), 6);
+        assert_eq!(alice.asked(), 9);
         assert!(alice.decided().is_empty());
     }
 
@@ -1703,5 +1717,245 @@ mod tests {
                 .iter()
                 .all(|entry| entry.posting == Some(Posting::DryRun))
         );
+    }
+
+    /// The text of each file under `dir`, with its path.
+    fn files_in(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+                }
+            }
+        }
+        files
+    }
+
+    /// A message `text` of `name`, as the thread before a question has it.
+    fn said_by(name: &str, text: &str) -> Said {
+        Said {
+            by: name.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    /// A question in a Teams chat comes with the messages before it there, and one in a reply
+    /// in a watched channel with those before it in its thread, the thread's first message
+    /// included, as the poll read them: they reach topic routing and the answer as untrusted
+    /// context, never the grounding check, and no message after the question does. Neither
+    /// the stand-in's log, nor the watcher's checkpoints and poll times, nor the agent's log,
+    /// nor any other file of the profile keeps them.
+    #[tokio::test]
+    async fn the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it() {
+        let mut alice = Alice::new();
+        watch(&alice);
+        alice.serve(&first_delta("2026-12-15 09:00"), changes(Vec::new(), "t1"));
+        alice.at("2026-12-15 09:00").await;
+
+        let chats = vec![chat(GROUP, "group", "2026-12-15 09:01:30", None)];
+        alice.serve(CHATS, list(chats, None));
+        let ask = format!("<p><at id=\"0\">Alice</at> {QUESTION} When does it ship?</p>");
+        let alice_said = "<p>THREAD-TEXT Ask me about the release.</p>";
+        let group = vec![
+            message(
+                "group-3",
+                megan(),
+                "2026-12-15 09:01:30",
+                "<p>THREAD-AFTER</p>",
+                &[],
+            ),
+            message("group-2", adele(), "2026-12-15 09:01:20", &ask, &[OWNER]),
+            message(
+                "group-1",
+                megan(),
+                "2026-12-15 09:01",
+                "<p>THREAD-TEXT It moved again.</p>",
+                &[],
+            ),
+            message(
+                "group-0",
+                user(OWNER, "Alice Smith"),
+                "2026-12-15 08:50",
+                alice_said,
+                &[],
+            ),
+        ];
+        alice.serve(&messages(GROUP), list(group, None));
+        let first = "<p>THREAD-ROOT Rollout plan</p>";
+        let changed = "2026-12-15 09:01:40";
+        let roots = vec![root(
+            "1002",
+            megan(),
+            "2026-12-15 08:30",
+            changed,
+            first,
+            &[],
+        )];
+        alice.serve(&delta_path("t1"), changes(roots, "t2"));
+        let replies = vec![
+            message("2002", adele(), "2026-12-15 09:01:40", &ask, &[OWNER]),
+            message(
+                "2001",
+                megan(),
+                "2026-12-15 08:40",
+                "<p>THREAD-REPLY Step two is done.</p>",
+                &[],
+            ),
+        ];
+        alice.serve(&thread("1002"), list(replies, None));
+        alice.prompts();
+        alice.at("2026-12-15 09:02").await;
+
+        let found = alice.found().concat();
+        let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["group-2", "2002"]);
+        let in_chat = [
+            said_by("Alice Smith", "THREAD-TEXT Ask me about the release."),
+            said_by("Megan Bowen", "THREAD-TEXT It moved again."),
+        ];
+        assert_eq!(found[0].before, in_chat);
+        let in_thread = [
+            said_by("Megan Bowen", "THREAD-ROOT Rollout plan"),
+            said_by("Megan Bowen", "THREAD-REPLY Step two is done."),
+        ];
+        assert_eq!(found[1].before, in_thread);
+        let answered = [
+            ("group-2", Decision::Answer, 8, true),
+            ("2002", Decision::Answer, 8, true),
+        ];
+        assert_eq!(decisions(&alice.entries()), answered);
+
+        let prompts = alice.prompts();
+        assert_eq!(
+            prompts.len(),
+            6,
+            "routing, the answer and its check, for each"
+        );
+        for (prompts, before) in [(&prompts[..3], &in_chat), (&prompts[3..], &in_thread)] {
+            let lines: Vec<String> = before
+                .iter()
+                .map(|said| format!("{}: {}", said.by, said.text))
+                .collect();
+            let thread = crate::boundary::wrap("thread", &lines.join("\n"));
+            for prompt in &prompts[..2] {
+                assert!(prompt.contains(&thread), "{prompt}");
+            }
+            assert!(!prompts[2].contains("THREAD-"), "{}", prompts[2]);
+        }
+        assert!(!prompts.concat().contains("THREAD-AFTER"));
+
+        let lines = [alice.logged(), alice.decided()].concat().join("\n");
+        assert!(!lines.contains("THREAD-"), "{lines}");
+        assert!(alice.kept().is_some());
+        let files = files_in(&alice.profile.dir);
+        assert!(files.iter().any(|(path, _)| path.ends_with("log.jsonl")));
+        for (path, text) in files {
+            assert!(!text.contains("THREAD-"), "{}: {text}", path.display());
+        }
+    }
+
+    /// When the stand-in can't tell what a question in a group chat asks, as Adele's "is it
+    /// fixed?", it posts one clarifying question, labeled as one, quoting the question: its
+    /// one reply. Adele's answer there, which mentions no one and comes in the chat's
+    /// cooldown, is heard all the same, and judged as a new question with the thread before
+    /// it, her question and the clarifying question in it: it gets an answer, posted quoting
+    /// it. Her next message there isn't heard: no clarifying question awaits it any more.
+    #[tokio::test]
+    async fn the_askers_answer_to_a_clarifying_question_is_heard_and_judged_anew_in_its_thread() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.at("2026-12-15 09:00").await;
+        let chats = |preview: &str| list(vec![chat(GROUP, "group", preview, None)], None);
+        alice.serve(CHATS, chats("2026-12-15 09:01"));
+        let fixed = "<p><at id=\"0\">Alice</at> is it fixed?</p>";
+        let asked = message("group-1", adele(), "2026-12-15 09:01", fixed, &[OWNER]);
+        alice.serve(&messages(GROUP), list(vec![asked.clone()], None));
+        alice.prompts();
+        alice.at("2026-12-15 09:02").await;
+
+        let clarifying =
+            "Alice Smith's stand-in (AI): Clarifying question: What do you mean by \"it\"?";
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["jsonBody"]["messageIds"], json!(["group-1"]));
+        let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
+        assert_eq!(content, clarifying);
+        let entries = alice.entries();
+        let first = &entries[0];
+        assert_eq!(first.decision, Decision::Clarify);
+        assert_eq!(first.reply.as_deref(), Some(clarifying));
+        assert_eq!(alice.prompts().len(), 1, "topic routing only");
+        let found = alice.found().concat();
+        assert_eq!((found.len(), found[0].awaited), (1, false));
+
+        // Adele answers a minute later, mentioning no one.
+        let shown = format!("<p>{clarifying}</p>");
+        let posted = message(
+            "reply-1",
+            user(OWNER, "Alice Smith"),
+            "2026-12-15 09:02",
+            &shown,
+            &[],
+        );
+        let answer = "<p>The payments release</p>";
+        let answer = message("group-2", adele(), "2026-12-15 09:03", answer, &[]);
+        alice.serve(CHATS, chats("2026-12-15 09:03"));
+        let group = vec![answer.clone(), posted.clone(), asked.clone()];
+        alice.serve(&messages(GROUP), list(group, None));
+        alice.at("2026-12-15 09:04").await;
+
+        let found = alice.found().concat();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].id.as_str(), found[0].awaited), ("group-2", true));
+        let before = [
+            said_by("Adele Vance", "Alice is it fixed?"),
+            said_by("Alice Smith", clarifying),
+        ];
+        assert_eq!(found[0].before, before);
+        let entries = alice.entries();
+        assert_eq!(entries.len(), 2);
+        let second = &entries[1];
+        assert_eq!((second.decision, second.rule), (Decision::Answer, 8));
+        let anew = format!(
+            "it answers the clarifying question the stand-in asked in log entry {}, so it is \
+             judged as a new question, with the thread before it",
+            first.id
+        );
+        assert_eq!(second.reasons[1], anew);
+        let prompts = alice.prompts();
+        assert_eq!(prompts.len(), 3);
+        let thread = format!("Adele Vance: Alice is it fixed?\nAlice Smith: {clarifying}");
+        let thread = crate::boundary::wrap("thread", &thread);
+        assert!(prompts[0].contains(&thread), "{}", prompts[0]);
+        assert!(!prompts[0].contains("{\"clarify\""), "{}", prompts[0]);
+        let posts = alice.posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["jsonBody"]["messageIds"], json!(["group-2"]));
+        let reply = "Alice Smith's stand-in (AI)\n\nThe payments release ships on 4 June.\n\n\
+                     Sources: payments-release: \"What the team knows\" (payments-release)\n\n\
+                     Alice Smith can confirm when they're back.";
+        let content = &posts[1]["jsonBody"]["replyMessage"]["body"]["content"];
+        assert_eq!(content, reply);
+
+        let thanks = message(
+            "group-3",
+            adele(),
+            "2026-12-15 09:05",
+            "<p>Thanks!</p>",
+            &[],
+        );
+        alice.serve(CHATS, chats("2026-12-15 09:05"));
+        let group = vec![thanks, answer, posted, asked];
+        alice.serve(&messages(GROUP), list(group, None));
+        alice.at("2026-12-15 09:06").await;
+        assert!(alice.found().is_empty());
+        assert_eq!(alice.entries().len(), 2);
+        assert_eq!(alice.posts().len(), 2);
     }
 }
