@@ -26,6 +26,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::channels::Thread;
+use super::confidence::{Applied, Confidence};
+use super::drafts::Draft;
 use super::{
     DAY_SECS, Decision, Judgment, ModelUse, Posted, Question, Source, StandIn, answers,
     duration_secs, indented,
@@ -174,6 +176,42 @@ pub struct Entry {
     /// was sent to the asker and the topic it was saved to (see [`record_answer`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<OwnerAnswer>,
+    /// For an answer the grounding check passed, how sure the stand-in was of it, with how
+    /// each signal counted (see [`Confidence`]); none for any other entry, and in entries
+    /// logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+    /// The thresholds that decided by the score, each with where it comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thresholds: Option<Applied>,
+    /// An answer held as a draft for the owner, and whether they sent, edited or discarded it
+    /// (see [`super::drafts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+    /// The owner's mark on an answer, right or wrong, from the digest or the log (see
+    /// [`mark`]): the history signal of the topic's next answers counts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<Mark>,
+}
+
+/// The owner's mark on an answer the stand-in gave (see [`mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mark {
+    /// The answer was right.
+    Right,
+    /// The answer was wrong.
+    Wrong,
+}
+
+impl Mark {
+    /// The mark in a word: right or wrong.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Wrong => "wrong",
+        }
+    }
 }
 
 /// An answer the owner wrote to a question in the queue (see [`super::answers`]), and what
@@ -262,6 +300,10 @@ impl Entry {
             posting: None,
             done: None,
             answers: Vec::new(),
+            confidence: judged.confidence.clone(),
+            thresholds: judged.thresholds,
+            draft: judged.draft.clone().map(redacted_draft),
+            mark: None,
         }
     }
 
@@ -340,13 +382,25 @@ impl Entry {
         if let Some(model) = model {
             rows.push(("model", model));
         }
+        if let Some(confidence) = &self.confidence {
+            rows.push(("score", confidence.describe()));
+        }
+        if let Some(applied) = &self.thresholds {
+            rows.push(("applied", applied.describe()));
+        }
         let reply = match &self.reply {
             Some(reply) => reply.clone(),
             None => "none: the asker sees nothing".to_owned(),
         };
         rows.push(("reply", reply));
+        if let Some(draft) = &self.draft {
+            rows.push(("draft", draft.describe()));
+        }
         if let Some(posting) = &self.posting {
             rows.push(("posting", posting.describe()));
+        }
+        if let Some(mark) = self.mark {
+            rows.push(("marked", mark.name().to_owned()));
         }
         if let Some(done) = self.done {
             rows.push(("done", time(done)));
@@ -381,8 +435,21 @@ fn redacted_source(source: &Source) -> Source {
     }
 }
 
+/// `draft` with secrets redacted from its topic, answer, sources, who it names for the rest
+/// and whether it was sent.
+fn redacted_draft(draft: Draft) -> Draft {
+    Draft {
+        topic: redacted(&draft.topic),
+        answer: redacted(&draft.answer),
+        sources: draft.sources.iter().map(redacted_source).collect(),
+        ask_for_rest: draft.ask_for_rest.as_deref().map(redacted),
+        sent: draft.sent.map(Posting::redacted),
+        ..draft
+    }
+}
+
 /// `at`, in seconds since the Unix epoch, as the log shows times: "2025-01-02 09:30 UTC".
-fn time(at: u64) -> String {
+pub(super) fn time(at: u64) -> String {
     i64::try_from(at)
         .ok()
         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
@@ -570,6 +637,52 @@ pub fn record_answer(profile: &Profile, id: &str, answer: OwnerAnswer) -> Result
         entry.answers.push(answer.redacted());
         Ok(())
     })
+}
+
+/// Changes the draft held for the owner in the entry `id` of `profile`'s stand-in log with
+/// `edit`, holding the log's lock, then redacts secrets from what it changed. Fails for an
+/// entry without a draft. Returns the entry as changed; when `edit` fails, nothing is saved.
+pub(super) fn change_draft(
+    profile: &Profile,
+    id: &str,
+    edit: impl FnOnce(&mut Draft, &mut Option<u64>) -> Result<()>,
+) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let Some(draft) = entry.draft.as_mut() else {
+            bail!("the question {} has no draft waiting for you", entry.id);
+        };
+        edit(draft, &mut entry.done)?;
+        let changed = redacted_draft(draft.clone());
+        *draft = changed;
+        Ok(())
+    })
+}
+
+/// Marks the answer `id` in `profile`'s stand-in log right or wrong (`mark`), or clears its
+/// mark: the history signal of its topic's next answers counts it (see
+/// [`super::confidence::History`]). Fails for a question the stand-in didn't answer: only an
+/// answer it posted, or a draft the owner sent, can be marked. Returns the entry as changed.
+pub fn mark(profile: &Profile, id: &str, mark: Option<Mark>) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let answered =
+            entry.decision == Decision::Answer || entry.draft.as_ref().is_some_and(Draft::was_sent);
+        if !answered {
+            bail!(
+                "the question {} wasn't answered: the stand-in decided {} for it, and only its \
+                 answers, and the drafts you sent, can be marked right or wrong",
+                entry.id,
+                entry.decision.name()
+            );
+        }
+        entry.mark = mark;
+        Ok(())
+    })
+}
+
+/// Every question in `profile`'s stand-in log, oldest first as written, whatever its age: the
+/// history signal reads them all (see [`super::confidence::History::of`]).
+pub(super) fn all(profile: &Profile) -> Result<Vec<Entry>> {
+    read(&profile.standin_log_path())
 }
 
 /// Changes the entry `id` (trimmed) in `profile`'s stand-in log with `edit`, holding the log's
@@ -856,6 +969,15 @@ pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
             Err(why) => why,
         };
         text.push_str(&format!("  {:<9} {}\n", "send", indented(&send)));
+        if entry.draft.as_ref().is_some_and(Draft::held) {
+            let id = &entry.id;
+            let draft = format!(
+                "the stand-in's answer waits for you: send it with proofkin standin queue send \
+                 {id} (--text TEXT edits it first), edit it with proofkin standin queue edit \
+                 {id} --text TEXT, or discard it with proofkin standin queue discard {id}"
+            );
+            text.push_str(&format!("  {:<9} {}\n", "held", indented(&draft)));
+        }
     }
     text.push_str(&format!(
         "\nTo answer one, sending your answer to the asker, saving it to a topic, or both: \
@@ -925,6 +1047,9 @@ mod tests {
             model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
+            confidence: None,
+            thresholds: None,
+            draft: None,
         }
     }
 
@@ -981,6 +1106,9 @@ mod tests {
             model_use: ModelUse::default(),
             away_line: None,
             lacking: None,
+            confidence: None,
+            thresholds: None,
+            draft: None,
         };
 
         let entry = record(&profile, &question, None, &judgment).unwrap();

@@ -105,6 +105,9 @@ impl Decider {
                 model_use: Default::default(),
                 away_line: None,
                 lacking: None,
+                confidence: None,
+                thresholds: None,
+                draft: None,
             }
         } else {
             let standin = StandIn::load(&profile.standin_path())?;
@@ -1701,6 +1704,7 @@ mod tests {
                     for them.";
         let saved = "Alice Smith's stand-in (AI): I've saved your question for Alice Smith.";
         let answer = "Alice Smith's stand-in (AI)\n\nThe payments release ships on 4 June.\n\n\
+                      High confidence · from 1 source\n\
                       Sources: payments-release: \"What the team knows\" (payments-release)";
         assert_eq!(
             said,
@@ -1938,6 +1942,7 @@ mod tests {
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[1]["jsonBody"]["messageIds"], json!(["group-2"]));
         let reply = "Alice Smith's stand-in (AI)\n\nThe payments release ships on 4 June.\n\n\
+                     High confidence · from 1 source\n\
                      Sources: payments-release: \"What the team knows\" (payments-release)\n\n\
                      Alice Smith can confirm when they're back.";
         let content = &posts[1]["jsonBody"]["replyMessage"]["body"]["content"];

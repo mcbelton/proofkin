@@ -58,7 +58,7 @@ pub struct Refused {
 }
 
 impl Refused {
-    fn error(field: &'static str, reason: impl Into<String>) -> anyhow::Error {
+    pub(super) fn error(field: &'static str, reason: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(Self {
             field,
             reason: reason.into(),
@@ -352,7 +352,7 @@ fn save(profile: &Profile, knowledge: &str, faq: &str) -> Result<()> {
 }
 
 /// Why the answer wasn't sent, in words: never what Work IQ said.
-fn not_sent(not_posted: NotPosted) -> String {
+pub(super) fn not_sent(not_posted: NotPosted) -> String {
     let mut why = if not_posted.failure == Failure::Budget {
         NO_BUDGET.to_owned()
     } else {
@@ -400,7 +400,7 @@ pub fn describe_answered(entry: &Entry) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -419,17 +419,17 @@ mod tests {
     };
 
     /// A fixed time to answer at, in seconds since the Unix epoch: 2027-01-15 08:00 UTC.
-    const NOW: u64 = 1_800_000_000;
+    pub(in crate::standin) const NOW: u64 = 1_800_000_000;
     /// Megan's question's Teams chat, and its message there.
-    const CHAT: &str = "19:design@thread.v2";
-    const MESSAGE: &str = "1700000000002";
+    pub(in crate::standin) const CHAT: &str = "19:design@thread.v2";
+    pub(in crate::standin) const MESSAGE: &str = "1700000000002";
     const QUESTION: &str = "Who approves the payments release?";
     const ANSWER: &str = "Dana approves it, by the Wednesday before.";
 
     /// Alice Smith (alice@contoso.com) in `dir`, with the knowledge base topics
     /// payments-release and onboarding, and a stand-in that is on, with her away, answering
     /// from the topic payments-release.
-    fn alice(dir: &tempfile::TempDir) -> Profile {
+    pub(in crate::standin) fn alice(dir: &tempfile::TempDir) -> Profile {
         let mut profile = Profile::open_in(dir.path(), "alice").unwrap();
         profile.config.workiq = Some(WorkIqAccount {
             connection: WorkIqConnection::Hosted {
@@ -521,24 +521,27 @@ mod tests {
             model_use: Default::default(),
             away_line: None,
             lacking: None,
+            confidence: None,
+            thresholds: None,
+            draft: None,
         };
         log::record(profile, &question, None, &judged).unwrap()
     }
 
     /// Work IQ that answers each `do_action` with `answer`, recording its arguments.
-    struct FakeWorkIq {
+    pub(in crate::standin) struct FakeWorkIq {
         answer: Value,
         posts: Mutex<Vec<Value>>,
     }
 
     impl FakeWorkIq {
         /// Work IQ that posts each message, with the ID reply-1.
-        fn posting() -> Arc<Self> {
+        pub(in crate::standin) fn posting() -> Arc<Self> {
             let posted = json!({ "results": [{ "statusCode": 201, "data": { "id": "reply-1" } }] });
             Self::answering(posted)
         }
 
-        fn answering(answer: Value) -> Arc<Self> {
+        pub(in crate::standin) fn answering(answer: Value) -> Arc<Self> {
             Arc::new(Self {
                 answer,
                 posts: Mutex::new(Vec::new()),
@@ -546,7 +549,7 @@ mod tests {
         }
 
         /// A client of this Work IQ, as [`connect`] gives one.
-        fn connect(self: &Arc<Self>) -> impl FnOnce() -> Result<Client> {
+        pub(in crate::standin) fn connect(self: &Arc<Self>) -> impl FnOnce() -> Result<Client> {
             let work_iq = self.clone();
             move || {
                 let tokens = Arc::new(FixedToken("token".to_owned()));
@@ -554,7 +557,7 @@ mod tests {
             }
         }
 
-        fn posts(&self) -> Vec<Value> {
+        pub(in crate::standin) fn posts(&self) -> Vec<Value> {
             self.posts.lock().unwrap().clone()
         }
     }
@@ -597,7 +600,7 @@ mod tests {
     }
 
     /// A connection that must not be made: nothing is sent.
-    fn no_connection() -> Result<Client> {
+    pub(in crate::standin) fn no_connection() -> Result<Client> {
         panic!("nothing is sent to Work IQ")
     }
 
@@ -776,7 +779,7 @@ mod tests {
             let output = if task.prompt.contains("You route a question") {
                 json!({ "topic": "payments-release" })
             } else if task.prompt.contains("You check an answer") {
-                json!({ "supported": true, "on_subject": true })
+                json!({ "claims": [{ "claim": "Dana approves it", "in_excerpts": true, "on_subject": true }] })
             } else {
                 json!({
                     "answer": ANSWER,

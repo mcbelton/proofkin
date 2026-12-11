@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -16,7 +16,7 @@ const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
-  "answer", "listening", "accessibility"];
+  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -53,11 +53,11 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-answer-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-answer-dialog", "standin-draft-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
-for (const id of ["#standin-dialog", "#standin-answer-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
+for (const id of ["#standin-dialog", "#standin-answer-dialog", "#standin-draft-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
@@ -170,6 +170,31 @@ async function confirming(button, yes, title) {
 
 const lastToast = () => toasts.at(-1);
 const join = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
+
+// How a score's signals and where a threshold comes from read on the page.
+const SIGNAL_NAMES = { routing: "Routing", coverage: "Coverage", grounding: "Grounding", sources: "Sources", history: "History" };
+const SET_BY = { topic: "the topic's", place: "the place's", default: "the default" };
+/// A signal of a score as the server gives it, in the page's words.
+const signalWords = (s) => clean(`${SIGNAL_NAMES[s.signal]} ${s.points} of ${s.weight}: ${s.why}`);
+/// The thresholds that applied, as the server gives them, in the page's words.
+const appliedWords = (a) =>
+  `Post at ${a.post_at} (${SET_BY[a.post_at_from]}), draft at ${a.draft_at} (${SET_BY[a.draft_at_from]}).`;
+/// What Try it's result shows of a trial's score (as POST /api/standin/try gives it), after its
+/// sources: the score, each signal and the thresholds that applied, then a draft it would hold.
+function tryScoreParts(trial) {
+  const parts = [];
+  if (trial.confidence) {
+    parts.push(["h4", "Confidence"], ["p", `Score: ${trial.confidence.score} of 100 (${trial.confidence.level})`],
+      ["div", clean(trial.confidence.signals.map(signalWords).join(" "))]);
+    if (trial.thresholds) parts.push(["p", appliedWords(trial.thresholds)]);
+  }
+  if (trial.draft) {
+    parts.push(["h4", "Draft for you"],
+      ["p", "It would hold this answer under Waiting for you, for you to send, edit or discard, and take a message meanwhile:"],
+      ["p", clean(trial.draft.answer)]);
+  }
+  return parts;
+}
 
 // ---------- the card and its settings ----------
 async function cardCases() {
@@ -478,13 +503,16 @@ async function tryCases() {
     ["h4", "Why"], trial.reasons.length > 1 ? ["ol", clean(trial.reasons.join(" "))] : ["p", clean(trial.reason)],
     ...(trial.topic ? [["p", `Topic: ${trial.topic}`]] : []),
     ...(trial.sources?.length ? [["h4", "Sources"], ["ul", clean(trial.sources.map((s) => [s.title, s.section, s.link].filter(Boolean).join(" · ")).join(" "))]] : []),
+    ...tryScoreParts(trial),
     ["h4", "What the asker sees"], ["p", `${who} asked: ${trial.question}`],
     ["p", trial.reply ? clean(trial.reply) : "Nothing: the asker gets no reply."],
     note,
   ];
   assert.equal(asked.topic, "payments-release");
   assert.deepEqual(asked.sources, [{ title: "Payments release plan", section: "Dates" }]);
+  assert.ok(asked.confidence && asked.thresholds, "an answer has a score");
   assert.deepEqual(parts(), expected(asked, "Adele Vance <adele@contoso.com>", "Answers"));
+  assert.ok(parts().some(([, t]) => t === "Post at 80 (the default), draft at 50 (the default)."), "the defaults applied");
   assert.ok(parts().some(([, t]) => t === "Topic: payments-release"));
   assert.ok(parts().some(([, t]) => t === "Payments release plan · Dates"));
   const reply = result.querySelector(".standin-reply");
@@ -858,7 +886,7 @@ async function logCases() {
   await fire($('#standin-queue li[data-id="b2b2b2b2"] .standin-done'), "click");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(await queueNow(), []);
-  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you answer it or mark it done.");
+  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, or a reply fails to post, the question shows here until you answer it or mark it done.");
   assert.equal(count.childNodes.length, 0, "no count when nothing waits");
   assert.equal(count.getAttribute("title"), null);
   assert.equal(document.activeElement, $("#standin-queue"));
@@ -1246,28 +1274,30 @@ async function listeningCases() {
 
   // Saved: each setting whole, the channel `channel add` set among the channels as the API gave
   // it, and what each place answers from there: its pick of topics, or none of its own (null),
-  // its Off-subject choice, or none (null: the default for its mode), and its brief.
+  // its Off-subject choice, or none (null: the default for its mode), its brief, and its
+  // thresholds, none of its own (null) here.
   await type("#standin-mention-names", "Belton, BA");
   sent = requests.length;
   await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
   assert.deepEqual(requests[sent], { method: "PUT", path: listeningPath });
   const longest = "é".repeat(1000);
+  const none = { post_at: null, draft_at: null };
   assert.deepEqual(bodies[sent], {
     unlisted_chats: "one-on-one",
     mention_names: ["Belton", "BA"],
     chats: [{
       id: "19:design@thread.v2", name: "Design review", kind: "group", mode: "any-question", when: "always",
-      topics: ["onboarding"], off_subject: null, brief: BRIEF,
+      topics: ["onboarding"], off_subject: null, brief: BRIEF, ...none,
     }],
-    teams: [{ id: PAYMENTS, name: "Payments", mode: "off", when: "away", topics: ["payments-release"], off_subject: null, brief: "" }],
+    teams: [{ id: PAYMENTS, name: "Payments", mode: "off", when: "away", topics: ["payments-release"], off_subject: null, brief: "", ...none }],
     channels: [
       {
         team: "Platform", team_id: PLATFORM, channel: "General", channel_id: "19:platgeneral@thread.tacv2", mode: "mentioned", when: "away",
-        topics: null, off_subject: null, brief: "",
+        topics: null, off_subject: null, brief: "", ...none,
       },
       {
         team: "Payments", team_id: PAYMENTS, channel: "Releases", channel_id: "19:releases0a1b2c@thread.tacv2", mode: "any-question", when: "always",
-        topics: null, off_subject: "take-message", brief: longest,
+        topics: null, off_subject: "take-message", brief: longest, ...none,
       },
     ],
   });
@@ -1623,6 +1653,495 @@ async function skillsCases() {
   await fire($("#standin-close"), "click");
 }
 
+// ---------- the confidence score: the log, the digest and Try it ----------
+// tests/ui.rs seeds alice's log as for the log cases, a1 scored (routing 90% sure with the
+// runner-up onboarding 40% sure, the whole question covered, 2 of 3 claims in the excerpts,
+// 2 sources with her own knowledge, no history), with the thresholds that applied (post at the
+// default 80, draft at the topic's 60) and her mark, right; and adds the drafts f6 and a8, from
+// Megan in her chat, and c7, from bob, scored the same. The stand-in has no topic yet.
+async function confidenceCases() {
+  const { log } = (await raw("GET", "/api/standin/log")).body;
+  const a1 = log.find((e) => e.id === "a1a1a1a1");
+  const f6 = log.find((e) => e.id === "f6f6f6f6");
+  const summary = (c) => `Confidence ${c.score} of 100 (${c.level})`;
+  await S.loadStandin();
+
+  // The log: a scored answer, folded under its score, unfolds to how each signal counted, in
+  // the server's words, and the thresholds that applied, each with whose it is.
+  const item = (id) => $(`#standin-log li[data-id="${id}"]`);
+  const scoreOf = (li) => li.querySelector("details.standin-confidence");
+  const details = scoreOf(item("a1a1a1a1"));
+  assert.ok(details && !details.open, "the score shows folded");
+  assert.equal(a1.confidence.level, "medium");
+  assert.equal(details.querySelector("summary").textContent, summary(a1.confidence));
+  const signals = details.querySelectorAll("li").map(words);
+  assert.deepEqual(signals, a1.confidence.signals.map(signalWords));
+  assert.deepEqual(signals.map((s) => s.split(" ")[0]), ["Routing", "Coverage", "Grounding", "Sources", "History"]);
+  assert.equal(signals[0], "Routing 11 of 15: the model is 90% sure of the topic, and 40% of the runner-up 'onboarding', which costs half of that");
+  assert.equal(signals[1], "Coverage 20 of 20: the topic covers the whole question");
+  assert.ok(signals[2].startsWith("Grounding 26 of 40: 2 of 3 claims are in the excerpts"), signals[2]);
+  assert.ok(signals[3].startsWith("Sources 15 of 15: 2 sources, with your own knowledge or decisions"), signals[3]);
+  assert.equal(words(details.querySelector("p")), "Post at 80 (the default), draft at 60 (the topic's).");
+  assert.ok(words(item("a1a1a1a1")).includes("You marked it right."), words(item("a1a1a1a1")));
+  // Unfolded, it stays so when the log shows again.
+  details.open = true;
+  await fire(details, "toggle");
+  S.renderStandinLog();
+  assert.ok(scoreOf(item("a1a1a1a1")).open, "an unfolded score stays unfolded");
+  // A held draft: the stand-in's answer, and its score.
+  const drafted = words(item("f6f6f6f6"));
+  assert.ok(drafted.includes(`The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates`), drafted);
+  assert.equal(scoreOf(item("f6f6f6f6")).querySelector("summary").textContent, summary(f6.confidence));
+  assert.ok(!words(item("b2b2b2b2")).includes("Confidence"), "a taken message has no score");
+
+  // The digest: each answer's score and your mark; that a draft waits for you.
+  const day = (await raw("GET", "/api/standin/digest?since=1d")).body;
+  S.standinState.digest = { ...day, period: "away" };
+  S.renderStandinDigest();
+  const answered = day.digest.answered.find((i) => i.id === "a1a1a1a1");
+  assert.equal(answered.mark, "right");
+  const gist = $('#standin-digest li[data-id="a1a1a1a1"]');
+  assert.equal(scoreOf(gist).querySelector("summary").textContent, summary(answered.confidence));
+  assert.deepEqual(scoreOf(gist).querySelectorAll("li").map(words), answered.confidence.signals.map(signalWords));
+  assert.ok(words(gist).includes("You marked it right."), words(gist));
+  assert.ok(day.digest.waiting.find((i) => i.id === "f6f6f6f6").draft_held);
+  assert.ok(words($('#standin-digest li[data-id="f6f6f6f6"]')).endsWith("The stand-in's draft answer waits for you under Waiting for you."));
+  assert.ok(!words($('#standin-digest li[data-id="b2b2b2b2"]')).includes("draft"), "no draft waits for b2");
+
+  // Try it, with no topic: what is missing names the question's subject, never your name,
+  // which a question to you often starts with.
+  const asker = "Adele Vance <adele@contoso.com>";
+  const thanks = "Thanks Alice, where is the Onboarding guide?";
+  const missing = (await raw("POST", "/api/standin/try", { asker, question: thanks })).body.missing;
+  assert.equal(missing.subject, "Onboarding", JSON.stringify(missing));
+  await fire($("#standin-try-open"), "click");
+  await type("#standin-try-asker", asker);
+  await type("#standin-try-question", thanks);
+  await submit("#standin-try-form", "#standin-try-submit", "Trying…");
+  const result = $("#standin-try-result");
+  assert.equal(words(result.querySelector(".standin-missing-subject")), "Its subject: Onboarding");
+  assert.ok(!result.querySelector(".standin-missing-subject").textContent.includes("Alice"));
+
+  // With a topic, by the defaults: the score, each signal and the thresholds, the default's.
+  const question = "When does the payments release ship?";
+  const parts = () => result.children.map((n) => [n.localName, words(n)]);
+  const scored = () => {
+    const shown = parts();
+    const at = shown.findIndex(([tag, text]) => tag === "h4" && text === "Confidence");
+    assert.ok(at > 0, JSON.stringify(shown));
+    return shown.slice(at, shown.findIndex(([tag, text]) => tag === "h4" && text === "What the asker sees"));
+  };
+  const topic = { about: "The payments release", knowledge: ["payments-release"] };
+  const pay = "/api/standin/topics/payments-release";
+  assert.equal((await raw("PUT", pay, topic)).status, 200);
+  const posted = (await raw("POST", "/api/standin/try", { asker, question })).body;
+  assert.equal(posted.decision, "answer", JSON.stringify(posted));
+  const score = posted.confidence.score;
+  assert.ok(score > 10 && score < 100, `${score}`);
+  await type("#standin-try-question", question);
+  await submit("#standin-try-form");
+  assert.deepEqual(scored(), tryScoreParts(posted));
+  assert.deepEqual(scored().at(-1), ["p", "Post at 80 (the default), draft at 50 (the default)."]);
+
+  // The topic's thresholds, the score between them: it would hold the answer as a draft,
+  // which shows, and take a message meanwhile.
+  assert.equal((await raw("PUT", pay, { ...topic, post_at: score + 1, draft_at: score - 10 })).status, 200);
+  const held = (await raw("POST", "/api/standin/try", { asker, question })).body;
+  assert.equal(held.decision, "take-message", JSON.stringify(held));
+  assert.ok(held.draft, "the answer is held as a draft");
+  await submit("#standin-try-form");
+  assert.deepEqual(scored(), tryScoreParts(held));
+  assert.ok(scored().some(([, text]) => text === `Post at ${score + 1} (the topic's), draft at ${score - 10} (the topic's).`), JSON.stringify(scored()));
+  assert.deepEqual(scored().slice(-3).map(([tag]) => tag), ["h4", "p", "p"]);
+  assert.equal(result.querySelectorAll(".standin-reply")[0].textContent, held.draft.answer, "the draft shows as written");
+  assert.equal(result.querySelector(".badge").textContent, "Takes a message");
+
+  // A listed chat's, higher than the topic's: they apply, and say so.
+  const DESIGN = "19:design@thread.v2";
+  const listed = { chats: [{ id: DESIGN, name: "Design review", kind: "group", mode: "any-question", post_at: 100, draft_at: score + 1 }] };
+  assert.equal((await raw("PUT", "/api/standin/listening", listed)).status, 200);
+  await fire($("#standin-try-cancel"), "click");
+  assert.ok(!dialog.open);
+  await fire($("#standin-try-open"), "click");
+  await type("#standin-try-asker", asker);
+  await type("#standin-try-question", question);
+  await pickFrom("#standin-try-place", JSON.stringify({ chat: DESIGN }));
+  const there = (await raw("POST", "/api/standin/try", { asker, question, place: { chat: DESIGN } })).body;
+  assert.equal(there.decision, "take-message", JSON.stringify(there));
+  await submit("#standin-try-form");
+  assert.deepEqual(scored(), tryScoreParts(there));
+  assert.equal(scored().at(-1)[1], `Post at 100 (the place's), draft at ${score + 1} (the place's).`);
+  await fire($("#standin-try-cancel"), "click");
+  assert.ok(!dialog.open);
+}
+
+// ---------- marking answers right or wrong ----------
+// tests/ui.rs scores the answer a1a1a1a1, marked right, and holds the answers to f6f6f6f6,
+// a8a8a8a8 and c7c7c7c7 as drafts (standin_scored).
+async function marksCases() {
+  const { audit } = auditing();
+  const markPath = (id) => `/api/standin/log/${id}/mark`;
+  const markOf = async (id) => (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === id).mark ?? null;
+  await S.loadStandin();
+  const day = (await raw("GET", "/api/standin/digest?since=1d")).body;
+  S.standinState.digest = { ...day, period: "away" };
+  S.renderStandinDigest();
+  const inDigest = (id) => $(`#standin-digest li[data-id="${id}"]`);
+  const inLog = (id) => $(`#standin-log li[data-id="${id}"]`);
+  const pressed = (li) => ["right", "wrong"].filter((v) => li.querySelector(`.standin-mark-${v}`).getAttribute("aria-pressed") === "true");
+  const both = () => [inDigest("a1a1a1a1"), inLog("a1a1a1a1")];
+
+  // The digest's answer and the log's show your mark, Right pressed, and what marks do.
+  for (const li of both()) {
+    assert.deepEqual(pressed(li), ["right"]);
+    const shown = "You marked it right. Your marks count in the confidence of the topic's next answers; press a mark again to take it off. Right Wrong";
+    assert.ok(words(li).includes(shown), words(li));
+    assert.equal(li.querySelector(".standin-entry-actions").getAttribute("aria-label"), "Mark Adele Vance's answer");
+  }
+  // Only answers: not a taken message, nor an answer held as a draft.
+  for (const id of ["b2b2b2b2", "f6f6f6f6"]) {
+    assert.ok(!inLog(id).querySelector(".standin-mark"), id);
+    assert.ok(!inDigest(id).querySelector(".standin-mark"), id);
+  }
+  audit(card);
+
+  // Wrong, in the digest: busy while it marks, then both show it, and focus stays on it.
+  const wrong = inDigest("a1a1a1a1").querySelector(".standin-mark-wrong");
+  const sent = requests.length;
+  const done = fire(wrong, "click");
+  assert.equal(wrong.textContent, "Marking…");
+  assert.ok(wrong.disabled, "Wrong is disabled while it marks");
+  await done;
+  assert.deepEqual(requests.slice(sent).map((r) => `${r.method} ${r.path}`), [`POST ${markPath("a1a1a1a1")}`]);
+  assert.deepEqual(bodies.at(-1), { mark: "wrong" });
+  assert.equal(await markOf("a1a1a1a1"), "wrong");
+  for (const li of both()) {
+    assert.deepEqual(pressed(li), ["wrong"]);
+    assert.ok(words(li).includes("You marked it wrong."), words(li));
+  }
+  assert.equal(document.activeElement, inDigest("a1a1a1a1").querySelector(".standin-mark-wrong"));
+  assert.equal(lastToast(), "Marked Adele Vance's answer wrong");
+
+  // Wrong again, in the log: it takes the mark off.
+  await fire(inLog("a1a1a1a1").querySelector(".standin-mark-wrong"), "click");
+  assert.deepEqual(bodies.at(-1), { mark: null });
+  assert.equal(await markOf("a1a1a1a1"), null);
+  for (const li of both()) {
+    assert.deepEqual(pressed(li), []);
+    assert.ok(words(li).includes("Was it right?"), words(li));
+  }
+  assert.equal(document.activeElement, inLog("a1a1a1a1").querySelector(".standin-mark-wrong"));
+  assert.equal(lastToast(), "Took the mark off Adele Vance's answer");
+
+  // A refusal shows under the buttons, in the server's words, tied to them, changing nothing:
+  // here, the taken message b2b2b2b2 as if the digest listed it answered.
+  const why = await refusal("POST", markPath("b2b2b2b2"), { mark: "right" }, "id");
+  const taken = day.digest.waiting.find((i) => i.id === "b2b2b2b2");
+  S.standinState.digest = { ...S.standinState.digest, digest: { ...S.standinState.digest.digest, answered: [taken], waiting: [] } };
+  S.renderStandinDigest();
+  const right = inDigest("b2b2b2b2").querySelector(".standin-mark-right");
+  await fire(right, "click");
+  const error = $("#standin-digest-b2b2b2b2-mark-error");
+  assert.equal(error.textContent, why);
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.ok((right.getAttribute("aria-describedby") ?? "").split(/\s+/).includes(error.id));
+  assert.equal(document.activeElement, right);
+  assert.ok(!right.disabled && right.textContent === "Right");
+  assert.equal(await markOf("b2b2b2b2"), null);
+
+  // Right, in the log: marked right again, which tests/ui.rs reads in the log.
+  await fire(inLog("a1a1a1a1").querySelector(".standin-mark-right"), "click");
+  assert.equal(await markOf("a1a1a1a1"), "right");
+  assert.deepEqual(pressed(inLog("a1a1a1a1")), ["right"]);
+}
+// tests/ui.rs gives the stand-in the topics payments-release and onboarding, and lists the
+// group chat Design review with its own thresholds, post at 90 and draft at 70.
+async function thresholdsCases() {
+  const { audit, inOrder } = auditing();
+  const listeningPath = "/api/standin/listening";
+  const pay = "/api/standin/topics/payments-release";
+  const topicOf = async () => (await saved()).topics.find((t) => t.name === "payments-release");
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+
+  // Each field shows the default in its place and says it, until one of its own is typed.
+  for (const [name, label, fallback, end] of [
+    ["post-at", "Post at (optional)", "80", "Empty: 80, the default."],
+    ["draft-at", "Draft at (optional)", "50", "Empty: 50, the default."],
+    ["fresh-days", "Fresh for, in days (optional)", "180", "Empty: 180 days, the default."],
+  ]) {
+    const id = `standin-topic-${name}`;
+    assert.equal(words(document.querySelector(`label[for="${id}"]`)), label);
+    assert.equal($(`#${id}`).value, "");
+    assert.equal($(`#${id}`).getAttribute("placeholder"), fallback);
+    assert.ok(textOf(`#${id}-hint`).endsWith(end), textOf(`#${id}-hint`));
+  }
+  audit(dialog);
+  inOrder(dialog, "#standin-topic-expert", "#standin-topic-post-at", "#standin-topic-draft-at", "#standin-topic-fresh-days",
+    "#standin-topic-cancel", "#standin-topic-submit");
+
+  // Crossed, and over 100: refused next to the field, keeping what was typed, saving nothing.
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  const base = { about: "The payments release", knowledge: ["payments-release"], skills: [], mcp: {}, mode: "answer", expert: "" };
+  await type("#standin-topic-post-at", "40");
+  await type("#standin-topic-draft-at", "60");
+  let why = await refusal("PUT", pay, { ...base, post_at: 40, draft_at: 60, fresh_days: null }, "draft_at");
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  shownAt("standin-topic-draft-at", why);
+  assert.equal($("#standin-topic-post-at").value, "40", "what was typed stays");
+  await type("#standin-topic-post-at", "101");
+  why = await refusal("PUT", pay, { ...base, post_at: 101, draft_at: 60, fresh_days: null }, "post_at");
+  await submit("#standin-topic-form");
+  shownAt("standin-topic-post-at", why);
+  assert.equal((await topicOf()).post_at, null, "a refused change saves nothing");
+
+  // Saved, they are the topic's, listed with it.
+  await type("#standin-topic-post-at", "85");
+  await type("#standin-topic-fresh-days", "90");
+  let sent = requests.length;
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.deepEqual([bodies[sent].post_at, bodies[sent].draft_at, bodies[sent].fresh_days], [85, 60, 90]);
+  let topic = await topicOf();
+  assert.deepEqual([topic.post_at, topic.draft_at, topic.fresh_days], [85, 60, 90]);
+  assert.equal(lastToast(), "Topic payments-release saved");
+  assert.ok(textOf("#standin-topic-list").includes("Thresholds: post at 85, draft at 60 · Fresh for 90 days"), textOf("#standin-topic-list"));
+  const onboarding = words($('button[aria-label="Change onboarding"]').closest("li"));
+  assert.ok(!onboarding.includes("Thresholds"), `a topic without its own shows none: ${onboarding}`);
+  // Changed, they show; emptied, the defaults apply again.
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.deepEqual(["post-at", "draft-at", "fresh-days"].map((n) => $(`#standin-topic-${n}`).value), ["85", "60", "90"]);
+  for (const n of ["post-at", "draft-at", "fresh-days"]) await type(`#standin-topic-${n}`, "");
+  sent = requests.length;
+  await submit("#standin-topic-form");
+  assert.deepEqual([bodies[sent].post_at, bodies[sent].draft_at, bodies[sent].fresh_days], [null, null, null]);
+  topic = await topicOf();
+  assert.deepEqual([topic.post_at, topic.draft_at, topic.fresh_days], [null, null, null]);
+  assert.ok(!textOf("#standin-topic-list").includes("Thresholds:"), textOf("#standin-topic-list"));
+
+  // Where it listens: the chat's own show, with the defaults in their place and hints.
+  await fire($("#standin-tab-listening"), "click");
+  const id = "standin-chats-0";
+  for (const [key, label, own, fallback] of [["post-at", "Post at (optional)", "90", "80"], ["draft-at", "Draft at (optional)", "70", "50"]]) {
+    assert.equal(words(document.querySelector(`label[for="${id}-${key}"]`)), label);
+    assert.equal($(`#${id}-${key}`).value, own);
+    assert.equal($(`#${id}-${key}`).getAttribute("placeholder"), fallback);
+    assert.ok(textOf(`#${id}-${key}-hint`).includes(`or ${fallback}, the default`), textOf(`#${id}-${key}-hint`));
+  }
+  assert.ok(textOf(`#${id}-post-at-hint`).endsWith("Where both set one, the higher applies."));
+  audit(dialog);
+  inOrder(dialog, `#${id}-brief`, `#${id}-post-at`, `#${id}-draft-at`, "#standin-listening-submit");
+  // Crossed: refused next to draft at, in the server's words, saving nothing.
+  await type(`#${id}-draft-at`, "95");
+  why = await refusal("PUT", listeningPath, { chats: [{ id: "19:design@thread.v2", name: "Design review", kind: "group", post_at: 90, draft_at: 95 }] },
+    "chats[0].draft_at");
+  await submit("#standin-listening-form", "#standin-listening-submit", "Saving…");
+  shownAt(`${id}-draft-at`, why);
+  assert.equal((await raw("GET", listeningPath)).body.chats[0].draft_at, 70);
+  // Changed and emptied: saved; post at is the default again.
+  await type(`#${id}-draft-at`, "60");
+  await type(`#${id}-post-at`, "");
+  sent = requests.length;
+  await submit("#standin-listening-form");
+  assert.deepEqual([bodies[sent].chats[0].post_at, bodies[sent].chats[0].draft_at], [null, 60]);
+  let chat = (await raw("GET", listeningPath)).body.chats[0];
+  assert.deepEqual([chat.post_at, chat.draft_at], [null, 60]);
+  assert.equal(lastToast(), "Where it listens saved");
+  assert.equal($(`#${id}-draft-at`).value, "60");
+  // Saving another setting keeps them.
+  await type("#standin-mention-names", "Belton");
+  await submit("#standin-listening-form");
+  chat = (await raw("GET", listeningPath)).body.chats[0];
+  assert.deepEqual([chat.post_at, chat.draft_at], [null, 60], "saving keeps a place's thresholds");
+  await fire($("#standin-listening-cancel"), "click");
+  assert.ok(!dialog.open);
+}
+
+// ---------- the confidence label ----------
+async function labelCases() {
+  const { audit, inOrder } = auditing();
+  await S.loadStandin();
+  assert.equal((await saved()).confidence.label, true, "on by default");
+  await fire($("#standin-open"), "click");
+  const box = $("#standin-confidence-label");
+  assert.ok(box.checked, "on by default");
+  assert.equal(words(box.closest("label")), "Tell askers how sure it is");
+  assert.equal(textOf("#standin-confidence-label-hint"),
+    "Each answer says it in a word, with its sources, like \"High confidence · from 2 sources\", never the score. On by default.");
+  audit(dialog);
+  inOrder(dialog, "#standin-retention", "#standin-digest-daily", "#standin-confidence-label", "#standin-general-cancel",
+    "#standin-general-submit");
+
+  // Off: saved alone, and shown so when the dialog opens again.
+  tick("#standin-confidence-label", false);
+  let sent = requests.length;
+  await submit("#standin-general-form", "#standin-general-submit", "Saving…");
+  assert.deepEqual(bodies[sent], { confidence_label: false });
+  assert.equal(lastToast(), "Stand-in settings saved");
+  assert.equal((await saved()).confidence.label, false);
+  await fire($("#standin-general-cancel"), "click");
+  assert.equal(document.activeElement, $("#standin-open"));
+  await fire($("#standin-open"), "click");
+  assert.ok(!$("#standin-confidence-label").checked);
+  assert.equal(await submit("#standin-general-form"), 0, "an unchanged form sends nothing");
+
+  // On again.
+  tick("#standin-confidence-label", true);
+  sent = requests.length;
+  await submit("#standin-general-form");
+  assert.deepEqual(bodies[sent], { confidence_label: true });
+  assert.equal((await saved()).confidence.label, true);
+  await fire($("#standin-general-cancel"), "click");
+  assert.ok(!dialog.open);
+}
+
+// ---------- the stand-in's drafts in Waiting for you ----------
+// tests/ui.rs seeds alice's log as for the confidence cases, signs her in to the fake Work IQ
+// CLI, which keeps what it posts. Waiting for you: c3 and b2, taken messages; c7, bob's, whose
+// answer the stand-in held as a draft; f6 and a8, Megan's, held as drafts too.
+async function draftsCases() {
+  const { audit, inOrder } = auditing();
+  const editing = $("#standin-draft-dialog");
+  const queued = () => $("#standin-queue").children.map((li) => li.dataset.id);
+  const itemOf = (id) => $(`#standin-queue li[data-id="${id}"]`);
+  const buttonOf = (id, cls) => itemOf(id).querySelector(cls);
+  const queueNow = async () => (await raw("GET", "/api/standin/queue")).body.queue;
+  const logged = async (id) => (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === id);
+  await S.loadStandin();
+  const queue = await queueNow();
+  const entry = (id) => queue.find((e) => e.id === id);
+  assert.deepEqual(queue.map((e) => e.id), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2", "f6f6f6f6", "a8a8a8a8"]);
+  assert.deepEqual(queued(), queue.map((e) => e.id));
+  assert.equal(textOf("#standin-queue-count"), "5 5 questions wait for you");
+
+  // A held draft: its question, the stand-in's answer and its score, where Send posts it, and
+  // Send, Edit… and Discard in place of Answer… and Done.
+  const f6 = entry("f6f6f6f6");
+  const shown = words(itemOf("f6f6f6f6"));
+  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.where} ${f6.question} `
+    + `The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates `
+    + `Confidence ${f6.confidence.score} of 100 (${f6.confidence.level})`), shown);
+  assert.ok(shown.endsWith("Send posts it in the Teams chat 19:design@thread.v2, quoting their question, with the stand-in's label "
+    + "and a note that you reviewed it. Send Edit… Discard"), shown);
+  assert.equal(buttonOf("f6f6f6f6", ".standin-answer"), null);
+  assert.equal(buttonOf("f6f6f6f6", ".standin-done"), null);
+  const about = `the stand-in's answer to Megan Bowen's question, asked ${stamp(f6.at_ms)}`;
+  assert.deepEqual(itemOf("f6f6f6f6").querySelectorAll(".standin-entry-actions button").map((b) => [b.textContent, b.getAttribute("aria-label"), b.getAttribute("type")]),
+    [["Send", `Send ${about}`, "button"], ["Edit…", `Edit ${about}`, "button"], ["Discard", `Discard ${about}`, "button"]]);
+  // A peer's can't be sent: Send is disabled, and the queue says why.
+  assert.ok(buttonOf("c7c7c7c7", ".standin-draft-send").disabled);
+  assert.ok(words(itemOf("c7c7c7c7")).includes("The question wasn't asked in a Teams chat but in bob"), words(itemOf("c7c7c7c7")));
+  audit(card);
+
+  // Edit… opens the dialog: the question quoted, the answer to change, focus in it. Escape
+  // closes it, and focus goes back to Edit….
+  const edit = buttonOf("f6f6f6f6", ".standin-draft-edit");
+  await fire(edit, "click");
+  assert.ok(editing.open);
+  assert.equal(document.activeElement, $("#standin-draft-text"));
+  assert.equal(textOf("#standin-draft-h"), "Edit the answer to Megan Bowen");
+  assert.equal(textOf("#standin-draft-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(f6.at_ms)} in ${f6.where}:`);
+  assert.equal(textOf("#standin-draft-question"), f6.question);
+  assert.equal($("#standin-draft-text").value, f6.draft.answer);
+  assert.ok(!$("#standin-draft-submit").disabled);
+  audit(editing);
+  inOrder(editing, "#standin-draft-text", "#standin-draft-cancel", "#standin-draft-save", "#standin-draft-submit");
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!editing.open);
+  assert.equal(document.activeElement, edit);
+
+  // An empty answer is refused next to it, in the server's words, sending nothing.
+  await fire(edit, "click");
+  await type("#standin-draft-text", " ");
+  const empty = await refusal("POST", "/api/standin/queue/f6f6f6f6/edit", { text: " " }, "text");
+  await fire($("#standin-draft-save"), "click");
+  shownAt("standin-draft-text", empty, editing);
+  assert.ok(editing.open);
+
+  // Save draft: busy, both buttons waiting; the edit is kept, unsent, and shows in the queue.
+  const EDITED = "It ships on Friday, after the design review.";
+  await type("#standin-draft-text", EDITED);
+  let sent = requests.length;
+  const saving = fire($("#standin-draft-save"), "click");
+  assert.equal($("#standin-draft-save").textContent, "Saving…");
+  assert.ok($("#standin-draft-save").disabled && $("#standin-draft-submit").disabled, "both buttons wait");
+  await saving;
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/f6f6f6f6/edit" }]);
+  assert.deepEqual(bodies[sent], { text: EDITED });
+  assert.ok(!editing.open);
+  assert.equal(document.activeElement, buttonOf("f6f6f6f6", ".standin-draft-edit"));
+  assert.equal(lastToast(), "Saved your edit of the stand-in's answer to Megan Bowen");
+  const kept = (await queueNow()).find((e) => e.id === "f6f6f6f6").draft;
+  assert.equal(kept.answer, EDITED);
+  assert.ok(words(itemOf("f6f6f6f6")).includes(`${EDITED} Payments release plan · Dates Edited by you ${stamp(kept.edited * 1000)}.`));
+  assert.deepEqual(queued(), queue.map((e) => e.id), "an edit sends nothing");
+
+  // Edit… again and Send: posted as edited, quoting the question; it leaves the queue, and
+  // focus goes to the next question.
+  await fire(buttonOf("f6f6f6f6", ".standin-draft-edit"), "click");
+  assert.equal($("#standin-draft-text").value, EDITED);
+  const FINAL = "It ships on Friday, after the design review on Thursday.";
+  await type("#standin-draft-text", FINAL);
+  sent = requests.length;
+  await submit("#standin-draft-form", "#standin-draft-submit", "Sending…");
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/f6f6f6f6/send" }]);
+  assert.deepEqual(bodies[sent], { text: FINAL });
+  assert.ok(!editing.open);
+  assert.deepEqual(queued(), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2", "a8a8a8a8"]);
+  assert.equal(document.activeElement, buttonOf("a8a8a8a8", ".standin-draft-send"));
+  assert.equal(lastToast(), "Sent the stand-in's answer to Megan Bowen, as you edited it");
+  const sentDraft = (await logged("f6f6f6f6")).draft;
+  assert.equal(sentDraft.sent.result, "posted");
+  const inLog = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  assert.ok(inLog.includes(`${FINAL} Payments release plan · Dates Edited by you ${stamp(sentDraft.edited * 1000)}. Sent ${stamp(sentDraft.sent.at * 1000)}.`), inLog);
+
+  // Send in the queue: busy, then posted as the stand-in wrote it; focus goes to the next one.
+  const send = buttonOf("a8a8a8a8", ".standin-draft-send");
+  const a8 = entry("a8a8a8a8");
+  sent = requests.length;
+  const sending = fire(send, "click");
+  assert.equal(send.textContent, "Sending…");
+  assert.ok(send.disabled, "Send is disabled while it sends");
+  await sending;
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/a8a8a8a8/send" }]);
+  assert.deepEqual(bodies[sent], {});
+  assert.deepEqual(queued(), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2"]);
+  assert.equal(document.activeElement, buttonOf("b2b2b2b2", ".standin-answer"));
+  assert.equal(lastToast(), "Sent the stand-in's answer to Megan Bowen");
+  assert.equal((await logged("a8a8a8a8")).draft.answer, a8.draft.answer, "sent as written");
+  assert.equal(textOf("#standin-queue-count"), "3 3 questions wait for you");
+
+  // Discard asks first; cancelled, nothing changes. Confirmed, the message stays taken: the
+  // question still waits, with Answer… and Done, and focus goes to its Answer….
+  const title = "Discard the stand-in's answer to bob?";
+  sent = requests.length;
+  await confirming(buttonOf("c7c7c7c7", ".standin-draft-discard"), false, title);
+  assert.equal(requests.length, sent, "a cancelled discard sends nothing");
+  assert.equal(document.activeElement, buttonOf("c7c7c7c7", ".standin-draft-discard"));
+  await confirming(buttonOf("c7c7c7c7", ".standin-draft-discard"), true, title);
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/c7c7c7c7/discard" }]);
+  assert.deepEqual(queued(), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2"], "the message stays taken");
+  assert.equal(buttonOf("c7c7c7c7", ".standin-draft-send"), null);
+  assert.equal(document.activeElement, buttonOf("c7c7c7c7", ".standin-answer"));
+  assert.ok(buttonOf("c7c7c7c7", ".standin-done"));
+  assert.equal(lastToast(), "Discarded the stand-in's answer: bob's question still waits for you");
+  const discarded = (await logged("c7c7c7c7")).draft.discarded;
+  assert.ok(words($('#standin-log li[data-id="c7c7c7c7"]')).includes(`Discarded by you ${stamp(discarded * 1000)}: the message stays taken.`));
+
+  // A draft no longer held (a page out of date): Send is refused under the queue in the
+  // server's words, and the question stays.
+  S.standinState.queue = [...S.standinState.queue, a8];
+  S.renderStandinQueue();
+  const why = await refusal("POST", "/api/standin/queue/a8a8a8a8/send", {}, "id");
+  const stale = buttonOf("a8a8a8a8", ".standin-draft-send");
+  await fire(stale, "click");
+  assert.equal(textOf("#standin-queue-error"), why);
+  assert.equal(document.activeElement, stale);
+  assert.ok(!stale.disabled && stale.textContent === "Send");
+  $("#standin-queue-error").textContent = "the server's words";
+  audit(card);
+}
+
 // ---------- labels, keyboard and contrast ----------
 const controls = 'button, input:not([type="hidden"]), select, textarea, a[href], summary';
 const named = `${controls}, progress, [tabindex], [role=tab], [role=radio], [role=tablist], [role=radiogroup]`;
@@ -1646,7 +2165,10 @@ function stops(root) {
   });
 }
 
-async function accessibilityCases() {
+/// The page's checks of `root`, as the accessibility cases make them: `audit` (names, lists,
+/// errors tied to fields, keyboard stops and both themes' contrast) and `inOrder` (the
+/// keyboard reaches `sels` in that order); and `ref`, the nodes an ARIA attribute names.
+function auditing() {
   const contrast = contrastOf(fs.readFileSync(path.join(ui, "app.css"), "utf8"), desc);
   const ref = (n, attr) => (n.getAttribute(attr) ?? "").split(/\s+/).filter(Boolean).map((id) => {
     const target = document.getElementById(id);
@@ -1703,6 +2225,11 @@ async function accessibilityCases() {
       before = i;
     }
   };
+  return { audit, inOrder, ref };
+}
+
+async function accessibilityCases() {
+  const { audit, inOrder, ref } = auditing();
   const key = async (value) => assert.ok((await fire(document.activeElement, "keydown", { key: value })).defaultPrevented, `${value} should be handled`);
   const selected = () => document.querySelectorAll("#standin-tabs [role=tab]").filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.id);
 
@@ -1850,6 +2377,7 @@ const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
   "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
+  confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

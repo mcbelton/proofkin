@@ -329,6 +329,20 @@ pub struct Judgment {
     /// add it: Try it says what to add and where (see [`super::Missing`]).
     #[serde(skip)]
     pub lacking: Option<Lacking>,
+    /// For an answer the grounding check passed, how sure the stand-in is of it: its score
+    /// and how each signal counted (see [`confidence::Confidence`]). None for any other
+    /// judgment: a fixed rule, routing, the answer or the grounding check decided it first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<confidence::Confidence>,
+    /// The thresholds that decided by the score, each with where it comes from: the topic,
+    /// the place or the default (see [`confidence::Applied`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thresholds: Option<confidence::Applied>,
+    /// An answer held as a draft for the owner, whose score was from draft-at up to post-at:
+    /// the decision is take-message, so the asker gets the take-a-message reply, and the
+    /// draft waits in the owner's queue to send, edit or discard (see [`drafts`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<drafts::Draft>,
 }
 
 /// What the stand-in lacked to answer a question it took a message for, when the owner can
@@ -543,12 +557,15 @@ impl StandIn {
     }
 
     /// The reply with an answer from the topic `topic`, for an owner called `owner`: the
-    /// label, then `answer`, then "Sources: …" with each of `sources` (see
-    /// [`Source::describe`]), then, for an answer that covers only part of the question, who to
-    /// ask about the rest (`rest`, see [`Judgment::ask_for_rest`]), then "*owner* can confirm
-    /// when they're back.", each after an empty line. [`StandIn::reply`] makes it, so it
-    /// carries the label, whatever the answer says. It is the first reply a conversation gets
-    /// while the owner is away: later answers leave out the last line (see
+    /// label, then `answer`, then, when the owner left the confidence label on (see
+    /// [`StandIn::shows_confidence_label`]) and the answer has a score (`confidence`), its
+    /// level in a word with the number of sources, like "High confidence · from 2 sources",
+    /// never the score, then "Sources: …" with each of `sources` (see [`Source::describe`]),
+    /// then, for an answer that covers only part of the question, who to ask about the rest
+    /// (`rest`, see [`Judgment::ask_for_rest`]), then "*owner* can confirm when they're
+    /// back.", each after an empty line. [`StandIn::reply`] makes it, so it carries the
+    /// label, whatever the answer says. It is the first reply a conversation gets while the
+    /// owner is away: later answers leave out the last line (see
     /// [`StandIn::in_conversation`]).
     pub fn answer_reply(
         &self,
@@ -557,13 +574,23 @@ impl StandIn {
         answer: &str,
         sources: &[Source],
         rest: Option<&str>,
+        confidence: Option<&confidence::Confidence>,
     ) -> Reply {
         let confirm = format!("{owner} can confirm when they're back.");
-        self.answer_reply_ending(owner, topic, answer, sources, rest, Some(&confirm))
+        self.answer_reply_ending(
+            owner,
+            topic,
+            answer,
+            sources,
+            rest,
+            Some(&confirm),
+            confidence,
+        )
     }
 
     /// [`StandIn::answer_reply`], ending with `confirm` rather than "*owner* can confirm when
     /// they're back.", or with the sources, and who to ask about the rest, without it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn answer_reply_ending(
         &self,
         owner: &str,
@@ -572,12 +599,18 @@ impl StandIn {
         sources: &[Source],
         rest: Option<&str>,
         confirm: Option<&str>,
+        confidence: Option<&confidence::Confidence>,
     ) -> Reply {
-        let sources: Vec<String> = sources
+        let sources_line: Vec<String> = sources
             .iter()
             .map(|source| source.describe(topic))
             .collect();
-        let mut body = format!("{}\n\nSources: {}", answer.trim(), sources.join("; "));
+        let mut body = format!("{}\n\n", answer.trim());
+        if let Some(confidence) = confidence.filter(|_| self.shows_confidence_label()) {
+            body.push_str(&confidence.label(sources.len()));
+            body.push('\n');
+        }
+        body.push_str(&format!("Sources: {}", sources_line.join("; ")));
         if let Some(who) = rest {
             body.push_str(&format!(
                 "\n\nThat covers only part of your question: for the rest, ask {who}."
@@ -616,6 +649,7 @@ impl StandIn {
                         sources,
                         rest,
                         Some(&confirm),
+                        judgment.confidence.as_ref(),
                     );
                     judgment.reply = Some(reply);
                 }
@@ -698,6 +732,9 @@ impl StandIn {
             model_use: ModelUse::default(),
             away_line,
             lacking,
+            confidence: None,
+            thresholds: None,
+            draft: None,
         }
     }
 

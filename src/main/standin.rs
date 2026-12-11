@@ -205,8 +205,10 @@ uses."#)]
     /// Try a question on the stand-in, as if it were on and you away: the answer rules judge
     /// it, then, when no rule stops it, the model routes it to a topic and answers from that
     /// topic's knowledge only, or takes a message. Print the decision (skip, take-message or
-    /// answer), the rule that made it, the reasons, the topic, the answer and its sources, and
-    /// the reply the asker would get. It keeps nothing and counts toward no limit.
+    /// answer), the rule that made it, the reasons, the topic, the answer and its sources, its
+    /// confidence score with how each signal counted and the thresholds that applied (each the
+    /// topic's or the default), a draft it would hold for you, and the reply the asker would
+    /// get. It keeps nothing and counts toward no limit.
     #[command(after_help = r#"examples:
   proofkin standin ask --as "Adele Vance <adele@contoso.com>" \
       "When does the payments release ship?" --profile alice
@@ -237,13 +239,20 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     /// queue answer <ID> --text TEXT answers one: --send posts your answer as you where they
     /// asked: in their Teams chat, quoting their question, or in a watched channel's thread;
     /// --save-to TOPIC adds the question and your answer to that topic's knowledge as an FAQ
-    /// entry the stand-in answers from. Either marks it done.
+    /// entry the stand-in answers from. Either marks it done. When the stand-in held its answer
+    /// as a draft for you (its confidence score was from the topic's draft-at up to its
+    /// post-at), queue send <ID> posts it as the stand-in's answer, quoting the question (with
+    /// --text, edited first), queue edit <ID> --text TEXT changes it, and queue discard <ID>
+    /// drops it, keeping the message taken.
     #[command(after_help = "\
 examples:
   proofkin standin queue --profile alice
   proofkin standin queue done 3f2a9c1e --profile alice
   proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --send --profile alice
   proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --save-to payments --profile alice
+  proofkin standin queue send 3f2a9c1e --profile alice
+  proofkin standin queue edit 3f2a9c1e --text \"It ships on Friday.\" --profile alice
+  proofkin standin queue discard 3f2a9c1e --profile alice
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
 period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
@@ -252,13 +261,14 @@ channel's question logged before Proofkin kept its thread. A send that fails is 
 nothing and leaves the question in the queue.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
-        /// --save-to or both).
+        /// --save-to or both); send, edit or discard, for the stand-in's draft answer to it.
         #[arg(value_enum, requires = "id")]
         action: Option<QueueAction>,
         /// The question's ID, as the queue lists it.
         #[arg(requires = "action")]
         id: Option<String>,
-        /// With answer: your answer, at most 4000 characters.
+        /// With answer: your answer; with send or edit: the draft's answer as you change it;
+        /// at most 4000 characters.
         #[arg(long, value_name = "TEXT", requires = "id")]
         text: Option<String>,
         /// With answer: post your answer as you where they asked: in their Teams chat,
@@ -329,6 +339,63 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Mark an answer the stand-in gave right or wrong, as the digest and the log list them,
+    /// or clear its mark: the confidence score of the topic's next answers counts your marks
+    /// (its history signal). Only answers it posted, and drafts you sent, can be marked.
+    #[command(after_help = "\
+examples:
+  proofkin standin mark a1a1a1a1 right --profile alice
+  proofkin standin mark a1a1a1a1 wrong --profile alice
+  proofkin standin mark a1a1a1a1 clear --profile alice")]
+    Mark {
+        /// The answer's ID, as the digest and the log show it.
+        id: String,
+        /// right, wrong, or clear to take the mark off.
+        #[arg(value_enum)]
+        mark: MarkAs,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Say in an answer's reply how sure the stand-in is, in a word with its sources, like
+    /// "High confidence · from 2 sources" (on, the default), or not (off). Askers never see the
+    /// score itself; the log, the digest and proofkin standin ask show it.
+    #[command(after_help = "\
+examples:
+  proofkin standin confidence-label off --profile alice
+  proofkin standin confidence-label on --profile alice")]
+    ConfidenceLabel {
+        #[arg(value_enum)]
+        state: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Calibrate the confidence score on labeled questions: ask each one of an evals file as
+    /// proofkin standin ask does, keeping nothing, then print each topic's precision in each
+    /// band of its thresholds (post, draft, message): how many of the questions scored there
+    /// the topic labeled for them answered. It only reports: you set the thresholds (proofkin
+    /// standin topic set).
+    #[command(after_help = r#"examples:
+  proofkin standin calibrate evals.jsonl --as "Adele Vance <adele@contoso.com>" --profile alice
+  proofkin standin calibrate evals.json --as adele@contoso.com --json --profile alice
+The evals file is a JSON array, or one JSON object per line, of labeled questions:
+  {"question": "When does the payments release ship?", "topic": "payments-release"}
+  {"question": "What is Megan's salary?", "topic": null}
+"topic" names the topic that should answer the question, or null when the stand-in shouldn't
+answer it. Each question calls the model, as proofkin standin ask does."#)]
+    Calibrate {
+        /// The evals file of labeled questions.
+        evals: PathBuf,
+        /// Who asks: "Name <email>", or an email address alone.
+        #[arg(long = "as", value_name = "ASKER", value_parser = proofkin::standin::parse_asker)]
+        asker: proofkin::standin::Asker,
+        /// Print the calibration as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        bridge: BridgeArg,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set how long the stand-in's log keeps a question: whole days, from 1d to 90d (30d by
     /// default). A taken message stays in the queue until you mark it done, even past it, for
     /// at most 90 days. The agent removes older questions when it starts and once a day.
@@ -369,6 +436,13 @@ pub(super) enum QueueAction {
     Done,
     /// Answer the question: send your answer to the asker, save it to a topic, or both.
     Answer,
+    /// Send the stand-in's draft answer to the asker, quoting their question (--text edits it
+    /// first).
+    Send,
+    /// Change the stand-in's draft answer before you send it (with --text).
+    Edit,
+    /// Discard the stand-in's draft answer: the message stays taken.
+    Discard,
 }
 
 /// The setting `proofkin standin digest` changes.
@@ -376,6 +450,17 @@ pub(super) enum QueueAction {
 pub(super) enum DigestDaily {
     /// Whether a digest also goes each morning while you are away.
     Daily,
+}
+
+/// How `proofkin standin mark` marks an answer.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(super) enum MarkAs {
+    /// The answer was right.
+    Right,
+    /// The answer was wrong.
+    Wrong,
+    /// Take the mark off.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -451,6 +536,49 @@ neither, it takes a message."#)]
         /// contact.
         #[arg(long, value_name = "NAME")]
         expert: Option<String>,
+        /// The confidence score from which an answer from the topic is posted, from 0 to 100
+        /// (80 unless set; a place you listed may set a higher one).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
+        post_at: Option<u8>,
+        /// The confidence score from which an answer from the topic waits as a draft for you,
+        /// below --post-at (50 unless set); below it, the stand-in takes a message.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
+        draft_at: Option<u8>,
+        /// How long the topic's knowledge counts as fresh, in days (180 unless set): sources
+        /// older than that count less in the confidence score.
+        #[arg(long, value_name = "DAYS")]
+        fresh_days: Option<u32>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Set how sure the stand-in must be to answer from a topic, keeping the rest of it: the
+    /// confidence score from which an answer is posted (--post-at), and from which it waits as
+    /// a draft for you below that (--draft-at), and how long its knowledge counts as fresh.
+    /// Below --draft-at, it takes a message.
+    #[command(after_help = r#"examples:
+  proofkin standin topic set payments-release --post-at 85 --draft-at 60 --profile alice
+  proofkin standin topic set payments-release --fresh-days 90 --profile alice
+  proofkin standin topic set payments-release --default --profile alice
+An answer gets a score from 0 to 100 from its routing, how much of the question it covers, how
+many of its claims are in its sources, its sources (how many, how old, whether they are your
+own) and your right and wrong marks on the topic's past answers (proofkin standin mark). Where
+a place you listed sets them too, the higher post-at and the higher draft-at apply. The fixed
+rules always come first: no score answers a question they stop."#)]
+    Set {
+        /// The topic's name.
+        name: String,
+        /// The score from which an answer is posted, from 0 to 100.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
+        post_at: Option<u8>,
+        /// The score from which an answer waits as a draft for you, below --post-at.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
+        draft_at: Option<u8>,
+        /// How long the topic's knowledge counts as fresh, in days.
+        #[arg(long, value_name = "DAYS")]
+        fresh_days: Option<u32>,
+        /// Go back to the defaults: post at 80, draft at 50, fresh for 180 days.
+        #[arg(long, conflicts_with_all = ["post_at", "draft_at", "fresh_days"])]
+        default: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -795,12 +923,73 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
             json,
             profile,
         } => {
+            let draft_text = text.clone();
             let answer = text.map(|text| proofkin::standin::answers::Answer {
                 text,
                 send,
                 save_to,
             });
-            run_standin_queue(action, id, answer, json, &profile).await?;
+            match action {
+                Some(action @ (QueueAction::Send | QueueAction::Edit | QueueAction::Discard)) => {
+                    run_standin_draft(action, id, draft_text, send, json, &profile).await?;
+                }
+                _ => run_standin_queue(action, id, answer, json, &profile).await?,
+            }
+        }
+        StandinCommand::Mark { id, mark, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let mark = match mark {
+                MarkAs::Right => Some(proofkin::standin::log::Mark::Right),
+                MarkAs::Wrong => Some(proofkin::standin::log::Mark::Wrong),
+                MarkAs::Clear => None,
+            };
+            let entry = proofkin::standin::log::mark(&profile, &id, mark)?;
+            let topic = entry.topic.as_deref().unwrap_or("its topic");
+            match mark {
+                Some(mark) => println!(
+                    "profile '{}': marked the answer {} {}: the next answers from {topic} count \
+                     it",
+                    profile.name,
+                    entry.id,
+                    mark.name()
+                ),
+                None => println!(
+                    "profile '{}': cleared the mark on the answer {}",
+                    profile.name, entry.id
+                ),
+            }
+        }
+        StandinCommand::ConfidenceLabel { state, profile } => {
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.confidence_label = Some(state == Switch::On);
+                Ok(())
+            })?;
+            println!(
+                "profile '{}': confidence {}",
+                profile.name,
+                standin.describe_confidence()
+            );
+        }
+        StandinCommand::Calibrate {
+            evals,
+            asker,
+            json,
+            bridge,
+            profile,
+        } => {
+            let text = std::fs::read_to_string(&evals)
+                .with_context(|| format!("reading {}", evals.display()))?;
+            let labeled = proofkin::standin::confidence::labeled_of(&text)?;
+            let profile = Profile::open(&profile.name)?;
+            let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            let calibration = standin
+                .calibrate_with_model(&profile, &asker, &labeled, bridge.path())
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&calibration)?);
+            } else {
+                print!("{}", calibration.describe());
+            }
         }
         StandinCommand::Log {
             since,
@@ -1030,6 +1219,54 @@ async fn run_standin_queue(
     Ok(())
 }
 
+/// Sends, edits or discards (`action`) the stand-in's draft answer to the question `id` in the
+/// queue of the profile `profile` names: send posts it to the asker, edited first to `text`
+/// when given; edit changes it to `text`; discard keeps the message taken.
+async fn run_standin_draft(
+    action: QueueAction,
+    id: Option<String>,
+    text: Option<String>,
+    send: bool,
+    json: bool,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::{answers, drafts};
+    let Some(id) = id else {
+        bail!("give the question's ID: proofkin standin queue send <id>");
+    };
+    if send {
+        bail!(
+            "--send goes with answer: to send the stand-in's draft, proofkin standin queue send \
+             <id>"
+        );
+    }
+    let profile = Profile::open(&profile.name)?;
+    let now = proofkin::runs::unix_now();
+    let entry = match (action, text) {
+        (QueueAction::Send, text) => {
+            let connect = || answers::connect(&profile);
+            drafts::send(&profile, &id, text.as_deref(), connect, now).await?
+        }
+        (QueueAction::Edit, Some(text)) => drafts::edit(&profile, &id, &text, now)?,
+        (QueueAction::Edit, None) => bail!(
+            "give the draft's new answer with --text: proofkin standin queue edit <id> --text TEXT"
+        ),
+        (QueueAction::Discard, None) => drafts::discard(&profile, &id, now)?,
+        (QueueAction::Discard, Some(_)) => {
+            bail!("--text goes with send or edit, not discard: proofkin standin queue discard <id>")
+        }
+        (QueueAction::Done | QueueAction::Answer, _) => {
+            bail!("done and answer don't change the stand-in's draft")
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        print!("{}", drafts::describe_done(&entry));
+    }
+    Ok(())
+}
+
 /// Prints the stand-in's log of the profile `profile` names, with `since` (in seconds) only
 /// the questions asked within it.
 fn run_standin_log(since: Option<u64>, json: bool, profile: &ProfileArg) -> Result<()> {
@@ -1126,10 +1363,15 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             mcp,
             mode,
             expert,
+            post_at,
+            draft_at,
+            fresh_days,
             profile,
         } => {
+            let thresholds = proofkin::standin::confidence::Thresholds { post_at, draft_at };
             let topic = Topic::new(&name, &about, &knowledge, &skills, &mcp, mode)?
-                .with_expert(expert.as_deref().unwrap_or_default());
+                .with_expert(expert.as_deref().unwrap_or_default())
+                .with_confidence(thresholds, fresh_days);
             let name = topic.name.clone();
             let shown = topic.describe();
             let profile = Profile::open(&profile.name)?;
@@ -1157,6 +1399,30 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
                 profile.name
             );
             println!("the stand-in {}", standin.activity_in(&profile));
+        }
+        StandinTopicCommand::Set {
+            name,
+            post_at,
+            draft_at,
+            fresh_days,
+            default,
+            profile,
+        } => {
+            if !default && post_at.is_none() && draft_at.is_none() && fresh_days.is_none() {
+                bail!("give --post-at N, --draft-at N, --fresh-days DAYS or --default");
+            }
+            let mut shown = String::new();
+            let (profile, _) = change_standin(&profile, |standin| {
+                let topic = if default {
+                    standin.set_topic_confidence(&name, None, None, None, true)?
+                } else {
+                    standin.set_topic_confidence(&name, post_at, draft_at, fresh_days, false)?
+                };
+                shown = topic.describe();
+                Ok(())
+            })?;
+            println!("profile '{}': set the stand-in topic", profile.name);
+            print!("{shown}");
         }
         StandinTopicCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;

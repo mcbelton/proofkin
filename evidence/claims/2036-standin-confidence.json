@@ -1,0 +1,81 @@
+{
+  "claims": [
+    {
+      "id": "STAND-CONFIDENCE-SCORE",
+      "area": "stand-in",
+      "claim": "Each stand-in answer candidate gets a confidence score, 0-100, from signals Proofkin checks (#2036): routing (the routing step's confidence in its topic, less half its confidence in the runner-up topic), coverage (a partial answer counts half), grounding (the share of the answer's claims the grounding check finds in its excerpts, per claim, and whether it is on the subject), sources (how many, their age next to the topic's freshness, and whether they are the owner's own knowledge or decisions) and history (the digest's right and wrong marks on the topic's past answers, and past questions like it answered or corrected). The score and how much each signal counted are in the log, the digest, Try it's result and proofkin standin ask --json.",
+      "tests": [
+        "lib::standin::confidence::routing_counts_the_models_confidence_less_half_the_runner_ups",
+        "lib::standin::confidence::coverage_counts_a_partial_answer_half",
+        "lib::standin::confidence::grounding_counts_the_share_of_supported_claims",
+        "lib::standin::confidence::sources_count_their_number_the_owners_own_and_their_age",
+        "lib::standin::confidence::history_rises_with_right_marks_and_falls_with_wrong_ones",
+        "lib::standin::confidence::the_score_sums_the_signals_and_its_label_is_a_word",
+        "lib::standin::responding::each_signal_moves_the_score_as_stated",
+        "lib::standin::digest::the_digest_shows_each_answers_score_its_mark_and_a_draft_waiting"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-THRESHOLDS",
+      "area": "stand-in",
+      "claim": "Thresholds per topic and per listed place decide what a scored answer does (#2036): at or above post-at (80 unless set) it posts, from draft-at (50 unless set) up to post-at it waits as a draft for the owner and the asker gets the take-a-message reply, and below draft-at it takes a message. When a topic and a place both set them, the higher post-at and the higher draft-at apply, each on its own, and the log and Try it's result say whose each was: the topic's, the place's or the default. A threshold above 100, or a draft-at above its post-at, is refused naming the field. They are set with proofkin standin topic --post-at N --draft-at N, PUT /api/standin/topics/{name} and PUT /api/standin/listening, and served in GET /api/standin.",
+      "tests": [
+        "lib::standin::confidence::the_thresholds_pick_post_draft_or_take_a_message_at_their_bounds",
+        "lib::standin::confidence::the_higher_post_at_and_the_higher_draft_at_apply_each_on_its_own",
+        "lib::standin::confidence::thresholds_above_100_or_crossed_are_refused",
+        "lib::standin::responding::the_thresholds_pick_post_draft_or_take_a_message",
+        "lib::standin::responding::the_higher_thresholds_of_a_topic_and_a_place_apply_and_say_whose",
+        "standin::topic_set_and_add_set_a_topics_thresholds_and_refuse_crossed_ones",
+        "ui::the_standin_api_sets_thresholds_and_the_label_handles_drafts_and_marks_answers"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-FIXED-RULES",
+      "area": "stand-in",
+      "claim": "The confidence score applies only after the stand-in's fixed rules (#2036): never-answer subjects, labels, askers outside the organization, limits and quiet hours stop an answer whatever its score, even 100.",
+      "tests": [
+        "lib::standin::responding::the_fixed_rules_win_over_any_score"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-DRAFTS",
+      "area": "stand-in",
+      "claim": "A draft the stand-in holds waits in Waiting for you (#2036): Send posts it as the answer, quoting the question, Edit changes its text before it is sent, and Discard keeps the message taken; a failed send is logged and the draft still waits. proofkin standin queue send|edit|discard and POST /api/standin/queue/{id}/send|edit|discard do it, and POST /api/standin/log/{id}/mark marks a posted answer right or wrong for its topic's history.",
+      "tests": [
+        "lib::standin::drafts::send_posts_a_held_draft_as_the_answer_quoting_the_question",
+        "lib::standin::drafts::edit_changes_a_draft_before_it_is_sent",
+        "lib::standin::drafts::discard_keeps_the_message_taken",
+        "lib::standin::drafts::a_failed_send_of_a_draft_is_logged_and_it_still_waits",
+        "ui::the_standin_api_sets_thresholds_and_the_label_handles_drafts_and_marks_answers"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-LABEL",
+      "area": "stand-in",
+      "claim": "The asker sees a confidence label that is a word, never a number, with the source count, such as \"High confidence · from 2 sources\" (#2036). It is on by default; proofkin standin confidence-label off and confidence_label in PUT /api/standin turn it off.",
+      "tests": [
+        "lib::standin::responding::the_confidence_label_is_a_word_and_can_be_turned_off",
+        "standin::topic_set_and_add_set_a_topics_thresholds_and_refuse_crossed_ones",
+        "ui::the_standin_api_sets_thresholds_and_the_label_handles_drafts_and_marks_answers"
+      ]
+    },
+    {
+      "id": "STAND-CONFIDENCE-CALIBRATION",
+      "area": "stand-in",
+      "claim": "Calibration (#2036): the evals' labeled questions report each topic's precision in each band of its thresholds (post, draft, message), and the digest's right and wrong marks feed the topic's history signal. The thresholds never change by themselves.",
+      "tests": [
+        "lib::standin::confidence::calibration_reports_each_topics_precision_in_each_band",
+        "lib::standin::responding::calibration_reports_the_evals_precision_in_each_band"
+      ]
+    },
+    {
+      "id": "STAND-MISSING-SUBJECT",
+      "area": "stand-in",
+      "claim": "When a question takes a message because no topic fits, Try it's missing.subject names the question's subject, never the owner's name, and no suggested topic is named after the owner (#2036): \"Thanks Belton also please have the right back up IC name here\" is about the backup IC.",
+      "tests": [
+        "lib::standin::responding::the_subject_of_a_question_is_never_the_owners_name",
+        "lib::standin::responding::try_its_missing_subject_is_never_the_owners_name"
+      ]
+    }
+  ]
+}

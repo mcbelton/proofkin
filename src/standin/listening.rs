@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 
 use super::channels::{self, Channel, same_id};
 use super::chats::ChatKind;
+use super::confidence::Thresholds;
 use super::{StandIn, Topic};
 
 /// The most mention names the owner may add.
@@ -295,6 +296,10 @@ pub struct Place {
     /// names that mention them. Off the place's subject, such a question is never dropped
     /// silently: it is taken as a message.
     pub mentioned: bool,
+    /// The thresholds the owner set for the place (see [`super::confidence::Applied`]): where
+    /// the topic sets them too, the higher of each applies.
+    #[serde(skip_serializing_if = "Thresholds::is_unset")]
+    pub thresholds: Thresholds,
 }
 
 impl Default for Place {
@@ -306,6 +311,7 @@ impl Default for Place {
             off_subject: OffSubject::TakeMessage,
             brief: String::new(),
             mentioned: false,
+            thresholds: Thresholds::default(),
         }
     }
 }
@@ -334,6 +340,9 @@ impl Place {
         );
         if !self.brief.is_empty() {
             text.push_str("; with a brief");
+        }
+        if !self.thresholds.is_unset() {
+            text.push_str(&format!("; {}", self.thresholds.describe()));
         }
         text
     }
@@ -460,6 +469,14 @@ pub struct ListenedChat {
     /// The topics its pick named that left it when they were removed from the stand-in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_topics: Vec<String>,
+    /// The score from which an answer there is posted (see
+    /// [`super::confidence::Applied`]); none: the topic's, or the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_at: Option<u8>,
+    /// The score from which an answer there waits as a draft for the owner; none: the
+    /// topic's, or the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_at: Option<u8>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -474,14 +491,16 @@ impl ListenedChat {
         }
     }
 
-    /// The chat with its ID trimmed, its name kept on one line and its brief checked (see
-    /// [`checked_brief`]), once its ID can be a Teams chat's; else the field that is wrong
-    /// (`id` or `brief`) and why. Its topics, if all of them, are left out, as by default.
+    /// The chat with its ID trimmed, its name kept on one line and its brief and thresholds
+    /// checked (see [`checked_brief`] and [`checked_thresholds`]), once its ID can be a Teams
+    /// chat's; else the field that is wrong (`id`, `brief`, `post_at` or `draft_at`) and why.
+    /// Its topics, if all of them, are left out, as by default.
     pub fn checked(mut self) -> Result<Self, (&'static str, anyhow::Error)> {
         self.id = self.id.trim().to_owned();
         chat_id(&self.id).map_err(|e| ("id", e))?;
         self.name = channels::clean(&self.name);
         self.brief = checked_brief(&self.brief).map_err(|e| ("brief", e))?;
+        checked_thresholds(self.post_at, self.draft_at)?;
         if self.topics == Some(PlaceTopics::All) {
             self.topics = None;
         }
@@ -547,6 +566,14 @@ pub struct ListenedTeam {
     /// The topics its pick named that left it when they were removed from the stand-in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_topics: Vec<String>,
+    /// The score from which an answer in the team's channels is posted, and in those listed
+    /// on their own without one of their own; none: the topic's, or the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_at: Option<u8>,
+    /// The score from which an answer there waits as a draft for the owner, as for
+    /// `post_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_at: Option<u8>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -561,9 +588,10 @@ impl ListenedTeam {
         }
     }
 
-    /// The team with its ID trimmed, its name kept on one line and its brief checked (see
-    /// [`checked_brief`]), once its ID can be a team's; else the field that is wrong (`id` or
-    /// `brief`) and why. Its topics, if all of them, are left out, as by default.
+    /// The team with its ID trimmed, its name kept on one line and its brief and thresholds
+    /// checked (see [`checked_brief`] and [`checked_thresholds`]), once its ID can be a
+    /// team's; else the field that is wrong (`id`, `brief`, `post_at` or `draft_at`) and why.
+    /// Its topics, if all of them, are left out, as by default.
     pub fn checked(mut self) -> Result<Self, (&'static str, anyhow::Error)> {
         self.id = self.id.trim().to_owned();
         if !channels::team_id_ok(&self.id) {
@@ -571,6 +599,7 @@ impl ListenedTeam {
         }
         self.name = channels::clean(&self.name);
         self.brief = checked_brief(&self.brief).map_err(|e| ("brief", e))?;
+        checked_thresholds(self.post_at, self.draft_at)?;
         if self.topics == Some(PlaceTopics::All) {
             self.topics = None;
         }
@@ -608,10 +637,12 @@ impl ListenedTeam {
 }
 
 /// A channel the owner lists through the web UI, with its names kept on one line and its brief
-/// checked (see [`checked_brief`]), once it has both IDs, each one a Teams ID, or (as one
-/// written by hand) neither, but both names; else the field that is wrong and why. Its topics
-/// stay as given: all of them differs from none of its own, which takes its team's.
+/// and thresholds checked (see [`checked_brief`] and [`checked_thresholds`]), once it has both
+/// IDs, each one a Teams ID, or (as one written by hand) neither, but both names; else the
+/// field that is wrong and why. Its topics stay as given: all of them differs from none of its
+/// own, which takes its team's.
 pub fn checked_channel(mut channel: Channel) -> Result<Channel, (&'static str, anyhow::Error)> {
+    checked_thresholds(channel.post_at, channel.draft_at)?;
     channel.team = channels::clean(&channel.team);
     channel.channel = channels::clean(&channel.channel);
     channel.team_id = trimmed(channel.team_id);
@@ -643,6 +674,22 @@ pub fn checked_channel(mut channel: Channel) -> Result<Channel, (&'static str, a
 /// Refuses a channel because of its field `field`, saying `why`.
 fn refuse(field: &'static str, why: &str) -> Result<Channel, (&'static str, anyhow::Error)> {
     Err((field, anyhow!("{why}")))
+}
+
+/// Fails, naming the field (`post_at` or `draft_at`), unless a place's thresholds are scores
+/// up to 100 with draft-at not above post-at (see [`Thresholds::check`]).
+pub fn checked_thresholds(
+    post_at: Option<u8>,
+    draft_at: Option<u8>,
+) -> Result<(), (&'static str, anyhow::Error)> {
+    Thresholds::checked(post_at, draft_at).map_err(|e| {
+        let field = match post_at {
+            Some(post_at) if post_at > 100 => "post_at",
+            _ => "draft_at",
+        };
+        (field, e)
+    })?;
+    Ok(())
 }
 
 /// `id` trimmed, unless that leaves nothing.
@@ -803,12 +850,17 @@ impl StandIn {
     /// The listed chat `chat`, as the stand-in answers there.
     fn place_of_chat(&self, chat: &ListenedChat) -> Place {
         let topics = chat.topics.as_ref();
+        let thresholds = Thresholds {
+            post_at: chat.post_at,
+            draft_at: chat.draft_at,
+        };
         self.place(
             chat.named(),
             chat.mode,
             topics,
             chat.off_subject,
             &chat.brief,
+            thresholds,
         )
     }
 
@@ -816,17 +868,22 @@ impl StandIn {
     /// answers there.
     fn place_of_team(&self, team: &ListenedTeam) -> Place {
         let topics = team.topics.as_ref();
+        let thresholds = Thresholds {
+            post_at: team.post_at,
+            draft_at: team.draft_at,
+        };
         self.place(
             team.named(),
             team.mode,
             topics,
             team.off_subject,
             &team.brief,
+            thresholds,
         )
     }
 
     /// The listed channel `channel`, of the listed team `team` if its team is listed, as the
-    /// stand-in answers there: with its own topics and brief, or else its team's.
+    /// stand-in answers there: with its own topics, brief and thresholds, or else its team's.
     fn place_of_channel(&self, channel: &Channel, team: Option<&ListenedTeam>) -> Place {
         let topics = channel
             .topics
@@ -836,13 +893,19 @@ impl StandIn {
             Some(team) if channel.brief.trim().is_empty() => &team.brief,
             _ => &channel.brief,
         };
+        let thresholds = Thresholds {
+            post_at: channel.post_at.or(team.and_then(|team| team.post_at)),
+            draft_at: channel.draft_at.or(team.and_then(|team| team.draft_at)),
+        };
         let name = format!("the channel \"{}\"", channel.name());
-        self.place(name, channel.mode, topics, channel.off_subject, brief)
+        let (mode, off) = (channel.mode, channel.off_subject);
+        self.place(name, mode, topics, off, brief, thresholds)
     }
 
     /// The place called `name`, listening in `mode`, answering from `topics` (none: all of
-    /// them), with `off_subject` (none: the default for `mode`) and the owner's `brief`. Its
-    /// pick keeps only the topics the stand-in has, so one removed by hand counts as left.
+    /// them), with `off_subject` (none: the default for `mode`), the owner's `brief` and the
+    /// owner's `thresholds` for it. Its pick keeps only the topics the stand-in has, so one
+    /// removed by hand counts as left.
     fn place(
         &self,
         name: String,
@@ -850,6 +913,7 @@ impl StandIn {
         topics: Option<&PlaceTopics>,
         off_subject: Option<OffSubject>,
         brief: &str,
+        thresholds: Thresholds,
     ) -> Place {
         let topics = match topics {
             None | Some(PlaceTopics::All) => PlaceTopics::All,
@@ -867,6 +931,7 @@ impl StandIn {
             off_subject: off_subject.unwrap_or(OffSubject::default_for(mode)),
             brief: brief.trim().to_owned(),
             mentioned: false,
+            thresholds,
         }
     }
 
@@ -1382,6 +1447,7 @@ mod tests {
             off_subject: OffSubject::StayQuiet,
             brief: String::new(),
             mentioned: false,
+            thresholds: Default::default(),
         };
         assert_eq!(place, before);
         assert_eq!(standin.topics_in(&place).len(), 2);

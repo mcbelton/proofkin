@@ -73,8 +73,10 @@ pub mod audience;
 pub mod away;
 pub mod channels;
 pub mod chats;
+pub mod confidence;
 pub mod conversations;
 pub mod digest;
+pub mod drafts;
 mod judging;
 pub mod listening;
 pub mod log;
@@ -264,6 +266,12 @@ pub struct StandIn {
     /// [`digest`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub digest_daily: bool,
+    /// Whether an answer's reply says how sure the stand-in is, in a word with its sources,
+    /// like "High confidence · from 2 sources", never the score, as the owner set it with
+    /// `proofkin standin confidence-label`; none: on (see
+    /// [`StandIn::shows_confidence_label`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_label: Option<bool>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -858,6 +866,28 @@ impl StandIn {
         self.enabled && (absence.away || self.listens_always() || by_last_read())
     }
 
+    /// Whether an answer's reply says how sure the stand-in is, in a word with its sources:
+    /// on unless the owner turned it off.
+    pub fn shows_confidence_label(&self) -> bool {
+        self.confidence_label.unwrap_or(true)
+    }
+
+    /// What `proofkin standin show` says of the confidence score: whether answers carry the
+    /// confidence label, and the thresholds that apply where no topic or place sets them.
+    pub fn describe_confidence(&self) -> String {
+        let label = if self.shows_confidence_label() {
+            "label on: an answer says how sure it is in a word, like \"High confidence · from 2 \
+             sources\""
+        } else {
+            "label off: answers don't say how sure it is"
+        };
+        format!(
+            "{label}; post at {}, draft at {} unless a topic or a place sets them",
+            confidence::DEFAULT_POST_AT,
+            confidence::DEFAULT_DRAFT_AT
+        )
+    }
+
     /// What `proofkin standin show` prints: the configuration, when the agent last polled the
     /// owner's Teams chats and when it wasn't running (see [`polls`]), the sensitivity labels its
     /// askers may get and the never-answer subjects included, with each topic (see
@@ -900,6 +930,7 @@ impl StandIn {
             ("teams", self.describe_teams_replies(profile)),
             ("digest", digest::describe_setting(self, profile)),
             ("label", self.label(profile).describe()),
+            ("confidence", self.describe_confidence()),
             (
                 "away line",
                 self.describe_away_message(&owner_name(profile)),
@@ -1024,6 +1055,43 @@ impl StandIn {
         let removed = self.topics.remove(index);
         self.leave_places(&removed.name);
         Ok(removed)
+    }
+
+    /// Sets the thresholds and the freshness of the topic called `name` (whatever its case)
+    /// that are given, `post_at`, `draft_at` and `fresh_days`, keeping the rest of the topic;
+    /// with `clear`, it goes back to the defaults for all three instead. Refused, changing
+    /// nothing, for a topic the stand-in doesn't have, thresholds above 100 or crossed (see
+    /// [`confidence::Thresholds::check`]) and a freshness of 0 days or more than
+    /// [`confidence::MAX_FRESH_DAYS`]. Returns the topic as changed.
+    pub fn set_topic_confidence(
+        &mut self,
+        name: &str,
+        post_at: Option<u8>,
+        draft_at: Option<u8>,
+        fresh_days: Option<u32>,
+        clear: bool,
+    ) -> Result<&Topic> {
+        let name = name.trim();
+        let topic = self
+            .topics
+            .iter_mut()
+            .find(|topic| topic.name.eq_ignore_ascii_case(name))
+            .with_context(|| {
+                format!("the stand-in has no topic '{name}' (see proofkin standin topic list)")
+            })?;
+        let mut changed = topic.clone();
+        if clear {
+            changed.post_at = None;
+            changed.draft_at = None;
+            changed.fresh_days = None;
+        } else {
+            changed.post_at = post_at.or(changed.post_at);
+            changed.draft_at = draft_at.or(changed.draft_at);
+            changed.fresh_days = fresh_days.or(changed.fresh_days);
+        }
+        changed.check_confidence().map_err(|(_, e)| e)?;
+        *topic = changed;
+        Ok(topic)
     }
 
     /// What `proofkin standin topic list` prints: how many topics the stand-in has and each

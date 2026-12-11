@@ -3,11 +3,13 @@
 //! IQ audit file alone, without the model.
 //!
 //! A digest holds the counts by decision; each answered question, with who asked, a short
-//! gist of the question, the topic and the sources; each taken message from the period that
-//! still waits in the queue; the posts that failed; the times the agent wasn't running when
-//! polls were due (its machine off or asleep); and the days the stand-in's Work IQ budget was
-//! spent. The questions are untrusted text: the digest holds only a cleaned gist of each, its
-//! secrets redacted, and nothing it holds is ever logged.
+//! gist of the question, the topic, the sources, its confidence score with how each signal
+//! counted, and the owner's right or wrong mark on it, which the topic's next scores count
+//! (see [`log::mark`]); each taken message from the period that still waits in the queue,
+//! with whether a draft of its answer waits for the owner; the posts that failed; the times
+//! the agent wasn't running when polls were due (its machine off or asleep); and the days the
+//! stand-in's Work IQ budget was spent. The questions are untrusted text: the digest holds
+//! only a cleaned gist of each, its secrets redacted, and nothing it holds is ever logged.
 //!
 //! While the agent runs, the [`Watcher`] notes when an away period starts (the stand-in on
 //! and the owner away), and when the owner is back, it sends the digest of the period through
@@ -32,7 +34,9 @@ use serde_json::{Value, json};
 
 use super::away::{self, Absence, Connect, Failure, Log, local, time_in};
 use super::chats::{self, Hours};
-use super::log::{self, Entry, Posting, Who};
+use super::confidence::Confidence;
+use super::drafts::Draft;
+use super::log::{self, Entry, Mark, Posting, Who};
 use super::polls::{self, Gap, Polls, span};
 use super::{Away, Decision, Source, StandIn};
 use crate::plan::timeout_text;
@@ -235,8 +239,9 @@ impl Counts {
 }
 
 /// A question as the digest holds it: its ID in the log, when it was asked, who asked, a
-/// cleaned gist of it, and for an answer, the topic, the sources and whether the reply was
-/// only a dry run.
+/// cleaned gist of it, and for an answer, the topic, the sources, whether the reply was only a
+/// dry run, its confidence score with how each signal counted, and the owner's mark on it;
+/// for a taken message, the draft held for the owner, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
@@ -246,6 +251,10 @@ pub struct Item {
     pub topic: Option<String>,
     pub sources: Vec<Source>,
     pub dry_run: bool,
+    pub confidence: Option<Confidence>,
+    pub mark: Option<Mark>,
+    /// Whether a draft of the answer waits for the owner.
+    pub draft_held: bool,
 }
 
 impl Item {
@@ -261,6 +270,9 @@ impl Item {
             topic: entry.topic.as_deref().map(notice::clean),
             sources: entry.sources.clone(),
             dry_run: matches!(entry.posting, Some(Posting::DryRun)),
+            confidence: entry.confidence.clone(),
+            mark: entry.mark,
+            draft_held: entry.draft.as_ref().is_some_and(Draft::held),
         }
     }
 
@@ -282,6 +294,21 @@ impl Item {
             let source = notice::clean(&source.describe(topic));
             text.push_str(&format!("    source: {source}\n"));
         }
+        if let Some(confidence) = &self.confidence {
+            text.push_str(&format!(
+                "    confidence: {} of 100 ({})\n",
+                confidence.score,
+                confidence.points()
+            ));
+        }
+        if self.draft_held {
+            text.push_str(
+                "    draft: the stand-in's answer waits for you to send, edit or discard it\n",
+            );
+        }
+        if let Some(mark) = self.mark {
+            text.push_str(&format!("    marked: {}\n", mark.name()));
+        }
         if self.dry_run {
             text.push_str("    not posted: a dry run, as Teams replies are off\n");
         }
@@ -297,6 +324,9 @@ impl Item {
             "topic": self.topic,
             "sources": self.sources,
             "dry_run": self.dry_run,
+            "confidence": self.confidence,
+            "mark": self.mark,
+            "draft_held": self.draft_held,
         })
     }
 }
@@ -435,7 +465,10 @@ impl Digest {
             }
         );
         if !self.answered.is_empty() {
-            text.push_str("\nanswered:\n");
+            text.push_str(&format!(
+                "\nanswered (mark one right or wrong, which the confidence of its topic's next \
+                 answers counts: proofkin standin mark <id> right --profile {profile}):\n"
+            ));
             for item in &self.answered {
                 text.push_str(&item.describe(tz));
             }
@@ -1311,6 +1344,9 @@ mod tests {
                 model_use: Default::default(),
                 away_line: None,
                 lacking: None,
+                confidence: None,
+                thresholds: None,
+                draft: None,
             };
             log::record(&self.profile, &question, None, &judged).unwrap()
         }
@@ -1438,7 +1474,8 @@ mod tests {
             "Alice Smith's stand-in: the digest from Mon 2026-12-14 09:00 to Wed 2026-12-16 \
              18:00\n  6 questions: 2 answered, 2 messages taken, 1 skipped, 1 clarifying \
              question asked\n  1 message waits for you in the queue\n",
-            "\nanswered:\n",
+            "\nanswered (mark one right or wrong, which the confidence of its topic's next \
+             answers counts: proofkin standin mark <id> right --profile alice):\n",
             &first_line,
             "    topic: payments-release\n",
             "    source: payments-release: \"Release plan\" (https://wiki.contoso.com/release)\n",
@@ -1460,6 +1497,60 @@ mod tests {
         ] {
             assert!(!text.contains(absent), "{absent:?} is in:\n{text}");
         }
+    }
+
+    /// The digest shows each answer's confidence score with how each signal counted, the
+    /// owner's right or wrong mark on it, with how to mark one, and for a taken message whose
+    /// answer waits as a draft, that it does; its JSON gives them too.
+    #[test]
+    fn the_digest_shows_each_answers_score_its_mark_and_a_draft_waiting() {
+        use super::super::confidence::{self, Confidence};
+        use super::super::drafts::Draft;
+        let alice = Alice::new(None, Away::On);
+        let profile = &alice.profile;
+        let adele = "Adele Vance <adele@contoso.com>";
+        let answered = alice.asked(adele, "When?", "2026-12-14 10:00", Decision::Answer);
+        let held = alice.asked(adele, "Why?", "2026-12-14 11:00", Decision::TakeMessage);
+        let score = Confidence::of(vec![
+            confidence::routing(Some(90), None),
+            confidence::coverage(false),
+            confidence::grounding(3, 3),
+        ]);
+        let entries: Vec<Entry> = log::all(profile)
+            .unwrap()
+            .into_iter()
+            .map(|mut entry| {
+                if entry.id == answered.id {
+                    entry.confidence = Some(score.clone());
+                } else if entry.id == held.id {
+                    let draft = Draft::of("payments-release", "Because.".into(), Vec::new(), None);
+                    entry.draft = Some(draft);
+                }
+                entry
+            })
+            .collect();
+        let lines: String = entries
+            .iter()
+            .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+            .collect();
+        std::fs::write(profile.standin_log_path(), lines).unwrap();
+        log::mark(profile, &answered.id, Some(Mark::Right)).unwrap();
+
+        let (from, to) = (utc("2026-12-14 08:00"), utc("2026-12-14 17:00"));
+        let digest = Digest::build(profile, from, to, from, to, &plus_one()).unwrap();
+        let text = digest.describe("Alice Smith", "alice", &plus_one());
+        for part in [
+            "proofkin standin mark <id> right --profile alice):\n",
+            "    confidence: 74 of 100 (routing 14/15, coverage 20/20, grounding 40/40)\n",
+            "    marked: right\n",
+            "    draft: the stand-in's answer waits for you to send, edit or discard it\n",
+        ] {
+            assert!(text.contains(part), "{part:?} is not in:\n{text}");
+        }
+        let json = digest.answered[0].to_json();
+        assert_eq!(json["confidence"]["score"], 74);
+        assert_eq!(json["mark"], "right");
+        assert_eq!(digest.waiting[0].to_json()["draft_held"], true);
     }
 
     /// When the owner is back, the digest of their whole time away goes once, by mail to their

@@ -98,7 +98,7 @@ mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
-  "standin-answer-dialog", "confirm-dialog"];
+  "standin-answer-dialog", "standin-draft-dialog", "confirm-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -184,6 +184,7 @@ const standinInfo = {
   model: { set: null, uses: null, problem: null },
   agent: { set: null, shown: "the built-in one" },
   retention: { days: 30 }, digest: { daily: false },
+  confidence: { label: true, post_at: 80, draft_at: 50, fresh_days: 180, max_fresh_days: 3650, shown: "label on" },
   audience: { everyone: true, allow: [], deny: [] }, labels: { labels: [] },
   escalation: null, limits: { per_asker_per_day: 5, chat_cooldown: "10m" },
   offer: { knowledge: [], skills: [], mcp: [] },

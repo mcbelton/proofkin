@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::standin::{list, object, only, refused, text};
+use super::standin::{list, object, only, refused, score, text};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::profile::Profile;
 use crate::standin::channels::{self, Channel};
@@ -79,6 +79,12 @@ fn entry_text(
     }
 }
 
+/// `entry`'s field `key` (the request's field `field`) as a confidence score threshold, from
+/// 0 to 100; left out or null, none of its own.
+fn entry_score(entry: &Map<String, Value>, key: &str, field: &str) -> Result<Option<u8>, ApiError> {
+    score(&format!("{field}.{key}"), entry.get(key))
+}
+
 /// Each value of `T` with its ID and its words.
 fn options<T: ValueEnum + Serialize>(describe: fn(&T) -> &'static str) -> Vec<Value> {
     T::value_variants()
@@ -125,14 +131,16 @@ fn entry_off_subject(
 }
 
 /// What a listed place answers from, as [`view`] gives it: its `topics` (null: none of its
-/// own), `off_subject` (null: the default for its mode, `off_subject_default`), `brief`, and
-/// the topics removed from the stand-in that left its pick (`removed_topics`).
+/// own), `off_subject` (null: the default for its mode, `off_subject_default`), `brief`, the
+/// topics removed from the stand-in that left its pick (`removed_topics`), and its thresholds
+/// `post_at` and `draft_at` (null: none of its own).
 fn answers_of(
     topics: Option<&PlaceTopics>,
     off_subject: Option<OffSubject>,
     mode: Mode,
     brief: &str,
     removed: &[String],
+    (post_at, draft_at): (Option<u8>, Option<u8>),
 ) -> Value {
     json!({
         "topics": topics,
@@ -140,6 +148,8 @@ fn answers_of(
         "off_subject_default": OffSubject::default_for(mode),
         "brief": brief,
         "removed_topics": removed,
+        "post_at": post_at,
+        "draft_at": draft_at,
     })
 }
 
@@ -176,6 +186,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 chat.mode,
                 &chat.brief,
                 &chat.removed_topics,
+                (chat.post_at, chat.draft_at),
             );
             with_answers(place, answers)
         })
@@ -197,6 +208,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 team.mode,
                 &team.brief,
                 &team.removed_topics,
+                (team.post_at, team.draft_at),
             );
             with_answers(place, answers)
         })
@@ -221,6 +233,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 channel.mode,
                 &channel.brief,
                 &channel.removed_topics,
+                (channel.post_at, channel.draft_at),
             );
             with_answers(place, answers)
         })
@@ -321,6 +334,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "topics",
         "off_subject",
         "brief",
+        "post_at",
+        "draft_at",
     ];
     if let Some(found) = entries(body, "chats", &known)? {
         let mut chats = Vec::new();
@@ -334,6 +349,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 topics: entry_topics(entry, &field)?,
                 off_subject: entry_off_subject(entry, &field)?,
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
+                post_at: entry_score(entry, "post_at", &field)?,
+                draft_at: entry_score(entry, "draft_at", &field)?,
                 ..ListenedChat::default()
             };
             chats.push(chat.checked().map_err(|e| refused_in(&field, e))?);
@@ -348,6 +365,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "topics",
         "off_subject",
         "brief",
+        "post_at",
+        "draft_at",
     ];
     if let Some(found) = entries(body, "teams", &known)? {
         let mut teams = Vec::new();
@@ -360,6 +379,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 topics: entry_topics(entry, &field)?,
                 off_subject: entry_off_subject(entry, &field)?,
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
+                post_at: entry_score(entry, "post_at", &field)?,
+                draft_at: entry_score(entry, "draft_at", &field)?,
                 ..ListenedTeam::default()
             };
             teams.push(team.checked().map_err(|e| refused_in(&field, e))?);
@@ -376,6 +397,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "topics",
         "off_subject",
         "brief",
+        "post_at",
+        "draft_at",
     ];
     if let Some(found) = entries(body, "channels", &known)? {
         let mut list = Vec::new();
@@ -390,6 +413,8 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 topics: entry_topics(entry, &field)?,
                 off_subject: entry_off_subject(entry, &field)?,
                 brief: entry_text(entry, "brief", &field)?.unwrap_or_default(),
+                post_at: entry_score(entry, "post_at", &field)?,
+                draft_at: entry_score(entry, "draft_at", &field)?,
                 ..Channel::default()
             };
             let checked = checked_channel(channel);

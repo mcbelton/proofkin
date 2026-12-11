@@ -9,9 +9,14 @@
 // listens (picking chats, teams and
 // channels found through /api/standin/chats and /api/standin/teams) through
 // /api/standin/listening; and tries a question as `proofkin standin ask` does,
-// keeping nothing, saying what is missing for an answer and opening where to add it. It also
-// sets your name in Settings › This agent › Your name, through /api/profile/name. Uses app.js
-// helpers: $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel and
+// keeping nothing, saying what is missing for an answer and opening where to add it. The log,
+// the digest and Try it show each answer's confidence score with how each signal counted and
+// the thresholds that applied; Topics and Where it listens set those thresholds, and General
+// whether askers see the confidence label. Right and Wrong mark each answer in the digest and
+// the log (/api/standin/log/{id}/mark), which the topic's next scores count. An answer held as
+// a draft waits under Waiting for you, where Send, Edit… and Discard act on it (/api/standin/queue/{id}/send|edit|discard). It
+// also sets your name in Settings › This agent › Your name, through /api/profile/name. Uses
+// app.js helpers: $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel and
 // openKbImport.
 "use strict";
 
@@ -19,8 +24,9 @@ const standinState = {
   info: null, tab: "general", editing: null, opener: "standin-open",
   // The queue and the log as /api/standin/queue and /api/standin/log last answered, and how
   // many of the log's entries (of the kind picked) show; the digest as /api/standin/digest
-  // last answered.
-  queue: null, log: null, logShown: 20, digest: null,
+  // last answered; and which confidence scores are unfolded, by where they show and the
+  // question's ID, so showing the lists again keeps them so.
+  queue: null, log: null, logShown: 20, digest: null, scoresOpen: new Set(),
   // Where it listens: the listed chats, teams and channels as the tab edits them until they
   // are saved, and what the last search found ({ what, items, channels: team ID → channels });
   // and why questions get only take-a-message replies in each channel listed since the dialog
@@ -44,6 +50,7 @@ const STANDIN_FIELDS = {
   agent: "standin-agent",
   retention: "standin-retention",
   digest_daily: "standin-digest-daily",
+  confidence_label: "standin-confidence-label",
   audience: "standin-audience",
   "audience.everyone": "standin-audience",
   "audience.allow": "standin-allow",
@@ -62,6 +69,9 @@ const STANDIN_FIELDS = {
   mcp: "standin-topic-mcp",
   mode: "standin-topic-mode",
   expert: "standin-topic-expert",
+  post_at: "standin-topic-post-at",
+  draft_at: "standin-topic-draft-at",
+  fresh_days: "standin-topic-fresh-days",
   subject: "standin-never-subject",
   asker: "standin-try-asker",
   question: "standin-try-question",
@@ -99,6 +109,66 @@ const STANDIN_ANSWER_SKILLS = new Set([
   "code-review", "security-review", "privacy-review", "risk-review", "compliance-check",
   "production-readiness", "stakeholder-simulation",
 ]);
+
+// The confidence score's signals by name, as the score lists them.
+const STANDIN_SIGNALS = {
+  routing: "Routing",
+  coverage: "Coverage",
+  grounding: "Grounding",
+  sources: "Sources",
+  history: "History",
+};
+
+// Where a threshold that applied comes from, in words.
+const STANDIN_SET_BY = {
+  topic: "the topic's",
+  place: "the place's",
+  default: "the default",
+};
+
+/// A confidence score in words: "84 of 100 (high)".
+function standinScore(confidence) {
+  return `${confidence.score} of 100 (${confidence.level})`;
+}
+
+/// How each signal of `confidence` counted, one to an item: its name, its points of its
+/// weight, and why, in the server's words ("Routing 8 of 15: the model gave no confidence…").
+function standinSignals(confidence) {
+  return el("ul", { class: "plain-list standin-signals", role: "list" }, ...confidence.signals.map((signal) =>
+    el("li", {},
+      el("span", { class: "standin-signal", text: `${STANDIN_SIGNALS[signal.signal] ?? signal.signal} ${signal.points} of ${signal.weight}: ` }),
+      signal.why)));
+}
+
+/// The thresholds that applied to an answer (`applied`), each with where it comes from: "Post
+/// at 85 (the topic's), draft at 50 (the default)".
+function standinApplied(applied) {
+  const from = (by) => STANDIN_SET_BY[by] ?? by;
+  return `Post at ${applied.post_at} (${from(applied.post_at_from)}), draft at ${applied.draft_at} (${from(applied.draft_at_from)})`;
+}
+
+/// An answer's confidence score, folded under its score: how each signal counted, then the
+/// thresholds that applied (`applied`), if known. `key` (where it shows and the question's
+/// ID) keeps it unfolded when the list shows again.
+function standinScoreDetails(key, confidence, applied) {
+  const details = el("details", { class: "standin-confidence small", open: standinState.scoresOpen.has(key) },
+    el("summary", { text: `Confidence ${standinScore(confidence)}` }),
+    standinSignals(confidence),
+    applied ? el("p", { class: "muted", text: `${standinApplied(applied)}.` }) : null);
+  details.addEventListener("toggle", () => {
+    if (details.open) standinState.scoresOpen.add(key);
+    else standinState.scoresOpen.delete(key);
+  });
+  return details;
+}
+
+/// A threshold or a number of days as typed: null when empty (the default), a number when it
+/// is one, else the text, which the server refuses in its words.
+function standinNumber(text) {
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  return /^\d+$/.test(typed) ? Number(typed) : typed;
+}
 
 async function loadStandin() {
   const log = loadStandinLog();
@@ -460,6 +530,7 @@ function standinFillGeneral() {
   $("#standin-agent-now").textContent = `Now: ${info.agent.shown}`;
   $("#standin-retention").value = `${info.retention.days}d`;
   $("#standin-digest-daily").checked = info.digest.daily;
+  $("#standin-confidence-label").checked = info.confidence.label;
 }
 
 /// Lists what the Model and Stand-in agent pickers offer: the models of the stand-in's
@@ -569,6 +640,8 @@ async function standinSaveGeneral() {
   if (retention.trim() !== `${info.retention.days}d`) body.retention = retention;
   const daily = $("#standin-digest-daily").checked;
   if (daily !== info.digest.daily) body.digest_daily = daily;
+  const shown = $("#standin-confidence-label").checked;
+  if (shown !== info.confidence.label) body.confidence_label = shown;
   if (!Object.keys(body).length) {
     toast("Nothing to save: no setting changed");
     return;
@@ -731,6 +804,8 @@ function standinUses(topic) {
   const tools = Object.entries(topic.mcp ?? {}).map(([server, names]) => `${server} (${names.join(", ")})`);
   if (tools.length) parts.push(`Tools: ${tools.join("; ")}`);
   if (topic.expert) parts.push(`Who knows it: ${topic.expert}`);
+  if (topic.post_at != null || topic.draft_at != null) parts.push(`Thresholds: ${topic.confidence_shown}`);
+  if (topic.fresh_days != null) parts.push(`Fresh for ${topic.fresh_days} days`);
   return parts.join(" · ");
 }
 
@@ -826,6 +901,7 @@ function standinFillTopic(topic) {
   $("#standin-topic-about").value = topic?.description ?? "";
   $("#standin-topic-expert").value = topic?.expert ?? "";
   standinCheck("standin-topic-mode", topic?.mode ?? "answer");
+  standinFillThresholds(topic);
 
   const knowledge = new Map(info.offer.knowledge.map((k) => [k.name, k.m365_labels]));
   for (const k of topic?.knowledge ?? []) if (!knowledge.has(k)) knowledge.set(k, null);
@@ -876,7 +952,30 @@ function standinTopicBody() {
     mcp,
     mode: standinChecked("standin-topic-mode") ?? "answer",
     expert: $("#standin-topic-expert").value,
+    post_at: standinNumber($("#standin-topic-post-at").value),
+    draft_at: standinNumber($("#standin-topic-draft-at").value),
+    fresh_days: standinNumber($("#standin-topic-fresh-days").value),
   };
+}
+
+/// The topic form's thresholds and freshness: `topic`'s own, empty where it has none, each
+/// showing the default in its place and its hint.
+function standinFillThresholds(topic) {
+  const defaults = standinState.info.confidence;
+  const fields = [
+    ["post-at", topic?.post_at, defaults.post_at,
+      `From 0 to 100: an answer that scores this or more is posted. Empty: ${defaults.post_at}, the default.`],
+    ["draft-at", topic?.draft_at, defaults.draft_at,
+      `From 0 to 100: an answer that scores this or more, but less than post at, waits for you as a draft under Waiting for you; below it, it takes a message. Empty: ${defaults.draft_at}, the default.`],
+    ["fresh-days", topic?.fresh_days, defaults.fresh_days,
+      `Knowledge last changed longer ago than this counts against an answer's sources. Empty: ${defaults.fresh_days} days, the default.`],
+  ];
+  for (const [name, value, fallback, hint] of fields) {
+    const input = $(`#standin-topic-${name}`);
+    input.value = value ?? "";
+    input.setAttribute("placeholder", String(fallback));
+    $(`#standin-topic-${name}-hint`).textContent = hint;
+  }
 }
 
 function standinEditTopic(name) {
@@ -977,10 +1076,13 @@ function standinTopicsOf(topics) {
 }
 
 /// The listed chats, teams and channels of `listening` (as /api/standin/listening answers it),
-/// each with only the fields saving sends, in the order it sends them.
+/// each with only the fields saving sends, in the order it sends them: its thresholds too, so
+/// saving keeps those `proofkin standin` set.
 function standinListenedOf(listening) {
-  const answers = ({ topics, off_subject, brief }) =>
-    ({ topics: standinTopicsOf(topics), off_subject: off_subject ?? null, brief: brief ?? "" });
+  const answers = ({ topics, off_subject, brief, post_at, draft_at }) => ({
+    topics: standinTopicsOf(topics), off_subject: off_subject ?? null, brief: brief ?? "",
+    post_at: post_at ?? null, draft_at: draft_at ?? null,
+  });
   return {
     chats: listening.chats.map((c) => ({ id: c.id, name: c.name, kind: c.kind, mode: c.mode, when: c.when, ...answers(c) })),
     teams: listening.teams.map((t) => ({ id: t.id, name: t.name, mode: t.mode, when: t.when, ...answers(t) })),
@@ -1006,6 +1108,8 @@ function standinListeningFields() {
       fields[`${kind}[${i}].topics`] = `${id}-topics`;
       fields[`${kind}[${i}].off_subject`] = `${id}-off-subject`;
       fields[`${kind}[${i}].brief`] = `${id}-brief`;
+      fields[`${kind}[${i}].post_at`] = `${id}-post-at`;
+      fields[`${kind}[${i}].draft_at`] = `${id}-draft-at`;
     });
   }
   return fields;
@@ -1251,6 +1355,24 @@ function standinPlaceAnswers(kind, place, index, name) {
     ? "Who asks here and about what, for the model to answer by. It never overrides the rules. Empty: its team's brief."
     : "Who asks here and about what, for the model to answer by. It never overrides the rules.";
 
+  // Post at and draft at here: none of its own (null) until typed; where its topic sets one
+  // too, the higher applies.
+  const defaults = standinState.info.confidence;
+  const threshold = (key, label, fallback, hint) => {
+    const input = el("input", {
+      id: `${id}-${key}`, type: "text", inputmode: "numeric", autocomplete: "off", spellcheck: "false",
+      class: `standin-place-${key}`, placeholder: String(fallback),
+      "aria-describedby": `${id}-${key}-hint ${id}-${key}-error`,
+    });
+    const field = key === "post-at" ? "post_at" : "draft_at";
+    input.value = place[field] ?? "";
+    input.addEventListener("input", () => {
+      place[field] = standinNumber(input.value);
+    });
+    return standinPlaceField(input, [label, " ", el("span", { class: "muted", text: "(optional)" })],
+      el("span", { class: "muted small", id: `${id}-${key}-hint`, text: hint }));
+  };
+
   return {
     syncDefault,
     nodes: [
@@ -1263,6 +1385,11 @@ function standinPlaceAnswers(kind, place, index, name) {
       pickList,
       standinPlaceField(brief, ["Brief ", el("span", { class: "muted", text: "(optional)" })],
         el("span", { class: "muted small", id: `${id}-brief-hint`, text: briefHint }), count),
+      el("div", { class: "standin-listen standin-listen-answers" },
+        threshold("post-at", "Post at", defaults.post_at,
+          `From 0 to 100: an answer here that scores this or more is posted. Empty: its topic's, or ${defaults.post_at}, the default. Where both set one, the higher applies.`),
+        threshold("draft-at", "Draft at", defaults.draft_at,
+          `From 0 to 100: one that scores this or more, but less than post at, waits for you as a draft; below it, it takes a message. Empty: its topic's, or ${defaults.draft_at}, the default.`)),
     ],
   };
 }
@@ -1364,8 +1491,9 @@ function standinAddButton(kind, place, name, text = "Add") {
 }
 
 /// What a place added from a search answers from until it is set: none of its own topics (all
-/// of them, or for a channel, its team's), the default for its mode off them, and no brief.
-const STANDIN_NEW_ANSWERS = Object.freeze({ topics: null, off_subject: null, brief: "" });
+/// of them, or for a channel, its team's), the default for its mode off them, no brief, and no
+/// thresholds of its own.
+const STANDIN_NEW_ANSWERS = Object.freeze({ topics: null, off_subject: null, brief: "", post_at: null, draft_at: null });
 
 /// A chat the search found, with Add.
 function standinFoundChat(chat) {
@@ -1550,6 +1678,8 @@ function standinMissing(missing) {
   }
   return el("div", { class: "standin-missing" },
     el("p", { class: "small", text: missing.shown }),
+    missing.subject ? el("p", { class: "small standin-missing-subject" },
+      el("span", { class: "muted", text: "Its subject: " }), missing.subject) : null,
     actions.length ? el("div", { class: "standin-missing-actions" }, ...actions) : null);
 }
 
@@ -1607,6 +1737,7 @@ function renderStandinTry(trial) {
     sources.length ? el("h4", { text: "Sources" }) : null,
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map((s) =>
       el("li", { text: [s.title, s.section, s.link].filter(Boolean).join(" · ") }))) : null,
+    ...standinTryConfidence(trial),
     el("h4", { text: "What the asker sees" }),
     el("p", { class: "muted small", text: `${asker} asked: ${trial.question}` }),
     trial.images?.length ? el("p", {
@@ -1618,6 +1749,25 @@ function renderStandinTry(trial) {
       : el("p", { class: "muted", text: "Nothing: the asker gets no reply." }),
     el("p", { class: "muted small", text: `${trial.note.charAt(0).toUpperCase()}${trial.note.slice(1)}.` }),
   ].filter(Boolean));
+}
+
+/// How sure the stand-in was of a trial's answer, under Try it's Confidence: its score, how
+/// each signal counted, and the thresholds that applied, each with where it comes from; and
+/// for an answer it would hold as a draft, the draft. Nothing for a trial with no score.
+function standinTryConfidence(trial) {
+  const parts = [];
+  if (trial.confidence) {
+    parts.push(el("h4", { text: "Confidence" }),
+      el("p", { class: "small", text: `Score: ${standinScore(trial.confidence)}` }),
+      el("div", { class: "small" }, standinSignals(trial.confidence)));
+    if (trial.thresholds) parts.push(el("p", { class: "small", text: `${standinApplied(trial.thresholds)}.` }));
+  }
+  if (trial.draft) {
+    parts.push(el("h4", { text: "Draft for you" }),
+      el("p", { class: "muted small", text: "It would hold this answer under Waiting for you, for you to send, edit or discard, and take a message meanwhile:" }),
+      el("p", { class: "standin-reply", text: trial.draft.answer }));
+  }
+  return parts;
 }
 
 /** The images Try it asks the model with (#1401): made the first time, in place of
@@ -1690,6 +1840,9 @@ const STANDIN_LOG_NONE = {
 
 const STANDIN_LOG_PAGE = 20;
 
+// The buttons of a question in the queue, which keep focus when the queue shows again.
+const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard"];
+
 /// Reads the queue, the digest and the log, and shows them where they changed. A Done button
 /// (or the filter) that had focus keeps it.
 async function loadStandinLog() {
@@ -1711,7 +1864,7 @@ async function loadStandinLog() {
   if (queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue)) {
     const active = document.activeElement;
     const focused = active?.closest?.("#standin-queue li")?.dataset.id;
-    const which = active?.matches?.(".standin-answer") ? ".standin-answer" : ".standin-done";
+    const which = STANDIN_QUEUE_BUTTONS.find((sel) => active?.matches?.(sel)) ?? ".standin-done";
     standinState.queue = queue.queue;
     renderStandinQueue();
     if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] ${which}`)?.focus();
@@ -1750,35 +1903,96 @@ function renderStandinQueue() {
   const items = queue.map((entry) => {
     const asked = stamp(entry.at_ms);
     const who = entry.asker.name || entry.asker.id;
-    const answer = el("button", {
-      type: "button", class: "btn small standin-answer",
-      "aria-label": `Answer ${who}'s question, asked ${asked}`,
-      text: "Answer…",
-    });
-    answer.addEventListener("click", () => openStandinAnswer(entry, answer));
-    const done = el("button", {
-      type: "button", class: "btn small standin-done",
-      "aria-label": `Done: ${who}'s question, asked ${asked}`,
-      text: "Done",
-    });
-    done.addEventListener("click", () => standinDone(entry, done));
-    const goes = standinSendTo(entry);
+    const held = standinHeld(entry);
+    const actions = held ? standinDraftActions(entry, who, asked) : standinQueueActions(entry, who, asked);
+    const goes = held ? standinDraftSendTo(entry) : standinSendTo(entry);
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
       el("p", { text: entry.question }),
+      held ? standinDraft(entry) : null,
+      held && entry.confidence ? standinScoreDetails(`queue ${entry.id}`, entry.confidence, entry.thresholds) : null,
       goes ? el("p", { class: "muted small standin-send-to", text: goes }) : null,
       entry.posting?.result === "failed"
         ? el("p", { class: "muted small", text: `The stand-in's reply wasn't posted, and isn't retried: ${entry.posting.error}` })
         : null,
       standinAnswers(entry),
-      el("div", { class: "standin-entry-actions" }, answer, done));
+      el("div", { class: "standin-entry-actions" }, ...actions));
   });
   $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
-    text: "Nothing waits for you. When the stand-in takes a message, or a reply fails to post, the question shows here until you answer it or mark it done.",
+    text: "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, or a reply fails to post, the question shows here until you answer it or mark it done.",
   })]));
   renderStandinCount();
+}
+
+/// A taken message's Answer… and Done.
+function standinQueueActions(entry, who, asked) {
+  const answer = el("button", {
+    type: "button", class: "btn small standin-answer",
+    "aria-label": `Answer ${who}'s question, asked ${asked}`,
+    text: "Answer…",
+  });
+  answer.addEventListener("click", () => openStandinAnswer(entry, answer));
+  const done = el("button", {
+    type: "button", class: "btn small standin-done",
+    "aria-label": `Done: ${who}'s question, asked ${asked}`,
+    text: "Done",
+  });
+  done.addEventListener("click", () => standinDone(entry, done));
+  return [answer, done];
+}
+
+/// Whether the stand-in's draft of an answer to `entry` waits for the owner: neither sent
+/// nor discarded.
+function standinHeld(entry) {
+  const draft = entry.draft;
+  return Boolean(draft) && draft.sent?.result !== "posted" && !draft.discarded;
+}
+
+/// The stand-in's draft answer to `entry`, as the stand-in wrote it or the owner edited it,
+/// with its topic and sources, and whether it was edited, sent or discarded.
+function standinDraft(entry) {
+  const draft = entry.draft;
+  if (!draft) return null;
+  const notes = [];
+  if (draft.edited) notes.push(`Edited by you ${stamp(draft.edited * 1000)}`);
+  if (draft.sent?.result === "posted") notes.push(`Sent ${stamp(draft.sent.at * 1000)}`);
+  if (draft.sent?.result === "failed") notes.push(`Not sent ${stamp(draft.sent.at * 1000)}: ${draft.sent.error}`);
+  if (draft.discarded) notes.push(`Discarded by you ${stamp(draft.discarded * 1000)}: the message stays taken`);
+  const sources = draft.sources ?? [];
+  return el("div", { class: "standin-draft small" },
+    el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }),
+    el("p", { class: "standin-reply", text: draft.answer }),
+    sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,
+    notes.length ? el("p", { class: "muted", text: `${notes.join(". ")}.` }) : null);
+}
+
+/// Where Send posts the draft of `entry`, or why it can't, as one sentence.
+function standinDraftSendTo(entry) {
+  if (!standinSendable(entry)) return standinSendTo(entry);
+  return `Send posts it in ${entry.send_to.shown}, with the stand-in's label and a note that you reviewed it.`;
+}
+
+/// A held draft's Send (disabled where it can't be sent), Edit… and Discard.
+function standinDraftActions(entry, who, asked) {
+  const about = `the stand-in's answer to ${who}'s question, asked ${asked}`;
+  const send = el("button", {
+    type: "button", class: "btn small standin-draft-send", "data-icon": "send",
+    "aria-label": `Send ${about}`, disabled: !standinSendable(entry), text: "Send",
+  });
+  send.addEventListener("click", () => standinDraftSend(entry, send));
+  const edit = el("button", {
+    type: "button", class: "btn small standin-draft-edit", "data-icon": "edit",
+    "aria-label": `Edit ${about}`, text: "Edit…",
+  });
+  edit.addEventListener("click", () => openStandinDraft(entry, edit));
+  const discard = el("button", {
+    type: "button", class: "btn small danger standin-draft-discard", "data-icon": "trash",
+    "aria-label": `Discard ${about}`, text: "Discard",
+  });
+  discard.addEventListener("click", () => standinDraftDiscard(entry, discard));
+  return [send, edit, discard];
 }
 
 /// What the digest covers, in words.
@@ -1788,9 +2002,10 @@ const STANDIN_DIGEST_PERIOD = {
   since: "The time asked for",
 };
 
-/// A question in the digest: who asked and when, its gist, and for an answer the topic and
-/// the sources.
-function standinDigestItem(item, note) {
+/// A question in the digest: who asked and when, its gist, and for an answer the topic, the
+/// sources, its confidence score (folded) and your mark on it, with Right and Wrong to mark
+/// it where `marking`; for a taken message, whether its draft answer waits for you.
+function standinDigestItem(item, note, marking = false) {
   const meta = [`Asked ${stamp(item.at)}`];
   if (item.topic) meta.push(`topic ${item.topic}`);
   if (item.dry_run) meta.push("not posted: a dry run");
@@ -1800,6 +2015,10 @@ function standinDigestItem(item, note) {
     el("p", { class: "muted small", text: meta.join(" · ") }),
     el("p", { text: item.gist }),
     sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
+    item.confidence ? standinScoreDetails(`digest ${item.id}`, item.confidence, null) : null,
+    marking ? standinMarkActions("digest", item, item.mark) : null,
+    !marking && item.mark ? el("p", { class: "muted small", text: `You marked it ${item.mark}.` }) : null,
+    item.draft_held ? el("p", { class: "muted small", text: "The stand-in's draft answer waits for you under Waiting for you." }) : null,
     note ? el("p", { class: "muted small", text: note }) : null);
 }
 
@@ -1844,7 +2063,7 @@ function renderStandinDigest() {
         ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped${asked}. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
         : "No questions.",
     }));
-    parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item))));
+    parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item, null, true))));
     parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
     parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
       standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
@@ -1907,6 +2126,9 @@ function standinLogItem(entry, data) {
       : el("p", { class: "muted small", text: "No reply: the asker saw nothing from the stand-in." }),
     sources.length ? el("p", { class: "muted small", text: "Sources:" }) : null,
     sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
+    standinDraft(entry),
+    entry.confidence ? standinScoreDetails(`log ${entry.id}`, entry.confidence, entry.thresholds) : null,
+    standinMarkable(entry) ? standinMarkActions("log", entry, entry.mark) : null,
     reasons.length > 1
       ? el("div", { class: "small" }, el("p", { class: "muted", text: "Why:" }),
         el("ol", { class: "plain-list" }, ...reasons.map((reason) => el("li", { text: reason }))))
@@ -1977,6 +2199,67 @@ function standinLogReplace(changed) {
   if (!standinState.log) return;
   const log = standinState.log.log.map((e) => (e.id === changed.id ? changed : e));
   standinState.log = { ...standinState.log, log };
+}
+
+// ---------- marking answers right or wrong ----------
+
+/// Whether the owner can mark `entry` right or wrong: an answer the stand-in gave, or its
+/// draft the owner sent.
+function standinMarkable(entry) {
+  return entry.decision === "answer" || entry.draft?.sent?.result === "posted";
+}
+
+/// Your mark on the answer `entry` (`mark`: right, wrong or none) in the digest or the log
+/// (`where`), with Right and Wrong: each marks it so, or, pressed, takes the mark off. The
+/// confidence of its topic's next answers counts your marks. A refusal shows under them.
+function standinMarkActions(where, entry, mark) {
+  const who = entry.asker?.name || entry.asker?.id || "the asker";
+  const error = el("p", { class: "form-error field-error", id: `standin-${where}-${entry.id}-mark-error`, role: "alert" });
+  const button = (value, text) => {
+    const b = el("button", {
+      type: "button", class: `btn small standin-mark-${value}`, "aria-pressed": String(mark === value),
+      "aria-describedby": `standin-${where}-${entry.id}-mark-hint ${error.id}`, text,
+    });
+    b.addEventListener("click", () => standinMark(where, entry, mark === value ? null : value, value, b, error));
+    return b;
+  };
+  const said = mark ? `You marked it ${mark}.` : "Was it right?";
+  return el("div", { class: "standin-mark small" },
+    el("p", { class: "muted", id: `standin-${where}-${entry.id}-mark-hint`, text: `${said} Your marks count in the confidence of the topic's next answers; press a mark again to take it off.` }),
+    el("div", { class: "standin-entry-actions", role: "group", "aria-label": `Mark ${who}'s answer` },
+      button("right", "Right"), button("wrong", "Wrong")),
+    error);
+}
+
+/// Marks the answer `entry` `mark` (null: takes its mark off) from `button`, its `value`
+/// one, in the digest or the log (`where`), then shows both as they are now, focus staying
+/// on that button. A refusal shows in `error`, in the server's words, changing nothing.
+async function standinMark(where, entry, mark, value, button, error) {
+  error.textContent = "";
+  let answer;
+  try {
+    answer = await standinBusy(button, "Marking…", () =>
+      api(`/api/standin/log/${encodeURIComponent(entry.id)}/mark`, { method: "POST", body: JSON.stringify({ mark }) }));
+  } catch (err) {
+    error.textContent = err.message;
+    button.focus();
+    return;
+  }
+  const marked = answer.marked;
+  standinLogReplace(marked);
+  const digest = standinState.digest?.digest;
+  if (digest) {
+    const withMark = (items) => items.map((item) => (item.id === marked.id ? { ...item, mark: marked.mark ?? null } : item));
+    standinState.digest = {
+      ...standinState.digest,
+      digest: { ...digest, answered: withMark(digest.answered), waiting: withMark(digest.waiting), failed: withMark(digest.failed) },
+    };
+  }
+  renderStandinDigest();
+  renderStandinLog();
+  document.querySelector(`#standin-${where} li[data-id="${CSS.escape(entry.id)}"] .standin-mark-${value}`)?.focus();
+  const who = entry.asker?.name || entry.asker?.id || "the asker";
+  toast(mark ? `Marked ${who}'s answer ${mark}` : `Took the mark off ${who}'s answer`);
 }
 
 // ---------- answering a question from the queue ----------
@@ -2095,6 +2378,160 @@ function standinAnswerOpener() {
   return document.querySelector(`#standin-queue li[data-id="${CSS.escape(entry.id)}"] .standin-answer`);
 }
 
+// ---------- the stand-in's drafts in the queue ----------
+
+// The control each field the server names in an error about a draft belongs to.
+const STANDIN_DRAFT_FIELDS = { text: "standin-draft-text" };
+
+// The question whose draft the Edit dialog edits, the Edit… button that opened it, and where
+// focus goes once the dialog closes after sending or saving.
+const standinDrafting = { entry: null, opener: null, after: null };
+
+/// The question `id`'s `.button` in the queue, as it shows now.
+function standinQueueButton(id, button) {
+  return document.querySelector(`#standin-queue li[data-id="${CSS.escape(id)}"] ${button}`);
+}
+
+/// Where the question `id` is in the queue as it shows now.
+function standinQueueAt(id) {
+  return [...document.querySelectorAll("#standin-queue li.standin-entry")].findIndex((li) => li.dataset.id === id);
+}
+
+/// The first button the `at`th question of the queue offers, or the last question's, or the
+/// queue once it is empty.
+function standinQueueNext(at) {
+  const items = [...document.querySelectorAll("#standin-queue li.standin-entry")];
+  const item = items[Math.min(at, items.length - 1)];
+  const buttons = item ? [...item.querySelectorAll(".standin-entry-actions button")] : [];
+  return buttons.find((b) => !b.disabled) ?? $("#standin-queue");
+}
+
+/// Shows the queue and the log as a change to a draft left them (`answer`: `draft`, the
+/// question's entry as changed, and `queue`, the queue now).
+function standinDraftChanged(answer) {
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.draft);
+  renderStandinQueue();
+  renderStandinLog();
+}
+
+/// POSTs `action` (send, edit or discard) on the draft of `entry`, with `body`.
+function standinDraftCall(entry, action, body) {
+  return api(`/api/standin/queue/${encodeURIComponent(entry.id)}/${action}`, {
+    method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+/// After a send that failed, which the server logged: the queue and the log as they are now,
+/// the question still waiting, then `message` where `error` shows it.
+async function standinSendFailed(error, message) {
+  await loadStandinLog();
+  $(error).textContent = message;
+}
+
+/// Send: posts the draft of `entry` as the stand-in's answer where it was asked, quoting the
+/// question, and marks it done. Focus goes to the next question, or to the queue once it is
+/// empty. A refusal shows under the queue in the server's words; a send that failed is in the
+/// log, and the question still waits.
+async function standinDraftSend(entry, button) {
+  $("#standin-queue-error").textContent = "";
+  const at = standinQueueAt(entry.id);
+  let answer;
+  try {
+    answer = await standinBusy(button, "Sending…", () => standinDraftCall(entry, "send", {}));
+  } catch (err) {
+    if (err.body?.field === "send") await standinSendFailed("#standin-queue-error", err.message);
+    else $("#standin-queue-error").textContent = err.message;
+    (standinQueueButton(entry.id, ".standin-draft-send") ?? $("#standin-queue")).focus();
+    return;
+  }
+  standinDraftChanged(answer);
+  standinQueueNext(at).focus();
+  toast(`Sent the stand-in's answer to ${entry.asker.name || entry.asker.id}`);
+}
+
+/// Discard, once confirmed: the draft is dropped and the message stays taken, so the question
+/// still waits, now with Answer… and Done, and focus goes to its Answer….
+async function standinDraftDiscard(entry, button) {
+  const who = entry.asker.name || entry.asker.id;
+  const ok = await confirmDialog({
+    title: `Discard the stand-in's answer to ${who}?`,
+    body: "Nothing is sent. The message stays taken: the question still waits for you to answer it yourself or mark it done.",
+    confirm: "Discard draft",
+    danger: true,
+  });
+  if (!ok) {
+    button.focus();
+    return;
+  }
+  $("#standin-queue-error").textContent = "";
+  let answer;
+  try {
+    answer = await standinBusy(button, "Discarding…", () => standinDraftCall(entry, "discard"));
+  } catch (err) {
+    $("#standin-queue-error").textContent = err.message;
+    (standinQueueButton(entry.id, ".standin-draft-discard") ?? $("#standin-queue")).focus();
+    return;
+  }
+  standinDraftChanged(answer);
+  (standinQueueButton(entry.id, ".standin-answer") ?? $("#standin-queue")).focus();
+  toast(`Discarded the stand-in's answer: ${who}'s question still waits for you`);
+}
+
+/// Opens the Edit dialog for the draft of `entry`, from `opener`: the question quoted, its
+/// answer to change, and Send, disabled where it can't be sent, saying why.
+function openStandinDraft(entry, opener) {
+  standinDrafting.entry = entry;
+  standinDrafting.opener = opener;
+  standinDrafting.after = null;
+  const form = $("#standin-draft-form");
+  standinClearErrors(form);
+  $("#standin-draft-error").textContent = "";
+  $("#standin-draft-h").textContent = `Edit the answer to ${entry.asker.name || entry.asker.id}`;
+  $("#standin-draft-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
+  $("#standin-draft-question").textContent = entry.question;
+  $("#standin-draft-text").value = entry.draft.answer;
+  $("#standin-draft-text-hint").textContent = `The stand-in's answer from the topic ${entry.draft.topic}, at most 4000 characters. Its sources stay as they are.`;
+  $("#standin-draft-send-to").textContent = standinDraftSendTo(entry);
+  $("#standin-draft-submit").disabled = !standinSendable(entry);
+  $("#standin-draft-dialog").showModal();
+  $("#standin-draft-text").focus();
+}
+
+/// The Edit dialog's Send (`send`) or Save draft: sends the answer as edited, or saves the
+/// edit to send later. Errors show by the field the server names, keeping what was typed; a
+/// send that failed is in the log too. While it runs, both buttons are disabled.
+async function standinDraftSubmit(send) {
+  const entry = standinDrafting.entry;
+  if (!entry) return;
+  const form = $("#standin-draft-form");
+  standinClearErrors(form);
+  $("#standin-draft-error").textContent = "";
+  const text = $("#standin-draft-text").value;
+  const [button, other] = send
+    ? [$("#standin-draft-submit"), $("#standin-draft-save")]
+    : [$("#standin-draft-save"), $("#standin-draft-submit")];
+  const otherDisabled = other.disabled;
+  other.disabled = true;
+  const at = standinQueueAt(entry.id);
+  let answer;
+  try {
+    answer = await standinBusy(button, send ? "Sending…" : "Saving…", () =>
+      standinDraftCall(entry, send ? "send" : "edit", { text }));
+  } catch (err) {
+    if (err.body?.field === "send") await standinSendFailed("#standin-draft-error", err.message);
+    else standinShowError(form, err, "#standin-draft-error", STANDIN_DRAFT_FIELDS);
+    return;
+  } finally {
+    other.disabled = otherDisabled;
+  }
+  standinDraftChanged(answer);
+  const who = entry.asker.name || entry.asker.id;
+  standinDrafting.after = send ? standinQueueNext(at) : standinQueueButton(entry.id, ".standin-draft-edit");
+  $("#standin-draft-dialog").close();
+  toast(send ? `Sent the stand-in's answer to ${who}, as you edited it` : `Saved your edit of the stand-in's answer to ${who}`);
+}
+
 // ---------- the card's toggle ----------
 
 async function standinToggle() {
@@ -2201,5 +2638,17 @@ async function standinToggle() {
     standinAnswering.entry = null;
     standinAnswering.opener = null;
     standinAnswering.after = null;
+  });
+  const drafting = $("#standin-draft-dialog");
+  $("#standin-draft-cancel").addEventListener("click", () => drafting.close());
+  $("#standin-draft-save").addEventListener("click", () => standinDraftSubmit(false));
+  submit("#standin-draft-form", () => standinDraftSubmit(true));
+  drafting.addEventListener("close", () => {
+    const { entry, opener, after } = standinDrafting;
+    const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-draft-edit") : null;
+    (after ?? back ?? $("#standin-queue")).focus();
+    standinDrafting.entry = null;
+    standinDrafting.opener = null;
+    standinDrafting.after = null;
   });
 })();

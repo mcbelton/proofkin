@@ -25052,7 +25052,8 @@ impl Executor for StandinModel {
         let output = if task.prompt.contains("You route a question") {
             "```json\n{\"topic\": \"payments-release\"}\n```"
         } else if task.prompt.contains("You check an answer") {
-            "```json\n{\"supported\": true, \"on_subject\": true}\n```"
+            "```json\n{\"claims\": [{\"claim\": \"it ships on Friday\", \"in_excerpts\": true, \
+             \"on_subject\": true}]}\n```"
         } else {
             "```json\n{\"answer\": \"The payments release ships on Friday.\", \"sources\": \
              [{\"title\": \"Payments release plan\", \"section\": \"Dates\", \"excerpt\": \
@@ -25723,6 +25724,10 @@ async fn the_standin_api_adds_and_removes_topics_and_never_answer_subjects() {
         "mcp": { "tickets": ["get_ticket"] },
         "mode": "answer",
         "expert": null,
+        "post_at": null,
+        "draft_at": null,
+        "fresh_days": null,
+        "confidence_shown": "post at 80 (the default), draft at 50 (the default)",
         "warning": null,
         "shown": topic.describe()
     }]);
@@ -25810,6 +25815,7 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     let question = "When does the payments release ship?";
     let asked = json!({ "asker": "Adele Vance <adele@contoso.com>", "question": question });
     let reply = "Alice Smith's stand-in (AI)\n\nThe payments release ships on Friday.\n\n\
+                 High confidence · from 1 source\n\
                  Sources: payments-release: \"Payments release plan\" (Dates)\n\nAlice Smith \
                  can confirm when they're back.";
     let first = standin_call(port, &token, "POST", try_path, asked.clone(), 200).await;
@@ -25822,6 +25828,22 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     let sources = json!([{ "title": "Payments release plan", "section": "Dates" }]);
     assert_eq!(first["sources"], sources);
     assert_eq!(first["reply"], reply);
+    let score = first["confidence"]["score"].as_u64().unwrap();
+    assert!(score >= 80, "{first}");
+    let signals: Vec<&str> = first["confidence"]["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|signal| signal["signal"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        signals,
+        ["routing", "coverage", "grounding", "sources", "history"]
+    );
+    let applied = json!({
+        "post_at": 80, "post_at_from": "default", "draft_at": 50, "draft_at_from": "default"
+    });
+    assert_eq!(first["thresholds"], applied);
     let shown = first["shown"].as_str().unwrap();
     let head = format!("profile 'alice': {ASK_NOTE}\n");
     assert!(shown.starts_with(&head), "{shown}");
@@ -27205,6 +27227,10 @@ fn standin_logged(profile: &Profile) -> u64 {
         posting: None,
         done: None,
         answers: Vec::new(),
+        confidence: None,
+        thresholds: None,
+        draft: None,
+        mark: None,
     };
     let entries = [
         Entry {
@@ -27296,6 +27322,152 @@ fn entry_ids(list: &Value) -> Vec<&str> {
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect()
+}
+
+/// The stand-in's confidence score over the web UI's API, for the owner's page only:
+/// `GET /api/standin` serves whether answers carry the confidence label and the default
+/// thresholds, and `PUT /api/standin` turns the label off; a topic and a listed chat take
+/// `post_at` and `draft_at`, refused above 100 or crossed, naming the field. A draft held in
+/// the queue is edited, refused a send to a peer's question it can't post to, and discarded,
+/// keeping the message taken; a question without a draft has none to send. An answer in the
+/// log is marked right, which a taken message can't be, and a mark that is neither right nor
+/// wrong is refused.
+#[tokio::test]
+async fn the_standin_api_sets_thresholds_and_the_label_handles_drafts_and_marks_answers() {
+    use proofkin::standin::drafts::Draft;
+    use proofkin::standin::log::Entry;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let call = |method: &'static str, path: String, body: Value, status: u16| {
+        let token = token.clone();
+        async move { standin_call(port, &token, method, &path, body, status).await }
+    };
+
+    let state = call("GET", "/api/standin".into(), Value::Null, 200).await;
+    let defaults = &state["confidence"];
+    assert_eq!(
+        (
+            &defaults["label"],
+            &defaults["post_at"],
+            &defaults["draft_at"]
+        ),
+        (&json!(true), &json!(80), &json!(50))
+    );
+    let off = json!({ "confidence_label": false });
+    let state = call("PUT", "/api/standin".into(), off, 200).await;
+    assert_eq!(state["confidence"]["label"], false);
+    let wrong = json!({ "confidence_label": "no" });
+    let refused = call("PUT", "/api/standin".into(), wrong, 400).await;
+    assert_eq!(refused["field"], "confidence_label");
+
+    let pay = "/api/standin/topics/payments-release".to_owned();
+    let topic = |post_at: Value, draft_at: Value| {
+        json!({
+            "about": "The payments release", "knowledge": ["payments-release"],
+            "post_at": post_at, "draft_at": draft_at,
+        })
+    };
+    let state = call("PUT", pay.clone(), topic(json!(85), json!(60)), 200).await;
+    assert_eq!(state["topics"][0]["post_at"], 85);
+    assert_eq!(state["topics"][0]["draft_at"], 60);
+    let crossed = call("PUT", pay.clone(), topic(json!(40), json!(60)), 400).await;
+    assert_eq!(crossed["field"], "draft_at", "{crossed}");
+    let high = call("PUT", pay.clone(), topic(json!(101), Value::Null), 400).await;
+    assert_eq!(high["field"], "post_at", "{high}");
+
+    let chat = |post_at: u8, draft_at: u8| {
+        json!({ "chats": [{
+            "id": "19:design@thread.v2", "name": "Design review", "kind": "group",
+            "post_at": post_at, "draft_at": draft_at,
+        }]})
+    };
+    let listening = "/api/standin/listening".to_owned();
+    let saved = call("PUT", listening.clone(), chat(90, 70), 200).await;
+    assert_eq!(saved["chats"][0]["post_at"], 90);
+    assert_eq!(saved["chats"][0]["draft_at"], 70);
+    let crossed = call("PUT", listening, chat(50, 70), 400).await;
+    assert_eq!(crossed["field"], "chats[0].draft_at", "{crossed}");
+
+    standin_logged(&profile);
+    let path = profile.standin_log_path();
+    let mut entries: Vec<Entry> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let taken = entries.iter().find(|e| e.id == "b2b2b2b2").unwrap().clone();
+    let peer = entries.iter().find(|e| e.id == "c3c3c3c3").unwrap().clone();
+    let draft = Draft::of(
+        "payments-release",
+        "It ships on Friday.".to_owned(),
+        Vec::new(),
+        None,
+    );
+    entries.push(Entry {
+        id: "f6f6f6f6".into(),
+        draft: Some(draft.clone()),
+        ..taken
+    });
+    entries.push(Entry {
+        id: "c7c7c7c7".into(),
+        draft: Some(draft),
+        ..peer
+    });
+    let lines: String = entries
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+
+    for (method, path) in [
+        ("POST", "/api/standin/queue/f6f6f6f6/send"),
+        ("POST", "/api/standin/queue/f6f6f6f6/edit"),
+        ("POST", "/api/standin/queue/f6f6f6f6/discard"),
+        ("POST", "/api/standin/log/a1a1a1a1/mark"),
+    ] {
+        let response = call_ui(port, None, method, path, json!({})).await;
+        assert_eq!(response.status, 401, "{method} {path}: {}", response.body);
+    }
+    let queue = |id: &str, action: &str| format!("/api/standin/queue/{id}/{action}");
+    let edit = json!({ "text": "It ships on Friday, after the review." });
+    let edited = call("POST", queue("f6f6f6f6", "edit"), edit, 200).await;
+    let shown = &edited["draft"]["draft"];
+    assert_eq!(shown["answer"], "It ships on Friday, after the review.");
+    assert!(shown["edited"].is_u64(), "{edited}");
+    let empty = call(
+        "POST",
+        queue("f6f6f6f6", "edit"),
+        json!({ "text": " " }),
+        400,
+    )
+    .await;
+    assert_eq!(empty["field"], "text");
+    let to_peer = call("POST", queue("c7c7c7c7", "send"), json!({}), 400).await;
+    assert_eq!(to_peer["field"], "send", "{to_peer}");
+    let none = call("POST", queue("b2b2b2b2", "send"), json!({}), 400).await;
+    assert_eq!(none["field"], "id", "{none}");
+    let discarded = call("POST", queue("f6f6f6f6", "discard"), json!({}), 200).await;
+    assert!(
+        discarded["draft"]["draft"]["discarded"].is_u64(),
+        "{discarded}"
+    );
+    assert!(
+        entry_ids(&discarded["queue"]).contains(&"f6f6f6f6"),
+        "the message stays taken"
+    );
+
+    let mark = |id: &str| format!("/api/standin/log/{id}/mark");
+    let marked = call("POST", mark("a1a1a1a1"), json!({ "mark": "right" }), 200).await;
+    assert_eq!(marked["marked"]["mark"], "right");
+    let taken = call("POST", mark("b2b2b2b2"), json!({ "mark": "right" }), 400).await;
+    assert_eq!(taken["field"], "id");
+    let maybe = call("POST", mark("a1a1a1a1"), json!({ "mark": "maybe" }), 400).await;
+    assert_eq!(maybe["field"], "mark");
+    let cleared = call("POST", mark("a1a1a1a1"), json!({ "mark": null }), 200).await;
+    assert_eq!(cleared["marked"].get("mark"), None, "{cleared}");
+    agent.shutdown().await;
 }
 
 /// The web UI's stand-in queue and log, for the owner's page only (each endpoint refuses a
@@ -28691,6 +28863,271 @@ async fn the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_update
         .map(|entry| entry.id)
         .collect();
     assert!(waiting.is_empty(), "the page marked both done: {waiting:?}");
+    agent.shutdown().await;
+}
+
+/// Writes alice's stand-in log as [`standin_logged`] does, then scores the answer a1a1a1a1:
+/// routing 90% sure, with the runner-up topic onboarding 40% sure; the whole question
+/// covered; 2 of its 3 claims in the excerpts; 2 sources, one her own knowledge; and no
+/// history; with the thresholds that applied, post at the default 80 and draft at the topic's
+/// 60, and her mark: right. It adds three questions whose answer the stand-in held as a draft
+/// for her, scored the same: f6f6f6f6 and a8a8a8a8 from Megan Bowen in her Teams chat, as
+/// b2b2b2b2 was asked, 100 and 80 minutes ago, and c7c7c7c7 from the peer bob a day ago.
+fn standin_scored(profile: &Profile) {
+    use proofkin::standin::Source;
+    use proofkin::standin::confidence::{self, Applied, Confidence, History, SetBy, Sourced};
+    use proofkin::standin::drafts::Draft;
+    use proofkin::standin::log::{Entry, Mark};
+
+    let now = standin_logged(profile);
+    let path = profile.standin_log_path();
+    let mut entries: Vec<Entry> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sourced = Sourced {
+        count: 2,
+        own: 1,
+        dated: 2,
+        stale: 0,
+        fresh_days: 180,
+    };
+    let score = Confidence::of(vec![
+        confidence::routing(Some(90), Some(("onboarding", Some(40)))),
+        confidence::coverage(false),
+        confidence::grounding(2, 3),
+        confidence::sources(&sourced),
+        confidence::history(&History::default()),
+    ]);
+    let applied = Applied {
+        post_at: 80,
+        post_at_from: SetBy::Default,
+        draft_at: 60,
+        draft_at_from: SetBy::Topic,
+    };
+    let answered = entries.iter_mut().find(|e| e.id == "a1a1a1a1").unwrap();
+    answered.confidence = Some(score.clone());
+    answered.thresholds = Some(applied);
+    answered.mark = Some(Mark::Right);
+    let taken = entries.iter().find(|e| e.id == "b2b2b2b2").unwrap().clone();
+    let peer = entries.iter().find(|e| e.id == "c3c3c3c3").unwrap().clone();
+    let source = Source {
+        title: "Payments release plan".into(),
+        link: Some("https://wiki.contoso.com/payments".into()),
+        section: Some("Dates".into()),
+    };
+    let held = |id: &str, from: &Entry, at: u64, question: &str, answer: &str| Entry {
+        id: id.into(),
+        at,
+        question: question.into(),
+        reasons: Vec::new(),
+        reason: "the confidence score is below post-at 80 (the default) and at or above \
+                 draft-at 60 (the topic's): the answer waits as a draft for you"
+            .into(),
+        confidence: Some(score.clone()),
+        thresholds: Some(applied),
+        draft: Some(Draft::of(
+            "payments-release",
+            answer.into(),
+            vec![source.clone()],
+            None,
+        )),
+        ..from.clone()
+    };
+    entries.extend([
+        held(
+            "f6f6f6f6",
+            &taken,
+            now - 100 * 60,
+            "When does the payments release ship?",
+            "The payments release ships on Friday.",
+        ),
+        held(
+            "a8a8a8a8",
+            &taken,
+            now - 80 * 60,
+            "Is the payments release on track?",
+            "It is on track for Friday.",
+        ),
+        held(
+            "c7c7c7c7",
+            &peer,
+            now - 86_400,
+            "Who reviews the billing service?",
+            "The billing team reviews it.",
+        ),
+    ]);
+    let lines: String = entries
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+}
+
+/// The owner's log, the digest and Try it show each answer's confidence score
+/// (tests/standin.test.cjs `confidence`): the log and the digest fold it under its score,
+/// unfolding to how each signal counted in the server's words (routing with the runner-up
+/// topic, coverage, grounding as the share of the answer's claims in its excerpts, sources and
+/// history), and the log the thresholds that applied, each with whose it is; an unfolded
+/// score stays so when the log shows again. The log shows a draft the stand-in held, the
+/// digest that it waits, and both the owner's right mark. Try it shows the score, each signal
+/// and the thresholds of a trial: the defaults, then the topic's, holding the answer as a
+/// draft it shows, then a listed place's, higher. Its What's missing names the question's
+/// subject, never the owner's name a question to her starts with.
+#[tokio::test]
+async fn the_standin_log_digest_and_try_it_show_each_answers_score_signals_and_thresholds() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_scored(&profile);
+    let logged = std::fs::read_to_string(profile.standin_log_path()).unwrap();
+
+    standin_page("confidence", port, &token).await;
+
+    assert_eq!(
+        std::fs::read_to_string(profile.standin_log_path()).unwrap(),
+        logged,
+        "Try it logs nothing"
+    );
+    agent.shutdown().await;
+}
+
+/// Stand-in › Topics and Where it listens set post at and draft at (tests/standin.test.cjs
+/// `thresholds`): each field shows the default, 80, 50 (and 180 days fresh for a topic), in
+/// its place and in its hint until one of its own is typed. Crossed thresholds and one over
+/// 100 are refused next to their field in the server's words, keeping what was typed and
+/// saving nothing; a topic's are saved, listed with it and emptied back to the defaults; a
+/// listed chat's thresholds set by the API show, change, and stay when another setting is
+/// saved. The fields are labelled, tied to their hints and errors, and in keyboard order.
+#[tokio::test]
+async fn the_standin_topics_and_places_set_post_at_and_draft_at_showing_the_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_two_topics(port, &token).await;
+    let design = json!({ "chats": [{
+        "id": "19:design@thread.v2", "name": "Design review", "kind": "group",
+        "post_at": 90, "draft_at": 70,
+    }]});
+    standin_call(port, &token, "PUT", "/api/standin/listening", design, 200).await;
+
+    standin_page("thresholds", port, &token).await;
+
+    let standin = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
+    let topic = standin
+        .topics
+        .iter()
+        .find(|t| t.name == "payments-release")
+        .unwrap();
+    assert_eq!(
+        (topic.post_at, topic.draft_at, topic.fresh_days),
+        (None, None, None)
+    );
+    agent.shutdown().await;
+}
+
+/// Settings › Stand-in's General tab turns the label that tells askers how sure the stand-in
+/// is off and on (tests/standin.test.cjs `label`): on by default, ticked, saved alone when it
+/// changes, and shown as saved when the dialog opens again; in the tab's keyboard order.
+#[tokio::test]
+async fn the_standin_general_tab_turns_the_confidence_label_off_and_on() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+
+    standin_page("label", port, &token).await;
+
+    let standin = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
+    assert_eq!(standin.confidence_label, Some(true), "turned on again");
+    agent.shutdown().await;
+}
+
+/// A draft the stand-in held waits in Waiting for you with its question (tests/standin.test.cjs
+/// `drafts`): the stand-in's answer, its score, where Send posts it, and Send, Edit… and
+/// Discard in place of Answer… and Done. Edit… opens a dialog with the answer to change: an
+/// empty one is refused next to it in the server's words; Save draft keeps the edit unsent;
+/// Send posts it as edited. Send in the queue posts it as the stand-in wrote it, quoting the
+/// question in Megan's Teams chat (through the fake Work IQ CLI), and each sent question
+/// leaves the queue, focus going to the next one. A peer's draft can't be sent, and says why;
+/// Discard asks first and keeps the message taken, with Answer… and Done. A stale Send shows
+/// the server's refusal. Each button says it is busy; the dialog is labelled and keyboard
+/// usable, Escape giving focus back to Edit….
+#[tokio::test]
+async fn the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    standin_scored(&profile);
+
+    standin_page("drafts", port, &token).await;
+
+    let posted = standin_actions(cli_state.path());
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    let url = "/chats/19:design@thread.v2/messages/replyWithQuote";
+    let content = |i: usize| {
+        assert_eq!(posted[i]["actionUrl"], url, "{posted:?}");
+        posted[i]["jsonBody"]["replyMessage"]["body"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let edited = content(0);
+    assert!(
+        edited.contains("It ships on Friday, after the design review on Thursday."),
+        "{edited}"
+    );
+    assert!(edited.contains("reviewed this answer"), "{edited}");
+    let as_written = content(1);
+    assert!(
+        as_written.contains("It is on track for Friday."),
+        "{as_written}"
+    );
+    let now = u64::try_from(Utc::now().timestamp()).unwrap() + 60;
+    let waiting: Vec<String> = proofkin::standin::log::queue(&profile, now)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        waiting,
+        ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2"],
+        "the sent drafts are done; the discarded one stays taken"
+    );
+    agent.shutdown().await;
+}
+
+/// The digest's and the log's answers have Right and Wrong (tests/standin.test.cjs `marks`),
+/// which mark an answer through POST /api/standin/log/{id}/mark for the history signal of
+/// its topic's next scores: the owner's mark shows pressed in both; Wrong in the digest marks
+/// it wrong, saying it is busy, and both show it; Wrong again in the log takes the mark off;
+/// a refusal shows under the buttons in the server's words, changing nothing; a taken
+/// message and a draft that waits have none. Focus stays on the button pressed.
+#[tokio::test]
+async fn the_standin_digest_and_log_mark_an_answer_right_or_wrong() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_scored(&profile);
+
+    standin_page("marks", port, &token).await;
+
+    let marks: Vec<(String, Option<proofkin::standin::log::Mark>)> =
+        std::fs::read_to_string(profile.standin_log_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<proofkin::standin::log::Entry>(line).unwrap())
+            .filter(|entry| entry.mark.is_some())
+            .map(|entry| (entry.id, entry.mark))
+            .collect();
+    assert_eq!(
+        marks,
+        [(
+            "a1a1a1a1".to_owned(),
+            Some(proofkin::standin::log::Mark::Right)
+        )]
+    );
     agent.shutdown().await;
 }
 
