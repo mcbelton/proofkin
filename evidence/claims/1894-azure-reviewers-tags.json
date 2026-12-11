@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-REVIEWERS-1",
+      "area": "azure repos",
+      "claim": "A pull request step's `reviewers=` also takes Azure DevOps users by email, beside GitHub logins, peers and squads: an optional reviewer, or a required one with a `!` after the email (`reviewers=ada@example.com,bo@example.com!`). Each is asked once, case aside, required if named so once; `!` after anything but an email is refused. The plan check warns when the step's folder's repository is on GitHub, where Azure DevOps users aren't asked.",
+      "tests": [
+        "lib::plan::pull_requests::a_pull_request_steps_reviewers_take_azure_devops_users_optional_or_required_by_a_bang",
+        "lib::pulls::azure_devops_users_are_asked_once_each_and_required_when_named_so"
+      ]
+    },
+    {
+      "id": "AZURE-REVIEWERS-2",
+      "area": "azure repos",
+      "claim": "On Azure Repos, a pull request step adds each Azure DevOps user its `reviewers=` names to its pull request with `az repos pr reviewer add`, as an optional reviewer, and makes a required one required through Azure DevOps' REST API; a user Azure DevOps can't find isn't added, and the step's result says why. Its `labels=`, then the folder's repository's `pr_labels:`, become the pull request's tags, each confirmed. The step's result names its reviewers (the required ones so) and its tags.",
+      "tests": [
+        "lib::azure_repos::azure_devops_users_become_optional_or_required_reviewers_and_labels_become_tags",
+        "azure_repos::on_azure_repos_a_pull_request_step_asks_azure_devops_reviewers_and_tags_its_labels"
+      ]
+    }
+  ]
+}

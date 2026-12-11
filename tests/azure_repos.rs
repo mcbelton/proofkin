@@ -274,6 +274,10 @@ impl PullRequests for FastPulls {
         self.0.request_reviews(share, number, logins).await
     }
 
+    async fn add_labels(&self, share: &str, number: u64, labels: &[String]) -> Result<()> {
+        self.0.add_labels(share, number, labels).await
+    }
+
     async fn link_work_item(&self, share: &str, number: u64, item: &NamedWorkItem) -> Result<bool> {
         self.0.link_work_item(share, number, item).await
     }
@@ -834,6 +838,84 @@ async fn a_plans_pull_request_step_on_an_azure_repos_repository_opens_its_pull_r
     ] {
         assert!(commands.iter().any(|c| c == wanted), "{commands:?}");
     }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1894: on Azure Repos, a plan's pull request step asks the Azure DevOps users its
+/// `reviewers=` names by email, optional, or required with a `!` after the email, and tags its
+/// pull request with its `labels=`, then the `pr_labels:` of the plan conventions of its
+/// folder's repository, as the boss's clone of it has them. Its result says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_pull_request_step_asks_azure_devops_reviewers_and_tags_its_labels() {
+    let _az = FAKE_AZ.lock().await;
+    let world = World::new(json!({
+        "prs": [],
+        "completeOnShow": true,
+        "users": [REVIEWER, "lead@example.com"],
+    }))
+    .await;
+    let conventions = world.root.join("boss-clone");
+    fs::create_dir_all(conventions.join(".proofkin")).unwrap();
+    fs::write(
+        conventions.join(".proofkin").join("plan-conventions.md"),
+        "---\npr_labels: windows\n---\n",
+    )
+    .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: world.repo.slug.clone(),
+            host: world.repo.host.clone(),
+            path: conventions,
+            branch: "main".into(),
+        }],
+    }
+    .save(&world.boss_profile.repos_path())
+    .unwrap();
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let options = format!("reviewers={REVIEWER},lead@example.com! labels=ci");
+    let (states, _) = world.run(&boss, &options).await;
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}", states["ship"]);
+    };
+    assert!(
+        output.contains(&format!(
+            " Asked to review: {REVIEWER}, lead@example.com (required). Labeled: ci, windows."
+        )),
+        "{output}"
+    );
+    let pr = &world.state()["prs"][0];
+    let reviewers: Vec<(&str, bool)> = pr["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["uniqueName"].as_str().unwrap(),
+                r["isRequired"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(reviewers, [(REVIEWER, false), ("lead@example.com", true)]);
+    let tags: Vec<&str> = pr["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["ci", "windows"]);
+    let commands = world.commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| *c == "repos pr reviewer add")
+            .count(),
+        2,
+        "{commands:?}"
+    );
     boss.shutdown().await;
     worker.shutdown().await;
 }

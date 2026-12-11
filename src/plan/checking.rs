@@ -1006,6 +1006,9 @@ pub fn preflight(
         if let Some(why) = labels_warning(&step.labels, &able) {
             report(Some(step), false, why);
         }
+        if let Some(why) = super::pull_requests::azure_reviewers_warning(step, &able) {
+            report(Some(step), false, why);
+        }
         // A squad can run the step if any eligible member allows the settings together.
         let model_peers = if able.is_empty() { &candidates } else { &able };
         if !step.runs_model() || model_peers.iter().any(|p| admits_step(p, step)) {

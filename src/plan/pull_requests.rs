@@ -439,8 +439,9 @@ pub(crate) fn pr_ask(
     })
 }
 
-/// The GitHub accounts a pull request asks to review (see [`Step::reviewers`]): those
-/// `names` says, else those of the people whose sign-offs it carries (`signoffs`), as this
+/// The reviewers a pull request asks (see [`Step::reviewers`]): GitHub accounts and Azure
+/// DevOps users (see [`crate::pulls::azure_reviewer`]) `names` says, else the GitHub accounts
+/// of the people whose sign-offs it carries (`signoffs`), as this
 /// agent (`own`) knows them and its peers proved them (see [`Recipients::peer_login`]). A
 /// name without a known account is left out; the plan check warned about it.
 pub(super) fn reviewers_for(
@@ -465,7 +466,9 @@ pub(super) fn reviewers_for(
                 } else if let Some(peer) = recipients.trust.get_by_name(name) {
                     recipients.peer_login(&peer.id)
                 } else {
-                    Some(name.clone()).filter(|n| crate::github::login_ok(n))
+                    Some(name.clone()).filter(|n| {
+                        crate::github::login_ok(n) || crate::pulls::azure_reviewer(n).is_some()
+                    })
                 }
             })
             .collect(),
@@ -482,9 +485,7 @@ pub(super) fn reviewers_for(
     };
     let mut logins: Vec<String> = Vec::new();
     for login in found.into_iter().flatten() {
-        if !logins.iter().any(|l| l.eq_ignore_ascii_case(&login)) {
-            logins.push(login);
-        }
+        crate::pulls::add_reviewer(&mut logins, &login);
     }
     logins.truncate(MAX_REVIEWERS);
     logins
@@ -520,6 +521,10 @@ pub(super) fn reviewer_problems(
             for name in names {
                 if name.starts_with('#') {
                     // A squad: its members that review pull requests are asked (#1127).
+                    continue;
+                }
+                if crate::pulls::azure_reviewer(name).is_some() {
+                    // An Azure DevOps user: see [`azure_reviewers_warning`].
                     continue;
                 }
                 if name == "me" {
@@ -573,6 +578,38 @@ pub(super) fn reviewer_problems(
         }
     }
     problems
+}
+
+/// What the plan check says when pull request step `step` names Azure DevOps users in
+/// `reviewers=` and its folder's repository, as the peers that can open its pull request
+/// (`able`) share it, is on GitHub: they aren't asked to review it there.
+pub(super) fn azure_reviewers_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
+    let users: Vec<&str> = step
+        .reviewers
+        .iter()
+        .flatten()
+        .filter_map(|name| crate::pulls::azure_reviewer(name).map(|(user, _)| user))
+        .collect();
+    let folder = step.share.as_deref()?;
+    let hosts: Vec<&str> = able
+        .iter()
+        .filter_map(|peer| {
+            let share = peer.shares.iter().find(|share| share.name == folder)?;
+            share.repo_parts().map(|(host, _)| host)
+        })
+        .collect();
+    let on_azure = |host: &&str| {
+        crate::repo_account::RepoHost::of_host(host) == crate::repo_account::RepoHost::AzureRepos
+    };
+    if users.is_empty() || hosts.is_empty() || hosts.iter().any(on_azure) {
+        return None;
+    }
+    Some(format!(
+        "reviewers= names the Azure DevOps user{} {}, but {folder}'s repository is on GitHub: \
+         only GitHub logins are asked to review its pull requests",
+        if users.len() == 1 { "" } else { "s" },
+        users.join(", "),
+    ))
 }
 
 #[cfg(test)]
@@ -808,7 +845,7 @@ mod tests {
             ),
             (
                 "a @bob:app do\np after a pr @bob:app reviewers=a/b Go",
-                "needs GitHub logins, peer names, me or none, got \"a/b\"",
+                "needs GitHub logins, Azure DevOps users by email, peer names, me or none, got \"a/b\"",
             ),
             (
                 "a @bob:app do\np after a pr @bob:app reviewers=, Go",
@@ -920,6 +957,76 @@ mod tests {
             found[2].1,
             "reviewers= names \"x.y\", who isn't on the allowlist and can't be a GitHub login"
         );
+    }
+
+    /// Issue #1894: a pull request step's `reviewers=` names Azure DevOps users by email, an
+    /// optional reviewer, or a required one with a `!` after the email, beside GitHub logins
+    /// and peers; each once, required if named so once. `!` makes no one else required. The
+    /// plan check warns when the step's folder's repository is on GitHub, where they aren't
+    /// asked, and says nothing of them on Azure Repos.
+    #[test]
+    fn a_pull_request_steps_reviewers_take_azure_devops_users_optional_or_required_by_a_bang() {
+        let pr = |options: &str| {
+            Plan::parse(&format!(
+                "a @bob:app do\np after a pr @bob:app {options} Go"
+            ))
+        };
+        let named = pr("reviewers=ada@example.com,octocat,bo@example.com reviewer=BO@example.com!")
+            .unwrap();
+        assert_eq!(
+            named.steps[1].reviewers.as_deref().unwrap(),
+            ["ada@example.com", "octocat", "BO@example.com!"]
+        );
+        for (options, why) in [
+            (
+                "reviewers=octocat!",
+                "reviewers= makes only Azure DevOps users required, by email with a '!' after it",
+            ),
+            (
+                "reviewers=ada@example",
+                "needs GitHub logins, Azure DevOps users by email, peer names, me or none, got \"ada@example\"",
+            ),
+            ("reviewers=ada@example.com!!", "got \"ada@example.com!!\""),
+        ] {
+            let error = format!("{:#}", pr(options).unwrap_err());
+            assert!(error.contains(why), "{options}: {error}");
+        }
+        assert_eq!(
+            parse_reviewers("@ada@example.com, bo@example.com!").unwrap(),
+            ["ada@example.com", "bo@example.com!"]
+        );
+
+        let own = iroh::SecretKey::generate().public();
+        let mut recipients = Recipients::new(TrustStore::default(), Vec::new());
+        recipients.github = Some("me-gh".into());
+        assert_eq!(
+            reviewers_for(named.steps[1].reviewers.as_deref(), &[], &own, &recipients),
+            ["ada@example.com", "octocat", "BO@example.com!"]
+        );
+        let step = named.steps[1].clone();
+        assert!(reviewer_problems(&named, &step, &recipients).is_empty());
+
+        // Where its folder is a repository on GitHub, the check warns; on Azure Repos, or where
+        // its peers don't say, it doesn't.
+        let shared = |repo: Option<&str>| {
+            let mut peer = any_peer("bob", vec![Provider::Copilot], &["app"]);
+            peer.shares[0].repo = repo.map(Into::into);
+            peer
+        };
+        let github = shared(Some("github.com/acme/app"));
+        assert_eq!(
+            azure_reviewers_warning(&step, &[&github]).as_deref(),
+            Some(
+                "reviewers= names the Azure DevOps users ada@example.com, BO@example.com, but \
+                 app's repository is on GitHub: only GitHub logins are asked to review its pull \
+                 requests"
+            )
+        );
+        let azure = shared(Some("dev.azure.com/acme/app/app"));
+        assert_eq!(azure_reviewers_warning(&step, &[&azure]), None);
+        assert_eq!(azure_reviewers_warning(&step, &[&shared(None)]), None);
+        let logins = pr("reviewers=octocat").unwrap().steps.remove(1);
+        assert_eq!(azure_reviewers_warning(&logins, &[&github]), None);
     }
 
     #[test]
