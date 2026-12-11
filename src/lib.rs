@@ -37,6 +37,7 @@ pub mod docx;
 pub mod e2e;
 pub mod evidence;
 pub mod factory;
+pub mod fix_main;
 pub mod gh_auth;
 pub mod github;
 pub mod github_policy;

@@ -1668,6 +1668,12 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .incident-log .incident.opened strong, .incident-log .incident.escalated strong { color: var(--danger); }
 .unusual-delegation { margin: 6px 0 8px; padding: 6px 10px; border-left: 3px solid var(--warn); border-radius: 4px; background: var(--warn-soft); font-size: 12.5px; }
 .unusual-delegation ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+/* Fix main first (#1879): each repository whose main is failing, and each flaky issue. */
+.fix-main-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.fix-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 6px 10px; border-left: 3px solid var(--danger); border-radius: 4px; background: var(--danger-soft); font-size: 12.5px; overflow-wrap: anywhere; }
+.fix-main.flaky { border-left-color: var(--warn); background: var(--warn-soft); }
+.fix-main .name { font-weight: 600; }
+.fix-main .issue-link { margin-left: auto; }
 .count.alert { background: var(--danger-soft); color: var(--danger); }
 .playbook-vars select { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 .plan-problems { margin: 8px 0 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); font-size: 12.5px; max-height: 180px; overflow: auto; }
@@ -2967,6 +2973,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold p { margin: 0; }
 .merge-hold .btn { margin-left: auto; }
 .merge-held .btn { margin-left: 8px; }
+/* A pull request held while main is failing (#1879): Merge anyway… on its held line. */
+.merge-queue .btn, .merge-queue .merge-anyway-done { margin-left: 8px; }
 @media (forced-colors: active) {
   .merge-switch::before { forced-color-adjust: none; background: Canvas radial-gradient(circle at 10px 50%, CanvasText 6px, transparent 7px); border-color: CanvasText; }
   .merge-switch[aria-checked="true"]::before { background: Highlight radial-gradient(circle at 23px 50%, HighlightText 6px, transparent 7px); border-color: Highlight; }

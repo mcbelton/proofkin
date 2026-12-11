@@ -1648,6 +1648,12 @@ pub struct Progress {
     /// `usual`, to keep [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue_since_ms: Option<Box<u64>>,
+    /// For a ready pull request the boss holds while its repository's main is failing (#1879):
+    /// the open `P0` issue that says so, which `merge_queue` names ("held: main is failing
+    /// (#7)"). Its owner may release it with Merge anyway. Set by the boss. Boxed, as `usual`,
+    /// to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_failing: Option<Box<u64>>,
     /// For checks run on demand: the check's output since the last progress message,
     /// redacted. Sent once, never kept for a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]

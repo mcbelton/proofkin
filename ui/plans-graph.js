@@ -128,6 +128,9 @@ const plansGraph = (() => {
     const saved = runId ? runs.find((r) => r.id === runId)?.title : null;
     const own = steps.find((t) => t.shape?.named_issue && t.issue)?.issue ?? null;
     const record = steps.find((t) => t.plan_issue)?.plan_issue ?? null;
+    // The P0 issue the boss drafted it from (#1879, Fix main first), when no step names its own.
+    const p0 = run("p0_issue");
+    const fixes = p0 ? { number: p0.issue, url: p0.url } : null;
     const works = [];
     for (const issue of steps.flatMap((t) => [t.issue, t.plan_issue])) {
       // A wait names a GitHub issue: a run's work item in Azure Boards (#1891) is none.
@@ -141,7 +144,7 @@ const plansGraph = (() => {
       key: `plan:${p.id}`,
       id: p.id,
       title: run("title") || saved || (lead ? `Team run for ${lead}'s team step` : firstLine(steps)),
-      issue: own ?? record,
+      issue: own ?? fixes ?? record,
       state: !live ? "ended" : pause ? "paused" : started ? "running" : "waiting",
       live,
       paused: pause,

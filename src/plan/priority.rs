@@ -101,6 +101,60 @@ impl Priority {
     pub fn is_normal(&self) -> bool {
         *self == Priority::Normal
     }
+
+    /// The priority a repository's priority label gives a plan for its issue (#1879): `P0`
+    /// urgent, `P1` high, `P2` normal, `P3` and `P4` low, in any case. None for another label.
+    pub fn of_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_uppercase().as_str() {
+            "P0" => Some(Priority::Urgent),
+            "P1" => Some(Priority::High),
+            "P2" => Some(Priority::Normal),
+            "P3" | "P4" => Some(Priority::Low),
+            _ => None,
+        }
+    }
+
+    /// The priority label of `labels` (see [`Priority::of_label`]) and the priority it gives:
+    /// the most urgent, when an issue has several. None when it has none.
+    pub fn of_labels<S: AsRef<str>>(labels: &[S]) -> Option<(&str, Self)> {
+        labels
+            .iter()
+            .filter_map(|label| {
+                let label = label.as_ref().trim();
+                Some((label, Self::of_label(label)?))
+            })
+            .max_by_key(|(_, priority)| *priority)
+    }
+}
+
+/// Plan `text` with priority `priority`: its `priority:` line set to it, or one written after
+/// its first comment lines (a draft's header) when it has none.
+pub fn with_priority(text: &str, priority: Priority) -> String {
+    let line = format!("priority: {priority}");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    if lines.iter().any(|l| l.starts_with("priority:")) {
+        out.extend(lines.iter().map(|l| {
+            if l.starts_with("priority:") {
+                line.clone()
+            } else {
+                (*l).to_owned()
+            }
+        }));
+    } else {
+        let at = lines
+            .iter()
+            .take_while(|l| l.trim_start().starts_with("//"))
+            .count();
+        out.extend(lines[..at].iter().map(|l| (*l).to_owned()));
+        out.push(line);
+        out.extend(lines[at..].iter().map(|l| (*l).to_owned()));
+    }
+    let mut written = out.join("\n");
+    if text.ends_with('\n') {
+        written.push('\n');
+    }
+    written
 }
 
 impl std::fmt::Display for Priority {
@@ -1151,6 +1205,41 @@ mod tests {
             Turn::Wait(place) => place.place,
             Turn::Go => 0,
         }
+    }
+
+    /// Issue #1879: the repository's priority labels give a plan's priority, the most urgent
+    /// of an issue's; a plan's `priority:` line is set to it, replaced or written after the
+    /// draft's header, and the plan still parses with it.
+    #[test]
+    fn priority_labels_set_a_plans_priority_line() {
+        for (labels, want) in [
+            (vec!["P0"], Some(("P0", Priority::Urgent))),
+            (vec!["bug", "p1"], Some(("p1", Priority::High))),
+            (vec!["P2"], Some(("P2", Priority::Normal))),
+            (vec!["P3", "Sev1"], Some(("P3", Priority::Low))),
+            (vec!["P4"], Some(("P4", Priority::Low))),
+            (vec!["P3", "P1"], Some(("P1", Priority::High))),
+            (vec!["P5", "Sev2", "bug"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(Priority::of_labels(&labels), want, "{labels:?}");
+        }
+        let drafted = "// Drafted by copilot: issue acme/app#7\nkind: bug\nfix #devs fix it\n";
+        let high = with_priority(drafted, Priority::High);
+        assert_eq!(
+            high,
+            "// Drafted by copilot: issue acme/app#7\npriority: high\nkind: bug\nfix #devs fix it\n"
+        );
+        assert_eq!(
+            with_priority(&high, Priority::Urgent),
+            high.replace("priority: high", "priority: urgent")
+        );
+        let plan = Plan::parse(&with_priority(&high, Priority::Low)).unwrap();
+        assert_eq!(plan.priority, Some(Priority::Low));
+        assert_eq!(
+            with_priority("fix #devs fix it", Priority::High),
+            "priority: high\nfix #devs fix it"
+        );
     }
 
     #[test]

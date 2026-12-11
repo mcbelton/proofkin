@@ -1892,6 +1892,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans model-refusal <minutes> --profile P` | For how long placement skips a peer for a model its provider refused when a step's session started there (30 minutes by default; [more](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)) |
+| `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default); use `on` to turn it back on |
 | `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
@@ -2789,7 +2790,10 @@ becomes.
 
 - **The drafter** writes `priority:` only when your goal or the issue says how much the work
   matters, and otherwise leaves the plan normal (see [what the model
-  gets](#drafting-a-plan-with-a-model)).
+  gets](#drafting-a-plan-with-a-model)). A plan drafted for an issue with a priority label
+  takes its priority from it: `P0` urgent, `P1` high, `P2` normal, `P3` and `P4` low; when
+  that label changes while the plan waits or runs, so does the plan's priority, and the feed
+  says so ([Fix main first](docs/fix-main-first.md#priority-from-labels)).
 - **Priority on a plan's card.** In **Tasks** and in the [Plans view](#the-plans-view), a
   plan's card says its priority while the plan runs or waits: *Urgent priority* and *High
   priority* on a badge, *Normal priority* and *Low priority* in plain words. **Priority**
@@ -3163,6 +3167,10 @@ Automatic resumes are on by default. Change this in the **Plans** card or with
 `resume: off` to its text. Manual resumes are still available. How to tell that a resume
 happened, or is still to come: [Did it resume?](docs/troubleshooting.md#did-it-resume)
 
+**Fix main first** (#1879, on by default): the boss takes the open issues labeled `P0` of
+the repositories it links as urgent work, triages them, starts the plan that fixes main and
+holds other merges until it passes; see [Fix main first](#fix-main-first) below.
+
 The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
 This is off by default. With **Delegated knowledge approvals** on (**Settings › This agent**,
@@ -3351,6 +3359,96 @@ to install exactly the boss's version and restart. A newer boss release replaces
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
 fallback steps until it upgrades, though it still takes the pull request and its rounds for
 a branch it holds (see `proofkin plans upgrade-drain`).
+
+#### Fix main first
+
+When main breaks, a repository's workflows can open an issue labeled `P0`, as Proofkin's own
+do (*CI is failing on main*, *Windows CI is failing on main*, *UX check is failing on main*,
+#1877), and close it once main passes. With **Fix main first** (#1879), the boss takes these
+issues as urgent work, ahead of feature work: it tells a flaky test from a real break, starts
+the plan that fixes it, and holds other merges until main passes. The details:
+[Fix main first](docs/fix-main-first.md).
+
+- **What it watches.** The open issues labeled `P0` of each repository the boss links
+  (`proofkin repo list`), read with the profile's GitHub account: a minute after the boss
+  starts, then every 5 minutes (every minute while it waits for a re-run's result). It takes
+  each issue once, across restarts too, comments on it that it took it and what it will do,
+  and says so in the feed and the audit log. It takes a `P0` issue a person opened only when
+  its author can push to the repository.
+- **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
+  links a run of the repository that failed on main, the boss first looks for a newer run of
+  that workflow on main that passed. Without one, it re-runs the run's failed jobs once
+  (`gh run rerun RUN --failed`) and waits for the result.
+  - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
+    `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
+    deterministic. The plan fixes why each test fails without a change (a race, a hang, an
+    order between tests); it never raises a timeout or adds a retry.
+  - **Real** (the re-run failed again): it comments so, and drafts and starts a plan at
+    priority **urgent**. The plan's first step finds the merge that broke main by testing the
+    merges since main last passed, and ends with `Broke main: #N`; then the plan fixes the
+    break forward, in a pull request that closes the issue.
+  - **A person's `P0` issue that links no failed run on main** skips the triage: its plan is
+    urgent, and it holds no merge, since `P0` also means a release or the boss is blocked.
+
+  One break gets one plan. Another workflow's real `P0` issue in the same repository is noted
+  on the issue the running plan works on, and gets a plan of its own only if it is still open
+  once that plan has ended. When a draft or a start fails, the feed says why, and the boss
+  tries again 30 minutes later.
+- **The revert asks you first.** If no fix has merged within 2 hours of the boss finding main
+  really broken, it proposes reverting the pull request that broke main (the one the plan's
+  first step named, or else the only one merged since main last passed). It comments the
+  proposal on the issue, says it in the feed and the audit log, and sends you an approval
+  request (**Approvals**). Approved, it starts an urgent plan that reverts that pull request;
+  rejected, it leaves main to the fix and doesn't ask again for that issue. The boss never
+  reverts on its own, even with Fix main first on. Change the limit with
+  `proofkin plans fix-main-first on --revert-after 60 --profile boss` (minutes).
+- **The hold.** While a real break's issue is open, the boss merges no other pull request of
+  that repository. A held pull request's card says *held: main is failing (#7)*; with the
+  strict merge queue it keeps its place, and the pull requests after it that may merge take
+  their turns before it.
+  - **What still merges**: the pull request whose `Closes` names the issue (its step has
+    `issue=owner/repo#7`), since it fixes main; and one its plan's owner releases with **Merge
+    anyway…** on its card, which asks first (`POST /api/pr/merge-anyway` with
+    `{"pr": "12"}`). The feed and the audit log record a release, and only that pull request
+    goes on; a new break holds it again.
+  - **When the issue closes** (the fix's pull request closes it, or the workflow does when
+    main passes), the boss sees it within 5 minutes, and the held pull requests go on in their
+    order.
+  - **A flaky issue holds nothing**: the triage removed its `P0`. Nor does a person's urgent
+    issue, which links no failed run on main.
+- **Where you see it.** The Health card has a line for each repository whose main is
+  failing, *main is failing (#7): plan 41, 2 pull requests held*, and one for each flaky issue
+  whose plan hasn't ended, *flaky: #8*, each linking its issue. A plan drafted from a `P0`
+  issue links it first on its card, as *P0 issue #7*.
+- **The setting.** On by default. Turn it off or on in **Settings › GitHub and the tracker ›
+  Fix main first**, with `proofkin plans fix-main-first off|on --profile boss`, or with
+  `PUT /api/plans/fix-main-first` (`{"enabled": false}`). When it is off, nothing happens: the
+  boss takes no issue, re-runs nothing, drafts no plan, holds no merge and proposes no revert.
+
+**Priority labels.** A repository's priority labels set how soon a plan for one of its issues
+runs, in the priorities of [plan priority](#plan-priority). They need no setting.
+
+| Label | Priority |
+| --- | --- |
+| `P0` | urgent |
+| `P1` | high |
+| `P2` | normal |
+| `P3`, `P4` | low |
+
+- **Drafting.** A plan drafted for an issue, by the boss, a lead or **Plan › Draft** with its
+  issue, takes its priority from the issue's priority label (the most urgent, if it has
+  several). Without one, it keeps the priority the drafter gives it, as [plan
+  priority](#plan-priority) (#1839) says: normal, unless the goal or the issue says how much
+  the work matters.
+- **Severity.** The issue's severity label (`Sev1`, the most severe, to `Sev4`) goes to the
+  drafter as context, with the issue's text and labels. It doesn't set the priority.
+- **Relabeling.** Each time it looks for `P0` issues, the boss also reads the priority labels
+  of the issues whose plans wait or run (the issue a plan tracks with `track:`, else the first
+  its steps name with `issue=`). When one changes, the boss sets that plan's priority to the
+  new label's, the audit log keeps it, and the feed says so: *Plan 9's priority is now low
+  (was high): issue acme/app#21 is labeled P3 now*. Removing a priority label leaves the
+  plan's priority as it is, and a flaky issue's plan stays high, though the boss removed its
+  `P0`.
 
 #### Keeping the machine awake
 
@@ -3582,7 +3680,9 @@ them.
   `urgent` when it says the work is urgent or a hotfix ("urgent", "hotfix", "asap",
   "production is down"), `high` when the work goes before other work, and `low` when it can
   wait. Without one, the plan is normal, and you can change its priority while it runs
-  ([plan priority](#plan-priority)).
+  ([plan priority](#plan-priority)). For an issue with a priority label (`P0` to `P4`), the
+  label sets it instead, and the model reads the issue's labels, its severity label (`Sev1`
+  to `Sev4`) as context ([Fix main first](docs/fix-main-first.md#priority-from-labels)).
 - What this agent may use, as the plan check sees it:
   - connected peers and digital workers, with their roles and providers;
   - the folders each shares with you, with its access and checks, and whether it takes

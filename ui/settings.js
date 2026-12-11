@@ -198,6 +198,12 @@ const SETTINGS = [
     value: ({ cancelCi }) => (cancelCi === undefined ? null : cancelCi ? "On" : "Off"),
   },
   {
+    id: "fix-main-first", section: "github", name: "Fix main first",
+    what: "The boss takes the P0 issues of its linked repositories as urgent work, holds other merges while main is really failing, and asks you before a revert. On by default.",
+    words: "p0 main failing broken ci flaky triage urgent hold merge anyway revert issue 1879",
+    value: ({ fixMainFirst }) => settingsOnOff(fixMainFirst),
+  },
+  {
     id: "workiq", section: "workiq", name: "Work IQ",
     what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
     words: "microsoft 365 m365 budget notices mail teams sign-off changes",
@@ -348,6 +354,7 @@ function settingsSnapshot() {
     mergeQueue: read(() => mergeQueueMode),
     mergeFreeze: read(() => state.mergeFreeze),
     cancelCi: read(() => cancelCiEnabled),
+    fixMainFirst: read(() => fixMainFirstSetting.enabled()),
     checks: read(() => checksMode),
     github: read(() => github),
     tracker: read(() => tracker),

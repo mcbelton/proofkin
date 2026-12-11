@@ -446,6 +446,10 @@ impl PlanMergeQueue {
 /// one batch when the profile doesn't say (#1174).
 pub const DEFAULT_MERGE_BATCH: u32 = 4;
 
+/// How long after main really broke, with no fix merged, the boss proposes a revert when the
+/// profile doesn't say (#1879): 2 hours.
+pub const DEFAULT_FIX_MAIN_REVERT_MINS: u32 = 120;
+
 /// Where a plan step runs the checks its folder's pull request CI also runs (the folder's
 /// `ci_checks`), when the step's work goes to a pull request step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -561,6 +565,18 @@ pub struct ProfileConfig {
     /// Don't automatically resume plans that stop for a machine reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_resume_off: bool,
+    /// Turn Fix main first off (#1879, `proofkin plans fix-main-first off`): on by default, the
+    /// boss takes the open `P0` issues of its linked repositories as urgent work, tells a flaky
+    /// test from a real break and drafts and starts the plan that fixes it (see
+    /// [`crate::fix_main`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_main_first_off: bool,
+    /// How long after the boss found main really broken it proposes reverting the pull request
+    /// that broke it, when no fix merged meanwhile (#1879, `proofkin plans fix-main-first on
+    /// --revert-after MINUTES`): [`DEFAULT_FIX_MAIN_REVERT_MINS`] when none. The revert always
+    /// asks the owner first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_main_revert_after_mins: Option<u32>,
     #[serde(default, skip_serializing_if = "KeepAwake::is_plugged_in")]
     pub keep_awake: KeepAwake,
     /// Let the boss's model answer local plan sign-offs for the owner.
@@ -790,6 +806,16 @@ impl ProfileConfig {
         self.plan_merge_queue_batch
             .unwrap_or(DEFAULT_MERGE_BATCH)
             .max(1)
+    }
+
+    /// How long after main really broke, with no fix merged, the boss proposes a revert (see
+    /// [`ProfileConfig::fix_main_revert_after_mins`]).
+    pub fn fix_main_revert_after(&self) -> std::time::Duration {
+        let mins = self
+            .fix_main_revert_after_mins
+            .unwrap_or(DEFAULT_FIX_MAIN_REVERT_MINS)
+            .max(1);
+        std::time::Duration::from_secs(u64::from(mins) * 60)
     }
 
     /// The limits the agent works by: its owner's, with a controlling boss's changes.
@@ -1149,6 +1175,27 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.auto_resume_off = !enabled;
+        profile.write_config()
+    }
+
+    /// Turns Fix main first on or off (see [`ProfileConfig::fix_main_first_off`]).
+    pub fn set_fix_main_first(&self, on: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.fix_main_first_off = !on;
+        profile.write_config()
+    }
+
+    /// Sets how long after main really broke, with no fix merged, the boss proposes a revert
+    /// (see [`ProfileConfig::fix_main_revert_after_mins`]); at least a minute.
+    pub fn set_fix_main_revert_after(&self, mins: u32) -> Result<()> {
+        if mins == 0 {
+            bail!("the revert limit is at least 1 minute");
+        }
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.fix_main_revert_after_mins =
+            (mins != DEFAULT_FIX_MAIN_REVERT_MINS).then_some(mins);
         profile.write_config()
     }
 

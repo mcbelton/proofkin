@@ -13,7 +13,10 @@
 //! [`crate::knowledge::decisions`]; none for a plan that goes back to a model on a peer, see
 //! [`Request::for_peer`]) and earlier runs' planning lessons come as external content. No step
 //! gets an attachment but through the knowledge topic the drafter offers to save it as (see
-//! [`Offer`]). A draft runs, grants, sends and changes nothing.
+//! [`Offer`]). A draft runs, grants, sends and changes nothing. A plan drafted for an issue
+//! takes its `priority:` from the issue's priority label (`P0` urgent, `P1` high, `P2` normal,
+//! `P3` and `P4` low, #1879), and the drafter reads its severity label (`Sev1` to `Sev4`) as
+//! context.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -777,6 +780,60 @@ const PRIORITY: &str = "## How much it matters\n\n\
     when it says the work can wait. Otherwise leave it out: the plan is normal, and its owner \
     can change its priority while it runs.";
 
+/// An issue's text with its labels' names, as the drafter reads it.
+fn with_labels(text: &str, labels: &[String]) -> String {
+    if labels.is_empty() {
+        return text.to_owned();
+    }
+    format!("{text}\n\nLabels: {}", labels.join(", "))
+}
+
+/// The severity label of `labels` (`Sev1`, the most severe, to `Sev4`), as `SevN`.
+pub fn severity(labels: &[String]) -> Option<String> {
+    labels.iter().find_map(|label| {
+        let label = label.trim();
+        let digit = label
+            .get(..3)
+            .filter(|sev| sev.eq_ignore_ascii_case("sev"))
+            .and(label.get(3..))?;
+        matches!(digit, "1" | "2" | "3" | "4").then(|| format!("Sev{digit}"))
+    })
+}
+
+/// What the drafter is told of an issue's priority and severity labels (#1879): the priority
+/// its priority label gives the plan, which Proofkin writes, and its severity, as context.
+fn labels_said(labels: &[String]) -> String {
+    let mut text = String::new();
+    if let Some((label, priority)) = crate::plan::Priority::of_labels(labels) {
+        let label = label.to_ascii_uppercase();
+        text += &format!(
+            "The issue is labeled {label}, so the plan's priority is {priority}: Proofkin writes \
+             its `priority: {priority}` line. Leave out a `priority:` line of your own.\n\n"
+        );
+    }
+    if let Some(severity) = severity(labels) {
+        text += &format!(
+            "The issue's severity label is {severity} (Sev1 is the most severe, Sev4 the \
+             least): weigh it, as context, in what the plan's description says of the impact \
+             and in how carefully its steps check the work. It doesn't set the priority.\n\n"
+        );
+    }
+    text
+}
+
+/// Plan `plan`, drafted for `request`, with the priority its issue's priority label gives
+/// (#1879); as the model wrote it when the issue has none, or the request no issue.
+fn with_label_priority(plan: String, request: &Request) -> String {
+    let labeled = request
+        .issue
+        .as_ref()
+        .and_then(|(_, issue)| crate::plan::Priority::of_labels(&issue.labels));
+    match labeled {
+        Some((_, priority)) => crate::plan::with_priority(&plan, priority),
+        None => plan,
+    }
+}
+
 /// What the prompt asks of a step's text about files (#1171): what the step changes, apart
 /// from what it reads, as the overlap warnings count only the files a step changes.
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
@@ -855,8 +912,9 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         text += &deps_hint("issue");
         text += &format!(
             "The issue's text, as GitHub has it:\n\n{}\n\n",
-            wrap(&source, &issue.text)
+            wrap(&source, &with_labels(&issue.text, &issue.labels))
         );
+        text += &labels_said(&issue.labels);
         if !request.tree.is_empty() {
             text += &format!(
                 "Its sub-issues, three levels down, and what each issue needs (GitHub's \
@@ -1249,6 +1307,7 @@ pub(crate) async fn write(
         "{}\n{plan}\n",
         header(provider, tried.model.as_deref(), request)
     );
+    let plan = with_label_priority(plan, request);
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
     let warning = match (parsed.as_ref(), &available.profile) {
         (Ok(plan), Some(profile))
@@ -1767,6 +1826,7 @@ mod tests {
         let request = ask.request(Some(IssueForDraft {
             text: "acme/other#7 Fix the parser".into(),
             parent: None,
+            labels: Vec::new(),
         }));
         let prompt = prompt(&request, &f.available);
         for said in [
@@ -1833,6 +1893,7 @@ mod tests {
                 IssueForDraft {
                     text: "acme/app#12 Ship the tracker".into(),
                     parent: None,
+                    labels: Vec::new(),
                 },
             )),
             ..Request::default()
@@ -1867,6 +1928,7 @@ mod tests {
         let issue = || IssueForDraft {
             text: "Ship the tracker".into(),
             parent: None,
+            labels: Vec::new(),
         };
         let tree = "- #12 Ship the tracker (open)\n  - #13 Parse (open), needs #14 (open)\n\n\
                     Plan it would make 2 steps: 2 waves: #14 → #13.";
@@ -1935,6 +1997,7 @@ mod tests {
                 IssueForDraft {
                     text: "Add a Rust crate to Cargo.toml".into(),
                     parent: None,
+                    labels: Vec::new(),
                 },
             )),
             ..Request::default()
@@ -2106,6 +2169,7 @@ mod tests {
         let issue = IssueForDraft {
             text: "Empty lines in a step's text go missing".into(),
             parent: None,
+            labels: Vec::new(),
         };
         let request = Request {
             issue: Some((NamedIssue::Local(12), issue)),
@@ -2151,6 +2215,87 @@ mod tests {
             assert!(asked.contains(said), "{said:?} in {asked}");
         }
         assert!(!asked.contains("## What the plan should do"), "{asked}");
+    }
+
+    /// Issue #1879: a plan drafted for an issue labeled `P1` is high, whatever priority the
+    /// model wrote, and the drafter reads the issue's labels with its text and its severity
+    /// label `Sev2` as context; one labeled `P0` is urgent.
+    #[tokio::test]
+    async fn a_plan_drafted_for_an_issue_takes_the_priority_of_its_label_and_reads_its_severity() {
+        let f = fixture();
+        for (labels, want) in [
+            (vec!["bug", "P1", "sev2"], crate::plan::Priority::High),
+            (vec!["P0"], crate::plan::Priority::Urgent),
+        ] {
+            let written = "priority: low\nfix @alice:app issue=#12 Fix the parser";
+            let model = Scripted::new(&[fenced(written)]);
+            let issue = IssueForDraft {
+                text: "acme/app#12 Parsing drops empty lines".into(),
+                parent: None,
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+            };
+            let request = Request {
+                issue: Some((NamedIssue::Local(12), issue)),
+                ..Request::default()
+            };
+            let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+            let plan = Plan::parse(&drafted.plan).unwrap();
+            assert_eq!(plan.priority, Some(want), "{labels:?}: {}", drafted.plan);
+            assert_eq!(drafted.plan.matches("priority:").count(), 1);
+            let asked = &model.asked()[0].0.prompt;
+            assert!(
+                asked.contains(&format!("Labels: {}", labels.join(", "))),
+                "{asked}"
+            );
+            assert!(
+                asked.contains(&format!(
+                    "so the plan's priority is {want}: Proofkin writes its `priority: {want}` line"
+                )),
+                "{asked}"
+            );
+            let severity = "The issue's severity label is Sev2 (Sev1 is the most severe";
+            assert_eq!(
+                asked.contains(severity),
+                labels.contains(&"sev2"),
+                "{asked}"
+            );
+        }
+    }
+
+    /// Issue #1879: a plan drafted for an issue with no priority label keeps the priority the
+    /// draft gives it (#1839): the model's `priority:` line, or none, so normal.
+    #[tokio::test]
+    async fn a_plan_drafted_for_an_issue_without_a_priority_label_keeps_its_drafted_priority() {
+        let f = fixture();
+        for (written, want) in [
+            (
+                "priority: low\nfix @alice:app issue=#12 Fix the parser",
+                Some(crate::plan::Priority::Low),
+            ),
+            ("fix @alice:app issue=#12 Fix the parser", None),
+        ] {
+            let model = Scripted::new(&[fenced(written)]);
+            let issue = IssueForDraft {
+                text: "acme/app#12 Parsing drops empty lines".into(),
+                parent: None,
+                labels: vec!["bug".into(), "P5".into()],
+            };
+            let request = Request {
+                issue: Some((NamedIssue::Local(12), issue)),
+                ..Request::default()
+            };
+            let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+                .await
+                .unwrap();
+            let plan = Plan::parse(&drafted.plan).unwrap();
+            assert_eq!(plan.priority, want, "{}", drafted.plan);
+            let asked = &model.asked()[0].0.prompt;
+            assert!(!asked.contains("so the plan's priority is"), "{asked}");
+            assert!(!asked.contains("severity label"), "{asked}");
+        }
     }
 
     /// Project shop links acme/web, acme/api and acme/infra, whose changes land infra first,

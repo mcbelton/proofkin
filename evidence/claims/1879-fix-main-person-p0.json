@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-PERSON-P0",
+      "area": "fix main first",
+      "claim": "Issue #1879: P0 means more than main failing (fix it first: main failing, a release or the boss blocked), so only a break that is shown holds merges. The boss takes a P0 issue a person opened only when its author can push to the repository (write, maintain or admin, as GitHub's collaborator permission says); one from another account isn't taken, look after look, though it names a run that failed on main: no comment, re-run, plan, feed line or audit record, and it holds nothing. A person's P0 issue that names a run of the repository that failed on its default branch is triaged as a workflow's: the run's failed jobs are re-run once and, failing again, it is a real break whose urgent plan finds the merge that broke main, and it holds the repository's other merges but its fix. One that names no failed run on the default branch (none, or one that failed on another branch) skips the triage: no run is re-run, its plan is urgent, and it holds no merge; its plan's card says a person labeled it P0, not that main is failing.",
+      "tests": [
+        "fix_main::a_persons_p0_issue_naming_no_failed_run_on_main_gets_an_urgent_plan_and_holds_no_merge",
+        "fix_main::a_p0_issue_from_an_account_that_cant_push_isnt_taken",
+        "fix_main::a_persons_p0_issue_naming_a_failed_run_on_main_is_triaged_and_holds_while_real",
+        "ui::a_plan_drafted_from_a_p0_issue_links_it_on_its_card"
+      ]
+    }
+  ]
+}

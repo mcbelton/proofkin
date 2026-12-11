@@ -216,6 +216,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::ChatToolAction(_) => Asker::Owner,
         // The owner changed the name their web UI shows a peer by (#1890).
         AuditRecord::PeerName(_) => Asker::Owner,
+        // The boss acted for the owner, whose Fix main first setting is on (#1879).
+        AuditRecord::FixMain(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }
