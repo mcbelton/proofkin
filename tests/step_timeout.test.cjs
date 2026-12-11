@@ -60,7 +60,7 @@ const used = { ran_secs: 960, timeout_secs: 3600, text: "ran 16 min of its 1 h" 
 const running = card({ status: "running", progress: { phase: "running", text: "the model is working", timeout: used } });
 assert.equal(timeoutLine(running).textContent, "Timeout: ran 16 min of its 1 h");
 assert.equal(timeoutLine(running).getAttribute("title"),
-  "Only the time its task runs counts toward its timeout, not the time it waits on its peer or merges its base branch in");
+  "Only the time its task runs counts toward its timeout, not the time it waits on its peer, nor the time it merges its base branch in, up to as long as its timeout");
 // Queued again, it still says what it used; queued before its task ran, the boss says nothing.
 const requeued = { phase: "queued", text: "waiting for a free slot on w1 (next in line)", timeout: used };
 assert.equal(timeoutLine(card({ status: "running", progress: requeued })).textContent, "Timeout: ran 16 min of its 1 h");
@@ -76,6 +76,12 @@ assert.equal(timeoutLine(card({ status: "running", progress: merging })).textCon
   "Timeout: ran 16 min of its 1 h, not counting 5 min merging its base branch; merging its base branch now, which doesn't count");
 assert.equal(timeoutLine(card({ status: "running", progress: { ...merging, merging: false } })).textContent,
   "Timeout: ran 16 min of its 1 h, not counting 5 min merging its base branch");
+// Once it has merged as long as its timeout, the time it merges counts, and it says so.
+const counting = { ran_secs: 3000, timeout_secs: 3600, text: "ran 50 min of its 1 h, not counting 1 h merging its base branch", merging_counts: true };
+assert.equal(timeoutLine(card({ status: "running", progress: { ...merging, timeout: counting } })).textContent,
+  "Timeout: ran 50 min of its 1 h, not counting 1 h merging its base branch; merging its base branch now, which counts: it has merged as long as its timeout");
+assert.equal(timeoutLine(card({ status: "running", progress: { ...merging, merging: false, timeout: counting } })).textContent,
+  "Timeout: ran 50 min of its 1 h, not counting 1 h merging its base branch");
 assert.equal(timeoutLine(card({ status: "running", progress: { ...merging, timeout: undefined } })), null, "no timeout=: nothing to say");
 // Its timeout cancelled it: its error says how long it ran and had waited.
 const cancelled = "cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 44 min";

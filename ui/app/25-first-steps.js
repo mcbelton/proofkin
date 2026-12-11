@@ -659,12 +659,16 @@ function taskNode(t, planGoing = false) {
     node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
       progressTimeNode(t.progress)));
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
-    // that the time it merges its base branch in doesn't count (#1943).
+    // that the time it merges its base branch in doesn't count, until it has merged as long as
+    // its timeout (#1943).
     if (t.progress.timeout?.text) {
+      const merging = !t.progress.merging ? ""
+        : t.progress.timeout.merging_counts ? "; merging its base branch now, which counts: it has merged as long as its timeout"
+        : "; merging its base branch now, which doesn't count";
       node.append(el("p", {
         class: "task-activity step-timeout",
-        title: "Only the time its task runs counts toward its timeout, not the time it waits on its peer or merges its base branch in",
-        text: `Timeout: ${t.progress.timeout.text}${t.progress.merging ? "; merging its base branch now, which doesn't count" : ""}`,
+        title: "Only the time its task runs counts toward its timeout, not the time it waits on its peer, nor the time it merges its base branch in, up to as long as its timeout",
+        text: `Timeout: ${t.progress.timeout.text}${merging}`,
       }));
     }
     // What the model is doing, only while one works: while the step waits, since when.

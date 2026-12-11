@@ -20,7 +20,7 @@
     {
       "id": "STEP-MERGING-UI-1943-1",
       "area": "ui",
-      "claim": "A running step's Timeout line on its card in Tasks says, while its member merges its base branch in, that this time doesn't count toward its timeout (merging its base branch now, which doesn't count), after the boss's words for what it used and the time it merged before (issue #1943); its tooltip says the time it merges doesn't count, nor the time it waits on its peer.",
+      "claim": "A running step's Timeout line on its card in Tasks says, while its member merges its base branch in, that this time doesn't count toward its timeout (merging its base branch now, which doesn't count), after the boss's words for what it used and the time it merged before (issue #1943); its tooltip says the time it merges doesn't count up to as long as its timeout, nor the time it waits on its peer.",
       "tests": [
         "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
       ]

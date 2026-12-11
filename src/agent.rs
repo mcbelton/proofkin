@@ -1432,6 +1432,9 @@ impl Agent {
         if let Some(profile) = config.housekeeping {
             tokio::spawn(inner.clone().watch_housekeeping(profile));
         }
+        // When it is up, and the allowlisted peers that don't connect once it starts (#1943).
+        let started = inner.presence.start();
+        tokio::spawn(inner.clone().watch_presence(started));
         let agent = Self {
             inner: inner.clone(),
         };
@@ -2583,6 +2586,43 @@ impl Inner {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+
+    /// Keeps in its presence book when this agent is up, noting every few minutes that it
+    /// still is, and notes the allowlisted peers that haven't connected a little after it
+    /// started at `started` as away since then (#1943, see [`crate::presence`]).
+    async fn watch_presence(self: Arc<Self>, started: u64) {
+        let mut shutdown = self.shutdown.subscribe();
+        let grace = Duration::from_secs(crate::presence::CONNECT_GRACE);
+        tokio::select! {
+            () = tokio::time::sleep(grace) => {}
+            _ = shutdown.wait_for(|stopped| *stopped) => return,
+        }
+        let allowlisted: Vec<EndpointId> = self
+            .trust
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .map(|peer| peer.id)
+            .collect();
+        {
+            // Held while they are noted, so a peer that connects meanwhile ends its outage.
+            let announced = self.announced.lock().unwrap();
+            let missing: Vec<String> = allowlisted
+                .iter()
+                .filter(|id| !announced.contains(*id))
+                .map(ToString::to_string)
+                .collect();
+            self.presence.missing(&missing, started);
+        }
+        let beat = Duration::from_secs(crate::presence::BEAT);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(beat) => self.presence.beat(),
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }

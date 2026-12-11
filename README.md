@@ -2375,16 +2375,20 @@ report after api,tests @helper Write a one-paragraph status report
   peer can't start (below).
 - **A long step isn't started just before a member's usual absence.** The boss learns when
   each peer is usually away from when it saw it connect and go away (a drop shorter than the
-  disconnect grace doesn't count), and keeps it current as the history grows: from the last
-  14 days, a time when the peer was away on at least 3 days and 70% of the days watched,
-  lasting 30 minutes to 20 hours, is a usual absence (*away 00:20–06:00 daily*). The agent
-  keeps 21 days of it in the profile's `peer-presence.json`. It expects a step to take 30
-  minutes plus the usual time of its checks on that member (the median of its last 5
-  passing runs), at most its `timeout=`. It doesn't start a squad step on a member whose
-  next usual absence starts before the step should end, or has started, if another member
-  can take it now; its card says why (*on w2: w1 skipped: it is usually away 00:20–06:00 (6
-  of the last 7 days), which starts in 50 min, and this step should take about 1 h 10
-  min*). If no other member can, it starts there as before. Only daily absences are
+  disconnect grace doesn't count, and an allowlisted peer that hasn't connected 2 minutes
+  after the boss starts is away from then), counting only the times the boss was up
+  itself, so a restart while a peer sleeps doesn't make that night look present. It keeps
+  it current as the history grows: from the last 14 days, a time when the peer was away on
+  at least 3 days and 70% of the days watched, lasting 30 minutes to 20 hours, is a usual
+  absence (*away 00:20–06:00 daily*). The agent keeps 21 days of it in the profile's
+  `peer-presence.json`, with when it was up and an outage still going on when it stopped.
+  It expects a step to take 30 minutes plus the usual time of its checks on that member
+  (the median of its last 5 passing runs), at most its `timeout=`. It doesn't start a squad
+  step on a member whose next usual absence starts before the step should end, or has
+  started, if another member can run it: the step goes to that member, even one it has to
+  wait for; its card says why (*on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the
+  last 7 days), which starts in 50 min, and this step should take about 1 h 10 min*). If
+  no other member can, it starts there as before. Only daily absences are
   learned, and a step pinned to a peer isn't moved before its peer's absence. The **Peers**
   pane says when each peer is usually away (*usually away 00:20–06:00 daily*, its tooltip
   how often and when next), and so does its allowlist entry in Settings. Once a step's
@@ -2540,14 +2544,16 @@ report after api,tests @helper Write a one-paragraph status report
   peer to upgrade or come back. The clock stops again if the step goes back to waiting
   (moved, or queued again after a refusal), and a step moved while it runs starts its clock
   again on the new member, counting only the time it runs there. Nor does the time its
-  member says it merges its base branch in or resolves the conflicts that brought: its work
-  brought up to date with the repository, or a pull request round merging main
-  ([merge time and timeouts](docs/merge-time.md)). Once its task runs, its
-  card says how much of its timeout it has used (*Timeout: ran 16 min of its 1 h, not
-  counting 25 min merging its base branch*), and while its member merges, that this time
-  doesn't count. If its timeout still cancels it while it merges (a member on an older
-  release doesn't say when it merges), the boss runs it again by itself, once, with twice the
-  timeout it ran with, at most 7 days. Work
+  member says it merges its base branch in or resolves the conflicts that brought, up to as
+  long as its timeout: its work brought up to date with the repository, or a pull request
+  round merging main ([merge time and timeouts](docs/merge-time.md)). Past that, the time it
+  merges counts, so a merge that doesn't end can't hold its slot: a step runs at most twice
+  its timeout. Once its task runs, its card says how much of its timeout it has used
+  (*Timeout: ran 16 min of its 1 h, not counting 25 min merging its base branch*), and while
+  its member merges, whether this time counts. If its timeout still cancels it while it
+  merges (it merged longer than its timeout, or a member on an older release doesn't say
+  when it merges), the boss runs it again by itself, once, with twice the timeout it ran
+  with, at most 7 days. Work
   the boss does itself (a sign-off, a `@workiq` step, a pull request it follows) counts
   from its start. To give a step its timeout cancelled more time, resume it with a new
   timeout ([resuming a run](#run-resume)).
@@ -3145,9 +3151,10 @@ its card saying where and why ([a pinned step follows its squad](#plan-move)). W
 `pin=strict`, or for a pinned step that doesn't move, such as a pull request or team step,
 it fails as before, and the named peer has up to an hour from the stop to reconnect.
 Time a step or a pull request round spends merging main into its work or resolving the
-conflicts that brings counts apart from its `timeout=`, as queue time does. If its timeout
-still cancels it while it merges (a member on an older release doesn't say when it merges),
-the boss runs it again by itself, once, with twice the timeout it ran with, at most 7 days
+conflicts that brings counts apart from its `timeout=`, as queue time does, up to as long as
+its timeout. If its timeout still cancels it while it merges (it merged longer than its
+timeout, or a member on an older release doesn't say when it merges), the boss runs it
+again by itself, once, with twice the timeout it ran with, at most 7 days
 (`timeout=2h` runs again with `timeout=4h`); a pull request step goes on with its pull
 request ([merge time and timeouts](docs/merge-time.md)). A second timeout fails it.
 A resume places steps as a run does: a squad or `#any` step doesn't go to a
@@ -5533,7 +5540,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
-| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, or the time its member merges its base branch in or resolves the conflicts that brings ([merge time and timeouts](docs/merge-time.md)). A timeout while it merges runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, or the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)). A timeout while it merges runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |

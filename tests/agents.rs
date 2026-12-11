@@ -14020,9 +14020,10 @@ async fn a_pinned_step_whose_peer_stays_away_moves_to_its_squad_after_its_grace_
 }
 
 /// Issue #1943: the boss learns when a peer is usually away from when it saw it connect and go
-/// away, as its profile keeps them. w1 was away on each of the last seven days from 20 minutes
-/// after this time of day, for three hours: a squad step, expected to take at least half an
-/// hour, isn't started on w1 (first by name) while w2 is free, and its card says why.
+/// away while it was up, as its profile keeps them. w1 was away on each of the last seven days
+/// from 20 minutes after this time of day, for three hours: a squad step, expected to take at
+/// least half an hour, isn't started on w1 (first by name) while w2 is free, and its card says
+/// why.
 #[tokio::test]
 async fn a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence() {
     use chrono::{Local, TimeDelta, TimeZone};
@@ -14041,18 +14042,22 @@ async fn a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence() {
             Some(serde_json::json!({ "from": from, "to": from + 3 * 3_600 }))
         })
         .collect();
+    let now = proofkin::runs::unix_now();
+    let since = now - 8 * 86_400;
     let mut peers = serde_json::Map::new();
     peers.insert(
         w1.id().to_string(),
         serde_json::json!({
-            "since": proofkin::runs::unix_now() - 8 * 86_400,
+            "since": since,
             "outages": outages,
         }),
     );
     std::fs::create_dir_all(&profile.dir).unwrap();
+    // The boss was up all through those days.
+    let up = serde_json::json!([{ "from": since, "to": now }]);
     std::fs::write(
         profile.peer_presence_path(),
-        serde_json::json!({ "peers": peers }).to_string(),
+        serde_json::json!({ "peers": peers, "up": up }).to_string(),
     )
     .unwrap();
     let (boss, _be) = boss

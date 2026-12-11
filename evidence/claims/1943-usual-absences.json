@@ -3,11 +3,11 @@
     {
       "id": "USUAL-ABSENCES-LEARNED",
       "area": "peers",
-      "claim": "An agent notes when each peer connects and each outage it sees from start to end (past the disconnect grace), keeps them in its profile's peer-presence.json for 21 days without an outage still going on when it stopped, and learns from the last 14 days the times of day each peer is usually away in its time zone: ten-minute slots away on at least 3 days and 70% of the days watched, in runs of 30 minutes to 20 hours, starting and ending when the outages covering them typically did (away 00:20-06:00 daily). The learning follows the history as it grows, and the Peers pane's data gives each allowlisted peer its usual_absences (issue #1943).",
+      "claim": "An agent notes when each peer connects and each outage past the disconnect grace (and, for an allowlisted peer that hasn't connected 2 minutes after the agent starts, from that start), and the times it was up itself, keeps them in its profile's peer-presence.json for 21 days with an outage still going on when it stopped, and learns from the last 14 days the times of day each peer is usually away in its time zone: ten-minute slots it was up for, away on at least 3 days and 70% of the days watched, in runs of 30 minutes to 20 hours, starting and ending when the outages covering them typically did (away 00:20-06:00 daily). The learning follows the history as it grows, and the Peers pane's data gives each allowlisted peer its usual_absences (issue #1943).",
       "tests": [
         "lib::presence::a_peers_usual_absence_is_learned_from_its_outages_and_follows_its_history",
         "lib::presence::a_rare_or_short_absence_is_not_usual",
-        "lib::presence::the_book_keeps_outages_in_its_file_but_not_one_still_going_on",
+        "lib::presence::the_book_keeps_outages_one_still_going_on_and_when_the_agent_was_up_in_its_file",
         "agents::a_long_step_isnt_started_on_a_peer_just_before_its_learned_absence"
       ]
     },

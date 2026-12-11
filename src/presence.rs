@@ -1,12 +1,16 @@
 //! When each peer is usually away (#1943). An agent notes when each peer connects, and each
-//! outage of a peer it sees from start to end: from when it reports the peer gone (past the
-//! disconnect grace, so a connection that drops and comes straight back is none) to when the
-//! peer connects again. It keeps them for [`KEEP_DAYS`] days in its profile's
-//! `peer-presence.json` (see [`PresenceBook`]). An outage that was still going on when the
-//! agent stopped is left out: how long it lasted isn't known.
+//! outage of a peer: from when it reports the peer gone (past the disconnect grace, so a
+//! connection that drops and comes straight back is none), or, for an allowlisted peer that
+//! hasn't connected [`CONNECT_GRACE`] seconds after the agent starts, from that start, to when
+//! the peer connects again. It notes too when it was up itself: from when it starts to the
+//! last of the notes it makes every [`BEAT`] seconds while it runs. It keeps them for
+//! [`KEEP_DAYS`] days in its profile's `peer-presence.json` (see [`PresenceBook`]), with an
+//! outage still going on when it stops, which goes on until the peer connects.
 //!
 //! From the last [`LEARN_DAYS`] days it learns the times of day each peer is usually away, in
-//! this machine's time zone, such as `away 00:20–06:00 daily`: see [`usual_absences`].
+//! this machine's time zone, such as `away 00:20–06:00 daily`: see [`usual_absences`]. Only
+//! the times it was up count: a time it was down, as while it restarted, counts as neither
+//! away nor present.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,6 +25,14 @@ pub const LEARN_DAYS: u64 = 14;
 const KEEP_DAYS: u64 = 21;
 /// The most outages kept for one peer: the oldest go first.
 const MOST_OUTAGES: usize = 2_000;
+/// How often a running agent notes it is still up, in seconds. Two notes more than two of
+/// these apart, as when its machine slept, end a time it was up and start another.
+pub const BEAT: u64 = 300;
+/// How long after an agent starts its allowlisted peers have to connect before it counts them
+/// away from its start, in seconds: four of its rounds of dialing them.
+pub const CONNECT_GRACE: u64 = 120;
+/// The most times up kept: the oldest go first.
+const MOST_UPS: usize = 2_000;
 const DAY: u64 = 86_400;
 /// The slots of a day the learning counts in, in seconds: ten minutes.
 const SLOT: u64 = 600;
@@ -38,30 +50,45 @@ const LONGEST: usize = 120;
 const RELEARN: u64 = 600;
 const MINUTES: u32 = 24 * 60;
 
-/// Each peer's connections and outages, by its endpoint ID.
+/// Each peer's connections and outages, by its endpoint ID, and when the agent was up to see
+/// them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceLog {
     #[serde(default)]
     pub peers: BTreeMap<String, PeerPresence>,
+    /// When the agent was up, oldest first: only those times count toward when a peer is
+    /// usually away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub up: Vec<Up>,
 }
 
 /// What an agent saw of one peer's connections.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPresence {
-    /// When the agent first saw it (Unix seconds): its absences are learned from then on.
+    /// When the agent first saw it, or first missed it after it started (Unix seconds): its
+    /// absences are learned from then on.
     pub since: u64,
-    /// The outages the agent saw from start to end, oldest first.
+    /// The outages the agent saw end, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outages: Vec<Outage>,
-    /// Since when it has been away, as the agent saw it leave. Not saved: once the agent
-    /// stops, how long it stays away isn't known.
-    #[serde(skip)]
+    /// Since when it has been away: as the agent saw it leave, or since the agent started,
+    /// as it hadn't connected [`CONNECT_GRACE`] seconds after. Kept when the agent stops, as
+    /// the outage goes on until it connects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away_since: Option<u64>,
 }
 
 /// A time a peer was away, in Unix seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outage {
+    pub from: u64,
+    pub to: u64,
+}
+
+/// A time the agent was up, in Unix seconds: from when it started to the last time it noted
+/// it still was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Up {
     pub from: u64,
     pub to: u64,
 }
@@ -83,9 +110,47 @@ impl PresenceLog {
 
     /// Peer `peer` was reported gone at `now`. Whether what is saved changed.
     pub fn disconnected(&mut self, peer: &str, now: u64) -> bool {
-        let (presence, new) = self.entry(peer, now);
+        let (presence, _) = self.entry(peer, now);
         presence.away_since = Some(now);
-        new
+        true
+    }
+
+    /// Peer `peer`, allowlisted, hadn't connected [`CONNECT_GRACE`] seconds after the agent
+    /// started at `start`: it has been away since then, unless it was away already, as the
+    /// agent saw it leave before it stopped. Whether what is saved changed.
+    pub fn missing(&mut self, peer: &str, start: u64) -> bool {
+        let (presence, new) = self.entry(peer, start);
+        if presence.away_since.is_some() {
+            return new;
+        }
+        presence.away_since = Some(start);
+        true
+    }
+
+    /// The agent started at `now`: a time it is up starts.
+    pub fn started(&mut self, now: u64) {
+        self.up.push(Up { from: now, to: now });
+        self.prune_up(now);
+    }
+
+    /// The agent is still up at `now`, as it notes every [`BEAT`] seconds: the time it is up
+    /// goes on to `now`, unless its last note was more than two beats ago, as when its machine
+    /// slept, which starts another.
+    pub fn beat(&mut self, now: u64) {
+        match self.up.last_mut() {
+            Some(up) if now.saturating_sub(up.to) <= 2 * BEAT => up.to = up.to.max(now),
+            _ => self.up.push(Up { from: now, to: now }),
+        }
+        self.prune_up(now);
+    }
+
+    /// Leaves out the times up that ended more than [`KEEP_DAYS`] days before `now`, and the
+    /// oldest past [`MOST_UPS`].
+    fn prune_up(&mut self, now: u64) {
+        let kept = now.saturating_sub(KEEP_DAYS * DAY);
+        self.up.retain(|up| up.to > kept);
+        let over = self.up.len().saturating_sub(MOST_UPS);
+        self.up.drain(..over);
     }
 
     fn entry(&mut self, peer: &str, now: u64) -> (&mut PeerPresence, bool) {
@@ -191,15 +256,17 @@ fn local_at<Tz: TimeZone>(day: NaiveDate, seconds: u64, tz: &Tz) -> Option<u64> 
 }
 
 /// The times of day `presence`'s peer is usually away, as of `now` (Unix seconds), in `tz`'s
-/// times of day: learned from what the agent saw of it in the last [`LEARN_DAYS`] days. Each
-/// ten minutes of the day count as away where the peer was away for all of them on at least
-/// three days and on at least 70% of the days the agent watched it then. A run of them from
-/// 30 minutes to 20 hours long is a usual absence; it starts and ends when the outages that
-/// cover its first and last ten minutes typically (the median) started and ended. The
-/// learning follows the peer's history: what it did more than [`LEARN_DAYS`] days ago no
-/// longer counts.
+/// times of day: learned from what the agent saw of it in the last [`LEARN_DAYS`] days, while
+/// it was `up`. Each ten minutes of the day count as away where the peer was away for all of
+/// them on at least three days and on at least 70% of the days the agent watched it then, up
+/// all through them: ten minutes the agent was down for count as neither away nor present. A
+/// run of them from 30 minutes to 20 hours long is a usual absence; it starts and ends when
+/// the outages that cover its first and last ten minutes typically (the median) started and
+/// ended. The learning follows the peer's history: what it did more than [`LEARN_DAYS`] days
+/// ago no longer counts.
 pub fn usual_absences<Tz: TimeZone>(
     presence: &PeerPresence,
+    up: &[Up],
     now: u64,
     tz: &Tz,
 ) -> Vec<UsualAbsence> {
@@ -217,10 +284,12 @@ pub fn usual_absences<Tz: TimeZone>(
         outages.push(Outage { from, to: now });
     }
     let days: Vec<NaiveDate> = first.iter_days().take_while(|day| *day <= last).collect();
-    // The outage that covers slot `slot` of `day` all through, if the agent watched it then.
+    // The outage that covers slot `slot` of `day` all through, if the agent watched it then:
+    // it was up all through it.
     let covering = |day: NaiveDate, slot: usize| -> Option<(u64, Option<&Outage>)> {
         let at = local_at(day, slot as u64 * SLOT, tz)?;
-        if at < start || at + SLOT > now {
+        if at < start || at + SLOT > now || !up.iter().any(|up| up.from <= at && up.to >= at + SLOT)
+        {
             return None;
         }
         let outage = outages
@@ -346,14 +415,53 @@ impl PresenceBook {
     }
 
     fn note_at(self: &Arc<Self>, id: &str, connected: bool, now: u64) {
+        self.change(|log| {
+            if connected {
+                log.connected(id, now)
+            } else {
+                log.disconnected(id, now)
+            }
+        });
+    }
+
+    /// Notes that the agent starts now (see [`PresenceLog::started`]), and says when.
+    pub fn start(self: &Arc<Self>) -> u64 {
+        let now = crate::runs::unix_now();
+        self.change(|log| {
+            log.started(now);
+            true
+        });
+        now
+    }
+
+    /// Notes that the agent is still up now (see [`PresenceLog::beat`]).
+    pub fn beat(self: &Arc<Self>) {
+        let now = crate::runs::unix_now();
+        self.change(|log| {
+            log.beat(now);
+            true
+        });
+    }
+
+    /// Notes that allowlisted peers `ids` hadn't connected [`CONNECT_GRACE`] seconds after the
+    /// agent started at `start` (see [`PresenceLog::missing`]).
+    pub fn missing(self: &Arc<Self>, ids: &[String], start: u64) {
+        self.change(|log| {
+            let mut changed = false;
+            for id in ids {
+                changed |= log.missing(id, start);
+            }
+            changed
+        });
+    }
+
+    /// Changes the book with `change`, which says whether what is saved changed, and saves it
+    /// then.
+    fn change(self: &Arc<Self>, change: impl FnOnce(&mut PresenceLog) -> bool) {
         let changed = {
             let mut book = self.book.lock().unwrap();
             book.version += 1;
-            if connected {
-                book.log.connected(id, now)
-            } else {
-                book.log.disconnected(id, now)
-            }
+            change(&mut book.log)
         };
         if changed && self.path.is_some() {
             let book = self.clone();
@@ -400,11 +508,16 @@ impl PresenceBook {
         {
             return learned.by_peer.clone();
         }
-        let log = self.book.lock().unwrap().log.clone();
+        let mut log = self.book.lock().unwrap().log.clone();
+        // The agent is up now, as it asks: the time it is up goes on to now.
+        log.beat(now);
         let by_peer: BTreeMap<String, Vec<UsualAbsence>> = log
             .peers
             .iter()
-            .map(|(id, presence)| (id.clone(), usual_absences(presence, now, &chrono::Local)))
+            .map(|(id, presence)| {
+                let absences = usual_absences(presence, &log.up, now, &chrono::Local);
+                (id.clone(), absences)
+            })
             .filter(|(_, absences)| !absences.is_empty())
             .collect();
         *learned = Some(Learned {
@@ -425,6 +538,11 @@ mod tests {
     const MIDNIGHT: u64 = 1_796_083_200;
     const HOUR: u64 = 3_600;
     const MINUTE: u64 = 60;
+    /// The agent up all through the times these tests watch.
+    const ALL_ALONG: [Up; 1] = [Up {
+        from: MIDNIGHT - DAY,
+        to: MIDNIGHT + 30 * DAY,
+    }];
 
     /// `w1` away each night from `start` to `end` (seconds after midnight, UTC) for `nights`
     /// nights from night `from`, each night's start up to two minutes early or late.
@@ -436,6 +554,21 @@ mod tests {
             log.disconnected("w1", left);
             log.connected("w1", day + end);
         }
+    }
+
+    /// The agent up from `from` until `to`, noting it every beat.
+    fn was_up(log: &mut PresenceLog, from: u64, to: u64) {
+        log.started(from);
+        let mut at = from;
+        while at < to {
+            at = (at + BEAT).min(to);
+            log.beat(at);
+        }
+    }
+
+    /// `log` as the agent reads it from its file when it starts again.
+    fn restarted(log: &PresenceLog) -> PresenceLog {
+        serde_json::from_slice(&serde_json::to_vec(log).unwrap()).unwrap()
     }
 
     fn absence(start_minute: u32, end_minute: u32, days: u32, of: u32) -> UsualAbsence {
@@ -464,13 +597,13 @@ mod tests {
         log.connected("w1", MIDNIGHT + 7 * DAY + 9 * HOUR);
         let now = MIDNIGHT + 7 * DAY + 12 * HOUR;
         let presence = &log.peers["w1"];
-        let learned = usual_absences(presence, now, &Utc);
+        let learned = usual_absences(presence, &ALL_ALONG, now, &Utc);
         // Gone by 00:20 on six of the eight nights, and away until 06:00 on all of them.
         assert_eq!(learned, vec![absence(20, 6 * 60, 6, 8)]);
         assert_eq!(learned[0].text(), "away 00:20–06:00 daily");
         let east = FixedOffset::east_opt(3600).unwrap();
         assert_eq!(
-            usual_absences(presence, now, &east),
+            usual_absences(presence, &ALL_ALONG, now, &east),
             vec![absence(80, 7 * 60, 6, 8)],
             "in its time zone"
         );
@@ -488,7 +621,7 @@ mod tests {
         // Two weeks of nights from 01:30 to 07:00: the earlier nights no longer count.
         nights(&mut log, 8, 14, 90 * MINUTE, 7 * HOUR);
         let later = MIDNIGHT + 21 * DAY + 12 * HOUR;
-        let learned = usual_absences(&log.peers["w1"], later, &Utc);
+        let learned = usual_absences(&log.peers["w1"], &ALL_ALONG, later, &Utc);
         assert_eq!(learned, vec![absence(90, 7 * 60, 10, 14)]);
         assert_eq!(learned[0].text(), "away 01:30–07:00 daily");
     }
@@ -501,21 +634,17 @@ mod tests {
         log.connected("w1", MIDNIGHT - HOUR);
         nights(&mut log, 0, 2, 20 * MINUTE, 6 * HOUR);
         let now = MIDNIGHT + 2 * DAY + 12 * HOUR;
-        assert_eq!(usual_absences(&log.peers["w1"], now, &Utc), vec![]);
+        let learned =
+            |log: &PresenceLog, now| usual_absences(&log.peers["w1"], &ALL_ALONG, now, &Utc);
+        assert_eq!(learned(&log, now), vec![]);
         // Away the third night, and still away: three of three, until 06:00 as the others.
         log.disconnected("w1", MIDNIGHT + 2 * DAY + 20 * MINUTE);
-        assert_eq!(
-            usual_absences(&log.peers["w1"], now, &Utc),
-            vec![absence(20, 6 * 60, 3, 3)]
-        );
+        assert_eq!(learned(&log, now), vec![absence(20, 6 * 60, 3, 3)]);
         // Three nights of ten minutes each are too short.
         let mut short = PresenceLog::default();
         short.connected("w1", MIDNIGHT - HOUR);
         nights(&mut short, 0, 5, 20 * MINUTE, 40 * MINUTE);
-        assert_eq!(
-            usual_absences(&short.peers["w1"], now + 3 * DAY, &Utc),
-            vec![]
-        );
+        assert_eq!(learned(&short, now + 3 * DAY), vec![]);
         // Three nights of ten: under 70% of the days watched.
         let mut seldom = PresenceLog::default();
         seldom.connected("w1", MIDNIGHT - HOUR);
@@ -524,13 +653,70 @@ mod tests {
             seldom.connected("w1", MIDNIGHT + night * DAY + 6 * HOUR);
         }
         let later = MIDNIGHT + 9 * DAY + 12 * HOUR;
-        assert_eq!(usual_absences(&seldom.peers["w1"], later, &Utc), vec![]);
+        assert_eq!(learned(&seldom, later), vec![]);
     }
 
-    /// The book saves each peer's outages in its file, and reads them again; an outage still
-    /// going on when it stopped isn't saved, so it isn't counted.
+    /// Issue #1943: a peer away every night from 00:20 to 06:00 is still learned away then when
+    /// the agent restarts during 3 of its 7 nights. An outage going on when the agent stops
+    /// goes on once it starts again, and a peer that isn't connected [`CONNECT_GRACE`] seconds
+    /// after it starts is away from then. The time it was down counts as neither away nor
+    /// present: each ten minutes of the absence count on the 6 nights it was up then, not 7.
     #[test]
-    fn the_book_keeps_outages_in_its_file_but_not_one_still_going_on() {
+    fn a_peer_away_every_night_is_learned_though_the_agent_restarts_during_3_of_7_nights() {
+        let night = |n: u64| MIDNIGHT + n * DAY;
+        let (left, back) = (20 * MINUTE, 6 * HOUR);
+        let mut log = PresenceLog::default();
+        // Up from 23:00 before the first night, but down on night 1 from 00:00 to 02:00, on
+        // night 3 from 02:00 to 04:00, and on night 5 from 04:00 to 07:00.
+        for (from, to) in [
+            (night(0) - HOUR, night(1)),
+            (night(1) + 2 * HOUR, night(3) + 2 * HOUR),
+            (night(3) + 4 * HOUR, night(5) + 4 * HOUR),
+            (night(5) + 7 * HOUR, night(6) + 12 * HOUR),
+        ] {
+            was_up(&mut log, from, to);
+        }
+        log.connected("w1", night(0) - HOUR);
+        for n in 0..7 {
+            let day = night(n);
+            match n {
+                // It didn't see w1 leave, and w1 isn't connected after it starts.
+                1 => {
+                    log = restarted(&log);
+                    assert!(log.missing("w1", day + 2 * HOUR));
+                }
+                // It saw w1 leave, and w1 is still away after it starts.
+                3 => {
+                    log.disconnected("w1", day + left);
+                    log = restarted(&log);
+                    assert!(!log.missing("w1", day + 4 * HOUR), "away already");
+                }
+                // It saw w1 leave; w1, back meanwhile, connects as it starts.
+                5 => {
+                    log.disconnected("w1", day + left);
+                    log = restarted(&log);
+                    log.connected("w1", day + 7 * HOUR + 30);
+                    continue;
+                }
+                _ => {
+                    log.disconnected("w1", day + left);
+                }
+            }
+            log.connected("w1", day + back);
+        }
+        let now = night(6) + 12 * HOUR;
+        assert_eq!(
+            usual_absences(&log.peers["w1"], &log.up, now, &Utc),
+            vec![absence(20, 6 * 60, 6, 6)]
+        );
+    }
+
+    /// The book saves in its file each peer's outages, one still going on when the agent
+    /// stops, and when the agent was up, and reads them again. A time up ends at the agent's
+    /// last note that it still is; a note more than two beats after the last, as when its
+    /// machine slept, starts another.
+    #[test]
+    fn the_book_keeps_outages_one_still_going_on_and_when_the_agent_was_up_in_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peer-presence.json");
         let book = Arc::new(PresenceBook::open(Some(path.clone())));
@@ -538,6 +724,12 @@ mod tests {
         book.note_at("w1", false, MIDNIGHT + HOUR);
         book.note_at("w1", true, MIDNIGHT + 2 * HOUR);
         book.note_at("w1", false, MIDNIGHT + 3 * HOUR);
+        let woke = MIDNIGHT + 3 * HOUR + 3 * BEAT;
+        book.change(|log| {
+            was_up(log, MIDNIGHT, MIDNIGHT + 3 * HOUR);
+            log.beat(woke);
+            true
+        });
         let saved = PresenceBook::open(Some(path));
         let log = saved.book.lock().unwrap().log.clone();
         let w1 = &log.peers["w1"];
@@ -549,6 +741,19 @@ mod tests {
                 to: MIDNIGHT + 2 * HOUR
             }]
         );
-        assert_eq!(w1.away_since, None);
+        assert_eq!(w1.away_since, Some(MIDNIGHT + 3 * HOUR));
+        assert_eq!(
+            log.up,
+            vec![
+                Up {
+                    from: MIDNIGHT,
+                    to: MIDNIGHT + 3 * HOUR
+                },
+                Up {
+                    from: woke,
+                    to: woke
+                }
+            ]
+        );
     }
 }

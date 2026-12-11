@@ -2935,7 +2935,12 @@ pub(crate) async fn run_plan_reporting(
                 continue;
             };
             let used = clock.used();
-            if progress.timeout.as_ref().map(|it| &it.text) != used.as_ref().map(|it| &it.text) {
+            if progress
+                .timeout
+                .as_deref()
+                .map(|it| (&it.text, it.merging_counts))
+                != used.as_deref().map(|it| (&it.text, it.merging_counts))
+            {
                 progress.timeout = used;
                 on_update(id, &states[id], None);
             }

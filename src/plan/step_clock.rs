@@ -6,9 +6,11 @@
 //! is sent to has a clock of its own: a step moved, or sent again after a refusal, counts only
 //! the time it ran there. Work the boss does itself (a sign-off, an availability step, a pull
 //! request it follows) counts from its start, as before. Nor does the time its member says
-//! the step merges its base branch in or resolves the conflicts that brought (#1943): a step
-//! its timeout cancels while it merges, as an older member's words show, runs again once with
-//! twice its timeout (see [`MergeResumes`]).
+//! the step merges its base branch in or resolves the conflicts that brought (#1943), up to as
+//! long as its timeout: past that, the time it merges counts, so a merge that doesn't end
+//! can't hold its slot and a step runs at most twice its timeout in all. A step its timeout
+//! cancels while it merges, as its member says or an older member's words show, runs again
+//! once with twice its timeout (see [`MergeResumes`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,11 +48,12 @@ struct Clock {
     runs: bool,
     started: bool,
     /// Whether its member says the step merges its base branch in now (its time doesn't
-    /// count), and whether what its member said last shows it does, in words too.
+    /// count, up to as long as its timeout), and whether what its member said last shows it
+    /// does, in words too.
     merging: bool,
     seems_merging: bool,
     /// The awake time that counted toward its timeout, the time it waited at its member, and
-    /// the time it merged.
+    /// the time it merged that didn't count.
     ran: Duration,
     waited: Duration,
     merged: Duration,
@@ -84,9 +87,18 @@ impl StepClock {
         self.limit
     }
 
-    /// Whether the step's time counts now: its task runs.
+    /// Whether the step's time counts now: its task runs, or it merges its base branch in once
+    /// the time it merged is as long as its timeout (#1943).
     pub(super) fn runs(&self) -> bool {
-        self.state.lock().unwrap().runs
+        let clock = self.state.lock().unwrap();
+        clock.runs || clock.merging && self.merging_counts(&clock)
+    }
+
+    /// Whether the time the step merges its base branch in counts toward its timeout: it has
+    /// merged as long as its timeout, the most its timeout leaves out (#1943).
+    fn merging_counts(&self, clock: &Clock) -> bool {
+        self.limit
+            .is_some_and(|limit| clock.merged >= Duration::from_secs(limit))
     }
 
     /// Whether what its card says of its timeout goes on changing: it has one, and it runs or
@@ -152,8 +164,8 @@ impl StepClock {
     }
 
     /// What its card says of its timeout once its task ran: how much of it it used, "ran 16
-    /// min of its 1 h", and the time it merged, which doesn't count. None for a step without
-    /// a timeout.
+    /// min of its 1 h", the time it merged, which doesn't count, and whether the time it merges
+    /// counts now, as it merged as long as its timeout. None for a step without a timeout.
     pub(super) fn used(&self) -> Option<Box<TimeoutUse>> {
         let limit = self.limit?;
         let clock = self.state.lock().unwrap();
@@ -170,6 +182,7 @@ impl StepClock {
             ran_secs: ran,
             timeout_secs: limit,
             text,
+            merging_counts: self.merging_counts(&clock),
         }))
     }
 
@@ -207,9 +220,10 @@ impl std::error::Error for TimedOut {}
 
 /// The steps a timeout cancelled while they merged their base branch in or resolved the
 /// conflicts that brought (#1943), which run again once, by themselves, with twice the timeout
-/// they ran with (at most 7 days, the longest a `timeout=` may be). That happens only where
-/// the boss couldn't leave that time out: a member of an older release doesn't say it merges,
-/// only its words show it.
+/// they ran with (at most 7 days, the longest a `timeout=` may be). That happens where the
+/// boss couldn't leave that time out, as a member of an older release doesn't say it merges
+/// (only its words show it), or where the step merged longer than its timeout, the most its
+/// timeout leaves out.
 #[derive(Debug, Default)]
 pub(super) struct MergeResumes {
     /// Each step resumed so: the timeout that cancelled it, and the one it runs with now.
@@ -668,6 +682,51 @@ mod tests {
         assert_eq!(
             resumes.resume("week", Some(&clock), Some(&long.into())),
             Some(days(7))
+        );
+    }
+
+    /// Issue #1943: the time a step merges is left out of its timeout only up to as long as its
+    /// timeout, so a merge that doesn't end (resolving conflicts, then bringing main in and
+    /// resolving again for as long as main moves) can't hold its slot with nothing to stop it.
+    /// A step with `timeout=1h` whose model works 40 minutes, then whose member stays merging,
+    /// isn't cancelled in its first hour merging, which doesn't count; the time it merges past
+    /// that does, and its card says so. It is cancelled two hours after it started, twice its
+    /// timeout, and runs again once with twice its timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_member_stays_merging_past_its_timeout_is_cancelled() {
+        let clock = StepClock::at_member(Some(3600));
+        let start = Instant::now();
+        let times = [minutes(40) + OFF, minutes(600), minutes(5)];
+        let work = tokio::spawn(on_merging_member(&clock, "review", times, false));
+        tokio::time::sleep(minutes(90) + OFF).await;
+        let used = clock.used().unwrap();
+        assert_eq!(
+            used.text,
+            "ran 40 min of its 1 h, not counting 50 min merging its base branch"
+        );
+        assert!(
+            !used.merging_counts && !clock.runs(),
+            "within its first hour"
+        );
+        tokio::time::sleep(minutes(20)).await;
+        let used = clock.used().unwrap();
+        assert_eq!(
+            used.text,
+            "ran 50 min of its 1 h, not counting 1 h merging its base branch"
+        );
+        assert!(
+            used.merging_counts && clock.runs(),
+            "past it, its merging counts"
+        );
+        let error = work.await.unwrap().unwrap_err();
+        assert_eq!(start.elapsed(), minutes(120), "twice its timeout");
+        assert_eq!(
+            format!("{error:#}"),
+            "cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 0 s"
+        );
+        assert_eq!(
+            MergeResumes::default().resume("review", Some(&clock), Some(&error)),
+            Some(7200)
         );
     }
 }

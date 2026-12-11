@@ -7,15 +7,22 @@ So the boss learns when each peer is usually away and plans around it.
 
 ## How absences are learned
 
-- Each agent notes when each peer connects, and each outage it sees from start to end: from
-  when it reports the peer gone (past the disconnect grace, so a connection that drops and
-  comes straight back isn't one) to when the peer connects again. Standby counts: a peer on
-  standby drops its connection.
-- It keeps them in its profile's `peer-presence.json` for 21 days. An outage still going on
-  when the agent stops is left out, as how long it lasted isn't known.
+- Each agent notes when each peer connects, and each outage: from when it reports the peer
+  gone (past the disconnect grace, so a connection that drops and comes straight back isn't
+  one) to when the peer connects again. Standby counts: a peer on standby drops its
+  connection. A peer on the allowlist that hasn't connected 2 minutes after the agent starts
+  is away from that start until it connects.
+- It notes too when it is up itself: from when it starts, noting every 5 minutes that it
+  still is. Two notes more than 10 minutes apart, as when its machine sleeps, end one time up
+  and start another.
+- It keeps all of this in its profile's `peer-presence.json` for 21 days. An outage still
+  going on when the agent stops goes on when it starts again, until the peer connects.
 - From the last 14 days (or since it first saw the peer), it counts in ten-minute slots of
-  the day, in the boss machine's time zone. A slot is usually away when the peer was away for
-  all of it on at least 3 days, and on at least 70% of the days the agent watched it then.
+  the day, in the boss machine's time zone, the slots it was up for all through: a slot it
+  was down for, as while it restarted, counts as neither away nor present, so restarting
+  while a peer sleeps doesn't make that night look present. A slot is usually away when the
+  peer was away for all of it on at least 3 days, and on at least 70% of the days the agent
+  watched it then.
 - A run of such slots from 30 minutes to 20 hours long is a usual absence. It starts and ends
   when the outages that cover its first and last slots typically (the median) started and
   ended, to the minute: *away 00:20–06:00 daily*.
@@ -32,14 +39,15 @@ most that.
 
 ## Placing a step
 
-A squad step (`#squad` or `#any`) isn't started on a member when it is expected to outlast the
+A squad step (`#squad` or `#any`) doesn't go to a member when it is expected to outlast the
 time before that member's next usual absence, or when that absence has started, if another
-member can take it now. Its card says why:
+member can run it: it goes to that member, even one it has to wait for (queued there behind
+its other work), as a run the absence would cut off is worse than a wait. Its card says why:
 
 *on w2: w1 skipped: it is usually away 00:20–06:00 (6 of the last 7 days), which starts in
 50 min, and this step should take about 1 h 10 min*
 
-If no other member can take it, it starts as before. A step pinned to a peer (`@peer`) stays
+If no other member can run it, it starts as before. A step pinned to a peer (`@peer`) stays
 with its peer; while the peer is away it [follows its squad](../README.md#plan-move) after its
 grace. Once the member it went to reports its own progress, the step's card in Tasks and on
 the plan graph still says why it went there (its card's `placed`, see
