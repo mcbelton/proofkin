@@ -1,6 +1,6 @@
 ---
 name: agent-blueprint
-description: Write an agent's blueprint (agent/blueprint.json): its purpose, testable requirements, instructions and the least capabilities it needs
+description: "Write an agent's blueprint (agent/blueprint.json): its purpose, testable requirements, instructions and the least capabilities it needs"
 ---
 # Agent blueprint
 

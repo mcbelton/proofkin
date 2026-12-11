@@ -1,6 +1,6 @@
 ---
 name: agent-evals
-description: Write an agent's eval suite (agent/evals.json): a case proving each requirement with deterministic expectations, fixtures and smoke cases
+description: "Write an agent's eval suite (agent/evals.json): a case proving each requirement with deterministic expectations, fixtures and smoke cases"
 ---
 # Agent eval suite
 

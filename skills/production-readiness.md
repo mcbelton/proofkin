@@ -1,6 +1,6 @@
 ---
 name: production-readiness
-description: Judge whether a feature is ready for production: requirements traced and measurable, a readiness checklist, and a report of each item with its evidence or its gap
+description: "Judge whether a feature is ready for production: requirements traced and measurable, a readiness checklist, and a report of each item with its evidence or its gap"
 ---
 # Production readiness
 

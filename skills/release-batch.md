@@ -1,6 +1,6 @@
 ---
 name: release-batch
-description: Releasing a batch of merged changes: version gates, the version bump, the tag, the release's assets verified, the boss deployed and the workers upgraded
+description: "Releasing a batch of merged changes: version gates, the version bump, the tag, the release's assets verified, the boss deployed and the workers upgraded"
 ---
 # Release a batch
 

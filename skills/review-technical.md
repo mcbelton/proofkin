@@ -1,6 +1,6 @@
 ---
 name: review-technical
-description: Prepare the technical review deck (Marp) for engineers and architects: precise, evidence-backed, decision-focused
+description: "Prepare the technical review deck (Marp) for engineers and architects: precise, evidence-backed, decision-focused"
 ---
 # Technical review deck
 

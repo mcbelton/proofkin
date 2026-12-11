@@ -3,7 +3,7 @@
     {
       "id": "SKILL-FILES-1",
       "area": "skills",
-      "claim": "Every file in skills/ is a built-in skill, or the lead's instructions, and is built in from that file. Its front matter has only its own name and a one-line description, which the skill list shows as written, and a title follows it. Every Markdown link outside code goes somewhere that exists: a file beside it, a file on this repository's main branch, an issue, a pull request or another https page. Every skill it names as `name` skill is built in.",
+      "claim": "Every file in skills/ is a built-in skill, or the lead's instructions, and is built in from that file. YAML reads its front matter without an error, and it has only its own name and a one-line description, which the skill list shows as YAML reads it, and a title follows it. Every Markdown link outside code goes somewhere that exists: a file beside it, a file on this repository's main branch, an issue, a pull request or another https page. Every skill it names as `name` skill is built in.",
       "tests": [
         "lib::skills::every_skill_file_has_its_name_and_description_and_links_only_to_what_exists"
       ]

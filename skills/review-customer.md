@@ -1,6 +1,6 @@
 ---
 name: review-customer
-description: Write the customer feedback document: what we heard, what we're building, and questions for the customer, in plain, warm words
+description: "Write the customer feedback document: what we heard, what we're building, and questions for the customer, in plain, warm words"
 ---
 # Customer feedback document
 

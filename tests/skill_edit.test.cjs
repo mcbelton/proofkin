@@ -3,8 +3,10 @@
 // confirmation dialog of ui/index.html on a small fake page (tests/fake-page.cjs), with the
 // page's own scripts (ui/app.js, ui/markdown.js, ui/md-preview.js and ui/tools.js) calling the
 // real endpoints. tests/ui.rs gives the owner the skill house-style ("Use tabs.") of its own.
+// Its part `descriptions` has the cases of how the list shows skills' descriptions, and how the
+// forms show a refused save (#2033), on the skills tests/ui.rs gives the owner for them.
 //
-//   node tests/skill_edit.test.cjs http://127.0.0.1:PORT TOKEN
+//   node tests/skill_edit.test.cjs http://127.0.0.1:PORT TOKEN [edit|descriptions]
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -12,8 +14,8 @@ const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
-const [base, token] = process.argv.slice(2);
-assert.ok(base && token, "usage: skill_edit.test.cjs BASE_URL TOKEN");
+const [base, token, part = "edit"] = process.argv.slice(2);
+assert.ok(base && token, "usage: skill_edit.test.cjs BASE_URL TOKEN [edit|descriptions]");
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
@@ -235,7 +237,87 @@ async function run() {
   console.log("ok: Edit and Customize load a skill into the form; saving replaces it and keeps its sharing, Cancel changes nothing");
 }
 
-run().catch((err) => {
+/** Skill `name`'s line in the list. */
+function skillLine(name) {
+  const line = $("#skill-groups").querySelectorAll("li").find((li) => li.querySelector(".mono")?.textContent === name);
+  assert.ok(line, `${name} is listed`);
+  return line;
+}
+
+/** Front matter YAML can't read: a description continued at column 0, as the owner's
+ * troubleshooting guide had it (#2033), and what the agent says of it. */
+const UNREADABLE = "---\nname: plex\ndescription: Use it when runtime calls fail to get or\nset values\n---\nTroubleshoot.\n";
+const WHERE = "description, line 4: indent a continuation line, or put the description on one line";
+
+/** How the list shows skills' descriptions, and how the forms show a refused save (#2033).
+ * tests/ui.rs gives the owner long-one, whose description (a folded block) is 400 characters,
+ * and plex, saved with the front matter of UNREADABLE before saving refused it. */
+async function descriptions() {
+  page.openTools("skills");
+  await page.loadTools();
+
+  // A 400-character description: all of it in its row, which wraps it (keeping a literal
+  // block's line breaks) and stops at 3 lines, and all of it in its tooltip.
+  const listed = page.tools.skills.find((s) => s.name === "long-one");
+  assert.equal(listed.description.length, 400, listed.description);
+  const long = skillLine("long-one").querySelector(".task-meta");
+  assert.equal(long.textContent, listed.description, "all of it in the row");
+  assert.equal(long.getAttribute("title"), listed.description, "and in its tooltip");
+  assert.ok(long.className.split(" ").includes("skill-desc"), long.className);
+  const rule = /\n\.skill-desc \{([^}]*)\}/.exec(read("app.css"))?.[1] ?? "";
+  for (const style of ["white-space: pre-line", "overflow-wrap: anywhere", "-webkit-line-clamp: 3", " line-clamp: 3", "overflow: hidden"]) {
+    assert.ok(rule.includes(style), `.skill-desc has ${style}: ${rule}`);
+  }
+  // One that fits in 3 lines has no tooltip.
+  const short = skillLine("design-doc").querySelector(".task-meta");
+  assert.equal(short.textContent, "Write a short, reviewable design for a change before implementing it");
+  assert.equal(short.getAttribute("title"), null);
+
+  // Front matter YAML can't read: its row says so instead of showing what can be read, its
+  // tooltip says where and what to do, and its Edit stays.
+  assert.equal(page.tools.skills.find((s) => s.name === "plex").front_matter_error, WHERE);
+  const plex = skillLine("plex");
+  const note = plex.querySelector(".note");
+  assert.equal(note.textContent, "Its description can't be read in full: YAML can't read its front matter.");
+  assert.equal(note.getAttribute("title"), WHERE);
+  assert.equal(note.getAttribute("aria-description"), WHERE);
+  assert.equal(plex.querySelector(".task-meta"), null, "no description cut short");
+  assert.ok(!plex.textContent.includes("Use it when"), plex.textContent);
+  assert.equal(lineButton("plex", "Edit").getAttribute("aria-label"), "Edit skill plex");
+
+  // The skill form shows a save's refusal (its key, its line and what to do) and keeps what was
+  // typed; nothing is saved.
+  const f = form();
+  f.name.value = "refused";
+  f.text.value = UNREADABLE;
+  await saving("Save skill");
+  assert.equal(f.error.textContent, WHERE);
+  assert.equal(f.error.getAttribute("role"), "alert");
+  assert.deepEqual([f.name.value, f.text.value], ["refused", UNREADABLE], "what was typed stays");
+  assert.equal((await raw("GET", "/api/skills/refused")).status, 404, "nothing saved");
+
+  // So does the agent form.
+  const agentForm = $("#panel-agents").querySelector("form");
+  const [agentName, agentText] = [agentForm.querySelector("input[type=text]"), agentForm.querySelector("textarea")];
+  const agentSave = agentForm.querySelector("button[type=submit]");
+  agentName.value = "refused";
+  agentText.value = UNREADABLE;
+  const saved = fire(agentForm, "submit");
+  assert.ok(agentSave.disabled, "the save button is disabled while it saves");
+  assert.equal(agentSave.textContent, "Saving…");
+  await saved;
+  assert.ok(!agentSave.disabled);
+  assert.equal(agentForm.querySelector(".form-error").textContent, WHERE);
+  assert.deepEqual([agentName.value, agentText.value], ["refused", UNREADABLE], "what was typed stays");
+  assert.equal((await raw("GET", "/api/agents/refused")).status, 404, "nothing saved");
+
+  assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
+  console.log("ok: a long description shows whole, front matter YAML can't read is noted on its row, and the forms show a refused save");
+}
+
+const parts = { edit: run, descriptions };
+assert.ok(parts[part], `no part ${part}: edit or descriptions`);
+parts[part]().catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });

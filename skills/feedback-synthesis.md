@@ -1,6 +1,6 @@
 ---
 name: feedback-synthesis
-description: Merge rehearsed reviewer feedback into review/rehearsal.md: readiness, each audience's likely verdict, an action per concern and prepared answers
+description: "Merge rehearsed reviewer feedback into review/rehearsal.md: readiness, each audience's likely verdict, an action per concern and prepared answers"
 ---
 # Feedback synthesis
 

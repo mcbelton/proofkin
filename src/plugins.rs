@@ -782,35 +782,18 @@ fn safe_name(name: &str) -> String {
     out
 }
 
-/// `name:` and `description:` from YAML front matter (`---` ... `---`).
+/// `name:` and `description:` from a skill's front matter, read as YAML reads them (see
+/// [`crate::skills::front_matter`]); the description on one line.
 fn front_matter(text: &str) -> (Option<String>, String) {
-    let text = text.trim_start_matches('\u{feff}');
-    let Some(rest) = text.strip_prefix("---") else {
-        return (None, String::new());
-    };
-    let Some((head, _)) = rest.split_once("\n---") else {
-        return (None, String::new());
-    };
-    let lines: Vec<&str> = head.lines().collect();
-    let value = |key: &str| -> Option<String> {
-        let i = lines
-            .iter()
-            .position(|l| l.starts_with(&format!("{key}:")))?;
-        let v = lines[i][key.len() + 1..].trim();
-        let v = if matches!(v, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
-            lines[i + 1..]
-                .iter()
-                .take_while(|l| l.starts_with(' ') || l.starts_with('\t') || l.trim().is_empty())
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            v.trim_matches(['"', '\'']).to_owned()
-        };
-        Some(v).filter(|v| !v.is_empty())
-    };
-    (value("name"), value("description").unwrap_or_default())
+    let (fields, _) = crate::skills::front_matter(text);
+    let one = |key: &str| fields.get(key).and_then(|values| values.first());
+    let name = one("name")
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let description = one("description")
+        .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    (name, description)
 }
 
 /// Paths a manifest field names (`"skills/"`, `["a", "b"]`).
@@ -1229,7 +1212,12 @@ fn agents_in(
         );
         agents.push(PluginAgent {
             name: def.name,
-            description: def.description,
+            // On one line, as its skills' are.
+            description: def
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
             path: file
                 .strip_prefix(root)
                 .unwrap_or(&file)
