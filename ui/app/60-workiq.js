@@ -784,9 +784,10 @@ async function trackerWholeTree(ctx, key, item, at, act) {
 }
 
 /** Board items' list: the open items the filter keeps, by status (or all as Open without a
- * board), then those with every sub-issue done in a last group, closed at first. Each says
- * what plan has it and its sub-issues (planTree.claims of the plans in Tasks). What had focus
- * in the list keeps it. */
+ * board), then those with every sub-issue done in a last group, closed at first. An item that
+ * shows in another's sub-issue tree shows only there (trackerNested). Each says what plan has
+ * it and its sub-issues (planTree.claims of the plans in Tasks). What had focus in the list
+ * keeps it. */
 function renderTrackerItems() {
   const res = trackerBoard;
   if (!res) return;
@@ -796,9 +797,10 @@ function renderTrackerItems() {
   const shows = { closed: $("#tracker-items-closed").checked, query: $("#tracker-items-filter").value };
   const claimed = planTree.claims(state.tasks ?? []);
   const items = trackerItemsWithTrees(res);
+  const nested = trackerNested(items, res.repo);
   const groups = new Map();
   const done = [];
-  for (const i of items.filter((item) => item.open)) {
+  for (const i of items.filter((item) => item.open && !nested.has(item))) {
     const row = trackerItemNode(i, items, res.repo, shows, claimed);
     if (!row) continue;
     if (i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]) {
@@ -834,29 +836,100 @@ function renderTrackerItems() {
     ? `${nOf(kept, "item")} ${kept === 1 ? "matches" : "match"} the filter.` : "";
 }
 
+/** The open items of `items` (on the tracker `repo`) that show in the sub-issue tree of an
+ * item listed on its own, as far as it was read (planTree.MAX_LEVELS levels): Board items
+ * lists them only there, not again on their own (#2022). One that no such tree has (yet)
+ * stays listed on its own, and its card says what it is part of. */
+function trackerNested(items, repo) {
+  const own = (r) => (!r || (repo && r.toLowerCase() === repo.toLowerCase()) ? "" : r.toLowerCase());
+  const keyOf = (i) => `${own(i.repo)}#${i.number}`;
+  const issues = items.filter((i) => i.open && i.kind === "issue" && i.number);
+  const under = new Map(issues.map((i) => {
+    const keys = new Set();
+    const walk = (c, depth) => {
+      keys.add(keyOf(c));
+      if (depth < planTree.MAX_LEVELS) (c.children ?? []).forEach((k) => walk(k, depth + 1));
+    };
+    (i.children ?? []).forEach((c) => walk(c, 1));
+    keys.delete(keyOf(i));
+    return [i, keys];
+  }));
+  const inside = (i, parents) => parents.some((p) => p !== i && under.get(p).has(keyOf(i)));
+  let nested = issues.filter((i) => inside(i, issues));
+  const listed = issues.filter((i) => !nested.includes(i));
+  for (;;) {
+    // Those in no listed item's tree are listed on their own, the outermost first.
+    const loose = nested.filter((i) => !inside(i, listed));
+    if (!loose.length) break;
+    const outer = loose.filter((i) => !inside(i, loose));
+    const add = outer.length ? outer : loose;
+    listed.push(...add);
+    nested = nested.filter((i) => !add.includes(i));
+  }
+  return new Set(nested);
+}
+
+/** Facts `parts` for a line of Board items, set apart with " · " (the empty ones left out):
+ * each text, a node, or a list of them. A text keeps a name with a hyphen or a slash, such as
+ * acme/lib#5, whole (wholeWords), and an issue number never breaks. */
+function trackerFacts(parts) {
+  return parts.filter((p) => p && (!Array.isArray(p) || p.length)).flatMap((p, n) => [
+    ...(n ? [" · "] : []), ...(typeof p === "string" ? wholeWords(p) : [p].flat()),
+  ]);
+}
+
+/** How far the run that works on item `i` is: the newest plan in Tasks (`tasks`) whose steps'
+ * run issue (plan_issue) is it, as [a link to its card, ": D of N steps done"]; null when no
+ * plan's run works on it. */
+function trackerRunFact(i, tasks = []) {
+  const url = i.url?.toLowerCase();
+  if (!url) return null;
+  const plans = tasks.filter((t) => t.plan != null && t.plan_issue?.url?.toLowerCase() === url).map((t) => t.plan);
+  if (!plans.length) return null;
+  const plan = Math.max(...plans);
+  const steps = tasks.filter((t) => t.plan === plan);
+  const done = steps.filter((t) => t.status === "done").length;
+  return [trackerPlanLink(plan), `: ${done} of ${nOf(steps.length, "step")} done`];
+}
+
+/** Item `i`'s "part of #N", with a link to that issue on GitHub when its own link says where
+ * it is. */
+function trackerPartOf(i) {
+  const ref = `#${i.parent}`;
+  const url = /\/issues\/\d+$/.test(i.url ?? "") ? i.url.replace(/\d+$/, String(i.parent)) : null;
+  return ["part of ", url ? externalLink(url, ref, `${ref}, the issue it is part of`) : ref];
+}
+
 /** Board items' row for item `i` (of `all`, on the tracker `repo`, with what plan has each
- * issue, `claimed`: planTree.claims), side by side: a toggle for its sub-issue tree, its
- * number and title (whole, wrapping between its words and never inside a name with a
- * hyphen; the same in its tooltip), how many of its sub-issues are done, its facts and open
- * needs, and Plan it and Draft with a model… for an issue of the tracker's repository that
- * can be planned as one piece of work; then what plan has it or why it can't be planned, and
- * its tree, as `shows` says (its `closed` switch and filter `query`). A tree read only to its
- * first level reads the rest as it opens (readTrackerTree). Null when the filter keeps
- * neither it nor a sub-issue. */
+ * issue, `claimed`: planTree.claims): a toggle for its sub-issue tree, then its number and
+ * title (whole, wrapping between its words and never inside a name with a hyphen; the same in
+ * its tooltip) with its facts, set apart with " · ", beside it or, when they don't fit, on a
+ * line of their own under it: how many of its sub-issues are closed, how far the plan whose
+ * run works on it is, its kind, repository, agent, assignees, what it is part of, the pull
+ * requests that close it and its open needs; and Plan it and Draft with a model… for an
+ * issue of the tracker's repository that can be planned as one piece of work. Under its
+ * title: what plan has it or why it can't be planned, then its tree, as `shows` says (its
+ * `closed` switch and filter `query`). A tree read only to its first level reads the rest as
+ * it opens (readTrackerTree). Null when the filter keeps neither it nor a sub-issue. */
 function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo, claimed) : null;
   const seen = tree ? planTree.visible(tree, shows) : null;
   if (!(seen ? seen.matches : planTree.matches(name, shows.query))) return null;
-  const facts = [
+  const sub = i.sub_issues;
+  const facts = trackerFacts([
+    sub ? el("span", { class: "tracker-item-done", title: "How many of its sub-issues are closed on GitHub: a step's closes when its pull request merges" },
+      el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
+      `${sub[0]} of ${sub[1]} closed`) : null,
+    trackerRunFact(i, state.tasks ?? []),
     i.kind === "pull_request" ? "pull request" : i.kind === "draft" ? "draft" : "",
     i.repo ?? "",
     i.agent ? `agent ${i.agent}` : "",
     i.assignees.length ? `assigned to ${i.assignees.join(", ")}` : "",
-    i.parent ? `part of #${i.parent}` : "",
+    i.parent ? trackerPartOf(i) : null,
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
     tree ? planTree.needsWords(tree.needs) : "",
-  ].filter(Boolean).join(" · ");
+  ]);
   const plannable = i.kind === "issue" && !i.repo && Boolean(tree?.plan?.can);
   const key = `${i.repo ?? ""}#${i.number}`;
   const id = `tracker-tree-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -881,16 +954,13 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
       },
     });
   }
-  const sub = i.sub_issues;
   row.append(
     el("div", { class: "tracker-item-line" },
       toggle,
-      i.url ? externalLink(i.url, wholeWords(name), name, { class: "task-title tracker-item-title", title: name })
-        : el("span", { class: "task-title tracker-item-title", title: name }, ...wholeWords(name)),
-      sub ? el("span", { class: "tracker-item-done muted small" },
-        el("progress", { max: sub[1], value: sub[0], "aria-hidden": "true" }),
-        `${sub[0]} of ${sub[1]} done`) : null,
-      facts ? el("span", { class: "tracker-item-facts muted small", text: facts, title: facts }) : null,
+      el("div", { class: "tracker-item-main" },
+        i.url ? externalLink(i.url, wholeWords(name), name, { class: "task-title tracker-item-title", title: name })
+          : el("span", { class: "task-title tracker-item-title", title: name }, ...wholeWords(name)),
+        facts.length ? el("span", { class: "tracker-item-facts muted small" }, ...facts) : null),
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
@@ -914,14 +984,15 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
 }
 
 /** The sub-issues of `node` (planTree.visible's tree) as nested lists, so Tab walks them in
- * tree order and screen readers say each list's level: each a link to the issue on GitHub
- * (its title cut, the whole in its tooltip) with its status and open needs, then its own;
- * how many aren't shown (with a button that reads them, while the row's tree is read only to
- * its first level), and at the top level how many closed ones are `hidden`. When they
- * are separate pieces of work, those that need one another show together as one (see
- * trackerUnitNode). `ctx` is the row's { all, repo, claimed, row: its item's number, item,
- * root: its tree's key, more: what reads the rest of its tree, if it needs reading };
- * `label` names the list. Null for none. */
+ * tree order and screen readers say each list's level, in the order their needs set
+ * (trackerOrder): each a link to the issue on GitHub (its title whole, wrapping between its
+ * words) with its status, open needs and what plan has it, then its own; how many aren't
+ * shown (with a button that reads them, while the row's tree is read only to its first
+ * level), and at the top level how many closed ones are `hidden`. When they are separate
+ * pieces of work, those that need one another show together as one (see trackerUnitNode).
+ * `ctx` is the row's { all, repo, claimed, row: its item's number, item, root: its tree's
+ * key, more: what reads the rest of its tree, if it needs reading }; `label` names the list.
+ * Null for none. */
 function trackerTreeNode(node, ctx, label = null, hidden = 0) {
   const byKey = new Map(node.children.map((c) => [c.key, c]));
   // While the filter leaves out some of a group, the sub-issues it keeps show on their own.
@@ -930,12 +1001,12 @@ function trackerTreeNode(node, ctx, label = null, hidden = 0) {
     : [];
   const shownGroups = new Set();
   const kids = [];
-  for (const c of node.children) {
+  for (const c of trackerOrder(node.children)) {
     const group = groups.find((g) => g.includes(c.key));
     if (!group) kids.push(trackerSubNode(c, ctx));
     else if (!shownGroups.has(group)) {
       shownGroups.add(group);
-      kids.push(trackerUnitNode(node, group.map((k) => byKey.get(k)), ctx));
+      kids.push(trackerUnitNode(node, trackerOrder(group.map((k) => byKey.get(k))), ctx));
     }
   }
   if (node.unread > 0 && !node.below && ctx.more && node.key !== ctx.root) {
@@ -949,22 +1020,49 @@ function trackerTreeNode(node, ctx, label = null, hidden = 0) {
       ? `${nOf(node.unread, "more sub-issue")} below the third level, not shown`
       : `${nOf(node.unread, "more sub-issue")} not read from GitHub` }));
   }
-  if (hidden) kids.push(el("li", { class: "tracker-node tracker-hidden muted small", text: `${hidden} closed hidden` }));
+  if (hidden) {
+    kids.push(el("li", { class: "tracker-node tracker-hidden muted small", text: `${nOf(hidden, "closed sub-issue")} hidden` }));
+  }
   if (!kids.length) return null;
   return el("ul", { class: "tracker-tree", "aria-label": label }, ...kids);
 }
 
-/** Sub-issue `c`'s item in its tree: its link (its title cut, the whole in its tooltip),
- * status and needs, what plan has it or why it can't be planned, its Plan… menu when it can
- * be (trackerPlanMenu), then its sub-issues. A cycle in what its issues need is said in it. */
+/** Sub-issues `nodes` (planTree.visible's) in the order their needs set: one that another
+ * needs (it or an issue under it, the other or an issue under that) comes first; otherwise,
+ * and among those whose needs make a cycle, by number. Where GitHub lists them, such as a
+ * sub-issue added before a run's steps, doesn't count. */
+function trackerOrder(nodes) {
+  const all = (n, of, out = new Set()) => {
+    of(n).forEach((r) => out.add(r));
+    n.children.forEach((c) => all(c, of, out));
+    return out;
+  };
+  const refs = new Map(nodes.map((n) => [n, all(n, (x) => [x.ref])]));
+  const after = new Map(nodes.map((n) => {
+    const needs = all(n, (x) => x.needs.map((need) => need.ref));
+    return [n, nodes.filter((o) => o !== n && [...refs.get(o)].some((r) => needs.has(r)))];
+  }));
+  const left = [...nodes].sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.ref.localeCompare(b.ref));
+  const out = [];
+  while (left.length) {
+    const next = left.find((n) => after.get(n).every((o) => out.includes(o))) ?? left[0];
+    out.push(next);
+    left.splice(left.indexOf(next), 1);
+  }
+  return out;
+}
+
+/** Sub-issue `c`'s item in its tree: its link (its title whole, wrapping between its words,
+ * the same in its tooltip), then its facts set apart with " · ": its status, open needs and
+ * what plan has it or why it can't be planned; its Plan… menu when it can be
+ * (trackerPlanMenu), then its sub-issues. A cycle in what its issues need is said in it. */
 function trackerSubNode(c, ctx) {
   const name = `${c.ref} ${c.title}`;
-  const facts = [c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs)].filter(Boolean).join(" · ");
+  const facts = trackerFacts([c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs), trackerPlanNote(c)]);
   const li = el("li", { class: c.open ? "tracker-node" : "tracker-node closed" });
   li.append(el("span", { class: "tracker-node-line" },
-    c.url ? externalLink(c.url, name, name, { title: name }) : el("span", { text: name, title: name }),
-    el("span", { class: "muted small", text: facts }),
-    trackerPlanNote(c),
+    c.url ? externalLink(c.url, wholeWords(name), name, { title: name }) : el("span", { title: name }, ...wholeWords(name)),
+    el("span", { class: "tracker-node-facts muted small" }, ...facts),
     c.plan?.can ? trackerPlanMenu(c, ctx, li) : null));
   const subs = trackerTreeNode(c, ctx);
   if (subs) li.append(subs);

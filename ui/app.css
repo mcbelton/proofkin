@@ -1891,17 +1891,23 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 #tracker-items-fresh:empty, #tracker-items-error:empty { display: none; }
 #tracker-items-error { margin: 0 0 4px; }
 .list li.tracker-item { display: block; padding: 4px 8px; border: 1px solid var(--border); background: var(--surface); }
-.tracker-item p { margin: 2px 0 0; }
-/* An item's row: its toggle, its title, its progress, facts and actions side by side. Its title
+/* What is said under an item's title (what plan has it, why it can't be planned, a tree being
+   read or an error) starts where its title starts: past the 24 px toggle and the 8 px gap. */
+.tracker-item > p { margin: 2px 0 0 32px; }
+/* An item's row: its toggle, its title with its facts, and its actions side by side. Its title
    is whole: it wraps between its words (wholeWords keeps a name with a hyphen in one piece), and
-   is never cut with an ellipsis, which the UX check counts as overflow (#1676). */
-.tracker-item-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.tracker-item-line > .tracker-item-title { flex: 1 1 8rem; }
+   is never cut with an ellipsis, which the UX check counts as overflow (#1676). Its facts sit
+   beside it, or wrap onto a line of their own under it where the title starts; none is cut
+   (#2022). */
+.tracker-item-line { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.tracker-item-line > .btn.link.tracker-toggle { align-self: flex-start; }
+.tracker-item-main { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding-top: 2px; }
+.tracker-item-main > .tracker-item-title { flex: 1 1 auto; min-width: 0; }
 .tracker-item a.task-title { color: var(--text); text-decoration: none; }
 .tracker-item a.task-title:hover, .tracker-item a.task-title:focus-visible { text-decoration: underline; }
-.tracker-item-done { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }
-.tracker-item-done progress { width: 56px; height: 6px; accent-color: var(--success); }
-.tracker-item-facts { flex: 0 1 auto; min-width: 0; max-width: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tracker-item-done { white-space: nowrap; }
+.tracker-item-done progress { width: 56px; height: 6px; margin-right: 6px; vertical-align: middle; accent-color: var(--success); }
+.tracker-item-facts { flex: 0 1 auto; min-width: 0; }
 /* A tree's toggle: a 24 px target with a chevron that says whether it is open. */
 .btn.link.tracker-toggle { display: inline-flex; align-items: center; gap: 4px; min-width: 24px; min-height: 24px; padding: 0; align-self: center; color: var(--muted); }
 .tracker-toggle::before { content: "▸"; display: inline-block; width: 1em; text-align: center; }
@@ -1910,15 +1916,17 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .list .tracker-tree { list-style: none; margin: 2px 0 0 12px; padding: 0 0 0 12px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 0; }
 .list .tracker-tree li { display: block; padding: 1px 0; border-radius: 0; }
 .list .tracker-tree li:hover { background: none; }
-.tracker-node-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; }
-.tracker-node-line > a, .tracker-node-line > span:first-child { flex: 0 1 auto; min-width: 0; padding: 2px 0; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
+/* A sub-issue's line: its title, whole and wrapping between its words like an item's, then its
+   facts beside it, or on a line of their own under it where the title starts (#2022). */
+.tracker-node-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; font-size: 13px; }
+.tracker-node-line > a, .tracker-node-line > span:first-child { flex: 0 1 auto; min-width: 0; padding: 2px 0; color: var(--text); text-decoration: none; }
 .tracker-node-line > a:hover, .tracker-node-line > a:focus-visible { text-decoration: underline; }
-.tracker-node-line > span.muted { flex: none; white-space: nowrap; }
-.tracker-node.closed > .tracker-node-line a, .tracker-node.closed > .tracker-node-line > span:first-child { color: var(--muted); }
+.tracker-node-line > span.muted { flex: 0 1 auto; min-width: 0; }
+.tracker-node.closed > .tracker-node-line > a, .tracker-node.closed > .tracker-node-line > span:first-child { color: var(--muted); }
 /* Sub-issues that need one another: one piece of work, shown together with one Plan it. */
 .list .tracker-tree li.tracker-unit { margin: 2px 0; padding: 2px 0 2px 8px; border-left: 2px solid var(--accent); }
 .tracker-unit-line > span:first-child { font-weight: 600; }
-.tracker-plan-note a { color: var(--accent); }
+.tracker-plan-note a, .tracker-item-facts a { color: var(--accent); }
 dialog textarea, dialog select, dialog input[type=text] { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
 
 /* Dialog */

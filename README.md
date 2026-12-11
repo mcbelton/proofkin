@@ -7224,14 +7224,21 @@ sub-issues from GitHub only while **Show closed sub-issues** is on, and one leve
 sub-issues at first: an item's deeper tree is read when you open it, or click *Show N more
 sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is a row: its
 number and title (whole: a long title wraps between its words, never inside a name with a
-hyphen), *N of M done* with a small progress bar, and its actions. Its tree opens
+hyphen), its facts set apart with *·* (*16 of 26 closed* with a small progress bar, its
+agent, assignees and what it still needs; for an issue a plan's run works on, how far that
+run is: *0 of 8 closed · plan 1396: 6 of 8 steps done*), and its actions. Facts that don't
+fit beside the title wrap onto a line of their own under it, where the title starts, and
+none is cut. An item in another item's tree shows only there; one whose parent isn't listed
+says *part of #N*, with a link. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
-indented lists; a closed one shows only where an open one sits under it, dimmed, and the
-tree says how many closed sub-issues it hides (*3 closed hidden*). **Show closed
+indented lists, in the order their needs set (what is needed first, else by number); a
+closed one shows only where an open one sits under it, dimmed, and the
+tree says how many closed sub-issues it hides (*3 closed sub-issues hidden*). **Show closed
 sub-issues** shows them all, and the page remembers it. Each sub-issue links to GitHub (in
-a new tab) with its status on the board (else *open* or *closed*) and what it still
-needs, when it is on the board too (*needs #836*; needs already met are left out). Items
+a new tab) with its status on the board (else *open* or *closed*), what it still
+needs, when it is on the board too (*needs #836*; needs already met are left out), and the
+plan that works on it, set apart with *·* (*Ready · needs #1849 · plan 1166 works on it*). Items
 still open with every sub-issue done go in a last group, **All sub-issues done (N)**,
 closed at first, so you can see what to close. **Filter** keeps the items and open
 sub-issues whose number or title has what you type, at once, from the items shown, and the

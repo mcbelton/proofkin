@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "TRK-BOARD-TEXT-FLOW-2022",
+      "area": "tracking",
+      "claim": "Board items' text flows (issue #2022). Every fact on a card's line and on a sub-issue's line is set apart with \" · \": a sub-issue's status, open needs and the plan that works on it (\"Ready · needs #1849 · plan 1166 works on it\"), and a card's progress, which says what it counts, then its other facts (\"16 of 26 closed · agent boss · assigned to mcbelton\"); a run's issue says how far the newest plan whose run works on it is, with a link to its card (\"0 of 8 closed · plan 1396: 6 of 8 steps done\"), and a tree says \"N closed sub-issues hidden\". A card's facts sit with its title: beside it, or on a line of their own under it where the title starts, as do the notes under it; no title or fact is cut with an ellipsis or a width cap, a sub-issue's title wraps between its words like a card's (the whole in its tooltip), and a name with a hyphen or a slash, or an issue number, stays whole. Sub-issues show in the order their needs set: one that another needs (it or an issue under it) first, else by number, so a sub-issue GitHub lists last, such as one added before a run, takes its place, and those whose needs make a cycle show by number. A board item in a listed item's sub-issue tree shows only there; one whose parent isn't listed keeps its card, which says \"part of #N\" with a link to it. The UX check opens Board items with the running plan's run on #101 and its sub-issues, at 1024, 1440 and 1920 px in both themes, and fails on an item listed twice, a run's progress that doesn't say what it counts, a cut title or fact, facts (a card's or a sub-issue's) or notes that don't start where the title does, or #101's sub-issues out of order; and it narrows #101's card for a moment until its facts fit only on a line of their own, and fails if they don't wrap there under the title, whole and inside the card, as the dialog is as wide at 1024 px as at 1440 px.",
+      "tests": [
+        "ui::board_items_set_facts_apart_wrap_them_whole_order_sub_issues_by_needs_and_list_each_once",
+        "ui::board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs",
+        "ui::board_items_never_plan_work_a_plan_has_again"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Board items*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

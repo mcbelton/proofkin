@@ -11,9 +11,10 @@
 // Loading: the list kept between opens shows at once with when it was read, a first load
 // shows items as pages arrive, nothing blanks while it asks, the filter works on what is
 // shown, a tree past its first level is read as it opens, and closed sub-issues are asked
-// for only while the switch is on.
-// Sections: shown, subs, units, claims, pages, kept, blank, filter, trees, closed (none: all
-// of them).
+// for only while the switch is on. Text flow (#2022): facts set apart with " · " and wrapping
+// whole under the title, sub-issues in the order their needs set, each item listed once.
+// Sections: shown, flow, subs, units, claims, pages, kept, blank, filter, trees, closed (none:
+// all of them).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -194,23 +195,25 @@ async function setClosed(on) {
 
 async function treeCases() {
   await open();
-  // One sentence with how many items are open; what Plan it does is in its tooltip.
+  // One sentence with how many items are open; what Plan it does is in its tooltip. A
+  // sub-issue whose parent is listed shows only in its tree (#2022), so #835, #838, #839,
+  // #901 and #902 have no card.
   assert.equal($("#tracker-items-desc").textContent, "10 open items on Roadmap.");
-  assert.deepEqual(groups(), ["In progress (2)", "Todo (5)", "In review (1)", "No status (1)", "All sub-issues done (1)"]);
+  assert.deepEqual(groups(), ["In progress (1)", "Todo (1)", "In review (1)", "No status (1)", "All sub-issues done (1)"]);
 
-  // The item's row: its toggle, its number and title (whole, the same in its tooltip), how
-  // many sub-issues are done with a bar, its open needs only, then Plan it and Draft with a
-  // model….
+  // The item's row: its toggle, then its number and title (whole, the same in its tooltip)
+  // with its facts, set apart with " · ": how many sub-issues are closed with a bar, and its
+  // open needs only; then Plan it and Draft with a model….
   const epic = row("#830");
   const top = epic.querySelector(".tracker-item-line");
-  assert.deepEqual(top.children.map((c) => c.localName), ["button", "a", "span", "span", "span"]);
+  assert.deepEqual(top.children.map((c) => c.localName), ["button", "div", "span"]);
   const title = top.querySelector(".tracker-item-title");
   assert.equal(title.textContent, "#830 Ship the tracker");
   assert.equal(title.getAttribute("title"), "#830 Ship the tracker");
-  assert.equal(top.querySelector(".tracker-item-done").textContent, "5 of 14 done");
+  assert.equal(top.querySelector(".tracker-item-done").textContent, "5 of 14 closed");
   const bar = top.querySelector("progress");
   assert.deepEqual([bar.getAttribute("max"), bar.getAttribute("value")], ["14", "5"]);
-  assert.equal(top.querySelector(".tracker-item-facts").textContent, "needs acme/lib#5", "a met need isn't listed");
+  assert.equal(top.querySelector(".tracker-item-facts").textContent, "5 of 14 closed · needs acme/lib#5", "a met need isn't listed");
   const actions = top.querySelectorAll(".tracker-item-actions button");
   assert.deepEqual(actions.map((b) => b.textContent), ["Plan it", "Draft with a model…"]);
   assert.match(actions[0].getAttribute("title"), /^A plan that works on it: a step per open sub-issue/);
@@ -242,7 +245,7 @@ async function treeCases() {
     "#841 Old work | closed",
     "  #842 Left over | open",
     "1 more sub-issue not read from GitHub",
-    "5 closed hidden",
+    "5 closed sub-issues hidden",
   ]);
   assert.deepEqual(tree.querySelectorAll("li.closed").map((li) => li.querySelector("a").textContent), ["#841 Old work"]);
 
@@ -274,14 +277,14 @@ async function treeCases() {
     ["Plan #835", "Plan #836", "Plan #838", "Plan #839", "Plan #850", "Plan #851", "Plan #842"]);
   assert.equal(list.querySelectorAll("[role=tree]").length, 0, "nested lists, not a half-made ARIA tree");
 
-  // A small tree starts open; a sub-issue's needs and facts leave out the met ones; a pull
-  // request and a draft have no tree, toggle or Plan it; a closed item isn't listed.
-  assert.ok(!treeOf("#835").hidden);
-  assert.equal(toggleOf("#835").getAttribute("aria-expanded"), "true");
-  assert.deepEqual(outline(treeOf("#835")), ["#836 Parse needs | Todo", "1 closed hidden"]);
-  assert.equal(treeOf("#838"), null);
-  assert.equal(toggleOf("#838"), null);
-  assert.equal(row("#838").querySelector(".tracker-item-facts").textContent, "part of #830 · needs #836");
+  // A small tree starts open; a sub-issue's needs and facts leave out the met ones, and those
+  // that need each other in a cycle show in number order; a sub-issue whose parent is listed
+  // has no card of its own; a pull request and a draft have no tree, toggle or Plan it; a
+  // closed item isn't listed.
+  assert.ok(!treeOf("#900").hidden);
+  assert.equal(toggleOf("#900").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(outline(treeOf("#900")), ["#901 One | open · needs #902", "#902 Two | open · needs #901"]);
+  for (const name of ["#835", "#838", "#839", "#901", "#902"]) assert.equal(row(name), undefined, `${name} shows only in its parent's tree`);
   for (const name of ["#12", "An idea"]) {
     assert.equal(treeOf(name), null);
     assert.equal(row(name).querySelectorAll("button").length, 0);
@@ -307,7 +310,7 @@ async function treeCases() {
   await fire(doneToggle, "click");
   assert.ok(!doneList.hidden);
   assert.equal(doneToggle.getAttribute("aria-expanded"), "true");
-  assert.deepEqual(outline(treeOf("#860")), ["3 closed hidden"]);
+  assert.deepEqual(outline(treeOf("#860")), ["3 closed sub-issues hidden"]);
   assert.ok(treeOf("#860").hidden, "a tree with nothing open starts closed");
 }
 
@@ -341,10 +344,11 @@ async function closedCases() {
   // Opened again, the switch is as it was left; off, closed ones hide again.
   await open();
   assert.equal(closedSwitch.checked, true);
-  assert.ok(outline(treeOf("#835")).includes("#837 Parse trees | closed"));
+  assert.ok(outline(treeOf("#830")).includes("  #837 Parse trees | closed"));
   await setClosed(false);
   assert.equal(stored.get("p2pagents-board-closed"), "hidden");
-  assert.deepEqual(outline(treeOf("#835")), ["#836 Parse needs | Todo", "1 closed hidden"]);
+  assert.ok(!outline(treeOf("#830")).includes("  #837 Parse trees | closed"));
+  assert.equal(outline(treeOf("#830")).at(-1), "5 closed sub-issues hidden");
 }
 
 async function filterCases() {
@@ -357,11 +361,10 @@ async function filterCases() {
   // By title: the items that match, with their whole tree, and those with a sub-issue that
   // matches, with only it and what is above it; the counts follow.
   await setFilter("parse");
-  assert.deepEqual(groups(), ["In progress (2)"]);
-  assert.equal($("#tracker-items-status").textContent, "2 items match the filter.");
+  assert.deepEqual(groups(), ["In progress (1)"]);
+  assert.equal($("#tracker-items-status").textContent, "1 item matches the filter.");
   assert.deepEqual(outline(treeOf("#830")), ["#835 Parser | In progress", "  #836 Parse needs | Todo"]);
   assert.ok(!treeOf("#830").hidden, "few enough matches show open");
-  assert.deepEqual(outline(treeOf("#835")), ["#836 Parse needs | Todo", "1 closed hidden"]);
 
   // A closed sub-issue doesn't match while closed ones are hidden.
   await setFilter("Parse trees");
@@ -371,16 +374,16 @@ async function filterCases() {
 
   // By number.
   await setFilter("#901");
-  assert.deepEqual(groups(), ["Todo (2)"]);
+  assert.deepEqual(groups(), ["Todo (1)"]);
   assert.deepEqual(outline(treeOf("#900")), ["#901 One | open · needs #902"]);
-  assert.ok(row("#901"));
+  assert.equal(row("#901"), undefined, "a match whose parent is listed shows in its tree only");
   await setFilter("finished");
   assert.deepEqual(groups(), ["All sub-issues done (1)"]);
   assert.equal($("#tracker-items-status").textContent, "1 item matches the filter.");
 
   // Cleared, everything is back.
   await setFilter("");
-  assert.deepEqual(groups(), ["In progress (2)", "Todo (5)", "In review (1)", "No status (1)", "All sub-issues done (1)"]);
+  assert.deepEqual(groups(), ["In progress (1)", "Todo (1)", "In review (1)", "No status (1)", "All sub-issues done (1)"]);
   assert.equal($("#tracker-items-status").textContent, "");
   assert.ok(treeOf("#830").hidden);
 }
@@ -527,7 +530,7 @@ async function unitCases() {
     "  #1153 Model | open",
     "  #1154 View | open · needs #1153",
     "#1155 Docs | open",
-    "1 closed hidden",
+    "1 closed sub-issue hidden",
   ]);
   const group = feature.querySelector("li.tracker-unit");
   assert.equal(group.querySelector("ul.tracker-tree").getAttribute("aria-label"), "#1153 and #1154, one piece of work");
@@ -551,6 +554,7 @@ const tasks = () => [
   { id: "t2", plan: 440, step: "pr", status: "done", pull_request: true, issue: issueUrl(1250) },
   { id: "t3", plan: 408, step: "do", status: "failed", issue: issueUrl(1270), shape: { named_issue: true } },
   { id: "t4", plan: 409, step: "do", status: "cancelled", issue: issueUrl(1272), shape: { named_issue: true } },
+  { id: "t5", plan: 445, step: "fix", status: "running", issue: issueUrl(1266), shape: { named_issue: true } },
 ];
 const findings = () => ({
   board: { title: "Roadmap" },
@@ -562,6 +566,7 @@ const findings = () => ({
         sub(1264, "Fix the docs"), sub(1270, "Retry the sync"), sub(1272, "Tidy the log")],
     }),
     item(1264, "Fix the docs", { parent: 1195 }),
+    item(1266, "Fix the index", { parent: 1190 }),
     item(1280, "Feature", { children: [sub(1281, "Model"), sub(1264, "Fix the docs"), sub(1282, "View")] }),
     item(1282, "View", { parent: 1280, needs: [need(1281)] }),
   ],
@@ -581,9 +586,16 @@ async function claimCases() {
   assert.equal(said("#1251").textContent, "a step issue a run made");
   assert.equal(said("#1251").querySelector("a"), null);
   for (const ref of ["#1264", "#1250", "#1251"]) assert.equal(menu(ref), null, `${ref} isn't planned again`);
-  // On the board, the item a plan has gets no Plan it either.
-  assert.equal(row("#1264").querySelectorAll("button").length, 0);
-  assert.equal(row("#1264").querySelector("p.tracker-plan-note").textContent, "plan 443 works on it");
+  // On the board, the item a plan has gets no Plan it either; one whose parent isn't listed
+  // has a card of its own, which says what it is part of, with a link to it.
+  assert.equal(row("#1264"), undefined, "#1264 shows only in its parents' trees");
+  const index = row("#1266");
+  assert.equal(index.querySelectorAll("button").length, 0);
+  assert.equal(index.querySelector("p.tracker-plan-note").textContent, "plan 445 works on it");
+  assert.equal(index.querySelector(".tracker-item-facts").textContent, "part of #1190");
+  const parent = index.querySelector(".tracker-item-facts a");
+  assert.equal(parent.getAttribute("href"), url(1190));
+  assert.equal(parent.getAttribute("aria-label"), "#1190, the issue it is part of (opens a new tab)");
 
   // One whose plan failed or was cancelled can be planned again, and says so.
   assert.equal(said("#1270").textContent, "plan 408 failed on it");
@@ -877,7 +889,7 @@ async function treeReadCases() {
   assert.deepEqual(asked, ["/api/tracker/items?state=open&closed=false&depth=1"]);
   assert.ok(!treeOf("#1800").hidden, "a small tree starts open, read one level deep");
   assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  Show 1 more sub-issue", "#1802 Run | open · needs #1801",
-    "1 closed hidden"]);
+    "1 closed sub-issue hidden"]);
   const more = treeOf("#1800").querySelector('button[aria-label="Show 1 more sub-issue of #1801"]');
   assert.equal(more.getAttribute("title"), "Reads them from GitHub");
   assert.ok(treeOf("#1850").hidden);
@@ -887,7 +899,7 @@ async function treeReadCases() {
   // board status from their own items.
   await fire(more, "click");
   assert.deepEqual(treeAsks(), ["/api/tracker/items/tree?id=I_1800&closed=false"]);
-  assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  #1803 Parse needs | Todo", "#1802 Run | open · needs #1801", "1 closed hidden"]);
+  assert.deepEqual(outline(treeOf("#1800")), ["#1801 Parser | In progress", "  #1803 Parse needs | Todo", "#1802 Run | open · needs #1801", "1 closed sub-issue hidden"]);
 
   // Opening a big tree reads it, saying so in its row; its notes show in the row too.
   let wait = held();
@@ -965,6 +977,100 @@ async function closedAskCases() {
   stored.set("p2pagents-board-closed", "hidden");
 }
 
+// ---------- the text flow (#2022) ----------
+// #1863's sub-issues, as GitHub lists them: #1864 needs #1849, which GitHub lists last, and
+// #1866 needs #1864. #1891's #1925 is a board item too, and #1920 needs #1926, under #1925.
+// #1944 is a run's issue: plan 1396 runs 8 steps for it, 6 done, and none of its sub-issues is
+// closed yet; GitHub lists #1940, added before the run, last. Plan 1166 works on #1864.
+const flowBoard = () => cached([
+  item(1863, "Board items text flow", {
+    status: "In progress", sub_issues: [0, 3],
+    children: [sub(1864, "Separators", { status: "Ready" }), sub(1866, "Order", { status: "Ready" }),
+      sub(1849, "Plan the change", { status: "Ready" })],
+  }),
+  item(1864, "Separators", { parent: 1863, status: "Ready", needs: [need(1849, { state: "open" })] }),
+  item(1866, "Order", { parent: 1863, status: "Ready", needs: [need(1864, { state: "open" })] }),
+  item(1849, "Plan the change", { parent: 1863, status: "Ready" }),
+  item(1891, "Azure Boards as a tracker with one pattern for every work item", {
+    sub_issues: [16, 26], agent: "boss", assignees: ["mcbelton"],
+    children: [sub(1920, "Docs"), sub(1925, "Work items", { children: [sub(1926, "Fields")] })],
+  }),
+  item(1920, "Docs", { parent: 1891, needs: [need(1926)] }),
+  item(1925, "Work items", { parent: 1891, agent: "belton-devbox-ai", assignees: ["mcbelton"], children: [sub(1926, "Fields")] }),
+  item(1944, "Plan run", {
+    sub_issues: [0, 8],
+    children: [1945, 1946, 1947, 1948, 1949, 1950, 1951, 1940].map((n) => sub(n, `Step ${n}`)),
+  }),
+], minutesAgo(0));
+const runTasks = () => [
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
+    id: `r${n}`, plan: 1396, step: `s${n}`, status: n <= 6 ? "done" : n === 7 ? "running" : "waiting",
+    plan_issue: issueUrl(1944),
+  })),
+  // An older run for the same issue, which the newest one's progress replaces.
+  { id: "old", plan: 1390, step: "s1", status: "failed", plan_issue: issueUrl(1944) },
+  { id: "w", plan: 1166, step: "fix", status: "running", issue: issueUrl(1864), shape: { named_issue: true } },
+];
+const factsOf = (n) => row(n).querySelector(".tracker-item-facts").textContent;
+
+async function flowCases() {
+  reset();
+  answer = () => ({ body: flowBoard() });
+  sandbox.state.tasks = runTasks();
+  await page.openTrackerItems();
+
+  // Each board item shows once: a sub-issue of a listed item only in its tree, at any level.
+  assert.deepEqual(titles(), ["#1863 Board items text flow", "#1891 Azure Boards as a tracker with one pattern for every work item",
+    "#1944 Plan run"]);
+
+  // Every fact on a card is set apart with " · ": what its progress counts, then the rest.
+  assert.equal(factsOf("#1891"), "16 of 26 closed · agent boss · assigned to mcbelton");
+  assert.equal(row("#1891").querySelector(".tracker-item-done").textContent, "16 of 26 closed");
+  // A run's issue: its closed sub-issues, and how far the newest plan whose run works on it is,
+  // with a link to that plan's card.
+  assert.equal(factsOf("#1944"), "0 of 8 closed · plan 1396: 6 of 8 steps done");
+  assert.equal(row("#1944").querySelector(".tracker-item-facts a").getAttribute("href"), "#plan-1396");
+  // The facts sit with the title, so they wrap under it, where it starts, and are whole: no
+  // tooltip stands in for words cut off.
+  for (const n of ["#1863", "#1891", "#1944"]) {
+    const main = row(n).querySelector(".tracker-item-main");
+    assert.deepEqual(main.children.map((c) => c.className), ["task-title tracker-item-title", "tracker-item-facts muted small"]);
+    assert.equal(main.querySelector(".tracker-item-facts").getAttribute("title"), null);
+  }
+
+  // On a sub-issue's line too: its status, its open needs and the plan that works on it.
+  const tree = treeOf("#1863");
+  const line = ownLine(nodeOf(tree, "#1864"));
+  assert.equal(line.children[1].textContent, "Ready · needs #1849 · plan 1166 works on it");
+  assert.equal(line.children[1].querySelector(".tracker-plan-note a").getAttribute("href"), "#plan-1166");
+  // Its title is whole, the same in its tooltip, and wraps between its words like a card's.
+  const long = treeOf("#1891").querySelectorAll("a").find((a) => a.textContent.startsWith("#1925"));
+  assert.equal(long.getAttribute("title"), "#1925 Work items");
+
+  // Sub-issues show in the order their needs set: what is needed first, else by number.
+  assert.deepEqual(outline(tree), [
+    "#1849 Plan the change | Ready",
+    "#1864 Separators | Ready · needs #1849 · plan 1166 works on it",
+    "#1866 Order | Ready · needs #1864",
+  ]);
+  // A need on an issue under a sub-issue puts that sub-issue first.
+  assert.deepEqual(outline(treeOf("#1891")), ["#1925 Work items | open", "  #1926 Fields | open", "#1920 Docs | open · needs #1926"]);
+  // A sub-issue added before the run, which GitHub lists last, takes its place by number.
+  assert.deepEqual(treeOf("#1944").querySelectorAll("a").map((a) => a.textContent.split(" ")[0]),
+    ["#1940", "#1945", "#1946", "#1947", "#1948", "#1949", "#1950", "#1951"]);
+
+  // Nothing in Board items' rules cuts a title or a fact: no ellipsis, no line kept from
+  // wrapping but the progress's few words, and no width cap on the facts.
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  const rules = [...css.matchAll(/^([^{}\n]*\.tracker-(?:item|node|unit)[^{}\n]*)\{([^}]*)\}/gm)];
+  assert.ok(rules.length > 5);
+  for (const [, selector, body] of rules) {
+    assert.doesNotMatch(body, /text-overflow|overflow:\s*hidden|max-width:\s*\d+%/, selector);
+    if (!/\.tracker-item-done\s*$/.test(selector.trim())) assert.doesNotMatch(body, /white-space:\s*nowrap/, selector);
+  }
+  sandbox.state.tasks = [];
+}
+
 const sections = {
   shown: async () => {
     await treeCases();
@@ -972,6 +1078,7 @@ const sections = {
     await filterCases();
     await actionCases();
   },
+  flow: flowCases,
   subs: subCases,
   units: unitCases,
   claims: claimCases,

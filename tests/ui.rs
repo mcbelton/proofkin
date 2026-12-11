@@ -16898,8 +16898,8 @@ fn board_items_cases(section: &str) {
 
 /// Board items shows each item on one line on a fake board, with its open sub-issues in
 /// nested lists three levels down (a closed one only above an open one, and "N closed
-/// hidden"), each a link (reached by Tab in tree order) with its board status and open
-/// needs; Show closed sub-issues shows them all and is remembered; items with every
+/// sub-issues hidden"), each a link (reached by Tab in tree order) with its board status and
+/// open needs; Show closed sub-issues shows them all and is remembered; items with every
 /// sub-issue done go last; the filter keeps matching items and sub-issues and the counts
 /// follow it; a tree with more than 5 open sub-issues starts closed and opens with its
 /// toggle. Plan it and Draft with a model… on the item's line work on the tree; a cycle
@@ -16976,6 +16976,17 @@ fn board_items_read_a_sub_issue_tree_past_the_first_level_when_it_opens() {
 #[test]
 fn board_items_ask_for_closed_sub_issues_only_when_the_switch_is_on() {
     board_items_cases("closed");
+}
+
+/// Board items' text flows (#2022): every fact on a card's line and a sub-issue's line is set
+/// apart with " · " (status, needs, the plan that works on it, and progress that says what
+/// it counts: "0 of 8 closed · plan 1396: 6 of 8 steps done"); facts sit with the title, so
+/// they wrap under it where it starts, and no rule cuts a title or a fact; sub-issues show in
+/// the order their needs set, else by number; and an item in a listed item's tree shows only
+/// there, while one whose parent isn't listed says what it is part of, with a link.
+#[test]
+fn board_items_set_facts_apart_wrap_them_whole_order_sub_issues_by_needs_and_list_each_once() {
+    board_items_cases("flow");
 }
 
 /// Runs one section of the plan colors' cases (tests/plan_colors.test.cjs) in node, which
