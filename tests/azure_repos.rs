@@ -1356,3 +1356,80 @@ async fn without_work_items_permission_a_run_tracked_in_azure_boards_goes_on_unt
     boss.shutdown().await;
     worker.shutdown().await;
 }
+
+/// Issue #1891: with the account of the repository its owner connected in the Azure DevOps
+/// project, Plan › Draft's read of an existing work item (`ado:acme/app#1`) gets its title,
+/// description, acceptance criteria and discussion as plain text, and a plan whose `track:`
+/// names it starts its run's tracking on it, though no tracker is linked: the run reads the work
+/// item, says there which run works on it, and puts a Task per step under it, with no work item
+/// of its own and the work item's state as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_drafted_for_and_run_on_an_existing_work_item_reads_it_and_puts_its_tasks_under_it()
+{
+    let _az = FAKE_AZ.lock().await;
+    let story = json!({
+        "id": 1,
+        "type": "User Story",
+        "title": "Export orders as CSV",
+        "description": "<div>Customers export their orders.</div>",
+        "acceptanceCriteria": "<ul><li>A header row</li></ul>",
+        "state": "New",
+        "parent": null,
+        "comments": [{ "text": "<div>Use UTF-8.</div>", "by": "Ada Lovelace" }],
+    });
+    let world = World::new(json!({ "prs": [], "boards": { "items": [story] } })).await;
+    world.connect(&world.boss_profile).await;
+    let profile = &world.boss_profile;
+
+    let named = proofkin::plan_draft::Subject::parse("ado:acme/app#1")
+        .unwrap()
+        .unwrap();
+    let read = proofkin::plan_draft::read_issue(profile, &named)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.text,
+        "ado:acme/app#1 Export orders as CSV\n\n\
+         Description:\nCustomers export their orders.\n\n\
+         Acceptance criteria:\nA header row\n\n\
+         Discussion, oldest first:\nAda Lovelace on 2026-12-01:\nUse UTF-8."
+    );
+
+    let before = world.commands().len();
+    let plan = Plan::parse("track: ado:acme/app#1\nsay @worker:app Say hello").unwrap();
+    let tracking = tracker::start(profile, &plan, "r1", "boss", &tracker::PlanInfo::default())
+        .await
+        .unwrap()
+        .expect("the run is tracked on the work item");
+    let issue = tracking.tracked.issue.clone().unwrap();
+    assert_eq!(issue.number, 1);
+    assert_eq!(tracking.tracked.steps["say"].number, 2);
+    let items = world.state()["boards"]["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+    assert_eq!(items[1]["type"], "Task");
+    assert_eq!(items[1]["parent"], 1);
+    assert_eq!(items[0]["state"], "New");
+    let said = items[0]["comments"][1].as_str().unwrap_or_default();
+    assert!(
+        said.contains("works on this work item, tracked by Proofkin"),
+        "{items}"
+    );
+    // The run read work item 1, commented there, then made its Task and put it under work item
+    // 1, each call with az's own sign-in.
+    let ran = world.commands().split_off(before);
+    let boards: Vec<&str> = ran
+        .iter()
+        .map(String::as_str)
+        .filter(|command| command.starts_with("boards "))
+        .collect();
+    assert_eq!(
+        boards,
+        [
+            "boards work-item show",
+            "boards work-item update",
+            "boards work-item create",
+            "boards work-item relation add",
+        ],
+        "{ran:?}"
+    );
+}

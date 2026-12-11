@@ -36,7 +36,8 @@
 //! With a tracker linked (see [`crate::tracker`]), each run is tracked as a GitHub
 //! issue and each step as a sub-issue: `track: #12` works on issue 12, `track: <title>`
 //! names a new issue and `track: off` leaves the run untracked; `issue=#15` makes a
-//! step work on an existing issue.
+//! step work on an existing issue. `track: ado:acme/shop#12` works on work item 12 of an
+//! Azure DevOps project's Azure Boards instead: each step gets a Task under it.
 //!
 //! `kind: bug|feature|enhancement|docs|task` says what kind of work the plan is, and
 //! `about: <summary>` (with the lines indented under it) describes it in Markdown: the
@@ -762,12 +763,56 @@ impl std::fmt::Display for NamedIssue {
     }
 }
 
+/// An existing work item in an Azure DevOps project's Azure Boards, as `track:` names it
+/// (`ado:<organization>/<project>#N`, #1891): the run's Tasks go under it, and it tracks the
+/// run in that project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedWorkItem {
+    /// Its project, as `ado:<organization>/<project>` (see [`crate::tracker::BoardsProject`]).
+    pub project: String,
+    pub id: u64,
+}
+
+impl NamedWorkItem {
+    /// The work item `text` names: none when it names no Azure DevOps project (`ado:…`), and
+    /// an error when it does but isn't `ado:<organization>/<project>#N`.
+    pub fn parse(text: &str) -> Option<Result<Self>> {
+        let text = text.trim();
+        if !crate::tracker::names_boards(text) {
+            return None;
+        }
+        let form = || format!("{text:?} isn't a work item: write ado:<organization>/<project>#N");
+        let named = text
+            .rsplit_once('#')
+            .filter(|(_, id)| !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()))
+            .and_then(|(project, id)| Some((project, issue_number(id)?)))
+            .with_context(form)
+            .and_then(|(project, id)| {
+                let project = crate::tracker::BoardsProject::parse(project).with_context(form)?;
+                Ok(Self {
+                    project: project.to_string(),
+                    id,
+                })
+            });
+        Some(named)
+    }
+}
+
+impl std::fmt::Display for NamedWorkItem {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}#{}", self.project, self.id)
+    }
+}
+
 /// How a plan's run is tracked (`track:` line).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Track {
     /// `track: #12` or `track: owner/repo#12`: the run works on this issue.
     Issue(NamedIssue),
+    /// `track: ado:<organization>/<project>#12`: the run works on this work item in Azure
+    /// Boards (#1891).
+    WorkItem(NamedWorkItem),
     /// `track: <title>`: a new issue with this title tracks the run.
     New(String),
     /// `track: off`: the run isn't tracked.

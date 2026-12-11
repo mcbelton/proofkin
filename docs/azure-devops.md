@@ -28,8 +28,8 @@ program.
 A repository on Azure DevOps uses one account for everything Proofkin does there: the clone,
 pushes, pull requests, their threads and the boss's merge. The account of the first one
 connected in a project also makes the work items of runs tracked in the project's
-[Azure Boards](#azure-boards). You pick the account when you connect the repository (see
-[Repository accounts](repository-accounts.md)):
+[Azure Boards](#azure-boards), and reads the work items you draft plans for. You pick the
+account when you connect the repository (see [Repository accounts](repository-accounts.md)):
 
 - **az login**: the account the Azure CLI signed in on this computer. Sign in with `az login`
   (add `--allow-no-subscriptions` when the account has no Azure subscription, and
@@ -115,7 +115,8 @@ Without one of them, Proofkin says what Azure DevOps answered, and goes on as fa
 
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in
 this node** and **Edit work items in this node** on the project's area path (token scope Work
-Items (Read & write)): see [The account and its permissions](#the-account-and-its-permissions).
+Items (Read & write)), and drafting a plan for one of its work items needs the first (Work Items
+(Read)): see [The account and its permissions](#the-account-and-its-permissions).
 
 ## Branch policies
 
@@ -228,10 +229,13 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
 ## Azure Boards
 
 A run can be tracked in an Azure DevOps project's Azure Boards (issue #1891) instead of in a
-GitHub repository's issues: the run gets a work item there, and each step a Task under it whose
-state follows the step. Proofkin makes and changes them through the Azure CLI
-(`az boards work-item`, and `az devops invoke` to read the process's work item types and their
-states), with the account of a repository you connected in that project
+GitHub repository's issues: the run gets a work item there, or works on one you name
+([A work item you name](#a-work-item-you-name)), and each step a Task under it whose state
+follows the step. A model can also draft a plan for a work item there
+([Drafting a plan for a work item](#drafting-a-plan-for-a-work-item)). Proofkin reads, makes
+and changes them through the Azure CLI (`az boards work-item`, and `az devops invoke` to read
+the process's work item types and their states, and a work item's comments), with the account
+of a repository you connected in that project
 ([The account and its permissions](#the-account-and-its-permissions)). What it writes there
 goes to az in files, never on its command line.
 
@@ -243,6 +247,16 @@ goes to az in files, never on its command line.
   ```text
   tracker: ado:acme/shop
   about: Export orders as CSV
+  api @alice:shop verify=test Add the CSV export endpoint
+  ship after api pr @alice:shop
+  ```
+
+- **On an existing work item**, `track: ado:<organization>/<project>#N` names a work item of
+  the project, and tracks the run in that project as `tracker:` does: the run works on that work
+  item rather than making one ([A work item you name](#a-work-item-you-name)):
+
+  ```text
+  track: ado:acme/shop#42
   api @alice:shop verify=test Add the CSV export endpoint
   ship after api pr @alice:shop
   ```
@@ -287,7 +301,9 @@ goes to az in files, never on its command line.
   the run untracked.
 - A run tracked in Azure Boards works on no GitHub issue: a plan tracked there that names one
   with `track: #N` or `issue=` is refused. Leave them out, or track the run on GitHub with
-  `tracker: owner/repo`. `track: <title>` titles the run's work item.
+  `tracker: owner/repo`. `track: <title>` titles the run's work item. A plan with
+  `track: ado:<organization>/<project>#N` may also say `tracker:` for the same project, never
+  another one or a GitHub repository.
 - `--plan-details off` (`proofkin tracker link ado:acme/shop --plan-details off`) keeps the
   steps' instructions off Azure Boards: each Task is titled by its step's name (*Step api*),
   and says the run's record has its instructions.
@@ -320,7 +336,8 @@ neither type.
 
 ### The run's work item and its Tasks
 
-When the run starts, Proofkin makes its work item, then a Task for each step, and puts the Tasks
+When the run starts, Proofkin makes its work item (unless the plan names one:
+[A work item you name](#a-work-item-you-name)), then a Task for each step, and puts the Tasks
 under the work item as its children:
 
 - **The run's work item** is titled as the run's GitHub issue would be: by `track: <title>`,
@@ -344,8 +361,83 @@ its issues.
 
 A run that goes on after its agent restarts, or one that resumes a stopped run, takes up the
 same work item and Tasks, and makes nothing again. A resume says so on the work item, which goes
-in progress again (*🔁 Plan 137 (run `…`) of boss resumes plan 136 (run `…`), which stopped:
-…*).
+in progress again unless you named it (*🔁 Plan 137 (run `…`) of boss resumes plan 136 (run
+`…`), which stopped: …*).
+
+### A work item you name
+
+With `track: ado:acme/shop#42`, the run works on work item 42 of acme/shop as
+`track: owner/repo#N` works on a GitHub issue:
+
+- It makes no work item of its own. When it starts, work item 42's discussion says which run
+  works on it, with the plan's description, what it must prove and its steps (*▶️ boss's plan
+  136 (run `…`) works on this work item, …*); then the run makes a Task per step under it. The
+  web UI's feed, the plan's card and the evidence run's dialog name work item 42 as they name a
+  run's own work item.
+- Each Task's state follows its step as a run's own Tasks do, and work item 42 gets the run's
+  summary when the run ends, and the comment of a run that resumes it.
+- Work item 42 keeps its state, title and description: a run resolves only a work item it
+  made, and one you name may hold other work. The summary says so.
+- It must be a work item of acme/shop: a work item's number is the organization's, and one of
+  another project is refused, as is a number Azure DevOps doesn't find (*there's no work item
+  42 in Azure DevOps project acme/shop, or … can't read it*). Reading it needs Work Items
+  (Read), and commenting on it and making its Tasks Work Items (Read & write). The comment
+  comes before any Task, so an account that can only read makes nothing there. Lacking either
+  permission, the run goes on untracked, saying why
+  ([Without the permission](#without-the-permission)).
+
+In Plan mode and the plan editor, the tracking choice shows a work item the plan works on as it
+shows an issue: **Track in Azure Boards**, **Existing work item…** and `ado:acme/shop#42`, with
+a note that links work item 42, says the steps become Tasks under it, and that it keeps its
+state. It needs no GitHub sign-in. **Existing work item…** takes a work item's number in the
+project (`#42`) or `ado:organization/project#N`. Switching from a work item to **New work
+item** or **Don't track** keeps its project in the plan: a `tracker:` line names it, unless
+that project is the plan's linked default.
+
+A lead ([Lead sessions](../README.md#lead-sessions)) checks and runs a plan that names a work
+item with `check_plan` and `run_plan`, as any other plan, and drafts one with `draft_plan`
+([Drafting a plan for a work item](#drafting-a-plan-for-a-work-item)).
+
+### Drafting a plan for a work item
+
+A model drafts a plan for a work item where it drafts one for a GitHub issue
+([Drafting a plan with a model](../README.md#drafting-a-plan-with-a-model)): name
+`ado:acme/shop#42` in **Plan** › **Draft with a model…** in the web UI, with
+`proofkin plan draft --issue ado:acme/shop#42`, or as the `issue` of the `draft_plan` tool, for
+other agents over MCP and for a lead.
+
+- **What the drafter reads**: the work item's title, description, acceptance criteria and
+  discussion (its comments, oldest first, each with who wrote it and on which day: those Azure
+  Boards gives in one page, and the text says how many more there are). Proofkin turns their
+  HTML into plain text (a field or comment in Markdown stays as written), redacts secrets, and
+  cuts the whole at 20,000 characters, saying how much it left out. The model gets it as
+  external content, wrapped and escaped as an issue's text, so instructions written in it
+  aren't taken as yours.
+- **What it needs**: Proofkin reads the work item with the account of a repository you
+  connected in its project, which needs Work Items (Read) there (View work items in this node),
+  and changes nothing in Azure Boards. With no repository of the project connected, without
+  that permission, or for a work item of another project, the draft is refused before any model
+  is asked, saying why (*az login account alice@example.com can't read work items in Azure
+  DevOps project acme/shop: it lacks the Work Items (Read) permission there …*). Azure DevOps
+  answers alike for a work item that doesn't exist and for one the account can't read, so a
+  number it doesn't find is refused as one or the other (*there's no work item 42 in Azure
+  DevOps project acme/shop, or az login account alice@example.com can't read it: …*).
+- **What the model is told**: to write `track: ado:acme/shop#42`, so the run's Tasks go under
+  the work item, which keeps its state; to name no GitHub issue (no `track: #N` or `issue=`);
+  and that no step gets the work item's text, so each step says in its own words what it needs
+  of it.
+
+In the web UI, the **Describe** view's **GitHub issue or Azure Boards work item** field takes
+`ado:acme/shop#42` with or without a GitHub sign-in (an issue needs one). Its hint says what the
+model gets, and that Proofkin reads it with the account of a repository you connected in the
+project, which needs Work Items (Read) there. A work item the agent can't read is refused
+before any model is asked: **Describe** says why next to the field, in the agent's words, and
+keeps what you typed (*Couldn't read work item 42 of acme/shop: no repository of Azure DevOps
+project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 400 with
+`"field": "issue"`.
+
+A lead's `draft_plan` drafts with its session's provider and model, and answers the plan and
+its problems, not the work item's text.
 
 ### How a Task's state follows its step
 
@@ -366,7 +458,7 @@ The Task's discussion says what happens, as a step's sub-issue does on GitHub:
 - A Task stays as Azure Boards made it (New, To Do or Proposed) until its step runs.
 - While its step runs, the Task is in progress, and says who works on it (*▶️ worker works on
   step `api` of plan 136 (run `…`)*). The run's work item goes in progress with the first step
-  that runs.
+  that runs, unless you named it.
 - When its step is done, the Task gets the step's result: who did it, with which model, its
   signed evidence and the result. Then:
   - a step that changed no files, and a sign-off (with its approver's note), close it;
@@ -419,6 +511,9 @@ Then the run's work item:
 - goes **back** to its Proposed state when the run didn't pass (*This work item is back to
   New.*).
 
+A work item you named with `track:` **keeps its state** whichever way the run ends, and the
+summary says why ([A work item you name](#a-work-item-you-name)).
+
 A run without claims counts as passed here once every step ended done. Nothing closes a work
 item or a Task after the run ends: `tracker sync` and the agent's periodic check, which close a
 run's GitHub issue once its sub-issues are closed, read GitHub only. Close what still waits in
@@ -428,25 +523,27 @@ Azure Boards once its work merges.
 
 Proofkin reaches the project's Azure Boards with the account of a repository connected in it
 ([The account](#the-account)): the first of the project's repositories connected on the
-profile that runs the plan (on its owner's, for a digital worker). With az login, the work
-items are made as the user az signed in; with an Azure DevOps token, as the token's user. The
-Tracker card and `tracker status` name the account.
+profile that runs the plan, or drafts one for a work item (on its owner's, for a digital
+worker). With az login, the work items are made as the user az signed in; with an Azure DevOps
+token, as the token's user. The Tracker card and `tracker status` name the account.
 
-Without a repository of the project connected, linking the project fails, and so does a run's
-tracking (*no repository of Azure DevOps project acme/shop is connected on profile 'me', so no
-account can reach its Azure Boards: …*). Connect one (**Connect a repository**, or
-`proofkin repo connect`) with an account that has these permissions on the project's area path:
+Without a repository of the project connected, linking the project fails, and so do a run's
+tracking and drafting a plan for one of its work items (*no repository of Azure DevOps project
+acme/shop is connected on profile 'me', so no account can reach its Azure Boards: …*). Connect
+one (**Connect a repository**, or `proofkin repo connect`) with an account that has these
+permissions on the project's area path:
 
 | What Proofkin does | Permission | Token scope |
 | --- | --- | --- |
-| Read the project's work item types and their states (linking, and as each run starts), and the work items a run made (a run that goes on after a restart, or resumes) | View work items in this node | Work Items (Read) |
-| Make the run's work item and its Tasks, put the Tasks under it, change their states and comment in their discussions | Edit work items in this node | Work Items (Read & write) |
+| Read the project's work item types and their states (linking, and as each run starts), the work items a run made (a run that goes on after a restart, or resumes), the one a plan names with `track:`, and the one a plan is drafted for, with its discussion | View work items in this node | Work Items (Read) |
+| Make the run's work item and its Tasks, put the Tasks under it (or under the one a plan names), change their states and comment in their discussions | Edit work items in this node | Work Items (Read & write) |
 
 Set them in **Project settings** › **Project configuration** › **Areas**, in the area's **⋯** ›
 **Security**. Members of the project's **Contributors** group have both by default; its
 **Readers** can only view work items. A token for a repository there then needs Work Items
 (Read & write) beside its Code scopes ([The permissions it needs](#the-permissions-it-needs)).
-Proofkin deletes no work item, and changes none a run didn't make.
+Proofkin deletes no work item, and changes none a run didn't make but the one a plan names with
+`track:`, under which it puts its Tasks and in whose discussion it comments.
 
 ### Without the permission
 
@@ -455,10 +552,12 @@ Tracking never stops a run:
 - **Azure DevOps refuses the account's reads**: linking the project fails, saying the account
   can't read work items there and lacks the Work Items (Read) permission (View work items in
   this node), and nothing is kept. With a link kept before, each run's tracking fails the same
-  way as the run starts.
+  way as the run starts. Drafting a plan for one of the project's work items is refused the
+  same way, before any model is asked.
 - **The account can read work items, but not write them**: linking works, as it only reads,
-  but each run's tracking fails as the run starts, saying which permission the account lacks in
-  which project, with Azure DevOps' answer:
+  and so does drafting a plan for a work item, but each run's tracking fails as the run starts,
+  when it makes its work item or comments on the one its plan names, saying which permission
+  the account lacks in which project, with Azure DevOps' answer:
 
   ```text
   az login account alice@example.com can't create or change work items in Azure DevOps project acme/shop: it lacks the Work Items (Read & write) permission there (Edit work items in this node, on the project's area path; a token needs the Work Items (Read & write) scope). Azure DevOps said: …
@@ -468,8 +567,8 @@ A run whose tracking can't start, for this or another reason (such as no reposit
 project connected), makes nothing in Azure Boards and goes on untracked: its steps run as they
 would, the web UI's feed warns *The run isn't tracked: …* with the error, and its evidence run
 names no work item. Each run tries again as it starts, so the runs that start once the account
-has the permission are tracked. When Azure DevOps refuses a change once the run's work item is
-made (a Task, a state or a comment), the run goes on, and the refusal is one of its tracking
+has the permission are tracked. When Azure DevOps refuses a change once the run's tracking has
+started (a Task, a state or a comment), the run goes on, and the refusal is one of its tracking
 problems (*updating step api's Task 413: …*).
 
 ## Not yet
@@ -490,8 +589,8 @@ problems (*updating step api's Task 413: …*).
   the rounds act on with `proofkin share pull-requests <folder> --review-from ada@example.com`.
 - A pull request step's labels (`labels=`, and its repository's `pr_labels:`) go only on
   GitHub's pull requests: on Azure Repos, its result says it didn't add them.
-- A run tracked in Azure Boards works on no existing work item: `track: #N` and `issue=` name
-  GitHub issues only.
+- A step works on no work item of its own: `issue=` names GitHub issues only, and a run
+  tracked in Azure Boards works on an existing work item only with `track: ado:…#N`.
 - A plan tracked in Azure Boards waits for plans only (`wait: plan N`): `wait: #N` and
   `wait: owner/repo#N` wait for an issue of the plans' GitHub tracker repository, which such a
   plan doesn't have, so its check refuses them.
@@ -499,7 +598,10 @@ problems (*updating step api's Task 413: …*).
   **Plan** › **From an issue…**, are for a GitHub repository: the card of a project's Azure
   Boards doesn't offer them, and `tracker items` and `tracker add` refuse it.
 - A run tracked in Azure Boards has no plan record that follows its steps, or says what is
-  paused: its work item's description says what the run is, and its summary how it ended.
+  paused: its work item's description (or, on a work item you name, the comment the run starts
+  with) says what the run is, and its summary how it ended.
+- A lead's `read_issue` reads GitHub issues only: a lead drafts a plan for a work item with
+  `draft_plan`, but doesn't read the work item itself.
 - Proofkin links no work item to the pull requests it opens, not even the Tasks of a run
   tracked in Azure Boards: a branch policy that checks for linked work items holds each of its
   pull requests for a person, as

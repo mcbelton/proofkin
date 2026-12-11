@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-NAMED",
+      "area": "tracking",
+      "claim": "`track: ado:<organization>/<project>#N` in a plan, in any case, names an existing work item of that Azure DevOps project's Azure Boards, and is kept with the plan. It tracks the run in that project, with the profile's link to it if it has one, even where the profile links a GitHub repository, and names no GitHub repository or issue. `tracker:` may name the same project beside it, but a plan whose `tracker:` names another project or a GitHub repository is refused, as is one whose steps name GitHub issues (`issue=`), and what isn't `ado:<organization>/<project>#N` (no number, a number that isn't a positive whole number, no project) is refused.",
+      "tests": [
+        "lib::tracker::boards::track_names_an_existing_work_item_which_tracks_the_run_in_its_project"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-RUN",
+      "area": "tracking",
+      "claim": "A run whose plan names an existing work item works on it as `track: owner/repo#N` works on a GitHub issue, through the fake az the Azure Repos tests use, with the account of the repository connected in its project even without a tracker link: the run makes no work item of its own, comments on that one which run works on it (with the plan's steps) before it makes anything, puts a Task per step under it, and comments the run's summary there when it ends, saying the work item keeps its state because the run didn't make it. The Tasks follow their steps as a run's own do. The named work item keeps its state, title and description, a run that resumes the stopped run takes it and its Tasks up without making them again and only comments there, and no other work item is changed.",
+      "tests": [
+        "lib::tracker::boards::a_run_on_a_named_work_item_puts_its_tasks_under_it_comments_there_and_keeps_its_state",
+        "azure_repos::a_plan_drafted_for_and_run_on_an_existing_work_item_reads_it_and_puts_its_tasks_under_it"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-PERMISSION",
+      "area": "tracking",
+      "claim": "Reading the work item a plan names needs Work Items (Read), and commenting on it and making its Tasks Work Items (Read & write): without either, starting the run's tracking says plainly which permission the repository account lacks in which project, with Azure DevOps' words, and makes or changes nothing, and the plan drafter can't read it without Work Items (Read) either. A work item of another project of the organization is refused for the run and for the drafter, though the account may read it. One Azure DevOps doesn't find (TF401232, its answer both for a work item that doesn't exist and for one the account can't read) is refused for the run and for the drafter saying it is one or the other, not that the account lacks a permission, and nothing is made or changed.",
+      "tests": [
+        "lib::tracker::boards::a_named_work_item_needs_work_items_permissions_and_one_of_another_project_is_refused",
+        "lib::tracker::boards::a_work_item_that_doesnt_exist_is_refused_as_missing_or_unreadable"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-DRAFT",
+      "area": "plans",
+      "claim": "Plan › Draft (POST /api/plans/draft, plan draft --issue, the draft_plan MCP tool and the Develop lead's draft_plan tool) takes a work item as `ado:<organization>/<project>#N` where it takes an issue, and the drafter reads its title, description, acceptance criteria and discussion through az with the account of a repository connected in its project (the comments oldest first, each with who wrote it and when), turned from Azure Boards' HTML into plain text with the HTML-to-text the code already has, secrets redacted and cut as an issue's text is; a malformed `ado:` reference is refused. They reach the drafter as external content, wrapped and escaped as an issue's text is, so a closing tag written in them can't end the envelope, with how to name the work item in `track:`; no sub-issue tree goes with a work item, and reading it changes nothing.",
+      "tests": [
+        "lib::tracker::boards::a_work_items_title_description_acceptance_criteria_and_discussion_reach_the_drafter_as_external_content",
+        "azure_repos::a_plan_drafted_for_and_run_on_an_existing_work_item_reads_it_and_puts_its_tasks_under_it"
+      ]
+    }
+  ]
+}

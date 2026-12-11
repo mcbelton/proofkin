@@ -961,7 +961,7 @@ mod tests {
     /// content, so what people wrote in it isn't taken as the owner's words.
     #[tokio::test]
     async fn a_plan_drafted_for_an_issue_gets_its_parent_and_text() {
-        use crate::plan_draft::{Ask, Available, prompt};
+        use crate::plan_draft::{Ask, Available, Subject, prompt};
         let fake = Fake::with(&[
             FakeIssue {
                 number: 12,
@@ -1003,7 +1003,7 @@ mod tests {
         };
         let draft_prompt = |number, issue| {
             let ask = Ask {
-                issue: Some(NamedIssue::Local(number)),
+                issue: Some(Subject::Issue(NamedIssue::Local(number))),
                 ..Ask::default()
             };
             prompt(&ask.request(Some(issue)), &available)

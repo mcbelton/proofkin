@@ -15,15 +15,25 @@
 // - `plans`: the Plans view's card names a plan's work item, and a wait on a GitHub issue never
 //   takes a work item of the same number for it;
 // - `composer`: the plan's tracking choice says what running it does in Azure Boards, looks
-//   nothing up on GitHub, and says such a run works on no GitHub issue; the Kind note, about
-//   GitHub's labels and issue types, isn't shown for it.
+//   nothing up on GitHub, and says such a run works on no GitHub issue but on a work item of the
+//   project, by its number; the Kind note, about GitHub's labels and issue types, isn't shown for
+//   it;
+// - `draft`: Plan › Draft with a model… (the plan editor's Describe view) takes an existing work
+//   item in Azure Boards (ado:<organization>/<project>#N) where it takes a GitHub issue, without a
+//   GitHub sign-in: its hint says what the model gets of it and what reading it needs, what isn't
+//   one is refused on the field before anything is sent, it goes as the draft's issue, and one
+//   the agent can't read is said by the field, why in the agent's words, keeping what was typed
+//   (an agent that restarts to finish its upgrade says so as a notice, not on the field);
+// - `workitem`: the tracking choice of a plan that works on a work item (as Plan › Draft writes
+//   it) shows it as it shows an issue, linked, in its project's Azure Boards even without a
+//   GitHub sign-in or a tracker link, and keeps the run there when another choice is made.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { app, loadApp, slice, statement } = require("./app-loader.cjs");
-const { Element, Node, document, body, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, body, $, fire, mount, newEvent } = require("./fake-page.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
@@ -427,10 +437,21 @@ async function composerCases() {
   // A title is the work item's.
   await write("track: Release notes\na @w1:app Do it");
   assert.match(squash(note.textContent), /^Running it makes the User Story “Release notes” in the Azure Boards of acme\/app, /);
-  // An existing issue: a run there works on none.
+  // An existing work item of the project, by its number; a GitHub issue: a run there works on none.
+  assert.equal(kind.querySelector('option[value="issue"]').textContent, "Existing work item…");
   kind.value = "issue";
   await fire(kind, "change");
-  assert.equal(squash(note.textContent), "A run tracked in Azure Boards can't work on a GitHub issue: choose New work item, or give a GitHub repository.");
+  assert.equal(squash(note.textContent),
+    "Type the number of a work item in the Azure Boards of acme/app: the run works on it, and its steps become Tasks under it.");
+  const number = $("#plan-track-issue");
+  assert.equal(number.getAttribute("placeholder"), "#12 or ado:organization/project#12");
+  number.value = "12";
+  await fire(number, "input");
+  assert.equal(input.value, "track: ado:acme/app#12\na @w1:app Do it");
+  assert.match(squash(note.textContent), /^Running it works on work item 12 in the Azure Boards of acme\/app: /);
+  await write("track: #12\na @w1:app Do it");
+  assert.equal(squash(note.textContent),
+    "A run tracked in Azure Boards can't work on a GitHub issue: name a work item there instead, choose New work item, or give a GitHub repository.");
   assert.equal(warned(), true);
   kind.value = "off";
   await fire(kind, "change");
@@ -457,7 +478,256 @@ async function composerCases() {
   assert.match(squash(kindNote.textContent), /^The run's issue is labelled bug/);
 }
 
-const sections = { settings: settingsCases, links: linksCases, plans: plansCases, composer: composerCases };
+// ---------- Plan › Draft with a model… (the plan editor's Describe view) ----------
+async function draftCases() {
+  mount(index, "form", 'class="plan-describe" id="plan-describe"');
+  const editor = document.createElement("textarea");
+  editor.setAttribute("id", "plan-editor-text");
+  body.append(editor);
+  // The page's own Describe wiring: Draft plan, and the issue field's hint as it is typed in.
+  const page = { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout,
+    Event: function Event(type) {
+      return newEvent(type);
+    } };
+  const sandbox = loadApp(page,
+    ...["let tracker = null;", "let planDrafting", "let draftListState", "let draftTree"].map(statement),
+    slice('$("#plan-describe").addEventListener("submit"', '$("#plan-draft-cancel")'),
+    slice('$("#plan-draft-issue").addEventListener("input"', '$("#plan-editor-close")'));
+  // The agent: each request as `METHOD path` with its body; `answer` answers it.
+  const requests = [];
+  let answer = (request) => assert.fail(`no request was expected: ${request.at}`);
+  const toasts = [];
+  Object.assign(sandbox, {
+    api: async (url, options = {}) => {
+      const request = { at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null };
+      requests.push(request);
+      const { status = 200, body: answered } = await answer(request);
+      if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });
+      return JSON.parse(JSON.stringify(answered));
+    },
+    toast: (text, kind) => toasts.push(kind ? `${kind}: ${text}` : text),
+    confirmDialog: async () => true,
+    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }) },
+    renderPlanDraftModels() {}, syncPlanDraftImages() {}, planDraftImages: () => null, showPlanDraftOffers() {},
+    planBuilder: { view: () => "text", setView() {} },
+    state: { me: null, playbook: null },
+  });
+  load(sandbox, "plan-text.js");
+  const field = $("#plan-draft-issue");
+  const hint = $("#plan-draft-issue-hint");
+  const error = $("#plan-draft-error");
+  const submit = $("#plan-draft-submit");
+  const options = (more) => ({ body: { providers: [{ provider: "copilot", model: "planner-1" }], tracker: null,
+    github_signed_in: false, max_goal: 4000, ...more } });
+  const typeIn = async (text) => {
+    field.value = text;
+    await fire(field, "input");
+  };
+  const draft = () => fire($("#plan-describe"), "submit");
+  const marked = () => [field.getAttribute("aria-invalid"), document.activeElement === field];
+
+  // Not signed in to GitHub (a tracker still linked): the field still takes a work item in Azure
+  // Boards, which needs no GitHub sign-in, and says an issue needs one.
+  answer = () => options({ tracker: "acme/app" });
+  await sandbox.showPlanDescribe();
+  assert.deepEqual(requests.map((r) => r.at), ["GET /api/plans/draft"]);
+  assert.equal(squash(field.parentNode.firstElementChild.textContent), "GitHub issue or Azure Boards work item (optional)");
+  assert.equal(field.getAttribute("placeholder"), "#42, owner/repo#42 or ado:organization/project#42");
+  assert.equal(field.disabled, false);
+  assert.equal(squash(hint.textContent), "Use ado:organization/project#N for a work item in Azure Boards. Sign in to GitHub to name an issue."
+    + " The model gets the work item's title, description, acceptance criteria and discussion.");
+  // What the model gets of the work item typed, and what reading it needs.
+  await typeIn("ado:acme/app#4");
+  assert.equal(squash(hint.textContent), "Use ado:organization/project#N for a work item in Azure Boards. Sign in to GitHub to name an issue."
+    + " The model gets the work item's title, description, acceptance criteria and discussion, read with the account of a"
+    + " repository you connected in acme/app: it needs Work Items (Read) there.");
+
+  // What isn't ado:organization/project#N, and an issue without a GitHub sign-in, are refused on
+  // the field before anything is sent.
+  for (const [typed, said] of [
+    ["ado:acme/app", "Name the work item as ado:organization/project#N, as its address on dev.azure.com names them."],
+    ["ado:acme corp/app#4", "Name the work item as ado:organization/project#N, as its address on dev.azure.com names them."],
+    ["#42", "Sign in to GitHub to name an issue (Settings › GitHub and the tracker), or name a work item in Azure Boards as"
+      + " ado:organization/project#N."],
+    ["the export bug", "Name the issue as #N or owner/repo#N, or a work item in Azure Boards as ado:organization/project#N."],
+  ]) {
+    await typeIn(typed);
+    assert.equal(field.getAttribute("aria-invalid"), null, "typing clears what was refused");
+    document.activeElement = body;
+    await draft();
+    assert.equal(error.textContent, said, typed);
+    assert.deepEqual(marked(), ["true", true], typed);
+  }
+  assert.equal(requests.length, 1, "nothing was sent");
+
+  // A work item alone is enough: it goes as the issue, with no sub-issue tree. One the agent
+  // can't read is said by the field, why in the agent's words, and what was typed stays.
+  const cannot = [
+    "no repository of Azure DevOps project acme/app is connected on profile 'boss', so no account can reach its Azure Boards:"
+      + " connect one of its repositories (Connect a repository, or proofkin repo connect) with an account that has Work Items"
+      + " (Read & write) in the project",
+    "az login account ada@example.com can't read work items in Azure DevOps project acme/app: it lacks the Work Items (Read)"
+      + " permission there (View work items in this node, on the project's area path; a token needs the Work Items (Read) scope)."
+      + " Azure DevOps said: az boards work-item show failed: ERROR: TF400813: The user 'ada@example.com' is not authorized to access"
+      + " this resource.",
+  ];
+  for (const why of cannot) {
+    await typeIn(" ado:acme/app#4 ");
+    document.activeElement = body;
+    answer = () => ({ status: 400, body: { error: why, field: "issue" } });
+    await draft();
+    assert.deepEqual(requests.at(-1), { at: "POST /api/plans/draft",
+      body: { goal: "", provider: "copilot", model: "planner-1", issue: "ado:acme/app#4" } });
+    assert.equal(error.textContent, `Couldn't read work item 4 of acme/app: ${why}`);
+    assert.deepEqual(marked(), ["true", true]);
+    assert.deepEqual([field.value, editor.value, submit.disabled, submit.textContent], [" ado:acme/app#4 ", "", false, "Draft plan"]);
+  }
+  // A refusal of something else is said in the agent's words, not on the field.
+  await typeIn("ado:acme/app#4");
+  answer = () => ({ status: 400, body: { error: "gpt-5.5 isn't a model allowed here: planner-1" } });
+  await draft();
+  assert.deepEqual([error.textContent, field.getAttribute("aria-invalid")], ["gpt-5.5 isn't a model allowed here: planner-1", null]);
+  // Turned away while the agent restarts to finish its upgrade (#1800): a notice to ask again
+  // once it's back, nothing wrong with the work item.
+  const restarting = "This agent is restarting in a moment to finish its upgrade. Ask again once it's back.";
+  await typeIn("ado:acme/app#4");
+  answer = () => ({ status: 503, body: { error: restarting, restarting: true } });
+  await draft();
+  assert.equal(error.querySelector(".restarting-notice")?.textContent, restarting);
+  assert.deepEqual([field.value, field.getAttribute("aria-invalid")], ["ado:acme/app#4", null]);
+
+  // Drafted: the plan works on the work item, for the tracking choice to show.
+  const plan = "// Drafted by copilot (planner-1): work item ado:acme/app#4\ntrack: ado:acme/app#4\nexport @w1:app Export orders as CSV\n";
+  answer = () => ({ body: { plan, problems: [], provider: "copilot", model: "planner-1", effort: null, tries: 1 } });
+  await draft();
+  assert.deepEqual([editor.value, error.textContent, toasts.at(-1)], [plan, "", "Drafted in 1 try: review the plan, then run it"]);
+
+  // Signed in to GitHub, with a tracker: an issue as before, a work item beside it; an issue
+  // the agent can't read is said by the field too.
+  editor.value = "";
+  answer = () => options({ tracker: "acme/app", github_signed_in: true });
+  await sandbox.showPlanDescribe();
+  await typeIn("");
+  assert.equal(squash(hint.textContent), "Use #N in acme/app, owner/repo#N for another repository, or ado:organization/project#N for a"
+    + " work item in Azure Boards. The model gets the issue's text.");
+  await draft();
+  assert.equal(error.textContent, "Say what the plan should do, or name an issue or a work item.");
+  await typeIn("#42");
+  answer = () => ({ status: 400, body: { error: "there is no issue #42 in acme/app", field: "issue" } });
+  await draft();
+  assert.equal(requests.at(-1).body.issue, "#42");
+  assert.equal(error.textContent, "Couldn't read issue #42: there is no issue #42 in acme/app");
+  assert.deepEqual(marked(), ["true", true]);
+}
+
+// ---------- the tracking choice of a plan that works on a work item ----------
+async function workItemCases() {
+  mount(index, "div", 'class="plan-track" id="plan-editor-track"');
+  const input = document.createElement("textarea");
+  input.setAttribute("id", "plan-editor-text");
+  body.append(input);
+  const requests = [];
+  const timers = [];
+  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, clearTimeout() {} },
+    "let tracker = null;", slice("const trackLookups", "let planTrack"));
+  Object.assign(sandbox, {
+    api: async (url) => {
+      requests.push(url);
+      return {};
+    },
+    // A lookup waits a moment before it asks: kept here, never run.
+    setTimeout: (callback) => timers.push(callback),
+  });
+  load(sandbox, "plan-text.js");
+  const linkTracker = vm.runInContext("(value) => { tracker = value; }", sandbox);
+  // Nothing linked, and not signed in to GitHub.
+  linkTracker(trackerState());
+  const box = $("#plan-editor-track");
+  let choice = null;
+  choice = sandbox.trackChoice(box, input, () => choice.sync(), () => true);
+  const kind = $("#plan-editor-track-kind");
+  const repo = $("#plan-editor-track-repo");
+  const number = $("#plan-editor-track-issue");
+  const note = $("#plan-editor-track-note");
+  const write = async (text) => {
+    // Typed in the plan's text, where the focus is then.
+    input.focus();
+    input.value = text;
+    await fire(input, "input");
+  };
+  const shownAs = () => [box.querySelector("label").firstElementChild.textContent,
+    kind.querySelectorAll("option").find((o) => o.value === kind.value).textContent,
+    number.parentNode.firstElementChild.textContent, number.value, repo.value];
+  const warned = () => note.className.split(" ").includes("warn");
+  const steps = "\nexport @w1:app Export orders as CSV";
+  const tasks = " Each Task's state follows its step, and each result is commented on it (one that may hold Microsoft 365"
+    + " content stays off Azure Boards).";
+
+  // The plan Plan › Draft wrote for a work item: shown without a GitHub sign-in or a tracker link,
+  // as the existing work item the run works on in its project's Azure Boards, linked as an issue
+  // is, and that it keeps its state. Nothing is looked up on GitHub.
+  await write(`track: ado:acme/app#4${steps}`);
+  assert.equal(box.hidden, false);
+  assert.equal(shown(number), true);
+  assert.deepEqual(shownAs(), ["Track in Azure Boards", "Existing work item…", "Work item", "ado:acme/app#4", "ado:acme/app"]);
+  assert.equal(squash(note.textContent), "Running it works on work item 4 in the Azure Boards of acme/app: its steps become Tasks under it."
+    + `${tasks} Work item 4 keeps its state; its discussion says when the run starts and how it ends.`);
+  assert.deepEqual(note.querySelectorAll("a").map(linkOf), [
+    ["work item 4", `${BOARDS}/_workitems/edit/4`, "Work item 4 in acme/app's Azure Boards (opens a new tab)"],
+    ["acme/app", `${BOARDS}/_boards`, "acme/app's Azure Boards (opens a new tab)"],
+  ]);
+  assert.equal(warned(), false);
+
+  // New work item keeps the run in that project, so the choice stays; Existing work item… asks
+  // for its number there.
+  kind.value = "off";
+  await fire(kind, "change");
+  assert.equal(input.value, `tracker: ado:acme/app\ntrack: off${steps}`);
+  assert.equal(box.hidden, false);
+  assert.equal(squash(note.textContent), "Nothing goes to Azure Boards: the run is kept under Evidence runs only.");
+  await write(`track: ado:acme/app#4${steps}`);
+  kind.value = "new";
+  await fire(kind, "change");
+  assert.equal(input.value, `tracker: ado:acme/app${steps}`);
+  assert.equal(box.hidden, false);
+  assert.match(squash(note.textContent), /^Running it makes a work item in the Azure Boards of acme\/app, with a Task per step under it\./);
+  kind.value = "issue";
+  await fire(kind, "change");
+  assert.deepEqual(shownAs(), ["Track in Azure Boards", "Existing work item…", "Work item", "", "ado:acme/app"]);
+  assert.equal(squash(note.textContent),
+    "Type the number of a work item in the Azure Boards of acme/app: the run works on it, and its steps become Tasks under it.");
+  number.value = "#7";
+  await fire(number, "input");
+  assert.equal(input.value, `track: ado:acme/app#7\ntracker: ado:acme/app${steps}`);
+  assert.match(squash(note.textContent), /^Running it works on work item 7 in the Azure Boards of acme\/app: /);
+  // One of another project moves the run there.
+  number.value = "ado:acme/web#9";
+  await fire(number, "input");
+  assert.equal(input.value, `track: ado:acme/web#9\ntracker: ado:acme/web${steps}`);
+  assert.match(squash(note.textContent), /^Running it works on work item 9 in the Azure Boards of acme\/web: /);
+  // A tracker: of another project, or a GitHub repository, beside it: said on the choice.
+  await write(`tracker: ado:acme/web\ntrack: ado:acme/app#4${steps}`);
+  assert.equal(squash(note.textContent), "The work item is in ado:acme/app, not ado:acme/web. Use its project in both fields.");
+  assert.equal(warned(), true);
+  assert.deepEqual([timers.length, requests.length], [0, 0], "nothing is looked up on GitHub for a work item");
+
+  // A GitHub repository linked: the work item's project still tracks the run, and nothing is
+  // looked up on GitHub; a tracker: naming the repository conflicts with it.
+  linkTracker(trackerState({ main: { repo: "acme/app", repo_url: "https://github.com/acme/app", login: "ada" }, signedIn: true }));
+  await write(`track: ado:acme/shop#42${steps}`);
+  assert.deepEqual(shownAs(), ["Track in Azure Boards", "Existing work item…", "Work item", "ado:acme/shop#42", "ado:acme/shop"]);
+  assert.match(squash(note.textContent), /^Running it works on work item 42 in the Azure Boards of acme\/shop: /);
+  await write(`tracker: acme/app\ntrack: ado:acme/shop#42${steps}`);
+  assert.deepEqual(shownAs().slice(0, 2), ["Track on GitHub", "Existing issue…"]);
+  assert.equal(squash(note.textContent), "The work item is in ado:acme/shop, not acme/app. Use its project in both fields.");
+  assert.equal(warned(), true);
+  assert.deepEqual([timers.length, requests.length], [0, 0], "nothing is looked up on GitHub for a work item");
+}
+
+const sections = {
+  settings: settingsCases, links: linksCases, plans: plansCases, composer: composerCases, draft: draftCases,
+  workitem: workItemCases,
+};
 const section = process.argv[2];
 assert.ok(sections[section], `say which section to run: ${Object.keys(sections).join(", ")}`);
 Promise.resolve()

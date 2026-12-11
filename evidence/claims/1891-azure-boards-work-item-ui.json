@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-UI-DRAFT",
+      "area": "web-ui",
+      "claim": "Plan › Draft with a model… (the plan editor's Describe view) takes an existing work item in Azure Boards as `ado:<organization>/<project>#N` where it takes a GitHub issue, without a GitHub sign-in, and sends it as the draft's issue with no sub-issue tree. Its hint says how to name either, that the model gets the work item's title, description, acceptance criteria and discussion, and that they are read with the account of a repository connected in its project, which needs Work Items (Read) there. What isn't `ado:<organization>/<project>#N`, and an issue without a GitHub sign-in, are refused on the field before anything is sent. The agent refuses a work item or issue it can't read before a model is asked, by its field (`\"field\": \"issue\"`), saying plainly why, such as that no repository of the project is connected or which permission the account lacks; the page says it by the field (Couldn't read work item N of organization/project: …), marking and focusing it, and keeps what was typed.",
+      "tests": [
+        "ui::plan_draft_takes_a_work_item_and_says_by_its_field_why_it_cant_be_read",
+        "ui::plan_draft_refuses_a_work_item_it_cant_read_by_its_field_saying_why"
+      ]
+    },
+    {
+      "id": "AZURE-BOARDS-WORK-ITEM-UI-TRACKING",
+      "area": "web-ui",
+      "claim": "The plan editor shows a plan's `track: ado:<organization>/<project>#N`, as Plan › Draft writes it, as it shows an issue the plan works on: its tracking choice says Existing work item… with the work item, in its project's Azure Boards (even with a GitHub repository linked, and without a GitHub sign-in or a tracker link), linking the work item's page and the project's Azure Boards, says its steps become Tasks under it and that it keeps its state, and looks nothing up on GitHub. Existing work item… takes a work item's number in the project, or a work item of another project, which moves the run there; New work item and Don't track keep the run in the project; a `tracker:` of another project or a GitHub repository beside it is warned of. The page reads the reference as the agent does, colors it as an issue, and says what it means at the caret.",
+      "tests": [
+        "ui::a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does",
+        "ui::the_plans_tracking_choice_says_what_a_run_tracked_in_azure_boards_gets",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::the_plan_editor_splits_plan_lines_into_their_parts_and_says_what_is_typed_at_the_caret"
+      ]
+    }
+  ]
+}
