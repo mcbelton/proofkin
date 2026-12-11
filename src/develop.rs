@@ -2027,6 +2027,21 @@ mod tests {
         }
     }
 
+    /// The lead is told about get_step, and to read a failed step's result (in get_plan, then
+    /// its whole output with get_step) before it answers why the step failed (#2135).
+    #[test]
+    fn the_lead_is_told_to_read_a_failed_steps_result_before_saying_why_it_failed() {
+        let text = instructions();
+        for said in [
+            "- `get_step`: one step of a plan, by the plan's id and the step's name",
+            "**Before you answer why a step failed, read its result.**",
+            "`get_plan` first: a failed step's starts with why it failed.",
+            "the step's whole output with `get_step`.",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+    }
+
     #[test]
     fn a_session_is_kept_in_an_owner_only_file_and_listed_newest_first() {
         let dir = tempfile::tempdir().unwrap();

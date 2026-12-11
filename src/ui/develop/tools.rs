@@ -177,11 +177,16 @@ pub(super) fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "get_plan",
-            "description": "One plan by its id: the line state gives it (its id, title, issue \
-                            and state, with what holds it and how many of its steps are done, \
-                            running, waiting, failed, skipped or cancelled), then each of its \
-                            steps in full: its id, status, where it runs, its live progress \
-                            and its run.",
+            "description": format!(
+                "One plan by its id: the line state gives it (its id, title, issue and state, \
+                 with what holds it and how many of its steps are done, running, waiting, \
+                 failed, skipped or cancelled), then each of its steps in full: its id, status, \
+                 where it runs, its live progress and its run. A step that has ended also has \
+                 its result: its output, cut at {} characters, which for a failed step starts \
+                 with why it failed; and its checks, each with whether it passed and how long \
+                 it took. get_step gives one step's whole output.",
+                reads::MAX_RESULT_CHARS
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -192,6 +197,29 @@ pub(super) fn tools_list() -> Vec<Value> {
                     },
                 },
                 "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "get_step",
+            "description": format!(
+                "One step of a plan, by the plan's id and the step's name: its task and status, \
+                 then, once it has ended, why it failed (for a failed step), its checks, each \
+                 with whether it passed and how long it took, and its whole output, cut at {} \
+                 characters. Read it for why a step failed when its result in get_plan was \
+                 cut.",
+                reads::MAX_STEP_CHARS
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The plan's id, as state shows it.",
+                    },
+                    "step": text("The step's name in its plan, as get_plan shows it."),
+                },
+                "required": ["plan", "step"],
             },
         }),
         json!({
@@ -671,6 +699,7 @@ fn doing(name: &str, arguments: &Value) -> String {
     match (name, number) {
         ("state", _) => "Reading what the agents are doing".to_owned(),
         ("get_plan", _) => "Reading a plan".to_owned(),
+        ("get_step", _) => "Reading a plan step's output".to_owned(),
         ("capacity", _) => "Reading the agents' capacity".to_owned(),
         ("board_items", _) => "Reading the board".to_owned(),
         ("read_issue", Some(n)) => format!("Reading issue #{n}"),
@@ -702,6 +731,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
     match name {
         "state" => Ok(state(s)),
         "get_plan" => get_plan(s, args),
+        "get_step" => get_step(s, args),
         "capacity" => super::connect::capacity_tool(s, args).map_err(anyhow::Error::msg),
         "board_items" => s.develop.github().board_items(&profile).await,
         "read_issue" => {

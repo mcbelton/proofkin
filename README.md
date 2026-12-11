@@ -10628,7 +10628,20 @@ kept plans change.
     - **Tasks** in no plan: the latest 20, with their status and live progress.
   - `get_plan`: one plan's steps in full, by its id (`{"id": 12}`): the line `state` gives
     the plan, then each of its steps with its task, status, where it runs, its live
-    progress and its run. For an id no plan has, it says the plan isn't found.
+    progress and its run. For an id no plan has, it says the plan isn't found. A step that
+    has ended (done, failed, skipped or cancelled) also has a short `result`: its output,
+    with secrets redacted, cut at 2,000 characters on a character boundary, saying so and
+    that `get_step` returns the rest. A failed step's result starts with why it failed, so
+    the cut keeps it: what stopped it, its pull request closed without being merged or the
+    checks that failed, as the plan view's step card says it; else that its model changed
+    nothing; else the first line of the Error its card in Tasks shows. It also has its
+    checks, each with whether it passed and how long it took. A step running or waiting has
+    neither (issue [#2135](https://github.com/mcbelton/proofkin/issues/2135)).
+  - `get_step`: one step of a plan, by the plan's id and the step's name
+    (`{"plan": 12, "step": "build"}`), so the lead can read a long error without loading
+    every step: its task and status, then, once it has ended, why it failed, its checks and
+    its whole output, with secrets redacted, cut at 20,000 characters. A plan or step that
+    isn't there is an error that says so, naming the plan's steps.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue on GitHub with its sub-issues and needs.
   - `read_pull_request`: a pull request's state, checks (with the failing job's log as a
@@ -10950,6 +10963,8 @@ before.
     another peer and cancel the retry.
   - A peer that went offline: resume on another peer that shares the folder.
   - Parallel pull requests that conflict: say so, and plan the fix.
+- **Why a step failed**: before answering, it reads the step's result in `get_plan`, then
+  its whole output with `get_step` when the result was cut.
 - **The owner's rules**: Proofkin drafts the plans (`draft_plan`) and the boss merges the
   pull requests; a person's review thread is never resolved without a fix or evidence;
   waits are released promptly, so a plan isn't left waiting on an issue whose work is

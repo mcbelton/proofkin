@@ -106,8 +106,9 @@ fn optional(args: &Value, name: &str) -> Result<Option<String>> {
     }
 }
 
-/// The `plan` and `step` arguments: a plan running here, and one of its steps.
-fn step_args(args: &Value) -> Result<(u64, String)> {
+/// The `plan` and `step` arguments: a plan (running here, for these tools), and one of its
+/// steps.
+pub(super) fn step_args(args: &Value) -> Result<(u64, String)> {
     let plan = args
         .get("plan")
         .and_then(number_value)

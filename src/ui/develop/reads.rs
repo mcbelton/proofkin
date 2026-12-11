@@ -1,5 +1,5 @@
-//! The read tools on this agent: `state`, `get_plan`, `get_run` and `lessons` (with the
-//! owner's decisions pinned first, for a turn on this agent).
+//! The read tools on this agent: `state`, `get_plan`, `get_step`, `get_run` and `lessons`
+//! (with the owner's decisions pinned first, for a turn on this agent).
 
 use super::*;
 use crate::plan::{Wait, WaitOn};
@@ -9,6 +9,14 @@ use crate::tracker::IssueRef;
 
 /// How much of a run's report the model reads, in characters.
 const MAX_REPORT_CHARS: usize = 20_000;
+/// How much of an ended step's output `get_plan` gives as its `result`, in characters:
+/// `get_step` gives the rest.
+pub(super) const MAX_RESULT_CHARS: usize = 2_000;
+/// How much of a step's output `get_step` gives, in characters.
+pub(super) const MAX_STEP_CHARS: usize = 20_000;
+/// How much of why a step failed `get_plan` and `get_step` give, in characters: as much as
+/// the plan view's step card shows.
+const MAX_FAILURE_CHARS: usize = 200;
 /// How many of the latest ended plans, and of the latest tasks on their own, `state` shows.
 const RECENT_PLANS: usize = 10;
 const RECENT_TASKS: usize = 20;
@@ -107,6 +115,121 @@ fn task_json(task: &TaskView) -> Value {
     })
 }
 
+/// Plan step `t` as `get_plan` gives it: as [`task_json`] gives a task, then, once it has
+/// ended (done, failed, skipped or cancelled), a short `result` (see [`Ended::result`]) and
+/// its `checks` (see [`checks_json`]). A step running or waiting has neither.
+fn step_json(t: &TaskView) -> Value {
+    let mut step = task_json(t);
+    if t.finished() {
+        step["result"] = json!(Ended::of(t).result(t));
+        step["checks"] = checks_json(t);
+    }
+    step
+}
+
+/// What a plan step that has ended ended with, as `get_plan` and `get_step` give it, with its
+/// secrets redacted (see [`crate::redact`]) before any of it is cut, so that no secret cut in
+/// two gets through.
+struct Ended {
+    /// For a failed step: why, in a line (see [`failure`]).
+    failure: Option<String>,
+    /// Its output, as its card in Tasks shows it: its Result, a failed step's Error, or why it
+    /// was skipped or cancelled.
+    output: String,
+}
+
+impl Ended {
+    fn of(t: &TaskView) -> Self {
+        let raw = t.output.as_deref().unwrap_or_default();
+        let output = crate::redact::redact(raw).0;
+        let failure = (t.status == "failed").then(|| failure(t, raw, &output));
+        Self { failure, output }
+    }
+
+    /// Why it failed, for a failed step, then its output: an output that starts with why, as
+    /// an Error often does, says it once.
+    fn text(&self) -> String {
+        match &self.failure {
+            Some(why) if self.output.trim().is_empty() => why.clone(),
+            Some(why) if !starts_with_line(&self.output, why) => {
+                format!("{why}\n\n{}", self.output)
+            }
+            _ => self.output.clone(),
+        }
+    }
+
+    /// `get_plan`'s `result` for step `t`: its [`Ended::text`], cut at [`MAX_RESULT_CHARS`]
+    /// on a character boundary, saying so and that `get_step` returns the whole output.
+    fn result(&self, t: &TaskView) -> String {
+        let text = self.text();
+        let Some((at, _)) = text.char_indices().nth(MAX_RESULT_CHARS) else {
+            return text;
+        };
+        let ask = json!({ "plan": t.plan, "step": t.step });
+        format!(
+            "{}\n[... cut: {} more characters. get_step returns the whole output: {ask}]",
+            &text[..at],
+            text[at..].chars().count()
+        )
+    }
+}
+
+/// Why failed step `t` failed, in a line, with its secrets redacted (`raw`: its Error, as its
+/// card in Tasks shows it; `output`: the same, redacted): as its step card says it (see
+/// [`crate::ui::plan_view`]), what stopped it, its pull request closed without being merged
+/// or the checks that failed; else that its model changed nothing, which its peer says after
+/// the model's reply; else its Error's first line.
+fn failure(t: &TaskView, raw: &str, output: &str) -> String {
+    // The card's line, unless it is only the Error's first line, which the card cut before
+    // its secrets were redacted: that is read again from the redacted Error. What stopped it
+    // the card redacted before it cut it; it is redacted again for a card kept from before.
+    let card = t
+        .card
+        .failure
+        .as_deref()
+        .filter(|why| !starts_with_line(raw, why));
+    let why = match card {
+        Some(why) => crate::redact::redact(why).0,
+        None => output
+            .trim_end()
+            .rsplit_once("\n\n")
+            .map(|(_, last)| last.trim())
+            .filter(|last| last.starts_with(crate::evidence::NO_CHANGES))
+            .or_else(|| first_line(output))
+            .unwrap_or("it failed")
+            .to_owned(),
+    };
+    crate::team::clip(&crate::team::one_line(&why), MAX_FAILURE_CHARS)
+}
+
+/// `text`'s first line that isn't blank, trimmed.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Whether `text`'s first line (see [`first_line`]) starts with `line`, which may have been
+/// cut short with an ellipsis (see [`crate::team::clip`]).
+fn starts_with_line(text: &str, line: &str) -> bool {
+    let line = crate::team::one_line(line.strip_suffix('…').unwrap_or(line));
+    first_line(text).is_some_and(|first| crate::team::one_line(first).starts_with(&line))
+}
+
+/// Ended step `t`'s checks, as its signed record has them (see [`crate::ui::plan_view`]):
+/// each one's name, whether it passed, and how long it took.
+fn checks_json(t: &TaskView) -> Value {
+    t.card
+        .checks
+        .iter()
+        .map(|check| {
+            json!({
+                "name": check.name,
+                "passed": check.passed,
+                "took": crate::check_history::span(check.millis),
+            })
+        })
+        .collect()
+}
+
 /// Peer `peer` in a line: its name and providers, how many of its slots are free as its load
 /// says (older peers don't send one), and why it is paused, if it is.
 fn peer_line(peer: &PeerInfo) -> String {
@@ -173,24 +296,69 @@ fn started(t: &TaskView) -> bool {
 }
 
 /// The `get_plan` tool: plan `id` in the line `state` gives it (see [`PlanLine`]), with what
-/// holds it, then each of its steps in full, and none of another plan's.
+/// holds it, then each of its steps in full (see [`step_json`]), and none of another plan's.
 pub(super) fn get_plan(s: &Shared, args: &Value) -> Result<Value> {
     let plan = args
         .get("id")
         .and_then(number_value)
         .context("give the plan's id, as in {\"id\": 12}")?;
     let resumes = pending_resumes(s);
-    // Read while the tasks are held; the plan's title is read once they aren't.
+    // Read while the tasks are held; the plan's title is read, and its steps' outputs
+    // redacted, once they aren't.
     let (line, steps) = {
         let tasks = s.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let steps: Vec<&TaskView> = tasks.iter().filter(|t| t.plan == Some(plan)).collect();
         if steps.is_empty() {
             bail!("plan {plan} isn't found");
         }
-        let full: Vec<Value> = steps.iter().map(|t| task_json(t)).collect();
-        (PlanLine::of(plan, &steps, &resumes), full)
+        let line = PlanLine::of(plan, &steps, &resumes);
+        let steps: Vec<TaskView> = steps.into_iter().cloned().collect();
+        (line, steps)
     };
+    let steps: Vec<Value> = steps.iter().map(step_json).collect();
     Ok(json!({ "plan": line.text(s), "steps": steps }))
+}
+
+/// The `get_step` tool: step `step` of plan `plan` (see [`upkeep::step_args`]), read from its
+/// task as `get_plan` reads it: the task and its status, then, once it has ended, why it failed
+/// (for a failed step), its checks and its whole output (see [`Ended`]), cut at
+/// [`MAX_STEP_CHARS`].
+pub(super) fn get_step(s: &Shared, args: &Value) -> Result<Value> {
+    let (plan, name) = upkeep::step_args(args)?;
+    // Read while the tasks are held; its output is redacted once they aren't.
+    let t = {
+        let tasks = s.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let steps: Vec<&TaskView> = tasks.iter().filter(|t| t.plan == Some(plan)).collect();
+        if steps.is_empty() {
+            bail!("plan {plan} isn't found");
+        }
+        // The latest task of the step, should it have had more than one.
+        let found = steps
+            .iter()
+            .rev()
+            .find(|t| t.step.as_deref() == Some(name.as_str()));
+        let Some(t) = found else {
+            let names: Vec<&str> = steps.iter().filter_map(|t| t.step.as_deref()).collect();
+            bail!(
+                "plan {plan} has no step {name}: its steps are {}",
+                names.join(", ")
+            );
+        };
+        TaskView::clone(t)
+    };
+    let mut answer = json!({ "plan": plan, "step": name, "task": t.id, "status": t.status });
+    if !t.finished() {
+        answer["note"] =
+            json!("It hasn't ended, so it has no output yet: get_plan gives its live progress.");
+        return Ok(answer);
+    }
+    let ended = Ended::of(&t);
+    if let Some(why) = ended.failure {
+        answer["failure"] = json!(why);
+    }
+    answer["checks"] = checks_json(&t);
+    answer["output"] = json!(develop::cut(&ended.output, MAX_STEP_CHARS));
+    Ok(answer)
 }
 
 /// A plan as its line says it (see [`PlanLine::text`]), read from its steps while the tasks
@@ -546,8 +714,9 @@ pub(super) fn lessons(profile: &Profile, here: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::fixture;
+    use super::super::tests::{fixture, secret};
     use super::*;
+    use crate::evidence::{CheckResult, Evidence, EvidenceKind};
     use crate::plan::waits::{Ending, IssueSeen, Running, Status, issue_status, plan_status};
     use crate::plan::{NamedIssue, Paused, RunPauses, StepState};
     use crate::protocol::{Phase, Progress};
@@ -759,6 +928,430 @@ mod tests {
         assert_eq!(listed["plans"][2], held_line(10), "{listed}");
         let read = serde_json::to_string_pretty(&listed).unwrap();
         assert!(read.chars().count() < STATE_CHARS, "{read}");
+        f.agent.shutdown().await;
+    }
+
+    /// A signed record of the checks a step ran: each its name, whether it passed and how
+    /// long it took, in milliseconds.
+    fn checked(checks: &[(&str, bool, u64)]) -> Evidence {
+        let id = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "worker", id, id, 1);
+        evidence.attempts = 2;
+        evidence.checks = checks
+            .iter()
+            .map(|&(name, passed, millis)| CheckResult {
+                name: name.to_owned(),
+                command: format!("cargo {name}"),
+                exit_code: Some(i32::from(!passed)),
+                passed,
+                fails_without_change: false,
+                millis,
+                output: String::new(),
+                cost: None,
+            })
+            .collect();
+        evidence
+    }
+
+    /// A step that failed on worker with `error`, and the record of its checks, if they ran.
+    fn failed(error: &str, evidence: Option<Evidence>) -> StepState {
+        StepState::Failed {
+            peer: Some("worker".to_owned()),
+            error: error.to_owned(),
+            evidence,
+            verified: true,
+            model: None,
+            note: None,
+            machine_stop: None,
+        }
+    }
+
+    /// A step done on worker with `output`, and the record of its checks, if they ran.
+    fn done(output: &str, evidence: Option<Evidence>) -> StepState {
+        StepState::Done {
+            peer: "worker".to_owned(),
+            output: output.to_owned(),
+            evidence,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+        }
+    }
+
+    /// Plan `plan` of `steps`, each its name and the state its run took it to, as the Tasks
+    /// view shows them (see [`crate::ui::apply_state`]), with tasks `plan * 100 + 1` on.
+    fn plan_of(s: &Shared, plan: u64, steps: Vec<(&str, StepState)>) {
+        let shown: Vec<TaskView> = (1..)
+            .zip(steps)
+            .map(|(n, (name, state))| {
+                let mut step = task(plan * 100 + n, "waiting", Some(plan));
+                step.step = Some(name.to_owned());
+                step.prompt = format!("Do the {name} step.");
+                step.target = "worker:app".to_owned();
+                crate::ui::apply_state(s, &mut step, &state);
+                step
+            })
+            .collect();
+        s.tasks.lock().unwrap().extend(shown);
+    }
+
+    #[tokio::test]
+    async fn get_plan_puts_a_failed_steps_reason_ahead_of_its_output_and_cuts_a_long_one() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        // The model's reports of its two attempts: long, in characters of several bytes.
+        let reports = format!(
+            "I changed the parser.\n\n{}\n\nAttempt 2 of 2, after these checks failed: lint",
+            "naïve café → ".repeat(300)
+        );
+        let lint = checked(&[("test", true, 3_000), ("lint", false, 500)]);
+        let nothing = "the model changed nothing, and step ship builds on this step's work";
+        let replied = format!("The change looks right to me.\n\n{nothing}");
+        let notes = Progress::new(Phase::Running, "writing the notes");
+        plan_of(
+            &s,
+            51,
+            vec![
+                ("build", done("Built it.", None)),
+                ("test", failed(&reports, Some(lint))),
+                ("review", failed(&replied, None)),
+                ("docs", failed(nothing, None)),
+                (
+                    "ship",
+                    StepState::Skipped {
+                        reason: "step review failed".to_owned(),
+                    },
+                ),
+                (
+                    "notes",
+                    StepState::Running {
+                        peer: "worker".to_owned(),
+                        progress: Some(notes),
+                    },
+                ),
+                ("tidy", StepState::Waiting),
+            ],
+        );
+
+        let answer = get_plan(&s, &json!({ "id": 51 })).unwrap();
+        let steps = answer["steps"].as_array().unwrap();
+        let result = |at: usize| steps[at]["result"].as_str().unwrap().to_owned();
+        assert_eq!(result(0), "Built it.");
+        // Why it failed first, as its card says it, then its Error: cut at 2,000 characters,
+        // on a character boundary, saying how much more there is and how to read it.
+        let text = format!("check lint failed\n\n{reports}");
+        let kept: String = text.chars().take(MAX_RESULT_CHARS).collect();
+        let more = text.chars().count() - MAX_RESULT_CHARS;
+        assert_eq!(
+            result(1),
+            format!(
+                "{kept}\n[... cut: {more} more characters. get_step returns the whole output: \
+                 {{\"plan\":51,\"step\":\"test\"}}]"
+            )
+        );
+        // That its model changed nothing, which its peer says after the model's reply.
+        assert_eq!(result(2), format!("{nothing}\n\n{replied}"));
+        // An Error that is why it failed says it once.
+        assert_eq!(result(3), nothing);
+        assert_eq!(result(4), "Skipped: step review failed");
+        // A step running or waiting has neither a result nor checks.
+        for step in &steps[5..] {
+            assert_eq!(step.get("result"), None, "{step}");
+            assert_eq!(step.get("checks"), None, "{step}");
+        }
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_ended_steps_checks_come_back_with_pass_or_fail_and_their_time() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let fmt = checked(&[("fmt", true, 754_000)]);
+        let ran = checked(&[
+            ("test", true, 3_000),
+            ("lint", false, 500),
+            ("e2e", true, 125_000),
+        ]);
+        plan_of(
+            &s,
+            52,
+            vec![
+                ("build", done("Built it.", Some(fmt))),
+                ("test", failed("I fixed the tests.", Some(ran))),
+                (
+                    "ship",
+                    StepState::Cancelled {
+                        peer: None,
+                        by: "you".to_owned(),
+                    },
+                ),
+            ],
+        );
+        let checks = json!([
+            { "name": "test", "passed": true, "took": "3.0 s" },
+            { "name": "lint", "passed": false, "took": "0.5 s" },
+            { "name": "e2e", "passed": true, "took": "2 min 5 s" },
+        ]);
+
+        let answer = get_plan(&s, &json!({ "id": 52 })).unwrap();
+        let steps = &answer["steps"];
+        assert_eq!(
+            steps[0]["checks"],
+            json!([{ "name": "fmt", "passed": true, "took": "13 min" }])
+        );
+        assert_eq!(steps[1]["checks"], checks);
+        // A step that ran no checks has none.
+        assert_eq!(steps[2]["checks"], json!([]));
+        let step = get_step(&s, &json!({ "plan": 52, "step": "test" })).unwrap();
+        assert_eq!(step["checks"], checks);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn get_step_returns_a_steps_whole_output() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let long = format!("I changed the parser.\n\n{}", "naïve café → ".repeat(1_000));
+        let longer = "word ".repeat(5_000);
+        let lint = checked(&[("lint", false, 500)]);
+        plan_of(
+            &s,
+            53,
+            vec![
+                ("test", failed(&long, Some(lint))),
+                ("docs", done(&longer, None)),
+                (
+                    "ship",
+                    StepState::Running {
+                        peer: "worker".to_owned(),
+                        progress: None,
+                    },
+                ),
+            ],
+        );
+
+        // get_plan cuts its output; get_step gives it whole, after why it failed and its
+        // checks.
+        let plan = get_plan(&s, &json!({ "id": 53 })).unwrap();
+        let result = plan["steps"][0]["result"].as_str().unwrap();
+        assert!(result.contains("\n[... cut: "), "{result}");
+        let step = get_step(&s, &json!({ "plan": 53, "step": "test" })).unwrap();
+        assert_eq!(
+            step,
+            json!({
+                "plan": 53,
+                "step": "test",
+                "task": 5301,
+                "status": "failed",
+                "failure": "check lint failed",
+                "checks": [{ "name": "lint", "passed": false, "took": "0.5 s" }],
+                "output": long,
+            })
+        );
+        let keys: Vec<&String> = step.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "plan", "step", "task", "status", "failure", "checks", "output"
+            ]
+        );
+        // An output longer than get_step gives is cut there, saying so.
+        let docs = get_step(&s, &json!({ "plan": 53, "step": "docs" })).unwrap();
+        assert_eq!(docs["output"], develop::cut(&longer, MAX_STEP_CHARS));
+        assert_eq!(docs.get("failure"), None);
+        // A step that hasn't ended has no output yet.
+        let ship = get_step(&s, &json!({ "plan": 53, "step": "ship" })).unwrap();
+        assert_eq!(ship["status"], "running");
+        assert_eq!(ship.get("output"), None, "{ship}");
+        // A plan or a step that isn't there.
+        let refused = |args: Value| get_step(&s, &args).unwrap_err().to_string();
+        assert_eq!(
+            refused(json!({ "plan": 54, "step": "test" })),
+            "plan 54 isn't found"
+        );
+        assert_eq!(
+            refused(json!({ "plan": 53, "step": "lint" })),
+            "plan 53 has no step lint: its steps are test, docs, ship"
+        );
+        assert_eq!(
+            refused(json!({ "step": "test" })),
+            "give the plan's id, as in {\"plan\": 12}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_a_steps_output_or_failure_never_comes_back_from_get_plan_or_get_step() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let token = secret();
+        // Its Error's first line is why it failed: its card cuts that line in the middle of
+        // the token. A result cut before it was redacted would split the second token.
+        let first = format!("{} {token} was refused", "x".repeat(190));
+        let error = format!("{first}\n\n{} {token} again", "z".repeat(1_744));
+        assert_eq!(error.find(&format!(" {token} again")), Some(1_989));
+        let stopped = StepState::Failed {
+            peer: Some("worker".to_owned()),
+            error: "the peer worker stopped".to_owned(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some(format!("worker stopped: its token {token} was revoked")),
+        };
+        let pushed = "Pushed to https://bob:s3cr3tpw@github.com/acme/app.";
+        plan_of(
+            &s,
+            55,
+            vec![
+                ("build", failed(&error, None)),
+                ("test", stopped),
+                ("ship", done(pushed, None)),
+            ],
+        );
+        {
+            // The line its card shows keeps part of the token.
+            let tasks = s.tasks.lock().unwrap();
+            let build = tasks.iter().find(|t| t.id == 5501).unwrap();
+            let card = build.card.failure.as_deref().unwrap();
+            assert!(card.ends_with(" ghp_a1B2…"), "{card}");
+        }
+
+        let mut read = vec![get_plan(&s, &json!({ "id": 55 })).unwrap()];
+        for step in ["build", "test", "ship"] {
+            read.push(get_step(&s, &json!({ "plan": 55, "step": step })).unwrap());
+        }
+        for answer in &read {
+            let text = answer.to_string();
+            for kept in [token.as_str(), "ghp_", "s3cr3tpw"] {
+                assert!(!text.contains(kept), "{kept} in {text}");
+            }
+            assert!(text.contains("[REDACTED"), "{text}");
+        }
+        let steps = &read[0]["steps"];
+        let result = steps[0]["result"].as_str().unwrap();
+        assert!(
+            result.starts_with(&format!(
+                "{} [REDACTED:github-token] was refused",
+                "x".repeat(190)
+            )),
+            "{result}"
+        );
+        assert!(result.contains("\n[... cut: "), "{result}");
+        assert_eq!(read[1]["failure"], format!("{} [REDACTE…", "x".repeat(190)));
+        assert_eq!(
+            read[2]["failure"],
+            "worker stopped: its token [REDACTED:github-token] was revoked"
+        );
+        assert_eq!(
+            steps[2]["result"],
+            "Pushed to https://bob:[REDACTED:url-password]@github.com/acme/app."
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// What stopped a step, longer than its step card's line, with a token where the card cuts
+    /// it: the card redacts it before it cuts it, so get_plan and get_step give no part of the
+    /// token.
+    #[tokio::test]
+    async fn a_token_where_the_step_card_cuts_what_stopped_a_step_never_comes_back() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let token = secret();
+        let stopped = StepState::Failed {
+            peer: Some("worker".to_owned()),
+            error: "the peer worker stopped".to_owned(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some(format!("{} {token} was revoked", "x".repeat(190))),
+        };
+        plan_of(&s, 56, vec![("build", stopped)]);
+
+        let plan = get_plan(&s, &json!({ "id": 56 })).unwrap();
+        let step = get_step(&s, &json!({ "plan": 56, "step": "build" })).unwrap();
+        let why = format!("{} [REDACTE…", "x".repeat(190));
+        assert_eq!(step["failure"], why);
+        assert_eq!(
+            plan["steps"][0]["result"],
+            format!("{why}\n\nthe peer worker stopped")
+        );
+        for answer in [&plan, &step] {
+            let text = answer.to_string();
+            assert!(!text.contains("ghp_"), "{text}");
+        }
+        f.agent.shutdown().await;
+    }
+
+    /// A step that ended and runs again (another round, a retry) keeps its earlier Error on its
+    /// task, and its earlier checks on its card, while it runs: neither comes back until it
+    /// ends again, and then only what it ended with.
+    #[tokio::test]
+    async fn a_step_running_again_has_no_result_or_checks_until_it_ends_again() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let lint = checked(&[("lint", false, 500)]);
+        let error = "I changed the parser.";
+        plan_of(&s, 57, vec![("build", failed(error, Some(lint)))]);
+        // Its Error, and how many checks its card has, once it is in `state`.
+        let apply = |state: StepState| {
+            let mut tasks = s.tasks.lock().unwrap();
+            let build = tasks.iter_mut().find(|t| t.id == 5701).unwrap();
+            crate::ui::apply_state(&s, build, &state);
+            (build.output.clone(), build.card.checks.len())
+        };
+        let running = apply(StepState::Running {
+            peer: "worker".to_owned(),
+            progress: Some(Progress::new(Phase::Running, "the model is working")),
+        });
+        assert_eq!(running, (Some(error.to_owned()), 1));
+
+        let plan = get_plan(&s, &json!({ "id": 57 })).unwrap();
+        let build = &plan["steps"][0];
+        assert_eq!(build["status"], "running");
+        assert_eq!(build.get("result"), None, "{build}");
+        assert_eq!(build.get("checks"), None, "{build}");
+        let step = get_step(&s, &json!({ "plan": 57, "step": "build" })).unwrap();
+        for field in ["failure", "checks", "output"] {
+            assert_eq!(step.get(field), None, "{step}");
+        }
+
+        let passed = checked(&[("lint", true, 700)]);
+        apply(done("Fixed the lint.", Some(passed)));
+        let plan = get_plan(&s, &json!({ "id": 57 })).unwrap();
+        let build = &plan["steps"][0];
+        assert_eq!(build["result"], "Fixed the lint.");
+        assert_eq!(
+            build["checks"],
+            json!([{ "name": "lint", "passed": true, "took": "0.7 s" }])
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// An output of characters of several bytes, longer than get_step gives: it is cut on a
+    /// character boundary (a cut at 20,000 bytes would fall inside one), saying how many more
+    /// characters there are; one just as long as get_step gives comes back whole.
+    #[tokio::test]
+    async fn get_step_cuts_a_long_output_of_multibyte_characters_on_a_character_boundary() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let whole = "→🦀".repeat(MAX_STEP_CHARS / 2);
+        let longer = format!("{whole}{}", "→🦀".repeat(5));
+        plan_of(
+            &s,
+            58,
+            vec![("docs", done(&longer, None)), ("notes", done(&whole, None))],
+        );
+
+        let docs = get_step(&s, &json!({ "plan": 58, "step": "docs" })).unwrap();
+        assert_eq!(
+            docs["output"],
+            format!("{whole}\n[... cut: 10 more characters]")
+        );
+        let notes = get_step(&s, &json!({ "plan": 58, "step": "notes" })).unwrap();
+        assert_eq!(notes["output"], whole);
         f.agent.shutdown().await;
     }
 
