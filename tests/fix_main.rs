@@ -17,6 +17,7 @@ use proofkin::audit::{AuditLog, AuditRecord, FixMainEvent};
 use proofkin::fix_main::hold::{health, holding};
 use proofkin::fix_main::{self, Boss, LivePlan, State, Verdict};
 use proofkin::plan::{Plan, Priority};
+use proofkin::plan_draft::Subject;
 use serde_json::{Value, json};
 
 const DIR: &str = "PROOFKIN_TEST_FIX_MAIN_GH_DIR";
@@ -236,7 +237,11 @@ impl FakeBoss {
 #[async_trait::async_trait]
 impl Boss for FakeBoss {
     async fn draft(&self, ask: proofkin::plan_draft::Ask) -> Result<String> {
-        let issue = ask.issue.map(|i| i.to_string()).unwrap_or_default();
+        let issue = match ask.issue {
+            Some(Subject::Issue(issue)) => issue.to_string(),
+            Some(Subject::WorkItem(item)) => item.to_string(),
+            None => String::new(),
+        };
         self.drafts
             .lock()
             .unwrap()

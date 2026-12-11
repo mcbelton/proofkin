@@ -247,10 +247,10 @@ impl Intake<'_> {
         );
         let ask = crate::plan_draft::Ask {
             goal: Some(goal),
-            issue: Some(NamedIssue::Qualified {
+            issue: Some(crate::plan_draft::Subject::Issue(NamedIssue::Qualified {
                 repo: repo.to_owned(),
                 number,
-            }),
+            })),
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {
