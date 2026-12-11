@@ -47,8 +47,8 @@ use crate::protocol::ReadyPullRequest;
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::reviews::{HostComment, HostThread};
 use crate::pulls::{
-    Asked, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck, MergeHost, Opened, PullHead,
-    PullRequestAsk, ReviewThreads, Status,
+    Asked, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck, MergeHost, MergedPullRequest,
+    Opened, PullHead, PullRequestAsk, PullRequestCheck, ReviewThreads, Status,
 };
 use crate::repo_account::{AzureRepo, Cli, OsCredentialStore, RepoAccount, RepoAccounts};
 
@@ -92,6 +92,12 @@ struct Build {
     /// Its latest Azure Pipelines build, whose log a CI round reads once it failed.
     build: Option<NonZeroU64>,
     state: BuildState,
+    /// Its result as a merged pull request's evidence records it (see
+    /// [`AzureRepos::merged_builds`]): `SUCCESS` or `FAILURE` once its build of the pull
+    /// request's current merge passed or failed, even if that result expired since (completing
+    /// the pull request updates its target branch); `IN_PROGRESS` while that build runs;
+    /// `EXPECTED` without a build of it there.
+    merged_result: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +475,89 @@ impl AzureRepos {
             .into_iter()
             .find(|build| build.state == BuildState::Failed)
             .map(|build| FailedCheck::azure_build(build.name, build.build)))
+    }
+
+    /// The Azure Pipelines builds of merged pull request `number` as the checks of its merged
+    /// head (#1894), as [`crate::pulls::ci::merged_checks`] reads a GitHub pull request's,
+    /// passing or not. Azure DevOps must report it completed, from `branch` of this repository,
+    /// at a full head commit. Each blocking build validation that applies to it is a required
+    /// check, named as the step's card names it, with its policy evaluation's verdict (see
+    /// [`Build::merged_result`]). Each build of the pull request's last merge is read
+    /// (`az pipelines build show`): it must have built this pull request, from its merged head
+    /// when Azure Pipelines names the head, and how long a finished one took is recorded.
+    pub async fn merged_builds(&self, number: u64, branch: &str) -> Result<MergedPullRequest> {
+        let pr = self.show(number).await?;
+        anyhow::ensure!(
+            state_of(&pr) == Some("MERGED")
+                && branch_of(&pr["sourceRefName"]) == Some(branch)
+                && pr["forkSource"].is_null(),
+            "Azure DevOps didn't confirm a merged pull request for this step's branch"
+        );
+        let head = source_commit(&pr)
+            .filter(|oid| {
+                matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .context("Azure DevOps didn't identify the merged head")?
+            .to_owned();
+        let mut checks = Vec::new();
+        for build in builds_of(&self.evaluations(number).await?)? {
+            let millis = match build.build.filter(|_| build.merged_result != "EXPECTED") {
+                Some(id) => self.build_millis(number, &head, &build.name, id).await?,
+                None => None,
+            };
+            checks.push(PullRequestCheck {
+                name: crate::redact::redact(&build.name).0,
+                required: true,
+                result: build.merged_result.to_owned(),
+                millis,
+            });
+        }
+        Ok(MergedPullRequest {
+            number,
+            head,
+            checks,
+        })
+    }
+
+    /// How long Azure Pipelines build `id` of build validation `name` took, once it finished
+    /// (`az pipelines build show`), after confirming that it built pull request `number`, from
+    /// `head` when it names the head it built.
+    async fn build_millis(
+        &self,
+        number: u64,
+        head: &str,
+        name: &str,
+        id: NonZeroU64,
+    ) -> Result<Option<u64>> {
+        let id_arg = format!("--id={id}");
+        let build = self
+            .az(&[
+                "pipelines",
+                "build",
+                "show",
+                &id_arg,
+                &self.organization(),
+                &self.project(),
+                "--output",
+                "json",
+            ])
+            .await
+            .with_context(|| format!("reading build {id} of `{name}`"))?;
+        let merge = format!("refs/pull/{number}/merge");
+        let built = build["triggerInfo"]["pr.sourceSha"].as_str();
+        anyhow::ensure!(
+            build["id"].as_u64() == Some(id.get())
+                && build["sourceBranch"].as_str() == Some(merge.as_str())
+                && built.is_none_or(|built| built.eq_ignore_ascii_case(head)),
+            "Azure Pipelines didn't confirm that build {id} of `{name}` built the pull request's \
+             merged head"
+        );
+        if build["status"].as_str() != Some("completed") {
+            return Ok(None);
+        }
+        let at = |field: &str| chrono::DateTime::parse_from_rfc3339(build[field].as_str()?).ok();
+        let took = at("finishTime").zip(at("startTime"));
+        Ok(took.and_then(|(end, start)| u64::try_from((end - start).num_milliseconds()).ok()))
     }
 
     /// The log a CI-fix round reads of failed build validation `check`: the logs of its Azure
@@ -1671,6 +1760,13 @@ fn builds_of(evaluations: &Value) -> Result<Vec<Build>> {
                     now: false,
                 },
             };
+            let current = context["buildIsNotCurrent"].as_bool() != Some(true);
+            let merged_result = match (evaluation["status"].as_str(), &state) {
+                (Some("approved"), _) if current => "SUCCESS",
+                (Some("rejected"), _) if current => "FAILURE",
+                (_, BuildState::Running) => "IN_PROGRESS",
+                _ => "EXPECTED",
+            };
             Build {
                 name: policy_name(config).replace('`', "'"),
                 evaluation: evaluation["evaluationId"]
@@ -1679,6 +1775,7 @@ fn builds_of(evaluations: &Value) -> Result<Vec<Build>> {
                     .map(str::to_owned),
                 build: context["buildId"].as_u64().and_then(NonZeroU64::new),
                 state,
+                merged_result,
             }
         })
         .collect())
@@ -2526,6 +2623,121 @@ mod tests {
             "{}",
             found.describe()
         );
+    }
+
+    /// Issue #1894: a merged Azure Repos pull request's evidence records the Azure Pipelines
+    /// builds it passed, as a merged GitHub pull request's records its checks: each blocking
+    /// build validation that applies is a required check named as the step's card names it,
+    /// with its verdict on the merged head and how long its build took (`az pipelines build
+    /// show`). A result that expired once the merge updated the target branch still passed;
+    /// a build of an earlier merge didn't run on the head, and isn't read. Optional and not
+    /// applicable build validations, and other policies, aren't checks. Without Azure DevOps
+    /// confirming the pull request merged from the step's branch, or a build having built its
+    /// merged head, nothing is recorded.
+    #[tokio::test]
+    async fn a_merged_azure_pull_requests_evidence_records_the_azure_pipelines_builds_it_passed() {
+        let head = "a".repeat(40);
+        let mut merged = active_pull_request(&head);
+        merged["status"] = json!("completed");
+        let mut optional = build("nightly", "e-nightly", "rejected", json!({ "buildId": 3 }));
+        optional["configuration"]["isBlocking"] = json!(false);
+        let shown = |result: &str, finish: &str, sha: &str| {
+            json!({ "show": {
+                "status": "completed",
+                "result": result,
+                "startTime": "2026-12-08T10:00:00.1234567Z",
+                "finishTime": finish,
+                "sourceBranch": "refs/pull/7/merge",
+                "triggerInfo": { "pr.number": "7", "pr.sourceSha": sha },
+            }})
+        };
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [merged],
+            "policies": [
+                policy("Required reviewers", None, true, "approved"),
+                build("CI", "e-ci", "approved", json!({ "buildId": 40, "isExpired": true })),
+                build("lint", "e-lint", "rejected", json!({ "buildId": 41 })),
+                build("e2e", "e-e2e", "approved", json!({ "buildId": 39, "buildIsNotCurrent": true })),
+                optional,
+                build("docs", "e-docs", "notApplicable", json!({})),
+            ],
+            "pipelines": {
+                "40": shown("succeeded", "2026-12-08T10:07:30.6234567Z", &head),
+                "41": shown("failed", "2026-12-08T10:01:00.1234567Z", &head),
+            },
+        }));
+        let azure = fake.repos();
+        let check = |name: &str, result: &str, millis: Option<u64>| PullRequestCheck {
+            name: name.into(),
+            required: true,
+            result: result.into(),
+            millis,
+        };
+
+        let found = azure.merged_builds(7, "p2p/boss/1").await.unwrap();
+        assert_eq!(
+            found,
+            MergedPullRequest {
+                number: 7,
+                head: head.clone(),
+                checks: vec![
+                    check("Build (CI)", "SUCCESS", Some(450_500)),
+                    check("Build (lint)", "FAILURE", Some(60_000)),
+                    check("Build (e2e)", "EXPECTED", None),
+                ],
+            }
+        );
+        assert!(!found.has_passing_checks());
+        let shown_ids: Vec<Value> = fake
+            .lines("calls.jsonl")
+            .into_iter()
+            .filter_map(|call| {
+                let args = call["args"].as_array()?;
+                let show = [json!("pipelines"), json!("build"), json!("show")];
+                (args.get(..3)? == show).then(|| args[3].clone())
+            })
+            .collect();
+        assert_eq!(shown_ids, [json!("--id=40"), json!("--id=41")]);
+
+        // Once every build validation passed on the merged head, its checks passed.
+        fake.change(|state| {
+            state["policies"][2]["status"] = json!("approved");
+            state["policies"][3]["context"]["buildIsNotCurrent"] = json!(false);
+            state["pipelines"]["39"] = shown("succeeded", "2026-12-08T10:00:01.1234567Z", &head);
+        });
+        let found = azure.merged_builds(7, "p2p/boss/1").await.unwrap();
+        assert!(found.has_passing_checks(), "{found:?}");
+        assert_eq!(found.checks[2], check("Build (e2e)", "SUCCESS", Some(1000)));
+
+        // A build of another head isn't this one's.
+        fake.change(|state| {
+            state["pipelines"]["40"]["show"]["triggerInfo"]["pr.sourceSha"] = json!("c".repeat(40));
+        });
+        let error = azure.merged_builds(7, "p2p/boss/1").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains(
+                "Azure Pipelines didn't confirm that build 40 of `Build (CI)` built the pull \
+                 request's merged head"
+            ),
+            "{error:#}"
+        );
+        // Not merged, or from another branch: no evidence.
+        for (field, value) in [
+            ("status", json!("active")),
+            ("sourceRefName", json!("refs/heads/other")),
+        ] {
+            fake.change(|state| {
+                state["prs"][0] = active_pull_request(&head);
+                state["prs"][0]["status"] = json!("completed");
+                state["prs"][0][field] = value;
+            });
+            let error = azure.merged_builds(7, "p2p/boss/1").await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("didn't confirm a merged pull request"),
+                "{error:#}"
+            );
+        }
     }
 
     /// A record of an Azure Pipelines build's timeline.

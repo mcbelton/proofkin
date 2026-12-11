@@ -13,7 +13,9 @@
 // listings, then has a build that passed), and adds a line to queued.jsonl. The Azure
 // Pipelines builds whose failed tasks'
 // logs a CI round reads are `pipelines`, by build ID: each with its timeline's records
-// (`timeline`) and its logs' lines by log ID (`logs`). The pipelines that build acme/app/app
+// (`timeline`) and its logs' lines by log ID (`logs`), and what `az pipelines build show` shows
+// of it (`show`: its `status`, `result`, `startTime`, `finishTime`, `sourceBranch` and
+// `triggerInfo`, with its ID added). The pipelines that build acme/app/app
 // are `definitions` (`az pipelines list`, `az pipelines show`), each with its ID, name and the
 // YAML file it runs (`yamlFilename`; none for a classic pipeline). The policies of its branches
 // are `branchPolicies` (`az repos policy list`, by the repository's ID `app-id`). Each call adds
@@ -186,9 +188,8 @@ function follow(pr) {
       pr.lastMergeSourceCommit = { commitId: head };
       if (state.policiesPassOnPush) {
         for (const p of state.policies || []) {
-          state.builds = (state.builds || 0) + 1;
           p.status = "approved";
-          p.context = { buildId: 100 + state.builds, isExpired: false };
+          p.context = { buildId: newBuild(pr, "completed"), isExpired: false };
         }
       }
       save();
@@ -201,6 +202,27 @@ function pullRequest(id) {
   const pr = state.prs.find((p) => String(p.pullRequestId) === String(id));
   if (!pr) fail("TF401180: The requested pull request was not found.");
   return follow(pr);
+}
+
+// A new Azure Pipelines build of pull request `pr`'s head, which `az pipelines build show` shows
+// with `status` (`completed`, then it succeeded, or `inProgress`): its ID.
+function newBuild(pr, status) {
+  state.builds = (state.builds || 0) + 1;
+  const id = 100 + state.builds;
+  state.pipelines = state.pipelines || {};
+  state.pipelines[id] = {
+    ...(state.pipelines[id] || {}),
+    show: {
+      status,
+      result: status === "completed" ? "succeeded" : null,
+      sourceBranch: `refs/pull/${pr.pullRequestId}/merge`,
+      triggerInfo: {
+        "pr.number": String(pr.pullRequestId),
+        "pr.sourceSha": pr.lastMergeSourceCommit.commitId,
+      },
+    },
+  };
+  return id;
 }
 
 // `--route-parameters name=value ...`, up to the next option.
@@ -617,9 +639,8 @@ if (command.startsWith("account show")) {
       continue;
     }
     delete p.listsWithoutBuild;
-    state.builds = (state.builds || 0) + 1;
     p.status = "approved";
-    p.context = { buildId: 100 + state.builds, isExpired: false };
+    p.context = { buildId: newBuild(pr, "completed"), isExpired: false };
   }
   if (state.policiesPassAfter !== undefined && state.policyLists >= state.policiesPassAfter) {
     for (const p of state.policies || []) p.status = "approved";
@@ -678,7 +699,7 @@ if (command.startsWith("account show")) {
   // Queues a policy's evaluation again: a build validation gets a new build, running; with
   // `queuedBuildAfter`, it reads queued, without a build, for that many listings first.
   inOrganization();
-  pullRequest(flag("id"));
+  const pr = pullRequest(flag("id"));
   const id = flag("evaluation-id");
   const evaluation = (state.policies || []).find((p) => p.evaluationId === id);
   if (!evaluation) fail("TF401182: The policy evaluation was not found.");
@@ -687,9 +708,8 @@ if (command.startsWith("account show")) {
     evaluation.context = {};
     evaluation.listsWithoutBuild = state.queuedBuildAfter;
   } else {
-    state.builds = (state.builds || 0) + 1;
     evaluation.status = "running";
-    evaluation.context = { buildId: 100 + state.builds, isExpired: false };
+    evaluation.context = { buildId: newBuild(pr, "inProgress"), isExpired: false };
   }
   save();
   record("queued.jsonl", { id: flag("id"), evaluationId: id });
@@ -707,6 +727,12 @@ if (command.startsWith("account show")) {
   if (!found) fail(`Pipeline definition with id ${flag("id")} does not exist.`);
   const process = found.yamlFilename ? { type: 2, yamlFilename: found.yamlFilename } : { type: 1 };
   console.log(JSON.stringify({ id: found.id, name: found.name, process, repository: { name: "app", type: "TfsGit" } }));
+} else if (command === "pipelines build show") {
+  // An Azure Pipelines build, as `pipelines` in the state has it.
+  inProject();
+  const build = (state.pipelines || {})[flag("id")];
+  if (!build || !build.show) fail(`TF215015: The requested build ${flag("id")} could not be found.`);
+  console.log(JSON.stringify({ id: Number(flag("id")), ...build.show }));
 } else if (command === "devops invoke") {
   console.log(JSON.stringify(invoke()));
 } else if (command === "boards work-item create") {

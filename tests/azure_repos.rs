@@ -920,6 +920,91 @@ async fn on_azure_repos_a_pull_request_step_asks_azure_devops_reviewers_and_tags
     worker.shutdown().await;
 }
 
+/// Issue #1894: on Azure Repos, a plan's pull request step whose pull request merged records
+/// the Azure Pipelines builds it passed in its signed evidence, as a GitHub one records the
+/// merged head's checks: each blocking build validation, with the merged head, its verdict and
+/// how long its build took, read through the pull requests' seam (`az repos pr policy list`,
+/// `az pipelines build show`). An optional build validation isn't one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_merged_pull_requests_evidence_records_the_azure_pipelines_builds_it_passed()
+ {
+    let _az = FAKE_AZ.lock().await;
+    let build = |name: &str, blocking: bool, status: &str, id: u64| {
+        json!({
+            "evaluationId": format!("{name}-evaluation"),
+            "configuration": {
+                "isBlocking": blocking,
+                "isEnabled": true,
+                "isDeleted": false,
+                "type": {
+                    "id": "0609b952-1397-4640-95ec-e00a01b2c241",
+                    "displayName": "Build",
+                },
+                "settings": { "displayName": name },
+            },
+            "status": status,
+            "context": { "buildId": id, "isExpired": false },
+        })
+    };
+    let world = World::new(json!({
+        "prs": [],
+        "completeOnShow": true,
+        "policies": [build("CI", true, "approved", 41), build("nightly", false, "rejected", 42)],
+        "pipelines": { "41": { "show": {
+            "status": "completed",
+            "result": "succeeded",
+            "startTime": "2026-12-08T10:00:00Z",
+            "finishTime": "2026-12-08T10:07:30Z",
+            "sourceBranch": "refs/pull/7/merge",
+        }}},
+    }))
+    .await;
+    // Azure Pipelines built the signed work's head.
+    let mut state = world.state();
+    state["pipelines"]["41"]["show"]["triggerInfo"] = json!({ "pr.sourceSha": world.signed });
+    fs::write(world.az.join("state.json"), state.to_string()).unwrap();
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done {
+        output,
+        verified,
+        evidence: Some(evidence),
+        ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with("Pull request #7 was merged") && !output.contains("Couldn't verify"),
+        "{output}"
+    );
+    evidence.verify_record().unwrap();
+    let pull: &MergedPullRequest = evidence.pull_request.as_ref().expect("no builds recorded");
+    assert_eq!(
+        (pull.number, pull.head.as_str()),
+        (7, world.signed.as_str())
+    );
+    let checks: Vec<(&str, bool, &str, Option<u64>)> = pull
+        .checks
+        .iter()
+        .map(|check| {
+            let name = check.name.as_str();
+            (name, check.required, check.result.as_str(), check.millis)
+        })
+        .collect();
+    assert_eq!(checks, [("Build (CI)", true, "SUCCESS", Some(450_000))]);
+    let commands = world.commands();
+    assert!(
+        commands.iter().any(|c| c == "pipelines build show"),
+        "{commands:?}"
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 /// Issue #1396: on Azure Repos, a plan's pull request step's review round answers a
 /// reviewer's thread through the pull requests' seam, and the boss merges the pull request
 /// itself once its blocking branch policy passes. The round's model fixes what the thread
