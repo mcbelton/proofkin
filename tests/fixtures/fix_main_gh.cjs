@@ -2,7 +2,9 @@
 // acme/app, read from state.json next to this script, and written back as the boss changes it.
 // `state.issues` are its issues; `state.runs` its workflow runs, the failed jobs of which a
 // re-run gives the result `state.rerun[id]` says; `state.compare["A...B"]` the commits between
-// two commits. Every API call is logged to calls.jsonl, comments also to `state.comments`.
+// two commits; `state.permissions[login]` what an account may do there (an account it doesn't
+// name is unknown: 404). Every API call is logged to calls.jsonl, comments also to
+// `state.comments`.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -104,5 +106,10 @@ if (rest[0] === "compare" && method === "GET") {
   const compared = (state.compare ?? {})[rest.slice(1).join("/")];
   if (!compared) refuse(404, "Not Found");
   reply({ commits: compared.map((message) => ({ commit: { message } })) });
+}
+if (rest[0] === "collaborators" && rest[2] === "permission" && method === "GET") {
+  const permission = (state.permissions ?? {})[decodeURIComponent(rest[1])];
+  if (!permission) refuse(404, "Not Found");
+  reply({ permission, role_name: permission });
 }
 refuse(404, `Unexpected call: ${method} ${endpoint}`);

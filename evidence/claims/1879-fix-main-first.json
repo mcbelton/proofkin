@@ -12,12 +12,11 @@
     {
       "id": "FIX-MAIN-TRIAGE",
       "area": "fix main first",
-      "claim": "Issue #1879: a re-run of the failed jobs that passes, or a newer run of the workflow on main that passed, makes the issue flaky: the boss says so on it with the run, labels it flaky, removes P0, and drafts and starts a plan for the issue at priority high that makes each failing test deterministic, never by raising a timeout or adding a retry; a flaky issue isn't main failing. A re-run that fails again makes it a real break: an urgent plan for the issue names the failing tests, the failing commit, the last commit main passed on and the pull requests merged between, its first step finds the merge that broke main and it fixes it forward; main is failing while the issue is open. A P0 issue a person opened skips the triage and gets an urgent plan. A new real failure while a plan already fixes main's break starts no other plan: the boss notes it on both issues.",
+      "claim": "Issue #1879: a re-run of the failed jobs that passes, or a newer run of the workflow on main that passed, makes the issue flaky: the boss says so on it with the run, labels it flaky, removes P0, and drafts and starts a plan for the issue at priority high that makes each failing test deterministic, never by raising a timeout or adding a retry; a flaky issue isn't main failing. A re-run that fails again makes it a real break: an urgent plan for the issue names the failing tests, the failing commit, the last commit main passed on and the pull requests merged between, its first step finds the merge that broke main and it fixes it forward; main is failing while the issue is open. A new real failure while a plan already fixes main's break starts no other plan: the boss notes it on both issues.",
       "tests": [
         "fix_main::a_rerun_that_passes_makes_the_issue_flaky_with_a_high_plan",
         "fix_main::a_newer_run_on_main_that_passed_answers_the_triage_without_a_rerun",
         "fix_main::a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_merges",
-        "fix_main::a_p0_issue_a_person_opened_gets_an_urgent_plan_without_a_rerun",
         "fix_main::a_new_failure_while_main_is_failing_starts_no_other_plan"
       ]
     },

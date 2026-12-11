@@ -7,7 +7,8 @@
 // held:   a held pull request's card says "held: main is failing (#7)" and offers its owner Merge
 //   anyway…, which asks first, says "Releasing…" while it releases, and then that it was
 //   released; a refusal shows in the agent's words. Another's or an unheld one has none.
-// plan:   a plan drafted from a P0 issue links that issue on its card, first, once.
+// plan:   a plan drafted from a P0 issue links that issue on its card, first, once, saying
+//   whether main is failing, its tests failed without a change, or a person labeled it P0.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -204,6 +205,10 @@ async function planCases() {
   const flaky = context.planIssueLinks([{ step: "a", plan_run: { p0_issue: { ...p0, issue: 8, url: "https://github.com/acme/app/issues/8", verdict: "flaky" } } }]);
   assert.deepEqual(Array.from(flaky, (a) => a.textContent), ["P0 issue #8"]);
   assert.match(flaky[0].attrs["aria-label"], /^P0 issue #8: its tests failed without a change in acme\/app/);
+  // A person's urgent issue, which shows no failed run on main, doesn't say main is failing.
+  const urgent = context.planIssueLinks([{ step: "a", plan_run: { p0_issue: { ...p0, issue: 9, url: "https://github.com/acme/app/issues/9", verdict: "urgent" } } }]);
+  assert.deepEqual(Array.from(urgent, (a) => a.textContent), ["P0 issue #9"]);
+  assert.match(urgent[0].attrs["aria-label"], /^P0 issue #9: labeled P0 by a person in acme\/app/);
   // Other plans: as before.
   assert.deepEqual(Array.from(context.planIssueLinks([{ step: "a", plan_issue: record }]), (a) => a.textContent), ["Issue #996"]);
 }

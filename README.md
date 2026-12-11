@@ -3297,10 +3297,12 @@ the plan that fixes it, and holds other merges until main passes. The details:
   (`proofkin repo list`), read with the profile's GitHub account: a minute after the boss
   starts, then every 5 minutes (every minute while it waits for a re-run's result). It takes
   each issue once, across restarts too, comments on it that it took it and what it will do,
-  and says so in the feed and the audit log.
-- **The triage.** For an issue a workflow opened about a failed run on main, the boss first
-  looks for a newer run of that workflow on main that passed. Without one, it re-runs the
-  run's failed jobs once (`gh run rerun RUN --failed`) and waits for the result.
+  and says so in the feed and the audit log. It takes a `P0` issue a person opened only when
+  its author can push to the repository.
+- **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
+  links a run of the repository that failed on main, the boss first looks for a newer run of
+  that workflow on main that passed. Without one, it re-runs the run's failed jobs once
+  (`gh run rerun RUN --failed`) and waits for the result.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
@@ -3309,7 +3311,8 @@ the plan that fixes it, and holds other merges until main passes. The details:
     priority **urgent**. The plan's first step finds the merge that broke main by testing the
     merges since main last passed, and ends with `Broke main: #N`; then the plan fixes the
     break forward, in a pull request that closes the issue.
-  - **A `P0` issue a person opened** skips the triage: its plan is urgent.
+  - **A person's `P0` issue that links no failed run on main** skips the triage: its plan is
+    urgent, and it holds no merge, since `P0` also means a release or the boss is blocked.
 
   One break gets one plan. Another workflow's real `P0` issue in the same repository is noted
   on the issue the running plan works on, and gets a plan of its own only if it is still open
@@ -3335,7 +3338,8 @@ the plan that fixes it, and holds other merges until main passes. The details:
   - **When the issue closes** (the fix's pull request closes it, or the workflow does when
     main passes), the boss sees it within 5 minutes, and the held pull requests go on in their
     order.
-  - **A flaky issue holds nothing**: the triage removed its `P0`.
+  - **A flaky issue holds nothing**: the triage removed its `P0`. Nor does a person's urgent
+    issue, which links no failed run on main.
 - **Where you see it.** The Health card has a line for each repository whose main is
   failing, *main is failing (#7): plan 41, 2 pull requests held*, and one for each flaky issue
   whose plan hasn't ended, *flaky: #8*, each linking its issue. A plan drafted from a `P0`

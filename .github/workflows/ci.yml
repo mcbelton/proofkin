@@ -31,13 +31,21 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # Ubuntu's packages only: the runner image's apt sources for packages.microsoft.com, which
-      # nothing here installs from, are deleted first, so their outage (a 403 Forbidden on their
-      # InRelease) can't fail the update.
       - name: Install Linux build dependencies
         run: |
-          sudo find /etc/apt/sources.list.d -type f -exec grep -qF packages.microsoft.com {} \; -delete
-          sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+          # Proofkin's builds need only Ubuntu's own packages: drop the runner's sources for
+          # packages.microsoft.com, which sometimes answer 403, and try three times, as a mirror
+          # caught mid-sync can lack a package for a moment (#2007).
+          for source in /etc/apt/sources.list.d/*; do
+            if grep -qs 'packages.microsoft.com' "$source"; then sudo rm -f "$source"; fi
+          done
+          for try in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+              exit 0
+            fi
+            if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
+          done
+          exit 1
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
       - name: Evidence (gates, tests, claims)
         timeout-minutes: 20

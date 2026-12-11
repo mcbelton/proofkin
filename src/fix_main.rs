@@ -9,18 +9,21 @@
 //!   the open issues labeled `P0` of each repository it links ([`look`]). It takes each once,
 //!   across a restart too: the profile's `fix-main.json` keeps what it took ([`State`]). It
 //!   comments on the issue that it took it and what it will do, and the feed and the audit log
-//!   say so.
+//!   say so. It takes a person's issue only when its author can push to the repository.
 //! - **Triage.** An issue a workflow opened about a failed run (its author is a bot and its text
-//!   names the run) is triaged: a newer run of that workflow on the same branch that passed
-//!   answers it; else the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`)
-//!   and waits for the result. Passed, the issue is **flaky**: the boss says so on it with the
-//!   run, labels it `flaky`, removes `P0`, and drafts a plan at priority high that makes each
-//!   failing test deterministic, finding why it fails without a change, never raising a timeout
-//!   or adding a retry. Failed again, it is a **real** break: the boss drafts an urgent plan that
-//!   names the failing tests, the failing commit, the last commit main passed on and the pull
-//!   requests merged between; its first step finds the merge that broke main by testing the
-//!   merges in that range, then it fixes the break forward. An issue a person opened skips the
-//!   triage: its plan is urgent.
+//!   names the run) is triaged, and so is a person's issue that names a run of the repository
+//!   that failed on its default branch: a newer run of that workflow on the same branch that
+//!   passed answers it; else the boss re-runs the run's failed jobs once
+//!   (`gh run rerun RUN --failed`) and waits for the result. Passed, the issue is **flaky**: the
+//!   boss says so on it with the run, labels it `flaky`, removes `P0`, and drafts a plan at
+//!   priority high that makes each failing test deterministic, finding why it fails without a
+//!   change, never raising a timeout or adding a retry. Failed again, it is a **real** break:
+//!   the boss drafts an urgent plan that names the failing tests, the failing commit, the last
+//!   commit main passed on and the pull requests merged between; its first step finds the merge
+//!   that broke main by testing the merges in that range, then it fixes the break forward. A
+//!   person's issue that names no failed run on the default branch skips the triage: it is
+//!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
+//!   or the boss is blocked.
 //! - **One plan per break.** Each plan works on its issue (`issue=` on the step that fixes it),
 //!   so its card links the issue and its pull request closes it. A new failure of a workflow
 //!   comments on its open issue, which is taken once; the plan's steps read the issue's comments
@@ -35,7 +38,7 @@
 //! - **Merge hold.** While a real issue is open in a repository, the boss merges no other pull
 //!   request there: only one whose Closes names the issue, or one its owner released with
 //!   Merge anyway. The held ones keep their place in the merge queue, and go on in their order
-//!   once the issue closes (see [`hold`]). A flaky issue holds nothing.
+//!   once the issue closes (see [`hold`]). A flaky issue holds nothing, nor does an urgent one.
 //! - **Revert.** If no fix merged within the profile's limit (2 hours by default), the boss
 //!   proposes reverting the pull request the plan found broke main, and asks its owner first,
 //!   always (see [`revert`]).
@@ -126,18 +129,28 @@ pub trait Boss: Send + Sync {
 pub enum Source {
     /// A workflow opened it about its failed run `run`.
     Workflow { run: u64 },
-    /// A person opened it (or labeled it `P0`).
-    Person { login: String },
+    /// A person who can push to the repository opened it. `run`: the run of the repository that
+    /// failed on its default branch that its text names, which the triage answers as a
+    /// workflow's; none when it names no such run.
+    Person {
+        login: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<u64>,
+    },
 }
 
 /// What the triage found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Main is broken (or a person said it is urgent): its merges are held while it is open.
+    /// Main is broken: the run on the default branch that a workflow's issue, or a person's,
+    /// names failed, and the triage found it no flake. Its merges are held while it is open.
     Real,
     /// The tests failed without a change.
     Flaky,
+    /// A person's issue that names no failed run on the default branch: urgent work without a
+    /// triage, which holds no merge, since `P0` also means a release or the boss is blocked.
+    Urgent,
 }
 
 /// What a plan for a broken main names (all checked as they come from GitHub: test ids, commit
@@ -328,6 +341,13 @@ fn run_named(body: &str) -> Option<u64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
+/// The run of `repo` an issue's text names (`…/owner/name/actions/runs/123…`): the first.
+fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
+    let body = body.to_ascii_lowercase();
+    let at = body.find(&format!("/{}/actions/runs/", key(repo)))?;
+    run_named(&body[at..])
+}
+
 /// The failing tests an issue's text lists (`` - `id` `` lines, as #1877's workflows write
 /// them), those that are test ids only.
 fn failing_tests(body: &str) -> Vec<String> {
@@ -355,16 +375,19 @@ fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-/// The repositories the boss links, each once.
-fn linked(profile: &Profile) -> Result<Vec<String>> {
+/// The repositories the boss links, each once, with its default branch: `(owner/name, branch)`.
+fn linked(profile: &Profile) -> Result<Vec<(String, String)>> {
     let repos = crate::github::RepoStore::load(&profile.repos_path())?;
-    let mut slugs: Vec<String> = Vec::new();
+    let mut linked: Vec<(String, String)> = Vec::new();
     for repo in repos.repos {
-        if !slugs.iter().any(|s| s.eq_ignore_ascii_case(&repo.slug)) {
-            slugs.push(repo.slug);
+        if !linked
+            .iter()
+            .any(|(s, _)| s.eq_ignore_ascii_case(&repo.slug))
+        {
+            linked.push((repo.slug, repo.branch));
         }
     }
-    Ok(slugs)
+    Ok(linked)
 }
 
 /// What a look did: whether to look again [`SOON`], and what it couldn't do.
@@ -394,7 +417,7 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
         }
         return Ok(looked);
     }
-    let gh = Github::new(crate::tracker::GhApi::new(profile.github()?));
+    let gh = Github::new(profile.github()?);
     let mut intake = Intake {
         profile,
         gh: &gh,
@@ -402,8 +425,8 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
         state,
         live,
     };
-    for repo in &repos {
-        if let Err(e) = intake.repo(repo, &mut looked.problems).await {
+    for (repo, branch) in &repos {
+        if let Err(e) = intake.repo(repo, branch, &mut looked.problems).await {
             looked.problems.push(format!("{repo}: {e:#}"));
         }
     }
@@ -489,8 +512,9 @@ impl Intake<'_> {
         self.live.iter().any(|plan| plan.run == run)
     }
 
-    /// The open `P0` issues of `repo`: the new ones taken, each taken one as far as it can go.
-    async fn repo(&mut self, repo: &str, problems: &mut Vec<String>) -> Result<()> {
+    /// The open `P0` issues of `repo`, whose default branch is `branch`: the new ones taken, each
+    /// taken one as far as it can go.
+    async fn repo(&mut self, repo: &str, branch: &str, problems: &mut Vec<String>) -> Result<()> {
         let open = self.gh.open_p0(repo).await?;
         let issues = &mut self.state.repos.entry(key(repo)).or_default().issues;
         for (number, taken) in issues.iter_mut() {
@@ -508,7 +532,7 @@ impl Intake<'_> {
             .collect();
         self.save()?;
         for issue in &new {
-            self.take(repo, issue).await?;
+            self.take(repo, branch, issue).await?;
         }
         let numbers: Vec<u64> = self
             .state
@@ -525,15 +549,23 @@ impl Intake<'_> {
     }
 
     /// Takes `issue` of `repo`, once: kept before anything else, then commented on, said in
-    /// the feed and kept in the audit log.
-    async fn take(&mut self, repo: &str, issue: &OpenIssue) -> Result<()> {
+    /// the feed and kept in the audit log. A person's issue is taken only when its author can
+    /// push to `repo` (else it is left alone, and looked at again next time); it is triaged when
+    /// it names a run of `repo` that failed on `branch`, the default branch, else it is urgent.
+    async fn take(&mut self, repo: &str, branch: &str, issue: &OpenIssue) -> Result<()> {
         let source = match run_named(&issue.body) {
             Some(run) if issue.bot => Source::Workflow { run },
-            _ => Source::Person {
-                login: issue.author.clone(),
-            },
+            _ => {
+                if !self.gh.can_push(repo, &issue.author).await? {
+                    return Ok(());
+                }
+                Source::Person {
+                    login: issue.author.clone(),
+                    run: self.failed_run(repo, branch, &issue.body).await?,
+                }
+            }
         };
-        let person = matches!(source, Source::Person { .. });
+        let urgent = matches!(source, Source::Person { run: None, .. });
         let taken = Taken {
             title: issue.title.clone(),
             url: issue.url.clone(),
@@ -542,9 +574,10 @@ impl Intake<'_> {
             open: true,
             labels: issue.labels.clone(),
             commented: false,
-            verdict: person.then_some(Verdict::Real),
-            answer: person.then(|| "a person opened it, labeled P0".to_owned()),
-            told: person,
+            verdict: urgent.then_some(Verdict::Urgent),
+            answer: urgent
+                .then(|| "a person opened it, labeled P0, naming no failed run on main".to_owned()),
+            told: urgent,
             labeled: false,
             rerun: None,
             facts: Some(Break {
@@ -554,7 +587,7 @@ impl Intake<'_> {
             joined: None,
             plan: None,
             problem: None,
-            real_ms: person.then(now_ms),
+            real_ms: None,
             revert: None,
             overdue_told: false,
         };
@@ -589,6 +622,19 @@ impl Intake<'_> {
         );
         self.gh.comment(repo, number, &body).await?;
         self.change(repo, number, |t| t.commented = true)
+    }
+
+    /// The run of `repo` that a person's issue text `body` names, if it failed on `branch`, the
+    /// default branch: the break the issue shows. None when it names none, or one GitHub
+    /// doesn't have or that didn't fail there.
+    async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<u64>> {
+        let Some(id) = run_of_repo_named(body, repo) else {
+            return Ok(None);
+        };
+        let run = self.gh.run_if_any(repo, id).await?;
+        Ok(run
+            .filter(|run| run.branch == branch && run.failed())
+            .map(|run| run.id))
     }
 
     /// Takes taken issue `number` of `repo` as far as it can go now: its triage, its verdict
@@ -631,7 +677,9 @@ impl Intake<'_> {
                 }
                 self.plan(repo, number).await
             }
-            Verdict::Real if !taken.open => Ok(()),
+            Verdict::Real | Verdict::Urgent if !taken.open => Ok(()),
+            // Urgent work, not a break of main: a plan of its own.
+            Verdict::Urgent => self.plan(repo, number).await,
             Verdict::Real => {
                 if self.join(repo, number, &taken).await? {
                     return Ok(());
@@ -641,13 +689,15 @@ impl Intake<'_> {
         }
     }
 
-    /// Triages workflow issue `number`: a newer run of its workflow that passed answers it;
-    /// else its run's failed jobs are re-run once, and the re-run answers it once it ends.
+    /// Triages issue `number`, a workflow's or a person's about a run that failed on the
+    /// default branch: a newer run of its workflow that passed answers it; else its run's failed
+    /// jobs are re-run once, and the re-run answers it once it ends.
     async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
         };
-        let Source::Workflow { run: id } = taken.source else {
+        let (Source::Workflow { run: id } | Source::Person { run: Some(id), .. }) = taken.source
+        else {
             return Ok(());
         };
         let run = self.gh.run(repo, id).await?;
@@ -798,6 +848,8 @@ impl Intake<'_> {
                 format!("Fix main first: {repo}#{number} is a real break of main: {answer}"),
                 FixMainEvent::Real,
             ),
+            // Said as it was taken (see [`will_do`]).
+            Verdict::Urgent => return self.change(repo, number, |t| t.told = true),
         };
         self.gh.comment(repo, number, &body).await?;
         self.change(repo, number, |t| t.told = true)?;
@@ -845,8 +897,10 @@ impl Intake<'_> {
             return Ok(true);
         }
         let run = match &taken.source {
-            Source::Workflow { run } => format!(", run {run}"),
-            Source::Person { .. } => String::new(),
+            Source::Workflow { run } | Source::Person { run: Some(run), .. } => {
+                format!(", run {run}")
+            }
+            Source::Person { run: None, .. } => String::new(),
         };
         self.gh
             .comment(
@@ -1033,16 +1087,24 @@ impl Intake<'_> {
 
 /// What the boss says it will do with `taken`, as it takes it.
 fn will_do(taken: &Taken) -> String {
-    match &taken.source {
-        Source::Workflow { run } => format!(
+    let triage = |run: u64| {
+        format!(
             "it re-runs the failed jobs of run {run} once, unless a newer run of that workflow \
              already passed, to tell a flaky test from a real break. Flaky, it labels this issue \
              `{FLAKY}` and drafts a plan at priority high to make the failing tests \
              deterministic. Real, it drafts an urgent plan that finds the merge that broke main \
              and fixes it forward."
+        )
+    };
+    match &taken.source {
+        Source::Workflow { run } => triage(*run),
+        Source::Person { run: Some(run), .. } => format!(
+            "a person opened it with P0 about run {run}, which failed on main, so {}",
+            triage(*run)
         ),
-        Source::Person { .. } => "a person opened it with P0, so it skips the triage and drafts \
-             an urgent plan to fix it."
+        Source::Person { run: None, .. } => "a person opened it with P0, naming no failed run on \
+             main, so it skips the triage and drafts an urgent plan to fix it. Main isn't shown \
+             failing, so it holds no merge."
             .to_owned(),
     }
 }
@@ -1098,8 +1160,8 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
         (None, Some(run)) => format!("in run {run}"),
         (None, None) => "on main".to_owned(),
     };
-    match (taken.verdict?, &taken.source) {
-        (Verdict::Flaky, _) => Some((
+    match taken.verdict? {
+        Verdict::Flaky => Some((
             format!(
                 "Make the failing tests of issue {issue} deterministic. They failed on main \
                  {failed} and passed when run again with no change: they are flaky.\n\
@@ -1111,14 +1173,14 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
             ),
             Priority::High,
         )),
-        (Verdict::Real, Source::Person { .. }) => Some((
+        Verdict::Urgent => Some((
             format!(
                 "Fix issue {issue} first: a person labeled it P0 (fix it first: main failing, a \
                  release or the boss blocked). Do its work directly. {closes} {comments}"
             ),
             Priority::Urgent,
         )),
-        (Verdict::Real, Source::Workflow { .. }) => {
+        Verdict::Real => {
             let passed = facts
                 .passed
                 .as_deref()

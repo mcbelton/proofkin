@@ -3,7 +3,8 @@
 //! Closes names one of those issues fixes main, and merges; one its owner released with Merge
 //! anyway merges too (kept with its plan run, see [`crate::plan::RunPauses::merge_anyway`]). The
 //! held ones keep their place in their merge queue, and go on in their order once the issue
-//! closes. A flaky issue holds nothing: the triage removed its `P0`.
+//! closes. A flaky issue holds nothing: the triage removed its `P0`. Nor does an urgent one, a
+//! person's that names no failed run on the default branch.
 //!
 //! What the Health card and a plan's card show of it comes from here too ([`health`],
 //! [`issue_of_plan`]).

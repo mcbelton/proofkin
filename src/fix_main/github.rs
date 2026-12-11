@@ -1,10 +1,12 @@
 //! What Fix main first reads and changes on GitHub, through the GitHub CLI's REST API with the
-//! profile's account: a repository's open `P0` issues, an issue's labels, a workflow's runs on
-//! the default branch, a re-run of a run's failed jobs, comments and labels.
+//! profile's account: a repository's open `P0` issues, an issue's labels, whether an issue's
+//! author can push, a workflow's runs on the default branch, a re-run of a run's failed jobs,
+//! comments and labels.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::github::GithubCredentials;
 use crate::tracker::GhApi;
 
 /// An issue as GitHub lists it.
@@ -44,6 +46,15 @@ impl Run {
         self.completed() && self.conclusion.as_deref() == Some("success")
     }
 
+    /// It ended failing: its jobs failed, timed out or couldn't start (not cancelled).
+    pub(super) fn failed(&self) -> bool {
+        self.completed()
+            && matches!(
+                self.conclusion.as_deref(),
+                Some("failure" | "timed_out" | "startup_failure")
+            )
+    }
+
     fn of(v: &Value) -> Option<Run> {
         let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         Some(Run {
@@ -66,11 +77,15 @@ impl Run {
 /// GitHub's REST API with the profile's account.
 pub(super) struct Github {
     api: GhApi,
+    creds: GithubCredentials,
 }
 
 impl Github {
-    pub(super) fn new(api: GhApi) -> Self {
-        Self { api }
+    pub(super) fn new(creds: GithubCredentials) -> Self {
+        Self {
+            api: GhApi::new(creds.clone()),
+            creds,
+        }
     }
 
     async fn get(&self, endpoint: &str) -> Result<Value> {
@@ -102,10 +117,25 @@ impl Github {
         issue_of(&issue).with_context(|| format!("GitHub didn't give issue {repo}#{number}"))
     }
 
+    /// Whether GitHub account `login` can push to `repo` (write, maintain or admin), as review
+    /// threads check their authors.
+    pub(super) async fn can_push(&self, repo: &str, login: &str) -> Result<bool> {
+        self.creds.collaborator_can_write(repo, login).await
+    }
+
     /// Workflow run `id` of `repo`.
     pub(super) async fn run(&self, repo: &str, id: u64) -> Result<Run> {
         let run = self.get(&format!("repos/{repo}/actions/runs/{id}")).await?;
         Run::of(&run).with_context(|| format!("GitHub didn't give run {id} of {repo}"))
+    }
+
+    /// Workflow run `id` of `repo`, or none when GitHub has no such run.
+    pub(super) async fn run_if_any(&self, repo: &str, id: u64) -> Result<Option<Run>> {
+        match self.run(repo, id).await {
+            Ok(run) => Ok(Some(run)),
+            Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The completed runs of `run`'s workflow on its branch, newest first.

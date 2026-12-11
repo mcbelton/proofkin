@@ -10,10 +10,13 @@ and starts the plan that fixes it, ahead of feature work.
 
 For each repository it links (`proofkin repo list`), the boss looks for the open issues labeled
 `P0`: a minute after it starts, once its peers are back, then every 5 minutes (every minute
-while it waits for a re-run's result). It needs the profile's GitHub account.
+while it waits for a re-run's result). It needs the profile's GitHub account. It takes a
+`P0` issue a person opened only when its author can push to the repository (write, maintain or
+admin, as GitHub says); it leaves one from another account alone, and looks at it again next
+time.
 
 It takes each issue once, across a restart too: the profile's `fix-main.json` keeps the issues
-it took, whether each is real or flaky, and its plan. Taking one, it:
+it took, whether each is real, flaky or urgent, and its plan. Taking one, it:
 
 - comments on the issue that it took it and what it will do;
 - says so in the feed (*Fix main first: took P0 issue acme/app#7 (CI is failing on main): …*);
@@ -22,7 +25,8 @@ it took, whether each is real or flaky, and its plan. Taking one, it:
 ## The triage
 
 An issue a workflow opened about a failed run on main (its author is a bot, such as
-`github-actions[bot]`, and its text links the run) is triaged first:
+`github-actions[bot]`, and its text links the run) is triaged first, and so is a person's `P0`
+issue that links a run of the repository that failed on its default branch:
 
 1. If main already has a newer run of that workflow that passed, that answers it.
 2. Otherwise the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
@@ -44,7 +48,10 @@ result with the line `Broke main: #N`. Then the plan fixes the break forward, in
 request. It doesn't revert a pull request on its own: a revert is the owner's to decide (see
 [The revert](#the-revert)).
 
-A `P0` issue a person opened skips the triage: its plan is **urgent**.
+A person's `P0` issue that links no failed run on the default branch (none, or one that didn't
+fail there) skips the triage: it is **urgent** work, its plan is **urgent**, and it holds no
+merge. `P0` means more than main failing (*fix it first: main failing, a release or the boss
+blocked*), so only a break that is shown holds the repository's merges.
 
 Each plan works on its issue: the step that makes the fix names it (`issue=owner/repo#N`), so
 the plan's card links the issue and its pull request's `Closes` names it. The feed and the
@@ -67,9 +74,10 @@ why once, and the boss tries again 30 minutes later.
 
 ## The merge hold
 
-While a real break's issue is open in a repository (a `P0` issue the triage found real, or
-one a person opened), the boss merges no other pull request there. A flaky issue holds
-nothing: the triage removed its `P0`.
+While a real break's issue is open in a repository (a `P0` issue the triage found real: a
+workflow's, or a person's that links a run that failed on main), the boss merges no other pull
+request there. A flaky issue holds nothing: the triage removed its `P0`. Nor does a person's
+urgent issue, which links no failed run on main.
 
 - **Held.** A ready pull request's card says *held: main is failing (#7)*, and the boss doesn't
   merge it. With the strict merge queue it keeps its place in the queue, and the pull requests
@@ -114,7 +122,8 @@ proofkin plans fix-main-first on --revert-after 60 --profile boss
   (`7`); Merge anyway is `POST /api/pr/merge-anyway`.
 - **Plan card**: a plan drafted from a `P0` issue the boss took links it first, as *P0 issue
   #7*. Its steps' `plan_run.p0_issue` gives its repository, number, page and what the triage
-  found.
+  found (`real`, `flaky`, or `urgent` for a person's issue that links no failed run on main,
+  whose link says *labeled P0 by a person* rather than *main is failing*).
 - **Settings › GitHub and the tracker › Fix main first** turns it on or off (see [The
   setting](#the-setting)).
 

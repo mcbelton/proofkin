@@ -1033,7 +1033,8 @@ function planIssueLinks(steps) {
   const p0 = steps.find((s) => s.plan_run?.p0_issue)?.plan_run.p0_issue;
   const links = planOwnIssueLinks(steps, p0?.url).filter(Boolean);
   if (!p0) return links;
-  const what = p0.verdict === "flaky" ? "its tests failed without a change" : "main is failing";
+  const what = p0.verdict === "flaky" ? "its tests failed without a change"
+    : p0.verdict === "urgent" ? "labeled P0 by a person" : "main is failing";
   return [externalLink(p0.url, `P0 issue #${p0.issue}`,
     `P0 issue #${p0.issue}: ${what} in ${p0.repo}, the issue this plan fixes, on GitHub`, { class: "btn small" }),
   ...links];

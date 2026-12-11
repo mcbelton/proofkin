@@ -91,7 +91,8 @@ fn boss(home: &Path) -> Profile {
 
 /// The fake gh's state: `issues`, the workflow runs of acme/app (ci's run 90 passed on
 /// [`GOOD`], its run 100 failed on [`BAD`]), what a re-run of run 100's failed jobs gives
-/// (`rerun`), and the commits between the two: pull requests #41 and #42 merged.
+/// (`rerun`), the commits between the two: pull requests #41 and #42 merged; and who can push
+/// to acme/app: alice, its admin.
 fn seed(gh: &Path, issues: Value, rerun: Value) {
     let run = |id: u64, sha: &str, conclusion: &str| {
         json!({
@@ -108,6 +109,7 @@ fn seed(gh: &Path, issues: Value, rerun: Value) {
             "Keep empty lines (#42)",
             "Bump the version",
         ] },
+        "permissions": { "alice": "admin" },
     });
     fs::write(gh.join("state.json"), state.to_string()).unwrap();
     fs::write(gh.join("calls.jsonl"), "").unwrap();
@@ -580,45 +582,181 @@ fn a_new_failure_while_main_is_failing_starts_no_other_plan() {
     );
 }
 
-/// A P0 issue a person opened skips the triage: no run is read or re-run, and its plan is
-/// urgent.
+/// A P0 issue a person who can push opened that names no failed run on main skips the triage:
+/// no run is re-run, its plan is urgent, and it holds no merge, since P0 also means a release or
+/// the boss is blocked. #9 names no run; #10 names one that failed on a release's tag, not main.
 #[test]
-fn a_p0_issue_a_person_opened_gets_an_urgent_plan_without_a_rerun() {
+fn a_persons_p0_issue_naming_no_failed_run_on_main_gets_an_urgent_plan_and_holds_no_merge() {
     with_fake_gh(
-        "a_p0_issue_a_person_opened_gets_an_urgent_plan_without_a_rerun",
+        "a_persons_p0_issue_naming_no_failed_run_on_main_gets_an_urgent_plan_and_holds_no_merge",
         async |gh| {
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
-            let issue = json!({
-                "number": 9, "title": "The release is blocked", "author": "alice",
-                "labels": ["P0", "bug"],
-                "body": "See https://github.com/acme/app/actions/runs/100 for the failed release.",
+            let issues = json!([
+                {
+                    "number": 9, "title": "The boss is blocked", "author": "alice",
+                    "labels": ["P0", "bug"], "body": "It starts no plan since the upgrade.",
+                },
+                {
+                    "number": 10, "title": "The release is blocked", "author": "alice",
+                    "labels": ["P0"],
+                    "body": "See https://github.com/acme/app/actions/runs/300 for the failed \
+                             release.",
+                },
+            ]);
+            seed(gh, issues, json!({}));
+            change_state(gh, |state| {
+                state["runs"].as_array_mut().unwrap().push(json!({
+                    "id": 300, "workflow_id": 7, "name": "release", "head_branch": "v1.2.0",
+                    "head_sha": BAD, "status": "completed", "conclusion": "failure",
+                    "run_attempt": 1,
+                }));
             });
-            seed(gh, json!([issue]), json!({}));
 
             let fake = FakeBoss::default();
             let looked = fix_main::look(&profile, &fake).await.unwrap();
             assert!(looked.problems.is_empty(), "{:?}", looked.problems);
             assert!(!looked.soon);
+            assert_eq!(reruns(gh), 0);
+            for number in [9, 10] {
+                let said = comments(gh, number);
+                assert!(
+                    said[0].contains(
+                        "a person opened it with P0, naming no failed run on main, so it skips \
+                         the triage and drafts an urgent plan to fix it. Main isn't shown \
+                         failing, so it holds no merge."
+                    ),
+                    "{said:?}"
+                );
+            }
+            let drafts = fake.drafts();
+            assert_eq!(
+                drafts
+                    .iter()
+                    .map(|(_, issue)| issue.as_str())
+                    .collect::<Vec<_>>(),
+                ["acme/app#9", "acme/app#10"]
+            );
+            assert!(
+                drafts[0]
+                    .0
+                    .starts_with("Fix issue acme/app#9 first: a person labeled it P0"),
+                "{}",
+                drafts[0].0
+            );
+            for started in fake.started() {
+                let plan = Plan::parse(&started).unwrap();
+                assert_eq!(plan.priority, Some(Priority::Urgent));
+            }
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(kept.failing("acme/app"), None);
+            assert_eq!(
+                kept.repos["acme/app"].issues[&10].verdict,
+                Some(Verdict::Urgent)
+            );
+            assert!(health_texts(&profile, &["run-41".into(), "run-42".into()], 0).is_empty());
+        },
+    );
+}
+
+/// A P0 issue from an account that can't push to acme/app isn't taken, look after look, though
+/// it names a run that failed on main: no comment, re-run or plan, nothing in the feed or the
+/// audit log, and it holds no merge.
+#[test]
+fn a_p0_issue_from_an_account_that_cant_push_isnt_taken() {
+    with_fake_gh(
+        "a_p0_issue_from_an_account_that_cant_push_isnt_taken",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = json!({
+                "number": 9, "title": "Main is broken", "author": "mallory", "labels": ["P0"],
+                "body": "See https://github.com/acme/app/actions/runs/100.",
+            });
+            seed(gh, json!([issue]), json!({ "conclusion": "failure" }));
+            change_state(gh, |state| state["permissions"]["mallory"] = json!("read"));
+
+            let fake = FakeBoss::default();
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            assert!(
+                calls(gh).contains(&"GET repos/acme/app/collaborators/mallory/permission".into()),
+                "{:?}",
+                calls(gh)
+            );
             assert!(
                 !calls(gh).iter().any(|c| c.contains("/actions/")),
                 "{:?}",
                 calls(gh)
             );
+            assert!(comments(gh, 9).is_empty());
+            assert!(fake.drafts().is_empty() && fake.feed().is_empty());
+            assert!(audited(&profile).is_empty());
             assert!(
-                comments(gh, 9)[0].contains("a person opened it with P0, so it skips the triage"),
-                "{:?}",
-                comments(gh, 9)
+                State::load(&profile)
+                    .unwrap()
+                    .open_issues("acme/app")
+                    .is_empty()
+            );
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+        },
+    );
+}
+
+/// A P0 issue a person who can push opened about a run that failed on main is triaged as a
+/// workflow's: the run's failed jobs are re-run once and, failing again, it is a real break
+/// whose urgent plan finds the merge that broke main, and it holds acme/app's other merges.
+#[test]
+fn a_persons_p0_issue_naming_a_failed_run_on_main_is_triaged_and_holds_while_real() {
+    with_fake_gh(
+        "a_persons_p0_issue_naming_a_failed_run_on_main_is_triaged_and_holds_while_real",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = json!({
+                "number": 9, "title": "Main is broken", "author": "alice", "labels": ["P0"],
+                "body": "CI fails on main: https://github.com/Acme/App/actions/runs/100/job/7",
+            });
+            seed(gh, json!([issue]), json!({ "conclusion": "failure" }));
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert!(looked.soon, "it looks again soon for the re-run's result");
+            assert_eq!(reruns(gh), 1);
+            let took = comments(gh, 9);
+            assert!(
+                took[0].contains(
+                    "a person opened it with P0 about run 100, which failed on main, so it \
+                     re-runs the failed jobs of run 100 once"
+                ),
+                "{took:?}"
+            );
+            assert_eq!(
+                holding(&profile, "acme/app", &[]),
+                None,
+                "not before the triage ends"
+            );
+
+            fix_main::look(&profile, &fake).await.unwrap();
+            let said = comments(gh, 9);
+            assert!(
+                said[1].starts_with("**Real**: the re-run of the failed jobs of [run 100]"),
+                "{said:?}"
             );
             let (goal, issue) = fake.drafts()[0].clone();
             assert_eq!(issue, "acme/app#9");
             assert!(
-                goal.starts_with("Fix issue acme/app#9 first: a person labeled it P0"),
+                goal.contains("The pull requests merged between: #41, #42."),
                 "{goal}"
             );
             let plan = Plan::parse(&fake.started()[0]).unwrap();
             assert_eq!(plan.priority, Some(Priority::Urgent));
-            assert_eq!(State::load(&profile).unwrap().failing("acme/app"), Some(9));
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(9));
+            assert_eq!(holding(&profile, "acme/app", &["acme/app#9".into()]), None);
         },
     );
 }
