@@ -34,6 +34,19 @@ const BINARY: &str = if cfg!(windows) {
 } else {
     "proofkin"
 };
+/// The installation lock's file, beside the binary.
+const LOCK_SUFFIX: &str = ".upgrade.lock";
+/// How long an agent waits while another process, such as another agent of the same install,
+/// installs a release where it runs from, before it refuses with "try again".
+pub const INSTALL_WAIT: Duration = Duration::from_secs(120);
+/// How often an agent that waits for another process's install looks again.
+const INSTALL_POLL: Duration = Duration::from_millis(250);
+/// How an upgrade refused because another process installs a release at the same path ends:
+/// whoever asked can ask again shortly.
+pub const INSTALL_BUSY: &str = "is being upgraded by another proofkin process; try again";
+/// Said when an agent's install already had the release it was asked for.
+const ALREADY_INSTALLED_NOTE: &str =
+    "its install already had this release, so it restarts onto it without downloading it again";
 
 /// A release version, with or without a leading `v` on input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -361,7 +374,7 @@ impl PeerUpdater for ReleaseUpdater {
         let source = self.source()?;
         let (note, lock) = self
             .upgrade(source.as_ref())
-            .install(version, try_binary)
+            .install(version, try_binary, try_binary)
             .await?;
         let command = self.command.clone();
         let service = crate::service::running_under_service();
@@ -419,6 +432,17 @@ struct Outcome {
     lock: Option<File>,
     /// Whether the GitHub CLI's sign-in found the release.
     github_cli: bool,
+    /// Whether the binary already ran the release, so nothing was installed.
+    already: bool,
+}
+
+/// What an agent finds once it holds the installation lock.
+enum Locked {
+    /// The binary there doesn't run the release: install it.
+    Install(File),
+    /// The binary there runs the release already, as when another agent of the same install
+    /// just installed it.
+    Installed(File),
 }
 
 /// GitHub's answer to one release lookup, apart from the errors that read the same
@@ -447,21 +471,50 @@ impl Upgrade<'_> {
         requested: Option<Version>,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
     ) -> Result<String> {
-        Ok(self.run_with_lock(requested, try_new).await?.result)
+        let take_lock = async |exe: &Path| lock_installation(exe).map(Locked::Install);
+        Ok(self
+            .run_with_lock(requested, try_new, take_lock)
+            .await?
+            .result)
     }
 
     /// Installs the named release for an agent. Returns the note for its feed and the
     /// installation lock to hold until it restarts.
+    ///
+    /// Agents that run from one install share its binary. When the binary there runs
+    /// `version` already, as `try_installed` reads it (as when another agent of the install
+    /// just installed it), nothing is downloaded or installed: the agent restarts onto it.
+    /// While another process installs a release there, the agent waits for it, up to
+    /// [`INSTALL_WAIT`], then restarts onto the release it installed, or goes on installing
+    /// `version` when that isn't it.
     pub async fn install(
         self,
         version: Version,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        try_installed: impl AsyncFn(&Path) -> Result<String>,
     ) -> Result<(Option<String>, Option<File>)> {
-        let outcome = self.run_with_lock(Some(version), try_new).await?;
-        let note = outcome
-            .github_cli
-            .then_some(GITHUB_CLI_NOTE)
-            .map(str::to_owned);
+        let exe = self
+            .exe
+            .canonicalize()
+            .map_err(|error| replace_error(self.exe, error))?;
+        // A lock file means a proofkin process installs releases here, or did.
+        if (with_suffix(&exe, LOCK_SUFFIX).exists() || runs(&exe, version, &try_installed).await)
+            && let Locked::Installed(lock) = lock_for_agent(&exe, version, &try_installed).await?
+        {
+            return Ok((Some(ALREADY_INSTALLED_NOTE.to_owned()), Some(lock)));
+        }
+        let take_lock = async |exe: &Path| lock_for_agent(exe, version, &try_installed).await;
+        let outcome = self
+            .run_with_lock(Some(version), try_new, take_lock)
+            .await?;
+        let notes: Vec<_> = [
+            (outcome.already, ALREADY_INSTALLED_NOTE),
+            (outcome.github_cli, GITHUB_CLI_NOTE),
+        ]
+        .into_iter()
+        .filter_map(|(said, note)| said.then_some(note))
+        .collect();
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
         Ok((note, outcome.lock))
     }
 
@@ -469,6 +522,7 @@ impl Upgrade<'_> {
         self,
         requested: Option<Version>,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        take_lock: impl AsyncFnOnce(&Path) -> Result<Locked>,
     ) -> Result<Outcome> {
         let current: Version = self.current_version.parse()?;
         let exe = self
@@ -508,6 +562,7 @@ impl Upgrade<'_> {
                 result: format!("proofkin {current} is {status}{note}"),
                 lock: None,
                 github_cli,
+                already: false,
             });
         }
         if requested.is_none() && version < current {
@@ -517,6 +572,7 @@ impl Upgrade<'_> {
                 ),
                 lock: None,
                 github_cli,
+                already: false,
             });
         }
 
@@ -551,7 +607,17 @@ impl Upgrade<'_> {
             None => return Err(self.unattested(&tag, version, current)),
         }
 
-        let lock = lock_installation(&exe)?;
+        let lock = match take_lock(&exe).await? {
+            Locked::Install(lock) => lock,
+            Locked::Installed(lock) => {
+                return Ok(Outcome {
+                    result: format!("proofkin {version} is already installed{note}"),
+                    lock: Some(lock),
+                    github_cli,
+                    already: true,
+                });
+            }
+        };
         #[cfg(windows)]
         clean_old(&exe);
         let staged = Staged::unpack(&exe, &archive)?;
@@ -619,6 +685,7 @@ impl Upgrade<'_> {
             result,
             lock: Some(lock),
             github_cli,
+            already: false,
         })
     }
 
@@ -1020,6 +1087,11 @@ impl Drop for Staged {
 /// The empty sidecar stays in place so every process locks the same file, even
 /// when several profiles share this executable or a process crashes mid-upgrade.
 fn lock_installation(exe: &Path) -> Result<File> {
+    try_lock_installation(exe)?.ok_or_else(|| install_busy(exe))
+}
+
+/// [`lock_installation`], or none while another process holds the lock.
+fn try_lock_installation(exe: &Path) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1028,16 +1100,54 @@ fn lock_installation(exe: &Path) -> Result<File> {
         options.mode(0o600);
     }
     let file = options
-        .open(with_suffix(exe, ".upgrade.lock"))
+        .open(with_suffix(exe, LOCK_SUFFIX))
         .map_err(|error| replace_error(exe, error))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => bail!(
-            "{} is being upgraded by another proofkin process; try again",
-            shown(exe)
-        ),
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(error)) => Err(replace_error(exe, error)),
     }
+}
+
+fn install_busy(exe: &Path) -> anyhow::Error {
+    anyhow!("{} {INSTALL_BUSY}", shown(exe))
+}
+
+/// Takes `exe`'s installation lock for an agent asked for `version`, waiting up to
+/// [`INSTALL_WAIT`] while another process holds it, as another agent of the same install does
+/// while it installs a release; then says whether the binary there runs `version`.
+async fn lock_for_agent(
+    exe: &Path,
+    version: Version,
+    try_installed: &impl AsyncFn(&Path) -> Result<String>,
+) -> Result<Locked> {
+    let deadline = tokio::time::Instant::now() + INSTALL_WAIT;
+    let lock = loop {
+        if let Some(lock) = try_lock_installation(exe)? {
+            break lock;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(install_busy(exe));
+        }
+        tokio::time::sleep(INSTALL_POLL).await;
+    };
+    Ok(if runs(exe, version, try_installed).await {
+        Locked::Installed(lock)
+    } else {
+        Locked::Install(lock)
+    })
+}
+
+/// Whether the binary at `exe` runs `version`, as `try_installed` reads it. One that can't
+/// say, such as one that doesn't run, doesn't: the release is installed over it, as before.
+async fn runs(
+    exe: &Path,
+    version: Version,
+    try_installed: &impl AsyncFn(&Path) -> Result<String>,
+) -> bool {
+    try_installed(exe)
+        .await
+        .is_ok_and(|shown| shown == format!("proofkin {version}"))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1278,6 +1388,40 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(run_gh(&slow, Duration::from_millis(300)).await, None);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// An agent that finds another process installing a release where it runs from waits for
+    /// it, up to the limit, then finds the release it installed; past the limit it says
+    /// "try again".
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_waits_for_another_install_up_to_the_limit_then_finds_its_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(BINARY);
+        fs::write(&exe, "proofkin 0.1.0").unwrap();
+        let read = async |path: &Path| -> Result<String> { Ok(fs::read_to_string(path)?) };
+        let version: Version = "0.2.0".parse().unwrap();
+
+        let other = lock_installation(&exe).unwrap();
+        let started = tokio::time::Instant::now();
+        let Err(error) = lock_for_agent(&exe, version, &read).await else {
+            panic!("the lock was held");
+        };
+        assert!(started.elapsed() >= INSTALL_WAIT);
+        assert!(error.to_string().ends_with(INSTALL_BUSY), "{error:#}");
+
+        let installer = async {
+            tokio::time::sleep(INSTALL_WAIT / 2).await;
+            fs::write(&exe, "proofkin 0.2.0").unwrap();
+            drop(other);
+        };
+        let (locked, ()) = tokio::join!(lock_for_agent(&exe, version, &read), installer);
+        assert!(matches!(locked.unwrap(), Locked::Installed(_)));
+
+        let older: Version = "0.1.5".parse().unwrap();
+        assert!(matches!(
+            lock_for_agent(&exe, older, &read).await.unwrap(),
+            Locked::Install(_)
+        ));
     }
 
     /// The updater an agent installs releases with, idle or at a boss's request, looks them

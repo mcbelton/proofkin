@@ -1060,6 +1060,13 @@ The plan check runs as you type in the web UI and before a plan starts.
   `/peers` and `version` in `GET /api/state` for connected peers (an older one is marked
   **older than this boss**, and `older_than_boss` is true). Upgrade one with **Upgrade to
   vVERSION** or `proofkin peers upgrade <name> --profile boss`.
+- **Agents that share one install end on the same version.** Asked together, one installs
+  the release and the others restart onto it without installing it again; the feed says
+  **its install already had this release**. One that found another install going on and
+  refused with **try again** after waiting 2 minutes is asked again by the boss after 30
+  seconds, up to 3 times (**retry 1 of 3**). If the feed says **Stopped asking**, ask again
+  once the other install has finished
+  ([more](../README.md#shared-install-upgrades)).
 - **When a check fails, rule out the check itself first.** Run the same command by hand in
   the worker's clone. Look at its toolchain ([above](#a-worker-that-cant-build)), its time
   limit (`timed out after 1800s`) and whether the same commit passes CI, before you change

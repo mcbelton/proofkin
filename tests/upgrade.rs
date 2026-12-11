@@ -1191,10 +1191,23 @@ async fn peer_upgrade_refuses_without_consent_a_newer_version_or_a_release_updat
 
 type Spawned = (PathBuf, Vec<OsString>);
 
+/// Holds the agents of one install once one of them stages its candidate, until the test
+/// lets it go on, and counts the candidates staged.
+struct Staging {
+    tried: AtomicUsize,
+    go: Semaphore,
+}
+
 struct FakePeerUpdater {
     github: GitHub,
     command: RestartCommand,
     spawned: Arc<Mutex<Vec<Spawned>>>,
+    staging: Option<Arc<Staging>>,
+}
+
+/// The version the fake binary at `path` "prints": its contents.
+async fn read_installed_version(path: &Path) -> Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 #[async_trait::async_trait]
@@ -1210,10 +1223,18 @@ impl PeerUpdater for FakePeerUpdater {
     }
 
     async fn install(&self, version: Version) -> Result<Installed> {
+        let staging = self.staging.clone();
+        let try_new = async move |path: &Path| {
+            if let Some(staging) = &staging {
+                staging.tried.fetch_add(1, Ordering::SeqCst);
+                staging.go.acquire().await.unwrap().forget();
+            }
+            read_fake_version(path).await
+        };
         let (note, _lock) = self
             .github
             .upgrade(&self.command.exe, PEER_CURRENT)
-            .install(version, read_fake_version)
+            .install(version, try_new, read_installed_version)
             .await?;
         let restart = self.command.clone();
         let spawned = self.spawned.clone();
@@ -1274,6 +1295,7 @@ async fn peer_checksum_mismatch_leaves_the_binary_and_reports_the_refusal() {
             profile: profile.name.clone(),
         },
         spawned: Arc::default(),
+        staging: None,
     });
     let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
     boss.request_peer_upgrade("worker").unwrap();
@@ -1308,6 +1330,7 @@ async fn peer_rate_limit_is_reported_in_the_boss_feed() {
             profile: profile.name.clone(),
         },
         spawned: Arc::default(),
+        staging: None,
     });
     let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
     boss.request_peer_upgrade("worker").unwrap();
@@ -1492,6 +1515,7 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
             profile: profile.name.clone(),
         },
         spawned: Arc::default(),
+        staging: None,
     });
     let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
     let active = worker.try_work_in_progress().unwrap();
@@ -1538,6 +1562,124 @@ async fn peer_upgrade_spawns_the_same_executable_and_arguments_after_the_swap() 
     }
     peer_report(&replacement, "This agent is restarting on v0.40.0").await;
     replacement.shutdown().await;
+    boss.shutdown().await;
+}
+
+/// What an agent's upgrade adds to the feeds when its install already had the release.
+const ALREADY_HAD: &str =
+    "its install already had this release, so it restarts onto it without downloading it again";
+
+/// Two agents run from one install, and their boss asks both to upgrade at once: one installs
+/// the release while the other waits for it, then restarts onto it without staging it again.
+/// Neither refuses.
+#[tokio::test]
+async fn two_agents_of_one_install_asked_together_both_end_on_the_new_version() {
+    let (_dir, exe) = installed();
+    let home = tempfile::tempdir().unwrap();
+    let staging = Arc::new(Staging {
+        tried: AtomicUsize::new(0),
+        go: Semaphore::new(0),
+    });
+    let names = ["worker", "worker2"];
+    let mut boss = peer_config("boss", PEER_UPGRADE);
+    let mut workers = Vec::new();
+    let mut updaters = Vec::new();
+    for name in names {
+        let profile = Profile::open_in(home.path(), name).unwrap();
+        let github = GitHub::start(Release::for_peer()).await;
+        let mut updater = release_updater(github, &profile, &exe, Vec::new());
+        Arc::get_mut(&mut updater).unwrap().staging = Some(staging.clone());
+        let mut config = peer_config(name, PEER_CURRENT);
+        config.secret_key = profile.identity().unwrap();
+        config
+            .trust
+            .allow(allow("boss", boss.secret_key.public(), true));
+        config.trust.save(&profile.trust_path()).unwrap();
+        config.upgrade_profile = Some(profile);
+        config.updater = Some(updater.clone());
+        boss.trust
+            .allow(allow(name, config.secret_key.public(), false));
+        workers.push(Agent::bind(config).await.unwrap().0);
+        updaters.push(updater);
+    }
+    let (boss, _boss_events) = Agent::bind(boss).await.unwrap();
+    for worker in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    tokio::time::timeout(PEER_WAIT, async {
+        while !workers
+            .iter()
+            .all(|worker| boss.peer_can_upgrade(worker.id()))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for name in names {
+        boss.request_peer_upgrade(name).unwrap();
+    }
+    // One stages the release while it holds the install, and both are installing.
+    tokio::time::timeout(PEER_WAIT, async {
+        while staging.tried.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for name in names {
+        peer_report(&boss, &format!("{name} is installing v0.40.0")).await;
+    }
+    staging.go.add_permits(1);
+    for worker in &workers {
+        tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+            .await
+            .unwrap();
+    }
+    for name in names {
+        peer_report(&boss, &format!("{name} is restarting on v0.40.0")).await;
+    }
+    assert_eq!(staging.tried.load(Ordering::SeqCst), 1, "staged once");
+    assert_only_binary(&exe, PEER_NEW);
+    for updater in &updaters {
+        assert_eq!(updater.spawned.lock().unwrap().len(), 1);
+    }
+    let feed = boss.upgrade_activity();
+    assert!(
+        feed.iter().all(|note| !note.text.contains("try again")),
+        "{feed:?}"
+    );
+    let already = feed.iter().filter(|note| note.text.contains(ALREADY_HAD));
+    assert_eq!(already.count(), 1, "{feed:?}");
+    for worker in workers {
+        worker.shutdown().await;
+    }
+    boss.shutdown().await;
+}
+
+/// Its owner installed the release where an agent runs from (`proofkin --upgrade`), and its
+/// boss asks it for that release: it restarts onto it without looking the release up or
+/// downloading it.
+#[tokio::test]
+async fn an_agent_asked_for_the_version_its_install_has_restarts_without_downloading() {
+    let (_dir, exe) = installed();
+    fs::write(&exe, PEER_NEW).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let github = GitHub::start(Release::for_peer()).await;
+    let updater = release_updater(github, &profile, &exe, Vec::new());
+    let (boss, worker) = start_upgrade_pair(updater.clone(), &profile).await;
+    boss.request_peer_upgrade("worker").unwrap();
+    tokio::time::timeout(PEER_WAIT, worker.wait_restarting())
+        .await
+        .unwrap();
+    peer_report(&boss, &format!("worker upgraded to v0.40.0; {ALREADY_HAD}")).await;
+    peer_report(&boss, "worker is restarting on v0.40.0").await;
+    assert!(updater.github.paths().is_empty(), "nothing was downloaded");
+    assert_eq!(updater.spawned.lock().unwrap().len(), 1);
+    assert_only_binary(&exe, PEER_NEW);
+    worker.shutdown().await;
     boss.shutdown().await;
 }
 
@@ -2179,6 +2321,7 @@ fn release_updater(
             profile: profile.name.clone(),
         },
         spawned: Arc::default(),
+        staging: None,
     })
 }
 

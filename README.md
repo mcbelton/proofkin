@@ -1258,6 +1258,44 @@ of its own still ends first). A peer that doesn't let the boss control it refuse
 What to check after an upgrade or a restart is in
 [After a deploy or upgrade](docs/troubleshooting.md#after-a-deploy-or-upgrade).
 
+<a id="shared-install-upgrades"></a>
+
+**Agents that share one install.** Several agents may run from one install's binary, such
+as profiles on one machine started from the same `proofkin`. When a boss asks them to
+upgrade together (by hand, with automatic peer upgrades or with a lead's `upgrade_peers`),
+they all end on the boss's version, and the release is installed once:
+
+- An agent whose install's binary already runs the version asked for, as when another
+  agent of the install just installed it, restarts onto it without looking the release up,
+  downloading or installing it again. Both feeds say so: **worker upgraded to v0.53.0; its
+  install already had this release, so it restarts onto it without downloading it again**.
+- An agent that finds another proofkin process installing a release there waits for it, up
+  to 2 minutes, then restarts onto the release it installed. If that isn't the version it
+  was asked for, it goes on and installs that version as usual. If the 2 minutes pass
+  first, it refuses with **`<path>` is being upgraded by another proofkin process; try
+  again**.
+- When a peer refuses with that "try again", the boss asks it again by itself after 30
+  seconds, up to 3 times, the same way it asked (**Upgrade now** stays now). Its feed shows
+  each retry: **Will ask worker again to upgrade to v0.53.0 in 30 s (retry 1 of 3): another
+  proofkin process was upgrading its install**, then **Asked worker to upgrade to v0.53.0
+  (retry 1 of 3)**. If the third retry is refused too, it stops and says **Stopped asking
+  worker to upgrade to v0.53.0: another proofkin process was still upgrading its install
+  after 3 retries**; ask again once nothing installs there. A peer that runs the version
+  by the time a retry is due isn't asked again, nor one someone asked again meanwhile (that
+  request stands); one that is gone gets **Could not ask
+  worker again to upgrade to v0.53.0: worker is not connected**. A retry still waiting
+  when the boss restarts isn't made. Other refusals aren't asked again, including GitHub's
+  limit on requests (**…or try again then**), which 30 seconds wouldn't change.
+
+`proofkin --upgrade` on the command line doesn't wait: it still refuses at once while
+another process installs there. Tests
+`two_agents_of_one_install_asked_together_both_end_on_the_new_version` and
+`an_agent_asked_for_the_version_its_install_has_restarts_without_downloading` in
+`tests/upgrade.rs`, `an_agent_waits_for_another_install_up_to_the_limit_then_finds_its_release`
+in `src/upgrade.rs`, and
+`the_boss_asks_again_after_a_try_again_refusal_and_stops_after_the_last_try` in
+`src/agent/peer_upgrade.rs` (claim UPG-SHARED-INSTALL).
+
 While a peer installs an upgrade (10 to 15 seconds), it refuses new tasks with **This agent
 is installing a Proofkin upgrade; try again shortly**, a machine stop. A plan step it
 refuses so doesn't fail: it waits for the peer to come back, up to the plan step's grace
@@ -3361,7 +3399,9 @@ queue?](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queu
 
 **Automatic peer upgrades** are off by default. Turn them on in the **Plans** card or
 with `proofkin plans upgrade-peers on --profile boss` (`off` to stop). The boss asks
-each older peer that allows it once per announced version. The peer waits until it's idle
+each older peer that allows it once per announced version, and again only when it refused
+because another agent of its install was upgrading it
+([agents that share one install](#shared-install-upgrades)). The peer waits until it's idle
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
 fallback steps until it upgrades, though it still takes the pull request and its rounds for
@@ -12594,6 +12634,7 @@ table covers install, sign-in and connection errors.
 | `vX.Y.Z's attestation names owner/name's release workflow, but this proofkin can't check it` | The attestation is from a transparency log, certificate authority or timestamp authority, or in a bundle format, newer than this binary knows, as after Sigstore rotates a key or changes how it logs. Nothing was installed. Install vX.Y.Z on that machine with the installer (`.\install.ps1 -Version vX.Y.Z`, or `PROOFKIN_VERSION=vX.Y.Z sh install.sh`); `proofkin --upgrade` works again after that. See [when Sigstore changes](#install-no-source-code-or-rust-needed). |
 | `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](#install-no-source-code-or-rust-needed). |
+| `... is being upgraded by another proofkin process; try again` | Another proofkin process, such as another agent of the same install, was installing a release there. An agent a boss asked waits up to 2 minutes for it before it says this, and the boss then asks it again after 30 seconds, up to 3 times ([agents that share one install](#shared-install-upgrades)). If the feed says **Stopped asking**, or `proofkin --upgrade` said it, ask or run it again once the other install has finished. |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](#install-no-source-code-or-rust-needed) to install into a folder you own. |
 | `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
