@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-REPOS-BOSS-UPDATES-A-QUEUED-BRANCH",
+      "area": "azure repos",
+      "claim": "When the folder's agent doesn't bring a queued pull request up to date on Azure Repos, as when it runs a release from before the boss's request, the boss does as on GitHub, with the account its owner connected the repository to: Azure DevOps makes the merge commit of the ready head and the base branch's tip (its merges API, a preview, through az devops invoke), with the message the step's agent gives one (Merge main into <branch>), and the boss moves the branch to it from the ready head only (its refs API). Once the branch moved, it merges nothing; a merge that conflicts leaves the branch to the step's conflict round. The pull request keeps its place while its build validation runs on the merge, its card saying the boss merged main in through Azure DevOps and that Azure DevOps' passing branch policies aren't enough, and the boss completes it at the merge once its policies pass there (issue #1894).",
+      "tests": [
+        "lib::azure_repos::the_boss_merges_the_base_into_an_azure_pull_requests_branch_only_at_its_ready_head",
+        "azure_repos::on_azure_repos_the_boss_merges_main_into_a_queued_pull_request_its_agent_cant_update"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-BOSS-FOLLOWS-A-PULL-REQUEST-WHOSE-AGENT-IS-GONE",
+      "area": "azure repos",
+      "claim": "The boss follows and merges a pull request whose folder's agent is gone on Azure Repos as on GitHub, with the account its owner connected the repository to: it waits while a blocking branch policy still evaluates it, its card naming the policy and how CI stands; it leaves a failed build validation, a policy that rejected it, an open review thread or a head that no longer contains the signed work (as Azure DevOps' commit diff compares them) to a person; it says which build validation didn't run on the head, which no peer queues again; and once its policies pass on a head that contains the signed work, it completes the pull request there without bypassing a policy, naming the Azure DevOps account in its audit and saying so on the pull request (issue #1894).",
+      "tests": [
+        "lib::azure_repos::the_boss_follows_an_azure_pull_request_whose_agent_is_gone_until_it_can_merge_it",
+        "azure_repos::on_azure_repos_the_boss_follows_and_merges_a_pull_request_whose_agent_is_gone"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-BOSS-REVIEWS-DECLINED-THREADS",
+      "area": "azure repos",
+      "claim": "For delegated sign-offs, the boss reviews the threads a round declined on Azure Repos as on GitHub, with the account its owner connected the repository to: it reads the pull request, whether the round's failed proofkin status is the latest on its head, the declined threads, and the pull request's diff, which Azure DevOps doesn't give whole: the files its commit diff names, each one's text before and after (its items API), compared by git as git diff writes a diff. Its model's prompt names Azure DevOps, not GitHub. A decline it upholds gets its reply as Proofkin's own and is resolved; one to redo gets its reply as a reviewer's comment and stays active. Once it upheld them all, it sets the status to success, and the boss completes the pull request once its policies pass (issue #1894).",
+      "tests": [
+        "lib::azure_repos::the_boss_reviews_declined_threads_on_azure_repos_with_the_pull_requests_diff",
+        "azure_repos::on_azure_repos_the_boss_reviews_the_threads_a_round_declined_and_merges_once_upheld"
+      ]
+    }
+  ]
+}

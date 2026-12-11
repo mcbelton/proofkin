@@ -27,7 +27,7 @@ use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
-use crate::pulls::{ChecksVerdict, ChecksWait, CommitStatus, set_maintenance_status};
+use crate::pulls::{ChecksVerdict, ChecksWait};
 use crate::repo_account::RepoHost;
 use crate::resume::ContinuedPull;
 use crate::retro::RoundKind;
@@ -38,7 +38,7 @@ use crate::tracker::GhApi;
 /// [`Message::PullUpdate`]: crate::protocol::Message::PullUpdate
 const PULL_UPDATE_SINCE: &str = "0.53.0";
 /// How long a queued pull request waits for its folder's agent to merge the base in before
-/// the boss merges it in through GitHub (#1164).
+/// the boss merges it in through its repository's host (#1164, #1894).
 const AGENT_UPDATE_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long a pull request whose branch was updated keeps its place while CI runs on it.
 const UPDATE_CI_WAIT: Duration = Duration::from_secs(60 * 60);
@@ -91,8 +91,9 @@ struct Pull {
     /// The note of a merge the boss left to its owner that its card shows, and what the
     /// step waited for before it (#1132).
     left_shown: Option<(String, Option<Waiting>)>,
-    /// The ready head GitHub couldn't update for a conflict: it waits for the step's conflict
-    /// round out of the merge queue, and joins again once a new head is ready (#1164).
+    /// The ready head its repository's host couldn't update for a conflict: it waits for the
+    /// step's conflict round out of the merge queue, and joins again once a new head is ready
+    /// (#1164).
     conflicted: Option<String>,
     /// While its ready pull request waits for the plan's pull requests in repositories that
     /// land before its own in the project's order: why, as its card shows it (#1158).
@@ -138,6 +139,8 @@ struct Updating {
     /// The ready head that was behind, and the base branch.
     head: String,
     base: String,
+    /// The host of its repository (#1894).
+    host: RepoHost,
     /// When the boss found it behind.
     since: Instant,
     since_ms: u64,
@@ -147,18 +150,20 @@ struct Updating {
 enum UpdateBy {
     /// The boss asked the step's agent.
     Agent,
-    /// Through GitHub, as its agent can't (why, in words); `merged` once GitHub did.
-    Github {
+    /// Through its repository's host, as its agent can't (why, in words); `merged` once the
+    /// host did.
+    Host {
         why: String,
         merged: Option<Instant>,
     },
 }
 
 impl Updating {
-    fn new(head: String, base: String, by: UpdateBy) -> Self {
+    fn new(head: String, base: String, host: RepoHost, by: UpdateBy) -> Self {
         Self {
             head,
             base,
+            host,
             since: Instant::now(),
             since_ms: merge_queue::now_ms(),
             by,
@@ -168,7 +173,7 @@ impl Updating {
     /// Whether CI on the update ran longer than [`UPDATE_CI_WAIT`]: it leaves the queue then.
     fn waited_too_long(&self) -> bool {
         let from = match &self.by {
-            UpdateBy::Github {
+            UpdateBy::Host {
                 merged: Some(at), ..
             } => *at,
             _ => self.since,
@@ -178,25 +183,34 @@ impl Updating {
 
     /// What the queue waits for, after the place on the card.
     fn words(&self) -> String {
-        let base = &self.base;
+        let (base, host) = (&self.base, host_words(self.host));
         let doing = match &self.by {
             UpdateBy::Agent => {
                 format!("waiting for its agent to merge {base} in, and for CI on the merge")
             }
-            UpdateBy::Github { why, merged: None } => {
-                format!("waiting for GitHub to merge {base} in, as the boss asked ({why})")
+            UpdateBy::Host { why, merged: None } => {
+                format!("waiting for {host} to merge {base} in, as the boss asked ({why})")
             }
-            UpdateBy::Github {
+            UpdateBy::Host {
                 why,
                 merged: Some(_),
             } => format!(
-                "waiting for CI on the merge: the boss merged {base} in through GitHub ({why})"
+                "waiting for CI on the merge: the boss merged {base} in through {host} ({why})"
             ),
         };
-        format!(
-            ": {doing}; it keeps its place. GitHub's Ready to merge isn't enough: {base} moved \
-             since its CI ran"
-        )
+        let mergeable = match self.host {
+            RepoHost::Github => "GitHub's Ready to merge isn't enough",
+            RepoHost::AzureRepos => "Azure DevOps' passing branch policies aren't enough",
+        };
+        format!(": {doing}; it keeps its place. {mergeable}: {base} moved since its CI ran")
+    }
+}
+
+/// What the boss's words call `host`.
+fn host_words(host: RepoHost) -> &'static str {
+    match host {
+        RepoHost::Github => "GitHub",
+        RepoHost::AzureRepos => "Azure DevOps",
     }
 }
 
@@ -381,7 +395,8 @@ enum AttemptKind {
         base: String,
     },
     /// The head the folder's agent reported ready didn't contain its base branch's current
-    /// commit, so GitHub was asked to merge the base in: what it did, or why it refused.
+    /// commit, so its repository's host was asked to merge the base in: what it did, or why it
+    /// refused.
     Updated {
         head: String,
         outcome: std::result::Result<BranchUpdate, String>,
@@ -711,8 +726,8 @@ impl Merges {
                     pull.sent.clone(),
                 );
                 let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
-                // Its model and its replies on GitHub hold this agent busy (#1800): a restart
-                // would leave the declines it reserved to its owner.
+                // Its model and its replies on the pull request hold this agent busy (#1800): a
+                // restart would leave the declines it reserved to its owner.
                 let section = agent.try_run_section();
                 self.jobs.spawn(async move {
                     let note = try_review(
@@ -764,7 +779,7 @@ impl Merges {
             if pull.sent.merge_attempts.contains_key(&ready.head) {
                 continue;
             }
-            // GitHub couldn't merge the base in for a conflict: the step's round resolves it.
+            // Its host couldn't merge the base in for a conflict: the step's round resolves it.
             if pull.conflicted.as_ref() == Some(&ready.head) {
                 continue;
             }
@@ -898,7 +913,7 @@ impl Merges {
                     if matches!(updating.by, UpdateBy::Agent)
                         && updating.since.elapsed() >= AGENT_UPDATE_WAIT
                     {
-                        updating.by = UpdateBy::Github {
+                        updating.by = UpdateBy::Host {
                             why: format!(
                                 "its agent didn't merge it in within {}",
                                 crate::pulls::duration_words(AGENT_UPDATE_WAIT)
@@ -906,10 +921,10 @@ impl Merges {
                             merged: None,
                         };
                     }
-                    if matches!(updating.by, UpdateBy::Github { merged: None, .. })
+                    if matches!(updating.by, UpdateBy::Host { merged: None, .. })
                         && let Some(entry) = self.queue.entry(&step.id)
                     {
-                        update_through_github(
+                        update_through_host(
                             &mut self.jobs,
                             agent,
                             ctx,
@@ -1243,19 +1258,22 @@ impl Merges {
                     ))
                 } else {
                     // The step's agent merges the base in when asked, unless it can't: then
-                    // the boss merges it in through GitHub (#1164).
+                    // the boss merges it in through the repository's host (#1164, #1894).
                     let peer = pull.sent.peer_id.as_deref();
                     let by = match agent_cannot_update(agent, peer) {
                         None if peer.is_some_and(|peer| agent.ask_pull_update(peer, task)) => {
                             UpdateBy::Agent
                         }
-                        why => UpdateBy::Github {
+                        why => UpdateBy::Host {
                             why: why.unwrap_or_else(|| "its agent isn't connected".into()),
                             merged: None,
                         },
                     };
+                    let host = self.queue.entry(&step).map_or(RepoHost::Github, |entry| {
+                        RepoHost::of_host(queue_host(entry))
+                    });
                     if let Some(queued) = &mut pull.queued {
-                        queued.updating = Some(Updating::new(head.clone(), base, by));
+                        queued.updating = Some(Updating::new(head.clone(), base, host, by));
                     }
                     None
                 };
@@ -1280,10 +1298,11 @@ impl Merges {
                     return None;
                 };
                 let base = updating.base.clone();
+                let host = host_words(updating.host);
                 match outcome {
                     Ok(BranchUpdate::Updated | BranchUpdate::HeadMoved) => {
                         // CI runs on the new head; it keeps its place meanwhile.
-                        if let UpdateBy::Github { merged, .. } = &mut updating.by {
+                        if let UpdateBy::Host { merged, .. } = &mut updating.by {
                             *merged = Some(Instant::now());
                         }
                         false
@@ -1303,7 +1322,7 @@ impl Merges {
                             head,
                             format!(
                                 "the boss left the merge to you: {base} moved since its CI ran, \
-                                 and GitHub didn't merge it in: {}",
+                                 and {host} didn't merge it in: {}",
                                 super::cut_text(&crate::runs::one_line(&why), 500)
                             ),
                         );
@@ -1574,10 +1593,12 @@ fn agent_cannot_update(agent: &Agent, peer: Option<&str>) -> Option<String> {
     }
 }
 
-/// Asks GitHub, as the boss, to merge the base branch into the branch of the queued pull
-/// request `ready` names, in the repository of its queue entry `entry` (#1164). It holds this
-/// agent busy until the run has taken in what GitHub did (#1800).
-fn update_through_github(
+/// Asks the host of the queued pull request `ready` names, in the repository of its queue
+/// entry `entry`, to merge the base branch into its branch as the boss (#1164, #1894): GitHub
+/// through its update-branch API, Azure DevOps with a merge commit it makes, each with the
+/// account the boss merges with. It holds this agent busy until the run has taken in what the
+/// host did (#1800).
+fn update_through_host(
     jobs: &mut JoinSet<Attempt>,
     agent: &Agent,
     ctx: &RunContext,
@@ -1587,17 +1608,14 @@ fn update_through_github(
     entry: &Entry,
 ) {
     let profile = ctx.owner_profile.clone();
-    let host = entry
-        .repo
-        .split_once('/')
-        .map_or_else(String::new, |(host, _)| host.to_owned());
+    let host = queue_host(entry).to_owned();
     let (slug, step, ready) = (entry.slug.clone(), step.to_owned(), ready.clone());
     let section = agent.try_run_section();
     jobs.spawn(async move {
         let outcome = async {
             let profile = profile.context("the plan has no boss profile")?.reload()?;
-            let creds = profile.github()?;
-            creds.update_plan_pull_branch(&host, &slug, &ready).await
+            let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
+            creds.update_branch(&host, &slug, &ready).await
         }
         .await
         .map_err(|error| crate::redact::redact(&format!("{error:#}")).0);
@@ -1612,6 +1630,11 @@ fn update_through_github(
             section,
         }
     });
+}
+
+/// The host of the repository of merge queue entry `entry`.
+fn queue_host(entry: &Entry) -> &str {
+    entry.repo.split_once('/').map_or("", |(host, _)| host)
 }
 
 /// The issues the pull request step's pull request closes (`owner/repo#N`), as its task carries
@@ -1851,31 +1874,33 @@ async fn try_review(
             "the folder's agent reported a different pull request from the one it took over"
         );
     }
-    let creds = profile.github()?;
-    ensure!(
-        creds.host.eq_ignore_ascii_case(&host),
-        "the boss isn't signed in to GitHub on {host}"
-    );
-    let api = GhApi::new(creds.clone());
-    let read = || creds.check_review_pull(&slug, pr.number, &ask.branch);
+    // On the repository's host, with the account the boss merges with there (#1894).
+    let creds = crate::pulls::merge_host(profile, &host, &slug).await?;
+    if let Some(github) = creds.github() {
+        ensure!(
+            github.host.eq_ignore_ascii_case(&host),
+            "the boss isn't signed in to GitHub on {host}"
+        );
+    }
+    let read = || creds.review_pull(&slug, pr.number, &ask.branch);
     let (initial, all_open, answers) = tokio::select! {
         biased;
         _ = cancelled.cancelled() => bail!("the plan was cancelled"),
         _ = stopped.cancelled() => bail!("the pull request step ended"),
         result = async {
             let initial = read().await?;
-            let snapshot = reviews::read(&slug, &creds, &initial.id, false).await?;
+            let snapshot = creds.decline_threads(&slug, &initial).await?;
             let threads: Vec<_> = snapshot.replied.iter().filter(|thread| {
                 batch.declines.get(&thread.id).is_some_and(|id| thread.matches_decline(id))
             }).collect();
             ensure!(!threads.is_empty(), "the declined threads changed before the boss could review them");
-            ensure!(creds.collaborator_can_write(&slug, &creds.user).await?,
-                "the boss's GitHub account doesn't have write access to the repository");
-            let diff = creds.pull_request_diff(&slug, pr.number).await?;
+            creds.may_resolve(&slug).await?;
+            let diff = creds.pull_diff(&slug, pr.number, &initial).await?;
             ensure!(initial.same_revision(&read().await?),
                 "the pull request changed while fetching its diff");
             let verdict = crate::signoff::review_declines(
-                profile.clone(), agent.review_executor(), &initial.title, &diff, &batch.scope, &threads,
+                profile.clone(), agent.review_executor(), creds.host_name(), &initial.title, &diff,
+                &batch.scope, &threads,
             ).await?;
             let run = run.map_or_else(String::new, |run| format!(" of run {run}"));
             verdict.record(
@@ -1883,7 +1908,7 @@ async fn try_review(
                 agent.name(), &agent.id(), sent.task_id,
             );
             let answers = verdict.answers?;
-            let current = reviews::read(&slug, &creds, &initial.id, false).await?;
+            let current = creds.decline_threads(&slug, &initial).await?;
             ensure!(
                 threads.iter().all(|thread| current.replied.contains(thread)),
                 "the declined threads changed while the boss was reviewing them"
@@ -1898,14 +1923,7 @@ async fn try_review(
         fresh.config.delegate_signoffs,
         "delegated sign-offs were turned off during the review"
     );
-    ensure!(
-        fresh.account_profile()?.config.github
-            == Some(GithubAuth::Gh {
-                user: creds.user.clone(),
-                host: creds.host.clone(),
-            }),
-        "the boss's GitHub account changed during the review"
-    );
+    creds.confirm_account(&fresh)?;
     let upheld = answers
         .iter()
         .filter(|answer| answer.decision == DeclineDecision::Uphold)
@@ -1918,7 +1936,7 @@ async fn try_review(
                 !cancelled.requested() && !stopped.requested() && !agent.standby(),
                 "the step stopped before the boss could reply"
             );
-            reviews::reply_to_decline(&api, answer).await?;
+            creds.answer_decline(answer).await?;
         }
     }
     if all_open && redone == 0 {
@@ -1926,14 +1944,13 @@ async fn try_review(
         // head. Clear just that status now that its threads are resolved, not any CI check.
         let current = read().await?;
         if initial.same_revision(&current) && current.decline_status {
-            set_maintenance_status(
-                &api,
-                &slug,
-                &current.head,
-                CommitStatus::Success,
-                "The boss reviewed and resolved the declined comments",
-            )
-            .await?;
+            creds
+                .clear_decline_status(
+                    &slug,
+                    &current.head,
+                    "The boss reviewed and resolved the declined comments",
+                )
+                .await?;
         }
     }
     let upheld_text = if upheld == 1 { "comment" } else { "comments" };
@@ -2148,12 +2165,12 @@ async fn watch_left(
 }
 
 /// [`watch_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
-/// watches without its peer (see [`watch_without_peer`]): none unless the session keeping
-/// watch started or resumed the run, or when its owner asked the boss to merge that head
-/// (`released`).
+/// watches without its peer (see [`watch_without_peer`]), through `creds`: none unless the
+/// session keeping watch started or resumed the run, or when its owner asked the boss to merge
+/// that head (`released`).
 async fn unattended_left(
     ctx: &RunContext,
-    creds: &GithubCredentials,
+    creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
     released: &BTreeSet<String>,
@@ -2161,7 +2178,13 @@ async fn unattended_left(
     if !ctx.by_watch || released.contains(&ready.head) {
         return None;
     }
-    proofkin_left(creds.plan_pull_paths(host, slug, ready).await)
+    let paths = match creds.github() {
+        Some(github) => github.plan_pull_paths(host, slug, ready).await,
+        None => Err(anyhow::anyhow!(
+            "the boss reads them on GitHub only, not on {host}"
+        )),
+    };
+    proofkin_left(paths)
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -2180,7 +2203,7 @@ fn merge_retry_wait(wait: Duration) -> Duration {
         .map_or(wait, Duration::from_millis)
 }
 
-/// How long an adopted pull request checked again may wait for GitHub to compute its
+/// How long an adopted pull request checked again may wait for its host to compute its
 /// mergeability or finish its checks before the boss tries its merge again.
 const UNATTENDED_RECHECK: Duration = Duration::from_secs(120);
 
@@ -2237,7 +2260,7 @@ enum Recheck<'a> {
         labeled: &'a LabeledChecks,
     },
     /// An adopted pull request with no peer (see
-    /// [`GithubCredentials::check_unattended_pull`]).
+    /// [`crate::pulls::MergeHost::check_unattended`]).
     Unattended {
         host: &'a str,
         pull: &'a PullRef,
@@ -2411,30 +2434,28 @@ impl MergeFor<'_> {
                     branch,
                     signed,
                 } => {
-                    // A pull request whose peer is gone is followed only on GitHub.
-                    let creds = creds
-                        .github()
-                        .context("the boss follows an adopted pull request only on GitHub")?;
                     let since = Instant::now();
                     let mut seen = UnattendedSeen::default();
                     loop {
                         match creds
-                            .check_unattended_pull(host, slug, pull, branch, signed, &mut seen)
+                            .check_unattended(host, slug, pull, branch, signed, &mut seen)
                             .await?
                         {
                             UnattendedPull::Ready { id, ready: now } if now.head == ready.head => {
                                 return Ok(PlanMergeCheck::Ready(id));
                             }
                             UnattendedPull::Ready { .. } => {
-                                bail!("the pull request's head changed on GitHub")
+                                bail!("the pull request's head changed on {}", creds.host_name())
                             }
                             UnattendedPull::Waiting(why) => {
                                 if since.elapsed() >= UNATTENDED_RECHECK {
                                     bail!("{why}");
                                 }
-                                let every = merge_retry_wait(Duration::from_secs(5));
-                                let every = rate_limit::pace(&creds.host, &creds.user, every);
-                                self.agent.report_github_rate(&creds.host, &creds.user);
+                                let mut every = merge_retry_wait(Duration::from_secs(5));
+                                if let Some(github) = creds.github() {
+                                    every = rate_limit::pace(&github.host, &github.user, every);
+                                    self.agent.report_github_rate(&github.host, &github.user);
+                                }
                                 tokio::time::sleep(every.min(UNATTENDED_RECHECK)).await;
                             }
                             UnattendedPull::Merged => bail!("the pull request was merged"),
@@ -3067,9 +3088,10 @@ pub(super) async fn watch_without_peer(
         let seen = line.merges();
         let checked = async {
             let current = profile.reload()?;
-            let creds = current.github()?;
+            // On the repository's host, with the account the boss merges with there (#1894).
+            let creds = crate::pulls::merge_host(&current, host, slug).await?;
             let state = creds
-                .check_unattended_pull(host, slug, pr, &git.branch, commit, &mut head_seen)
+                .check_unattended(host, slug, pr, &git.branch, commit, &mut head_seen)
                 .await?;
             // Held while its repository's main is failing (#1879), unless released.
             let failing = crate::fix_main::hold::holding(&current, slug, &task.issues)
@@ -3136,7 +3158,7 @@ pub(super) async fn watch_without_peer(
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true, None);
                 } else if let Some(note) =
-                    unattended_left(ctx, &creds, (host, slug), &ready, &released).await
+                    unattended_left(ctx, creds.as_ref(), (host, slug), &ready, &released).await
                 {
                     sent.merge_attempts.insert(ready.head, note.clone());
                     keep(ctx, &step.id, &sent);
@@ -3153,7 +3175,7 @@ pub(super) async fn watch_without_peer(
                     let merge = MergeFor {
                         agent,
                         profile,
-                        creds: &creds,
+                        creds: creds.as_ref(),
                         run: ctx.run_id.as_deref(),
                         step: &step.id,
                         task_id: sent.task_id,
@@ -3208,7 +3230,8 @@ pub(super) async fn watch_without_peer(
             ),
         }
         // Less often while the token's rate limit runs low; the feed says so (#1212).
-        let every = match profile.reload().ok().and_then(|p| p.github_account()) {
+        let account = profile.reload().ok().and_then(|p| p.github_account());
+        let every = match account.filter(|_| RepoHost::of_host(host) == RepoHost::Github) {
             Some((gh_host, gh_user)) => {
                 agent.report_github_rate(&gh_host, &gh_user);
                 rate_limit::pace(&gh_host, &gh_user, Duration::from_secs(30))
@@ -3253,10 +3276,13 @@ pub(super) async fn watch_without_peer(
     // The work's checks this boss left to the pull request's CI: that CI is their gate.
     let left = &pull.request.signed.left_to_ci;
     let record_checks = record_checks || !left.is_empty();
-    if merged && (record_checks || !deferred.is_empty()) {
-        match crate::pulls::ci::merged_checks(&GhApi::new(creds), slug, pr.number, &git.branch)
-            .await
-        {
+    // Azure Pipelines' builds aren't recorded in a merged pull request's evidence.
+    if merged
+        && (record_checks || !deferred.is_empty())
+        && let Some(github) = creds.github()
+    {
+        let api = GhApi::new(github.clone());
+        match crate::pulls::ci::merged_checks(&api, slug, pr.number, &git.branch).await {
             Ok(checks) => {
                 if !deferred.is_empty() {
                     output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));

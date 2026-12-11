@@ -586,13 +586,19 @@ impl ReviewThreads {
     }
 }
 
-pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
+/// What the boss replies to a declined review thread it reviewed, on any host: that it agrees
+/// with the decline, or disagrees, and why, redacted.
+pub(crate) fn decline_reply(answer: &DeclineAnswer) -> String {
     let prefix = match answer.decision {
         DeclineDecision::Uphold => "The boss agrees",
         DeclineDecision::Redo => "The boss disagrees",
     };
+    crate::redact::redact(&format!("{prefix}: {}", answer.reason)).0
+}
+
+pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
     let thread = &answer.thread_id;
-    let body = crate::redact::redact(&format!("{prefix}: {}", answer.reason)).0;
+    let body = decline_reply(answer);
     match answer.decision {
         DeclineDecision::Uphold => {
             reply(api, thread, &body).await?;

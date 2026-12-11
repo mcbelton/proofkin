@@ -23,7 +23,7 @@ use proofkin::github::{
     ActionsStatus, CiNotStarted, CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase,
 };
 use proofkin::plan::{NamedWorkItem, Plan, RunContext, SquadStore, StepState, run_plan_with};
-use proofkin::profile::PlanMerge;
+use proofkin::profile::{CopilotAuth, PlanMerge};
 use proofkin::pulls::{
     Asked, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
     ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
@@ -417,6 +417,80 @@ impl Executor for DoingModel {
     }
 }
 
+/// The review threads in a model's `prompt`, in the envelope whose source ends with `source`.
+fn prompt_threads(prompt: &str, source: &str) -> Result<Vec<Value>> {
+    let (_, threads) = prompt
+        .split_once(&format!("{source}\">"))
+        .with_context(|| format!("the model wasn't shown {source}"))?;
+    let (threads, _) = threads.split_once("</external_content>").unwrap();
+    Ok(serde_json::from_str(threads.trim())?)
+}
+
+/// A model that, asked to address review threads, changes nothing and declines each.
+#[derive(Default)]
+struct DecliningModel {
+    rounds: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for DecliningModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+        self.rounds.fetch_add(1, Ordering::SeqCst);
+        let threads = prompt_threads(&task.prompt, "pull request review threads")?;
+        let answers: Vec<Value> = threads
+            .iter()
+            .map(|thread| {
+                json!({
+                    "thread_id": thread["id"],
+                    "answer": "declined",
+                    "reply": "The README says what it must.",
+                })
+            })
+            .collect();
+        Ok(Ran::new(
+            json!(answers).to_string(),
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+/// The boss's model, asked to review the threads a round declined: it upholds each, and keeps
+/// what it was asked.
+#[derive(Default)]
+struct UpholdingBoss {
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for UpholdingBoss {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+        self.prompts.lock().unwrap().push(task.prompt.clone());
+        let threads = prompt_threads(&task.prompt, "Azure DevOps declined review threads")?;
+        let answers: Vec<Value> = threads
+            .iter()
+            .map(|thread| {
+                json!({
+                    "thread_id": thread["id"],
+                    "decision": "uphold",
+                    "reason": "The README is the app's own.",
+                })
+            })
+            .collect();
+        Ok(Ran::new(
+            json!(answers).to_string(),
+            Some("boss-reviewer-v2".into()),
+        ))
+    }
+}
+
 fn trusted(name: &str, id: iroh::EndpointId, delegates: bool, shares: Vec<String>) -> TrustedPeer {
     TrustedPeer {
         name: name.into(),
@@ -623,6 +697,43 @@ impl World {
         .expect("the fake az's state didn't get there");
     }
 
+    /// The signed work's pull request, opened before the plan runs: the step's branch pushed
+    /// at the signed work, and pull request 7 from it into main, which Azure DevOps merged with
+    /// main's tip, in the fake az's state. Main's tip.
+    fn open_pull_request(&self) -> String {
+        git(&self.clone, &["push", "-q", "origin", BRANCH]);
+        let main = bare_git(&self.origin, &["rev-parse", "refs/heads/main"]);
+        let mut state = self.state();
+        state["prs"] = json!([{
+            "pullRequestId": 7,
+            "status": "active",
+            "isDraft": false,
+            "title": "Signed work",
+            "sourceRefName": format!("refs/heads/{BRANCH}"),
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": { "commitId": self.signed },
+            "lastMergeTargetCommit": { "commitId": main },
+            "mergeStatus": "succeeded",
+            "repository": { "name": "app", "project": { "name": "app" } },
+            "createdBy": { "uniqueName": USER },
+            "closedBy": null,
+        }]);
+        fs::write(self.az.join("state.json"), state.to_string()).unwrap();
+        main
+    }
+
+    /// Moves main on in the repository, with a commit of its own file: main's tip.
+    fn advance_main(&self) -> String {
+        fs::write(self.clone.join("from-main.txt"), "main moved\n").unwrap();
+        git(&self.clone, &["add", "from-main.txt"]);
+        git(&self.clone, &["commit", "-qm", "Main moved"]);
+        git(
+            &self.clone,
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        );
+        bare_git(&self.origin, &["rev-parse", "refs/heads/main"])
+    }
+
     /// The worker, whose folder `app` is the repository's clone, linked as the repository on
     /// Azure Repos, taking pull request steps through [`ProfilePulls`]; `setup` sets it up
     /// further.
@@ -664,6 +775,15 @@ impl World {
     /// Starts the boss and `worker`, and waits until the worker told the boss its folder is
     /// the repository on Azure Repos.
     async fn start(&self, worker: AgentConfig) -> (Agent, Agent) {
+        self.start_with(worker, |_| {}).await
+    }
+
+    /// [`World::start`], the boss set up further by `setup`.
+    async fn start_with(
+        &self,
+        worker: AgentConfig,
+        setup: impl FnOnce(&mut AgentConfig),
+    ) -> (Agent, Agent) {
         let mut boss = AgentConfig::new("boss", self.boss_key.clone());
         boss.network = Network::Local;
         boss.pull_retries = Some(self.boss_profile.clone());
@@ -674,6 +794,7 @@ impl World {
             false,
             Vec::new(),
         ));
+        setup(&mut boss);
         // Boxed: an agent's future is large in a debug build (#1532).
         let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
         let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
@@ -711,12 +832,27 @@ impl World {
         issues: tracker::IssueRefs,
         tracking: Option<&tracker::Tracking>,
     ) -> (BTreeMap<String, StepState>, Vec<String>) {
+        let ctx = RunContext {
+            issues,
+            ..RunContext::default()
+        };
+        self.run_plan_in(boss, text, ctx, tracking).await
+    }
+
+    /// [`World::run_plan`] in `ctx`, as the boss's owner runs it. What step `ship` said includes
+    /// its card's note of its place in its merge queue.
+    async fn run_plan_in(
+        &self,
+        boss: &Agent,
+        text: &str,
+        ctx: RunContext,
+        tracking: Option<&tracker::Tracking>,
+    ) -> (BTreeMap<String, StepState>, Vec<String>) {
         let plan = Plan::parse(text).unwrap();
         let mut ctx = RunContext {
             run_id: Some("azure-repos".into()),
             owner_profile: Some(self.boss_profile.clone()),
-            issues,
-            ..RunContext::default()
+            ..ctx
         };
         ctx.resume.finished.insert(
             "make".into(),
@@ -749,6 +885,7 @@ impl World {
                         } = state
                     {
                         said.push(progress.text.clone());
+                        said.extend(progress.merge_queue.clone());
                     }
                 },
             )),
@@ -2097,6 +2234,372 @@ async fn a_pull_request_step_checks_its_tasks_link_only_as_it_opens_it_and_while
     assert!(count("repos pr policy list") >= 10, "{commands:?}");
     assert_eq!(count("repos pr work-item list"), 2, "{commands:?}");
     assert_eq!(count("repos pr work-item add"), 2, "{commands:?}");
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// How a review round marks a reply as Proofkin's own.
+const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+
+/// The pull request's blocking build validation `Build (CI)`, its CI, as Azure DevOps evaluates
+/// it: `status`, with `context` (its build, whether its result expired).
+fn ci_build(status: &str, context: Value) -> Value {
+    json!({
+        "evaluationId": "ci-evaluation",
+        "configuration": {
+            "isBlocking": true,
+            "isEnabled": true,
+            "isDeleted": false,
+            "type": {
+                "id": "0609b952-1397-4640-95ec-e00a01b2c241",
+                "displayName": "Build",
+            },
+            "settings": { "displayName": "CI" },
+        },
+        "status": status,
+        "context": context,
+    })
+}
+
+/// Issue #1894: when the folder's agent doesn't bring a queued pull request up to date, here as
+/// it runs a release that doesn't know the boss's request, the boss does on Azure Repos as on
+/// GitHub. Main moved since the pull request's build validation built it, so the boss, with the
+/// account its owner connected the repository to, has Azure DevOps merge main into the branch,
+/// with a merge commit, from the ready head only. The pull request keeps its place while its
+/// build validation runs on the merge, as its card says, and the boss completes it at the
+/// merge once that passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_the_boss_merges_main_into_a_queued_pull_request_its_agent_cant_update() {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // Its build validation passed on the pull request's merge with main, and builds each
+        // new head of it, and passes.
+        "policies": [ci_build("approved", json!({ "buildId": 1 }))],
+        "policiesPassOnPush": true,
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    world.open_pull_request();
+    let main = world.advance_main();
+    // Its agent serves its folder, and runs a release from before the boss's request.
+    let worker = world.worker(|worker| {
+        worker.serve_checks = true;
+        worker.version = "0.50.0".into();
+    });
+    let (boss, worker) = world.start(worker).await;
+
+    let (states, said) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+    // Azure DevOps made the merge commit of the ready head and main's tip as the account, with
+    // the message the step's agent gives one, and the boss moved the branch to it from the ready
+    // head.
+    let head = bare_git(
+        &world.origin,
+        &["rev-parse", &format!("refs/heads/{BRANCH}")],
+    );
+    assert_eq!(
+        bare_git(
+            &world.origin,
+            &["show", "-s", "--format=%P%n%s%n%an", &head]
+        ),
+        format!("{} {main}\nMerge main into {BRANCH}\n{USER}", world.signed)
+    );
+    let updates = lines(&world.az.join("ref-updates.jsonl"));
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["oldObjectId"], world.signed.as_str());
+    assert_eq!(updates[0]["newObjectId"], head.as_str());
+    // It kept its place while CI ran on the merge, and said so.
+    assert!(
+        said.iter().any(|text| text.contains(
+            "waiting for CI on the merge: the boss merged main in through Azure DevOps (its \
+             agent runs v0.50.0); it keeps its place. Azure DevOps' passing branch policies \
+             aren't enough: main moved since its CI ran"
+        )),
+        "{said:#?}"
+    );
+    // The boss completed the pull request at the merge, once its build validation passed there,
+    // without bypassing a policy.
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        head.as_str()
+    );
+    assert!(merges[0]["bypassPolicy"].is_null(), "{}", merges[0]);
+    // Every call went with az's own sign-in.
+    world.commands();
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1894: the boss follows and merges a pull request whose folder's agent is gone on
+/// Azure Repos as on GitHub, with the account its owner connected the repository to. Resumed
+/// with no peer to take the pull request over, the boss waits while its blocking build
+/// validation runs, its card saying so; once its branch policies pass, it completes it at the
+/// signed head itself, without bypassing a policy, naming the Azure DevOps account in its
+/// audit, and says so on the pull request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_the_boss_follows_and_merges_a_pull_request_whose_agent_is_gone() {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // Its build validation runs until the boss's second look at it, as no peer follows it.
+        "policies": [ci_build("running", json!({ "buildId": 1 }))],
+        "policiesPassAfter": 2,
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    world.open_pull_request();
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    // The run resumed with no peer to take the pull request over: the boss watches it.
+    let mut ctx = RunContext::default();
+    let pull = json!({
+        "request": {
+            "pull": {
+                "number": 7,
+                "url": "https://dev.azure.com/acme/app/_git/app/pullrequest/7",
+            },
+            "signed": world.record,
+            "from": "worker",
+            "why": "worker was gone",
+        },
+        "repo": { "host": "dev.azure.com", "slug": "acme/app/app" },
+        "on_boss": true,
+    });
+    ctx.resume
+        .pulls
+        .insert("ship".into(), serde_json::from_value(pull).unwrap());
+    let text = [
+        "track: off",
+        "make @worker:app Signed work",
+        "ship after make pr @worker:app reviewers=none",
+    ]
+    .join("\n");
+    let (states, said) = world.run_plan_in(&boss, &text, ctx, None).await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert_eq!(
+        output,
+        "Pull request #7 merged by the boss: worker was gone \
+         (https://dev.azure.com/acme/app/_git/app/pullrequest/7)"
+    );
+    assert!(
+        said.iter().any(|text| text.contains(
+            "pull request #7: waiting for Azure DevOps' branch policies to pass: Build (CI)"
+        )),
+        "{said:#?}"
+    );
+    let state = world.state();
+    assert!(state["policyLists"].as_u64() >= Some(2), "{state}");
+    // It completed the pull request at the signed head, as the account.
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    assert!(merges[0]["bypassPolicy"].is_null(), "{}", merges[0]);
+    assert_eq!(state["prs"][0]["closedBy"]["uniqueName"], USER);
+    let audits = AuditLog::read(&world.boss_profile.audit_path(), 10).unwrap();
+    assert!(
+        audits.iter().any(|audit| audit.automatic_merge
+            && audit.origin.as_deref().is_some_and(|text| text
+                .contains("Azure DevOps account worker@example.com")
+                && text.contains(&world.signed))),
+        "{audits:?}"
+    );
+    let said_there = state["threads"]["7"].to_string();
+    assert!(
+        said_there.contains("The Proofkin boss merged this pull request"),
+        "{said_there}"
+    );
+    world.commands();
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1894: the boss reviews the threads a round declined on Azure Repos as on GitHub, for
+/// delegated sign-offs. The step's round declines a reviewer's two threads and waits for a
+/// person; the boss, with the account its owner connected the repository to, shows its model the
+/// declined threads and the pull request's diff, read through Azure DevOps (the files the head
+/// changes, each one's text before and after). Its model upholds both: the boss replies in each
+/// thread and resolves it, sets the round's failed `proofkin` status on the head to success, and
+/// completes the pull request once its build validation passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_the_boss_reviews_the_threads_a_round_declined_and_merges_once_upheld() {
+    let _az = FAKE_AZ.lock().await;
+    let reviewer_thread = |id: u64, text: &str| {
+        json!({
+            "id": id,
+            "status": "active",
+            "isDeleted": false,
+            "threadContext": { "filePath": "/README.md", "rightFileStart": { "line": 1 } },
+            "comments": [{
+                "id": 1,
+                "parentCommentId": 0,
+                "commentType": "text",
+                "content": text,
+                "author": { "uniqueName": REVIEWER },
+            }],
+        })
+    };
+    let mut world = World::new(json!({
+        "prs": [],
+        // The reviewer's threads on the pull request the step opens (az numbers it 7).
+        "threads": { "7": [
+            reviewer_thread(1, "Say what the app does."),
+            reviewer_thread(2, "Name the app."),
+        ]},
+        "policies": [ci_build("approved", json!({ "buildId": 1 }))],
+    }))
+    .await;
+    let profile = &mut world.boss_profile;
+    profile.config.plan_merge = PlanMerge::Auto;
+    profile.config.delegate_signoffs = true;
+    profile.config.copilot = Some(CopilotAuth::Token {
+        host: "github.com".into(),
+    });
+    profile
+        .config
+        .models
+        .entry(Provider::Copilot)
+        .or_default()
+        .default = Some("boss-reviewer".into());
+    profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    let model = Arc::new(DecliningModel::default());
+    let worker = world.worker(|worker| {
+        worker.executor = Some(model.clone());
+        worker
+            .shares
+            .set_review_from("app", &[REVIEWER.to_owned()])
+            .unwrap();
+    });
+    let boss_model = Arc::new(UpholdingBoss::default());
+    let (boss, worker) = world
+        .start_with(worker, |boss| boss.executor = Some(boss_model.clone()))
+        .await;
+
+    let (states, said) = world.run(&boss, "reviewers=none update=off").await;
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+    assert_eq!(model.rounds.load(Ordering::SeqCst), 1);
+    assert!(
+        said.iter()
+            .any(|text| text.contains("the boss upheld 2 declined comments")),
+        "{said:#?}"
+    );
+
+    // The boss's model was shown the declined threads and the diff Azure DevOps gave.
+    let prompts = boss_model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "{prompts:#?}");
+    let prompt = &prompts[0];
+    let threads = prompt_threads(prompt, "Azure DevOps declined review threads").unwrap();
+    let ids: Vec<&str> = threads.iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(ids, ["7:1", "7:2"]);
+    let (_, diff) = prompt
+        .split_once("<external_content source=\"Azure DevOps pull request diff\">")
+        .expect("the boss's model wasn't shown the diff");
+    assert!(
+        diff.contains("diff --git a/README.md b/README.md")
+            && diff.contains("-base\n+valid signed work"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Do not edit files or use Azure DevOps.") && !prompt.contains("GitHub"),
+        "{prompt}"
+    );
+
+    // It upheld both, replying as Proofkin in each thread and resolving it.
+    let state = world.state();
+    for thread in state["threads"]["7"].as_array().unwrap().iter().take(2) {
+        assert_eq!(thread["status"], "fixed", "{thread}");
+        let comments = thread["comments"].as_array().unwrap();
+        let declined = comments[1]["content"].as_str().unwrap();
+        assert!(
+            declined.starts_with("Not changed: The README says what it must."),
+            "{declined}"
+        );
+        let upheld = comments.last().unwrap();
+        assert_eq!(upheld["author"]["uniqueName"], USER);
+        assert_eq!(
+            upheld["content"],
+            format!("The boss agrees: The README is the app's own.\n\n{REPLY_MARKER}")
+        );
+    }
+    // The round failed its status on the head for the declines; the boss set it to success.
+    let statuses = state["statuses"][world.signed.as_str()].as_array().unwrap();
+    let own: Vec<(&str, &str)> = statuses
+        .iter()
+        .filter(|status| status["context"]["name"] == "proofkin")
+        .map(|status| {
+            (
+                status["state"].as_str().unwrap(),
+                status["description"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let (failed, why) = own[own.len() - 2];
+    assert_eq!(failed, "failed");
+    assert!(
+        why.starts_with("review comments need a person: declined review threads"),
+        "{own:?}"
+    );
+    assert_eq!(
+        own.last(),
+        Some(&(
+            "succeeded",
+            "The boss reviewed and resolved the declined comments"
+        ))
+    );
+    let audits = AuditLog::read(&world.boss_profile.audit_path(), 10).unwrap();
+    assert!(
+        audits.iter().any(
+            |audit| audit.origin.as_deref().is_some_and(|text| text.starts_with(
+                "Delegated review of declines on pull request #7 (step ship of run azure-repos)"
+            ))
+        ),
+        "{audits:?}"
+    );
+    // The boss completed the pull request at the signed head, its threads resolved.
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    world.commands();
     boss.shutdown().await;
     worker.shutdown().await;
 }
