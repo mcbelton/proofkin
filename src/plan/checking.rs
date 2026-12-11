@@ -2256,6 +2256,150 @@ ship after build pr #any:app",
         );
     }
 
+    /// What the plan check finds in plan `text`, as `E step: message` for an error and `W` for a
+    /// warning, while w1, on the allowlist, isn't connected (asleep, say). w2 and w3, in
+    /// #devboxes with w1 and in #pair without it, open pull requests in folder app; w4, alone
+    /// in #qa, doesn't.
+    fn checked_while_w1_is_away(text: &str) -> Vec<String> {
+        checked_with_w1(text, None)
+    }
+
+    /// As [`checked_while_w1_is_away`], but with w1 connected as `w1` says, if it is `Some`.
+    fn checked_with_w1(text: &str, w1: Option<PeerInfo>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut squads = SquadStore::default();
+        let devboxes = ["w1", "w2", "w3"].map(String::from).to_vec();
+        squads.set("devboxes", devboxes).unwrap();
+        squads.set("pair", vec!["w2".into(), "w3".into()]).unwrap();
+        squads.set("qa", vec!["w4".into()]).unwrap();
+        let mut peers = checked_peers(&["w2", "w3", "w4"]);
+        for peer in &mut peers[..2] {
+            peer.shares[0].pull_requests = true;
+        }
+        let id = w1
+            .as_ref()
+            .map_or_else(|| iroh::SecretKey::generate().public(), |w1| w1.id);
+        peers.extend(w1);
+        let mut trust = TrustStore::default();
+        trust.allow(crate::trust::TrustedPeer {
+            name: "w1".into(),
+            id,
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 5,
+            access: Access::Full,
+            shares: vec!["app".into()],
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        });
+        let recipients = Recipients::new(trust, Vec::new());
+        let plan = Plan::parse(text).unwrap();
+        preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
+            .into_iter()
+            .map(|p| {
+                let kind = if p.error { "E" } else { "W" };
+                format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+            })
+            .collect()
+    }
+
+    /// Issue #2063: a pull request step on #devboxes whose branch is made by a step pinned to
+    /// w1 with `or #devboxes` passes the check while w1 is away: that step goes to #devboxes,
+    /// whose members w2 and w3 can make the branch and open the pull request. The check only
+    /// warns that it goes there.
+    #[test]
+    fn the_check_passes_a_pull_request_while_its_branch_steps_peer_is_away_with_or_squad() {
+        assert_eq!(
+            checked_while_w1_is_away(
+                "review @w1:app or #devboxes Review it\nship after review pr #devboxes:app"
+            ),
+            ["W review: w1 is not connected: it goes to #devboxes instead"]
+        );
+    }
+
+    /// Issue #2063: without `or #squad`, the step making the branch follows its folder's squad
+    /// while w1 stays away (#1943): #devboxes, which its pull request step runs on. The check
+    /// counts that squad's members as able to make the branch, and only warns that the step
+    /// waits for w1. Where most of the plan's steps in the folder run on #qa, the step would
+    /// move there instead, and #devboxes' members can't make the branch: the check refuses it.
+    #[test]
+    fn the_check_passes_a_pull_request_while_its_branch_steps_peer_is_away_and_it_follows_its_squad()
+     {
+        let plan = "review @w1:app Review it\nship after review pr #devboxes:app";
+        let waits = "W review: w1 is not connected: the step waits for it, and moves to a squad \
+                     that can run it if w1 stays away for 10 minutes";
+        assert_eq!(checked_while_w1_is_away(plan), [waits]);
+        let on_qa = format!("{plan}\nlint #qa:app Lint it\ntest #qa:app Test it");
+        assert_eq!(
+            checked_while_w1_is_away(&on_qa),
+            [
+                waits,
+                "E ship: w2 can't make the branch in step review; w3 can't make the branch in \
+                 step review"
+            ]
+        );
+    }
+
+    /// Issue #2063: a step making the branch with `pin=strict` never leaves w1, so while w1 is
+    /// away the check still refuses the plan, naming w1, and no member of #devboxes can make
+    /// the branch of its pull request step.
+    #[test]
+    fn the_check_refuses_a_pull_request_while_its_branch_steps_peer_is_away_with_pin_strict() {
+        assert_eq!(
+            checked_while_w1_is_away(
+                "review @w1:app pin=strict Review it\nship after review pr #devboxes:app"
+            ),
+            [
+                "E review: w1 is not connected",
+                "E ship: w2 can't make the branch in step review; w3 can't make the branch in \
+                 step review"
+            ]
+        );
+    }
+
+    /// Issue #2063: while w1 is connected, the step making the branch runs there, whether it has
+    /// `or #squad` or follows its squad. So the check still refuses it, naming w1, when w1
+    /// can't open the pull request, outside #pair or with pull requests off in folder app, even
+    /// though the squad the step would go to has members that can; and passes it when w1 can.
+    #[test]
+    fn the_check_refuses_a_branch_step_whose_connected_peer_cant_open_its_pull_request() {
+        let w1 = |pull_requests: bool| {
+            let mut w1 = checked_peers(&["w1"]).remove(0);
+            w1.shares[0].pull_requests = pull_requests;
+            Some(w1)
+        };
+        let plan = |squad: &str, fallback: &str| {
+            format!("review @w1:app{fallback} Review it\nship after review pr #{squad}:app")
+        };
+        for plan in [plan("pair", " or #pair"), plan("pair", "")] {
+            assert_eq!(
+                checked_with_w1(&plan, w1(true)),
+                ["E review: w1 isn't in #pair for pull request step ship"],
+                "{plan}"
+            );
+        }
+        for plan in [plan("devboxes", " or #devboxes"), plan("devboxes", "")] {
+            assert_eq!(
+                checked_with_w1(&plan, w1(false)),
+                [
+                    "E review: for pull request step ship (folder 'app' on w1 doesn't take pull \
+                     request steps (its owner allows them with: proofkin share pull-requests \
+                     app), or its agent is older)"
+                ],
+                "{plan}"
+            );
+            let checked = checked_with_w1(&plan, w1(true));
+            assert!(checked.is_empty(), "{plan}: {checked:?}");
+        }
+    }
+
     /// The plan check warns on a step whose `verify=` names a check that needs a tool missing
     /// or too old on every peer that can run it, with what each reports (#1154); not when a
     /// member can pass it or the step's checks don't need the tool.

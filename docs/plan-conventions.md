@@ -123,7 +123,11 @@ It waits a grace period, `move-after=N` minutes on the step (1 to 1440, 10 by de
 then moves to a squad it can run in: the squad most of the plan's other steps in its folder
 run on or fall back to, else the folder's `squad:` convention, else `#any`, the peers that
 share the folder with the access the step needs. Its card says where it moved and why
-([a pinned step follows its squad](../README.md#plan-move)).
+([a pinned step follows its squad](../README.md#plan-move)). When the step makes the branch
+of a pull request step on a squad, the plan check counts the members of the squad it would
+move to as able to make the branch, so the plan passes while its peer is asleep, and the
+pull request opens from the member that made the branch
+([#2063](https://github.com/mcbelton/proofkin/issues/2063)).
 
 For a step that truly needs its machine, such as one that uses hardware, a tool or files
 only that machine has, write `pin=strict`:
