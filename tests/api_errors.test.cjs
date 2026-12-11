@@ -3,10 +3,12 @@
 // reach the agent, not the browser's "Failed to fetch"; one the page cancelled stays cancelled.
 // One that hasn't answered within its limit (15 s, longer for requests known to be slow) is
 // cancelled, so the browser never sends it later, and says the browser is waiting for a free
-// connection (#2020); one that fails sooner says its own error.
+// connection (#2020); one that fails sooner says its own error. Only what a button waits on has
+// a limit: the page's own reads wait as long as a busy agent takes, so its state still loads,
+// and a resume, which waits for peers to reconnect and checks its plan, has the slow limit.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { loadApp, statement } = require("./app-loader.cjs");
+const { loadApp, statement, take } = require("./app-loader.cjs");
 
 // Timers that run only as the test moves the time on.
 let now = 0;
@@ -45,6 +47,19 @@ const heldBack = (options) => new Promise((_, reject) => {
   options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
 });
 const ok = { status: 200, ok: true, json: async () => ({ saved: true }) };
+
+/** An answer a busy agent sends only once the test calls send(body): until then the request
+ * waits, and it fails if it is cancelled, as fetch does. */
+function lateAnswer() {
+  let reply = null;
+  return {
+    answer: (options) => new Promise((resolve, reject) => {
+      reply = (body) => resolve({ status: 200, ok: true, json: async () => body });
+      options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
+    }),
+    send: (body) => reply(body),
+  };
+}
 
 /** Sends a request to `path` the agent never answers; returns how it ended, once `ms` passed. */
 async function holdBack(path, ms) {
@@ -125,8 +140,74 @@ async function heldBackPastItsLimit() {
   return "a request held back past its limit is cancelled and says why; one that fails sooner says its own error";
 }
 
+async function slowState() {
+  // A busy agent can take over 20 s to answer /api/state: the page's own reads have no limit,
+  // so its state still loads, and the page never says the browser waits for a connection.
+  Object.assign(page, { state: {}, stateRequest: 0, heldEvents: [], snapshotSeq: undefined, delayedRefresh: null });
+  page.checkUiUpdate = () => false;
+  // What loadState draws and loads once it has the state isn't under test here.
+  for (const [, name] of take("loadState").matchAll(/\b((?:load|render|sync)\w+)\(/g)) {
+    if (name !== "loadState") page[name] = async () => {};
+  }
+  const busy = lateAnswer();
+  answer = busy.answer;
+  const loading = page.loadState();
+  await advance(0);
+  assert.equal(sent.at(-1).path, "/api/state");
+  await advance(20000);
+  assert.equal(sent.at(-1).options.signal.aborted, false, "the page still waits for its state after 20 s");
+  assert.equal(timers.size, 0, "the page's own reads have no limit");
+  busy.send({ seq: 1, me: { name: "boss" }, peers: [], trusted: [], squads: [], feed: [], tasks: [], ignored: [], approvals: [] });
+  await loading;
+  assert.equal(page.state.me.name, "boss", "the state loads");
+
+  // Its health too, past even the 10 minutes of requests known to be slow.
+  const health = lateAnswer();
+  answer = health.answer;
+  const ops = page.api("/api/ops");
+  await advance(11 * 60 * 1000);
+  assert.equal(sent.at(-1).options.signal.aborted, false);
+  health.send({ open_incidents: 0 });
+  assert.deepEqual(await ops, { open_incidents: 0 });
+  assert.equal(timers.size, 0);
+  return "the page's own reads wait as long as the agent takes: a slow /api/state still loads";
+}
+
+async function slowResume() {
+  // Resuming a run waits up to 10 s for peers to reconnect, then checks the plan: past 15 s its
+  // button stays busy until the agent answers, and then shows the run it resumed in.
+  const failed = { id: 7, plan: 1, step: "ship", status: "failed", run: "old" };
+  Object.assign(page, {
+    state: { runs: [{ id: "old" }], tasks: [] }, stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+    el: (tag, attrs, ...children) => ({ tag, attrs, children }),
+    renderTasks() {}, loadRuns: async () => {},
+  });
+  const choice = () => page.stepRetryChoice(failed, null, page.state.runs);
+  const button = () => page.stepRetryNode(failed, choice()).children[0];
+  const busy = lateAnswer();
+  answer = busy.answer;
+  const resuming = page.retryStep(failed, choice());
+  await advance(0);
+  assert.equal(sent.at(-1).path, "/api/runs/old/resume");
+  for (const [ms, at] of [[15100, "15.1 s"], [44900, "1 minute"]]) {
+    await advance(ms);
+    assert.equal(button().children[0], "Resuming…", `the button is still busy at ${at}`);
+    assert.equal(button().attrs.disabled, true);
+  }
+  assert.equal(sent.at(-1).options.signal.aborted, false, "the resume is never cancelled while the agent works on it");
+  busy.send({ plan: 2, steps: {}, run: "new" });
+  await resuming;
+  assert.equal(page.stepRetryErrors.size, 0, "the agent's answer comes back, not the browser's wait");
+  assert.deepEqual(JSON.parse(JSON.stringify(choice())), { kind: "resumed", run: "new", plan: 2, outcome: null });
+  assert.equal(timers.size, 0);
+  return "a resume past 15 s keeps its button busy until the agent answers";
+}
+
 // The first case runs when none is named.
-const run = { unreachable: unreachableOrCancelled, "held-back": heldBackPastItsLimit }[process.argv[3] ?? "unreachable"];
+const run = {
+  unreachable: unreachableOrCancelled, "held-back": heldBackPastItsLimit,
+  "slow-state": slowState, "slow-resume": slowResume,
+}[process.argv[3] ?? "unreachable"];
 assert(run, `unknown case ${process.argv[3]}`);
 run().then((said) => console.log(`ok: ${said}`)).catch((err) => {
   console.error(err);

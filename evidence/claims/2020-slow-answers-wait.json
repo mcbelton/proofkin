@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-SLOW-ANSWERS-WAIT-2020",
+      "area": "web ui",
+      "claim": "The page's limit on a request's answer (issue #2020) is for what a button waits on, not for the page's own loads. The page's own reads through api() (GET), such as /api/state and /api/ops, have no limit: a busy agent that takes 20 s to answer /api/state still loads the page's state, /api/ops waits past even 10 minutes, and the page never says the browser is waiting for a free connection for them. Resuming a run (POST /api/runs/{id}/resume), which waits up to 10 s for peers to reconnect and then checks the plan, has the 10-minute limit of requests known to be slow: its Try again button stays busy (Resuming…) past 15 s until the agent answers, and then shows the run it resumed in.",
+      "tests": [
+        "ui::a_slow_answer_to_the_pages_own_read_still_loads_its_state",
+        "ui::a_resume_past_15_s_keeps_its_button_busy_until_the_agent_answers"
+      ]
+    }
+  ]
+}

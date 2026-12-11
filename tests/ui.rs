@@ -19550,6 +19550,23 @@ fn a_request_held_back_past_its_limit_is_cancelled_and_says_the_browser_waits_fo
     api_errors_case("held-back");
 }
 
+/// The page's own reads through api(), such as /api/state and /api/ops, have no limit: a busy
+/// agent may take longer than 15 s to answer them, and the page waits for the answer and loads
+/// its state, never saying the browser waits for a connection (#2020;
+/// tests/api_errors.test.cjs).
+#[test]
+fn a_slow_answer_to_the_pages_own_read_still_loads_its_state() {
+    api_errors_case("slow-state");
+}
+
+/// Resuming a run waits up to 10 s for peers to reconnect, then checks the plan, so it has the
+/// limit of requests known to be slow: its button stays busy (Resuming…) past 15 s until the
+/// agent answers, then shows the run it resumed in (#2020; tests/api_errors.test.cjs).
+#[test]
+fn a_resume_past_15_s_keeps_its_button_busy_until_the_agent_answers() {
+    api_errors_case("slow-resume");
+}
+
 fn api_errors_case(case: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = std::process::Command::new("node")

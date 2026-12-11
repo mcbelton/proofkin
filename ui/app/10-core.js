@@ -390,13 +390,14 @@ async function openNewLink(e) {
   }
 }
 
-/** How long the page waits for the answer to a request to `path` before it cancels the request
- * (#2020): the browser keeps 6 connections to the agent for all its tabs, and a request it holds
- * back for a free one waits without a word, its button busy. 15 s, or 10 minutes for requests
- * known to do slow work before they answer: a model drafts, checks or answers; the agent reaches
- * GitHub, Git, Microsoft 365, a tunnel or a peer; or the request uploads images. Checks tried
- * once take as long as the checks, so they keep no limit. A request in doubt is in the slow list:
- * it then waits as long as it always did. */
+/** How long the page waits for the answer to a request to `path` that a button waits on before
+ * it cancels the request (#2020): the browser keeps 6 connections to the agent for all its tabs,
+ * and a request it holds back for a free one waits without a word, its button busy. 15 s, or 10
+ * minutes for requests known to do slow work before they answer: a model drafts, checks or
+ * answers; the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, or waits up to 10 s
+ * for its peers to reconnect and checks a plan, as resuming a run does; or the request uploads
+ * images. Checks tried once take as long as the checks, so they keep no limit. A request in
+ * doubt is in the slow list: it then waits as long as it always did. */
 function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
@@ -406,23 +407,22 @@ function requestLimit(path) {
     /^\/api\/standin\/queue\/[^/]+\/(answer|send)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/chat\/conversations\/[^/]+\/actions\//, /^\/api\/factory\//, /^\/api\/develop\/sessions(\/[^/]+\/messages)?$/,
     /^\/api\/(repos|new-repo|repo-connect|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
-    /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues)$/, /^\/api\/start\/(repos|folder)$/,
+    /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues|resume)$/, /^\/api\/start\/(repos|folder)$/,
     /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
   ];
   return slow.some((re) => re.test(route)) ? 10 * 60 * 1000 : 15000;
 }
 
-/** fetch(path, options) for a request a button waits on (#2020): past requestLimit(path) it is
- * cancelled, so the browser never sends it later, and fails with CONNECTION_WAIT. One no answer
- * came back to fails with UNREACHABLE, and one the page cancelled (options.signal) stays
- * cancelled. */
-async function limitedFetch(path, options = {}) {
+/** fetch(path, options) for a request a button waits on (#2020): past `limit` (in ms; 0 for
+ * none) it is cancelled, so the browser never sends it later, and fails with CONNECTION_WAIT.
+ * One no answer came back to fails with UNREACHABLE, and one the page cancelled
+ * (options.signal) stays cancelled. */
+async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   const { signal, ...rest } = options;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
   if (signal?.aborted) cancel();
-  const limit = requestLimit(path);
   let late = false;
   const timer = limit ? setTimeout(() => { late = true; controller.abort(); }, limit) : null;
   try {
@@ -442,10 +442,13 @@ async function api(path, options = {}) {
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
   if (!token) throw new Error("Open the agent's link to sign in.");
+  // Only a change, which a button sends, has a limit (#2020). The page's own reads, such as
+  // /api/state, wait as long as a busy agent takes to answer them, as they always did.
+  const read = (options.method ?? "GET").toUpperCase() === "GET";
   const res = await limitedFetch(path, {
     ...options,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
-  });
+  }, read ? 0 : requestLimit(path));
   if (res.status === 401) {
     showAuthError();
     throw new Error(SESSION_ENDED);
