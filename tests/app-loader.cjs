@@ -89,12 +89,17 @@ function take(name) {
   return functions.get(name);
 }
 
+/** What a browser always gives the page's script, for a sandbox that doesn't fake it: api()
+ * cancels a request with an AbortController past its limit, which a timer sets. */
+const BROWSER = { AbortController, setTimeout, clearTimeout };
+
 /** Runs every top-level function declaration of app.js's parts in `sandbox` (made a vm context),
  * then `code`, the pieces of app.js (or the test's own lines) the test needs; returns the
  * context. */
 function loadApp(sandbox, ...code) {
   const early = [...functions.keys()].filter((name) => Object.hasOwn(sandbox, name));
   assert.deepEqual(early, [], `define the fakes of app.js's ${early.join(", ")} after loadApp: its own replace them`);
+  for (const [name, value] of Object.entries(BROWSER)) if (!Object.hasOwn(sandbox, name)) sandbox[name] = value;
   const context = vm.isContext(sandbox) ? sandbox : vm.createContext(sandbox);
   for (const script of scripts) script.runInContext(context);
   if (code.length) vm.runInContext(`"use strict";${eol}${code.join(eol)}`, context, { filename: "app.js" });

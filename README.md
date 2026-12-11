@@ -8484,6 +8484,27 @@ Finish editing first, or choose **Reload** and confirm that you want to discard 
 A restart on the same version refreshes the tab's state without reloading the page.
 Tabs opened before this feature was added need one manual reload to get it.
 
+**A button stays busy, or says the browser is waiting for a free connection**
+([#2020](https://github.com/mcbelton/proofkin/issues/2020)):
+
+- **Why.** All of a browser's tabs share 6 connections to the agent whose web UI they show,
+  such as the boss, with any other page open on the same address. A request that finds none
+  free waits in the browser, and its button stays busy (*Saving…*) until one is.
+- **A shown tab holds one stream, a hidden tab none.** A shown tab of the web UI keeps one
+  live stream open, `GET /api/events`, which carries the private chat's messages too. When the
+  tab is hidden it closes the stream and holds no connection. Shown again, it opens the stream
+  and catches up: it reads again the state, the skills, the private chat's messages and the
+  open conversation, so it shows what changed while it was hidden. A tab opened in the
+  background opens its stream once it's shown, and a stream that reconnects after an error
+  catches up the same way.
+- **A request with no answer in about 15 s** is cancelled, so the browser never sends it
+  later, and its button comes back with **The browser is waiting for a free connection to
+  Proofkin; close other Proofkin tabs and try again.** Requests known to take longer wait up to
+  10 minutes before they say so: a model drafts, checks or answers, the agent reaches GitHub,
+  Git, Microsoft 365, a tunnel or a peer, or the request uploads images. Trying a folder's
+  checks waits as long as the checks run. Until then their buttons stay busy.
+- **What to do.** Close the other Proofkin tabs or windows you don't need, then try again.
+
 To sign out every tab, run `proofkin open --sign-out --profile me`, even if the agent
 is stopped. It says how many sign-ins it forgot. Removing the profile's
 `ui-sessions.json` also signs them out. Afterward, use the current link to sign in again.
@@ -9403,7 +9424,11 @@ starts a new one without it. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
 `conversation`. Live updates come on the page's event stream as
 `{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
-`{"type": "chats"}` when the retention changes.
+`{"type": "chats"}` when the retention changes. The private chat's messages come on that
+stream too ([#2020](https://github.com/mcbelton/proofkin/issues/2020)), as `private-chat`
+events with the item `GET /api/private-chat` lists, and `private-chat-refresh` when the page
+fell behind and should read that history again; `/api/private-chat/events` still sends them
+alone, but the web UI no longer opens it.
 
 ### Attachments in a message
 
@@ -9673,7 +9698,13 @@ keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, gr
 screen.
 
 The self-test (`e2e/tests/self-test.spec.mjs`) proves that each check catches a small page
-with its fault, and passes the same page without it. The UX check's own CI workflow,
+with its fault, and passes the same page without it. The `streams` project
+(`e2e/tests/streams.spec.mjs`) checks the page's connections to the agent (#2020): five tabs
+in one browser context, one shown and four hidden and then all shown, each save a skill's
+sharing and hold one live stream at most; a hidden tab closes its stream and, shown again,
+shows a change made meanwhile, in its open private chat too; and a save the agent never
+answers gives its button back with the message once the page's clock passes 15 s.
+The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
 screen (or a failing self-test). It also runs on every push to `main`, whatever it changes
@@ -9693,6 +9724,7 @@ npm install
 npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
+npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
@@ -9860,9 +9892,9 @@ proofkin ui hosts add boss-ui-2-7420.usw2.devtunnels.ms --profile boss     # the
 proofkin ui hosts remove boss-ui-7420.usw2.devtunnels.ms --profile boss    # the wedged one
 ```
 
-**Each open tab uses about 5 to 7 KB/s** of the tunnel's traffic (its live stream carries
-every event), and Dev Tunnels allows 5 GB a month per user: a tab left open all the time uses
-that up in about 11 days. Close tabs you don't use. A relay may never tell the agent that a
+**Each shown tab uses about 5 to 7 KB/s** of the tunnel's traffic (its live stream carries
+every event; a hidden tab closes its stream, #2020), and Dev Tunnels allows 5 GB a month per
+user: a tab shown all the time uses that up in about 11 days. Close tabs you don't use. A relay may never tell the agent that a
 tab went away, so the agent ends each of the page's live streams after 10 minutes (other
 agents' A2A streams too, which subscribe again) and an open page opens it again at once and
 reloads the state, missing no change: a stream whose tab is gone stops within those 10
@@ -12810,6 +12842,7 @@ table covers install, sign-in and connection errors.
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
 | Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
 | Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel). |
+| A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. Close tabs you don't need, then try again. |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |

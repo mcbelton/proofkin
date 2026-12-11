@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "ONE-PAGE-STREAM-PRIVATE-CHAT",
+      "area": "web ui",
+      "claim": "The page's live stream, /api/events, also carries the private chat's messages, so a tab of the web UI needs one stream to the agent and several tabs don't use up the browser's connections (issue #2020, the server's half): each message, sent or received, comes as an event named private-chat with the data the private chat's own stream sends, which names the chat by its members (and its kept conversation), and a page too slow to keep up gets private-chat-refresh to read the history again. They go only to the streams of a session that may read the chat: /api/events is behind the same sign-in check as /api/private-chat/events, which stays as it was. Another agent's page, a session signed out while its stream is open, and an integration's token get none of them, and the chat's messages never come as activity or through the channel MCP and A2A streams follow.",
+      "tests": [
+        "ui::a_session_that_may_read_the_private_chat_gets_its_messages_on_the_page_stream",
+        "ui::a_session_that_may_not_read_the_private_chat_gets_none_of_it_on_the_page_stream",
+        "lib::ui::chat::the_page_stream_names_the_chats_messages_and_tells_a_slow_page_to_catch_up"
+      ]
+    }
+  ]
+}

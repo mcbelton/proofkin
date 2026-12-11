@@ -84,6 +84,11 @@ async function loadState() {
 }
 
 let events = null;
+// A hidden tab holds no connection to the agent (#2020): the browser keeps 6 for all its tabs,
+// and an open stream holds one. Hidden, the tab closes its stream; shown again, it opens it,
+// and the stream's open reads again what the page shows. This beats one tab sharing its stream
+// with the others: each tab works on its own, and no tab has to take over when another closes.
+let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
@@ -109,23 +114,36 @@ function releaseHeldEvents(seq) {
 }
 function connectEvents() {
   if (authLost) return;
+  streamPaused = false;
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
   watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
+  // Each open (the first, a reconnect after an error, one after the tab was hidden) reads
+  // again what the page shows: changes made while no stream was open show.
   source.onopen = () => {
     watchStream(source, STREAM_SILENCE);
     endStreamDelay();
     // A reconnect can be to a restarted agent whose sequence starts over.
     heldEvents = [];
     snapshotSeq = undefined;
-    if (chat.source?.readyState === EventSource.CLOSED) connectPrivateChat();
+    catchUpPrivateChat(true);
     loadState().catch((err) => toast(err.message, "error"));
+    loadSkills().catch(() => {});
   };
   source.onmessage = (e) => {
     watchStream(source, STREAM_SILENCE);
     receiveEvent(JSON.parse(e.data));
   };
   source.addEventListener("keepalive", () => watchStream(source, STREAM_SILENCE));
+  // The private chat's messages come on this stream too, so a tab holds one stream (#2020).
+  source.addEventListener("private-chat", (e) => {
+    watchStream(source, STREAM_SILENCE);
+    rememberPrivate([JSON.parse(e.data)], true);
+  });
+  source.addEventListener("private-chat-refresh", () => {
+    watchStream(source, STREAM_SILENCE);
+    catchUpPrivateChat();
+  });
   // The agent ends each stream after a while (a relay may never say a tab went away): open
   // a new one at once; it reloads the state as it opens, so no change is missed.
   source.addEventListener("reopen", () => {
@@ -169,12 +187,27 @@ function watchStream(source, wait) {
     startStreamDelay();
     source.close();
     clearTimeout(eventsRetry);
-    if (chat.source && chat.source.readyState !== EventSource.OPEN) {
-      chat.source.close();
-      connectPrivateChat();
-    }
     connectEvents();
   }, wait);
+}
+
+/** Closes the stream while the tab is hidden, and opens it again once it is shown. */
+function followTabVisibility() {
+  document.addEventListener("visibilitychange", () => {
+    if (authLost) return;
+    if (document.visibilityState === "hidden") pauseEvents();
+    else if (streamPaused) connectEvents();
+  });
+}
+
+/** Closes the stream, and every timer that would open it again, until connectEvents. */
+function pauseEvents() {
+  streamPaused = true;
+  clearTimeout(streamWatch);
+  clearTimeout(eventsRetry);
+  const source = events;
+  events = null;
+  source?.close();
 }
 
 function startStreamDelay() {
@@ -215,9 +248,8 @@ function refreshWhileDelayed() {
     pill.dataset.state = "offline";
     pill.querySelector(".label").textContent = "Reconnecting…";
   });
-  if (chat.source && chat.source.readyState !== EventSource.OPEN) {
-    api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
-  }
+  // The private chat's messages are held back with the stream.
+  api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
 }
 
 function applyEvent(msg) {
@@ -353,8 +385,10 @@ async function startSession() {
   for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
   // The state loads now, not only once the stream opens: a relay may never pass it on (#1080).
   loadState().catch(loadFailed);
-  connectEvents();
-  connectPrivateChat();
+  // A tab opened hidden opens its stream once it is shown.
+  followTabVisibility();
+  if (document.visibilityState === "hidden") streamPaused = true;
+  else connectEvents();
 }
 
 function init() {

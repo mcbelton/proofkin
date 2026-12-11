@@ -201,6 +201,8 @@ window.addEventListener("hashchange", async () => {
 const SESSION_ENDED = "This tab is signed out";
 // A request no answer came back to: the browser's own words ("Failed to fetch") don't say why.
 const UNREACHABLE = "Can't reach this agent: it may have stopped or be restarting. Try again once it's running.";
+// A request past its limit (requestLimit): the browser most likely never sent it (#2020).
+const CONNECTION_WAIT = "The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.";
 let authLost = false;
 // The page's timers: the health panel's refresh, and the running tasks' elapsed times.
 let opsRefresh = null;
@@ -257,9 +259,9 @@ async function startGithubSignIn() {
   $("#github-signin-error").textContent = "";
   let res;
   try {
-    res = await fetch("/api/sign-in/github", { method: "POST", redirect: "error" });
-  } catch {
-    endGithubSignIn(UNREACHABLE);
+    res = await limitedFetch("/api/sign-in/github", { method: "POST", redirect: "error" });
+  } catch (err) {
+    endGithubSignIn(err.message);
     return;
   }
   const body = await res.json().catch(() => ({}));
@@ -342,7 +344,6 @@ function endGithubSignIn(error) {
 /** Private chat is for the owner alone: once the session has ended, the page forgets
  * it (history, drafts, picks and lookups) and shows the public feed as it last was. */
 function endPrivateChat() {
-  chat.source?.close();
   chat.history.clear();
   chat.drafts.clear();
   chat.unread.clear();
@@ -389,22 +390,62 @@ async function openNewLink(e) {
   }
 }
 
+/** How long the page waits for the answer to a request to `path` before it cancels the request
+ * (#2020): the browser keeps 6 connections to the agent for all its tabs, and a request it holds
+ * back for a free one waits without a word, its button busy. 15 s, or 10 minutes for requests
+ * known to do slow work before they answer: a model drafts, checks or answers; the agent reaches
+ * GitHub, Git, Microsoft 365, a tunnel or a peer; or the request uploads images. Checks tried
+ * once take as long as the checks, so they keep no limit. A request in doubt is in the slow list:
+ * it then waits as long as it always did. */
+function requestLimit(path) {
+  const route = path.split("?")[0];
+  if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
+  const slow = [
+    /^\/api\/plans(\/draft|\/improve|\/check)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
+    /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams)(\/|$)/,
+    /^\/api\/standin\/queue\/[^/]+\/(answer|send)$/, /^\/api\/chat\/(ask|context-preview)$/,
+    /^\/api\/chat\/conversations\/[^/]+\/actions\//, /^\/api\/factory\//, /^\/api\/develop\/sessions(\/[^/]+\/messages)?$/,
+    /^\/api\/(repos|new-repo|repo-connect|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
+    /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues)$/, /^\/api\/start\/(repos|folder)$/,
+    /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
+  ];
+  return slow.some((re) => re.test(route)) ? 10 * 60 * 1000 : 15000;
+}
+
+/** fetch(path, options) for a request a button waits on (#2020): past requestLimit(path) it is
+ * cancelled, so the browser never sends it later, and fails with CONNECTION_WAIT. One no answer
+ * came back to fails with UNREACHABLE, and one the page cancelled (options.signal) stays
+ * cancelled. */
+async function limitedFetch(path, options = {}) {
+  const { signal, ...rest } = options;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
+  const limit = requestLimit(path);
+  let late = false;
+  const timer = limit ? setTimeout(() => { late = true; controller.abort(); }, limit) : null;
+  try {
+    return await fetch(path, { ...rest, signal: controller.signal });
+  } catch (err) {
+    if (late) throw new Error(CONNECTION_WAIT);
+    if (err?.name === "AbortError") throw err;
+    throw new Error(UNREACHABLE);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 async function api(path, options = {}) {
   await signIn;
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
   if (!token) throw new Error("Open the agent's link to sign in.");
-  let res;
-  try {
-    res = await fetch(path, {
-      ...options,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
-    });
-  } catch (err) {
-    // A request the page cancelled stays cancelled.
-    if (err?.name === "AbortError") throw err;
-    throw new Error(UNREACHABLE);
-  }
+  const res = await limitedFetch(path, {
+    ...options,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+  });
   if (res.status === 401) {
     showAuthError();
     throw new Error(SESSION_ENDED);

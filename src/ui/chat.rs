@@ -87,7 +87,18 @@ impl History {
         self.items
             .retain(|item| item.conversation.as_deref() != Some(id));
     }
+
+    /// The messages shown from now on, as they are pushed.
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<Item> {
+        self.tx.subscribe()
+    }
 }
+
+/// The name of a private chat message's event on the page's stream (`/api/events`).
+pub(super) const PAGE_EVENT: &str = "private-chat";
+/// The name of the event on the page's stream that tells a page too slow to keep up with the
+/// private chat to read its history again.
+pub(super) const PAGE_REFRESH: &str = "private-chat-refresh";
 
 /// A private chat message a peer sent: kept in its conversation, and shown live.
 pub(super) fn received(s: &Shared, message: PrivateChat) {
@@ -104,7 +115,7 @@ pub(super) async fn history(State(app): State<AppState>) -> impl IntoResponse {
 }
 
 pub(super) async fn events(State(app): State<AppState>) -> impl IntoResponse {
-    let rx = app.private_chat.lock().unwrap().tx.subscribe();
+    let rx = app.private_chat.lock().unwrap().subscribe();
     no_store(live_updates(rx))
 }
 
@@ -114,13 +125,37 @@ pub(super) async fn events(State(app): State<AppState>) -> impl IntoResponse {
 fn live_updates(
     rx: broadcast::Receiver<Item>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(rx).map(|update| {
+    page_stream(updates(rx, None, "refresh")).keep_alive(page_keep_alive())
+}
+
+/// The private chat's messages on the page's stream (`/api/events`), so a tab needs that one
+/// stream alone (#2020): each as a [`PAGE_EVENT`] event with the data the chat's own stream
+/// sends, and a [`PAGE_REFRESH`] for a page too slow to keep up.
+pub(super) fn page_updates(
+    rx: broadcast::Receiver<Item>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    updates(rx, Some(PAGE_EVENT), PAGE_REFRESH)
+}
+
+/// Each message from `rx` as an event named `message` (unnamed if none), and an event named
+/// `refresh` in place of those a page too slow to keep up missed.
+fn updates(
+    rx: broadcast::Receiver<Item>,
+    message: Option<&'static str>,
+    refresh: &'static str,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    BroadcastStream::new(rx).map(move |update| {
         Ok::<_, Infallible>(match update {
-            Ok(item) => Event::default().data(json!(item).to_string()),
-            Err(_) => Event::default().event("refresh").data("history"),
+            Ok(item) => {
+                let event = match message {
+                    Some(name) => Event::default().event(name),
+                    None => Event::default(),
+                };
+                event.data(json!(item).to_string())
+            }
+            Err(_) => Event::default().event(refresh).data("history"),
         })
-    });
-    page_stream(stream).keep_alive(page_keep_alive())
+    })
 }
 
 #[derive(Deserialize)]
@@ -697,6 +732,27 @@ mod tests {
         let update: Value = serde_json::from_str(update).unwrap();
         assert_eq!(update["id"], 2);
         assert_eq!(update["text"], "two");
+    }
+
+    /// On the page's stream (#2020), each private chat message is an event of its own name
+    /// with the data the chat's own stream sends, and a page too slow to keep up is told by a
+    /// name of the chat's own to read its history again.
+    #[tokio::test]
+    async fn the_page_stream_names_the_chats_messages_and_tells_a_slow_page_to_catch_up() {
+        let (tx, rx) = broadcast::channel(1);
+        for (id, text) in [(1, "one"), (2, "two")] {
+            assert!(tx.send(item(id, text)).is_ok());
+        }
+        drop(tx);
+        let sent = sent_until_it_ends(page_stream(page_updates(rx))).await;
+        let two = json!(item(2, "two")).to_string();
+        assert_eq!(
+            sent,
+            format!(
+                ": open\nretry: 3000\n\nevent: private-chat-refresh\ndata: history\n\n\
+                 event: private-chat\ndata: {two}\n\nevent: reopen\ndata: {{\"type\":\"reopen\"}}\n\n"
+            )
+        );
     }
 
     /// The question [`restart_waiting_on_a_question`] asks, held until its gate opens.

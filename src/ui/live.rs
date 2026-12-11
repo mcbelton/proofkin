@@ -32,21 +32,28 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
     Json(v)
 }
 
+/// The page's stream. The private chat's messages come on it too (see
+/// [`chat::page_updates`]): its route is behind the same sign-in check as the chat's own
+/// stream, so whoever may open it may read the chat. They don't go through `s.tx`, which
+/// other agents' (MCP, A2A) streams follow.
 pub(super) async fn events_stream(
     State(s): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    live_events(s.tx.subscribe())
+    let chat = s.private_chat.lock().unwrap().subscribe();
+    live_events(s.tx.subscribe(), chat)
 }
 
-/// A page's live stream: the messages sent from now on, until the channel closes or the
-/// stream's lifetime is up (see [`page_stream`]). A page too slow to keep up misses those it
-/// fell behind on and goes on with the rest.
+/// A page's live stream: the messages sent from now on, with the private chat's, until both
+/// channels close or the stream's lifetime is up (see [`page_stream`]). A page too slow to
+/// keep up misses those it fell behind on and goes on with the rest.
 fn live_events(
     rx: broadcast::Receiver<String>,
+    chat: broadcast::Receiver<chat::Item>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let stream = BroadcastStream::new(rx)
         .filter_map(|msg| msg.ok())
-        .map(|msg| Ok(SseEvent::default().data(msg)));
+        .map(|msg| Ok(SseEvent::default().data(msg)))
+        .merge(chat::page_updates(chat));
     page_stream(stream).keep_alive(page_keep_alive())
 }
 
@@ -232,8 +239,8 @@ mod tests {
     }
 
     /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
-    /// its channel closes rather than trying it again (#855), with the `reopen` that tells the
-    /// page to open it again and reload what it shows (#1080).
+    /// its channels close rather than trying them again (#855), with the `reopen` that tells
+    /// the page to open it again and reload what it shows (#1080).
     #[tokio::test]
     async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
         let (tx, rx) = broadcast::channel(2);
@@ -241,8 +248,9 @@ mod tests {
             tx.send(message.to_owned()).unwrap();
         }
         drop(tx);
+        let chat = broadcast::channel(1).1;
         assert_eq!(
-            sent_until_it_ends(live_events(rx)).await,
+            sent_until_it_ends(live_events(rx, chat)).await,
             ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\nevent: reopen\ndata: {\"type\":\"reopen\"}\n\n"
         );
     }
