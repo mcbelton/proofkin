@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "UPG-SHARED-INSTALL",
+      "area": "network",
+      "claim": "Agents that run from one install all end on the release their boss asks for. An agent whose install's binary already runs that release, as when its owner or another agent of the install just installed it, restarts onto it without looking it up, downloading or installing it again, and both feeds say its install already had it. An agent that finds another process installing a release there waits for it, up to two minutes, then restarts onto the release it installed, or goes on installing its own when that isn't it; past the limit it refuses with \"try again\" as before. When a peer refuses an upgrade because another proofkin process is upgrading its install (\"try again\"), the boss asks it again after 30 seconds, up to three times; the feed shows each retry, and says the boss stopped when the last try is refused too. A retry isn't sent on top of a request someone made meanwhile. Other refusals aren't asked again.",
+      "tests": [
+        "upgrade::two_agents_of_one_install_asked_together_both_end_on_the_new_version",
+        "upgrade::an_agent_asked_for_the_version_its_install_has_restarts_without_downloading",
+        "lib::upgrade::an_agent_waits_for_another_install_up_to_the_limit_then_finds_its_release",
+        "lib::agent::peer_upgrade::the_boss_asks_again_after_a_try_again_refusal_and_stops_after_the_last_try",
+        "lib::agent::peer_upgrade::a_retry_waits_on_a_request_someone_made_meanwhile"
+      ]
+    }
+  ]
+}
