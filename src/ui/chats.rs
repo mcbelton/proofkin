@@ -312,7 +312,9 @@ fn ending(target: &str, task: u64, view: &TaskView, m365: bool, at: u64) -> Mess
 /// asks don't outlive the agent, so nothing else would. A question still followed, or whose
 /// task still runs, is left to its ask. Each ending is kept as of when its task ended, else
 /// as of the conversation's last activity: the agent starting again isn't activity, so it
-/// moves no conversation up the list nor puts off its retention.
+/// moves no conversation up the list nor puts off its retention. An answer is kept as the
+/// responder its task asked, as its ask would have, not the one the conversation's latest
+/// question asked: a follow-up carries a turn back only to the peer that answered it (#2061).
 fn settle(s: &AppState) {
     let store = Conversations::of(&s.info.profile);
     let kept = store.list().and_then(|mut all| {
@@ -352,7 +354,11 @@ fn settle(s: &AppState) {
                 Some(view) if view.status == "running" => continue,
                 Some(view) => {
                     let ended = view.finished_ms.and_then(|at| u64::try_from(at).ok());
-                    ending(target, task, &view, false, ended.unwrap_or(active))
+                    let asked = view
+                        .chat
+                        .as_ref()
+                        .map_or(target.as_str(), |c| c.target.as_str());
+                    ending(asked, task, &view, false, ended.unwrap_or(active))
                 }
                 None => Message::ended(target, Ended::Cancelled, super::STOPPED, task, active),
             };

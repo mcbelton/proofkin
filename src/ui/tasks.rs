@@ -197,7 +197,7 @@ pub(super) async fn create_task(
         super::images::learn_models(&s, body.provider).await;
     }
     let attached = gather(&s, std::mem::take(&mut body.attachments)).await?;
-    start_task_with(&s, body, None, None, attached).map(|view| Json(json!(view)))
+    start_task_with(&s, body, None, None, attached, None).map(|view| Json(json!(view)))
 }
 
 /// The text of `attachments`, read on this agent for the profile as it is now (see
@@ -247,21 +247,24 @@ pub(super) fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
-    start_task_with(s, body, via, None, Vec::new())
+    start_task_with(s, body, via, None, Vec::new(), None)
 }
 
 /// Starts a task as [`start_task`] does; `asked`, for a question sent through Chat, is what
 /// it asked: it runs as a question (no tools, in an empty folder) and its task keeps it.
 /// `attached`, the text of the documents, topics and links attached to it (see [`gather`]),
 /// goes in its prompt as external content, to its runner only: a peer only what it may have
-/// (see [`crate::attachments::refusal`]), else the task is refused before anything is sent. An
-/// evidence run kept of it records the prompt as it was asked (see [`as_asked`]).
+/// (see [`crate::attachments::refusal`]), else the task is refused before anything is sent.
+/// `earlier`, for a question to a peer's agent, is what it carries of its conversation (#2061,
+/// see [`crate::chats::Conversation::follow_up`]): in front of it in its prompt, for that peer
+/// only. An evidence run kept of it records the prompt as it was asked (see [`as_asked`]).
 pub(super) fn start_task_with(
     s: &AppState,
     body: TaskBody,
     via: Option<&'static str>,
     asked: Option<super::chat::ChatAsk>,
     attached: Vec<crate::attachments::AttachedText>,
+    earlier: Option<&crate::chats::FollowUp>,
 ) -> Result<TaskView, ApiError> {
     if !body.attachments.is_empty() {
         return Err(bad_request(
@@ -452,9 +455,17 @@ pub(super) fn start_task_with(
             .takes_images(*peer, task.provider, task.model.as_deref())
             .map_err(|e| super::images::refused(format!("{e:#}")))?;
     }
+    // A chat follow-up to a peer's agent carries the turns that peer answered in its
+    // conversation, and says what was withheld (#2061): to that peer only.
+    let mut asked_prompt = None;
+    if let (Some(earlier), Route::Peer(..)) = (earlier, &route) {
+        let prompt = earlier.prompt(&task.prompt);
+        if prompt != task.prompt {
+            asked_prompt = Some(std::mem::replace(&mut task.prompt, prompt));
+        }
+    }
     // Its attachments go in its prompt, to its runner only: a peer, or any member of a squad it
     // may move to, only what that peer may have (#1840).
-    let mut asked_prompt = None;
     if !attached.is_empty() {
         let runners: Vec<(iroh::EndpointId, String)> = match &route {
             Route::Local(_) => Vec::new(),
@@ -485,7 +496,9 @@ pub(super) fn start_task_with(
                  holds some: ask this agent with it, or send it to the peer as a task",
             ));
         }
-        asked_prompt = Some(task.prompt.clone());
+        if asked_prompt.is_none() {
+            asked_prompt = Some(task.prompt.clone());
+        }
         task.prompt = crate::attachments::with_prompt(&task.prompt, &attached);
         if !chat {
             task.m365 = labels;

@@ -14,6 +14,9 @@ pub(super) struct AllowBody {
     /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
     /// the entry this replaces had.
     machine_readings: Option<bool>,
+    /// Whether the owner's chat follow-ups to it carry the turns of their conversation it
+    /// answered (#2061); absent keeps what the entry this replaces had, on for a new one.
+    follow_ups: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here,
     /// which its full access needs.
     #[serde(default)]
@@ -177,7 +180,7 @@ pub(super) async fn allow_peer(
     let github = body.github.as_deref().map(github_account).transpose()?;
     let owners = crate::trust::Own::of(&s.profile_now());
     let confirmed = body.confirm;
-    let (peer, other, readings) = s
+    let (peer, other, readings, follow_ups) = s
         .edit_trust(
             |trust| {
                 let other =
@@ -186,6 +189,9 @@ pub(super) async fn allow_peer(
                     && body
                         .machine_readings
                         .unwrap_or_else(|| trust.machine_readings_of(&ticket.addr.id, &name));
+                let follow_ups = body
+                    .follow_ups
+                    .unwrap_or_else(|| trust.follow_ups_carry_turns_of(&ticket.addr.id, &name));
                 // Another person's peer gets least privilege unless chosen otherwise.
                 let defaults = DefaultGrant::for_peer(other);
                 let access = body.access.unwrap_or(defaults.access);
@@ -226,12 +232,14 @@ pub(super) async fn allow_peer(
                 trust.allow(peer.clone());
                 trust.set_other_person(peer.id, other);
                 trust.set_machine_readings(peer.id, readings);
-                Ok((peer, other, readings))
+                trust.set_follow_ups_carry_turns(peer.id, follow_ups);
+                Ok((peer, other, readings, follow_ups))
             },
-            |agent, (peer, other, readings)| {
+            |agent, (peer, other, readings, follow_ups)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
                 agent.set_machine_readings(peer.id, *readings);
+                agent.set_follow_ups_carry_turns(peer.id, *follow_ups);
             },
         )
         .map_err(trust_edit_error)?;
@@ -241,6 +249,9 @@ pub(super) async fn allow_peer(
         if readings {
             words.insert(1, "gets this machine's readings".to_owned());
         }
+    }
+    if !follow_ups {
+        words.push(FOLLOW_UPS_ALONE.to_owned());
     }
     words.extend(repo_notes);
     s.system(
@@ -357,6 +368,9 @@ async fn check_repo_grant(
         .map_err(bad_request)
 }
 
+/// What the feed says of a peer whose chat follow-ups carry no turns (#2061).
+const FOLLOW_UPS_ALONE: &str = "chat follow-ups to it carry only your question";
+
 /// What a peer's grant lets it do, for the activity feed: "may delegate tasks, full access,
 /// folders: data, repo" if it may delegate, and "Microsoft 365: General, Public (and its
 /// tasks may use Work IQ)" if it may receive Microsoft 365 content.
@@ -421,6 +435,9 @@ pub(super) struct PeerGrantBody {
     /// Whether another person's peer gets this machine's readings (#1214); absent keeps what
     /// is set.
     machine_readings: Option<bool>,
+    /// Whether the owner's chat follow-ups to it carry the turns of their conversation it
+    /// answered (#2061); absent keeps what is set.
+    follow_ups: Option<bool>,
     /// The owner's explicit choice that another person's peer may run shell commands here.
     #[serde(default)]
     allow_shell: bool,
@@ -456,7 +473,7 @@ pub(super) async fn change_peer(
         }
         Err(_) => Vec::new(),
     };
-    let (peer, scope, other, readings) = s
+    let (peer, scope, other, readings, follow_ups) = s
         .edit_trust(
             |trust| {
                 let found = trust
@@ -480,6 +497,10 @@ pub(super) async fn change_peer(
                 }
                 trust.set_other_person(found, other);
                 trust.set_machine_readings(found, readings);
+                if let Some(carry) = body.follow_ups {
+                    trust.set_follow_ups_carry_turns(found, carry);
+                }
+                let follow_ups = trust.follow_ups_carry_turns(&found);
                 if body.own == Some(false) {
                     trust.set_own(&found, false);
                 }
@@ -525,12 +546,13 @@ pub(super) async fn change_peer(
                 peer.shares = shares;
                 let peer = peer.clone();
                 let scope = trust.control_scope(&peer.id);
-                Ok((peer, scope, other, readings))
+                Ok((peer, scope, other, readings, follow_ups))
             },
-            |agent, (peer, _, other, readings)| {
+            |agent, (peer, _, other, readings, follow_ups)| {
                 agent.allow(peer.clone());
                 agent.set_other_person(peer.id, *other);
                 agent.set_machine_readings(peer.id, *readings);
+                agent.set_follow_ups_carry_turns(peer.id, *follow_ups);
             },
         )
         .map_err(trust_edit_error)?;
@@ -569,6 +591,9 @@ pub(super) async fn change_peer(
         if readings {
             words.insert(1, "gets this machine's readings".to_owned());
         }
+    }
+    if !follow_ups {
+        words.push(FOLLOW_UPS_ALONE.to_owned());
     }
     words.extend(repo_notes);
     s.system(

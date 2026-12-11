@@ -736,13 +736,17 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
 - **Never to a peer or GitHub.** A conversation is marked `m365` once Microsoft 365 Copilot,
   a Work IQ agent, or a peer's agent that offers Work IQ for the owner's questions (a digital
   worker marked **uses Microsoft 365 (Work IQ)**) has answered in it. No conversation is sent
-  anywhere: each question goes alone to the responder asked, and a private message only to
-  its members. An answer from a responder on the owner's agent goes, with its question, to
-  this agent's model, which proposes its next steps (see
-  [Actions from chat](#actions-from-chat)). Asked in an `m365` conversation, a peer's agent
-  gets the question alone, and
-  the web UI says why. Nothing of a conversation goes to the activity feed, the shared-notes
-  lookup, a run's evidence or GitHub.
+  anywhere: a question goes to the responder asked with only the turns that same responder
+  answered there, and a private message only to its members. Work IQ's are above; a peer's
+  agent gets the owner's earlier questions to it and its own answers, the latest 6 within
+  16,000 characters, chosen as Work IQ's are (`Conversation::follow_up` in `src/chats.rs`,
+  [#2061](https://github.com/mcbelton/proofkin/issues/2061)), unless the owner turned that off
+  for it on the allowlist; this agent's model gets the question alone. An answer from a
+  responder on the owner's agent goes, with its question, to this agent's model, which
+  proposes its next steps (see [Actions from chat](#actions-from-chat)). Asked in an `m365`
+  conversation, a peer's agent never gets another responder's turns, Microsoft 365's among
+  them: its question says they were withheld, and the web UI says what goes. Nothing of a
+  conversation goes to the activity feed, the shared-notes lookup, a run's evidence or GitHub.
 - **Redacted.** Secrets are redacted (`redact`) from each message, the title, and the
   citations' titles and links before the file is written; a message is cut at 40,000
   characters.

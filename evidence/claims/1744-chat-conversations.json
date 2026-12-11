@@ -75,7 +75,7 @@
     {
       "id": "CHAT-KEPT-9",
       "area": "chat conversations",
-      "claim": "A conversation holding Microsoft 365 content stays on its owner's agent: when the owner asks a peer's agent in it, that peer gets the question alone, never the conversation's earlier Microsoft 365 questions, answers or citations; it is titled without asking any model or peer; and the peer keeps, lists, reads and finds none of it.",
+      "claim": "A conversation holding Microsoft 365 content stays on its owner's agent: when the owner asks a peer's agent in it, that peer gets the question with only the turns it answered there and word that earlier turns were withheld, never the conversation's earlier Microsoft 365 questions, answers or citations (#2061); it is titled without asking any model or peer; and the peer keeps, lists, reads and finds none of it.",
       "tests": [
         "ui::a_work_iq_conversation_never_reaches_a_peer"
       ]

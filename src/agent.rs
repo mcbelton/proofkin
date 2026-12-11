@@ -2002,6 +2002,23 @@ impl Agent {
         self.announce_load();
     }
 
+    /// Whether the owner's chat follow-ups to peer `id` carry the turns of their conversation it
+    /// answered (#2061, see [`TrustStore::follow_ups_carry_turns`]).
+    pub fn follow_ups_carry_turns(&self, id: &EndpointId) -> bool {
+        self.inner.trust.lock().unwrap().follow_ups_carry_turns(id)
+    }
+
+    /// Lets the owner's chat follow-ups to peer `id` carry the turns it answered, or turns that
+    /// off, live (see [`TrustStore::set_follow_ups_carry_turns`]). Persisting it is up to the
+    /// caller.
+    pub fn set_follow_ups_carry_turns(&self, id: EndpointId, carry: bool) {
+        self.inner
+            .trust
+            .lock()
+            .unwrap()
+            .set_follow_ups_carry_turns(id, carry);
+    }
+
     fn announce_load(&self) {
         let slots = self.inner.slots.lock().unwrap();
         self.inner.announce_load(&slots);
